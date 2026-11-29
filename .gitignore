@@ -64,7 +64,7 @@ __pycache__/
 !sys/data
 !sys/data/.gitkeep
 !sys/data/**/.gitkeep
-!sys/data/binance_futures_leverage_margin_table.json
+!sys/data/common/market/binance_futures_leverage_margin_table.json
 !outputs/analysis_exports
 !outputs/analysis_exports/.gitkeep
 !sys/data/db
