@@ -3,18 +3,22 @@
 echo "[System] Starting Environment Setup..."
 
 #[1]: Check Python
-if ! command -v python3 &> /dev/null
+if ! command -v python3.12 &> /dev/null
 then
-    echo "[ERROR] Python3 could not be found. Please install Python3."
+    echo "[ERROR] Python 3.12 could not be found. Please install Python 3.12."
     exit 1
 fi
 
 #[2]: Check Virtual Environment and Create
 if [ -d ".venv" ]; then
     echo "[System] Virtual environment (.venv) already exists."
+    if ! .venv/bin/python -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))'; then
+        echo "[ERROR] An existing .venv must use Python 3.12."
+        exit 1
+    fi
 else
     echo "[System] Creating virtual environment (.venv)..."
-    python3 -m venv .venv
+    python3.12 -m venv .venv
     if [ ! -d ".venv" ]; then
         echo "[ERROR] Failed to create virtual environment."
         exit 1
