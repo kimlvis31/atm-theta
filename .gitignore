@@ -3,6 +3,7 @@
 
 .venv/
 .venv/*
+/.venv-core/
 .idea/
 __pycache__/
 
@@ -13,11 +14,11 @@ __pycache__/
 !docs
 !docs/*.png
 
-!setup.bat
-!setup.sh
-!run.bat
-!run.sh
-!requirements.txt
+!/setup/setup-core.bat
+!/setup/setup-core.sh
+!/run_core.bat
+!/run_core.sh
+!/setup/requirements.txt
 
 !binance
 !binance/*
