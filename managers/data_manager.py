@@ -17,11 +17,8 @@ import shutil
 import pprint
 import platform
 import socket
-import secrets
-import tempfile
 from collections     import deque
 from datetime        import datetime, timedelta, timezone
-from filelock        import FileLock
 from psycopg2.pool   import ThreadedConnectionPool
 from psycopg2.extras import execute_values, execute_batch
 
@@ -30,7 +27,6 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 PGSQLDOCKERCONTAINERNAME = 'atmTheta'
-DEFAULT_PG_DIRECTORY = 'C:/ATMTheta/db_data'
 
 class DataManager:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -168,7 +164,7 @@ class DataManager:
                                "-m", f"{dmConfig['pg_memoryLimit']}g",
                                "-p", f"{portNumber}:5432",
                                "-e", f"POSTGRES_USER={dmConfig['pg_user']}",
-                               "-e", "POSTGRES_PASSWORD",
+                               "-e", f"POSTGRES_PASSWORD={dmConfig['pg_password']}",
                                "-e", f"POSTGRES_DB={dmConfig['pg_dbName']}",
                                "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256",
                                "--restart", "always",
@@ -178,7 +174,6 @@ class DataManager:
                                "-c", f"shared_buffers={dmConfig['pg_sharedBuffer']}GB"
                               ], 
                        capture_output = True,
-                       env            = {**os.environ, 'POSTGRES_PASSWORD': dmConfig['pg_password']},
                        check          = True)
         
     def __startDockerContainer(self):
@@ -186,16 +181,15 @@ class DataManager:
                        capture_output = True,
                        check          = True)
         
-    def __dockerContainerExists(self):
-        response = subprocess.run(["docker", "ps", "-a", "--filter", f"name={PGSQLDOCKERCONTAINERNAME}", "--format", "{{.Names}}"],
-                                  capture_output=True, text=True, check=True)
-        return PGSQLDOCKERCONTAINERNAME in response.stdout.splitlines()
-
     def __setupDocker(self):
         #[1]: Attempt To Setup Docker
         try:
             #[1-1]: Check If ATMTHETA Container Exists
-            containerExists = self.__dockerContainerExists()
+            response = subprocess.run(args           = ["docker", "ps", "-a", "--filter", f"name={PGSQLDOCKERCONTAINERNAME}", "--format", "{{.Names}}"],
+                                      capture_output = True, 
+                                      text           = True, 
+                                      check          = True)
+            containerExists = (PGSQLDOCKERCONTAINERNAME in response.stdout.splitlines())
 
             #[1-2]: If Container Exists, Check If It Is Running.
             if containerExists:
@@ -274,59 +268,14 @@ class DataManager:
 
 
     #Manager Internal Functions -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __loadConfigFile(self, config_path):
-        try:
-            with open(config_path, 'r') as f:
-                config = json.load(f)
-        except FileNotFoundError:
-            return {}
-        except ValueError as exc:
-            raise ValueError(f"Cannot read {config_path}. Restore the configuration file with the existing PostgreSQL password.") from exc
-        if not isinstance(config, dict):
-            raise ValueError(f"Expected an object in {config_path}. Restore the configuration file with the existing PostgreSQL password.")
-        return config
-
-    def __writeConfigFile(self, config_path, config):
-        fd, temp_path = tempfile.mkstemp(dir=os.path.dirname(config_path))
-        try:
-            with os.fdopen(fd, 'w') as f:
-                json.dump(config, f, indent=4)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(temp_path, config_path)
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-
-    def __configWithPassword(self, config_path):
-        config = self.__loadConfigFile(config_path)
-        if isinstance(config.get('pg_password'), str) and config['pg_password']:
-            return config
-
-        # A concurrent first start must reuse the password saved by the first process.
-        with FileLock(config_path + '.lock'):
-            config = self.__loadConfigFile(config_path)
-            if isinstance(config.get('pg_password'), str) and config['pg_password']:
-                return config
-            pg_directory = config.get('pg_directory', DEFAULT_PG_DIRECTORY)
-            if not isinstance(pg_directory, str) or not pg_directory:
-                raise ValueError(f"Restore pg_directory in {config_path} before initializing PostgreSQL.")
-            try:
-                with os.scandir(pg_directory) as data_files:
-                    has_data = next(data_files, None) is not None
-            except FileNotFoundError:
-                has_data = False
-            if has_data or self.__dockerContainerExists():
-                raise RuntimeError(f"PostgreSQL data or the {PGSQLDOCKERCONTAINERNAME} container already exists. "
-                                   f"Restore pg_password in {config_path} to the current database password and restart.")
-            config['pg_password'] = secrets.token_urlsafe(32)
-            self.__writeConfigFile(config_path, config)
-            return config
-
     def __readDataManagerConfig(self):
         #[1]: Configuration File Read
-        config_path = os.path.join(self.path_project, 'configs', 'dmConfig.config')
-        config_loaded = self.__configWithPassword(config_path)
+        try:
+            config_dir = os.path.join(self.path_project, 'configs', 'dmConfig.config')
+            with open(config_dir, 'r') as f:
+                config_loaded = json.load(f)
+        except: 
+            config_loaded = dict()
 
         #[2]: Contents Verification
         #---[2-1]: Print_Update
@@ -345,10 +294,11 @@ class DataManager:
         pg_user = config_loaded.get('pg_user', 'atm_theta')
         if not isinstance(pg_user, str): pg_user = 'atm_theta'
         #---[2-6]: PostgreSQL Password
-        pg_password = config_loaded['pg_password']
+        pg_password = config_loaded.get('pg_password', 'atmThetaDefault')
+        if not isinstance(pg_password, str): pg_password = 'atmThetaDefault'
         #---[2-7]: PostgreSQL Directory
-        pg_directory = config_loaded.get('pg_directory', DEFAULT_PG_DIRECTORY)
-        if not isinstance(pg_directory, str): pg_directory = DEFAULT_PG_DIRECTORY
+        pg_directory = config_loaded.get('pg_directory', "C:/ATMTheta/db_data")
+        if not isinstance(pg_directory, str): pg_directory = "C:/ATMTheta/db_data"
         #---[2-8]: PostgreSQL Container Memory Limit
         pg_memoryLimit = config_loaded.get('pg_memoryLimit', 4)
         if not isinstance(pg_memoryLimit, int): pg_memoryLimit = 4
@@ -370,8 +320,7 @@ class DataManager:
                                      'pg_directory':    pg_directory,
                                      'pg_memoryLimit':  pg_memoryLimit,
                                      'pg_sharedBuffer': pg_sharedBuffer}
-        if self.__config_DataManager != config_loaded:
-            self.__saveDataManagerConfig()
+        self.__saveDataManagerConfig()
     
     def __saveDataManagerConfig(self):
         #[1]: Configuration
@@ -380,7 +329,8 @@ class DataManager:
         #[2]: Save the reformatted configuration file
         config_dir = os.path.join(self.path_project, 'configs', 'dmConfig.config')
         try:
-            self.__writeConfigFile(config_dir, config)
+            with open(config_dir, 'w') as f:
+                json.dump(config, f, indent=4)
         except Exception as e:
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting to Save Data Manager Configuration. User Attention Strongly Advised"
                                      f" * Error:          {e}\n"
