@@ -42,31 +42,31 @@ __pycache__/
 !sys/data/tm/cac
 !sys/data/tm/cac/.gitkeep
 
-!sys/analysis
-!sys/analysis/.gitkeep
-sys/analysis/*.py
-!sys/analysis/template.py
-!sys/analysis/moving_average_simple.py
-!sys/analysis/moving_average_weighted.py
-!sys/analysis/moving_average_exponential.py
-!sys/analysis/parabolic_stop_and_reverse.py
-!sys/analysis/bollinger_band.py
-!sys/analysis/interpreted_volume_profile.py
-!sys/analysis/swing.py
-!sys/analysis/volume.py
-!sys/analysis/neural_network_analysis.py
-!sys/analysis/multi_moving_average_convergence_divergence.py
-!sys/analysis/directional_movement_index_average_directional_index.py
-!sys/analysis/money_flow_index.py
-!sys/analysis/temporal_probability_distribution.py
-!sys/analysis/weighted_order_imbalance.py
-!sys/analysis/net_execution_strength.py
+!sys/data/common/market-analysis
+!sys/data/common/market-analysis/.gitkeep
+sys/data/common/market-analysis/*.py
+!sys/data/common/market-analysis/template.py
+!sys/data/common/market-analysis/moving_average_simple.py
+!sys/data/common/market-analysis/moving_average_weighted.py
+!sys/data/common/market-analysis/moving_average_exponential.py
+!sys/data/common/market-analysis/parabolic_stop_and_reverse.py
+!sys/data/common/market-analysis/bollinger_band.py
+!sys/data/common/market-analysis/interpreted_volume_profile.py
+!sys/data/common/market-analysis/swing.py
+!sys/data/common/market-analysis/volume.py
+!sys/data/common/market-analysis/neural_network_analysis.py
+!sys/data/common/market-analysis/multi_moving_average_convergence_divergence.py
+!sys/data/common/market-analysis/directional_movement_index_average_directional_index.py
+!sys/data/common/market-analysis/money_flow_index.py
+!sys/data/common/market-analysis/temporal_probability_distribution.py
+!sys/data/common/market-analysis/weighted_order_imbalance.py
+!sys/data/common/market-analysis/net_execution_strength.py
 
-!sys/tef_function_models
-!sys/tef_function_models/.gitkeep
-sys/tef_function_models/*.py
-!sys/tef_function_models/teff_MMACDDEFAULT.py
-!sys/tef_function_models/teff_SPDDEFAULT.py
+!sys/data/common/tef_function_models
+!sys/data/common/tef_function_models/.gitkeep
+sys/data/common/tef_function_models/*.py
+!sys/data/common/tef_function_models/teff_MMACDDEFAULT.py
+!sys/data/common/tef_function_models/teff_SPDDEFAULT.py
 
 !src/gui/fonts/*.ttf
 
