@@ -4,6 +4,10 @@
 .venv/
 .venv/*
 /.venv-core/
+/.venv-live-core/
+/.venv-live-gui/
+/.venv-research-core/
+/.venv-research-gui/
 .idea/
 __pycache__/
 
@@ -14,20 +18,52 @@ __pycache__/
 !docs
 !docs/*.png
 
-!/setup/setup-core.bat
-!/setup/setup-core.sh
-!/run_core.bat
-!/run_core.sh
+!logs/live/core/.gitkeep
+!logs/live/gui/.gitkeep
+!logs/research/core/.gitkeep
+!logs/research/gui/.gitkeep
+
+!src/live/gui/imgs/rsc/.gitkeep
+!src/live/gui/imgs/rsd/.gitkeep
+!src/live/gui/imgs/sysGen/.gitkeep
+!src/research/gui/imgs/rsc/.gitkeep
+!src/research/gui/imgs/rsd/.gitkeep
+!src/research/gui/imgs/sysGen/.gitkeep
+
+!tests/live/.gitkeep
+!tests/research/.gitkeep
+
+!/setup/setup-live-core.bat
+!/setup/setup-live-core.sh
+!/setup/setup-live-gui.bat
+!/setup/setup-live-gui.sh
+!/setup/setup-research-core.bat
+!/setup/setup-research-core.sh
+!/setup/setup-research-gui.bat
+!/setup/setup-research-gui.sh
+!/run_live_core.bat
+!/run_live_core.sh
+!/run_live_gui.bat
+!/run_live_gui.sh
+!/run_research_core.bat
+!/run_research_core.sh
+!/run_research_gui.bat
+!/run_research_gui.sh
 !/setup/requirements.txt
 
 !binance
 !binance/*
 
 !sys/configs
-!sys/configs/.gitkeep
+!sys/configs/common/.gitkeep
+!sys/configs/live/core/.gitkeep
+!sys/configs/live/gui/.gitkeep
+!sys/configs/research/core/.gitkeep
+!sys/configs/research/gui/.gitkeep
 
 !sys/data
 !sys/data/.gitkeep
+!sys/data/**/.gitkeep
 !sys/data/binance_futures_leverage_margin_table.json
 !outputs/analysis_exports
 !outputs/analysis_exports/.gitkeep
