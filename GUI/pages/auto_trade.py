@@ -1,0 +1,1776 @@
+#ATM Modules
+import ipc
+import auxiliaries
+import teffunctions
+import analyzers
+from GUI.generals import passiveGraphics_wrapperTypeB,\
+                         passiveGraphics_wrapperTypeC,\
+                         textBox_typeA,\
+                         button_typeA,\
+                         button_typeB,\
+                         switch_typeB,\
+                         switch_typeC,\
+                         slider_typeA,\
+                         textInputBox_typeA,\
+                         selectionBox_typeB,\
+                         selectionBox_typeC,\
+                         subPageBox_typeA
+
+GUIOTYPES = {'passiveGraphics_wrapperTypeB': passiveGraphics_wrapperTypeB,
+             'passiveGraphics_wrapperTypeC': passiveGraphics_wrapperTypeC,
+             'textBox_typeA':                textBox_typeA,
+             'button_typeA':                 button_typeA,
+             'button_typeB':                 button_typeB,
+             'switch_typeB':                 switch_typeB,
+             'switch_typeC':                 switch_typeC,
+             'slider_typeA':                 slider_typeA,
+             'textInputBox_typeA':           textInputBox_typeA,
+             'selectionBox_typeB':           selectionBox_typeB,
+             'selectionBox_typeC':           selectionBox_typeC,
+             'subPageBox_typeA':             subPageBox_typeA}
+#Analysis Defined GUIO Parameters Key Exception
+ADGPKE = {'NAME',
+          'TYPE',
+          'TEXT',
+          'TEXTPACK',
+          'PAGEOBJECTFUNCTION'} 
+
+#Python Modules
+import pyglet
+import time
+from datetime import datetime, timezone
+
+#Constants
+_IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
+_IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
+_IPC_PRD_INVALIDADDRESS    = ipc._PRD_INVALIDADDRESS
+_IPC_FAR_INVALIDFUNCTIONID = ipc._FAR_INVALIDFUNCTIONID
+
+_CLOCK_UPDATE_INTERVAL_NS = 100e6
+
+#SETUP PAGE <MAIN> ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def setupPage(self):
+    #Set page unique variables
+    self.puVar['currencies']                                          = dict()
+    self.puVar['currency_selected']                                   = None
+    self.puVar['analyzerCentral']                                     = dict()
+    self.puVar['analyzerCentral_selectedAnalyzer']                    = None
+    self.puVar['analysisConfigurations']                              = dict()
+    self.puVar['toAnalysisList_analysisConfiguration_selected']       = None
+    self.puVar['toAnalysisList_waitingResponse']                      = False
+    self.puVar['configurationControl_analysisConfiguration_selected'] = None
+    self.puVar['currentAnalysisConfigurationPageName']                = 'MAIN'
+    self.puVar['currencyAnalysis']                                    = dict()
+    self.puVar['currencyAnalysis_selected']                           = None
+    self.puVar['tradeConfigurations']                                 = dict()
+    self.puVar['tradeConfiguration_selected']                         = None
+    self.puVar['tradeConfiguration_current_TEFF_Parameters']          = list()
+    self.puVar['clock_lastUpdated_ns']                                = 0
+    #---Default Analysis Configuration
+    if (True):
+        acs_def = dict()
+        for iID in (auxiliaries.KLINE_INTERVAL_ID_1m,
+                    auxiliaries.KLINE_INTERVAL_ID_3m,
+                    auxiliaries.KLINE_INTERVAL_ID_5m,
+                    auxiliaries.KLINE_INTERVAL_ID_15m,
+                    auxiliaries.KLINE_INTERVAL_ID_30m,
+                    auxiliaries.KLINE_INTERVAL_ID_1h,
+                    auxiliaries.KLINE_INTERVAL_ID_2h,
+                    auxiliaries.KLINE_INTERVAL_ID_4h,
+                    auxiliaries.KLINE_INTERVAL_ID_6h,
+                    auxiliaries.KLINE_INTERVAL_ID_8h,
+                    auxiliaries.KLINE_INTERVAL_ID_12h,
+                    auxiliaries.KLINE_INTERVAL_ID_1d,
+                    auxiliaries.KLINE_INTERVAL_ID_3d,
+                    auxiliaries.KLINE_INTERVAL_ID_1W,
+                    auxiliaries.KLINE_INTERVAL_ID_1M):
+            ac_def = dict()
+            #NON-INDICATORS
+            ac_def['NI_MinCompleteAnalysis'] = 120
+            ac_def['NI_NAnalysisToDisplay']  = 240
+            #INDICATORS
+            for am in analyzers.ANALYSES.values():
+                ac_def.update(am['FN_PG_AUTOTRADE_GDAC']())
+            #Finally
+            acs_def[iID] = ac_def
+        #Finally
+        self.puVar['analysisConfigurations_current']            = acs_def
+        self.puVar['analysisConfigurations_current_intervalID'] = auxiliaries.KLINE_INTERVAL_ID_1m
+    #---Default Trade Configuration
+    if (True):
+        teff_ft_default = 'SPDDEFAULT'
+        teff_fp_default = [pd['defaultValue'] for pd in teffunctions.TEFFUNCTIONS_DESCRIPTORS[teff_ft_default]]
+        self.puVar['tradeConfigurations_default'] = {'leverage':    1,
+                                                     'isolated':    True,
+                                                     'orderType':   'LIMIT',
+                                                     'orderOffset': 0.0005,
+                                                     'direction':   'BOTH',
+                                                     'fullStopLossImmediate': None,
+                                                     'fullStopLossClose':     None,
+                                                     'postStopLossReentry':   False,
+                                                     'teff_functionType':     teff_ft_default,
+                                                     'teff_functionParams':   teff_fp_default}
+
+    #Setup Functions
+    self.pageAuxillaryFunctions = __generateAuxillaryFunctions(self) #Generate auxillary functions
+    self.pageLoadFunction       = __pageLoadFunction                 #Set page load function
+    self.pageEscapeFunction     = __pageEscapeFunction               #Set page escape function
+    self.pageProcessFunction    = __pageProcessFunction              #Set page process function
+    self.pageObjectFunctions    = __generateObjectFunctions(self)    #Generate object functions
+
+    #Setup a pyglet group for background
+    self.groups['BACKGROUND'] = pyglet.graphics.Group(order = 0)
+
+    #Generate guioInitialization base instances
+    inst = {'windowInstance':      self.windowInstance,
+            'displaySpaceDefiner': self.displaySpaceDefiner,
+            'guioConfig':          self.guioConfig,
+            'batch':               self.batch,
+            'scaler':              self.displaySpaceDefiner['scaler'],
+            'imageManager':        self.imageManager,
+            'audioManager':        self.audioManager,
+            'visualManager':       self.visualManager,
+            'sysFunctions':        self.sysFunctions,
+            'ipcA':                self.ipcA}
+
+    #GUIO Initializations
+    if (self.displaySpaceDefiner['ratio'] == '16:9H'):
+        self.backgroundShape = pyglet.shapes.Rectangle(batch = self.batch, group = self.groups['BACKGROUND'], x = 0, y = 0, width = 16000, height = 9000, color = self.visualManager.getFromColorTable('PAGEBACKGROUND'))
+        self.GUIOs["TITLETEXT_AUTOTRADE"] = textBox_typeA(**inst, groupOrder=1, xPos= 7000, yPos=8550, width=2000, height=400, style=None, text=self.visualManager.getTextPack('AUTOTRADE:TITLE'), fontSize = 220, textInteractable = False)
+
+        self.GUIOs["BUTTON_MOVETO_DASHBOARD"] = button_typeB(**inst,  groupOrder=2, xPos=  50, yPos=8650, width= 300, height=300, style="styleB", releaseFunction=self.pageObjectFunctions['PAGEMOVE_DASHBOARD'], image = 'dashboardIcon_512x512.png', imageSize = (225, 225), imageRGBA = self.visualManager.getFromColorTable('ICON_COLORING'))
+
+        #Market
+        self.GUIOs["MARKET_BLOCKTITLE"] = passiveGraphics_wrapperTypeB(**inst, groupOrder=1, xPos=100, yPos=8350, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKTITLE_MARKET'), fontSize = 100)
+        #---Filter
+        self.GUIOs["MARKET_BLOCKSUBTITLE_FILTER"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=100, yPos=8150, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_CURRENCIES'), fontSize = 80)
+        self.GUIOs["MARKET&FILTER_SEARCHTITLETEXT"]                 = textBox_typeA(**inst,      groupOrder=1, xPos= 100, yPos=7800, width= 700, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_SEARCH'), fontSize=80, textInteractable=False)
+        self.GUIOs["MARKET&FILTER_SEARCHTITLETEXTINPUTBOX"]         = textInputBox_typeA(**inst, groupOrder=1, xPos= 900, yPos=7800, width=2800, height=250, style="styleA", text="",                                                                     fontSize=80, textUpdateFunction  =self.pageObjectFunctions['ONTEXTUPDATE_MARKET&FILTER_SEARCHTEXT'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGTRUE"]        = switch_typeC(**inst,       groupOrder=1, xPos= 100, yPos=7450, width=1750, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_TRADINGTRUE'),  fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_TRADINGTRUE'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGFALSE"]       = switch_typeC(**inst,       groupOrder=1, xPos=1950, yPos=7450, width=1750, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_TRADINGFALSE'), fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_TRADINGFALSE'])
+        self.GUIOs["MARKET&FILTER_SORTBYTITLETEXT"]                 = textBox_typeA(**inst,      groupOrder=1, xPos= 100, yPos=7100, width= 600, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_SORTBY'),       fontSize=80, textInteractable    =False)
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_SORTBYID"]           = switch_typeC(**inst,       groupOrder=1, xPos= 800, yPos=7100, width= 400, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_ID'),           fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYID'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"]       = switch_typeC(**inst,       groupOrder=1, xPos=1300, yPos=7100, width= 600, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_SYMBOL'),       fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYSYMBOL'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"]   = switch_typeC(**inst,       groupOrder=1, xPos=2000, yPos=7100, width= 900, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_FIRSTKLINE'),   fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYFIRSTKLINE'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"] = switch_typeC(**inst,       groupOrder=1, xPos=3000, yPos=7100, width= 700, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&FILTER_CONTRACTTYPE'), fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYCONTRACTTYPE'])
+        self.GUIOs["MARKET&FILTER_FILTERSWITCH_SORTBYID"].setStatus(status = True, callStatusUpdateFunction = False)
+        #---Currencies
+        self.GUIOs["MARKET&CURRENCIES_LISTINFO_NCURRENCIESTITLETEXT"]   = textBox_typeA(**inst, groupOrder=1, xPos= 100, yPos=6750, width=1000, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_NCURRENCIES'), fontSize=80, textInteractable=False)
+        self.GUIOs["MARKET&CURRENCIES_LISTINFO_NCURRENCIESDISPLAYTEXT"] = textBox_typeA(**inst, groupOrder=1, xPos=1200, yPos=6750, width=2500, height=250, style="styleA", text="-",                                                                       fontSize=80, textInteractable=False)
+        self.GUIOs["MARKET&CURRENCIES_SELECTIONBOX"] = selectionBox_typeC(**inst, groupOrder=1, xPos=100, yPos=2850, width=3600, height=3800, style="styleA", fontSize = 80, elementHeight = 250, multiSelect = False, singularSelect_allowRelease = False, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_MARKET&FILTER_CURRENCYSELECTION'], 
+                                                                          elementWidths = (600, 1000, 600, 1150, 1500))
+        self.GUIOs["MARKET&CURRENCIES_SELECTIONBOX"].editColumnTitles(columnTitles = [{'text': self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_INDEX')},
+                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_SYMBOL')},
+                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_STATUS')},
+                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_FIRSTKLINE')},
+                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:MARKET&CURRENCIES_CONTRACTTYPE')}])
+        #---Information
+        self.GUIOs["MARKET&INFORMATION_KLINEDATARANGETITLETEXT"]      = textBox_typeA(**inst, groupOrder=1, xPos= 100, yPos=2500, width=1000, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&INFORMATION_KLINE'),    fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_KLINEDATARANGEDISPLAYTEXT"]    = textBox_typeA(**inst, groupOrder=1, xPos=1200, yPos=2500, width=2500, height=250, style="styleA", text="-",                                                                     fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_DEPTHDATARANGETITLETEXT"]      = textBox_typeA(**inst, groupOrder=1, xPos= 100, yPos=2150, width=1000, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&INFORMATION_DEPTH'),    fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_DEPTHDATARANGEDISPLAYTEXT"]    = textBox_typeA(**inst, groupOrder=1, xPos=1200, yPos=2150, width=2500, height=250, style="styleA", text="-",                                                                     fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_AGGTRADEDATARANGETITLETEXT"]   = textBox_typeA(**inst, groupOrder=1, xPos= 100, yPos=1800, width=1000, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&INFORMATION_AGGTRADE'), fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_AGGTRADEDATARANGEDISPLAYTEXT"] = textBox_typeA(**inst, groupOrder=1, xPos=1200, yPos=1800, width=2500, height=250, style="styleA", text="-",                                                                     fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_METRICDATARANGETITLETEXT"]     = textBox_typeA(**inst, groupOrder=1, xPos= 100, yPos=1450, width=1000, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&INFORMATION_METRIC'),   fontSize=80, textInteractable=True)
+        self.GUIOs["MARKET&INFORMATION_METRICDATARANGEDISPLAYTEXT"]   = textBox_typeA(**inst, groupOrder=1, xPos=1200, yPos=1450, width=2500, height=250, style="styleA", text="-",                                                                     fontSize=80, textInteractable=True)
+        #---To analysis list
+        self.GUIOs["MARKET_BLOCKSUBTITLE_TOANALYSISLIST"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=100, yPos=1150, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_TOANALYSISLIST'), fontSize = 80)
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCONFIGTITLETEXT"]    = textBox_typeA(**inst,      groupOrder=1, xPos= 100, yPos=800, width= 900, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&TOANALYSISLIST_CACLIST'),      fontSize=80, textInteractable  =True)
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCONFIGSELECTIONBOX"] = selectionBox_typeB(**inst, groupOrder=2, xPos=1100, yPos=800, width=2600, height=250, style="styleA", nDisplay = 5, fontSize = 80, expansionDir = 1, showIndex = True, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_MARKET&TOANALYSISLIST_CONFIGURATIONSELECTION'])
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCODETITLETEXT"]      = textBox_typeA(**inst,      groupOrder=1, xPos= 100, yPos=450, width= 900, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&TOANALYSISLIST_ANALYSISCODE'), fontSize=80, textInteractable  =True)
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCODETEXTINPUTBOX"]   = textInputBox_typeA(**inst, groupOrder=1, xPos=1100, yPos=450, width=1900, height=250, style="styleA", text="",                                                                             fontSize=80, textUpdateFunction=self.pageObjectFunctions['ONTEXTUPDATE_MARKET&TOANALYSISLIST_ANALYSISCODE'])
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISLISTADD"]                = button_typeA(**inst,   groupOrder=1, xPos=3100, yPos=450, width= 600, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:MARKET&TOANALYSISLIST_ADD'), fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_MARKET&TOANALYSISLIST_ADDANALYSIS'])
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISLISTADD"].deactivate()
+        #Trade Manager
+        self.GUIOs["TRADEMANAGER_BLOCKTITLE"] = passiveGraphics_wrapperTypeB(**inst, groupOrder=1, xPos=3800, yPos=8350, width=12100, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKTITLE_TRADEMANAGER'), fontSize = 100)
+        #---Analyzers
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_ANALYZERS"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=3800, yPos=8150, width=4700, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_ANALYZERS'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_NUMBEROFANALYZERSTITLETEXT"]                = textBox_typeA(**inst,      groupOrder=1, xPos=3800, yPos=7800, width=1100, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&NANALYZERS_NUMBEROFANALYZERS'),             fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_NUMBEROFANALYZERSDISPLAYTEXT"]              = textBox_typeA(**inst,      groupOrder=1, xPos=5000, yPos=7800, width= 600, height= 250, style="styleA", text="-",                                                                                               fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_ANALYZERTITLETEXT"]                         = textBox_typeA(**inst,      groupOrder=1, xPos=5700, yPos=7800, width=1000, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&NANALYZERS_ANALYZER'),                      fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_ANALYZERSELECTIONBOX"]                      = selectionBox_typeB(**inst, groupOrder=2, xPos=6800, yPos=7800, width=1700, height= 250, style="styleA", nDisplay = 10, fontSize = 80, expansionDir = 0, showIndex = False, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&ANALYZERS_ANALYZER'])
+        self.GUIOs["TRADEMANAGER&ANALYZERS_NUMBEROFCATITLETEXT"]                       = textBox_typeA(**inst,      groupOrder=1, xPos=3800, yPos=7450, width=1100, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&NANALYZERS_NUMBEROFCURRENCYANALYSIS'),      fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_NUMBEROFCADISPLAYTEXT"]                     = textBox_typeA(**inst,      groupOrder=1, xPos=5000, yPos=7450, width= 600, height= 250, style="styleA", text="-",                                                                                               fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_AVERAGEANALYSISGENERATIONTIMETITLETEXT"]    = textBox_typeA(**inst,      groupOrder=1, xPos=5700, yPos=7450, width=1700, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&NANALYZERS_AVERAGEANALYSISGENERATIONTIME'), fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&ANALYZERS_AVERAGEANALYSISGENERATIONTIMEDISPLAYTEXT"]  = textBox_typeA(**inst,      groupOrder=1, xPos=7500, yPos=7450, width=1000, height= 250, style="styleA", text="-",                                                                                               fontSize=80, textInteractable=False)
+
+        #---Configuration
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_CONFIGURATION"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=3800, yPos=7150, width=4700, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_CONFIGURATION'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_INTERVALTITLETEXT"]    = textBox_typeA(**inst,      groupOrder=1, xPos=3800, yPos=6800, width=2000, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL'), fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX"] = selectionBox_typeB(**inst, groupOrder=2, xPos=5900, yPos=6800, width=2600, height= 250, style="styleA", nDisplay = 15, fontSize = 80, expansionDir = 0, showIndex = False, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX'])
+        intervals = {auxiliaries.KLINE_INTERVAL_ID_1m:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_1M')},
+                     auxiliaries.KLINE_INTERVAL_ID_3m:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_3M')},
+                     auxiliaries.KLINE_INTERVAL_ID_5m:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_5M')},
+                     auxiliaries.KLINE_INTERVAL_ID_15m: {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_15M')},
+                     auxiliaries.KLINE_INTERVAL_ID_30m: {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_30M')},
+                     auxiliaries.KLINE_INTERVAL_ID_1h:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_1H')},
+                     auxiliaries.KLINE_INTERVAL_ID_2h:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_2H')},
+                     auxiliaries.KLINE_INTERVAL_ID_4h:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_4H')},
+                     auxiliaries.KLINE_INTERVAL_ID_6h:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_6H')},
+                     auxiliaries.KLINE_INTERVAL_ID_8h:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_8H')},
+                     auxiliaries.KLINE_INTERVAL_ID_12h: {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_12H')},
+                     auxiliaries.KLINE_INTERVAL_ID_1d:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_1D')},
+                     auxiliaries.KLINE_INTERVAL_ID_3d:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_3D')},
+                     auxiliaries.KLINE_INTERVAL_ID_1W:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_1W')},
+                     auxiliaries.KLINE_INTERVAL_ID_1M:  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_INTERVAL_1MONTH')}}
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX"].setSelectionList(selectionList = intervals, displayTargets = 'all')
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX"].setSelected(itemKey = self.puVar['analysisConfigurations_current_intervalID'], callSelectionUpdateFunction = False)
+        _miTypes = tuple(amType for amType, am in analyzers.ANALYSES.items() if am['TYPE'] == 'MAIN')
+        _siTypes = tuple(amType for amType, am in analyzers.ANALYSES.items() if am['TYPE'] == 'SUB' and amType not in ('DEPTH', 'AGGTRADE'))
+        for configSubPageName in ('MAIN',)+_miTypes+_siTypes:
+            _objName = f"TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{configSubPageName}"
+            self.GUIOs[_objName] = subPageBox_typeA(**inst, groupOrder=1, xPos=3800, yPos=1500, width=4700, height=5250, style=None, useScrollBar_V=True, useScrollBar_H=False)
+            if configSubPageName != 'MAIN':
+                self.GUIOs[_objName].hide()
+        yPos_beg = 20000
+        subPageViewSpaceWidth = self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_CONFIGURATION"].width-150
+        if (True): #Configuration/MAIN
+            _objName = "TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_MAIN"
+            yPosPoint0 = yPos_beg-200
+            self.GUIOs[_objName].addGUIO("TITLE_MAININDICATORS", passiveGraphics_wrapperTypeC, {'groupOrder': 0, 'xPos': 0, 'yPos': yPosPoint0, 'width': subPageViewSpaceWidth, 'height': 200, 'style': 'styleB', 'text': self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_MAININDICATORS'), 'fontSize': 80})
+            for i, miType in enumerate(_miTypes):
+                self.GUIOs[_objName].addGUIO("INDICATORMASTERSWITCH_{:s}".format(miType), switch_typeC, {'groupOrder': 0, 'xPos':    0, 'yPos': yPosPoint0-350-350*i, 'width': 3650, 'height': 250, 'style': 'styleB', 'name': 'IndicatorMasterSwitch_{:s}'.format(miType), 'text': miType, 'fontSize': 80})
+                self.GUIOs[_objName].addGUIO("TOCONFIGSUBPAGE_{:s}".format(miType),       button_typeA, {'groupOrder': 0, 'xPos': 3750, 'yPos': yPosPoint0-350-350*i, 'width':  800, 'height': 250, 'style': 'styleA', 'text': ">", 'fontSize': 80, 'name': 'navButton_{:s}'.format(miType), 'releaseFunction': self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATION_MOVETOSUBPAGE']})
+            yPosPoint1 = yPosPoint0-300-350*len(_miTypes)
+            self.GUIOs[_objName].addGUIO("TITLE_SUBINDICATORS", passiveGraphics_wrapperTypeC, {'groupOrder': 0, 'xPos': 0, 'yPos': yPosPoint1, 'width': subPageViewSpaceWidth, 'height': 200, 'style': 'styleB', 'text': self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_SUBINDICATORS'), 'fontSize': 80})
+            for i, siType in enumerate(_siTypes):
+                self.GUIOs[_objName].addGUIO("INDICATORMASTERSWITCH_{:s}".format(siType), switch_typeC, {'groupOrder': 0, 'xPos':    0, 'yPos': yPosPoint1-350-350*i, 'width': 3650, 'height': 250, 'style': 'styleB', 'name': 'IndicatorMasterSwitch_{:s}'.format(siType), 'text': siType, 'fontSize': 80})
+                self.GUIOs[_objName].addGUIO("TOCONFIGSUBPAGE_{:s}".format(siType),       button_typeA, {'groupOrder': 0, 'xPos': 3750, 'yPos': yPosPoint1-350-350*i, 'width':  800, 'height': 250, 'style': 'styleA', 'text': ">", 'fontSize': 80, 'name': 'navButton_{:s}'.format(siType), 'releaseFunction': self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATION_MOVETOSUBPAGE']})
+            yPosPoint2 = yPosPoint1-300-350*len(_siTypes)
+            self.GUIOs[_objName].addGUIO("TITLE_OTHERS", passiveGraphics_wrapperTypeC, {'groupOrder': 0, 'xPos': 0, 'yPos': yPosPoint2, 'width': subPageViewSpaceWidth, 'height': 200, 'style': 'styleB', 'text': self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_OTHERS'), 'fontSize': 80})
+            self.GUIOs[_objName].addGUIO("MINCOMPLETEANALYSISTITLETEXT",    textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPosPoint2-350, 'width': 2000, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_MINCOMPLETEANALYSIS'), 'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("MINCOMPLETEANALYSISTEXTINPUTBOX", textInputBox_typeA, {'groupOrder': 0, 'xPos': 2100, 'yPos': yPosPoint2-350, 'width': 2450, 'height': 250, 'style': 'styleA', 'text': "", 'fontSize': 80})
+            self.GUIOs[_objName].addGUIO("NANALYSISDISPLAYTITLETEXT",       textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPosPoint2-700, 'width': 2000, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_NANALYSISDISPLAY'), 'fontSize': 80,    'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("NANALYSISDISPLAYTEXTINPUTBOX",    textInputBox_typeA, {'groupOrder': 0, 'xPos': 2100, 'yPos': yPosPoint2-700, 'width': 2450, 'height': 250, 'style': 'styleA', 'text': "", 'fontSize': 80})
+        for amType, am in analyzers.ANALYSES.items():
+            #[1]: Instances
+            sp    = self.GUIOs[f"TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{amType:s}"]
+            gList = am['FN_PG_AUTOTRADE_CFSPG'](subPageViewSpaceWidth = subPageViewSpaceWidth, 
+                                                fn_get_text_pack      = self.visualManager.getTextPack)
+            
+            #[2]: Page TItle Object
+            sp.addGUIO("CONFIGPAGETITLE", passiveGraphics_wrapperTypeC, {'groupOrder': 0, 'xPos': 0, 'yPos': yPos_beg-200, 'width': subPageViewSpaceWidth, 'height': 200, 'style': 'styleB', 'text': self.visualManager.getTextPack(f'AUTOTRADE:BLOCKSUBTITLE_{amType:s}SETUP'), 'fontSize': 80})
+            
+            #[3]: GUIOs Generation Requests Handling
+            for gItem in gList:
+                #[3-1]: Parameters Read
+                gParams = {pKey: pVal for pKey, pVal in gItem.items() if pKey not in ADGPKE}
+                gName = gItem['NAME']
+                gType = GUIOTYPES[gItem['TYPE']]
+                gPOFs = gItem.get('PAGEOBJECTFUNCTION', None)
+
+                #[3-2]: Parameters Configuration
+                gParams['yPos'] = yPos_beg-200+gParams['yPos']
+                if gPOFs is not None:
+                    for gPOF in gPOFs:
+                        gParams[gPOF] = self.pageObjectFunctions['ONSETTINGSCONTENTUPDATE_TRADEMANAGER&CONFIGURATION']
+                
+                #[3-3]: GUIO Generation
+                sp.addGUIO(gName, gType, gParams)
+
+            #[4]: To Main Button Object
+            yPosPoint_min = min(gItem['yPos'] for gItem in gList)
+            sp.addGUIO("TOCONFIGSUBPAGE_MAIN", button_typeA, {'groupOrder': 0, 'xPos': 0, 'yPos': yPos_beg+yPosPoint_min-550, 'width': subPageViewSpaceWidth, 'height': 250, 'style': 'styleA', 'name': 'navButton_MAIN', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATION_TOMAIN'), 'fontSize': 80, 'releaseFunction': self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATION_MOVETOSUBPAGE']})
+
+            #[5]: GUIOs Setup
+            am['FN_PG_AUTOTRADE_CFSPS'](subpage          = sp, 
+                                        fn_get_text_pack = self.visualManager.getTextPack)
+        
+        self.pageAuxillaryFunctions['SETANALYSISCONFIGURATIONGUIOS'](configuration = self.puVar['analysisConfigurations_current'][self.puVar['analysisConfigurations_current_intervalID']])
+        #---Configuration Control
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_CONFIGURATIONCONTROL"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=3800, yPos=1150, width=4700, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_CONFIGURATIONCONTROL'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_SELECTIONBOXTITLETEXT"]          = textBox_typeA(**inst,      groupOrder=1, xPos=3800, yPos=800, width= 900, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATIONCONTROL_CACLIST'), fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_SELECTIONBOX"]                   = selectionBox_typeB(**inst, groupOrder=2, xPos=4800, yPos=800, width=2900, height= 250, style="styleA", nDisplay = 10, fontSize = 80, expansionDir = 1, showIndex = True, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODE'])
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONREMOVE"]            = button_typeA(**inst,       groupOrder=1, xPos=7800, yPos=800, width= 700, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATIONCONTROL_REMOVE'),  fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATIONCONTROL_REMOVECONFIGURATION'])
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODETITLETEXT"]     = textBox_typeA(**inst,      groupOrder=1, xPos=3800, yPos=450, width= 900, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATIONCONTROL_CACCODE'), fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"]  = textInputBox_typeA(**inst, groupOrder=1, xPos=4800, yPos=450, width=2900, height= 250, style="styleA", text="",                                                                                    fontSize=80, textUpdateFunction=self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODE'])
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONADD"]               = button_typeA(**inst,       groupOrder=1, xPos=7800, yPos=450, width= 700, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CONFIGURATIONCONTROL_ADD'),     fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATIONCONTROL_ADDCONFIGURATION'])
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].deactivate()
+        #---Currency Analysis Filter
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_CURRENCYANALYSISFILTER"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=8600, yPos=8150, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_CURRENCYANALYSISLIST'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCHTITLETEXT"]                  = textBox_typeA(**inst,      groupOrder=1, xPos= 8600, yPos=7800, width= 700, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCH'),       fontSize=80, textInteractable    =False)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCHTITLETEXTINPUTBOX"]          = textInputBox_typeA(**inst, groupOrder=1, xPos= 9400, yPos=7800, width=2800, height=250, style="styleA", text="",                                                                                           fontSize=80, textUpdateFunction  =self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCHTEXT'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYTITLETEXT"]                  = textBox_typeA(**inst,      groupOrder=1, xPos= 8600, yPos=7450, width= 700, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBY'),       fontSize=80, textInteractable    =False)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"]            = switch_typeC(**inst,       groupOrder=1, xPos= 9400, yPos=7450, width= 700, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_ID'),           fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYID'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"]      = switch_typeC(**inst,       groupOrder=1, xPos=10200, yPos=7450, width= 700, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_ANALYZER'),     fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYANALYZER'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"]  = switch_typeC(**inst,       groupOrder=1, xPos=11000, yPos=7450, width=1200, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_ANALYSISCODE'), fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYANALYSISCODE'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"]        = switch_typeC(**inst,       groupOrder=1, xPos= 8600, yPos=7100, width= 700, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_SYMBOL'),       fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYSYMBOL'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"] = switch_typeC(**inst,       groupOrder=1, xPos= 9400, yPos=7100, width=1500, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_CACCODE'),      fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYCONFIGURATION'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"]    = switch_typeC(**inst,       groupOrder=1, xPos=11000, yPos=7100, width=1200, height=250, style="styleB", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISFILTER_FIRSTKLINE'),   fontSize=80, statusUpdateFunction=self.pageObjectFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYFIRSTKLINE'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status = True, callStatusUpdateFunction = False)
+        #---Currency Analysis
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSIS_SELECTIONBOX"] = selectionBox_typeC(**inst, groupOrder=1, xPos=8600, yPos=1850, width=3600, height=5150, style="styleA", fontSize = 80, elementHeight = 250, multiSelect = False, singularSelect_allowRelease = True, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&ANALYSISLIST_ANALYSISSELECTION'], elementWidths = (450, 1000, 1100, 800)) #3350
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSIS_SELECTIONBOX"].editColumnTitles(columnTitles = [{'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_INDEX')},
+                                                                                                  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_CACODE')},
+                                                                                                  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_SYMBOL')},
+                                                                                                  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_STATUS')}])
+        #---Currency Analysis Information
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"]    = button_typeA(**inst,  groupOrder=1, xPos= 8600, yPos=1500, width=3600, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART'), fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&ANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].deactivate()
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_CONFIGURATIONCODETITLETEXT"]   = textBox_typeA(**inst, groupOrder=1, xPos= 8600, yPos=1150, width=1500, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISINFORMATION_CONFIGURATIONCODE'), fontSize=80, textInteractable=True)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_CONFIGURATIONCODEDISPLAYTEXT"] = textBox_typeA(**inst, groupOrder=1, xPos=10200, yPos=1150, width=2000, height=250, style="styleA", text="-",                                                                                                    fontSize=80, textInteractable=True)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERTITLETEXT"]   = textBox_typeA(**inst, groupOrder=1, xPos= 8600, yPos= 800, width=1500, height=250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZER'), fontSize=80, textInteractable=True)
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"] = textBox_typeA(**inst, groupOrder=1, xPos=10200, yPos= 800, width=2000, height=250, style="styleA", text="-",                                                                                                    fontSize=80, textInteractable=True)
+        #---Currency Analysis Control
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"] = button_typeA(**inst, groupOrder=1, xPos= 8600, yPos=450, width=1750, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS'), fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"]  = button_typeA(**inst, groupOrder=1, xPos=10450, yPos=450, width=1750, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS'),  fontSize=80, releaseFunction=self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS'])
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"].deactivate()
+        #---Trade Configuration
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_TRADECONFIGURATION"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=12300, yPos=8150, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_TRADECONFIGURATION'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"] = subPageBox_typeA(**inst, groupOrder=1, xPos=12300, yPos=1450, width=3600, height=6600, style=None, useScrollBar_V=True, useScrollBar_H=False)
+        _objName = "TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"
+        yPos_beg = 20000
+        subPageViewSpaceWidth = self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_TRADECONFIGURATION"].width-150
+        if (True):
+            #Base
+            self.GUIOs[_objName].addGUIO("LEVERAGETITLETEXT",       textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg- 350, 'width':  700, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_LEVERAGE'),      'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("LEVERAGESLIDER",          slider_typeA,       {'groupOrder': 0, 'xPos':  800, 'yPos': yPos_beg- 300, 'width': 1950, 'height': 150, 'style': 'styleA', 'name': 'TC_Leverage', 'valueUpdateFunction': self.pageObjectFunctions['ONVALUEUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESLIDER']})
+            self.GUIOs[_objName].addGUIO("LEVERAGEDISPLAYTEXT",     textBox_typeA,      {'groupOrder': 0, 'xPos': 2850, 'yPos': yPos_beg- 350, 'width':  600, 'height': 250, 'style': 'styleA', 'text': "",                                                                                        'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("MARGINTYPETITLETEXT",     textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg- 700, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_MARGINTYPE'),    'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("MARGINTYPESELECTIONBOX",  selectionBox_typeB, {'groupOrder': 2, 'xPos': 1400, 'yPos': yPos_beg- 700, 'width': 2050, 'height': 250, 'style': 'styleA', 'nDisplay': 2, 'fontSize': 80, 'selectionUpdateFunction': None})
+            marginTypes = {'CROSSED':  {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_MARGINTYPE_CROSSED')},
+                           'ISOLATED': {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_MARGINTYPE_ISOLATED')}}
+            self.GUIOs[_objName].GUIOs["MARGINTYPESELECTIONBOX"].setSelectionList(selectionList = marginTypes, displayTargets = 'all')
+            self.GUIOs[_objName].addGUIO("ORDERTYPETITLETEXT",      textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-1050, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_ORDERTYPE'),     'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("ORDERTYPESELECTIONBOX",   selectionBox_typeB, {'groupOrder': 2, 'xPos': 1400, 'yPos': yPos_beg-1050, 'width': 2050, 'height': 250, 'style': 'styleA', 'nDisplay': 3, 'fontSize': 80, 'name': 'TC_ORDERTYPE', 'selectionUpdateFunction': self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESELECTIONBOX']})
+            orderTypes = {'LIMIT':    {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_ORDERTYPE_LIMIT')},
+                          'MARKET':   {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_ORDERTYPE_MARKET')},
+                          'ADAPTIVE': {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_ORDERTYPE_ADAPTIVE')}}
+            self.GUIOs[_objName].GUIOs["ORDERTYPESELECTIONBOX"].setSelectionList(selectionList = orderTypes, displayTargets = 'all')
+            self.GUIOs[_objName].addGUIO("ORDEROFFSETTITLETEXT",    textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-1400, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_ORDEROFFSET'),   'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("ORDEROFFSETTEXTINPUTBOX", textInputBox_typeA, {'groupOrder': 0, 'xPos': 1400, 'yPos': yPos_beg-1400, 'width': 1550, 'height': 250, 'style': 'styleA', 'text': "0.05",                                                                                    'fontSize': 80, 'name': 'TC_ORDEROFFSET', 'textUpdateFunction': self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUETEXT']})
+            self.GUIOs[_objName].addGUIO("ORDEROFFSETUNITTEXT",     textBox_typeA,      {'groupOrder': 0, 'xPos': 3050, 'yPos': yPos_beg-1400, 'width':  400, 'height': 250, 'style': 'styleA', 'text': "%",                                                                                       'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("DIRECTIONTITLETEXT",      textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-1750, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_DIRECTION'),     'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("DIRECTIONSELECTIONBOX",   selectionBox_typeB, {'groupOrder': 2, 'xPos': 1400, 'yPos': yPos_beg-1750, 'width': 2050, 'height': 250, 'style': 'styleA', 'nDisplay': 3, 'fontSize': 80, 'selectionUpdateFunction': None})
+            directionTypes = {'LONG':  {'text': "LONG"},
+                              'SHORT': {'text': "SHORT"},
+                              'BOTH':  {'text': "BOTH"}}
+            self.GUIOs[_objName].GUIOs["DIRECTIONSELECTIONBOX"].setSelectionList(selectionList = directionTypes, displayTargets = 'all')
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSIMMEDIATETITLETEXT",    textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-2100, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_FULLSTOPLOSSIMMEDIATE'), 'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSIMMEDIATETEXTINPUTBOX", textInputBox_typeA, {'groupOrder': 0, 'xPos': 1400, 'yPos': yPos_beg-2100, 'width': 1550, 'height': 250, 'style': 'styleA', 'text': "",                                                                                                'fontSize': 80, 'name': 'TC_FSLIMMED',      'textUpdateFunction': self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUETEXT']})
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSIMMEDIATEUNITTEXT",     textBox_typeA,      {'groupOrder': 0, 'xPos': 3050, 'yPos': yPos_beg-2100, 'width':  400, 'height': 250, 'style': 'styleA', 'text': "%",                                                                                               'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSCLOSETITLETEXT",        textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-2450, 'width': 1300, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_FULLSTOPLOSSCLOSE'),     'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSCLOSETEXTINPUTBOX",     textInputBox_typeA, {'groupOrder': 0, 'xPos': 1400, 'yPos': yPos_beg-2450, 'width': 1550, 'height': 250, 'style': 'styleA', 'text': "",                                                                                                'fontSize': 80, 'name': 'TC_FSLCLOSE',      'textUpdateFunction': self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUETEXT']})
+            self.GUIOs[_objName].addGUIO("FULLSTOPLOSSCLOSEUNITTEXT",         textBox_typeA,      {'groupOrder': 0, 'xPos': 3050, 'yPos': yPos_beg-2450, 'width':  400, 'height': 250, 'style': 'styleA', 'text': "%",                                                                                               'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("POSTSTOPLOSSREENTRYTITLETEXT",      textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-2800, 'width': 2850, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_POSTSTOPLOSSREENTRY'),   'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("POSTSTOPLOSSREENTRYSWITCH",         switch_typeB,       {'groupOrder': 0, 'xPos': 2950, 'yPos': yPos_beg-2800, 'width':  500, 'height': 250, 'style': 'styleA', 'align': 'horizontal', 'name': 'TC_PSLREENTRY', 'statusUpdateFunction': self.pageObjectFunctions['ONSTATUSUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESWITCH']})
+            #TEFF
+            self.GUIOs[_objName].addGUIO("TEFF_FUNCTIONTYPETITLETEXT",    textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-3150, 'width': 1200, 'height': 250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_FUNCTIONTYPE'), 'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("TEFF_FUNCTIONTYPESELECTIONBOX", selectionBox_typeB, {'groupOrder': 2, 'xPos': 1300, 'yPos': yPos_beg-3150, 'width': 2150, 'height': 250, 'style': 'styleA', 'nDisplay': 10, 'fontSize': 80, 'showIndex': True, 'name': 'TC_TEFF_FunctionType', 'selectionUpdateFunction': self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESELECTIONBOX']})
+            self.GUIOs[_objName].GUIOs["TEFF_FUNCTIONTYPESELECTIONBOX"].setSelectionList(selectionList  = {fType: {'text': fType, 'textAnchor': 'W'} for fType in teffunctions.TEFFUNCTIONS_DESCRIPTORS}, 
+                                                                                         displayTargets = 'all')
+            self.GUIOs[_objName].addGUIO("TEFF_PARAMETERSELECTIONBOX", selectionBox_typeC, {'groupOrder': 2, 'xPos': 0, 'yPos': yPos_beg-6300, 'width': 3450, 'height': 3050, 'style': 'styleA', 'fontSize': 80, 'elementHeight': 250, 'multiSelect': False, 'singularSelect_allowRelease': True, 'name': 'TC_TEFF_Parameter', 'selectionUpdateFunction': self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESELECTIONBOX'],
+                                                                                            'elementWidths': (600, 1600, 1000)})
+            self.GUIOs[_objName].GUIOs["TEFF_PARAMETERSELECTIONBOX"].editColumnTitles(columnTitles = [{'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_PARAMETER_INDEX')},
+                                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_PARAMETER_NAME')},
+                                                                                                      {'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_PARAMETER_VALUE')}])
+            self.GUIOs[_objName].addGUIO("TEFF_PARAMETERTITLETEXT",       textBox_typeA,      {'groupOrder': 0, 'xPos':    0, 'yPos': yPos_beg-6650, 'width':  800, 'height':  250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_PARAMETER'), 'fontSize': 80, 'textInteractable': False})
+            self.GUIOs[_objName].addGUIO("TEFF_PARAMETERNAMEDISPLAYTEXT", textBox_typeA,      {'groupOrder': 0, 'xPos':  900, 'yPos': yPos_beg-6650, 'width': 1150, 'height':  250, 'style': 'styleA', 'text': "-",                                                                                   'fontSize': 80, 'textInteractable': True})
+            self.GUIOs[_objName].addGUIO("TEFF_PARAMETERSETTEXTINPUTBOX", textInputBox_typeA, {'groupOrder': 0, 'xPos': 2150, 'yPos': yPos_beg-6650, 'width':  700, 'height':  250, 'style': 'styleA', 'text': "",                                                                                    'fontSize': 80, 'name': 'TC_TEFF_Parameter', 'textUpdateFunction': self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUETEXT']})
+            self.GUIOs[_objName].GUIOs["TEFF_PARAMETERSETTEXTINPUTBOX"].deactivate()
+            self.GUIOs[_objName].addGUIO("TEFF_PARAMETERSETBUTTON",       button_typeA,       {'groupOrder': 0, 'xPos': 2950, 'yPos': yPos_beg-6650, 'width':  500, 'height':  250, 'style': 'styleA', 'text': self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATION_SET'),       'fontSize': 80, 'name': 'TC_TEFF_SetParameter', 'releaseFunction': self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUEBUTTON']})
+            self.GUIOs[_objName].GUIOs["TEFF_PARAMETERSETBUTTON"].deactivate()
+        self.pageAuxillaryFunctions['SETTRADECONFIGURATIONGUIOS'](self.puVar['tradeConfigurations_default'])
+        #---Trade Configuration Control
+        self.GUIOs["TRADEMANAGER_BLOCKSUBTITLE_TRADECONFIGURATIONCONTROL"] = passiveGraphics_wrapperTypeC(**inst, groupOrder=1, xPos=12300, yPos=1150, width=3600, height=200, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:BLOCKSUBTITLE_TRADECONFIGURATIONCONTROL'), fontSize = 80)
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_SELECTIONBOXTITLETEXT"]          = textBox_typeA(**inst,      groupOrder=1, xPos=12300, yPos=800, width= 800, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONS'),    fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_SELECTIONBOX"]                   = selectionBox_typeB(**inst, groupOrder=2, xPos=13200, yPos=800, width=2000, height= 250, style="styleA", nDisplay = 10, fontSize = 80, expansionDir = 1, showIndex = True, selectionUpdateFunction = self.pageObjectFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODE'])
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONREMOVE"]            = button_typeA(**inst,       groupOrder=1, xPos=15300, yPos=800, width= 600, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATIONCONTROL_REMOVE'),            fontSize=80, releaseFunction   =self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_REMOVECONFIGURATION'])
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODETITLETEXT"]     = textBox_typeA(**inst,      groupOrder=1, xPos=12300, yPos=450, width= 800, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODE'), fontSize=80, textInteractable=False)
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"]  = textInputBox_typeA(**inst, groupOrder=1, xPos=13200, yPos=450, width=2000, height= 250, style="styleA", text="",                                                                                                   fontSize=80, textUpdateFunction=self.pageObjectFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODE'])
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONADD"]               = button_typeA(**inst,       groupOrder=1, xPos=15300, yPos=450, width= 600, height= 250, style="styleA", text=self.visualManager.getTextPack('AUTOTRADE:TRADEMANAGER&TRADECONFIGURATIONCONTROL_ADD'),               fontSize=80, releaseFunction   =self.pageObjectFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_ADDCONFIGURATION'])
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].deactivate()
+        
+        #Message Display Text
+        self.GUIOs["MESSAGEDISPLAYTEXT_DISPLAYTEXT"] = textBox_typeA(**inst, groupOrder=1, xPos=100, yPos=100, width=15800, height= 250, style="styleA", text="-", fontSize=80, textInteractable=True)
+        
+        #Clock
+        self.GUIOs["CLOCK_LOCAL"] = textBox_typeA(**inst, groupOrder=1, xPos= 14000, yPos=8800, width=1950, height=150, style=None, text="", anchor = 'E', fontSize = 80, textInteractable = False)
+        self.GUIOs["CLOCK_UTC"]   = textBox_typeA(**inst, groupOrder=1, xPos= 14000, yPos=8650, width=1950, height=150, style=None, text="", anchor = 'E', fontSize = 80, textInteractable = False)
+
+    elif (self.displaySpaceDefiner['ratio'] == '21:9H'):
+        self.backgroundShape = pyglet.shapes.Rectangle(batch = self.batch, group = self.groups['BACKGROUND'], x = 0, y = 0, width = 21000, height = 9000, color = self.visualManager.getFromColorTable('PAGEBACKGROUND'))
+    elif (self.displaySpaceDefiner['ratio'] == '32:9H'):
+        self.backgroundShape = pyglet.shapes.Rectangle(batch = self.batch, group = self.groups['BACKGROUND'], x = 0, y = 0, width = 32000, height = 9000, color = self.visualManager.getFromColorTable('PAGEBACKGROUND'))
+#SETUP PAGE <MAIN> END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+#SETUP PAGE <LOAD> ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def __pageLoadFunction(self):
+    #FAR Registration
+    #---DATAMANAGER
+    self.ipcA.addFARHandler('onCurrenciesUpdate', self.pageAuxillaryFunctions['_FAR_ONCURRENCIESUPDATE'], executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+    #---TRADEMANAGER
+    self.ipcA.addFARHandler('onAnalyzerCentralUpdate',               self.pageAuxillaryFunctions['_FAR_ONANALYZERCENTRALUPDATE'],       executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+    self.ipcA.addFARHandler('onCurrencyAnalysisConfigurationUpdate', self.pageAuxillaryFunctions['_FAR_ONANALYSISCONFIGURATIONUPDATE'], executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+    self.ipcA.addFARHandler('onCurrencyAnalysisUpdate',              self.pageAuxillaryFunctions['_FAR_ONCURRENCYANALYSISUPDATE'],      executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+    self.ipcA.addFARHandler('onTradeConfigurationUpdate',            self.pageAuxillaryFunctions['_FAR_ONTRADECONFIGURATIONUPDATE'],    executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+
+    #Get data via PRD
+    self.puVar['currencies']             = self.ipcA.getPRD(processName = 'DATAMANAGER',  prdAddress = 'CURRENCIES').copy()
+    self.puVar['analyzerCentral']        = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = 'ANALYZERCENTRAL').copy()
+    self.puVar['analysisConfigurations'] = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = 'CURRENCYANALYSISCONFIGURATIONS').copy()
+    self.puVar['currencyAnalysis']       = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = 'CURRENCYANALYSIS').copy()
+    self.puVar['tradeConfigurations']    = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = 'TRADECONFIGURATIONS').copy()
+
+    #GUIO Update
+    self.pageAuxillaryFunctions['SETCURRENCYLIST']()                             #Market&Currencies List Update
+    self.pageAuxillaryFunctions['UPDATECURRENCYINFO']()                          #Market&Currencies Selected Currency Info Update
+    self.pageAuxillaryFunctions['UPDATEANALYZERCENTRALINFO'](firstUpdate = True) #TradeManager&Analyzers
+    self.pageAuxillaryFunctions['SETANALYSISCONFIGURATIONLIST']()                #Market&Currencies and TradeManager&ConfigurationControl Analysis Configurations List Update
+    self.pageAuxillaryFunctions['SETCURRENCYANALYSISLIST']()                     #TradeManager&CurrencyAnalysisList
+    self.pageAuxillaryFunctions['UPDATECURRENCYANALYSISINFO']()                  #TradeManager&CurrencyAnalysisInformation
+    self.pageAuxillaryFunctions['SETTRADECONFIGURATIONLIST']()                   #TradeManager&TradeConfiguration
+#SETUP PAGE <LOAD> END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+#SETUP PAGE <ESCAPE> --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def __pageEscapeFunction(self):
+    for fID in ('onCurrenciesUpdate',
+                'onAnalyzerCentralUpdate',
+                'onCurrencyAnalysisConfigurationUpdate',
+                'onCurrencyAnalysisUpdate',
+                'onTradeConfigurationUpdate',):
+        self.ipcA.removeFARHandler(functionID   = fID)
+        self.ipcA.addDummyFARHandler(functionID = fID)
+#SETUP PAGE <ESCAPE> END ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+#SETUP PAGE <PROCESS> -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def __pageProcessFunction(self, t_elapsed_ns, onLoad = False):
+    #[1]: Instances
+    puVar = self.puVar
+    guios = self.GUIOs
+    t_current_ns = time.perf_counter_ns()
+
+    #[2]: Clock Update
+    if _CLOCK_UPDATE_INTERVAL_NS <= t_current_ns-puVar['clock_lastUpdated_ns']:
+        t_current_s = time.time()
+        guios["CLOCK_LOCAL"].updateText(text = datetime.fromtimestamp(timestamp = t_current_s).strftime("[LOCAL] %Y/%m/%d %H:%M:%S.%f")[:-5])
+        guios["CLOCK_UTC"].updateText(text   = datetime.fromtimestamp(timestamp = t_current_s, tz=timezone.utc).strftime("[UTC] %Y/%m/%d %H:%M:%S.%f")[:-5])
+        puVar['clock_lastUpdated_ns'] = t_current_ns
+#SETUP PAGE <PROCESS> END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+#OBJECT FUNCTIONS -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def __generateObjectFunctions(self):
+    objFunctions = dict()
+
+    #<Page Navigation>
+    def __pageMove_DASHBOARD(objInstance, **kwargs): 
+        self.sysFunctions['LOADPAGE']['function']('DASHBOARD')
+    objFunctions['PAGEMOVE_DASHBOARD'] = __pageMove_DASHBOARD
+
+    #<Market&Filter>
+    def __onTextUpdate_Market_Filter_SearchText(objInstance, **kwargs):
+        self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_TradingTrue(objInstance, **kwargs):
+        if (self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGFALSE"].getStatus() == True): self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGFALSE"].setStatus(status = False, callStatusUpdateFunction = False)
+        self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_TradingFalse(objInstance, **kwargs):
+        if (self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGTRUE"].getStatus() == True): self.GUIOs["MARKET&FILTER_FILTERSWITCH_TRADINGTRUE"].setStatus(status = False, callStatusUpdateFunction = False)
+        self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_SortByID(objInstance, **kwargs):
+        guios = self.GUIOs
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus():       guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status       = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus():   guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status   = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].getStatus(): guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].setStatus(status = False, callStatusUpdateFunction = False)
+        if not guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].getStatus():       guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].setStatus(status           = True,  callStatusUpdateFunction = False)
+        else: self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_SortBySymbol(objInstance, **kwargs):
+        guios = self.GUIOs
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].getStatus():           guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].setStatus(status           = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus():   guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status   = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].getStatus(): guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].setStatus(status = False, callStatusUpdateFunction = False)
+        if not guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus():   guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status       = True,  callStatusUpdateFunction = False)
+        else: self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_SortByFirstKline(objInstance, **kwargs):
+        guios = self.GUIOs
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus():         guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status       = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].getStatus():             guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].setStatus(status           = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].getStatus():   guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].setStatus(status = False, callStatusUpdateFunction = False)
+        if not guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus(): guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status   = True,  callStatusUpdateFunction = False)
+        else: self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    def __onSwitchStatusUpdate_Market_Filter_SortByContractType(objInstance, **kwargs):
+        guios = self.GUIOs
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus():           guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status       = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].getStatus():               guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].setStatus(status           = False, callStatusUpdateFunction = False)
+        if guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus():       guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status   = False, callStatusUpdateFunction = False)
+        if not guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].getStatus(): guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].setStatus(status = True,  callStatusUpdateFunction = False)
+        else: self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    objFunctions['ONTEXTUPDATE_MARKET&FILTER_SEARCHTEXT']                 = __onTextUpdate_Market_Filter_SearchText
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_TRADINGTRUE']        = __onSwitchStatusUpdate_Market_Filter_TradingTrue
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_TRADINGFALSE']       = __onSwitchStatusUpdate_Market_Filter_TradingFalse
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYID']           = __onSwitchStatusUpdate_Market_Filter_SortByID
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYSYMBOL']       = __onSwitchStatusUpdate_Market_Filter_SortBySymbol
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYFIRSTKLINE']   = __onSwitchStatusUpdate_Market_Filter_SortByFirstKline
+    objFunctions['ONSWITCHSTATUSUPDATE_MARKET&FILTER_SORTBYCONTRACTTYPE'] = __onSwitchStatusUpdate_Market_Filter_SortByContractType
+
+    #<Market&Currencies>
+    def __onSelectionUpdate_Market_Filter_CurrencySelection(objInstance, **kwargs):
+        try:    selectedCurrency_symbol = objInstance.getSelected()[0]
+        except: selectedCurrency_symbol = None
+        self.puVar['currency_selected'] = selectedCurrency_symbol
+        self.pageAuxillaryFunctions['UPDATECURRENCYINFO']()
+        self.pageAuxillaryFunctions['CHECKIFCANADDCURRENCYANALYSIS']()
+    objFunctions['ONSELECTIONUPDATE_MARKET&FILTER_CURRENCYSELECTION'] = __onSelectionUpdate_Market_Filter_CurrencySelection
+
+    #<Market&ToAnalysisList>
+    def __onTextUpdate_Market_ToAnalysisList_AnalysisCode(objInstance, **kwargs):
+        self.pageAuxillaryFunctions['CHECKIFCANADDCURRENCYANALYSIS']()
+    def __onSelectionUpdate_Market_ToAnalysisList_ConfigurationSelection(objInstance, **kwargs):
+        self.puVar['toAnalysisList_analysisConfiguration_selected'] = self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCONFIGSELECTIONBOX"].getSelected()
+        self.pageAuxillaryFunctions['CHECKIFCANADDCURRENCYANALYSIS']()
+    def __onButtonRelease_Market_ToAnalysisList_AddAnalysis(objInstance, **kwargs):
+        #[1]: Parameters
+        symbol  = self.puVar['currency_selected']
+        caCode  = self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCODETEXTINPUTBOX"].getText()
+        if caCode == "": caCode = None
+        cacCode = self.puVar['toAnalysisList_analysisConfiguration_selected']
+
+        #[2]: Requests Dispatch
+        self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
+                          functionID     = 'addCurrencyAnalysis', 
+                          functionParams = {'currencySymbol':                    symbol, 
+                                            'currencyAnalysisCode':              caCode, 
+                                            'currencyAnalysisConfigurationCode': cacCode}, 
+                          farrHandler    = self.pageAuxillaryFunctions['_FARR_ONCURRENCYANALYSISCONTROLREQUESTRESPONSE'])
+        
+        #[3]: Button Deactivation
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISLISTADD"].deactivate()
+        self.puVar['toAnalysisList_waitingResponse'] = True
+    objFunctions['ONTEXTUPDATE_MARKET&TOANALYSISLIST_ANALYSISCODE']                = __onTextUpdate_Market_ToAnalysisList_AnalysisCode
+    objFunctions['ONSELECTIONUPDATE_MARKET&TOANALYSISLIST_CONFIGURATIONSELECTION'] = __onSelectionUpdate_Market_ToAnalysisList_ConfigurationSelection
+    objFunctions['ONBUTTONRELEASE_MARKET&TOANALYSISLIST_ADDANALYSIS']              = __onButtonRelease_Market_ToAnalysisList_AddAnalysis
+
+    #<TradeManager&Analyzers>
+    def __onSelectionUpdate_TradeManager_Analyzers_OnAnalyzerSelection(objInstance, **kwargs):
+        self.puVar['analyzerCentral_selectedAnalyzer'] = self.GUIOs["TRADEMANAGER&ANALYZERS_ANALYZERSELECTIONBOX"].getSelected()
+        self.pageAuxillaryFunctions['UPDATEANALYZERCENTRALINFO'](firstUpdate = False)
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&ANALYZERS_ANALYZER'] = __onSelectionUpdate_TradeManager_Analyzers_OnAnalyzerSelection
+
+    #<TradeManager&ConfigurationControl>
+    def __onSelectionUpdate_TradeManager_ConfigurationControl_ConfigurationCode(objInstance, **kwargs):
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+
+        #[2]: Configuration Code & GUIOs Update
+        cacCode = guios["TRADEMANAGER&CONFIGURATIONCONTROL_SELECTIONBOX"].getSelected()
+        guios["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].updateText(text = cacCode)
+        guios["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONADD"].deactivate()
+        guios["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].activate()
+        puVar['configurationControl_analysisConfiguration_selected'] = cacCode
+
+        #[3]: Configuration
+        cacs         = puVar['analysisConfigurations'][cacCode]
+        cacs_current = puVar['analysisConfigurations_current']
+        for iID, cac_iID in cacs.items():
+            cacs_current[iID] = cac_iID.copy()
+        iID_current = puVar['analysisConfigurations_current_intervalID']
+        pafs['SETANALYSISCONFIGURATIONGUIOS'](configuration = cacs_current[iID_current])
+    def __onTextUpdate_TradeManager_ConfigurationControl_ConfigurationCode(objInstance, **kwargs):
+        analysisConfigurationCode_entered = self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].getText()
+        if (analysisConfigurationCode_entered == self.puVar['configurationControl_analysisConfiguration_selected']): self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONADD"].deactivate()
+        else:                                                                                                        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONADD"].activate()
+    def __onButtonRelease_TradeManager_ConfigurationControl_AddConfiguration(objInstance, **kwargs):
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+        func_sendFAR = self.ipcA.sendFAR
+
+        #[2]: Format Configuration
+        cacCode = guios["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].getText()
+        if cacCode == "":
+            cacCode = None
+        iID_current    = puVar['analysisConfigurations_current_intervalID']
+        cac_currentIID = pafs['FORMATANALYSISCONFIGURATIONFROMGUIOS']()
+        if cac_currentIID is None:
+            msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+            msg          = f"[{msg_time_str}] <LOCAL> - Unable To Format The Currency Analysis Configuration. Check The Configuration Values."
+            guios["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = msg, textStyle = 'RED_LIGHT')
+            return
+        puVar['analysisConfigurations_current'][iID_current] = cac_currentIID
+
+        #[3]: Configuration Add Request Dispatch
+        cac_all = {iID: cac_iID for iID, cac_iID in puVar['analysisConfigurations_current'].items()}
+        func_sendFAR(targetProcess  = 'TRADEMANAGER', 
+                     functionID     = 'addCurrencyAnalysisConfiguration', 
+                     functionParams = {'currencyAnalysisConfigurationCode': cacCode, 
+                                       'currencyAnalysisConfiguration':     cac_all}, 
+                     farrHandler    = pafs['_FARR_ONANALYSISCONFIGURATIONCONTROLREQUESTRESPONSE'])
+    def __onButtonRelease_TradeManager_ConfigurationControl_RemoveConfiguration(objInstance, **kwargs):
+        configurationCode = self.puVar['configurationControl_analysisConfiguration_selected']
+        if (configurationCode != None): self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'removeCurrencyAnalysisConfiguration', functionParams = {'currencyAnalysisConfigurationCode': configurationCode}, farrHandler = self.pageAuxillaryFunctions['_FARR_ONANALYSISCONFIGURATIONCONTROLREQUESTRESPONSE'])
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODE'] = __onSelectionUpdate_TradeManager_ConfigurationControl_ConfigurationCode
+    objFunctions['ONTEXTUPDATE_TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONCODE']      = __onTextUpdate_TradeManager_ConfigurationControl_ConfigurationCode
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATIONCONTROL_ADDCONFIGURATION']    = __onButtonRelease_TradeManager_ConfigurationControl_AddConfiguration
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATIONCONTROL_REMOVECONFIGURATION'] = __onButtonRelease_TradeManager_ConfigurationControl_RemoveConfiguration
+
+    #<TradeManager&Configuration>
+    def __onSelectionUpdate_TradeManager_Configuration_IntervalSelectionBox(objInstance, **kwargs):
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+
+        #[2]: Interval ID
+        iID_prev = puVar['analysisConfigurations_current_intervalID']
+        iID_new  = guios["TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX"].getSelected()
+
+        #[3]: Previous Interval Configuration Record
+        cac_prevIID = pafs['FORMATANALYSISCONFIGURATIONFROMGUIOS']()
+        if cac_prevIID is None:
+            msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+            msg          = f"[{msg_time_str}] <LOCAL> - Unable To Format The Currency Analysis Configuration. Check The Configuration Values."
+            guios["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = msg, textStyle = 'RED_LIGHT')
+            guios["TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX"].setSelected(itemKey = iID_prev, callSelectionUpdateFunction = False)
+        else:
+            puVar['analysisConfigurations_current'][iID_prev]  = cac_prevIID
+            puVar['analysisConfigurations_current_intervalID'] = iID_new
+            pafs['SETANALYSISCONFIGURATIONGUIOS'](configuration = puVar['analysisConfigurations_current'][iID_new])
+    def __onButtonRelease_TradeManager_Configuration_MoveToSubPage(objInstance, **kwargs):
+        pageNameTo = objInstance.name.split("_")[1]
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{:s}".format(self.puVar['currentAnalysisConfigurationPageName'])].hide()
+        self.GUIOs["TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{:s}".format(pageNameTo)].show()
+        self.puVar['currentAnalysisConfigurationPageName'] = pageNameTo
+    def __onSettingsContentUpdate_TradeManager_Configuration(objInstance, **kwargs):
+        object_name_split = objInstance.name.split("_")
+        aType             = object_name_split[0]
+        oCode             = object_name_split[1]
+        analyzers.ANALYSES[aType]['FN_PG_AUTOTRADE_OSCU'](subpage     = self.GUIOs[f"TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{aType}"], 
+                                                          object_code = oCode)
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&CONFIGURATION_INTERVALSELECTIONBOX'] = __onSelectionUpdate_TradeManager_Configuration_IntervalSelectionBox
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&CONFIGURATION_MOVETOSUBPAGE']          = __onButtonRelease_TradeManager_Configuration_MoveToSubPage
+    objFunctions['ONSETTINGSCONTENTUPDATE_TRADEMANAGER&CONFIGURATION']                = __onSettingsContentUpdate_TradeManager_Configuration
+
+    #<TradeManager&CurrencyAnalysisFilter>
+    def __onTextUpdate_TradeManager_CurrencyAnalysisFilter_SearchText(objInstance, **kwargs):
+        self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByID(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus() == False):            self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = True,  callStatusUpdateFunction = False)
+        else:                                                                                                         self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByAnalyzer(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus() == False):      self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = True,  callStatusUpdateFunction = False)
+        else:                                                                                                         self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByAnalysisCode(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus() == False):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = True,  callStatusUpdateFunction = False)
+        else:                                                                                                         self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortBySymbol(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus() == False):        self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = True,  callStatusUpdateFunction = False)
+        else:                                                                                                         self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByConfiguration(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True):  self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == False): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = True,  callStatusUpdateFunction = False)
+        else:                                                                                                         self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByFirstKline(objInstance, **kwargs):
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].setStatus(status            = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].setStatus(status      = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].setStatus(status  = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].setStatus(status        = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True): self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].setStatus(status = False, callStatusUpdateFunction = False)
+        if (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus() == False):   self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].setStatus(status    = True,  callStatusUpdateFunction = False)
+        else:                                                                                                        self.pageAuxillaryFunctions['ONCURRENCYANALYSISFILTERUPDATE']()
+    objFunctions['ONTEXTUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCHTEXT']                  = __onTextUpdate_TradeManager_CurrencyAnalysisFilter_SearchText
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYID']            = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByID
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYANALYZER']      = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByAnalyzer
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYANALYSISCODE']  = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByAnalysisCode
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYSYMBOL']        = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortBySymbol
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYCONFIGURATION'] = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByConfiguration
+    objFunctions['ONSWITCHSTATUSUPDATE_TRADEMANAGER&CURRENCYANALYSISFILTER_SORTBYFIRSTKLINE']    = __onSwitchStatusUpdate_TradeManager_CurrencyAnalysisFilter_SortByFirstKline
+
+    #<TradeManager&CurrencyAnalysis>
+    def __onSelectionUpdate_TradeManager_AnalysisList_AnalysisSelection(objInstance, **kwargs):
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+        caCode_sels = objInstance.getSelected()
+        caCode_sel  = caCode_sels[0] if caCode_sels else None
+        ca          = None if caCode_sel is None else puVar['currencyAnalysis'][caCode_sel]
+
+        #[2]: Selected Update
+        puVar['currencyAnalysis_selected'] = caCode_sel
+
+        #[3]: Currency Analysis Information Update
+        pafs['UPDATECURRENCYANALYSISINFO']()
+
+        #[4]: Control Buttons
+        if caCode_sel is None:
+            guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].deactivate()
+            guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+            guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"].deactivate()
+        else:
+            ca_status = ca['status']
+            if ca_status == 'ANALYZING': guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].activate()
+            else:                        guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].deactivate()
+            if ca_status in ('CURRENCYNOTFOUND', 'CONFIGNOTFOUND', 'WAITINGTRADING'): guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+            else:                                                                     guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].activate()
+            guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"].activate()
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&ANALYSISLIST_ANALYSISSELECTION'] = __onSelectionUpdate_TradeManager_AnalysisList_AnalysisSelection
+
+    #<TradeManager&CurrencyAnalysisInformation>
+    def __onButtonRelease_TradeManager_AnalysisInformation_ViewCurrencyAnalysisChart(objInstance, **kwargs):
+        puVar_currencyAnalysis = self.sysFunctions['GETPAGEPUVAR']['function']('CURRENCYANALYSIS')
+        puVar_currencyAnalysis['currencyAnalysis_toLoad'] = self.puVar['currencyAnalysis_selected']
+        self.sysFunctions['LOADPAGE']['function']('CURRENCYANALYSIS')
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&ANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART'] = __onButtonRelease_TradeManager_AnalysisInformation_ViewCurrencyAnalysisChart
+
+    #<TradeManager&CurrencyAnalysisControl>
+    def __onButtonRelease_TradeManager_CurrencyAnalysisControl_RestartAnalysis(objInstance, **kwargs):
+        #[1]: Selected Currency Analysis
+        aCode_sel = self.puVar['currencyAnalysis_selected']
+        if aCode_sel is None:
+            return
+        
+        #[2]: Restart Request Dispatch
+        self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
+                          functionID     = 'restartCurrencyAnalysis', 
+                          functionParams = {'currencyAnalysisCode': aCode_sel}, 
+                          farrHandler    = self.pageAuxillaryFunctions['_FARR_ONCURRENCYANALYSISCONTROLREQUESTRESPONSE'])
+        
+        #[3]: Button Deactivation
+        objInstance.deactivate()
+    def __onButtonRelease_TradeManager_CurrencyAnalysisControl_RemoveAnalysis(objInstance, **kwargs):
+        #[1]: Selected Currency Analysis
+        aCode_sel = self.puVar['currencyAnalysis_selected']
+        if aCode_sel is None:
+            return
+        
+        #[2]: Restart Request Dispatch
+        self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
+                          functionID     = 'removeCurrencyAnalysis', 
+                          functionParams = {'currencyAnalysisCode': aCode_sel}, 
+                          farrHandler    = self.pageAuxillaryFunctions['_FARR_ONCURRENCYANALYSISCONTROLREQUESTRESPONSE'])
+        
+        #[3]: Button Deactivation
+        objInstance.deactivate() 
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS'] = __onButtonRelease_TradeManager_CurrencyAnalysisControl_RestartAnalysis
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS']  = __onButtonRelease_TradeManager_CurrencyAnalysisControl_RemoveAnalysis
+
+    #<TradeManager&TradeConfiguration>
+    def __onValueUpdate_TradeManager_TradeConfiguration_ConfigValueSlider(objInstance, **kwargs):
+        objName = objInstance.name
+        if (objName == 'TC_Leverage'):
+            sliderValue = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs["LEVERAGESLIDER"].getSliderValue()
+            configValue = round(sliderValue/100*(20-1)+1)
+            self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs["LEVERAGEDISPLAYTEXT"].updateText(text = "X {:d}".format(configValue))
+    def __onSelectionUpdate_TradeManager_TradeConfiguration_ConfigValueSelectionBox(objInstance, **kwargs):
+        #[1]: Instances
+        objName = objInstance.name
+        puVar    = self.puVar
+        sp_guios = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+
+        #[2]: Object-Specific Handling
+        #---[2-1]: Order Type Updated
+        if objName == 'TC_ORDERTYPE':
+            #[2-1-1]: Selected Order Type
+            oType = sp_guios["ORDERTYPESELECTIONBOX"].getSelected()
+
+            #[2-1-2]: Order Offset GUIO Update
+            if oType in ('LIMIT', 'ADAPTIVE'):
+                sp_guios["ORDEROFFSETTEXTINPUTBOX"].updateText(text = "0.05")
+                sp_guios["ORDEROFFSETTEXTINPUTBOX"].activate()
+            elif oType == 'MARKET':
+                sp_guios["ORDEROFFSETTEXTINPUTBOX"].updateText(text = "")
+                sp_guios["ORDEROFFSETTEXTINPUTBOX"].deactivate()
+
+            #[2-1-3]: Check If Can Add Configuration
+            self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+
+        #---[2-2]: Function Type Updated
+        elif objName == 'TC_TEFF_FunctionType':
+            #[2-2-1]: Selected Function Type
+            fType = sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].getSelected()
+
+            #[2-2-2]: Function Parameters
+            puVar['tradeConfiguration_current_TEFF_Parameters'] = []
+            fParams_selBox = dict()
+            if fType is not None:
+                fnDesc  = teffunctions.TEFFUNCTIONS_DESCRIPTORS[fType]
+                nParams = len(fnDesc)
+                for pIdx, pDesc in enumerate(fnDesc):
+                    fParams_selBox[pIdx] = [{'text': f"{(pIdx+1):d} / {nParams:d}"},
+                                            {'text': f"{pDesc['name']:s}"},
+                                            {'text': pDesc['val_to_str'](x = pDesc['defaultValue'])}]
+                    puVar['tradeConfiguration_current_TEFF_Parameters'].append(pDesc['defaultValue'])
+            sp_guios["TEFF_PARAMETERSELECTIONBOX"].setSelectionList(selectionList = fParams_selBox, keepSelected = False, displayTargets = 'all', callSelectionUpdateFunction = False)
+            sp_guios["TEFF_PARAMETERNAMEDISPLAYTEXT"].updateText(text = "-")
+            sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].updateText(text = "")
+            sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].deactivate()
+            sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+
+        #---[2-3]: New Parameter Selected
+        elif objName == 'TC_TEFF_Parameter':
+            #[2-3-1]: Selected Function Type & Parameter
+            fType = sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].getSelected()
+            try:    pIdx = sp_guios["TEFF_PARAMETERSELECTIONBOX"].getSelected()[0]
+            except: pIdx = None
+
+            #[2-3-2]: GUIOs Update
+            if pIdx is None:
+                sp_guios["TEFF_PARAMETERNAMEDISPLAYTEXT"].updateText(text = "-")
+                sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].updateText(text = "")
+                sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].deactivate()
+                sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+            else:
+                fnDesc = teffunctions.TEFFUNCTIONS_DESCRIPTORS[fType]
+                pDesc  = fnDesc[pIdx]
+                sp_guios["TEFF_PARAMETERNAMEDISPLAYTEXT"].updateText(text = f"{pDesc['name']}")
+                sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].updateText(text = pDesc['val_to_str'](x = puVar['tradeConfiguration_current_TEFF_Parameters'][pIdx]))
+                sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].activate()
+                sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+    def __onButtonRelease_TradeManager_TradeConfiguration_ConfigValueButton(objInstance, **kwargs):
+        #[1]: Instances
+        objName = objInstance.name
+        puVar    = self.puVar
+        sp_guios = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+
+        #[2]: Parameter Set Button
+        if objName == 'TC_TEFF_SetParameter':
+            #[2-1]: Descriptors
+            fType  = sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].getSelected()
+            pIdx   = sp_guios["TEFF_PARAMETERSELECTIONBOX"].getSelected()[0]
+            fnDesc = teffunctions.TEFFUNCTIONS_DESCRIPTORS[fType]
+            pDesc  = fnDesc[pIdx]
+            #[2-2]: Parameter Value
+            pVal_formatted = pDesc['str_to_val'](x = sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].getText())
+            pVal_str       = pDesc['val_to_str'](x = pVal_formatted)
+            #[2-3]: Selection Box
+            sp_guios["TEFF_PARAMETERSELECTIONBOX"].editSelectionListItem(itemKey     = pIdx, 
+                                                                         item        = {'text': pVal_str}, 
+                                                                         columnIndex = 2)
+            #[2-4]: Text Input Box
+            sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].updateText(text = pVal_str)
+            #[2-5]: Set Button
+            sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+            #[2-6]: Local Copy
+            puVar['tradeConfiguration_current_TEFF_Parameters'][pIdx] = pVal_formatted
+    def __onTextUpdate_TradeManager_TradeConfiguration_ConfigValueText(objInstance, **kwargs):
+        objName = objInstance.name
+        if   (objName == 'TC_ORDEROFFSET'):    self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+        elif (objName == 'TC_FSLIMMED'):       self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+        elif (objName == 'TC_FSLCLOSE'):       self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+        elif (objName == 'TC_TEFF_Parameter'): self.pageAuxillaryFunctions['CHECKIFCANSETTEFFUNCTIONPARAMETER']()
+    def __onStatusUpdate_TradeManager_TradeConfiguration_ConfigValueSwitch(objInstance, **kwargs):
+        objName = objInstance.name
+        if (objName == 'TC_PSLREENTRY'): self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+    objFunctions['ONVALUEUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESLIDER']           = __onValueUpdate_TradeManager_TradeConfiguration_ConfigValueSlider
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESELECTIONBOX'] = __onSelectionUpdate_TradeManager_TradeConfiguration_ConfigValueSelectionBox
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUEBUTTON']         = __onButtonRelease_TradeManager_TradeConfiguration_ConfigValueButton
+    objFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUETEXT']              = __onTextUpdate_TradeManager_TradeConfiguration_ConfigValueText
+    objFunctions['ONSTATUSUPDATE_TRADEMANAGER&TRADECONFIGURATION_CONFIGVALUESWITCH']          = __onStatusUpdate_TradeManager_TradeConfiguration_ConfigValueSwitch
+
+    #<TradeManager&TradeConfigurationControl>
+    def __onSelectionUpdate_TradeManager_TradeConfigurationControl_ConfigurationCode(objInstance, **kwargs):
+        try:    tradeConfiguration_selected = objInstance.getSelected()
+        except: tradeConfiguration_selected = None
+        self.puVar['tradeConfiguration_selected'] = tradeConfiguration_selected
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].updateText(text = self.puVar['tradeConfiguration_selected'])
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONADD"].deactivate()
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].activate()
+        tradeConfiguration = self.puVar['tradeConfigurations'][tradeConfiguration_selected]
+        self.pageAuxillaryFunctions['SETTRADECONFIGURATIONGUIOS'](tradeConfiguration)
+    def __onTextUpdate_TradeManager_TradeConfigurationControl_ConfigurationCode(objInstance, **kwargs):
+        self.pageAuxillaryFunctions['CHECKIFCANADDTRADECONFIGURATION']()
+    def __onButtonRelease_TradeManager_TradeConfigurationControl_AddConfiguration(objInstance, **kwargs):
+        #[1]: Instances
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+        func_sendFAR = self.ipcA.sendFAR
+
+        #[2]: Format Configuration
+        tcCode = guios["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].getText()
+        if tcCode == "": 
+            tcCode = None
+        tc = pafs['FORMATTRADECONFIGURATIONFROMGUIOS']()
+        if tc is None:
+            msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+            msg          = f"[{msg_time_str}] <LOCAL> - Unable To Format The Trade Configuration. Check The Configuration Values."
+            guios["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = msg, textStyle = 'RED_LIGHT')
+            return
+        
+        #[3]: Request Dispatch
+        func_sendFAR(targetProcess  = 'TRADEMANAGER', 
+                     functionID     = 'addTradeConfiguration', 
+                     functionParams = {'tradeConfigurationCode': tcCode, 
+                                       'tradeConfiguration':     tc}, 
+                     farrHandler    = pafs['_FARR_ONTRADECONFIGURATIONCONTROLREQUESTRESPONSE'])
+    def __onButtonRelease_TradeManager_TradeConfigurationControl_RemoveConfiguration(objInstance, **kwargs):
+        tradeConfigurationCode = self.puVar['tradeConfiguration_selected']
+        if (tradeConfigurationCode != None): self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'removeTradeConfiguration', functionParams = {'tradeConfigurationCode': tradeConfigurationCode}, farrHandler = self.pageAuxillaryFunctions['_FARR_ONTRADECONFIGURATIONCONTROLREQUESTRESPONSE'])
+    objFunctions['ONSELECTIONUPDATE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODE'] = __onSelectionUpdate_TradeManager_TradeConfigurationControl_ConfigurationCode
+    objFunctions['ONTEXTUPDATE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODE']      = __onTextUpdate_TradeManager_TradeConfigurationControl_ConfigurationCode
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_ADDCONFIGURATION']    = __onButtonRelease_TradeManager_TradeConfigurationControl_AddConfiguration
+    objFunctions['ONBUTTONRELEASE_TRADEMANAGER&TRADECONFIGURATIONCONTROL_REMOVECONFIGURATION'] = __onButtonRelease_TradeManager_TradeConfigurationControl_RemoveConfiguration
+
+    #Return the generated functions
+    return objFunctions
+#OBJECT FUNCTIONS END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+
+
+
+
+#AUXILALRY FUNCTIONS --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def __generateAuxillaryFunctions(self):
+    auxFunctions = dict()
+    
+    #<_PAGELOAD>
+    def __far_onCurrenciesUpdate(requester, updatedContents):
+        #[1]: Source Check
+        if requester != 'DATAMANAGER':
+            return
+        
+        #[2]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        pafs  = self.pageAuxillaryFunctions
+        currencies = puVar['currencies']
+        dt_fts      = datetime.fromtimestamp
+        vm_gtp      = self.visualManager.getTextPack
+        func_getPRD = self.ipcA.getPRD
+
+        #[3]: Updates Read
+        resetList         = False
+        reapplyListFilter = False
+        for uContent in updatedContents:
+            #[3-1]: Instances
+            symbol    = uContent['symbol']
+            contentID = uContent['id']
+
+            #[3-2]: New Currency
+            if contentID == '_ADDED':
+                currencies[symbol] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol))
+                resetList = True
+
+            #[3-3]: Existing Currency Updated
+            else:
+                #[3-3-1]: Instances
+                currency = currencies[symbol]
+
+                #[3-3-2]: Updated Contents Check
+                updated = set()
+                #---[3-3-2-1]: Currency Server Information Updated
+                if contentID[0] == 'info_server': 
+                    try:    contentID_1 = contentID[1]
+                    except: contentID_1 = None
+                    if contentID_1 is None: 
+                        currency['info_server'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'info_server'))
+                        updated.add('status')
+                    else:
+                        if contentID_1 == 'status': 
+                            currency['info_server']['status'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'info_server', 'status'))
+                            updated.add('status')
+
+                #---[3-3-2-2]: KlineFirstOpenTS Updated
+                elif contentID[0] == 'kline_firstOpenTS':
+                    currency['kline_firstOpenTS'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'kline_firstOpenTS'))
+                    updated.add('kline_firstOpenTS')
+
+                #---[3-3-2-3]: Kline Available Ranges Updated
+                elif contentID[0] == 'klines_availableRanges':
+                    currency['klines_availableRanges'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'klines_availableRanges'))
+                    updated.add('klines_availableRanges')
+
+                #---[3-3-2-3]: Depth AvailableRanges Updated
+                elif contentID[0] == 'depths_availableRanges':
+                    currency['depths_availableRanges'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'depths_availableRanges'))
+                    updated.add('depths_availableRanges')
+
+                #---[3-3-2-3]: AggTrade Available Ranges Updated
+                elif contentID[0] == 'aggTrades_availableRanges':
+                    currency['aggTrades_availableRanges'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'aggTrades_availableRanges'))
+                    updated.add('aggTrades_availableRanges')
+
+                #---[3-3-2-3]: Metric Available Ranges Updated
+                elif contentID[0] == 'metrics_availableRanges':
+                    currency['metrics_availableRanges'] = func_getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol, 'metrics_availableRanges'))
+                    updated.add('metrics_availableRanges')
+
+                #[3-3-3]: Update Handlers
+                #---[3-3-3-1]: Status
+                if 'status' in updated:
+                    if currency['info_server'] is None: 
+                        status_str       = "-"
+                        status_str_color = 'BLUE_DARK'
+                    else:
+                        status = currency['info_server']['status']
+                        if   status == 'TRADING':  status_str = vm_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_TRADING');  status_str_color = 'GREEN_LIGHT'
+                        elif status == 'SETTLING': status_str = vm_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_SETTLING'); status_str_color = 'RED_LIGHT'
+                        elif status == 'REMOVED':  status_str = vm_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_REMOVED');  status_str_color = 'RED_DARK'
+                        else:                      status_str = status;                                                status_str_color = 'ORANGE_LIGHT'
+                    nsbi = {'text': status_str, 'textStyles': [('all', status_str_color),], 'textAnchor': 'CENTER'}
+                    guios["MARKET&CURRENCIES_SELECTIONBOX"].editSelectionListItem(itemKey = symbol, item = nsbi, columnIndex = 2)
+                    reapplyListFilter = True
+
+                #---[3-3-3-2]: First Kline
+                if 'kline_firstOpenTS' in updated:
+                    firstOpenTS = currency['kline_firstOpenTS']
+                    if firstOpenTS is None: firstKline_str = "-"
+                    else:                   firstKline_str = dt_fts(firstOpenTS, tz=timezone.utc).strftime("%Y/%m/%d %H:%M")
+                    nsbi = {'text': firstKline_str, 'textStyles': [('all', 'DEFAULT'),], 'textAnchor': 'CENTER'}
+                    guios["MARKET&CURRENCIES_SELECTIONBOX"].editSelectionListItem(itemKey = symbol, item = nsbi, columnIndex = 3)
+                    reapplyListFilter = True
+
+                #---[3-3-3-3]: Data Ranges
+                if symbol == puVar['currency_selected']:
+                    for key1, key2 in (('klines',    'KLINE'), 
+                                       ('depths',    'DEPTH'), 
+                                       ('aggTrades', 'AGGTRADE'), 
+                                       ('metrics',   'METRIC')):
+                        key = f'{key1}_availableRanges'
+                        if key not in updated:
+                            continue
+                        drs = currency[key]
+                        if drs: 
+                            nDRs = len(drs)
+                            if nDRs == 1: 
+                                dr = drs[0]
+                                dr_beg_str = dt_fts(dr[0], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                                dr_end_str = dt_fts(dr[1], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                                drs_str = f"{dr_beg_str} ~ {dr_end_str}"
+                            else:
+                                drs_str = ""
+                                for dr in drs: 
+                                    dr_beg_str = dt_fts(dr[0], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                                    dr_end_str = dt_fts(dr[1], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                                    drs_str += f"({dr_beg_str} ~ {dr_end_str})"
+                        else:
+                            drs_str = "-"
+                        guios[f"MARKET&INFORMATION_{key2}DATARANGEDISPLAYTEXT"].updateText(text = drs_str)
+        
+        #[4]: List Update & Filter Apply
+        if   resetList :        pafs['SETCURRENCYLIST']()
+        elif reapplyListFilter: pafs['ONCURRENCYFILTERUPDATE']()
+    def __far_onAnalyzerCentralUpdate(requester, updatedContents):
+        #[1]: Source Check
+        if requester != 'TRADEMANAGER':
+            return
+        
+        #[2]: Instances
+        aCentral    = self.puVar['analyzerCentral']
+        func_getPRD = self.ipcA.getPRD
+        
+        #[3]: Updates Read
+        for uContent in updatedContents:
+            #[3-1]: Number Of Currency Analysis
+            if uContent[0] == 'averageAnalysisGenerationTime_ns':
+                updatedAnalyzer = uContent[1]
+                avgAGenTime_ns  = func_getPRD(processName = 'TRADEMANAGER', prdAddress = ('ANALYZERCENTRAL', 'averageAnalysisGenerationTime_ns', updatedAnalyzer))
+                aCentral['averageAnalysisGenerationTime_ns'][updatedAnalyzer] = avgAGenTime_ns
+            #[3-2]: Average Analysis Generation Time
+            elif uContent[0] == 'nCurrencyAnalysis':
+                updatedAnalyzer = uContent[1]
+                nCAs            = func_getPRD(processName = 'TRADEMANAGER', prdAddress = ('ANALYZERCENTRAL', 'nCurrencyAnalysis', updatedAnalyzer))
+                aCentral['nCurrencyAnalysis'][updatedAnalyzer] = nCAs
+
+        #[4]: GUIOs Update
+        self.pageAuxillaryFunctions['UPDATEANALYZERCENTRALINFO'](firstUpdate = False)
+    def __far_onAnalysisConfigurationUpdate(requester, updateType, currencyAnalysisConfigurationCode):
+        if (requester == 'TRADEMANAGER'):
+            if (updateType == 'EDITED'):
+                self.puVar['analysisConfigurations'][currencyAnalysisConfigurationCode] = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = ('CURRENCYANALYSISCONFIGURATIONS', currencyAnalysisConfigurationCode))
+                if (self.puVar['analysisConfiguration_selected'] == currencyAnalysisConfigurationCode): self.pageAuxillaryFunctions['SETANALYSISCONFIGURATIONGUIOS'](configuration = self.puVar['analysisConfigurations'][currencyAnalysisConfigurationCode])
+            elif (updateType == 'ADDED'):
+                self.puVar['analysisConfigurations'][currencyAnalysisConfigurationCode] = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = ('CURRENCYANALYSISCONFIGURATIONS', currencyAnalysisConfigurationCode))
+                self.pageAuxillaryFunctions['SETANALYSISCONFIGURATIONLIST']()
+            elif (updateType == 'REMOVED'):
+                del self.puVar['analysisConfigurations'][currencyAnalysisConfigurationCode]
+                self.pageAuxillaryFunctions['SETANALYSISCONFIGURATIONLIST']()
+                if (currencyAnalysisConfigurationCode == self.puVar['toAnalysisList_analysisConfiguration_selected']): 
+                    self.puVar['toAnalysisList_analysisConfiguration_selected'] = None
+                    self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISLISTADD"].deactivate()
+                if (currencyAnalysisConfigurationCode == self.puVar['configurationControl_analysisConfiguration_selected']): 
+                    self.puVar['configurationControl_analysisConfiguration_selected'] = None
+                    self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].deactivate()
+                    self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_CONFIGURATIONADD"].activate()
+    def __far_onCurrencyAnalysisUpdate(requester, updateType, currencyAnalysisCode):
+        #[1]: Source Check
+        if requester != 'TRADEMANAGER':
+            return
+        
+        #[2]: Instances
+        puVar  = self.puVar
+        guios  = self.GUIOs
+        vm_gtp = self.visualManager.getTextPack
+        pafs   = self.pageAuxillaryFunctions
+        func_getPRD = self.ipcA.getPRD
+        caCode = currencyAnalysisCode
+        ca     = puVar['currencyAnalysis']
+
+        #[3]: Update Response
+        #---[3-1]: Status Updated
+        if updateType == 'UPDATE_STATUS':
+            status = func_getPRD(processName = 'TRADEMANAGER', prdAddress = ('CURRENCYANALYSIS', caCode, 'status'))
+            ca[caCode]['status'] = status
+            status_str = vm_gtp(f'AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_STATUS_{status}')
+            if   status == 'CURRENCYNOTFOUND':     status_col = 'RED'
+            elif status == 'CONFIGNOTFOUND':       status_col = 'RED_LIGHT'
+            elif status == 'WAITINGTRADING':       status_col = 'ORANGE'
+            elif status == 'WAITINGNEURALNETWORK': status_col = 'ORANGE_LIGHT'
+            elif status == 'WAITINGSTREAM':        status_col = 'BLUE_LIGHT'
+            elif status == 'WAITINGDATAAVAILABLE': status_col = 'CYAN_LIGHT'
+            elif status == 'QUEUED':               status_col = 'VIOLET_LIGHT'
+            elif status == 'FETCHING':             status_col = 'BLUE_LIGHT'
+            elif status == 'INITIALANALYZING':     status_col = 'GREEN_DARK'
+            elif status == 'ANALYZING':            status_col = 'GREEN_LIGHT'
+            elif status == 'ERROR':                status_col = 'RED_DARK'
+            nSelBoxItem = {'text': status_str, 'textStyles': [('all', status_col),], 'textAnchor': 'CENTER'}
+            guios["TRADEMANAGER&CURRENCYANALYSIS_SELECTIONBOX"].editSelectionListItem(itemKey = caCode, item = nSelBoxItem, columnIndex = 3)
+            if caCode == puVar['currencyAnalysis_selected']:
+                #[3-1-1]: View Currency Analysis Chart Button
+                if status == 'ANALYZING': guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].activate()
+                else:                     guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].deactivate()
+                #[3-1-1]: Restart Currency Analysis Button
+                if status in ('CURRENCYNOTFOUND', 'CONFIGNOTFOUND', 'WAITINGTRADING'): guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+                else:                                                                  guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].activate()
+
+        #---[3-2]: Analyzer Updated
+        elif updateType == 'UPDATE_ANALYZER':
+            allocatedAnalyzer = func_getPRD(processName = 'TRADEMANAGER', prdAddress = ('CURRENCYANALYSIS', caCode, 'allocatedAnalyzer'))
+            ca[caCode]['allocatedAnalyzer'] = allocatedAnalyzer
+            if caCode == puVar['currencyAnalysis_selected']:
+                if allocatedAnalyzer is None: guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"].updateText(text = "-")
+                else:                         guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"].updateText(text = f"ANALYZER {allocatedAnalyzer}")
+
+        #---[3-3]: Added
+        elif updateType == 'ADDED':
+            ca[caCode] = func_getPRD(processName = 'TRADEMANAGER', prdAddress = ('CURRENCYANALYSIS', caCode))
+            pafs['SETCURRENCYANALYSISLIST']()
+
+        #---[3-4]: Removed
+        elif updateType == 'REMOVED':
+            del ca[caCode]
+            pafs['SETCURRENCYANALYSISLIST']()
+            if caCode == puVar['currencyAnalysis_selected']:
+                puVar['currencyAnalysis_selected'] = None
+                pafs['UPDATECURRENCYANALYSISINFO']()
+                guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_VIEWCURRENCYANALYSISCHART"].deactivate()
+                guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+                guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"].deactivate()
+    def __far_onTradeConfigurationUpdate(requester, updateType, tradeConfigurationCode):
+        if (requester == 'TRADEMANAGER'):
+            if (updateType == 'ADDED'):
+                self.puVar['tradeConfigurations'][tradeConfigurationCode] = self.ipcA.getPRD(processName = 'TRADEMANAGER', prdAddress = ('TRADECONFIGURATIONS', tradeConfigurationCode))
+                self.pageAuxillaryFunctions['SETTRADECONFIGURATIONLIST']()
+            elif (updateType == 'REMOVED'):
+                del self.puVar['tradeConfigurations'][tradeConfigurationCode]
+                self.pageAuxillaryFunctions['SETTRADECONFIGURATIONLIST']()
+                if (tradeConfigurationCode == self.puVar['tradeConfiguration_selected']): 
+                    self.puVar['tradeConfiguration_selected'] = None
+                    self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONREMOVE"].deactivate()
+                    self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONADD"].activate()
+    auxFunctions['_FAR_ONCURRENCIESUPDATE']            = __far_onCurrenciesUpdate
+    auxFunctions['_FAR_ONANALYZERCENTRALUPDATE']       = __far_onAnalyzerCentralUpdate
+    auxFunctions['_FAR_ONANALYSISCONFIGURATIONUPDATE'] = __far_onAnalysisConfigurationUpdate
+    auxFunctions['_FAR_ONCURRENCYANALYSISUPDATE']      = __far_onCurrencyAnalysisUpdate
+    auxFunctions['_FAR_ONTRADECONFIGURATIONUPDATE']    = __far_onTradeConfigurationUpdate
+
+    #<Market&Filter>
+    def __onCurrencyFilterUpdate():
+        #[1]: Instances
+        currencies = self.puVar['currencies']
+        guios      = self.GUIOs
+
+        #[2]: Filter Read
+        filter_symbol = guios["MARKET&FILTER_SEARCHTITLETEXTINPUTBOX"].getText()
+        filter_trading = None
+        if   guios["MARKET&FILTER_FILTERSWITCH_TRADINGTRUE"].getStatus():  filter_trading = True
+        elif guios["MARKET&FILTER_FILTERSWITCH_TRADINGFALSE"].getStatus(): filter_trading = False
+        filter_sort = None
+        if   guios["MARKET&FILTER_FILTERSWITCH_SORTBYID"].getStatus():           filter_sort = 'id'
+        elif guios["MARKET&FILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus():       filter_sort = 'symbol'
+        elif guios["MARKET&FILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus():   filter_sort = 'firstKline'
+        elif guios["MARKET&FILTER_FILTERSWITCH_SORTBYCONTRACTTYPE"].getStatus(): filter_sort = 'contractType'
+
+        #[3]: Filtering
+        symbols_filtered = []
+        for symbol in list(currencies.keys()):
+            #[3-1]: Currency
+            currency = currencies[symbol]
+
+            #[3-2]: Symbol Check
+            if filter_symbol and filter_symbol not in symbol:
+                continue
+
+            #[3-3]: Status Check
+            info_s     = currency['info_server']
+            is_trading = bool(info_s and info_s.get('status') == 'TRADING')
+            if isinstance(filter_trading, bool) and filter_trading != is_trading:
+                continue
+
+            #[3-4]: Finally
+            symbols_filtered.append(symbol)
+
+        #[4]: Sorting
+        symbols_forSort = []
+        for symbol in symbols_filtered:
+            currency = currencies[symbol]
+            fkot = currency['kline_firstOpenTS']
+            ct   = currency['contractType']
+            symbols_forSort.append((symbol,
+                                    fkot if fkot else float('inf'),
+                                    ct
+                                    ))
+        if   filter_sort == 'symbol':       symbols_forSort.sort(key = lambda x: x[0])
+        elif filter_sort == 'firstKline':   symbols_forSort.sort(key = lambda x: x[1])
+        elif filter_sort == 'contractType': symbols_forSort.sort(key = lambda x: x[2])
+
+        #[5]: Finally
+        symbols_filteredAndSorted = [symbol_forSort[0] for symbol_forSort in symbols_forSort]
+        guios["MARKET&CURRENCIES_SELECTIONBOX"].setDisplayTargets(displayTargets = symbols_filteredAndSorted, resetViewPosition = False)
+        nCurrencies_total    = len(currencies)
+        nCurrencies_filtered = len(symbols_filteredAndSorted)
+        guios["MARKET&CURRENCIES_LISTINFO_NCURRENCIESDISPLAYTEXT"].updateText(text = f"{nCurrencies_filtered:d} / {nCurrencies_total:d}")
+    auxFunctions['ONCURRENCYFILTERUPDATE'] = __onCurrencyFilterUpdate
+
+    #<Market&Currencies>
+    def __setCurrencyList():
+        #[1]: Instances
+        currencies = self.puVar['currencies']
+        guios      = self.GUIOs
+        func_gtp   = self.visualManager.getTextPack
+
+        #[2]: Selection Box Update
+        selList     = dict()
+        nCurrencies = len(currencies)
+        for cIndex, (symbol, currency) in enumerate(currencies.items()):
+            #[2-1]: Status
+            info_s = currency['info_server']
+            if info_s:
+                status = info_s['status']
+                if   status == 'TRADING':  status_str = func_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_TRADING');  status_str_color = 'GREEN_LIGHT'
+                elif status == 'SETTLING': status_str = func_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_SETTLING'); status_str_color = 'RED_LIGHT'
+                elif status == 'REMOVED':  status_str = func_gtp('AUTOTRADE:MARKET&CURRENCIES_STATUS_REMOVED');  status_str_color = 'RED_DARK'
+                else:                      status_str = status;                                                  status_str_color = 'ORANGE_LIGHT'
+            else: status_str = "-"; status_str_color = 'BLUE_DARK'
+            #[2-2]: First Open Kline Timestamp
+            fkot     = currency['kline_firstOpenTS']
+            fkot_str = datetime.fromtimestamp(fkot, tz=timezone.utc).strftime("%Y/%m/%d %H:%M") if fkot else "-"
+            #[2-3]: Contract Type
+            ct_str = currency['contractType']
+            #[2-4]: Finally
+            selList[symbol] = [{'text': f"{cIndex+1:d} / {nCurrencies:d}", 'textStyles': [('all', 'DEFAULT'),],        'textAnchor': 'CENTER'},
+                               {'text': symbol,                            'textStyles': [('all', 'DEFAULT'),],        'textAnchor': 'CENTER'},
+                               {'text': status_str,                        'textStyles': [('all', status_str_color),], 'textAnchor': 'CENTER'},
+                               {'text': fkot_str,                          'textStyles': [('all', 'DEFAULT'),],        'textAnchor': 'CENTER'},
+                               {'text': ct_str,                            'textStyles': [('all', 'DEFAULT'),],        'textAnchor': 'CENTER'}]
+        guios["MARKET&CURRENCIES_SELECTIONBOX"].setSelectionList(selectionList = selList, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+
+        #[3]: Apply Filter
+        self.pageAuxillaryFunctions['ONCURRENCYFILTERUPDATE']()
+    auxFunctions['SETCURRENCYLIST'] = __setCurrencyList
+
+    #<Market&Information>
+    def __updateCurrencyInfo():
+        #[1]: Instances
+        puVar  = self.puVar
+        guios  = self.GUIOs
+        symbol = self.puVar['currency_selected']
+        currency = puVar['currencies'].get(symbol, None)
+        dt_fts = datetime.fromtimestamp
+
+        #[2]: GUIOs Update
+        if currency is None:
+            guios["MARKET&INFORMATION_KLINEDATARANGEDISPLAYTEXT"].updateText(text    = "-")
+            guios["MARKET&INFORMATION_DEPTHDATARANGEDISPLAYTEXT"].updateText(text    = "-")
+            guios["MARKET&INFORMATION_AGGTRADEDATARANGEDISPLAYTEXT"].updateText(text = "-")
+            guios["MARKET&INFORMATION_AGGTRADEDATARANGEDISPLAYTEXT"].updateText(text = "-")
+        else:
+            for key1, key2 in (('klines',    'KLINE'), 
+                               ('depths',    'DEPTH'), 
+                               ('aggTrades', 'AGGTRADE'), 
+                               ('metrics', 'METRIC')):
+                drs = currency[f'{key1}_availableRanges']
+                if drs:
+                    nDRs = len(drs)
+                    if nDRs == 1: 
+                        dr = drs[0]
+                        dr_beg_str = dt_fts(dr[0], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                        dr_end_str = dt_fts(dr[1], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                        drs_str = f"{dr_beg_str} ~ {dr_end_str}"
+                    else:
+                        drs_str = ""
+                        for dr in drs: 
+                            dr_beg_str = dt_fts(dr[0], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                            dr_end_str = dt_fts(dr[1], tz=timezone.utc).strftime('%Y/%m/%d %H:%M')
+                            drs_str += f"({dr_beg_str} ~ {dr_end_str})"
+                else:
+                    drs_str = "-"
+                guios[f"MARKET&INFORMATION_{key2}DATARANGEDISPLAYTEXT"].updateText(text = drs_str)
+    auxFunctions['UPDATECURRENCYINFO'] = __updateCurrencyInfo
+
+    #<Market&ToAnalysisList>
+    def __checkIfCanAddCurrencyAnalysis():
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+
+        #[2]: Tests
+        #---[2-1]: Waiting Response
+        test_passed = (not puVar['toAnalysisList_waitingResponse'])
+
+        #---[2-2]: Currency
+        if test_passed:
+            currency = puVar['currencies'].get(puVar['currency_selected'], None)
+            test_passed = (currency                is not None and
+                           currency['info_server'] is not None and
+                           currency['info_server']['status'] == 'TRADING')
+
+        #---[2-3]: CAC
+        if test_passed:
+            cacCode = puVar['toAnalysisList_analysisConfiguration_selected']
+            test_passed = (cacCode is not None)
+
+        #---[2-4]: CA Code
+        if test_passed:
+            caCode = guios["MARKET&TOANALYSISLIST_ANALYSISCODETEXTINPUTBOX"].getText()
+            test_passed = (caCode == "" or caCode not in puVar['currencyAnalysis'])
+
+        #[3]: Button Control
+        if test_passed: guios["MARKET&TOANALYSISLIST_ANALYSISLISTADD"].activate()
+        else:           guios["MARKET&TOANALYSISLIST_ANALYSISLISTADD"].deactivate()
+    auxFunctions['CHECKIFCANADDCURRENCYANALYSIS'] = __checkIfCanAddCurrencyAnalysis
+
+    #<TradeManager&Analyzers>
+    def __updateAnalyzerCentralInfo(firstUpdate):
+        #[1]: Instances
+        guios    = self.GUIOs
+        puVar    = self.puVar
+        aCentral = puVar['analyzerCentral']
+
+        #[2]: GUIOs Reset Check
+        if aCentral == _IPC_PRD_INVALIDADDRESS:
+            guios["TRADEMANAGER&ANALYZERS_AVERAGEANALYSISGENERATIONTIMEDISPLAYTEXT"].updateText(text = "-")
+            guios["TRADEMANAGER&ANALYZERS_NUMBEROFCADISPLAYTEXT"].updateText(text                    = "-")
+            return
+        
+        #[3]: On First Update, Set Analyzer List
+        if firstUpdate:
+            nAnalyzers             = aCentral['nAnalyzers']
+            analyzerList_formatted = {'TOTAL': {'text': 'TOTAL'}}
+            analyzerList_formatted.update({analyzerIndex: {'text': f'ANALYZER {analyzerIndex}'} for analyzerIndex in range (nAnalyzers)})
+            guios["TRADEMANAGER&ANALYZERS_NUMBEROFANALYZERSDISPLAYTEXT"].updateText(text = f"{nAnalyzers:d}")
+            guios["TRADEMANAGER&ANALYZERS_ANALYZERSELECTIONBOX"].setSelectionList(selectionList = analyzerList_formatted, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+            guios["TRADEMANAGER&ANALYZERS_ANALYZERSELECTIONBOX"].setSelected(itemKey = 'TOTAL', callSelectionUpdateFunction = False)
+            puVar['analyzerCentral_selectedAnalyzer']     = 'TOTAL'
+            puVar['analyzerCentral_nAnalyzersIdentified'] = True
+
+        #[4]: Analyzer Central Display
+        aSel = puVar['analyzerCentral_selectedAnalyzer']
+        if aSel == 'TOTAL':
+            nCAs_all           = [nCAs           for nCAs           in aCentral['nCurrencyAnalysis'].values()]
+            avgAGenTime_ns_all = [avgAGenTime_ns for avgAGenTime_ns in aCentral['averageAnalysisGenerationTime_ns'].values() if avgAGenTime_ns is not None]
+            nCAs           = sum(nCAs_all)           if nCAs_all           else 0
+            avgAGenTime_ns = sum(avgAGenTime_ns_all) if avgAGenTime_ns_all else None
+            nCAs_str        = f"{nCAs}"
+            avgAGenTime_str = "-" if avgAGenTime_ns is None else f"{avgAGenTime_ns/1e6:.3f} ms"
+        else:
+            nCAs           = aCentral['nCurrencyAnalysis'][aSel]
+            avgAGenTime_ns = aCentral['averageAnalysisGenerationTime_ns'][aSel]
+            nCAs_str        = f"{nCAs}"
+            avgAGenTime_str = "-" if avgAGenTime_ns is None else f"{avgAGenTime_ns/1e6:.3f} ms"
+        guios["TRADEMANAGER&ANALYZERS_AVERAGEANALYSISGENERATIONTIMEDISPLAYTEXT"].updateText(text = avgAGenTime_str)
+        guios["TRADEMANAGER&ANALYZERS_NUMBEROFCADISPLAYTEXT"].updateText(text                    = nCAs_str)
+    auxFunctions['UPDATEANALYZERCENTRALINFO'] = __updateAnalyzerCentralInfo
+
+    #<TradeManager&ConfigurationControl>
+    def __setAnalysisConfigurationList(): #<--- This is shared with <Market&ToAnalysisList>
+        analysisConfigurations_selectionList = dict()
+        for analysisConfigurationCode in self.puVar['analysisConfigurations']: analysisConfigurations_selectionList[analysisConfigurationCode] = {'text': analysisConfigurationCode, 'textAnchor': 'W'}
+        self.GUIOs["MARKET&TOANALYSISLIST_ANALYSISCONFIGSELECTIONBOX"].setSelectionList(selectionList = analysisConfigurations_selectionList, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+        self.GUIOs["TRADEMANAGER&CONFIGURATIONCONTROL_SELECTIONBOX"].setSelectionList(selectionList   = analysisConfigurations_selectionList, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+    def __setAnalysisConfigurationGUIOs(configuration):
+        #[1]: Instances
+        mainPage = self.GUIOs["TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_MAIN"]
+
+        #[2]: NON-INDICATORS
+        mainPage.GUIOs["MINCOMPLETEANALYSISTEXTINPUTBOX"].updateText(text = str(configuration['NI_MinCompleteAnalysis']))
+        mainPage.GUIOs["NANALYSISDISPLAYTEXTINPUTBOX"].updateText(text    = str(configuration['NI_NAnalysisToDisplay']))
+
+        #[3]: INDICATORS
+        for amType, am in analyzers.ANALYSES.items():
+            am['FN_PG_AUTOTRADE_LDAC'](mainPage               = mainPage,
+                                       subPage                = self.GUIOs[f"TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{amType:s}"],
+                                       analysis_configuration = configuration)
+    def __formatAnalysisConfigurationFromGUIOs():
+        #[1]: Instances
+        configuration = dict()
+        mainPage = self.GUIOs["TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_MAIN"]
+
+        #[2]: Configuration Formatting
+        try:
+            #[2-1]: NON-INDICATORS
+            configuration['NI_MinCompleteAnalysis'] = int(mainPage.GUIOs["MINCOMPLETEANALYSISTEXTINPUTBOX"].getText())
+            configuration['NI_NAnalysisToDisplay']  = int(mainPage.GUIOs["NANALYSISDISPLAYTEXTINPUTBOX"].getText())
+
+            #[2-2]: INDICATORS
+            for amType, am in analyzers.ANALYSES.items():
+                config_am = am['FN_PG_AUTOTRADE_FACFG'](mainPage = mainPage,
+                                                        subPage  = self.GUIOs[f"TRADEMANAGER&CONFIGURATION_CONFIGURATIONSUBPAGE_{amType:s}"])
+                configuration.update(config_am)
+
+        #[3]: Exception Handling
+        except Exception as e: 
+            print(e)
+            configuration = None
+
+        #[4]: Return Configuration
+        return configuration
+    def __farr_onAnalysisConfigurationControlRequestResponse(responder, requestID, functionResult):
+        result = functionResult['result']
+        tmMsg  = functionResult['message']
+        msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+        msg_color    = 'GREEN_LIGHT' if result else 'RED_LIGHT'
+        msg          = f"[{msg_time_str}] <TRADEMANAGER> - {tmMsg}"
+        self.GUIOs["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = msg, textStyle = msg_color)
+    auxFunctions['SETANALYSISCONFIGURATIONLIST']                        = __setAnalysisConfigurationList
+    auxFunctions['SETANALYSISCONFIGURATIONGUIOS']                       = __setAnalysisConfigurationGUIOs
+    auxFunctions['FORMATANALYSISCONFIGURATIONFROMGUIOS']                = __formatAnalysisConfigurationFromGUIOs
+    auxFunctions['_FARR_ONANALYSISCONFIGURATIONCONTROLREQUESTRESPONSE'] = __farr_onAnalysisConfigurationControlRequestResponse
+
+    #<TradeManager&CurrencyAnalysisFilter>
+    def __onCurrencyAnalysisFilterUpdate():
+        filter_analysisCode = self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_SEARCHTITLETEXTINPUTBOX"].getText()
+        analysisCodes_filtered = [analysisCode for analysisCode in self.puVar['currencyAnalysis'] if (filter_analysisCode in analysisCode)]
+        if   (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYID"].getStatus()            == True): listForSort = 'id'
+        elif (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYZER"].getStatus()      == True):
+            listForSort = list()
+            for analysisCode in self.puVar['currencyAnalysis']:
+                allocatedAnalyzer = self.puVar['currencyAnalysis'][analysisCode]['allocatedAnalyzer']
+                if (allocatedAnalyzer == None): listForSort.append((analysisCode, float('inf')))
+                else:                           listForSort.append((analysisCode, allocatedAnalyzer))
+        elif (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYANALYSISCODE"].getStatus()  == True): listForSort = 'analysisCode'
+        elif (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYSYMBOL"].getStatus()        == True): listForSort = [(analysisCode, self.puVar['currencyAnalysis'][analysisCode]['currencySymbol'])                    for analysisCode in analysisCodes_filtered]
+        elif (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYCONFIGURATION"].getStatus() == True): listForSort = [(analysisCode, self.puVar['currencyAnalysis'][analysisCode]['currencyAnalysisConfigurationCode']) for analysisCode in analysisCodes_filtered]
+        elif (self.GUIOs["TRADEMANAGER&CURRENCYANALYSISFILTER_FILTERSWITCH_SORTBYFIRSTKLINE"].getStatus()    == True): 
+            listForSort = list()
+            for analysisCode in self.puVar['currencyAnalysis']:
+                currenySymbol = self.puVar['currencyAnalysis'][analysisCode]['currencySymbol']
+                if (currenySymbol in self.puVar['currencies']): firstOpenTS = self.puVar['currencies'][currenySymbol]['kline_firstOpenTS']
+                else:                                           firstOpenTS = None
+                if (firstOpenTS == None): listForSort.append((analysisCode, float('inf')))
+                else:                     listForSort.append((analysisCode, firstOpenTS))
+        if   (listForSort == 'id'):           analysisCodes_sorted = analysisCodes_filtered
+        elif (listForSort == 'analysisCode'): analysisCodes_sorted = analysisCodes_filtered; analysisCodes_sorted.sort()
+        else:                                 listForSort.sort(key = lambda x: x[1]); analysisCodes_sorted = [sortPair[0] for sortPair in listForSort]
+        self.GUIOs["TRADEMANAGER&CURRENCYANALYSIS_SELECTIONBOX"].setDisplayTargets(displayTargets = analysisCodes_sorted, resetViewPosition = False)
+    auxFunctions['ONCURRENCYANALYSISFILTERUPDATE'] = __onCurrencyAnalysisFilterUpdate
+
+    #<TradeManager&CurrencyAnalysis>
+    def __setCurrecnyAnalysisList():
+        #[1]: Instances
+        guios  = self.GUIOs
+        vm_gtp = self.visualManager.getTextPack
+        pafs   = self.pageAuxillaryFunctions
+        cas    = self.puVar['currencyAnalysis']
+        nCAs   = len(cas)
+
+        #[2]: Selection Box Update
+        caSelList = dict()
+        for caIdx, caCode in enumerate(cas):
+            ca = cas[caCode]
+            status = ca['status']
+            symbol = ca['currencySymbol']
+            status_str = vm_gtp(f'AUTOTRADE:TRADEMANAGER&CURRENCYANALYSISLIST_STATUS_{status}')
+            if   status == 'CURRENCYNOTFOUND':     status_col = 'RED'
+            elif status == 'CONFIGNOTFOUND':       status_col = 'RED_LIGHT'
+            elif status == 'WAITINGTRADING':       status_col = 'ORANGE'
+            elif status == 'WAITINGNEURALNETWORK': status_col = 'ORANGE_LIGHT'
+            elif status == 'WAITINGSTREAM':        status_col = 'BLUE_LIGHT'
+            elif status == 'WAITINGDATAAVAILABLE': status_col = 'CYAN_LIGHT'
+            elif status == 'QUEUED':               status_col = 'VIOLET_LIGHT'
+            elif status == 'FETCHING':             status_col = 'BLUE_LIGHT'
+            elif status == 'INITIALANALYZING':     status_col = 'GREEN_DARK'
+            elif status == 'ANALYZING':            status_col = 'GREEN_LIGHT'
+            elif status == 'ERROR':                status_col = 'RED_DARK'
+            caSelList[caCode] = [{'text': f"{caIdx+1} / {nCAs}", 'textStyles': [('all', 'DEFAULT'),],  'textAnchor': 'CENTER'},
+                                 {'text': caCode,                'textStyles': [('all', 'DEFAULT'),],  'textAnchor': 'CENTER'},
+                                 {'text': symbol,                'textStyles': [('all', 'DEFAULT'),],  'textAnchor': 'CENTER'},
+                                 {'text': status_str,            'textStyles': [('all', status_col),], 'textAnchor': 'CENTER'}]
+        guios["TRADEMANAGER&CURRENCYANALYSIS_SELECTIONBOX"].setSelectionList(selectionList = caSelList, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+
+        #[3]: Filter Update
+        pafs['ONCURRENCYANALYSISFILTERUPDATE']()
+    def __farr_onCurrencyAnalysisControlRequestResponse(responder, requestID, functionResult):
+        #[1]: Instances
+        guios = self.GUIOs
+        puVar = self.puVar
+        pafs  = self.pageAuxillaryFunctions
+        result     = functionResult['result']
+        responseOn = functionResult['responseOn']
+        msg_str    = functionResult['message']
+
+        #[2]: Result Interpretation
+        #---[2-1]: ADDCURRENCYANALYSIS
+        if responseOn == 'ADDCURRENCYANALYSIS':
+            puVar['toAnalysisList_waitingResponse'] = False
+            pafs['CHECKIFCANADDCURRENCYANALYSIS']()
+
+        #---[2-2]: RESTARTCURRENCYANALYSIS
+        elif responseOn == 'RESTARTCURRENCYANALYSIS':
+            aCode = functionResult['currencyAnalysisCode']
+            if aCode == puVar['currencyAnalysis_selected']:
+                ca_status = puVar['currencyAnalysis'][aCode]['status']
+                if ca_status in ('CURRENCYNOTFOUND', 'CONFIGNOTFOUND', 'WAITINGTRADING'): guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].deactivate()
+                else:                                                                     guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_RESTARTANALYSIS"].activate()
+
+        #---[2-3]: REMOVECURRENCYANALYSIS
+        elif responseOn == 'REMOVECURRENCYANALYSIS':
+            aCode = functionResult['currencyAnalysisCode']
+            if aCode == puVar['currencyAnalysis_selected']:
+                guios["TRADEMANAGER&CURRENCYANALYSISCONTROL_REMOVEANALYSIS"].activate()
+
+        #[3]: Trade Manager Message
+        msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+        msg_color    = 'GREEN_LIGHT' if result else 'RED_LIGHT'
+        guios["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = f"[{msg_time_str}] <TRADEMANAGER> - {msg_str}", textStyle = msg_color)
+    auxFunctions['SETCURRENCYANALYSISLIST']                        = __setCurrecnyAnalysisList
+    auxFunctions['_FARR_ONCURRENCYANALYSISCONTROLREQUESTRESPONSE'] = __farr_onCurrencyAnalysisControlRequestResponse
+
+    #<TradeManager&CurrencyAnalysisInformation>
+    def __updateCurrencyAnalysisInfo():
+        #[1]: Instances
+        puVar = self.puVar
+        guios = self.GUIOs
+        aCode_sel = puVar['currencyAnalysis_selected']
+
+        #[2]: GUIOs Update
+        if aCode_sel is None:
+            guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_CONFIGURATIONCODEDISPLAYTEXT"].updateText(text = "-")
+            guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"].updateText(text = "-")
+        else:
+            ca = puVar['currencyAnalysis'][aCode_sel]
+            ca_cacCode       = ca['currencyAnalysisConfigurationCode']
+            ca_allocAnalyzer = ca['allocatedAnalyzer']
+            guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_CONFIGURATIONCODEDISPLAYTEXT"].updateText(text = ca_cacCode)
+            if ca_allocAnalyzer is None: guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"].updateText(text = "-")
+            else:                        guios["TRADEMANAGER&CURRENCYANALYSISINFORMATION_ALLOCATEDANALYZERDISPLAYTEXT"].updateText(text = f"ANALYZER {ca_allocAnalyzer}")
+    auxFunctions['UPDATECURRENCYANALYSISINFO'] = __updateCurrencyAnalysisInfo
+
+    #<TradeManager&TradeConfigurationControl>
+    def __checkIfCanAddTradeConfiguration():
+        #[1]: Instances
+        puVar    = self.puVar
+        guios    = self.GUIOs
+        sp_guios = guios["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+        tests = {ttype: False for ttype in ('tcCode', 'orderOffset', 'fullStopLossImmediate', 'fullStopLossClose')}
+
+        #[2]: Tests
+        #---[2-1]: Trade Configuration Code
+        tcCode_entered = guios["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONCODETEXTINPUTBOX"].getText()
+        tests['tcCode'] = (tcCode_entered not in puVar['tradeConfigurations'])
+
+        #---[2-2]: Order OffSet
+        orderType = sp_guios["ORDERTYPESELECTIONBOX"].getSelected()
+        if orderType in ('LIMIT', 'ADAPTIVE'):
+            orderOffset_str = sp_guios["ORDEROFFSETTEXTINPUTBOX"].getText()
+            try:
+                orderOffset = round(float(orderOffset_str)/100, 4)
+                if ((0.0000 <= orderOffset) and (orderOffset <= 0.1000)): tests['orderOffset'] = True
+            except: pass
+        elif orderType == 'MARKET':
+            tests['orderOffset'] = True
+
+        #---[2-3]: Full Stop Loss Immediate
+        fslImmed_str = sp_guios["FULLSTOPLOSSIMMEDIATETEXTINPUTBOX"].getText()
+        if fslImmed_str == "": tests['fullStopLossImmediate'] = True
+        else:
+            try:
+                fslImmed = round(float(fslImmed_str)/100, 4)
+                if ((0.0000 <= fslImmed) and (fslImmed <= 1.0000)): tests['fullStopLossImmediate'] = True
+            except: pass
+
+        #---[2-4]: Full Stop Loss Close
+        fslClose_str = sp_guios["FULLSTOPLOSSCLOSETEXTINPUTBOX"].getText()
+        if fslClose_str == "": tests['fullStopLossClose'] = True
+        else:
+            try:
+                fslClose = round(float(fslClose_str)/100, 4)
+                if ((0.0000 <= fslClose) and (fslClose <= 1.0000)): tests['fullStopLossClose'] = True
+            except: pass
+
+        #[3]: Finally
+        if all(tr for tr in tests.values()): guios["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONADD"].activate()
+        else:                                guios["TRADEMANAGER&TRADECONFIGURATIONCONTROL_CONFIGURATIONADD"].deactivate()
+    def __checkIfCanSetTEFFunctionParameter():
+        #[1]: Instances
+        puVar    = self.puVar
+        sp_guios = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+
+        #[2]: Conditions
+        fType = sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].getSelected()
+        try:    pIdx = sp_guios["TEFF_PARAMETERSELECTIONBOX"].getSelected()[0]
+        except: pIdx = None
+        fnDesc = teffunctions.TEFFUNCTIONS_DESCRIPTORS[fType]
+        pDesc  = fnDesc[pIdx]
+
+        #[3]: Test
+        try:    pVal = pDesc['str_to_val'](x = sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].getText())
+        except: pVal = None
+        if (pVal is not None and 
+            pDesc['isAcceptable'](x = pVal) and 
+            pVal != puVar['tradeConfiguration_current_TEFF_Parameters'][pIdx]): 
+            sp_guios["TEFF_PARAMETERSETBUTTON"].activate()
+        else: 
+            sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+    def __setTradeConfigurationList():
+        tradeConfigurations_selectionList = dict()
+        for tradeConfigurationCode in self.puVar['tradeConfigurations']: tradeConfigurations_selectionList[tradeConfigurationCode] = {'text': tradeConfigurationCode, 'textAnchor': 'W'}
+        self.GUIOs["TRADEMANAGER&TRADECONFIGURATIONCONTROL_SELECTIONBOX"].setSelectionList(selectionList = tradeConfigurations_selectionList, displayTargets = 'all', keepSelected = True, callSelectionUpdateFunction = False)
+    def __setTradeConfigurationGUIOs(tradeConfiguration):
+        #[1]: Instances
+        puVar    = self.puVar
+        sp_guios = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+        tc       = tradeConfiguration
+
+        #[2]: Base GUIOs
+        #---[2-1]: Leverage
+        leverage = tc['leverage']
+        sp_guios["LEVERAGESLIDER"].setSliderValue(newValue = (leverage-1)*(100/(20-1)))
+        sp_guios["LEVERAGEDISPLAYTEXT"].updateText(text = f"X {leverage:d}")
+        #---[2-2]: Margin Type
+        sp_guios["MARGINTYPESELECTIONBOX"].setSelected(itemKey                     = ('ISOLATED' if tc['isolated'] else 'CROSSED'), 
+                                                       callSelectionUpdateFunction = False)
+        #---[2-3]: Order Type
+        orderType = tc['orderType']
+        sp_guios["ORDERTYPESELECTIONBOX"].setSelected(itemKey = orderType, callSelectionUpdateFunction = False)
+        #---[2-4]: Order Offset
+        if   orderType in ('LIMIT', 'ADAPTIVE'): orderOffset = tc['orderOffset']
+        elif orderType == 'MARKET':              orderOffset = None
+        sp_guios["ORDEROFFSETTEXTINPUTBOX"].updateText(text = ("" if orderOffset is None else f"{orderOffset*100:.2f}"))
+        if orderOffset is None: sp_guios["ORDEROFFSETTEXTINPUTBOX"].deactivate()
+        else:                   sp_guios["ORDEROFFSETTEXTINPUTBOX"].activate()
+        #---[2-5]: Direction
+        sp_guios["DIRECTIONSELECTIONBOX"].setSelected(itemKey = tc['direction'], callSelectionUpdateFunction = False)
+        #---[2-6]: FSL
+        fslImmed = tc['fullStopLossImmediate']
+        fslClose = tc['fullStopLossClose']
+        sp_guios["FULLSTOPLOSSIMMEDIATETEXTINPUTBOX"].updateText(text = ("" if fslImmed is None else f"{fslImmed*100:.2f}"))
+        sp_guios["FULLSTOPLOSSCLOSETEXTINPUTBOX"].updateText(text     = ("" if fslClose is None else f"{fslClose*100:.2f}"))
+        sp_guios["POSTSTOPLOSSREENTRYSWITCH"].setStatus(status = tc['postStopLossReentry'])
+
+        #[3]: TEFF GUIOs
+        sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].setSelected(itemKey = tc['teff_functionType'], callSelectionUpdateFunction = False)
+        puVar['tc_current_TEFF_Parameters'] = tc['teff_functionParams'].copy()
+        fps_selBox = dict()
+        if tc['teff_functionType'] is not None:
+            fnDesc  = teffunctions.TEFFUNCTIONS_DESCRIPTORS[tc['teff_functionType']]
+            nParams = len(fnDesc)
+            for pIdx, pDesc in enumerate(fnDesc):
+                fps_selBox[pIdx] = [{'text': f"{(pIdx+1):d} / {nParams:d}"},
+                                    {'text': f"{pDesc['name']}"},
+                                    {'text': pDesc['val_to_str'](x = tc['teff_functionParams'][pIdx])}]
+            puVar['tradeConfiguration_current_TEFF_Parameters'] = tc['teff_functionParams'].copy()
+        sp_guios["TEFF_PARAMETERSELECTIONBOX"].setSelectionList(selectionList = fps_selBox, keepSelected = False, displayTargets = 'all', callSelectionUpdateFunction = False)
+        sp_guios["TEFF_PARAMETERNAMEDISPLAYTEXT"].updateText(text = "-")
+        sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].updateText(text = "")
+        sp_guios["TEFF_PARAMETERSETTEXTINPUTBOX"].deactivate()
+        sp_guios["TEFF_PARAMETERSETBUTTON"].deactivate()
+    def __formatTradeConfigurationFromGUIOs():
+        #[1]: Instances
+        puVar    = self.puVar
+        sp_guios = self.GUIOs["TRADEMANAGER&TRADECONFIGURATION_CONFIGURATIONSUBPAGE"].GUIOs
+
+        #[2]: Format Attempt
+        try:
+            #Base
+            leverage   = round(sp_guios["LEVERAGESLIDER"].getSliderValue()/100*(20-1)+1)
+            marginType = sp_guios["MARGINTYPESELECTIONBOX"].getSelected()
+            if   marginType == 'CROSSED':  isolated = False
+            elif marginType == 'ISOLATED': isolated = True
+            orderType = sp_guios["ORDERTYPESELECTIONBOX"].getSelected()
+            if   orderType in ('LIMIT', 'ADAPTIVE'): orderOffset = round(float(sp_guios["ORDEROFFSETTEXTINPUTBOX"].getText())/100, 4)
+            elif orderType == 'MARKET':              orderOffset = None
+            direction = sp_guios["DIRECTIONSELECTIONBOX"].getSelected()
+            #---Full Stop Loss Immediate
+            fslImmed_str = sp_guios["FULLSTOPLOSSIMMEDIATETEXTINPUTBOX"].getText()
+            fslImmed = round(float(fslImmed_str)/100, 4) if fslImmed_str else None
+            #---Full Stop Loss Close
+            fslClose_str = sp_guios["FULLSTOPLOSSCLOSETEXTINPUTBOX"].getText()
+            fslClose = round(float(fslClose_str)/100, 4) if fslClose_str else None
+            #---Post Stop Loss Reentry
+            pslReentry = sp_guios["POSTSTOPLOSSREENTRYSWITCH"].getStatus()
+            #TEFF
+            #---Function Type
+            teff_FunctionType = sp_guios["TEFF_FUNCTIONTYPESELECTIONBOX"].getSelected()
+            #---Function Params
+            teff_FunctionParams = puVar['tradeConfiguration_current_TEFF_Parameters'].copy()
+            #Finally
+            tradeConfiguration = {'leverage':              leverage,
+                                  'isolated':              isolated,
+                                  'orderType':             orderType,
+                                  'orderOffset':           orderOffset,
+                                  'direction':             direction,
+                                  'fullStopLossImmediate': fslImmed,
+                                  'fullStopLossClose':     fslClose,
+                                  'postStopLossReentry':   pslReentry,
+                                  #TEFF Only
+                                  'teff_functionType':   teff_FunctionType,
+                                  'teff_functionParams': teff_FunctionParams}
+        except Exception as e: 
+            print(e); 
+            tradeConfiguration = None
+
+        #[3]: Return The Formatted Configuration
+        return tradeConfiguration
+    def __farr_onTradeConfigurationControlRequestResponse(responder, requestID, functionResult):
+        #[1]: Instances
+        guios = self.GUIOs
+        result  = functionResult['result']
+        msg_str = functionResult['message']
+
+        #[2]: Trade Manager Message
+        msg_time_str = datetime.fromtimestamp(timestamp = time.time()).strftime("%Y/%m/%d %H:%M:%S")
+        msg_color    = 'GREEN_LIGHT' if result else 'RED_LIGHT'
+        guios["MESSAGEDISPLAYTEXT_DISPLAYTEXT"].updateText(text = f"[{msg_time_str}] <TRADEMANAGER> - {msg_str}", textStyle = msg_color)
+    auxFunctions['CHECKIFCANADDTRADECONFIGURATION']   = __checkIfCanAddTradeConfiguration
+    auxFunctions['CHECKIFCANSETTEFFUNCTIONPARAMETER'] = __checkIfCanSetTEFFunctionParameter
+    auxFunctions['SETTRADECONFIGURATIONLIST']         = __setTradeConfigurationList
+    auxFunctions['SETTRADECONFIGURATIONGUIOS']        = __setTradeConfigurationGUIOs
+    auxFunctions['FORMATTRADECONFIGURATIONFROMGUIOS'] = __formatTradeConfigurationFromGUIOs
+    auxFunctions['_FARR_ONTRADECONFIGURATIONCONTROLREQUESTRESPONSE'] = __farr_onTradeConfigurationControlRequestResponse
+
+    #Return the generated functions
+    return auxFunctions
+#AUXILALRY FUNCTIONS END ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
