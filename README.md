@@ -254,7 +254,7 @@ Activating an **ACTUAL** account requires a Binance API Key and Secret Key. Typi
 1. The user enters the API Key, Secret Key, and account password on the **Accounts** page.
 2. The password is first verified against the account's stored **bcrypt** hash by the Trade Manager. AAF generation proceeds only if verification succeeds.
 3. A random 16-byte salt is generated, and a 32-byte encryption key is derived from the password using **scrypt** (`n = 2^17`, `r = 8`, `p = 1`).
-4. Both keys are encrypted with **Fernet** (AES-128-CBC + HMAC-SHA256) and written to `data/{localID}.aaf` along with the KDF parameters. The key input fields are cleared immediately afterward.
+4. Both keys are encrypted with **Fernet** (AES-128-CBC + HMAC-SHA256) and written to `sys/data/{localID}.aaf` along with the KDF parameters. The key input fields are cleared immediately afterward.
 
 ```json
 {
@@ -273,7 +273,7 @@ Activating an **ACTUAL** account requires a Binance API Key and Secret Key. Typi
 
  🔹 **Activation**
 
-1. When **ACTIVATE BY AAF** is pressed, the GUI scans the root directory of every mounted drive, as well as the project's `data/` folder, for `.aaf` files. Because removable drives are included in the scan, an AAF can be kept on a USB drive and plugged in only when activation is needed.
+1. When **ACTIVATE BY AAF** is pressed, the GUI scans the root directory of every mounted drive, as well as the project's `sys/data/` folder, for `.aaf` files. Because removable drives are included in the scan, an AAF can be kept on a USB drive and plugged in only when activation is needed.
 2. If multiple AAFs exist for the same account, the most recently generated one (by `generationTime_ns`) is selected.
 3. The encrypted keys and KDF parameters are sent to the Trade Manager, which re-verifies the password, re-derives the key with the stored parameters, and decrypts the credentials **in memory only**.
 4. The decrypted keys are passed to the Binance API Manager, which validates them against the exchange (Futures permission, Binance UID match) before the account is marked `ACTIVE`.

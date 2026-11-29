@@ -13,9 +13,9 @@ exit
 echo [System] Activating virtual environment...
 call .venv\Scripts\activate.bat
 
-:: 3. Run main.py
+:: 3. Run src\main.py
 echo [System] Starting AutoTradeMachine_Theta...
-python main.py
+python src\main.py
 
 :: 4. Termination
 echo [System] Program Terminated.

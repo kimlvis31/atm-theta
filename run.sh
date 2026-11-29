@@ -23,9 +23,9 @@ source .venv/bin/activate
 # 3. Force X11 GUI Backend (Prevents Ubuntu Wayland Display Compatibility Crash)
 export QT_QPA_PLATFORM=xcb
 
-# 4. Run main.py
+# 4. Run src/main.py
 echo "[System] Starting AutoTradeMachine_Theta..."
-python3 main.py
+python3 src/main.py
 
 # 5. End of Script
 echo ""
