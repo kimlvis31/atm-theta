@@ -98,7 +98,7 @@ class Accounts:
 
     def __far_addAccount(self, requester, requestID, localID, buid, accountType, password):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'ADDACCOUNT', 
                     'result':     False, 
@@ -128,7 +128,7 @@ class Accounts:
     
     def __far_removeAccount(self, requester, requestID, localID, password):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'REMOVEACCOUNT', 
                     'result':     False, 
@@ -175,7 +175,7 @@ class Accounts:
     
     def __far_verifyPassword(self, requester, requestID, localID, password):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'VERIFYPASSWORD', 
                     'result':     False, 
@@ -201,7 +201,7 @@ class Accounts:
     
     def __far_activateAccount(self, requester, requestID, localID, password, encryption, apiKey, secretKey):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'localID':    localID, 
                                                    'responseOn': 'ACTIVATEACCOUNT', 
@@ -243,7 +243,7 @@ class Accounts:
     
     def __far_deactivateAccount(self, requester, requestID, localID, password):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'DEACTIVATEACCOUNT', 
                     'result':     False, 
@@ -274,7 +274,7 @@ class Accounts:
     
     def __far_setAccountTradeStatus(self, requester, requestID, localID, password, newStatus):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'SETACCOUNTTRADESTATUS', 
                     'result':     False, 
@@ -306,7 +306,7 @@ class Accounts:
     
     def __far_transferBalance(self, requester, requestID, localID, password, asset, amount):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'BALANCETRANSFER', 
                     'result':     False, 
@@ -339,7 +339,7 @@ class Accounts:
     
     def __far_updateAllocationRatio(self, requester, requestID, localID, password, asset, newAllocationRatio):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':    localID, 
                     'responseOn': 'ALLOCATIONRATIOUPDATE', 
                     'result':     False, 
@@ -372,7 +372,7 @@ class Accounts:
     
     def __far_forceClearPosition(self, requester, requestID, localID, password, positionSymbol):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'localID':        localID, 
                                                    'positionSymbol': positionSymbol, 
@@ -414,7 +414,7 @@ class Accounts:
     
     def __far_updatePositionTradeStatus(self, requester, requestID, localID, password, positionSymbol, newTradeStatus):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'UPDATEPOSITIONTRADESTATUS', 
                     'positionSymbol': positionSymbol,
@@ -451,7 +451,7 @@ class Accounts:
     
     def __far_updatePositionReduceOnly(self, requester, requestID, localID, password, positionSymbol, newReduceOnly):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'UPDATEPOSITIONREDUCEONLY', 
                     'positionSymbol': positionSymbol,
@@ -488,7 +488,7 @@ class Accounts:
 
     def __far_updatePositionStopTradeOnFSL(self, requester, requestID, localID, password, positionSymbol, newStopTradeOnFSL):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'UPDATEPOSITIONSTOPTRADEONFSL', 
                     'positionSymbol': positionSymbol,
@@ -525,7 +525,7 @@ class Accounts:
 
     def __far_updatePositionStopTradeOnUnknownTrade(self, requester, requestID, localID, password, positionSymbol, newStopTradeOnUnknownTrade):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'UPDATEPOSITIONSTOPTRADEONUNKNOWNTRADE', 
                     'positionSymbol': positionSymbol,
@@ -562,7 +562,7 @@ class Accounts:
     
     def __far_updatePositionTraderParams(self, requester, requestID, localID, password, positionSymbol, newCurrencyAnalysisCode, newTradeConfigurationCode, newAssumedRatio, newMaxAllocatedBalance):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'UPDATEPOSITIONTRADERPARAMS', 
                     'positionSymbol': positionSymbol,
@@ -602,7 +602,7 @@ class Accounts:
     
     def __far_resetTradeControlTracker(self, requester, requestID, localID, password, positionSymbol):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'localID':        localID, 
                     'responseOn':     'RESETTRADECONTROLTRACKER', 
                     'positionSymbol': positionSymbol,

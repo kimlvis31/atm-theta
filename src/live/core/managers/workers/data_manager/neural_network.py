@@ -489,7 +489,7 @@ class Worker:
     #FAR & FARR Handlers ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_readDBStatus(self, requester, requestID):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'type':     'neuralNetwork',
                                                    'result':   None, 

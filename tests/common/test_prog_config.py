@@ -12,12 +12,13 @@ class ProgramConfigTests(unittest.TestCase):
     def setUp(self):
         #All configuration contents stay in memory; no project or temp files.
         self.project = Path('in-memory-project')
-        self.root = self.project / 'sys' / 'configs'
-        self.commonPath = self.root / 'common' / 'prog.config'
+        self.commonPath = self.project / 'sys' / 'configs' / 'common' / 'prog.config'
+        self.programs = ('live-core', 'live-gui', 'research-core', 'research-gui')
+        self.defaultPorts = dict(zip(self.programs, (48100, 48101, 48102, 48103)))
         self.files = {}
         self.readPaths = []
         self.writePaths = []
-        def openConfig(path, mode='r', encoding=None):
+        def openConfig(path, mode = 'r', encoding = None):
             self.assertEqual(mode, 'r')
             self.readPaths.append(path)
             if path not in self.files:
@@ -32,92 +33,131 @@ class ProgramConfigTests(unittest.TestCase):
         stack.enter_context(mock.patch.object(program_config, '_writeConfig', writeConfig))
         stack.enter_context(mock.patch.object(program_config, '_configLock', nullcontext))
 
-    def testFourProgramsShareOneGeneratedKeyAndFiveConfigPaths(self):
-        expectedPaths = {self.commonPath}
-        programs = ('live-core', 'live-gui', 'research-core', 'research-gui')
-        results = {}
-        for programID in programs:
-            profile, role = programID.split('-')
-            localPath = self.root / profile / role / 'prog.config'
-            expectedPaths.add(localPath)
-            result = program_config.loadProgramConfig(self.project, programID)
+    def testFourProgramsUseOnlyOneSharedConfigAndGeneratedKey(self):
+        results = {programID: program_config.loadProgramConfig(self.project, programID)
+                   for programID in self.programs}
+        saved = json.loads(self.files[self.commonPath])
+        sharedIPC = saved['IPC']
+        self.assertEqual(sharedIPC['ports'], self.defaultPorts)
+        self.assertGreaterEqual(len(sharedIPC['authKey'].encode('utf-8')), 32)
+        self.assertEqual(sharedIPC['prdResyncInterval_s'], 5.0)
+        self.assertEqual(self.writePaths, [self.commonPath])
+        self.assertEqual(set(self.readPaths), {self.commonPath})
+        self.assertEqual(set(self.files), {self.commonPath})
+        for programID, result in results.items():
             config = result['IPC']
             self.assertTrue(config['enabled'])
             self.assertEqual(config['programID'], programID)
             self.assertEqual(config['host'], '127.0.0.1')
-            self.assertEqual(set(config['peers']), set(programs) - {programID})
+            self.assertEqual(config['port'], self.defaultPorts[programID])
+            self.assertEqual(config['authKey'], sharedIPC['authKey'])
             self.assertEqual(result['SACInterval_s'], 0.2)
-            self.assertNotIn('authKey', json.loads(self.files[localPath])['IPC'])
-            results[programID] = config
-        generated = json.loads(self.files[self.commonPath])['IPC']['authKey']
-        self.assertGreaterEqual(len(generated.encode('utf-8')), 32)
-        self.assertEqual(len({cfg['port'] for cfg in results.values()}), 4)
-        for cfg in results.values():
-            self.assertEqual(cfg['authKey'], generated)
-            for peerID, peer in cfg['peers'].items():
-                self.assertEqual(peer, {name: results[peerID][name] for name in ('host', 'port')})
-        self.assertEqual(set(self.readPaths), expectedPaths)
-        self.assertCountEqual(self.writePaths, expectedPaths)
+            self.assertEqual(config['peers'],
+                             {peerID: {'host': '127.0.0.1', 'port': port}
+                              for peerID, port in self.defaultPorts.items() if peerID != programID})
+        for field in ('programID', 'port', 'peers'):
+            self.assertNotIn(field, sharedIPC)
         self.writePaths.clear()
-        for programID in programs:
-            self.assertEqual(program_config.loadProgramConfig(self.project, programID)['IPC'], results[programID])
+        for programID in self.programs:
+            self.assertEqual(program_config.loadProgramConfig(self.project, programID), results[programID])
         self.assertEqual(self.writePaths, [])
 
-    def testOldJsonAndUnknownFieldsSurviveNormalization(self):
-        localPath = self.root / 'live' / 'gui' / 'prog.config'
-        self.files[self.commonPath] = json.dumps({'other': 9, 'IPC': {'extra': {'keep': 1}}})
-        self.files[localPath] = json.dumps({'SACMaxAttempts': 7, 'SACInterval_s': -1,
-                                           'nAnalyzers': 4, 'nSimulators': 'bad', 'custom': [1, 2]})
+    def testSharedLegacyApplicationValuesAndUnknownFieldsArePreserved(self):
+        original = {'SACMaxAttempts': 7, 'SACInterval_s': -1, 'nAnalyzers': 4,
+                    'nSimulators': 'bad', 'custom': [1, 2],
+                    'IPC': {'extra': {'keep': [1, {'future': True}]}}}
+        self.files[self.commonPath] = json.dumps(original)
         result = program_config.loadProgramConfig(self.project, 'live-gui')
         self.assertEqual(result['SACMaxAttempts'], 7)
         self.assertEqual(result['SACInterval_s'], 0.1)
         self.assertEqual(result['nAnalyzers'], 4)
         self.assertEqual(result['nSimulators'], 1)
         self.assertEqual(result['custom'], [1, 2])
-        self.assertEqual(json.loads(self.files[localPath])['custom'], [1, 2])
         saved = json.loads(self.files[self.commonPath])
-        self.assertEqual(saved['other'], 9)
-        self.assertEqual(saved['IPC']['extra'], {'keep': 1})
+        self.assertEqual(saved['custom'], original['custom'])
+        self.assertEqual(saved['IPC']['extra'], original['IPC']['extra'])
+        self.assertEqual(result['IPC']['extra'], original['IPC']['extra'])
+        self.assertEqual(set(self.readPaths + self.writePaths), {self.commonPath})
 
-    def testNestedIPCOverridesAndKeyRotation(self):
-        localPath = self.root / 'research' / 'gui' / 'prog.config'
-        peer = {'host': 'localhost', 'port': 50021, 'custom': {'enabled': 'future'}}
-        localIPC = {'enabled': False, 'port': 50022, 'peers': {'live-gui': peer},
-                    'custom': {'a': [True]}, 'requestTimeout_s': 7}
-        self.files[localPath] = json.dumps({'other': 'keep', 'IPC': localIPC})
-        self.files[self.commonPath] = json.dumps({'IPC': {'authKey': 'a' * 32}})
-        result = program_config.loadProgramConfig(self.project, 'research-gui')
-        saved = json.loads(self.files[localPath])
-        self.assertEqual(saved['other'], 'keep')
-        for name, value in localIPC.items():
-            self.assertEqual(saved['IPC'][name], value)
-            self.assertEqual(result['IPC'][name], value)
-        self.assertEqual(result['IPC']['authKey'], 'a' * 32)
-        self.files[self.commonPath] = json.dumps({'IPC': {'authKey': 'b' * 32}})
-        self.assertEqual(program_config.loadProgramConfig(self.project, 'research-gui')['IPC']['authKey'], 'b' * 32)
-        saved['IPC'].update(authKey='c' * 32, peers={})
-        self.files[localPath] = json.dumps(saved)
-        result = program_config.loadProgramConfig(self.project, 'research-gui')
-        self.assertEqual(result['IPC']['authKey'], 'c' * 32)
-        self.assertEqual(result['IPC']['peers'], {})
+    def testSharedSocketOverridesAndKeyRotationApplyToEveryProgram(self):
+        sharedIPC = {'enabled': False, 'host': 'localhost', 'ports': self.defaultPorts,
+                     'authKey': 'a' * 32, 'requestTimeout_s': 7,
+                     'prdResyncInterval_s': 0.5, 'custom': {'nested': [True]}}
+        self.files[self.commonPath] = json.dumps({'other': 'keep', 'IPC': sharedIPC})
+        for programID in self.programs:
+            result = program_config.loadProgramConfig(self.project, programID)
+            for field in ('enabled', 'host', 'authKey', 'requestTimeout_s', 'prdResyncInterval_s', 'custom'):
+                self.assertEqual(result['IPC'][field], sharedIPC[field])
+            self.assertEqual(result['other'], 'keep')
+            for peer in result['IPC']['peers'].values():
+                self.assertEqual(peer['host'], 'localhost')
+        saved = json.loads(self.files[self.commonPath])
+        for field, value in sharedIPC.items():
+            self.assertEqual(saved['IPC'][field], value)
+        saved['IPC']['authKey'] = 'b' * 32
+        self.files[self.commonPath] = json.dumps(saved)
+        for programID in self.programs:
+            self.assertEqual(program_config.loadProgramConfig(self.project, programID)['IPC']['authKey'], 'b' * 32)
 
-    def testRejectInvalidValuesBeforeSaving(self):
-        localPath = self.root / 'live' / 'core' / 'prog.config'
-        invalid = [
-            {'enabled': 1}, {'programID': 'research-core'}, {'host': '0.0.0.0'},
-            {'port': 0}, {'port': 65536}, {'port': True}, {'authKey': 'short-key'},
+    def testSharedPortChangeUpdatesOwnEndpointAndEveryPeerRoute(self):
+        program_config.loadProgramConfig(self.project, 'live-core')
+        saved = json.loads(self.files[self.commonPath])
+        saved['IPC']['ports']['research-gui'] = 50333
+        self.files[self.commonPath] = json.dumps(saved)
+        self.writePaths.clear()
+        for programID in self.programs:
+            config = program_config.loadProgramConfig(self.project, programID)['IPC']
+            if programID == 'research-gui':
+                self.assertEqual(config['port'], 50333)
+            else:
+                self.assertEqual(config['peers']['research-gui'], {'host': '127.0.0.1', 'port': 50333})
+        self.assertEqual(self.writePaths, [])
+        self.assertEqual(set(self.readPaths), {self.commonPath})
+
+    def testInvalidSharedSocketValuesFailWithoutWriting(self):
+        invalid = (
+            {'enabled': 1}, {'host': '0.0.0.0'}, {'authKey': 'short-key'},
             {'connectTimeout_s': 0}, {'requestTimeout_s': float('nan')},
-            {'reconnectInterval_s': -0.5}, {'maxMessageBytes': 0}, {'maxMessageBytes': 2**32},
-            {'peers': []}, {'peers': {'live-core': {'host': '127.0.0.1', 'port': 1}}},
-            {'peers': {'research-core': {'host': 'example.invalid', 'port': 1}}},
-            {'peers': {'research-gui': {'host': '127.0.0.1', 'port': -1}}},
-        ]
+            {'reconnectInterval_s': -0.5}, {'prdResyncInterval_s': 0},
+            {'prdResyncInterval_s': float('nan')}, {'maxMessageBytes': 0},
+            {'maxMessageBytes': 2 ** 32},
+        )
         for overrides in invalid:
-            with self.subTest(field=next(iter(overrides))):
-                text = json.dumps({'IPC': overrides})
-                self.files[localPath] = text
+            with self.subTest(overrides = overrides):
+                original = json.dumps({'IPC': overrides})
+                self.files[self.commonPath] = original
                 with self.assertRaises(ValueError) as caught:
                     program_config.loadProgramConfig(self.project, 'live-core')
                 self.assertNotIn('short-key', str(caught.exception))
                 self.assertEqual(self.writePaths, [])
-                self.assertEqual(self.files[localPath], text)
+                self.assertEqual(self.files, {self.commonPath: original})
+
+    def testInvalidSharedPortMapsFailBeforeAnyWrite(self):
+        incomplete = self.defaultPorts.copy()
+        del incomplete['research-gui']
+        extra = {**self.defaultPorts, 'unknown': 50333}
+        duplicate = {**self.defaultPorts, 'research-core': 48100}
+        invalidMaps = [[], {}, incomplete, extra, duplicate]
+        for port in (0, 65536, True, '48102'):
+            ports = self.defaultPorts.copy()
+            ports['research-core'] = port
+            invalidMaps.append(ports)
+        for ports in invalidMaps:
+            with self.subTest(ports = ports):
+                original = json.dumps({'IPC': {'ports': ports}})
+                self.files[self.commonPath] = original
+                with self.assertRaises(ValueError):
+                    program_config.loadProgramConfig(self.project, 'live-core')
+                self.assertEqual(self.writePaths, [])
+                self.assertEqual(self.files, {self.commonPath: original})
+
+    def testMalformedSharedObjectsFailWithoutCreatingRoleConfigs(self):
+        for document in ([], {'IPC': []}):
+            with self.subTest(document = document):
+                original = json.dumps(document)
+                self.files[self.commonPath] = original
+                with self.assertRaises(ValueError):
+                    program_config.loadProgramConfig(self.project, 'live-core')
+                self.assertEqual(self.writePaths, [])
+                self.assertEqual(self.files, {self.commonPath: original})
+                self.assertEqual(set(self.readPaths), {self.commonPath})

@@ -332,14 +332,14 @@ class SimulationManager:
     #<GUI>
     def __far_setSimulatorActivation(self, requester, requestID, targetSimulatorIndex, activation):
         #[1]: Source Check
-        if requester != 'GUI': return None
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)): return None
 
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)
     
     def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations):
         #[1]: Source Check
-        if requester != 'GUI': return None
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)): return None
 
         #[2]: Request Handling
         return self.__addSimulation(simulationCode                 = simulationCode,
@@ -353,7 +353,7 @@ class SimulationManager:
     
     def __far_removeSimulation(self, requester, requestID, simulationCode):
         #[1]: Source Check
-        if requester != 'GUI': return None
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)): return None
 
         #[2]: Request Handling
         return self.__removeSimulation(simulationCode = simulationCode)

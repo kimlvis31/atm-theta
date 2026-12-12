@@ -339,7 +339,7 @@ class Analyzer:
     #<GUI>
     def __far_registerCurrencyAnalysisSubscription(self, requester, requestID, currencyAnalysisCode, dataReceiver):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return None
         
         #[2]: Currency Analysis
@@ -350,7 +350,7 @@ class Analyzer:
         
     def __far_unregisterCurrencyAnalysisSubscription(self, requester, currencyAnalysisCode, dataReceiver, subRequestID):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return
         
         #[2]: Currency Analysis Update

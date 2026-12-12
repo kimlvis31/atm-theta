@@ -352,7 +352,7 @@ class DataManager:
     #FAR & FARR Handlers ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_updateConfiguration(self, requester, requestID, newConfiguration):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             return {'result':        True, 
                     'message':       "Invalid Requester!", 
                     'configuration': None}

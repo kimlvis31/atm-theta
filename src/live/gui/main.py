@@ -41,7 +41,7 @@ _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #PROCESSES ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, simulatorProcesses):
-    ipcA = ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig)
+    ipcA = ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig, remoteReady = False)
     #Wait until manager initialization command is given by MAIN
     while (ipcA.getPRD('MAIN', '_INITIALIZEMANAGER') != True): time.sleep(0.001)
     ipcA.removePRD(targetProcess = 'MAIN', prdAddress = '_INITIALIZEMANAGER')
@@ -58,6 +58,7 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, sim
     #---Register Manager Termination Function
     ipcA.addFARHandler('TERMINATEMANAGER', manager.terminate, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
+    ipcA.startRemote()
     #Send initialization completion signal via PRD
     ipcA.sendPRDEDIT(targetProcess = 'MAIN', prdAddress = '_MANAGERINITIALIZED', prdContent = True)
 
@@ -70,6 +71,7 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, sim
 
     #Terminate IPCA (Necessary as it has its own thread running)
     ipcA.terminate()
+    ipcA.processFARRs()
 #PROCESSES END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -82,6 +84,7 @@ def far_terminateProgram(*functionParams):
     for analyzerName  in _PROCESSES_ANALYZERS:  ipcA.sendFAR(targetProcess = analyzerName,  functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
     for simulatorName in _PROCESSES_SIMULATORS: ipcA.sendFAR(targetProcess = simulatorName, functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
     ipcA.terminate()
+    ipcA.processFARRs()
     continueLoop = False
 
 #'__main__' Function
@@ -173,7 +176,7 @@ if __name__ == "__main__":
         print(" * Multiprocessing Queues Generated")
         #MAIN IPC Assistant Initialization
         global ipcA
-        ipcA = ipc.IPCAssistant('MAIN', ipc_Queues, programID = _PROGRAM_ID, socketConfig = programConfig['IPC'])
+        ipcA = ipc.IPCAssistant('MAIN', ipc_Queues, programID = _PROGRAM_ID, socketConfig = programConfig['IPC'], remoteReady = False)
         ipcA.addFARHandler('TERMINATEPROGRAM', far_terminateProgram, executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
         print(" * MAIN Process IPCA Initialized")
         #Completion Comment
@@ -239,6 +242,11 @@ if __name__ == "__main__":
     for analyzerName  in _PROCESSES_ANALYZERS:  ipcA.sendPRDEDIT(targetProcess = analyzerName,  prdAddress = '_STARTPROCESSLOOP', prdContent = True)
     for simulatorName in _PROCESSES_SIMULATORS: ipcA.sendPRDEDIT(targetProcess = simulatorName, prdAddress = '_STARTPROCESSLOOP', prdContent = True)
 
+    try:
+        ipcA.startRemote()
+    except Exception as e:
+        print(termcolor.colored(" * Unable to start IPC socket listener\n *", 'red'), termcolor.colored(e, 'red'))
+        far_terminateProgram()
     while (continueLoop == True):
         ipcA.processFARs()
         ipcA.processFARRs()

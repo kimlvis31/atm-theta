@@ -48,7 +48,7 @@ class CurrencyAnalysisConfigurations:
     #IPC Handlers ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_addConfiguration(self, requester, requestID, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             return
 
         #[2]: CAC Add
@@ -58,7 +58,7 @@ class CurrencyAnalysisConfigurations:
     
     def __far_removeConfiguration(self, requester, requestID, currencyAnalysisConfigurationCode):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             return
         
         #[2]: CAC Removal

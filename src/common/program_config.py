@@ -38,49 +38,43 @@ def _validateEndpoint(endpoint, field):
         raise ValueError(f'{field}.port must be an integer between 1 and 65535')
 
 
-def normalizeProgramConfig(config, programID, commonAuthKey):
-    if programID not in _PROGRAM_PORTS:
-        raise ValueError('Unknown program ID')
+def _normalizeSharedConfig(config, commonAuthKey):
     if not isinstance(config, dict):
         raise ValueError('Program configuration must be an object')
     result = config.copy()
 
-    #---Application and Worker Settings
+    #[1]: Normalize settings shared by all four programs.
     for name, default in (('SACMaxAttempts', 10), ('nAnalyzers', 1), ('nSimulators', 1)):
         value = config.get(name, default)
         result[name] = value if isinstance(value, int) and value >= 1 else default
     interval = config.get('SACInterval_s', 0.2)
     result['SACInterval_s'] = interval if type(interval) in (int, float) and interval > 0 else 0.1
 
-    #---IPC Defaults and Local Overrides
-    localIPC = config.get('IPC', {})
-    if not isinstance(localIPC, dict):
+    #[2]: Keep one shared endpoint map and preserve unknown IPC fields.
+    commonIPC = config.get('IPC', {})
+    if not isinstance(commonIPC, dict):
         raise ValueError('IPC must be an object')
-    defaultPeers = {peerID: {'host': '127.0.0.1', 'port': port}
-                    for peerID, port in _PROGRAM_PORTS.items() if peerID != programID}
     socketConfig = {'enabled':             True,
-                    'programID':           programID,
                     'host':                '127.0.0.1',
-                    'port':                _PROGRAM_PORTS[programID],
-                    'peers':               defaultPeers,
+                    'ports':               _PROGRAM_PORTS.copy(),
                     'authKey':             commonAuthKey,
                     'connectTimeout_s':    2.0,
                     'requestTimeout_s':    10.0,
                     'reconnectInterval_s': 1.0,
+                    'prdResyncInterval_s': 5.0,
                     'maxMessageBytes':     16 * 1024 * 1024}
-    socketConfig.update(localIPC)
-    if type(socketConfig['enabled']) is not bool or socketConfig['programID'] != programID:
-        raise ValueError('IPC.enabled must be a boolean and IPC.programID must match the entry point')
-    _validateEndpoint(socketConfig, 'IPC')
+    socketConfig.update(commonIPC)
+    if type(socketConfig['enabled']) is not bool:
+        raise ValueError('IPC.enabled must be a boolean')
+    ports = socketConfig['ports']
+    if not isinstance(ports, dict) or set(ports) != set(_PROGRAM_PORTS):
+        raise ValueError('IPC.ports must contain exactly the four program IDs')
+    for programID, port in ports.items():
+        _validateEndpoint({'host': socketConfig['host'], 'port': port}, f'IPC.ports.{programID}')
+    if len(set(ports.values())) != len(ports):
+        raise ValueError('IPC.ports must use a different port for each program')
     _validateAuthKey(socketConfig['authKey'])
-    peers = socketConfig['peers']
-    if not isinstance(peers, dict):
-        raise ValueError('IPC.peers must be an object')
-    for peerID, endpoint in peers.items():
-        if peerID not in _PROGRAM_PORTS or peerID == programID:
-            raise ValueError('IPC.peers must contain only remote program IDs')
-        _validateEndpoint(endpoint, f'IPC.peers.{peerID}')
-    for name in ('connectTimeout_s', 'requestTimeout_s', 'reconnectInterval_s'):
+    for name in ('connectTimeout_s', 'requestTimeout_s', 'reconnectInterval_s', 'prdResyncInterval_s'):
         seconds = socketConfig[name]
         if type(seconds) not in (int, float) or not 0 < seconds < math.inf:
             raise ValueError(f'IPC.{name} must be a finite positive number')
@@ -89,6 +83,27 @@ def normalizeProgramConfig(config, programID, commonAuthKey):
         raise ValueError('IPC.maxMessageBytes must be an integer between 1 and 4294967295')
     result['IPC'] = socketConfig
     return result
+
+
+def _selectProgramConfig(shared, programID):
+    config       = shared.copy()
+    socketConfig = shared['IPC'].copy()
+    ports        = socketConfig['ports']
+
+    #[1]: Derive listen and peer endpoints from the same shared port map.
+    socketConfig['programID'] = programID
+    socketConfig['port']      = ports[programID]
+    socketConfig['peers']     = {peerID: {'host': socketConfig['host'], 'port': port}
+                               for peerID, port in ports.items() if peerID != programID}
+    config['IPC'] = socketConfig
+    return config
+
+
+def normalizeProgramConfig(config, programID, commonAuthKey):
+    if programID not in _PROGRAM_PORTS:
+        raise ValueError('Unknown program ID')
+    shared = _normalizeSharedConfig(config, commonAuthKey)
+    return _selectProgramConfig(shared, programID)
 
 
 #Configuration File Access ------------------------------------------------------------------------------
@@ -142,28 +157,17 @@ def _configLock():
 def loadProgramConfig(pathProject, programID):
     if programID not in _PROGRAM_PORTS:
         raise ValueError('Unknown program ID')
-    configRoot = Path(pathProject) / 'sys' / 'configs'
-    commonPath = configRoot / 'common' / 'prog.config'
-    family, role = programID.split('-')
-    localPath = configRoot / family / role / 'prog.config'
+    commonPath = Path(pathProject) / 'sys' / 'configs' / 'common' / 'prog.config'
     with _configLock():
-        common = _readConfig(commonPath)
+        #[1]: All entry points read and update only the original common file.
+        common    = _readConfig(commonPath)
         commonIPC = common.get('IPC', {})
         if not isinstance(commonIPC, dict):
             raise ValueError('Common IPC must be an object')
-        newKey = 'authKey' not in commonIPC
-        authKey = secrets.token_hex(32) if newKey else commonIPC['authKey']
-        _validateAuthKey(authKey)
-        local = _readConfig(localPath)
-        config = normalizeProgramConfig(local, programID, authKey)
-        if newKey:
-            _writeConfig(commonPath, {**common, 'IPC': {**commonIPC, 'authKey': authKey}})
-        #Keep inherited credentials in the common file so key rotation takes
-        #effect at the next launch. Explicit local overrides stay in their file.
-        savedIPC = config['IPC'].copy()
-        if 'authKey' not in local.get('IPC', {}):
-            del savedIPC['authKey']
-        saved = {**config, 'IPC': savedIPC}
-        if saved != local:
-            _writeConfig(localPath, saved)
-    return config
+        authKey = commonIPC['authKey'] if 'authKey' in commonIPC else secrets.token_hex(32)
+        shared  = _normalizeSharedConfig(common, authKey)
+
+        #[2]: Validate every shared endpoint before persisting defaults or a key.
+        if shared != common:
+            _writeConfig(commonPath, shared)
+    return _selectProgramConfig(shared, programID)

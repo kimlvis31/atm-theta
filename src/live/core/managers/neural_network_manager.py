@@ -864,11 +864,11 @@ class NeuralNetworkManager:
                 elif (_rr_result == 'UEO'): pass
     #<GUI>
     def __far_initializeNeuralNetwork(self, requester, requestID, neuralNetworkCode, initialization, controlKey):
-        if (requester == 'GUI'): 
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__initializeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, initialization = initialization, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'INITIALIZENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_generateNeuralNetwork(self, requester, requestID, neuralNetworkCode, neuralNetworkType, initialization, nKlines, hiddenLayers, outputLayer, controlKey):
-        if (requester == 'GUI'): 
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__generateNeuralNetwork(neuralNetworkCode  = neuralNetworkCode, 
                                                    neuralNetworkType  = neuralNetworkType, 
                                                    initialization     = initialization, 
@@ -878,11 +878,11 @@ class NeuralNetworkManager:
                                                    controlKey         = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'GENERATENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_removeNeuralNetwork(self, requester, requestID, neuralNetworkCode, controlKey):
-        if (requester == 'GUI'): 
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate):
-        if (requester == 'GUI'): 
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
                                          targetCurrencySymbol = targetCurrencySymbol, 
@@ -895,7 +895,7 @@ class NeuralNetworkManager:
                                          learningRate         = learningRate)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_runPerformanceTest(self, requester, requestID, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):
-        if (requester == 'GUI'): 
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__addPerformanceTest(neuralNetworkCode    = neuralNetworkCode, 
                                                 targetCurrencySymbol = targetCurrencySymbol, 
                                                 targetRange          = targetRange, 
@@ -903,7 +903,7 @@ class NeuralNetworkManager:
                                                 swingRange           = swingRange)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNPERFORMANCETESTREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_removeProcess(self, requester, requestID, processCode, controlKey):
-        if (requester == 'GUI'):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             _result = self.__removeProcess(processCode = processCode, controlKey = controlKey)
             return {'processCode': processCode, 'responseOn': 'REMOVEPROCESSREQUEST', 'result': _result['result'], 'message': _result['message']}
     #<COMMON>

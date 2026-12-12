@@ -4853,7 +4853,7 @@ class BinanceAPIManager:
     #<GUI>
     def __far_updateConfiguration(self, requester, requestID, newConfiguration):
         #[1]: Source Check
-        if requester != 'GUI': return
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)): return
 
         #[2]: Configuration Update
         #---[2-1]: Rate Limit IP Sharing Number

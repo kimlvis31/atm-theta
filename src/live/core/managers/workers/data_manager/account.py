@@ -847,7 +847,7 @@ class Worker:
     #FAR & FARR Handlers ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_readDBStatus(self, requester, requestID):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'type':     'account',
                                                    'result':   None, 
@@ -937,7 +937,7 @@ class Worker:
 
     def __far_fetchTradeLog(self, requester, requestID, localID):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':      False,
                                                    'localID':     localID,
@@ -957,7 +957,7 @@ class Worker:
     
     def __far_fetchPeriodicReports(self, requester, requestID, localID):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':          False,
                                                    'localID':         localID,

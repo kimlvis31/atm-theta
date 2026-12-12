@@ -21,6 +21,10 @@ _MAX_INCOMING = 16
 _QUEUE_LIMIT = 256
 
 
+class DeliveryUnknown(ConnectionError):
+    """The payload may have reached the peer; commands must not be replayed."""
+
+
 def _programName(name):
     if not isinstance(name, str) or not name or '/' in name or len(name.encode('utf-8')) > 255:
         raise ValueError('IPC program ID must be 1..255 UTF-8 bytes without a slash')
@@ -56,7 +60,7 @@ class SocketSettings:
         self.maxMessageBytes = config.get('maxMessageBytes', 16 * 1024 * 1024)
         if type(self.maxMessageBytes) is not int or not 1 <= self.maxMessageBytes <= 0xFFFFFFFF:
             raise ValueError('Invalid IPC maxMessageBytes')
-        for name, default in (('connectTimeout_s', 2.0), ('requestTimeout_s', 30.0), ('reconnectInterval_s', 0.25)):
+        for name, default in (('connectTimeout_s', 2.0), ('requestTimeout_s', 30.0), ('reconnectInterval_s', 0.25), ('prdResyncInterval_s', 5.0)):
             value = config.get(name, default)
             if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
                 raise ValueError(f'Invalid IPC {name}')
@@ -106,11 +110,12 @@ def _verify(received, expected):
 class SocketBridge:
     #Initialization ----------------------------------------------------------------------------------
     # One FIFO sender per peer. Each message gets fresh client and server challenges.
-    def __init__(self, settings, receive, failed, log):
+    def __init__(self, settings, receive, failed, log, resync = None):
         self.settings = settings
         self.receive = receive
         self.failed = failed
         self.log = log
+        self.resync = resync
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.sockets = set()
@@ -156,7 +161,18 @@ class SocketBridge:
 
     def _sendLoop(self, peer):
         outbox = self.outboxes[peer]
+        nextResync = time.monotonic() + self.settings.prdResyncInterval_s
         while not self.stopped.is_set():
+            if self.resync is not None and time.monotonic() >= nextResync:
+                try:
+                    for payload, deadline in self.resync(peer):
+                        if self.stopped.is_set():
+                            break
+                        self._sendToPeer(peer, payload, deadline)
+                except Exception as error:
+                    if not self.stopped.is_set():
+                        self.log(f'IPC PRD resynchronization to {peer} deferred: {error}')
+                nextResync = time.monotonic() + self.settings.prdResyncInterval_s
             try:
                 payload, deadline, failureInfo = outbox.get(timeout = 0.25)
             except queue.Empty:
@@ -165,6 +181,7 @@ class SocketBridge:
                 self._sendToPeer(peer, payload, deadline)
             except Exception as error:
                 self.failed(*failureInfo, error)
+                nextResync = time.monotonic()
 
     def _sendToPeer(self, peer, payload, deadline):
         cfg = self.settings
@@ -189,9 +206,13 @@ class SocketBridge:
                 _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'server', context))
                 length = _FRAME_LENGTH.pack(len(payload))
                 _write(sock, _tag(cfg.authKey, b'client', context + length) + length, deadline)
-                _write(sock, payload, deadline)
-                _write(sock, _tag(cfg.authKey, b'message', context + length, payload), deadline)
-                _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'accepted', context))
+                try:
+                    # After transmission starts, losing the connection/ACK cannot prove rejection.
+                    _write(sock, payload, deadline)
+                    _write(sock, _tag(cfg.authKey, b'message', context + length, payload), deadline)
+                    _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'accepted', context))
+                except Exception as error:
+                    raise DeliveryUnknown(f'IPC acceptance could not be confirmed: {error}') from error
                 return
         raise ConnectionAbortedError('IPC bridge closed')
 
@@ -259,7 +280,8 @@ class SocketBridge:
                 raise ConnectionError('IPC bridge closed')
             self.outboxes[peer].put_nowait((payload, deadline, failureInfo))
 
-    def close(self):
+    def close(self, timeout_s = 2.0):
+        deadline = time.monotonic() + max(0.0, timeout_s)
         with self.lock:
             self.stopped.set()
             sockets = tuple(self.sockets)
@@ -271,12 +293,12 @@ class SocketBridge:
                 pass
         for worker in self.workers:
             if worker is not threading.current_thread():
-                worker.join()
+                worker.join(max(0.0, deadline - time.monotonic()))
         with self.lock:
             readers = tuple(self.incoming)
         for worker in readers:
             if worker is not threading.current_thread():
-                worker.join()
+                worker.join(max(0.0, deadline - time.monotonic()))
         for outbox in self.outboxes.values():
             while True:
                 try:
@@ -284,3 +306,5 @@ class SocketBridge:
                 except queue.Empty:
                     break
                 self.failed(*failureInfo, ConnectionAbortedError('IPC bridge closed before delivery'))
+        return not any(worker.is_alive() for worker in (*self.workers, *readers)
+                       if worker is not threading.current_thread())

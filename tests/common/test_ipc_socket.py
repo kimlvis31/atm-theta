@@ -7,8 +7,10 @@ import threading
 import time
 import unittest
 from contextlib import ExitStack
+from unittest import mock
 
 from common import ipc
+from common import ipc_socket
 
 
 def makeConfigs():
@@ -49,20 +51,22 @@ class IPCTests(unittest.TestCase):
     def setUp(self):
         self.assistants = []
 
-    def makeAssistant(self, name, queues, config=None):
+    def makeAssistant(self, name, queues, config = None, remoteReady = True):
         if config is None:
             assistant = ipc.IPCAssistant(name, queues)
         else:
-            assistant = ipc.IPCAssistant(name, queues, config['programID'], config)
+            assistant = ipc.IPCAssistant(name, queues, config['programID'], config,
+                                         remoteReady = remoteReady)
         self.assistants.append(assistant)
         self.addCleanup(assistant.terminate)
         return assistant
 
-    def waitFor(self, condition, timeout=6):
+    def waitFor(self, condition, timeout = 6, drainFARs = True):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             for assistant in self.assistants:
-                assistant.processFARs()
+                if drainFARs:
+                    assistant.processFARs()
                 assistant.processFARRs()
             if condition():
                 return
@@ -292,3 +296,264 @@ class IPCTests(unittest.TestCase):
         gateway.terminate()
         with self.assertRaises(OSError):
             socket.create_connection((receiver['host'], receiver['port']), timeout=1).close()
+
+    def testRequesterMatchingRetainsExplicitProgramIdentity(self):
+        config = makeConfigs()['live-core']
+        worker = self.makeAssistant('WORKER', {'WORKER': queue.Queue()}, config)
+        cases = (
+            ('MAIN', (), True),
+            ('research-core/MAIN', (), False),
+            ('research-core/MAIN', ('research-core',), True),
+            ('research-core/WORKER', ('research-core',), False),
+            ('live-core/MAIN', ('live-core',), False),
+            ('unknown/MAIN', ('unknown',), False),
+            ('research-core/MAIN/extra', ('research-core',), False),
+            ('research-core/MAIN', ('research',), False),
+        )
+        for requester, allowedPrograms, expected in cases:
+            with self.subTest(requester = requester, allowedPrograms = allowedPrograms):
+                self.assertEqual(worker.requesterMatches(requester, 'MAIN', allowedPrograms), expected)
+
+    def testListenerStartsAfterExplicitReadiness(self):
+        configs = makeConfigs()
+        receiver = configs['research-core']
+        queues = {name: queue.Queue() for name in ('MAIN', 'WORKER')}
+        gateway = self.makeAssistant('MAIN', queues, receiver, remoteReady = False)
+        worker = self.makeAssistant('WORKER', queues, receiver, remoteReady = False)
+        with self.assertRaises(OSError):
+            socket.create_connection((receiver['host'], receiver['port']), timeout = 0.2).close()
+
+        seen = []
+        worker.addFARHandler('ready', lambda requester, requestID: seen.append(requester) or 'ready',
+                             ipc._THREADTYPE_AT)
+        self.assertTrue(worker.startRemote())
+        self.assertTrue(gateway.startRemote())
+        self.assertTrue(gateway.startRemote())
+        _, source = self.makeProgram(configs['live-core'])
+        replies = []
+        requestID = source.sendFAR('research-core/WORKER', 'ready', {},
+                                   lambda *args: replies.append(args))
+        self.waitFor(lambda: len(replies) == 1)
+        self.assertEqual(seen, ['live-core/WORKER'])
+        self.assertEqual(replies, [('research-core/WORKER', requestID, 'ready')])
+
+    def testExpiryMonitorRunsWhileAssistantHandlerIsBlocked(self):
+        mainThread = threading.get_ident()
+        for callbackMode in (ipc._THREADTYPE_MT, ipc._THREADTYPE_AT):
+            with self.subTest(callbackMode = callbackMode):
+                config = makeConfigs()['live-core']
+                config['requestTimeout_s'] = 0.15
+                queues = {name: queue.Queue() for name in ('MAIN', 'WORKER')}
+                source = self.makeAssistant('WORKER', queues, config)
+                entered = threading.Event()
+                release = threading.Event()
+                self.addCleanup(release.set)
+                assistantThread = []
+                def block(requester):
+                    assistantThread.append(threading.get_ident())
+                    entered.set()
+                    release.wait(3)
+                source.addFARHandler('block', block, ipc._THREADTYPE_AT)
+                queues['WORKER'].put(('MAIN', ipc._MESSAGETYPE_FAR, ('block', {}, None)))
+                self.assertTrue(entered.wait(2), 'The AT handler did not enter')
+                replies = []
+                def receive(*args):
+                    replies.append((threading.get_ident(), args))
+                requestID = source.sendFAR('research-core/WORKER', 'hold', {}, receive, callbackMode)
+                self.assertIsNotNone(requestID)
+                def requestExpired():
+                    with source._IPCAssistant__requestLock:
+                        return requestID not in source._IPCAssistant__remoteRequests
+
+                #[1]: State expiry proceeds without releasing the receiver thread.
+                self.waitFor(requestExpired)
+                if callbackMode == ipc._THREADTYPE_AT:
+                    self.assertEqual(replies, [])
+                else:
+                    source.processFARRs()
+                    self.assertEqual(replies, [(mainThread,
+                                               ('research-core/WORKER', requestID, ipc._FAR_TIMEOUT))])
+                release.set()
+                self.waitFor(lambda: len(replies) == 1)
+                self.assertEqual(replies[0][1], ('research-core/WORKER', requestID, ipc._FAR_TIMEOUT))
+                expectedThread = mainThread if callbackMode == ipc._THREADTYPE_MT else assistantThread[0]
+                self.assertEqual(replies[0][0], expectedThread)
+
+    def testBoundedTerminationRetainsFinalMainThreadCallback(self):
+        config = makeConfigs()['live-core']
+        queues = {name: queue.Queue() for name in ('MAIN', 'WORKER')}
+        source = self.makeAssistant('WORKER', queues, config)
+        entered = threading.Event()
+        release = threading.Event()
+        self.addCleanup(release.set)
+        def block(requester):
+            entered.set()
+            release.wait(3)
+        source.addFARHandler('block', block, ipc._THREADTYPE_AT)
+        queues['WORKER'].put(('MAIN', ipc._MESSAGETYPE_FAR, ('block', {}, None)))
+        self.assertTrue(entered.wait(2), 'The AT handler did not enter')
+        replies = []
+        requestID = source.sendFAR('research-core/WORKER', 'hold', {}, lambda *args: replies.append(args))
+        started = time.monotonic()
+        self.assertFalse(source.terminate(timeout_s = 0.05))
+        self.assertLess(time.monotonic() - started, 0.75)
+        self.assertEqual(replies, [])
+        source.processFARRs()
+        self.assertEqual(replies, [('research-core/WORKER', requestID, ipc._FAR_DELIVERYUNKNOWN)])
+        release.set()
+        self.assertTrue(source.terminate(timeout_s = 1.5))
+        source.processFARRs()
+        self.assertEqual(len(replies), 1)
+
+    def testLostAcceptanceAckReportsUnknownWithoutReplayingCommand(self):
+        configs = makeConfigs()
+        _, source = self.makeProgram(configs['live-core'])
+        _, worker = self.makeProgram(configs['research-core'])
+        seen = []
+        replies = []
+        worker.addFARHandler('record', lambda *args: seen.append(args),
+                             ipc._THREADTYPE_AT, immediateResponse = False)
+        originalWrite = ipc_socket._write
+        lostAck = threading.Event()
+        def writeWithoutFirstAck(sock, data, deadline):
+            if (threading.current_thread().name.endswith('-reader')
+                    and len(data) == ipc_socket._DIGEST_BYTES and not lostAck.is_set()):
+                lostAck.set()
+                raise ConnectionError('Simulated acceptance ACK loss')
+            return originalWrite(sock, data, deadline)
+
+        #[1]: The recipient accepts the command, but confirmation never reaches its sender.
+        with mock.patch.object(ipc_socket, '_write', writeWithoutFirstAck):
+            requestID = source.sendFAR('research-core/WORKER', 'record', {},
+                                       lambda *args: replies.append(args))
+            self.waitFor(lambda: len(replies) == 1 and len(seen) == 1)
+        self.assertTrue(lostAck.is_set())
+        self.assertEqual(replies, [('research-core/WORKER', requestID, ipc._FAR_DELIVERYUNKNOWN)])
+        worker.addFARHandler('barrier', lambda *_: 'ready', ipc._THREADTYPE_AT)
+        source.sendFAR('research-core/WORKER', 'barrier', {}, lambda *args: replies.append(args))
+        self.waitFor(lambda: len(replies) == 2)
+        self.assertEqual(replies[-1][2], 'ready')
+        self.assertEqual(len(seen), 1)
+
+    def testMainThreadRemoteCallExpiresBeforeItsQueuedInvocation(self):
+        configs = makeConfigs()
+        configs['live-core']['requestTimeout_s'] = 0.4
+        _, source = self.makeProgram(configs['live-core'])
+        _, worker = self.makeProgram(configs['research-core'])
+        seen = []
+        replies = []
+        expired = threading.Event()
+        worker.addFARHandler('record', lambda *args: seen.append(args), ipc._THREADTYPE_MT)
+        def receive(*args):
+            replies.append(args)
+            expired.set()
+        requestID = source.sendFAR('research-core/WORKER', 'record', {}, receive, ipc._THREADTYPE_AT)
+        self.waitFor(lambda: bool(worker._IPCAssistant__FARs_MT), drainFARs = False)
+        self.assertTrue(expired.wait(2), 'The queued MT call did not expire')
+        worker.processFARs()
+        self.assertEqual(seen, [])
+        self.assertEqual(replies, [('research-core/WORKER', requestID, ipc._FAR_TIMEOUT)])
+
+    def testAssistantThreadRemoteCallExpiresWhileWaitingInLocalQueue(self):
+        configs = makeConfigs()
+        configs['live-core']['requestTimeout_s'] = 0.2
+        _, source = self.makeProgram(configs['live-core'])
+        _, worker = self.makeProgram(configs['research-core'])
+        entered = threading.Event()
+        release = threading.Event()
+        barrier = threading.Event()
+        expired = threading.Event()
+        self.addCleanup(release.set)
+        seen = []
+        replies = []
+        def block(requester):
+            entered.set()
+            release.wait(3)
+        worker.addFARHandler('block', block, ipc._THREADTYPE_AT)
+        worker.addFARHandler('record', lambda *args: seen.append(args), ipc._THREADTYPE_AT)
+        worker.addFARHandler('barrier', lambda requester: barrier.set(), ipc._THREADTYPE_AT)
+        workerQueue = worker._IPCAssistant__queues['WORKER']
+        workerQueue.put(('MAIN', ipc._MESSAGETYPE_FAR, ('block', {}, None)))
+        self.assertTrue(entered.wait(2), 'The receiver AT handler did not enter')
+        def receive(*args):
+            replies.append(args)
+            expired.set()
+        requestID = source.sendFAR('research-core/WORKER', 'record', {}, receive, ipc._THREADTYPE_AT)
+        self.waitFor(lambda: not workerQueue.empty(), drainFARs = False)
+        self.assertTrue(expired.wait(2), 'The queued AT call did not expire')
+        release.set()
+        workerQueue.put(('MAIN', ipc._MESSAGETYPE_FAR, ('barrier', {}, None)))
+        self.assertTrue(barrier.wait(2), 'The receiver did not drain the expired call')
+        self.assertEqual(seen, [])
+        self.assertEqual(replies, [('research-core/WORKER', requestID, ipc._FAR_TIMEOUT)])
+
+    def testReconnectResynchronizesCurrentPRDWithoutReplayingCalls(self):
+        configs = makeConfigs()
+        configs['live-core'].update(connectTimeout_s = 0.15, requestTimeout_s = 1.0,
+                                    prdResyncInterval_s = 0.05)
+        source, _ = self.makeProgram(configs['live-core'])
+        gateway, worker = self.makeProgram(configs['research-core'])
+        target = 'research-core/WORKER'
+        origin = 'live-core/MAIN'
+        seen = []
+        replies = []
+        worker.addFARHandler('record', lambda requester, requestID, value: seen.append(value) or value,
+                             ipc._THREADTYPE_AT)
+        source.sendPRDEDIT(target, 'obsolete', {'old': 1})
+        source.sendPRDEDIT(target, 'current', {'rank': 1})
+        published = {'nested': {'values': [1, 2]}}
+        source.sendPRDEDIT(target, 'published', published)
+        source.sendFAR(target, 'record', {'value': 'before'}, lambda *args: replies.append(args))
+        self.waitFor(lambda: worker.getPRD(origin, 'obsolete') == {'old': 1}
+                     and worker.getPRD(origin, 'published') == {'nested': {'values': [1, 2]}}
+                     and len(replies) == 1)
+        self.assertTrue(gateway.terminate())
+        published['nested']['values'].append(99)
+
+        #[1]: State changes while disconnected; an unsuccessful command stays final.
+        self.assertTrue(source.sendPRDREMOVE(target, 'obsolete'))
+        self.assertTrue(source.sendPRDEDIT(target, 'current', {'rank': 2}))
+        source.sendFAR(target, 'record', {'value': 'offline'}, lambda *args: replies.append(args))
+        self.waitFor(lambda: len(replies) == 2)
+        self.assertIn(replies[-1][2], (ipc._FAR_DELIVERYFAILED, ipc._FAR_TIMEOUT))
+        self.assertEqual(worker.getPRD(origin, 'obsolete'), {'old': 1})
+        self.assertEqual(seen, ['before'])
+
+        #[2]: The existing worker receives the complete current snapshot after reconnect.
+        replacement = self.makeAssistant('MAIN', worker._IPCAssistant__queues,
+                                          configs['research-core'], remoteReady = False)
+        self.assertTrue(replacement.startRemote())
+        self.waitFor(lambda: worker.getPRD(origin, 'current') == {'rank': 2}
+                     and worker.getPRD(origin, 'obsolete') == ipc._PRD_INVALIDADDRESS)
+        self.assertEqual(worker.getPRD(origin, 'published'), {'nested': {'values': [1, 2]}})
+        source.sendFAR(target, 'record', {'value': 'after'}, lambda *args: replies.append(args))
+        self.waitFor(lambda: len(replies) == 3)
+        self.assertEqual(replies[-1][2], 'after')
+        self.assertEqual(seen, ['before', 'after'])
+
+    def testOlderSnapshotGenerationCannotOverwriteNewerState(self):
+        config = makeConfigs()['live-core']
+        queues = {'WORKER': queue.Queue()}
+        worker = self.makeAssistant('WORKER', queues, config)
+        barrier = threading.Event()
+        worker.addFARHandler('barrier', lambda requester: barrier.set(), ipc._THREADTYPE_AT)
+        origin = 'research-core/MAIN'
+        def deliverSnapshot(generation, revision, value):
+            barrier.clear()
+            snapshot = (generation, revision, {'state': value})
+            queues['WORKER'].put((origin, ipc._MESSAGETYPE_REMOTE,
+                                  (ipc._MESSAGETYPE_PRDSNAPSHOT, snapshot, time.monotonic() + 5)))
+            queues['WORKER'].put(('MAIN', ipc._MESSAGETYPE_FAR, ('barrier', {}, None)))
+            self.assertTrue(barrier.wait(2), 'The snapshot queue did not drain')
+
+        deliverSnapshot((200, 'b' * 32), 2, 'newer')
+        self.assertEqual(worker.getPRD(origin, 'state'), 'newer')
+        #[1]: An unseen older session stays stale even with a much larger revision.
+        deliverSnapshot((100, 'z' * 32), 999, 'unseen-old')
+        self.assertEqual(worker.getPRD(origin, 'state'), 'newer')
+        deliverSnapshot((200, 'b' * 32), 1, 'old-revision')
+        self.assertEqual(worker.getPRD(origin, 'state'), 'newer')
+        deliverSnapshot((300, 'a' * 32), 1, 'restarted')
+        self.assertEqual(worker.getPRD(origin, 'state'), 'restarted')
+        deliverSnapshot((200, 'b' * 32), 1000, 'old-session')
+        self.assertEqual(worker.getPRD(origin, 'state'), 'restarted')

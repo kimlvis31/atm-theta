@@ -48,7 +48,7 @@ class TradeConfigurations:
     #IPC Handlers ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_addConfiguration(self, requester, requestID, tradeConfigurationCode, tradeConfiguration):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             return
 
         #[2]: TC Add
@@ -58,7 +58,7 @@ class TradeConfigurations:
     
     def __far_removeConfiguration(self, requester, requestID, tradeConfigurationCode):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             return
         
         #[2]: TC Removal

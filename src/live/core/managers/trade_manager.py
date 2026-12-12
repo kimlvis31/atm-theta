@@ -242,7 +242,7 @@ class TradeManager:
     #<GUI>
     def __far_updateConfiguration(self, requester, requestID, newConfiguration):
         #[1]: Source Check
-        if requester != 'GUI':
+        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return
         
         #[2]: Configuration Update

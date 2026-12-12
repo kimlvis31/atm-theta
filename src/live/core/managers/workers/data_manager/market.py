@@ -3002,7 +3002,7 @@ class Worker:
 
     def __far_setMarketDataCollection(self, requester, requestID, symbols, mode):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result': None, 'message': f"Invalid Requester"}, 
                                  requestID      = requestID,
@@ -3020,7 +3020,7 @@ class Worker:
 
     def __far_readDBStatus(self, requester, requestID):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'type':     'market',
                                                    'result':   False, 
@@ -3035,7 +3035,7 @@ class Worker:
 
     def __far_resetMarketData(self, requester, requestID, symbols):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':  False,
                                                    'message': f"Invalid Requester"}, 
@@ -3053,7 +3053,7 @@ class Worker:
 
     def __far_refetchDummyMarketData(self, requester, requestID, symbols):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':  False, 
                                                    'message': f"Invalid Requester"}, 
@@ -3071,7 +3071,7 @@ class Worker:
 
     def __far_compressMarketDB(self, requester, requestID):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':  False, 
                                                    'message': f"Invalid Requester"}, 
@@ -3089,7 +3089,7 @@ class Worker:
 
     def __far_loadDummyMarketDataFromLocalNetwork(self, requester, requestID, symbols, ipAddress, portNumber, dbName, user, password):
         #[1]: Requester Check
-        if requester != 'GUI':
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'result':  False, 
                                                    'message': f"Invalid Requester"}, 

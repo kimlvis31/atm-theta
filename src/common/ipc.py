@@ -5,14 +5,17 @@ import traceback
 import queue
 import pickle
 import uuid
+import math
 from collections import deque
 from datetime import datetime, timezone, tzinfo
 
-_MESSAGETYPE_PRDEDIT   = 0
-_MESSAGETYPE_PRDREMOVE = 1
-_MESSAGETYPE_FAR       = 2
-_MESSAGETYPE_FARR      = 3
-_MESSAGETYPE_FORWARD   = 4
+_MESSAGETYPE_PRDEDIT     = 0
+_MESSAGETYPE_PRDREMOVE   = 1
+_MESSAGETYPE_FAR         = 2
+_MESSAGETYPE_FARR        = 3
+_MESSAGETYPE_FORWARD     = 4
+_MESSAGETYPE_REMOTE      = 5
+_MESSAGETYPE_PRDSNAPSHOT = 6
 
 _THREADTYPE_MT = 0
 _THREADTYPE_AT = 1
@@ -23,16 +26,18 @@ _RID_INITIALAVAILABLES = 1000
 _PRD_INVALIDADDRESS    = '#INVALIDADDRESS#'
 _FAR_INVALIDFUNCTIONID = '#INVALIDFUNCTIONID#'
 _FAR_DELIVERYFAILED    = '#DELIVERYFAILED#'
+_FAR_DELIVERYUNKNOWN   = '#DELIVERYUNKNOWN#'
 _FAR_TIMEOUT           = '#TIMEOUT#'
 
 class IPCAssistant:
     #Initialization ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, processName, queues, programID = None, socketConfig = None):
+    def __init__(self, processName, queues, programID = None, socketConfig = None, remoteReady = True):
         self.processName = processName
         self.__queues    = queues
         self.programID   = programID
         self.__settings  = None
         self.__bridge    = None
+        self.__remoteReady = False
         if socketConfig is not None and socketConfig.get('enabled', False):
             from common.ipc_socket import SocketSettings
             self.__settings = SocketSettings(programID, socketConfig)
@@ -42,7 +47,8 @@ class IPCAssistant:
         self.__messageInterpreters = {_MESSAGETYPE_PRDEDIT:   self.__messageInterpreter_PRDEDIT,
                                       _MESSAGETYPE_PRDREMOVE: self.__messageInterpreter_PRDREMOVE,
                                       _MESSAGETYPE_FAR:       self.__messageInterpreter_FAR,
-                                      _MESSAGETYPE_FARR:      self.__messageInterpreter_FARR}
+                                      _MESSAGETYPE_FARR:      self.__messageInterpreter_FARR,
+                                      _MESSAGETYPE_REMOTE:    self.__messageInterpreter_REMOTE}
 
         #Message Control
         self.__PRD = dict()
@@ -50,10 +56,16 @@ class IPCAssistant:
             self.__PRD[otherProcessName] = dict()
         self.__FARs_MT      = deque()
         self.__FARRs_MT     = deque()
+        self.__FARRs_AT     = deque()
         self.__FARHandlers  = dict()
         self.__FARRHandlers = dict()
         self.__requestLock = threading.RLock()
         self.__remoteRequests = dict()
+        self.__remotePRDVersions = dict()
+        self.__outgoingPRD = dict()
+        self.__prdGeneration = (time.monotonic_ns(), uuid.uuid4().hex)
+        self.__expiryStopped = threading.Event()
+        self.__thread_RequestExpiry = None
 
         #RID Control
         self.requestIDs_Availables = set(range(0, _RID_INITIALAVAILABLES))
@@ -62,29 +74,50 @@ class IPCAssistant:
         #Assistant Thread
         self.__continueLoop = True
         if self.processName == 'MAIN' and self.__settings is not None:
-            from common.ipc_socket import SocketBridge
-            self.__bridge = SocketBridge(self.__settings, self.__receiveRemote, self.__deliveryFailed,
-                                         lambda message: self.__logger(message, 'light_red'))
             self.__messageInterpreters[_MESSAGETYPE_FORWARD] = self.__forwardRemote
         self.__thread_MessageReceiver = threading.Thread(target = self.__receiveMessages, args = (), daemon = False)
         try:
             self.__thread_MessageReceiver.start()
+            if self.__settings is not None:
+                self.__thread_RequestExpiry = threading.Thread(target = self.__monitorRequests,
+                                                                name   = f'IPC-{self.processName}-expiry')
+                self.__thread_RequestExpiry.start()
+                if remoteReady:
+                    self.startRemote()
         except BaseException:
-            if self.__bridge is not None:
-                self.__bridge.close()
+            self.terminate()
             raise
     #Initialization END -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
 
     #Termination ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def terminate(self):
+    def terminate(self, timeout_s = 2.0):
+        if type(timeout_s) not in (int, float) or not math.isfinite(timeout_s) or timeout_s < 0:
+            raise ValueError('IPC termination timeout must be finite and nonnegative')
+        deadline = time.monotonic() + timeout_s
         with self.__requestLock:
             self.__continueLoop = False
+            self.__remoteReady = False
+            pending = tuple(self.__remoteRequests.items())
+            for requestID, (target, _) in pending:
+                # A dispatched request may already be executing, including after shutdown.
+                self.__messageInterpreter_FARR(target, (_FAR_DELIVERYUNKNOWN, requestID, True), deferAT = True)
+        self.__expiryStopped.set()
+        stopped = True
         if self.__bridge is not None:
-            self.__bridge.close()
-        if self.__thread_MessageReceiver is not threading.current_thread():
-            self.__thread_MessageReceiver.join()
+            stopped = self.__bridge.close(max(0.0, deadline - time.monotonic()))
+        if self.__thread_RequestExpiry is not None and self.__thread_RequestExpiry.ident is not None and self.__thread_RequestExpiry is not threading.current_thread():
+            self.__thread_RequestExpiry.join(max(0.0, deadline - time.monotonic()))
+            stopped = stopped and not self.__thread_RequestExpiry.is_alive()
+        if self.__thread_MessageReceiver.ident is not None and self.__thread_MessageReceiver is not threading.current_thread():
+            self.__thread_MessageReceiver.join(max(0.0, deadline - time.monotonic()))
+            stopped = stopped and not self.__thread_MessageReceiver.is_alive()
+        else:
+            stopped = False
+        if not stopped:
+            self.__logger('IPC termination is incomplete: a running Python handler cannot be forcibly canceled. MT final callbacks require processFARRs().', 'light_red')
+        return stopped
     #Termination END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -103,15 +136,15 @@ class IPCAssistant:
         myQueue = self.__queues[self.processName]
         mis     = self.__messageInterpreters
         logger  = self.__logger
-        nextExpiry = 0.0
         #[2]: Message Receiver Thread Loop
         while self.__continueLoop:
             #[2-1]: Expected Handling
             try: 
-                if self.__settings is not None and time.monotonic() >= nextExpiry:
-                    self.__expireRequests()
-                    nextExpiry = time.monotonic() + 0.1
+                while self.__FARRs_AT:
+                    self.__invokeFARR(*self.__FARRs_AT.popleft())
                 processFrom, messageType, messageContent = myQueue.get(timeout = 0.1 if self.__settings is not None else 1)
+                if not self.__continueLoop:
+                    break
                 mis[messageType](processFrom, messageContent)
             #[2-2]: On Queue Empty - Simply Ignore (When Queue Timeout Occurs While Being Empty)
             except queue.Empty:
@@ -124,17 +157,40 @@ class IPCAssistant:
                                       f" * Detailed Trace: {traceback.format_exc()}"),
                            color   = 'light_red')
 
-        # Close outstanding remote requests on the assistant thread. MT callbacks stay
-        # available to processFARRs even if the caller terminates before draining them.
-        with self.__requestLock:
-            pending = tuple(self.__remoteRequests.items())
-        for requestID, (target, _) in pending:
-            self.__messageInterpreter_FARR(target, (_FAR_DELIVERYFAILED, requestID, True))
+        # Preserve AT callback affinity; a blocked handler delays these callbacks.
+        while self.__FARRs_AT:
+            self.__invokeFARR(*self.__FARRs_AT.popleft())
         with self.__requestLock:
             for requestID in self.__FARRHandlers:
                 self.__retrieveRequestID(requestID)
             self.__FARRHandlers.clear()
         self.__FARs_MT.clear()
+
+    def __monitorRequests(self):
+        while not self.__expiryStopped.wait(0.05):
+            self.__expireRequests()
+
+    def __messageInterpreter_REMOTE(self, processName, content):
+        messageType, message, deadline = content
+        if not self.__remoteReady or time.monotonic() >= deadline:
+            return
+        if messageType == _MESSAGETYPE_FAR:
+            self.__messageInterpreter_FAR(processName, message, deadline)
+        elif messageType == _MESSAGETYPE_PRDSNAPSHOT:
+            generation, revision, snapshot = message
+            if (not isinstance(generation, tuple) or len(generation) != 2
+                    or type(generation[0]) is not int or generation[0] < 0 or not isinstance(generation[1], str)
+                    or type(revision) is not int or revision < 1 or not isinstance(snapshot, dict)):
+                raise ValueError('Invalid remote IPC PRD snapshot')
+            previous = self.__remotePRDVersions.get(processName)
+            # Loopback programs share the same monotonic clock, including across restarts.
+            if previous is not None and generation < previous[0]:
+                return
+            if previous is None or generation != previous[0] or revision > previous[1]:
+                self.__PRD[processName] = snapshot
+                self.__remotePRDVersions[processName] = (generation, revision)
+        else:
+            self.__messageInterpreters[messageType](processName, message)
 
     #---PRDEDIT
     def __messageInterpreter_PRDEDIT(self, processName, content):
@@ -183,10 +239,12 @@ class IPCAssistant:
                           color   = 'light_red')
 
     #---FAR
-    def __messageInterpreter_FAR(self, processName, content):
+    def __messageInterpreter_FAR(self, processName, content, deadline = None):
         #[1]: Identity
         requester = processName
         functionID, functionParams, requestID = content
+        if deadline is not None and time.monotonic() >= deadline:
+            return
 
         #[2]: Function ID Check
         farHandler = self.__FARHandlers.get(functionID, None)
@@ -205,7 +263,7 @@ class IPCAssistant:
         if hFunc is None: return
         #---[3-1]: Handle On Main Thread - Add To Queue
         if eThread == _THREADTYPE_MT: 
-            self.__FARs_MT.append((processName, functionID, functionParams, requestID))
+            self.__FARs_MT.append((processName, functionID, functionParams, requestID, deadline))
 
         #---[3-2]: Handle On Assistant Thread - Handle Now
         elif eThread == _THREADTYPE_AT:
@@ -217,6 +275,8 @@ class IPCAssistant:
                 kwargs = functionParams if isinstance(functionParams, dict) else {}
 
                 #[2-1-4]: Function Execution
+                if deadline is not None and (not self.__continueLoop or time.monotonic() >= deadline):
+                    return
                 functionResult = hFunc(*args, **kwargs)
 
                 #[2-1-5]: Dispatch Result (If Response Is Needed Immediately And Response Is Expected)
@@ -229,7 +289,7 @@ class IPCAssistant:
                               color   = 'light_red')
 
     #---FARR
-    def __messageInterpreter_FARR(self, processName, content, expiryOnly = False):
+    def __messageInterpreter_FARR(self, processName, content, expiryOnly = False, deferAT = False):
         functionResult, requestID, complete = content
         with self.__requestLock:
             handler = self.__FARRHandlers.get(requestID)
@@ -256,6 +316,9 @@ class IPCAssistant:
             if eThread == _THREADTYPE_MT:
                 self.__FARRs_MT.append(invocation)
                 return
+            if deferAT:
+                self.__FARRs_AT.append(invocation)
+                return
         self.__invokeFARR(*invocation)
 
     def __invokeFARR(self, handler, responder, requestID, functionResult, releaseID):
@@ -273,7 +336,7 @@ class IPCAssistant:
         with self.__requestLock:
             expired = [(rid, target) for rid, (target, deadline) in self.__remoteRequests.items() if deadline <= now]
         for rid, target in expired:
-            self.__messageInterpreter_FARR(target, (_FAR_TIMEOUT, rid, True), expiryOnly = True)
+            self.__messageInterpreter_FARR(target, (_FAR_TIMEOUT, rid, True), expiryOnly = True, deferAT = True)
 
     #---RID Issuance & Retreival
     def __issueRequestID(self):
@@ -309,7 +372,9 @@ class IPCAssistant:
             #[2-1]: Expected Processing
             try:
                 #[2-1-1]: Queue Pop
-                requester, functionID, functionParams, requestID = fars_MT.popleft()
+                requester, functionID, functionParams, requestID, deadline = fars_MT.popleft()
+                if deadline is not None and (not self.__continueLoop or time.monotonic() >= deadline):
+                    continue
 
                 #[2-1-2]: Handler
                 farHandler = farHandlers[functionID]
@@ -323,6 +388,8 @@ class IPCAssistant:
                 kwargs = functionParams if isinstance(functionParams, dict) else {}
 
                 #[2-1-4]: Function Execution
+                if deadline is not None and (not self.__continueLoop or time.monotonic() >= deadline):
+                    continue
                 functionResult = hFunc(*args, **kwargs)
 
                 #[2-1-5]: Dispatch Result (If Response Is Needed Immediately And Response Is Expected)
@@ -344,13 +411,45 @@ class IPCAssistant:
 
 
     #Interfaces -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def startRemote(self):
+        # Applications defer this until all local handlers and managers are ready.
+        with self.__requestLock:
+            if not self.__continueLoop:
+                return False
+            if self.__settings is None:
+                return True
+            if self.__remoteReady:
+                return True
+            self.__remoteReady = True
+            try:
+                if self.processName == 'MAIN':
+                    from common.ipc_socket import SocketBridge
+                    self.__bridge = SocketBridge(self.__settings, self.__receiveRemote, self.__deliveryFailed,
+                                                 lambda message: self.__logger(message, 'light_red'), self.__resyncPRD)
+            except BaseException:
+                self.__remoteReady = False
+                raise
+        return True
+
+    def requesterMatches(self, requester, processName, allowedPrograms = ()):
+        # The role check must not discard the program identity used to route replies.
+        if not isinstance(requester, str) or not isinstance(processName, str) or not processName or '/' in processName:
+            return False
+        if requester == processName:
+            return True
+        if isinstance(allowedPrograms, str):
+            allowedPrograms = (allowedPrograms,)
+        program, separator, process = requester.partition('/')
+        return bool(separator and process == processName and program in allowedPrograms
+                    and self.__settings is not None and program in self.__settings.peers)
+
     def __splitAddress(self, target):
         if not isinstance(target, str) or not target:
             raise ValueError('Invalid IPC process address')
         program, separator, process = target.partition('/')
         if not separator:
             return None, program
-        if not program or not process or '/' in process:
+        if not program or not process or '/' in process or len(process.encode('utf-8')) > 255:
             raise ValueError('Expected an IPC address of the form program/process')
         if program == self.programID:
             return None, process
@@ -363,26 +462,77 @@ class IPCAssistant:
         sender, target, messageType, message, deadline = pickle.loads(payload)
         if not isinstance(sender, str) or not sender or '/' in sender or target not in self.__queues:
             raise ValueError('Invalid remote IPC route')
-        if messageType not in (_MESSAGETYPE_PRDEDIT, _MESSAGETYPE_PRDREMOVE, _MESSAGETYPE_FAR, _MESSAGETYPE_FARR):
+        if messageType not in (_MESSAGETYPE_PRDEDIT, _MESSAGETYPE_PRDREMOVE, _MESSAGETYPE_FAR, _MESSAGETYPE_FARR, _MESSAGETYPE_PRDSNAPSHOT):
             raise ValueError('Invalid remote IPC message type')
-        if not self.__continueLoop or time.monotonic() >= deadline:
+        if type(deadline) not in (float, int) or not math.isfinite(deadline):
+            raise ValueError('Invalid remote IPC deadline')
+        if not self.__continueLoop or not self.__remoteReady or time.monotonic() >= deadline:
             raise TimeoutError('IPC delivery expired')
-        self.__queues[target].put_nowait((f'{peer}/{sender}', messageType, message))
+        self.__queues[target].put_nowait((f'{peer}/{sender}', _MESSAGETYPE_REMOTE, (messageType, message, deadline)))
+
+    def __snapshotPayload(self, sender, target, revision, snapshot, deadline):
+        message = (self.__prdGeneration, revision, snapshot)
+        payload = pickle.dumps((sender, target, _MESSAGETYPE_PRDSNAPSHOT, message, deadline), protocol = pickle.HIGHEST_PROTOCOL)
+        if len(payload) > self.__settings.maxMessageBytes:
+            raise ValueError('IPC PRD snapshot exceeds maxMessageBytes')
+        return payload
+
+    def __retainPRD(self, peer, sender, target, messageType, message, deadline):
+        # Retain desired state only. Commands and their responses are never replayed.
+        key = (peer, sender, target)
+        message = pickle.loads(pickle.dumps(message, protocol = pickle.HIGHEST_PROTOCOL))
+        with self.__requestLock:
+            revision, previous, _ = self.__outgoingPRD.get(key, (0, {}, 0))
+            snapshot = pickle.loads(pickle.dumps(previous, protocol = pickle.HIGHEST_PROTOCOL))
+            address = message[0]
+            path = address if isinstance(address, (tuple, list)) else (address,)
+            if not path:
+                raise ValueError('Invalid IPC PRD address')
+            destination = snapshot
+            for field in path[:-1]:
+                destination = destination.setdefault(field, {})
+            if messageType == _MESSAGETYPE_PRDEDIT:
+                destination[path[-1]] = message[1]
+            else:
+                destination.pop(path[-1], None)
+            payload = self.__snapshotPayload(sender, target, revision + 1, snapshot, deadline)
+            routes = [entry for route, entry in self.__outgoingPRD.items() if route[0] == peer and route != key]
+            if len(routes) >= 256 or sum(size for _, _, size in routes) + len(payload) > self.__settings.maxMessageBytes:
+                raise ValueError('IPC retained PRD state exceeds the per-peer route/byte limit')
+            self.__outgoingPRD[key] = (revision + 1, snapshot, len(payload))
+        return payload
+
+    def __resyncPRD(self, peer):
+        with self.__requestLock:
+            states = [(sender, target, revision, snapshot) for (program, sender, target), (revision, snapshot, _) in self.__outgoingPRD.items()
+                      if program == peer]
+            deadline = time.monotonic() + self.__settings.requestTimeout_s
+            return [(self.__snapshotPayload(sender, target, revision, snapshot, deadline), deadline)
+                    for sender, target, revision, snapshot in states]
 
     def __forwardRemote(self, sender, content):
         peer, target, payload, deadline, requestID = content
         if sender not in self.__queues:
             raise ValueError('Unknown local IPC sender')
         try:
+            if self.__bridge is None or not self.__remoteReady:
+                raise ConnectionError('IPC remote endpoint is not ready')
+            payloadSender, process, messageType, message, payloadDeadline = pickle.loads(payload)
+            if payloadSender != sender or target != f'{peer}/{process}' or payloadDeadline != deadline:
+                raise ValueError('Invalid forwarded IPC route')
+            if messageType in (_MESSAGETYPE_PRDEDIT, _MESSAGETYPE_PRDREMOVE):
+                payload = self.__retainPRD(peer, sender, process, messageType, message, deadline)
             self.__bridge.send(peer, payload, deadline, (sender, target, requestID))
         except Exception as error:
             self.__deliveryFailed(sender, target, requestID, error)
 
     def __deliveryFailed(self, sender, target, requestID, error):
+        from common.ipc_socket import DeliveryUnknown
+        result = _FAR_DELIVERYUNKNOWN if isinstance(error, DeliveryUnknown) else _FAR_DELIVERYFAILED
         self.__logger(f'IPC delivery to {target} could not be confirmed: {error}', 'light_red')
         if requestID is not None and (self.__continueLoop or sender != self.processName):
             try:
-                self.__queues[sender].put_nowait((target, _MESSAGETYPE_FARR, (_FAR_DELIVERYFAILED, requestID, True)))
+                self.__queues[sender].put_nowait((target, _MESSAGETYPE_FARR, (result, requestID, True)))
             except (queue.Full, OSError, ValueError) as err:
                 self.__logger(f'IPC failure notification to {sender} could not be queued: {err}', 'light_red')
 
@@ -394,6 +544,8 @@ class IPCAssistant:
             if peer is None:
                 self.__queues[process].put((self.processName, msgType, msg))
                 return True
+            if not self.__remoteReady:
+                raise ConnectionError('IPC remote endpoint is not ready')
             if deadline is None:
                 deadline = time.monotonic() + self.__settings.requestTimeout_s
             payload = pickle.dumps((self.processName, process, msgType, msg, deadline), protocol = pickle.HIGHEST_PROTOCOL)
@@ -404,6 +556,8 @@ class IPCAssistant:
                 self.__queues['MAIN'].put((self.processName, _MESSAGETYPE_FORWARD,
                                            (peer, targetProcess, payload, deadline, requestID)))
             else:
+                if msgType in (_MESSAGETYPE_PRDEDIT, _MESSAGETYPE_PRDREMOVE):
+                    payload = self.__retainPRD(peer, self.processName, process, msgType, msg, deadline)
                 self.__bridge.send(peer, payload, deadline, (self.processName, targetProcess, requestID))
             return True
         except Exception as e: 
