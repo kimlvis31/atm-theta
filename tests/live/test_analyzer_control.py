@@ -162,6 +162,14 @@ class AnalyzerControlTests(unittest.TestCase):
         manager = managerClass.__new__(managerClass)
         manager.ipcA = Mock()
         manager.ipcA.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'live-gui/GUI'
+        analysisConfigurations = Mock()
+        analysisConfigurations.getCodes.return_value = ['SMA20']
+        analysisConfigurations.getConfiguration.return_value = {0: {}, 3: {}}
+        tradeConfigurations = Mock()
+        tradeConfigurations.getCodes.return_value = ['SAFE']
+        tradeConfigurations.getConfiguration.return_value = {'leverage': 2, 'isolated': True}
+        manager._TradeManager__currencyAnalysisConfigurations = analysisConfigurations
+        manager._TradeManager__tradeConfigurations = tradeConfigurations
         controller = Mock()
         controller.setCount.return_value = {'result': True, 'operationID': 7}
         controller.rebalance.return_value = {'result': True, 'operationID': 8}
@@ -169,11 +177,21 @@ class AnalyzerControlTests(unittest.TestCase):
         manager._TradeManager__analyzerControl = controller
         manager._TradeManager__registerAnalyzerHandlers()
         handlers = {call.args[0]: call.args[1] for call in manager.ipcA.addFARHandler.call_args_list}
-        self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus', 'getLiveStatus'})
+        self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus', 'getLiveStatus',
+                                         'getLiveConfigurations'})
         self.assertEqual(handlers['setAnalyzerCount']('live-gui/GUI', 100, nAnalyzers = 2)['operationID'], 7)
         self.assertEqual(handlers['rebalanceAnalyzers']('MAIN', 101)['operationID'], 8)
         self.assertEqual(handlers['getAnalyzerStatus']('MAIN', 102)['nAnalyzers'], 2)
         self.assertFalse(handlers['getAnalyzerStatus']('research-gui/GUI', 103)['result'])
+        self.assertEqual(handlers['getLiveConfigurations']('MAIN', 104, kind = 'analysis'),
+                         {'result': True, 'items': [{'code': 'SMA20', 'kind': 'analysis'}]})
+        self.assertEqual(handlers['getLiveConfigurations']('MAIN', 105, kind = 'analysis', code = 'SMA20'),
+                         {'result': True, 'items': [{'code': 'SMA20', 'kind': 'analysis',
+                                                     'intervalIDs': [0, 3], 'nIntervals': 2}]})
+        self.assertEqual(handlers['getLiveConfigurations']('MAIN', 106, kind = 'analysis', code = 'MISSING'),
+                         {'result': True, 'items': []})
+        for requester in ('live-core/MAIN', 'research-core/MAIN', 'live-gui/GUI', 'UNKNOWN'):
+            self.assertFalse(handlers['getLiveConfigurations'](requester, 107, kind = 'analysis')['result'])
         controller.setCount.assert_called_once_with(2)
         controller.rebalance.assert_called_once_with()
         for call in manager.ipcA.addFARHandler.call_args_list:
@@ -205,16 +223,23 @@ class AnalyzerControlTests(unittest.TestCase):
         manager = TradeManager.__new__(TradeManager)
         manager._TradeManager__currencyAnalyses = analyses
         manager._TradeManager__accounts = accounts
-        manager._TradeManager__currencies = {'BTCUSDT': {'info_server': {'status': 'TRADING', 'extra': 'private'}}}
+        manager._TradeManager__currencies = {'BTCUSDT': {'info_server': {'status': 'TRADING', 'extra': 'private'},
+                                                          'collecting': (True, False)}}
         read = manager._TradeManager__far_getLiveStatus
         self.assertEqual(read('MAIN', section = 'account')['items'],
                          [{'id': 'PAPER', 'virtual': True, 'status': 'ACTIVE', 'tradeStatus': False}])
         self.assertEqual(read('MAIN', section = 'analysis')['items'],
                          [{'code': 'CA0', 'symbol': 'BTCUSDT', 'status': 'ANALYZING', 'analyzer': 'ANALYZER0'}])
         self.assertEqual(read('MAIN', section = 'market')['items'], [{'symbol': 'BTCUSDT', 'status': 'TRADING'}])
+        self.assertEqual(read('MAIN', section = 'collection')['items'],
+                         [{'symbol': 'BTCUSDT', 'collectingStream': True, 'collectingHistorical': False}])
+        self.assertEqual(read('MAIN', section = 'collection', code = 'BTCUSDT')['items'],
+                         [{'symbol': 'BTCUSDT', 'collectingStream': True, 'collectingHistorical': False}])
+        self.assertEqual(read('MAIN', section = 'collection', code = 'MISSING')['items'], [])
         self.assertEqual(read('MAIN', section = 'account', code = 'MISSING')['items'], [])
-        for requester in ('live-core/MAIN', 'research-core/MAIN', 'GUI'):
+        for requester in ('live-core/MAIN', 'research-core/MAIN', 'GUI', 'UNKNOWN'):
             self.assertFalse(read(requester, section = 'account')['result'])
+            self.assertFalse(read(requester, section = 'collection')['result'])
         self.assertFalse(read('MAIN', section = 'trade')['result'])
         self.assertFalse(read('MAIN', section = 'market', code = [])['result'])
 

@@ -81,6 +81,14 @@ class ResultStore:
             return record['result'][dataName]
         raise KeyError(simulationCode)
 
+    def page(self, simulationCode, dataName, offset, limit):
+        from research.core.cli.result_view import resultPage
+        with self.resultPath(simulationCode).open('rb') as stream:
+            record = readResult(stream)
+        if record['deleted'] or record['simulationCode'] != simulationCode:
+            raise KeyError(simulationCode)
+        return resultPage(record['result'], dataName, offset, limit)
+
 
 class ResultWorker:
     def __init__(self, path_project, ipcA):
@@ -93,6 +101,7 @@ class ResultWorker:
         self.__progress = SaveProgress(getattr(ipcA, 'saveProgress', None))
         from common.comm import ipc
         for functionID, handler in (('saveSimulationData', self.__save), ('removeSimulationData', self.__remove),
+                                     ('getSimulationResultPage', self.__page),
                                      ('fetchSimulationTradeLogs', self.__tradeLogs), ('fetchSimulationPeriodicReports', self.__reports)):
             ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_MT, immediateResponse = False)
 
@@ -162,12 +171,17 @@ class ResultWorker:
                         elif action == 'remove':
                             self.store.remove(code)
                             response.update(result = True, errorMsg = None)
+                        elif action == 'page':
+                            response.update(self.store.page(code, **parameters))
                         else:
                             response.update(result = True, failureType = None)
                             response[action] = self.store.detail(code, action)
                         success = True
                     except Exception as error:
-                        response.update(result = False, saveResult = False, errorMsg = str(error), failureType = str(error))
+                        if action == 'page':
+                            response = {'result': False, 'unavailable': True}
+                        else:
+                            response.update(result = False, saveResult = False, errorMsg = str(error), failureType = str(error))
                     finally:
                         if action in ('save', 'remove'):
                             self.__progress.finish(success)
@@ -197,3 +211,15 @@ class ResultWorker:
     def __reports(self, requester, requestID, simulationCode):
         if not self.stopped:
             self.__enqueue(('periodicReports', requester, requestID, simulationCode, None))
+
+    def __page(self, requester, requestID, simulationCode, dataName = 'summary', offset = 0, limit = 20):
+        if requester != 'MAIN' or self.stopped:
+            return
+        if (not isinstance(simulationCode, str) or not 1 <= len(simulationCode) <= 1000
+                or dataName not in ('summary', 'trades', 'reports')
+                or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 20):
+            self.ipcA.sendFARR(targetProcess = requester, requestID = requestID,
+                               functionResult = {'result': False}, complete = True)
+            return
+        self.__enqueue(('page', requester, requestID, simulationCode,
+                        {'dataName': dataName, 'offset': offset, 'limit': limit}))

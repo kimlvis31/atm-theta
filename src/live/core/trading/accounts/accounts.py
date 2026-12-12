@@ -38,6 +38,7 @@ class Accounts:
         self.__virtualAccounts_lastUpdated_ns = 0
         
         #[3]: FAR Handlers
+        ipcA.addFARHandler('addVirtualAccount', self.__far_addVirtualAccount, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         ipcA.addFARHandler('addAccount',                            self.__far_addAccount,                            executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
         ipcA.addFARHandler('removeAccount',                         self.__far_removeAccount,                         executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
         ipcA.addFARHandler('activateAccount',                       self.__far_activateAccount,                       executionThread = _IPC_THREADTYPE_MT, immediateResponse = False) #GUI
@@ -96,6 +97,18 @@ class Accounts:
         #[3]: Account Update
         account.update(assets    = accountData['assets'], 
                        positions = accountData['positions'])
+
+    def __far_addVirtualAccount(self, requester, requestID, localID, password):
+        import re
+        if requester != 'MAIN':
+            return {'result': False}
+        if not isinstance(localID, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', localID):
+            return {'result': False}
+        if not isinstance(password, str) or not 1 <= len(password.encode('utf-8')) <= 72:
+            return {'result': False}
+        result = self.__addAccount(localID = localID, buid = None, accountType = 'VIRTUAL',
+                                   password = password, isImport = False)
+        return {'result': result.get('result') is True, 'id': localID, 'virtual': True}
 
     def __far_addAccount(self, requester, requestID, localID, buid, accountType, password):
         #[1]: Source Check

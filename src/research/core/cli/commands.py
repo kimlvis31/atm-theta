@@ -9,13 +9,14 @@ from research.core.cli.launch import parseStart, readInput
 
 class ResearchCommands:
     help = ('simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
-            'simulation list | simulation status ID | simulation start [--file NAME.json]\n'
+            'simulation list|queue | simulation status ID | simulation start [--file NAME.json]\n'
+            'simulation result ID [summary|trades|reports] [OFFSET]\n'
             'model list | model info ID | training list | training status ID\n'
-            'training start [--file NAME.json]\n'
+            'training queue | training result MODEL_ID [OFFSET] | training start [--file NAME.json]\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
-                   'simulation': {'list': None, 'status': None, 'start': {'--file': None}},
-                   'model': {'list': None, 'info': None}, 'training': {'list': None, 'status': None, 'start': {'--file': None}}}
+                   'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'start': {'--file': None}},
+                   'model': {'list': None, 'info': None}, 'training': {'list': None, 'queue': None, 'status': None, 'result': None, 'start': {'--file': None}}}
 
     def __init__(self, console):
         self.console = console
@@ -116,6 +117,8 @@ class ResearchCommands:
                              sensitive = True)
 
     def execute(self, command, args):
+        if command in ('simulation', 'training') and args[:1] == ['result']:
+            return self._result(command, args)
         if command in ('simulation', 'training') and args[:1] == ['start']:
             raise ValueError('Use start from the interactive research console; input was not collected and no request was sent.')
         if command in ('model', 'training'):
@@ -138,7 +141,9 @@ class ResearchCommands:
                                  {'targetSimulatorIndex': index, 'activation': activation}, activated,
                                  target = 'SIMULATIONMANAGER')
             return True
-        if not args or args[0] not in ('list', 'status') or len(args) > 2 or (args[0] == 'list' and len(args) != 1):
+        if (not args or args[0] not in ('list', 'queue', 'status') or len(args) > 2
+                or (args[0] in ('list', 'queue') and len(args) != 1)
+                or (command != 'simulation' and args[0] == 'queue')):
             raise ValueError(self.help)
 
         def show(result):
@@ -149,7 +154,8 @@ class ResearchCommands:
             if command == 'simulation':
                 simulations = result.get('simulations', {})
                 rows = [{'code': code, **safeFields(item, ('status', 'simulator', 'completion'))}
-                        for code, item in simulations.items() if isinstance(item, dict)]
+                        for code, item in simulations.items() if isinstance(item, dict)
+                        and (args[0] != 'queue' or item.get('status') == 'QUEUED')]
                 key = 'code'
             else:
                 rows = []
@@ -169,7 +175,7 @@ class ResearchCommands:
         return True
 
     def _jobs(self, command, args):
-        if not ((args == ['list']) or (len(args) == 2 and args[0] == ('info' if command == 'model' else 'status'))):
+        if not ((args == ['list']) or (command == 'training' and args == ['queue']) or (len(args) == 2 and args[0] == ('info' if command == 'model' else 'status'))):
             raise ValueError(self.help)
         fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s') if command == 'model' else (
             'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol', 'targetCurrencySymbol',
@@ -182,6 +188,7 @@ class ResearchCommands:
             source = result.get('neuralNetworks' if command == 'model' else 'processes', {})
             rows = [{'code': code, **safeFields(item, fields)} for code, item in source.items()
                     if (len(args) == 1 or code == args[1])
+                    and (args[0] != 'queue' or isinstance(item, dict) and item.get('status') == 'QUEUED')
                     and (command != 'training' or not isinstance(item, dict) or item.get('processType') in (None, 'TRAINING'))]
             if len(args) == 2 and not rows:
                 self.console.notify('Requested research item was not found.')
@@ -189,6 +196,32 @@ class ResearchCommands:
                                'storageError': result.get('storageError') is not None})
 
         self.console.request(command.title() + ' status', 'getResearchJobStatus', {}, show)
+        return True
+
+    def _result(self, command, args):
+        if not 2 <= len(args) <= (4 if command == 'simulation' else 3):
+            raise ValueError(self.help)
+        if command == 'simulation':
+            view = args[2] if len(args) >= 3 else 'summary'
+            if view not in ('summary', 'trades', 'reports'):
+                raise ValueError(self.help)
+            offset = int(args[3]) if len(args) == 4 else 0
+            params = {'simulationCode': args[1], 'dataName': view, 'offset': offset, 'limit': 20}
+            target, function = 'SIMULATIONMANAGER', 'getSimulationResultPage'
+        else:
+            offset = int(args[2]) if len(args) == 3 else 0
+            params = {'neuralNetworkCode': args[1], 'offset': offset}
+            target, function = 'TRADEMANAGER', 'getResearchTrainingResult'
+        if offset < 0:
+            raise ValueError('Result offset must be nonnegative')
+
+        def show(result):
+            if not isinstance(result, dict) or result.get('result') is not True:
+                self.console.notify('Result unavailable. Simulation results require a completed, saved .bin; training results use a model ID.')
+                return
+            self.console.show({key: result[key] for key in ('view', 'offset', 'total', 'nextOffset', 'items') if key in result})
+
+        self.console.request(command.title() + ' result', function, params, show, target = target)
         return True
 
     def process(self, now):

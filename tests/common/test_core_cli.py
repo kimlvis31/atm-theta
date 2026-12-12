@@ -1,4 +1,4 @@
-"""CLI regressions with in-memory fakes and explicit authenticated loopback IPC."""
+"""CLI regressions with in-memory fakes and authenticated loopback IPC tests."""
 import asyncio
 import io
 import queue
@@ -207,6 +207,93 @@ class CoreCLITests(unittest.TestCase):
         waitFor(lambda: consoles[0]._ipcHealth.get('research-core') is True)
         self.assertIn('research-core lost', consoles[0].output.getvalue())
         self.assertIn('research-core restored', consoles[0].output.getvalue())
+
+    def testConcurrentLargeEchoWithRealConsoleProbesAndLocalStatus(self):
+        from common.comm import ipc
+        from test_ipc_socket import makeConfigs
+        configs = makeConfigs()
+        assistants, consoles = [], []
+        received, replies = [], []
+        payload = b'private-echo-payload:' + b'x' * (1024 * 1024)
+        for program in ('live-core', 'research-core'):
+            assistant = ipc.IPCAssistant('MAIN', {'MAIN': queue.Queue()}, program, configs[program])
+            assistants.append(assistant)
+            self.addCleanup(assistant.terminate)
+            def echo(requester, requestID, value, owner = program):
+                received.append((owner, requester, len(value)))
+                return value
+            assistant.addFARHandler('testLargeEcho', echo, ipc._THREADTYPE_MT)
+            console = CoreConsole('.', program, {'CLI': {'showCriticalErrors': False}}, assistant, {}, lambda: None,
+                                  output = io.StringIO(), input = io.StringIO(), logViewer = mock.Mock())
+            consoles.append(console)
+            self.addCleanup(console.close)
+        for index, (assistant, console) in enumerate(zip(assistants, consoles)):
+            console.submit('ipc ping')
+            console.submit('ipc process MAIN')
+            console.process()
+            target = ('research-core', 'live-core')[index] + '/MAIN'
+            rid = assistant.sendFAR(target, 'testLargeEcho', {'value': payload},
+                                    lambda responder, requestID, result: replies.append((responder, requestID, result)))
+            self.assertIsNotNone(rid)
+        deadline = time.monotonic() + 6
+        complete = False
+        while time.monotonic() < deadline:
+            for assistant in assistants:
+                assistant.processFARs()
+                assistant.processFARRs()
+            for console in consoles:
+                console.process()
+            complete = (len(replies) == 2 and all(not console._pending and not console._ipcAwaiting
+                        and '"processName": "MAIN"' in console.output.getvalue() for console in consoles))
+            if complete:
+                break
+            time.sleep(0.005)
+        self.assertTrue(complete, 'Concurrent loopback echo, readiness probe or local status did not finish')
+        self.assertCountEqual([item[0] for item in replies], ['live-core/MAIN', 'research-core/MAIN'])
+        self.assertEqual(len({item[1] for item in replies}), 2)
+        self.assertTrue(all(item[2] == payload for item in replies))
+        self.assertCountEqual(received, [('live-core', 'research-core/MAIN', len(payload)),
+                                         ('research-core', 'live-core/MAIN', len(payload))])
+        for console, assistant in zip(consoles, assistants):
+            text = console.output.getvalue()
+            self.assertEqual(text.count('"probe": "ready"'), 1)
+            self.assertEqual(text.count('"processName": "MAIN"'), 1)
+            self.assertNotIn('private-echo-payload', text)
+            self.assertNotIn(configs[console.programID]['authKey'], text)
+            self.assertEqual(assistant.getLocalIPCStatus()['pendingRequests'], 0)
+            transport = assistant.getIPCStatus()['transport']
+            self.assertTrue(all(not peer['probePending'] and peer['queued'] == 0 for peer in transport['peers'].values()))
+            console.close()
+        for assistant in assistants:
+            self.assertTrue(assistant.terminate())
+            transport = assistant.getIPCStatus()['transport']
+            self.assertFalse(transport['listening'])
+            self.assertEqual(transport['activeConnections'], 0)
+            self.assertEqual(transport['incomingConnections'], 0)
+        self.assertEqual(len(replies), 2)
+        self.assertEqual(len(received), 2)
+
+    def testNewCommandAllowlistsRejectRoleCrossover(self):
+        live, liveIPC, liveOutput, *_ = self.console('live-core')
+        research, researchIPC, researchOutput, *_ = self.console('research-core')
+        for command in ('analysis add test', 'analysis remove test', 'analysis start test',
+                        'account create-virtual test', 'config add analysis'):
+            self.command(research, command)
+        for command in ('simulation result test summary 0', 'training result test 0'):
+            self.command(live, command)
+        for function in ('addCurrencyAnalysis', 'removeCurrencyAnalysis', 'addVirtualAccount',
+                         'addCurrencyAnalysisConfiguration'):
+            with self.assertRaises(ValueError):
+                research.request('Forbidden live operation', function, {}, lambda result: None,
+                                 target = 'TRADEMANAGER')
+        for target, function in (('SIMULATIONMANAGER', 'getSimulationResultPage'),
+                                  ('TRADEMANAGER', 'getResearchTrainingResult')):
+            with self.assertRaises(ValueError):
+                live.request('Forbidden research operation', function, {}, lambda result: None, target = target)
+        self.assertEqual(liveIPC.requests, [])
+        self.assertEqual(researchIPC.requests, [])
+        self.assertIn('Command error', liveOutput.getvalue())
+        self.assertIn('Command error', researchOutput.getvalue())
 
     def testAnalyzerCompletionMatchesOperationWithoutMutationRetry(self):
         console, ipc, output, _, _, clock = self.console()

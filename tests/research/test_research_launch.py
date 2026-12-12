@@ -2,6 +2,8 @@
 import asyncio
 import io
 import json
+import queue
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -31,6 +33,90 @@ class FakeIPC:
 
 
 class ResearchLaunchTests(unittest.TestCase):
+    def testSavedBinResultThroughRealLocalIPC(self):
+        from common.comm.ipc import IPCAssistant
+        from research.core.simulation.results.result_store import ResultWorker, writeResult
+        queues = {name: queue.Queue() for name in ('MAIN', 'SIMULATIONMANAGER')}
+        source = IPCAssistant('MAIN', queues)
+        manager = IPCAssistant('SIMULATIONMANAGER', queues)
+        self.addCleanup(source.terminate)
+        self.addCleanup(manager.terminate)
+        worker = ResultWorker(PROJECT, manager)
+        worker.start()
+        self.addCleanup(worker.terminate)
+        saved = io.BytesIO()
+        writeResult(saved, 'saved-code', {'tradeLogs': [{'timestamp': index, 'price': 9,
+                    'controlKey': 'private-control-key'} for index in range(25)]})
+        path = mock.Mock()
+        path.open.side_effect = lambda mode: io.BytesIO(saved.getvalue())
+        output = io.StringIO()
+        console = CoreConsole(PROJECT, 'research-core', {}, source, {}, mock.Mock(),
+                              output = output, input = io.StringIO(), logViewer = mock.Mock())
+        self.addCleanup(console.close)
+        with mock.patch.object(worker.store, 'resultPath', return_value = path):
+            console.submit('simulation result saved-code trades 20')
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and '"total": 25' not in output.getvalue():
+                console.process()
+                manager.processFARs()
+                source.processFARRs()
+                time.sleep(0.005)
+        self.assertIn('"total": 25', output.getvalue())
+        self.assertIn('"timestamp": 20', output.getvalue())
+        self.assertNotIn('private-control-key', output.getvalue())
+        path.open.assert_called_once_with('rb')
+
+    def testQueueFiltersOnlyQueuedTrainingAndRejectsSimulatorQueue(self):
+        from research.core.cli.commands import ResearchCommands
+        console = mock.Mock()
+        commands = ResearchCommands(console)
+        with self.assertRaises(ValueError):
+            commands.execute('simulator', ['queue'])
+        commands.execute('training', ['queue'])
+        callback = console.request.call_args.args[3]
+        callback({'result': True, 'processes': {
+            'queued': {'status': 'QUEUED', 'processType': 'TRAINING', 'completion_ETC_s': None},
+            'active': {'status': 'TRAINING', 'processType': 'TRAINING'},
+            'performance': {'status': 'QUEUED', 'processType': 'PERFORMANCETEST'}}})
+        self.assertEqual([row['code'] for row in console.show.call_args.args[0]['items']], ['queued'])
+
+    def testSavedResultPageOmitsCredentialsAndPaginates(self):
+        from research.core.cli.result_view import resultPage
+        data = {'tradeLogs': [{'timestamp': index, 'price': 3, 'controlKey': 'private-control-key',
+                               'tradeControlTracker': {'secret': 'private-tracker'}} for index in range(25)]}
+        first = resultPage(data, 'trades', 0, 20)
+        second = resultPage(data, 'trades', first['nextOffset'], 20)
+        self.assertEqual(first['total'], 25)
+        self.assertEqual(len(first['items']), 20)
+        self.assertEqual(second['items'][0]['timestamp'], 20)
+        self.assertIsNone(second['nextOffset'])
+        self.assertNotIn('private', json.dumps(first))
+        self.assertNotIn('tradeControlTracker', json.dumps(first))
+        with self.assertRaises(ValueError):
+            resultPage(data, 'trades', 0, 21)
+
+    def testResultSummaryAndReportKeepExistingNumbers(self):
+        from research.core.cli.result_view import resultPage
+        data = {'simulationSummary': {'USDT': {'gains': 123.5, 'controlKey': 'hidden'}},
+                'periodicReports': {123: {'USDT': {'walletBalance_close': 456.5}}}}
+        summary = resultPage(data, 'summary', 0, 20)
+        reports = resultPage(data, 'reports', 0, 20)
+        self.assertEqual(summary['items'], [{'key': 'USDT', 'values': {'gains': 123.5}}])
+        self.assertEqual(reports['items'][0]['values']['USDT']['walletBalance_close'], 456.5)
+
+    def testResearchResultCommandsUseReadOnlyPageRoutes(self):
+        from research.core.cli.commands import ResearchCommands
+        console = mock.Mock()
+        commands = ResearchCommands(console)
+        commands.execute('simulation', ['result', 'saved-code', 'trades', '20'])
+        call = console.request.call_args
+        self.assertEqual(call.args[1], 'getSimulationResultPage')
+        self.assertEqual(call.args[2], {'simulationCode': 'saved-code', 'dataName': 'trades', 'offset': 20, 'limit': 20})
+        self.assertEqual(call.kwargs['target'], 'SIMULATIONMANAGER')
+        commands.execute('training', ['result', 'model-code', '20'])
+        self.assertEqual(console.request.call_args.args[1], 'getResearchTrainingResult')
+        self.assertEqual(console.request.call_args.args[2], {'neuralNetworkCode': 'model-code', 'offset': 20})
+
     def console(self, program = 'research-core'):
         output = io.StringIO()
         ipc = FakeIPC()

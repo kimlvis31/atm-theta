@@ -35,6 +35,8 @@ __pycache__/
 
 !scripts/live/
 !scripts/live/.gitkeep
+!scripts/live/analysis/example.json
+!scripts/live/analysis/sma20.json
 !scripts/research/simulation/example.json
 !scripts/research/training/example.json
 

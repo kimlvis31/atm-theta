@@ -127,6 +127,7 @@ class ResearchJobs:
         self.ipcA.addFARHandler('getNeuralNetworkConnections', self.__far_getNeuralNetworkConnections, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
         self.ipcA.addFARHandler('getResearchJobStatus', self.__far_getResearchJobStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getResearchTrainingResult', self.__far_getResearchTrainingResult, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
         #Process Control
         self.__processLoopContinue = True
@@ -872,6 +873,18 @@ class ResearchJobs:
                 'processes': {code: process.copy() for code, process in self.__neuralNetwork_processes.items()},
                 'neuralNetworks': {code: {key: value for key, value in model.items() if key not in ('instance', 'hashedControlKey')}
                                    for code, model in self.__neuralNetworks.items()}}
+
+    def __far_getResearchTrainingResult(self, requester, requestID, neuralNetworkCode, offset = 0):
+        from research.core.cli.result_view import scalarFields, TRAINING_FIELDS
+        if requester != 'MAIN' or type(offset) is not int or offset < 0:
+            return {'result': False}
+        model = self.__neuralNetworks.get(neuralNetworkCode)
+        if model is None:
+            return {'result': False}
+        logs = model.get('trainingLogs', [])
+        rows = [scalarFields(log, TRAINING_FIELDS) for log in logs[offset:offset + 20]]
+        return {'result': True, 'offset': offset, 'total': len(logs), 'items': rows,
+                'nextOffset': offset + len(rows) if offset + len(rows) < len(logs) else None}
 
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):

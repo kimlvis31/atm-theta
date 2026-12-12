@@ -292,3 +292,5 @@ class TradeConfigurations:
         #[2]: Detaching
         aAccounts.discard(accountID)
     #External Handlers END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def getCodes(self):
+        return sorted(self.__configurations)

@@ -237,6 +237,7 @@ class TradeManager:
         self.ipcA.addFARHandler('rebalanceAnalyzers', self.__far_rebalanceAnalyzers, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getAnalyzerStatus', self.__far_getAnalyzerStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveStatus', self.__far_getLiveStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getLiveConfigurations', self.__far_getLiveConfigurations, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
     def __analyzerRequesterAllowed(self, requester):
         return requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',))
@@ -256,10 +257,33 @@ class TradeManager:
             return {'result': False, 'message': 'Invalid requester'}
         return {'result': True, **self.__analyzerControl.status()}
 
+    def __far_getLiveConfigurations(self, requester, requestID = None, kind = None, code = None):
+        if requester != 'MAIN' or kind not in ('analysis', 'trade') or (code is not None and not isinstance(code, str)):
+            return {'result': False}
+        configurations = self.__currencyAnalysisConfigurations if kind == 'analysis' else self.__tradeConfigurations
+        items = []
+        for name in configurations.getCodes():
+            if code is not None and name != code:
+                continue
+            item = {'code': name, 'kind': kind}
+            if code is not None:
+                configuration = configurations.getConfiguration(name)
+                if kind == 'analysis':
+                    item['intervalIDs'] = sorted(key for key in configuration if type(key) is int)
+                    item['nIntervals'] = len(configuration)
+                else:
+                    for field in ('leverage', 'isolated', 'orderType', 'orderOffset', 'direction',
+                                  'fullStopLossImmediate', 'fullStopLossClose', 'postStopLossReentry', 'teff_functionType'):
+                        value = configuration.get(field)
+                        if type(value) in (str, bool, int, float):
+                            item[field] = value
+            items.append(item)
+        return {'result': True, 'items': items}
+
     def __far_getLiveStatus(self, requester, requestID = None, section = None, code = None):
         if requester != 'MAIN':
             return {'result': False, 'message': 'Invalid requester'}
-        if section not in ('analysis', 'market', 'account'):
+        if section not in ('analysis', 'market', 'account', 'collection'):
             return {'result': False, 'message': 'section must be analysis, market or account'}
         if code is not None and not isinstance(code, str):
             return {'result': False, 'message': 'code must be a string or None'}
@@ -267,6 +291,15 @@ class TradeManager:
             items = self.__currencyAnalyses.getStatus(code)
         elif section == 'account':
             items = self.__accounts.getStatus(code)
+        elif section == 'collection':
+            items = []
+            for symbol, currency in self.__currencies.items():
+                if code is not None and symbol != code:
+                    continue
+                collecting = currency.get('collecting')
+                known = isinstance(collecting, (tuple, list)) and len(collecting) == 2 and all(type(value) is bool for value in collecting)
+                items.append({'symbol': symbol, 'collectingStream': collecting[0] if known else None,
+                              'collectingHistorical': collecting[1] if known else None})
         else:
             items = [{'symbol': symbol,
                       'status': currency['info_server']['status'] if currency.get('info_server') is not None else None}

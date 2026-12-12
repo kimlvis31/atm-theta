@@ -1,0 +1,9 @@
+{
+  "analyses": [
+    {
+      "currencySymbol": "BTCUSDT",
+      "currencyAnalysisCode": "example_analysis",
+      "currencyAnalysisConfigurationCode": "SMA20"
+    }
+  ]
+}

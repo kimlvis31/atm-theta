@@ -47,7 +47,20 @@ class CurrencyAnalysisConfigurations:
     #IPC Handlers ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_addConfiguration(self, requester, requestID, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration):
         #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if requester == 'MAIN':
+            from live.core.cli.launch import identifier, validateConfiguration
+            try:
+                identifier(currencyAnalysisConfigurationCode)
+                currencyAnalysisConfiguration = validateConfiguration(currencyAnalysisConfiguration)
+                folded = currencyAnalysisConfigurationCode.casefold()
+                if any(name.casefold() == folded for name in self.__configurations):
+                    return {'result': False}
+                if any(path.name.casefold() == (currencyAnalysisConfigurationCode + '.cac').casefold()
+                       for path in (self.__path_cac.iterdir() if self.__path_cac.exists() else ())):
+                    return {'result': False}
+            except (ValueError, TypeError, OSError):
+                return {'result': False}
+        elif not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return
 
         #[2]: CAC Add
@@ -271,4 +284,6 @@ class CurrencyAnalysisConfigurations:
         aCAs.discard(caCode)
     #External Handlers END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-    
+
+    def getCodes(self):
+        return sorted(self.__configurations)

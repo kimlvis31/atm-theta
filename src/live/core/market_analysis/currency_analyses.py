@@ -90,7 +90,7 @@ class CurrencyAnalyses:
     #IPC Handlers ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __far_addCurrencyAnalysis(self, requester, requestID, currencySymbol, currencyAnalysisCode, currencyAnalysisConfigurationCode):
         #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if requester != 'MAIN' and not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'result':     False,
                     'responseOn': 'ADDCURRENCYANALYSIS',
                     'message':    "INVALID REQUESTER"}
@@ -114,7 +114,7 @@ class CurrencyAnalyses:
     
     def __far_removeCurrencyAnalysis(self, requester, requestID, currencyAnalysisCode):
         #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if requester != 'MAIN' and not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'result':               False,
                     'responseOn':           'REMOVECURRENCYANALYSIS',
                     'currencyAnalysisCode': currencyAnalysisCode,

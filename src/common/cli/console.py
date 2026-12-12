@@ -19,7 +19,16 @@ _COMMANDS = {'TRADEMANAGER': {'getAnalyzerStatus', 'setAnalyzerCount', 'rebalanc
              'SIMULATIONMANAGER': {'getSimulatorStatus', 'setSimulatorActivation'},
              'DATAMANAGER': {'readMarketDBStatus'}}
 _MUTATIONS = {'setAnalyzerCount', 'rebalanceAnalyzers', 'restartCurrencyAnalysis',
-              'setSimulatorActivation', 'addSimulation', 'runTraining'}
+              'setSimulatorActivation', 'addSimulation', 'runTraining',
+              'addCurrencyAnalysis', 'removeCurrencyAnalysis', 'addVirtualAccount',
+              'addCurrencyAnalysisConfiguration'}
+_PROGRAM_COMMANDS = {('live-core', 'TRADEMANAGER'): {'getLiveConfigurations',
+                                                      'addCurrencyAnalysis',
+                                                      'removeCurrencyAnalysis',
+                                                      'addVirtualAccount',
+                                                      'addCurrencyAnalysisConfiguration'},
+                     ('research-core', 'SIMULATIONMANAGER'): {'getSimulationResultPage'},
+                     ('research-core', 'TRADEMANAGER'): {'getResearchTrainingResult'}}
 _LOCAL_IPC_FIELDS = ('processName', 'running', 'remoteReady', 'sentMessages', 'receivedMessages',
                      'pendingRequests', 'pendingMTRequests', 'estimatedQueueSize')
 
@@ -236,7 +245,7 @@ class CoreConsole:
                         line = await session.prompt_async(f'{self.programID}> ', handle_sigint = False,
                                                           completer = completer,
                                                           is_password = False)
-                        if self.programID == 'research-core' and await self.role.readCommand(line, ask):
+                        if await self.role.readCommand(line, ask):
                             continue
                     except KeyboardInterrupt:
                         continue
@@ -289,6 +298,11 @@ class CoreConsole:
                 break
             if kind == 'notice':
                 self.notify(value)
+            elif kind == 'live-launch' and self.programID == 'live-core':
+                try:
+                    self.role.dispatchLaunch(value)
+                except (ValueError, TypeError):
+                    self.notify('Live start rejected: validated input is no longer available.')
             elif kind == 'research-launch' and self.programID == 'research-core':
                 try:
                     self.role.dispatchLaunch(value)
@@ -326,9 +340,10 @@ class CoreConsole:
                 sensitive = False):
         researchStart = self.programID == 'research-core' and (target, functionID) in (
             ('SIMULATIONMANAGER', 'addSimulation'), ('TRADEMANAGER', 'runTraining'))
+        programCommand = functionID in _PROGRAM_COMMANDS.get((self.programID, target), set())
         localIPC = (functionID == 'getLocalIPCStatus' and type(params) is dict and not params
                     and self._localIPCTarget(target))
-        if not researchStart and not localIPC and functionID not in _COMMANDS.get(target, set()):
+        if not researchStart and not localIPC and not programCommand and functionID not in _COMMANDS.get(target, set()):
             raise ValueError('This IPC operation is not available from the console')
         if self._closed.is_set() or self._shutdownRequested.is_set():
             return False

@@ -1,22 +1,156 @@
-"""Only the existing, explicitly allowed AnalyzerControl IPC operations."""
+"""Live CLI commands for explicitly allowed IPC operations and launch workflows."""
+import queue
+import shlex
+import threading
 from common.cli.console import safeFields
+from live.core.cli.launch import identifier, readInput, validate
 
 
 class LiveCommands:
     help = ('analyzer status|list|placement | analyzer set N (1..20) | analyzer rebalance\n'
             'analysis list | analysis status CODE | analysis restart CODE\n'
-            'market list|status | market info SYMBOL | account list | account status ID')
+            'analysis add SYMBOL CODE CONFIG | analysis remove CODE | analysis start [--file NAME.json]\n'
+            'config list analysis|trade | config detail analysis|trade CODE\n'
+            'config add analysis CODE --file NAME.json\n'
+            'market list|status | market info SYMBOL | market collection [SYMBOL]\n'
+            'account list | account status ID | account create-virtual ID')
     completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
-                   'analysis': {name: None for name in ('list', 'status', 'restart')},
-                   'market': {name: None for name in ('list', 'status', 'info')},
-                   'account': {name: None for name in ('list', 'status')}}
+                   'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
+                   'market': {name: None for name in ('list', 'status', 'info', 'collection')},
+                   'account': {name: None for name in ('list', 'status', 'create-virtual')},
+                   'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
     def __init__(self, console):
         self.console = console
         self.operation = None
         self.awaitingAcceptance = False
+        self._launches = {}
+        self._launchLock = threading.Lock()
+
+    async def readCommand(self, line, ask):
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            return False
+        if len(words) < 2 or not ((words[0] == 'analysis' and words[1] in ('add', 'remove', 'start')) or
+                                   (words[0] == 'account' and words[1] == 'create-virtual') or words[:3] == ['config', 'add', 'analysis']):
+            return False
+        try:
+            if words[:3] == ['config', 'add', 'analysis']:
+                if len(words) != 6 or words[4] != '--file':
+                    raise ValueError('Use config add analysis CODE --file NAME.json.')
+                code = identifier(words[3])
+                configuration = readInput(self.console.pathProject, words[5], configuration = True)
+                self.console.show({'code': code, 'intervalIDs': sorted(configuration)})
+                requests = [('addCurrencyAnalysisConfiguration', {
+                    'currencyAnalysisConfigurationCode': code, 'currencyAnalysisConfiguration': configuration})]
+                label = 'Register analysis configuration ' + code
+            elif words[:2] == ['account', 'create-virtual']:
+                if len(words) != 3:
+                    raise ValueError('Use account create-virtual ID.')
+                localID = identifier(words[2])
+                password = await ask('Virtual account password (hidden): ', secret = True)
+                if not isinstance(password, str) or not 1 <= len(password.encode('utf-8')) <= 72:
+                    raise ValueError('Password must contain 1..72 UTF-8 bytes.')
+                requests = [('addVirtualAccount', {'localID': localID, 'password': password})]
+                label = 'Create virtual account ' + localID
+            elif words[1] == 'remove':
+                if len(words) != 3:
+                    raise ValueError('Use analysis remove CODE.')
+                code = identifier(words[2])
+                requests = [('removeCurrencyAnalysis', {'currencyAnalysisCode': code})]
+                label = 'Remove analysis ' + code
+            else:
+                if words[1] == 'add':
+                    if len(words) != 5:
+                        raise ValueError('Use analysis add SYMBOL CODE CONFIG.')
+                    rows = validate(dict(zip(('currencySymbol', 'currencyAnalysisCode', 'currencyAnalysisConfigurationCode'), words[2:])))
+                elif len(words) == 4 and words[2] == '--file':
+                    rows = readInput(self.console.pathProject, words[3])
+                elif len(words) == 2:
+                    rows = validate({'currencySymbol': await ask('Symbol: '),
+                                     'currencyAnalysisCode': await ask('Analysis code: '),
+                                     'currencyAnalysisConfigurationCode': await ask('Existing configuration code: ')})
+                else:
+                    raise ValueError('Use analysis start [--file NAME.json].')
+                requests = [('addCurrencyAnalysis', row) for row in rows]
+                self.console.show(rows)
+                label = 'Register ' + str(len(rows)) + ' analysis entries'
+            if (await ask(label + '? [y/N]: ')).strip().lower() not in ('y', 'yes'):
+                self.console.notify('Canceled; no request was sent.')
+                return True
+            with self._launchLock:
+                if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+                    return True
+                token = object()
+                self._launches[token] = requests
+                try:
+                    self.console._commands.put_nowait(('live-launch', token))
+                except queue.Full:
+                    self._launches.pop(token, None)
+                    self.console.notify('Command queue is full; no request was sent.')
+        except (KeyboardInterrupt, EOFError):
+            self.console.notify('Canceled; no request was sent.')
+        except (ValueError, TypeError, OSError, OverflowError, RecursionError):
+            self.console.notify('Live input rejected. Check command syntax, identifiers and allowed JSON fields; no request was sent.')
+        return True
+
+    def dispatchLaunch(self, token):
+        with self._launchLock:
+            requests = self._launches.pop(token, None)
+        if requests is None:
+            raise ValueError('Unknown or already dispatched live input')
+        self._sendNext(requests, 0)
+
+    def _sendNext(self, requests, index):
+        if self.console._closed.is_set() or self.console._shutdownRequested.is_set() or index >= len(requests):
+            return
+        function, params = requests[index]
+        code = params.get('currencyAnalysisCode', params.get('localID', params.get('currencyAnalysisConfigurationCode')))
+        def completed(result):
+            if not isinstance(result, dict) or type(result.get('result')) is not bool:
+                self.console.notify(str(code) + ': outcome unknown; stopped batch with ' + str(len(requests) - index - 1) + ' entries unsent. Inspect status. No retry was sent.')
+                return
+            if function == 'addCurrencyAnalysisConfiguration' and result['result']:
+                self.console.notify(str(code) + ': manager accepted configuration in memory; disk persistence is not confirmed. Inspect config list/detail.')
+            else:
+                self.console.notify(str(code) + (': manager confirmed success.' if result['result'] else ': manager rejected request. No retry was sent.'))
+            self._sendNext(requests, index + 1)
+        self.console.request('Live mutation', function, params, completed, sensitive = True)
 
     def execute(self, command, args):
+        if command == 'config' and args[:1] in (['list'], ['detail']):
+            if not ((len(args) == 2 and args[0] == 'list') or (len(args) == 3 and args[0] == 'detail')) or args[1] not in ('analysis', 'trade'):
+                raise ValueError(self.help)
+            def showConfigurations(result):
+                if isinstance(result, dict) and result.get('result') is True:
+                    rows = []
+                    for item in result.get('items', []):
+                        row = safeFields(item, ('code', 'kind', 'nIntervals', 'leverage', 'isolated', 'orderType',
+                                                'orderOffset', 'direction', 'fullStopLossImmediate', 'fullStopLossClose',
+                                                'postStopLossReentry', 'teff_functionType'))
+                        if isinstance(item, dict) and isinstance(item.get('intervalIDs'), list):
+                            row['intervalIDs'] = [value for value in item['intervalIDs'] if type(value) is int]
+                        rows.append(row)
+                    self.console.show(rows)
+                else:
+                    self.console.notify('Live configurations unavailable.')
+            self.console.request('Live configurations', 'getLiveConfigurations',
+                                 {'kind': args[1], 'code': identifier(args[2]) if len(args) == 3 else None}, showConfigurations)
+            return True
+        if command == 'market' and args[:1] == ['collection']:
+            if len(args) > 2:
+                raise ValueError(self.help)
+            def showCollection(result):
+                if isinstance(result, dict) and result.get('result') is True:
+                    self.console.show([safeFields(row, ('symbol', 'collectingStream', 'collectingHistorical')) for row in result.get('items', [])])
+                else:
+                    self.console.notify('Collection status unavailable.')
+            self.console.request('Collection status', 'getLiveStatus',
+                                 {'section': 'collection', 'code': identifier(args[1]) if len(args) == 2 else None}, showCollection)
+            return True
+        if (command == 'config' and args[:1] == ['add']) or (command == 'analysis' and args[:1] in (['add'], ['remove'], ['start'])) or (command == 'account' and args[:1] == ['create-virtual']):
+            raise ValueError('Use the interactive live console to collect input and confirm this mutation.')
         if command in ('analysis', 'market', 'account'):
             return self._liveStatus(command, args)
         if command not in ('analyzer', 'analyzers'):
@@ -129,6 +263,8 @@ class LiveCommands:
             operation['nextPoll'] = self.console.clock() + 0.5
 
     def cancelInputs(self):
+        with self._launchLock:
+            self._launches.clear()
         notice = None
         if self.operation is not None:
             notice = f"Analyzer operation {self.operation['id']}: shutdown stopped waiting; outcome may be unknown. No retry was sent."

@@ -1,0 +1,25 @@
+{
+  "0": {
+    "NI_MinCompleteAnalysis": 120,
+    "NI_NAnalysisToDisplay": 240,
+    "SMA_Master": true,
+    "SMA_0_LineActive": true,
+    "SMA_0_NSamples": 20,
+    "EMA_Master": false,
+    "WMA_Master": false,
+    "BOL_Master": false,
+    "DMIxADX_Master": false,
+    "IVP_Master": false,
+    "MST_Master": false,
+    "MFI_Master": false,
+    "MMACD_Master": false,
+    "NES_Master": false,
+    "NNA_Master": false,
+    "PSAR_Master": false,
+    "STS_Master": false,
+    "SWING_Master": false,
+    "TPD_Master": false,
+    "VOL_Master": false,
+    "WOI_Master": false
+  }
+}
