@@ -24,7 +24,8 @@ _LEVERAGEMARGINTABLE = {'XRPUSDT': [(1,         0,     40000, 100, 0.0050,      
                                     (11, 50000000, 100000000,   1, 0.5000, 16683735)],
                         }
 """
-with open(file     = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'sys', 'data', 'binance_futures_leverage_margin_table.json'),
+path_PROJECT = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
+with open(file     = os.path.join(path_PROJECT, 'sys', 'data', 'common', 'market', 'binance_futures_leverage_margin_table.json'),
           mode     = 'r', 
           encoding = 'utf-8') as f:
     _LEVERAGEMARGINTABLE = json.load(f)['table']
