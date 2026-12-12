@@ -110,7 +110,8 @@ class Account:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, 
                  ipcA, 
-                 tmConfig, 
+                 tmConfig,
+                 accountStorage,
                  currencies, 
                  currencies_lastKline, 
                  virtualServer,
@@ -127,6 +128,7 @@ class Account:
         #[1]: System
         self.__ipcA                 = ipcA
         self.__tmConfig             = tmConfig
+        self.__accountStorage       = accountStorage
         self.__currencies           = currencies
         self.__currencies_lastKline = currencies_lastKline
         self.__virtualServer        = virtualServer
@@ -190,16 +192,12 @@ class Account:
 
         #---[6-4]: Database Update Request Dispatch
         if isNew:
-            ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                         functionID     = 'addAccountDescription', 
-                         functionParams = {'localID':            localID, 
-                                           'accountDescription': self.getAccountDescription()}, 
-                         farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'addAccountDescription',
+                                             functionParams = {'localID':            localID,
+                                                               'accountDescription': self.getAccountDescription()})
         elif db_uReqs:
-            ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                         functionID     = 'editAccountData', 
-                         functionParams = {'updates': db_uReqs}, 
-                         farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': db_uReqs})
     #Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -527,10 +525,8 @@ class Account:
 
         #[10]: DB Update Request
         if aType == ACCOUNT_TYPE_VIRTUAL and db_uReqs: 
-            func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                         functionID     = 'editAccountData', 
-                         functionParams = {'updates': db_uReqs}, 
-                         farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': db_uReqs})
             
         #[11]: Update Periodic Report
         self.__updatePeriodicReport()
@@ -599,12 +595,10 @@ class Account:
 
         #[3]: Previous Report Announcement
         if prTS_prev is not None:
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
-                                functionID     = 'updateAccountPeriodicReport', 
-                                functionParams = {'localID':        self.__localID, 
-                                                  'timestamp':      prTS_prev, 
-                                                  'periodicReport': pr_prev}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'updateAccountPeriodicReport',
+                                             functionParams = {'localID':        self.__localID,
+                                                               'timestamp':      prTS_prev,
+                                                               'periodicReport': pr_prev})
 
         #[4]: Report Update
         pr = self.__periodicReport
@@ -644,12 +638,10 @@ class Account:
             pr_copy = {assetName: pr_asset.copy() for assetName, pr_asset in pr.items()}
 
             #[6-2]: Announcement
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                functionID     = 'updateAccountPeriodicReport', 
-                                functionParams = {'localID':        self.__localID, 
-                                                  'timestamp':      prTS, 
-                                                  'periodicReport': pr_copy}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'updateAccountPeriodicReport',
+                                             functionParams = {'localID':        self.__localID,
+                                                               'timestamp':      prTS,
+                                                               'periodicReport': pr_copy})
             
             #[6-3]: Update Timer
             self.__periodicReport_lastAnnounced_ns = t_current_ns
@@ -1289,10 +1281,8 @@ class Account:
                                 functionParams = {'updateType':     'UPDATED_POSITION', 
                                                   'updatedContent': (lID, symbol, 'tradeControlTracker')}, 
                                 farrHandler    = None)
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
-                                functionID     = 'editAccountData',
-                                functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]})
             
         #[6]: Trade Continuation Check
         if ar_expired:                  return
@@ -1935,10 +1925,8 @@ class Account:
                                 functionParams = {'updateType': 'UPDATED_POSITION', 
                                                   'updatedContent': (lID, symbol, 'tradeControlTracker')}, 
                                 farrHandler    = None)
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                functionID     = 'editAccountData', 
-                                functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]})
 
         #[4]: Abrupt Clearing Record
         lSource = ocr['logicSource']
@@ -2091,7 +2079,7 @@ class Account:
                     tradingFee        = round(eq_delta*ocr_orderResult['averagePrice']*_TRADINGFEE[position['contractType']][ocr_orderParams['type']][qAsset], precisions['quote'])
                     walletBalance_new = round(asset['walletBalance']+profit-tradingFee,                                                                        precisions['quote'])
 
-                    #[3-1-2-1-3]: Send Trade Log Save Request to DATAMANAGER
+                    #[3-1-2-1-3]: Queue Trade Log Save in Account Storage
                     tradeLog = {'timestamp':          time.time(),
                                 'positionSymbol':     symbol,
                                 'logicSource':        ocr['logicSource'],
@@ -2105,11 +2093,9 @@ class Account:
                                 'entryPrice':         entryPrice_new_ocr,
                                 'walletBalance':      walletBalance_new,
                                 'tradeControlTracker': trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
-                    self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                        functionID     = 'addAccountTradeLog', 
-                                        functionParams = {'localID':  lID, 
-                                                          'tradeLog': tradeLog}, 
-                                        farrHandler    = None)
+                    self.__accountStorage.queueWrite(functionID     = 'addAccountTradeLog',
+                                                     functionParams = {'localID':  lID,
+                                                                       'tradeLog': tradeLog})
                     self.__ipcA.sendFAR(targetProcess  = 'GUI', 
                                         functionID     = 'onAccountUpdate', 
                                         functionParams = {'updateType': 'NEW_TRADELOG', 'updatedContent': (lID, tradeLog)}, 
@@ -2226,11 +2212,9 @@ class Account:
                         'entryPrice':          entryPrice_new,
                         'walletBalance':       None,
                         'tradeControlTracker': trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                functionID     = 'addAccountTradeLog', 
-                                functionParams = {'localID':  lID, 
-                                                  'tradeLog': tradeLog}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'addAccountTradeLog',
+                                             functionParams = {'localID':  lID,
+                                                               'tradeLog': tradeLog})
             self.__ipcA.sendFAR(targetProcess  = 'GUI', 
                                 functionID     = 'onAccountUpdate', 
                                 functionParams = {'updateType': 'NEW_TRADELOG', 'updatedContent': (lID, tradeLog)}, 
@@ -2250,10 +2234,8 @@ class Account:
             if ocr is None:
                 position['_tradeHandlers'].clear()
                 position['tradeControlTracker'] = trade_control_tracker.getInitializedTradeControlTracker()
-                self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                    functionID     = 'editAccountData', 
-                                    functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])),]},
-                                    farrHandler    = None)
+                self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                                 functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])),]})
                 
             #[3-2-5]: Console Print
             func_log(message = (f"Unknown Trade Detected For {lID}-{symbol}.\n"
@@ -2370,14 +2352,10 @@ class Account:
                          functionID     = 'onAccountUpdate',
                          functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (lID, symbol, 'tradeStatus')},   
                          farrHandler    = None)
-            func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                         functionID     = 'editAccountData', 
-                         functionParams = {'updates': [((lID, 'positions', symbol, 'tradeStatus'), False)]}, 
-                         farrHandler    = None)
-        func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                     functionID     = 'editAccountData', 
-                     functionParams = {'updates': [((lID, 'positions', symbol, 'abruptClearingRecords'), acrs.copy())]}, 
-                     farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': [((lID, 'positions', symbol, 'tradeStatus'), False)]})
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((lID, 'positions', symbol, 'abruptClearingRecords'), acrs.copy())]})
 
         #[5]: Logging
         if   clearingType in ('FSLIMMED', 'FSLCLOSE'): causeStr = "A Full Stop Loss"
@@ -2434,10 +2412,8 @@ class Account:
         position_copy = self.__positions[symbol].copy()
 
         #[4]: DB Update Request        
-        func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                     functionID     = 'editAccountData', 
-                     functionParams = {'updates': [((lID, 'positions', symbol, '#NEW#'), position_copy)]}, 
-                     farrHandler    = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((lID, 'positions', symbol, '#NEW#'), position_copy)]})
         
         #[5]: Announce New Position
         func_sendPRDEDIT(targetProcess = 'GUI', 
@@ -2636,10 +2612,8 @@ class Account:
                             farrHandler    = None)
 
         #[5]: Database Account Instance Removal Request
-        self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                            functionID     = 'removeAccountDescription', 
-                            functionParams = {'localID': self.__localID}, 
-                            farrHandler    = None)
+        self.__accountStorage.queueWrite(functionID     = 'removeAccountDescription',
+                                         functionParams = {'localID': self.__localID})
 
         #[6]: Return Result
         return {'result':  True, 
@@ -2865,10 +2839,8 @@ class Account:
                             functionID     = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_ASSET', 'updatedContent': (self.__localID, assetName, 'allocationRatio')}, 
                             farrHandler    = None)
-        self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                            functionID     = 'editAccountData', 
-                            functionParams = {'updates': [((self.__localID, 'assets', assetName, 'allocationRatio'), newAllocationRatio),]}, 
-                            farrHandler    = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'assets', assetName, 'allocationRatio'), newAllocationRatio),]})
 
         #[3]: Result Return
         return {'result':  True,
@@ -2959,17 +2931,13 @@ class Account:
                             functionID     = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (self.__localID, symbol, 'tradeStatus')}, 
                             farrHandler    = None)
-        self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                            functionID     = 'editAccountData', 
-                            functionParams = {'updates': [((self.__localID, 'positions', symbol, 'tradeStatus'), newTradeStatus)]}, 
-                            farrHandler    = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'positions', symbol, 'tradeStatus'), newTradeStatus)]})
         #---[3-2]: Abrupt Clearing Records Reset
         if newTradeStatus:
             acr = position['abruptClearingRecords']
-            self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
-                                functionID     = 'editAccountData', 
-                                functionParams = {'updates': [((self.__localID, 'positions', symbol, 'abruptClearingRecords'), acr.copy())]}, 
-                                farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': [((self.__localID, 'positions', symbol, 'abruptClearingRecords'), acr.copy())]})
             
         #[4]: Linearized Analyses Request
         position['_linearizedAnalyses'] = None
@@ -2994,10 +2962,8 @@ class Account:
                             functionID = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (self.__localID, symbol, 'reduceOnly')}, 
                             farrHandler = None)
-        self.__ipcA.sendFAR(targetProcess = 'DATAMANAGER', 
-                            functionID = 'editAccountData', 
-                            functionParams = {'updates': [((self.__localID, 'positions', symbol, 'reduceOnly'), newReduceOnly)]}, 
-                            farrHandler = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'positions', symbol, 'reduceOnly'), newReduceOnly)]})
 
         #[3]: Result Return
         return {'result':  True,
@@ -3019,10 +2985,8 @@ class Account:
                             functionID = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (self.__localID, symbol, 'stopTradeOnFSL')}, 
                             farrHandler = None)
-        self.__ipcA.sendFAR(targetProcess = 'DATAMANAGER', 
-                            functionID = 'editAccountData', 
-                            functionParams = {'updates': [((self.__localID, 'positions', symbol, 'stopTradeOnFSL'), newStopTradeOnFSL)]}, 
-                            farrHandler = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'positions', symbol, 'stopTradeOnFSL'), newStopTradeOnFSL)]})
 
         #[3]: Result Return
         return {'result':  True,
@@ -3044,10 +3008,8 @@ class Account:
                             functionID = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (self.__localID, symbol, 'stopTradeOnUnknownTrade')}, 
                             farrHandler = None)
-        self.__ipcA.sendFAR(targetProcess = 'DATAMANAGER', 
-                            functionID = 'editAccountData', 
-                            functionParams = {'updates': [((self.__localID, 'positions', symbol, 'stopTradeOnUnknownTrade'), newStopTradeOnUnknownTrade)]}, 
-                            farrHandler = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'positions', symbol, 'stopTradeOnUnknownTrade'), newStopTradeOnUnknownTrade)]})
 
         #[3]: Result Return
         return {'result':  True,
@@ -3120,10 +3082,8 @@ class Account:
         
         #[6]: DB Update Request
         if db_uReqs: 
-            func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                         functionID     = 'editAccountData', 
-                         functionParams = {'updates': db_uReqs}, 
-                         farrHandler    = None)
+            self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                             functionParams = {'updates': db_uReqs})
 
         #[7]: GUI Announcement
         for dKey, val_prev in position_prev.items():
@@ -3165,10 +3125,8 @@ class Account:
                             functionID     = 'onAccountUpdate', 
                             functionParams = {'updateType': 'UPDATED_POSITION', 'updatedContent': (self.__localID, symbol, 'tradeControlTracker')}, 
                             farrHandler    = None)
-        self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
-                            functionID     = 'editAccountData',
-                            functionParams = {'updates': [((self.__localID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]}, 
-                            farrHandler    = None)
+        self.__accountStorage.queueWrite(functionID     = 'editAccountData',
+                                         functionParams = {'updates': [((self.__localID, 'positions', symbol, 'tradeControlTracker'), tcTracker_copied),]})
             
         #[4]: Result Return
         return {'result':  True,

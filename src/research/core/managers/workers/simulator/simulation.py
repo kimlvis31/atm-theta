@@ -7,7 +7,7 @@ from common.trade_core import fees, margin, slippage, trade_control_tracker
 from common.neural_networks import neural_networks
 import constants
 from common.trade_strat import teffunctions
-from managers.workers.trade_manager.account import Account
+from common.neural_networks.model_store import loadModelData
 
 #Python Modules
 import time
@@ -160,7 +160,6 @@ class Simulation:
         self.__analyzers           = None
         self.__analysisKwargs      = None
         self.__neuralNetworks      = dict()
-        self.__neuralNetworks_rIDs = dict()
 
         #---[2-5]: Simulation Results
         self.__tradeLogs         = list()
@@ -360,10 +359,7 @@ class Simulation:
         self.__procStatus = 'PROCESSING'
         
         #[7]: Neural Networks Connections Data Request
-        nns      = self.__neuralNetworks
-        nns_rIDs = self.__neuralNetworks_rIDs
-        func_sendFAR = self.ipcA.sendFAR
-        func_onncdrr = self.__farr_onNeuralNetworkConnectionsDataRequestResponse
+        nns = self.__neuralNetworks
         for cac_all in cacs.values():
             for iID, cac_iID in cac_all.items():
                 if not cac_iID['NNA_Master']:
@@ -376,15 +372,17 @@ class Simulation:
                         nns[nnCode] = None
                     lIdx += 1
                     laCode = f'NNA_{lIdx}_LineActive'
-        if nns:
-            for nnCode in nns:
-                rID = func_sendFAR(targetProcess  = "NEURALNETWORKMANAGER",
-                                   functionID     = 'getNeuralNetworkConnections',
-                                   functionParams = {'neuralNetworkCode': nnCode},
-                                   farrHandler    = func_onncdrr)
-                nns_rIDs[rID] = nnCode
-            self.__procStatus = 'WAITINGNNCONNECTIONSDATA'
-            return
+        for nnCode in nns:
+            modelData = loadModelData(self.path_project, nnCode)
+            if modelData is None:
+                self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
+                return
+            nn = neural_networks.neuralNetwork_MLP(nKlines = modelData['nKlines'],
+                                                   hiddenLayers = modelData['hiddenLayers'],
+                                                   outputLayer = modelData['outputLayer'], device = 'cpu')
+            nn.importConnectionsData(connections = modelData['connections'])
+            nn.setEvaluationMode()
+            nns[nnCode] = nn
 
         #[8]: Fetch Requests Dispatch & Analysis Target Set
         self.__sendMarketDataFetchRequests()
@@ -452,47 +450,6 @@ class Simulation:
 
     
     #IPCs -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __farr_onNeuralNetworkConnectionsDataRequestResponse(self, responder, requestID, functionResult):
-        #[1]: Responder Check
-        if responder != 'NEURALNETWORKMANAGER': return
-
-        #[2]: Instances
-        nns      = self.__neuralNetworks
-        nns_rIDs = self.__neuralNetworks_rIDs
-        neuralNetworkCode = functionResult['neuralNetworkCode']
-        nKlines           = functionResult['nKlines']
-        hiddenLayers      = functionResult['hiddenLayers']
-        outputLayer       = functionResult['outputLayer']
-        connections       = functionResult['connections']
-
-        #[3]: Request ID Check
-        if nns_rIDs.get(requestID, None) != neuralNetworkCode: 
-            return
-
-        #[4]: Fetch Success Check & Instance Generation
-        if neuralNetworkCode is None:
-            self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
-            return
-        nn = neural_networks.neuralNetwork_MLP(nKlines      = nKlines, 
-                                                     hiddenLayers = hiddenLayers, 
-                                                     outputLayer  = outputLayer, 
-                                                     device       = 'cpu')
-        nn.importConnectionsData(connections = connections)
-        nn.setEvaluationMode()
-        nns[neuralNetworkCode] = nn
-
-        #[5]: Check If All Neural Networks Are Ready
-        if any(_nn is None for _nn in nns.values()):
-            return
-
-        #[6]: Status Update
-        self.__updateStatus(status = 'PROCESSING')
-        self.__procStatus = 'PROCESSING'
-
-        #[7]: Fetch Requests Dispatch & Analysis Target Set
-        self.__sendMarketDataFetchRequests()
-        self.__nextAnalysisTarget = self.__simulationRange[0]
-
     def __sendMarketDataFetchRequests(self):
         #[1]: Instance
         sRange        = self.__simulationRange
@@ -592,7 +549,7 @@ class Simulation:
 
     def __farr_onSimulationDataSaveRequestResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
-        if responder != 'DATAMANAGER':
+        if responder != 'SIMULATIONMANAGER':
             return
 
         #[2]: Instances
@@ -705,7 +662,7 @@ class Simulation:
                 self.__procStatus        = 'SAVING'
                 self.__simulationSummary = self.__generateSimulationSummary()
                 self.__exportAnalysis()
-                self.ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
+                self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
                                   functionID     = 'saveSimulationData',
                                   functionParams = {'simulationCode':                 self.__simulationCode, 
                                                     'simulationRange':                self.__simulationRange,

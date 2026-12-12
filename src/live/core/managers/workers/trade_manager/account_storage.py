@@ -17,12 +17,16 @@ from datetime    import datetime
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
-class Worker:
-    def __init__(self, path_project, dmConfig, ipcA):
+class AccountStorage:
+    def __init__(self, path_project, tmConfig, ipcA):
         #[1]: Base Parameters & Instances
-        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'db')
+        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'live', 'core', 'tm')
+        legacyDBFolder = os.path.join(path_project, 'sys', 'data', 'db')
+        if not os.path.isfile(os.path.join(path_dbFolder, 'atmTheta_accounts.db')) and os.path.isfile(os.path.join(legacyDBFolder, 'atmTheta_accounts.db')):
+            path_dbFolder = legacyDBFolder
+        os.makedirs(path_dbFolder, exist_ok = True)
         self.__path_dbFolder = path_dbFolder
-        self.__dmConfig      = dmConfig
+        self.__tmConfig      = tmConfig
         self.__ipcA          = ipcA
 
         #[2]: Task Data
@@ -59,6 +63,8 @@ class Worker:
         
         #[5]: Initial Task Completion Flag
         self.__initialTaskComplete = False
+        self.__initialTaskReady    = threading.Event()
+        self.__initialError        = None
 
     #System -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __processLoop(self):
@@ -69,8 +75,13 @@ class Worker:
         logger     = self.__logger
 
         #[2]: Sqlite3 Connection & Cursor
-        sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_accounts.db'))
-        sqlCursor = sqlConn.cursor()
+        try:
+            sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_accounts.db'))
+            sqlCursor = sqlConn.cursor()
+        except Exception as error:
+            self.__initialError = error
+            self.__initialTaskReady.set()
+            return
         
         #[3]: Task Handling Loop
         while True:
@@ -90,11 +101,16 @@ class Worker:
                 tQueue.task_done()
             #[3-2]: Empty Queue & Periodic Mass Insertion Queue Check
             except queue.Empty:
-                if any(pProcess(sqlCursor = sqlCursor) for pProcess in pProcesses.values()):
+                if any([pProcess(sqlCursor = sqlCursor) for pProcess in pProcesses.values()]):
                     sqlConn.commit()
             #[3-3]: Exception Handling
             except Exception as e: 
                 if task is not None: tQueue.task_done()
+                if task is not None and task['type'] == 'initialDBRead':
+                    self.__initialError = e
+                    self.__initialTaskReady.set()
+                    sqlConn.close()
+                    return
                 logger(message = (f"An Unexpected Error Occurred While Attempting To Handle A Task\n"
                                   f" * Error:          {e}\n"
                                   f" * Detailed Trace: {traceback.format_exc()}"),
@@ -102,7 +118,7 @@ class Worker:
                        color   = 'light_red')
         
         #[4]: Final Periodic Processes
-        if any(pProcess(sqlCursor = sqlCursor) for pProcess in pProcesses.values()):
+        if any([pProcess(sqlCursor = sqlCursor) for pProcess in pProcesses.values()]):
             sqlConn.commit()
 
         #[5]: Sqlite3 Connection Close
@@ -118,6 +134,10 @@ class Worker:
 
         #[2]: Task Handler Thread Start
         self.__wThread.start()
+        self.__initialTaskReady.wait()
+        if self.__initialError is not None:
+            self.__wThread.join()
+            raise RuntimeError(f"Unable to initialize account storage: {self.__initialError}") from self.__initialError
 
     def terminate(self):
         self.__taskQueue.put(None)
@@ -125,12 +145,21 @@ class Worker:
             self.__wThread.join()
 
     def __logger(self, message, logType, color):
-        if not self.__dmConfig[f'print_{logType}']:
+        if not self.__tmConfig[f'print_{logType}']:
             return
         time_str = datetime.fromtimestamp(time.time()).strftime("%Y/%m/%d %H:%M:%S")
-        msg      = f"[DATAMANAGER-ACCOUNTDATAWORKER-{time_str}] {message}"
+        msg      = f"[TRADEMANAGER-ACCOUNTSTORAGE-{time_str}] {message}"
         print(termcolor.colored(msg, color))
     
+    def queueWrite(self, functionID, functionParams):
+        #[1]: Queue writes directly; SQLite remains owned by the storage thread.
+        writeHandlers = {'addAccountDescription':       self.__far_addDescription,
+                          'removeAccountDescription':    self.__far_removeDescription,
+                          'editAccountData':             self.__far_editData,
+                          'addAccountTradeLog':          self.__far_addTradeLog,
+                          'updateAccountPeriodicReport': self.__far_updatePeriodicReport}
+        writeHandlers[functionID](requester = 'TRADEMANAGER', **functionParams)
+
     def initialTaskComplete(self):
         return self.__initialTaskComplete
     #System END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -364,7 +393,9 @@ class Worker:
                                hashedPassword           TEXT)""")
         
         #[2]: Initial Task Completion Flag
+        sqlConn.commit()
         self.__initialTaskComplete = True
+        self.__initialTaskReady.set()
             
     def __th_readDBStatus(self, sqlConn, sqlCursor, task):
         #[1]: Fetch DB Status

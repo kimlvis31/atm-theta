@@ -6,6 +6,7 @@ from managers.workers.trade_manager.currency_analysis_configurations import Curr
 from managers.workers.trade_manager.currency_analyses                import CurrencyAnalyses
 from managers.workers.trade_manager.accounts                         import Accounts
 from managers.workers.trade_manager.virtual_server                   import VirtualServer
+from managers.workers.trade_manager.account_storage                  import AccountStorage
 
 #Python Modules
 import time
@@ -55,27 +56,36 @@ class TradeManager:
                                                    currencies                     = self.__currencies,
                                                    currencyAnalysisConfigurations = self.__currencyAnalysisConfigurations)
 
-        #[6]: Accounts & Virtual Server
-        self.__virtualServer = VirtualServer(tmConfig   = self.__config_TradeManager,
-                                             currencies = self.__currencies)
-        self.__accounts = Accounts(ipcA                 = ipcA, 
-                                   tmConfig             = self.__config_TradeManager, 
-                                   currencies           = self.__currencies, 
-                                   currencies_lastKline = self.__currencies_lastKline, 
-                                   virtualServer        = self.__virtualServer,
-                                   currencyAnalyses     = self.__currencyAnalyses, 
-                                   tradeConfigurations  = self.__tradeConfigurations)
+        #[6]: Asynchronous Account Storage, Accounts & Virtual Server
+        self.__accountStorage = AccountStorage(path_project = path_project,
+                                              tmConfig     = self.__config_TradeManager,
+                                              ipcA         = ipcA)
+        self.__accountStorage.start()
+        try:
+            self.__virtualServer = VirtualServer(tmConfig   = self.__config_TradeManager,
+                                                 currencies = self.__currencies)
+            self.__accounts = Accounts(accountStorage       = self.__accountStorage,
+                                       ipcA                 = ipcA,
+                                       tmConfig             = self.__config_TradeManager,
+                                       currencies           = self.__currencies,
+                                       currencies_lastKline = self.__currencies_lastKline,
+                                       virtualServer        = self.__virtualServer,
+                                       currencyAnalyses     = self.__currencyAnalyses,
+                                       tradeConfigurations  = self.__tradeConfigurations)
 
-        #[7]: FAR Registration
-        self.ipcA.addFARHandler('onCurrenciesUpdate',    self.__far_onCurrenciesUpdate,    executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #DATAMANAGER
-        self.ipcA.addFARHandler('updateConfiguration',   self.__far_updateConfiguration,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #GUI
-        self.ipcA.addFARHandler('onKlineStreamReceival', self.__far_onKlineStreamReceival, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
-        self.ipcA.addFARHandler('onDepthStreamReceival', self.__far_onDepthStreamReceival, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
-        self.ipcA.addDummyFARHandler(functionID = 'onAggTradeStreamReceival')                                                                              #BINANCEAPI
-        self.ipcA.addDummyFARHandler(functionID = 'onMetricStreamReceival')                                                                                #BINANCEAPI
+            #[7]: FAR Registration
+            self.ipcA.addFARHandler('onCurrenciesUpdate',    self.__far_onCurrenciesUpdate,    executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #DATAMANAGER
+            self.ipcA.addFARHandler('updateConfiguration',   self.__far_updateConfiguration,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #GUI
+            self.ipcA.addFARHandler('onKlineStreamReceival', self.__far_onKlineStreamReceival, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
+            self.ipcA.addFARHandler('onDepthStreamReceival', self.__far_onDepthStreamReceival, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
+            self.ipcA.addDummyFARHandler(functionID = 'onAggTradeStreamReceival')                                                                              #BINANCEAPI
+            self.ipcA.addDummyFARHandler(functionID = 'onMetricStreamReceival')                                                                                #BINANCEAPI
 
-        #[8]: Process Control
-        self.__processLoopContinue = True
+            #[8]: Process Control
+            self.__processLoopContinue = True
+        except Exception:
+            self.__accountStorage.terminate()
+            raise
 
         print(termcolor.colored("   TRADEMANAGER Manager", 'light_blue'), termcolor.colored("Initialization Complete! --------------------------------------------------------------------------------------------------", 'green'))
     #Manager Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -84,34 +94,38 @@ class TradeManager:
     
     #Manager Process Functions ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def start(self):
-        #[1]: Get currency info from DATAMANGER
-        self.__currencies.update(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = 'CURRENCIES'))
+        try:
+            #[1]: Get currency info from DATAMANGER
+            self.__currencies.update(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = 'CURRENCIES'))
 
-        #[2]: Currency Analyses Update
-        cas = self.__currencyAnalyses
-        for symbol, currency in self.__currencies.items():
-            status = None if currency['info_server'] is None else currency['info_server']['status']
-            cas.onCurrencyStatusUpdate(symbol = symbol, status = status)
-        
-        #[4]: Start Process Loop
-        while self.__processLoopContinue:
-            #[4-1]: Process any existing FAR and FARRs
-            self.ipcA.processFARs()
-            self.ipcA.processFARRs()
+            #[2]: Currency Analyses Update
+            cas = self.__currencyAnalyses
+            for symbol, currency in self.__currencies.items():
+                status = None if currency['info_server'] is None else currency['info_server']['status']
+                cas.onCurrencyStatusUpdate(symbol = symbol, status = status)
 
-            #[4-2]: Virtual Server Processing
-            self.__virtualServer.process()
+            #[4]: Start Process Loop
+            while self.__processLoopContinue:
+                #[4-1]: Process any existing FAR and FARRs
+                self.ipcA.processFARs()
+                self.ipcA.processFARRs()
 
-            #[4-3]: Accounts Processing
-            self.__accounts.process()
+                #[4-2]: Virtual Server Processing
+                self.__virtualServer.process()
 
-            #[4-4]: Updates Processing
-            self.process_TradeConfigurationUpdates()
-            self.process_CurrencyAnalysisConfigurationUpdates()
-            self.process_CurrencyAnalysisUpdates()
+                #[4-3]: Accounts Processing
+                self.__accounts.process()
 
-            #[4-5]: Loop Sleep
-            time.sleep(0.001)
+                #[4-4]: Updates Processing
+                self.process_TradeConfigurationUpdates()
+                self.process_CurrencyAnalysisConfigurationUpdates()
+                self.process_CurrencyAnalysisUpdates()
+
+                #[4-5]: Loop Sleep
+                time.sleep(0.001)
+        finally:
+            #[5]: Flush queued account writes before the manager IPC terminates.
+            self.__accountStorage.terminate()
 
     def process_TradeConfigurationUpdates(self):
         accounts = self.__accounts

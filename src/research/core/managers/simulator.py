@@ -1,6 +1,6 @@
 #ATM Modules
 import ipc
-from managers.workers.simulator import simulation
+from research.core.managers.workers.simulator import simulation
 
 #Python Modules
 import time
@@ -179,7 +179,7 @@ class Simulator:
                 self.__simulations_currentlyHandling = None
 
         #[3]: Response 
-        self.ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
+        self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
                           functionID     = 'removeSimulationData', 
                           functionParams = {'simulationCode': simulationCode}, 
                           farrHandler    = None)

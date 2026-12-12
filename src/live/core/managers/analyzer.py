@@ -2,7 +2,6 @@
 import ipc
 from common.market_analysis import analyzers
 import auxiliaries
-from common.neural_networks import neural_networks
 import constants
 from common.constants import KLINDEX_OPENTIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE
 from managers.workers.currency_analysis import currency_analysis
@@ -11,10 +10,6 @@ from managers.workers.currency_analysis import currency_analysis
 import time
 import termcolor
 import gc
-import pprint
-import torch
-import random
-import math
 from collections import deque
 
 #Constants
@@ -165,11 +160,12 @@ class Analyzer:
         func_sendFAR = self.ipcA.sendFAR
 
         #[3]: Currency Analysis Generation
-        ca = currency_analysis.CurrencyAnalysis(ipcA                              = self.ipcA,
-                                                            currencyAnalysisCode              = currencyAnalysisCode,
-                                                            currencySymbol                    = currencySymbol,
-                                                            currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode,
-                                                            currencyAnalysisConfiguration     = currencyAnalysisConfiguration)
+        ca = currency_analysis.CurrencyAnalysis(path_project                      = self.path_project,
+                                               ipcA                              = self.ipcA,
+                                               currencyAnalysisCode              = currencyAnalysisCode,
+                                               currencySymbol                    = currencySymbol,
+                                               currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode,
+                                               currencyAnalysisConfiguration     = currencyAnalysisConfiguration)
         cas[currencyAnalysisCode] = ca
 
         #[4]: Market Data Subscription

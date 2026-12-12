@@ -18,7 +18,7 @@ class TradeConfigurations:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig):
         #[1]: System
-        self.__path_tc  = Path(path_project)/'sys'/'data'/'tm'/'tc'
+        self.__path_tc  = Path(path_project)/'sys'/'data'/'live'/'core'/'tm'/'tc'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
 
@@ -35,10 +35,9 @@ class TradeConfigurations:
         self.__read()
 
         #[5]: Initial Announcement
-        for tProcName in ('GUI', 'SIMULATIONMANAGER'): 
-            ipcA.sendPRDEDIT(targetProcess = tProcName, 
-                             prdAddress    = 'TRADECONFIGURATIONS', 
-                             prdContent    = self.__configurations)
+        ipcA.sendPRDEDIT(targetProcess = 'GUI',
+                         prdAddress    = 'TRADECONFIGURATIONS',
+                         prdContent    = self.__configurations)
     #Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 

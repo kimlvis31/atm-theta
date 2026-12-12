@@ -1,0 +1,359 @@
+import ast
+import importlib
+import hashlib
+import io
+import json
+import pickle
+import queue
+import sqlite3
+import sys
+import threading
+import time
+import traceback
+import types
+import unittest
+import uuid
+from pathlib import Path
+from collections import deque
+from unittest import mock
+
+from research.core.managers.result_store import ResultStore, ResultWorker, readResult, writeResult
+from research.core.managers.legacy_results import readLegacyDescriptions, readLegacyDetail
+from research.core.managers.training_ipc import TrainingIPC
+from common.neural_networks.model_store import readDescriptions
+
+_PROJECT = Path(__file__).resolve().parents[2]
+
+
+def loadCoreClass(relativePath, className, **dependencies):
+    # Execute the unchanged production class with supplied dependencies; skip module startup imports.
+    sourcePath = _PROJECT / relativePath
+    tree = ast.parse(sourcePath.read_text(encoding = 'utf-8'))
+    classNode = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == className)
+    namespace = dict(dependencies, __name__ = 'research_core_test_runtime')
+    exec(compile(ast.Module(body = [classNode], type_ignores = []), str(sourcePath), 'exec'), namespace)
+    return namespace[className]
+
+
+class FakeIPC:
+    def __init__(self):
+        self.handlers = {}
+        self.replies  = []
+        self.calls    = []
+
+    def addFARHandler(self, functionID, handler, **options):
+        self.handlers[functionID] = (handler, options)
+
+    def sendFARR(self, **message):
+        self.replies.append(message)
+
+    def sendFAR(self, **message):
+        self.calls.append(message)
+        return 91
+
+
+class ResearchCoreSplitTests(unittest.TestCase):
+    def modelModule(self):
+        with mock.patch.dict(sys.modules, {'ipc': types.SimpleNamespace(_THREADTYPE_MT = 0, _THREADTYPE_AT = 1)}):
+            return importlib.import_module('research.core.managers.model_worker')
+
+    def testResearchTopologyContainsOnlyHistoricalCoreProcesses(self):
+        tree = ast.parse((_PROJECT / 'src/research/core/main.py').read_text(encoding = 'utf-8'))
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == '_PROCESSES_SUBS' for target in statement.targets):
+                self.assertEqual(ast.literal_eval(statement.value), ['DATAMANAGER', 'TRADEMANAGER', 'SIMULATIONMANAGER'])
+                break
+        else:
+            self.fail('Research process topology was not declared')
+        for relative in ('binance_api.py', 'analyzer.py', 'neural_network_manager.py', 'workers/data_manager/neural_network.py', 'workers/data_manager/simulation.py', 'workers/data_manager/account.py'):
+            self.assertFalse((_PROJECT / 'src/research/core/managers' / relative).exists())
+
+    def testTrainingCommandIsDeferredAndRespondsAfterExecution(self):
+        ipcA = FakeIPC()
+        commands = queue.Queue()
+        trainingIPC = TrainingIPC(ipcA, commands)
+        processed = []
+        def command(requester, requestID, value):
+            processed.append(value)
+            return {'result': True, 'value': value}
+        trainingIPC.addFARHandler('train', command, immediateResponse = True)
+        callback, options = ipcA.handlers['train']
+        callback('research-gui::GUI', 12, value = 7)
+        self.assertEqual(processed, [])
+        self.assertEqual(ipcA.replies, [])
+        self.assertFalse(options['immediateResponse'])
+        callback, arguments = commands.get_nowait()
+        callback(**arguments)
+        self.assertEqual(processed, [7])
+        self.assertEqual(ipcA.replies[0]['functionResult'], {'result': True, 'value': 7})
+
+    def testMarketReplyIsMarshaledToTrainingQueue(self):
+        ipcA = FakeIPC()
+        commands = queue.Queue()
+        trainingIPC = TrainingIPC(ipcA, commands)
+        received = []
+        def onReply(responder, requestID, functionResult):
+            received.append(functionResult)
+        trainingIPC.sendFAR('DATAMANAGER', 'fetchMarketData', {'target': 'kline'}, onReply)
+        ipcA.calls[0]['farrHandler']('DATAMANAGER', 91, {'result': 'SDF', 'data': [(1, 2)]})
+        self.assertEqual(received, [])
+        callback, arguments = commands.get_nowait()
+        callback(**arguments)
+        self.assertEqual(received, [{'result': 'SDF', 'data': [(1, 2)]}])
+
+    def testBinaryRoundTripPreservesTypesAndRejectsUnknownFormat(self):
+        original = {'simulationRange': (1, 2), 'periodicReports': {42: {'values': (1, 2)}}, 'assets': {'USDT': {'symbols': {'BTCUSDT'}}}}
+        stream = io.BytesIO()
+        writeResult(stream, '../한글/result', original)
+        stream.seek(0)
+        record = readResult(stream)
+        self.assertEqual(record['result'], original)
+        self.assertIsInstance(record['result']['simulationRange'], tuple)
+        self.assertIn(42, record['result']['periodicReports'])
+        with self.assertRaises(ValueError):
+            readResult(io.BytesIO(b'bad header'))
+        stream = io.BytesIO()
+        writeResult(stream, 'code', {})
+        header = stream.getvalue().split(b'\x80', 1)[0]
+        stream = io.BytesIO(header + pickle.dumps({'version': 999}))
+        with self.assertRaises(ValueError):
+            readResult(stream)
+
+    def testResultPathCannotEscapeOwnedDirectory(self):
+        store = ResultStore('unused-project')
+        for code in ('../outside', '..\\outside', 'CON', '/root/result', '한글', '긴코드' * 1000):
+            path = store.resultPath(code)
+            self.assertEqual(path.parent, store.path_results)
+            self.assertEqual(path.stem[4:], hashlib.sha256(code.encode('utf-8')).hexdigest())
+            self.assertLess(len(path.name), 100)
+            stream = io.BytesIO()
+            writeResult(stream, code, {})
+            stream.seek(0)
+            self.assertEqual(readResult(stream)['simulationCode'], code)
+
+    def testResultWorkerDrainsBeforeJoinAndAcknowledgesOnlyAfterSave(self):
+        ipcA = FakeIPC()
+        ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0)
+        with mock.patch.dict(sys.modules, {'ipc': ipcModule}):
+            worker = ResultWorker('unused-project', ipcA)
+        sequence = []
+        worker.store = types.SimpleNamespace(save = lambda code, result: sequence.append(('saved', code, result)))
+        ipcA.sendFARR = lambda **response: sequence.append(('ack', response))
+        worker.start()
+        ipcA.handlers['saveSimulationData'][0]('SIMULATOR0', 1, 'RUN', simulationRange = (1, 2))
+        worker.terminate()
+        self.assertFalse(worker.thread.is_alive())
+        self.assertEqual(sequence[0], ('saved', 'RUN', {'simulationRange': (1, 2)}))
+        self.assertEqual(sequence[1][1]['functionResult']['saveResult'], True)
+
+    def testSaveFailureIsReturnedInsteadOfCompleted(self):
+        ipcA = FakeIPC()
+        with mock.patch.dict(sys.modules, {'ipc': types.SimpleNamespace(_THREADTYPE_MT = 0)}):
+            worker = ResultWorker('unused-project', ipcA)
+        worker.store = mock.Mock()
+        worker.store.save.side_effect = OSError('disk full')
+        worker.start()
+        ipcA.handlers['saveSimulationData'][0]('SIMULATOR0', 1, 'RUN', simulationRange = (1, 2))
+        worker.terminate()
+        self.assertFalse(ipcA.replies[0]['functionResult']['saveResult'])
+        self.assertEqual(ipcA.replies[0]['functionResult']['errorMsg'], 'disk full')
+
+    def testLegacyHistoryAndDetailsReadInMemoryWithoutChanges(self):
+        with sqlite3.connect(':memory:') as sqlConn:
+            sqlConn.execute('CREATE TABLE simulationDescriptions (id INTEGER PRIMARY KEY, simulationCode TEXT, simulationRange TEXT, considerSlippage INTEGER, analysisExport INTEGER, creationTime REAL, simulationSummary TEXT, currencyAnalysisConfigurationsTableName TEXT, tradeConfigurationsTableName TEXT, assetsTableName TEXT, positionsTableName TEXT, tradeLogsTableName TEXT, periodicReportsTableName TEXT)')
+            sqlConn.execute('CREATE TABLE cac (id INTEGER PRIMARY KEY, code TEXT, configuration TEXT)')
+            sqlConn.execute('INSERT INTO cac VALUES (0, ?, ?)', ('CA', json.dumps({'1': {'x': 2}})))
+            sqlConn.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY, log TEXT)')
+            sqlConn.execute('INSERT INTO logs VALUES (4, ?)', (json.dumps({'value': 5}),))
+            sqlConn.execute('CREATE TABLE reports (id INTEGER PRIMARY KEY, timestamp INTEGER, report TEXT)')
+            sqlConn.execute('INSERT INTO reports VALUES (0, 42, ?)', (json.dumps({'value': 9}),))
+            sqlConn.execute('INSERT INTO simulationDescriptions VALUES (0, ?, ?, 1, 0, 17, ?, ?, NULL, NULL, NULL, ?, ?)', ('OLD', json.dumps([1, 2]), json.dumps({'profit': 1}), 'cac', 'logs', 'reports'))
+            sqlConn.commit()
+            before = sqlConn.total_changes
+            description = readLegacyDescriptions(sqlConn)['OLD']
+            self.assertEqual(description['currencyAnalysisConfigurations']['CA'], {1: {'x': 2}})
+            self.assertEqual(readLegacyDetail(sqlConn, description, 'tradeLogs'), [{'value': 5, 'logIndex': 4}])
+            self.assertEqual(readLegacyDetail(sqlConn, description, 'periodicReports'), {42: {'value': 9}})
+            self.assertEqual(sqlConn.total_changes, before)
+
+    def testExplicitLegacyModelUpdateCopiesLogsAndDeletionPersistsTombstone(self):
+        # Construct the storage worker without its directory/thread setup; run real SQL handlers in memory.
+        modelModule = self.modelModule()
+        ModelWorker = modelModule.ModelWorker
+        worker = ModelWorker.__new__(ModelWorker)
+        worker._ModelWorker__neuralNetworkDescriptions = {}
+        worker._ModelWorker__neuralNetworkCodesByID = {}
+        worker._ModelWorker__path_project = 'unused-project'
+        worker._ModelWorker__dmConfig = {'print_Error': False}
+        description = {'neuralNetworkType': 'MLP', 'nKlines': 2, 'hiddenLayers': [], 'outputLayer': {'nNodes': 1},
+                        'generationTime': 17, 'hashedControlKey': b'hashed',
+                        'neuralNetworkConnectionData': [('WEIGHT', '0', [1, 2], 0.125)],
+                        'trainingLogs': [{'epoch': 1}], 'performanceTestLogs': [{'loss': 2}]}
+        with sqlite3.connect(':memory:') as sqlConn:
+            cursor = sqlConn.cursor()
+            worker._ModelWorker__th_initialDBRead(sqlConn, cursor, {})
+            task = {'type': 'updateConnectionData', 'params': {'neuralNetworkCode': 'OLD', 'newNeuralNetworkConnectionData': [('WEIGHT', '0', [1, 2], 0.75)]}}
+            with mock.patch.object(modelModule, 'loadModelDescriptions', return_value = {'OLD': description}):
+                worker._ModelWorker__ensureCanonical(sqlConn, cursor, task)
+            worker._ModelWorker__th_updateConnectionData(sqlConn, cursor, task)
+            copied = readDescriptions(sqlConn)['OLD']
+            self.assertEqual(copied['neuralNetworkConnectionData'], [('WEIGHT', '0', [1, 2], '0.75')])
+            self.assertEqual(copied['trainingLogs'], [{'epoch': 1}])
+            self.assertEqual(copied['performanceTestLogs'], [{'loss': 2}])
+            self.assertEqual(description['neuralNetworkConnectionData'][0][-1], 0.125)
+            worker._ModelWorker__th_removeDescription(sqlConn, cursor, {'params': {'neuralNetworkCode': 'OLD'}})
+            self.assertEqual(readDescriptions(sqlConn), {})
+            self.assertEqual(sqlConn.execute('SELECT neuralNetworkCode FROM modelTombstones').fetchall(), [('OLD',)])
+
+    def testModelSQLThreadLoadsAndDrainsQueuedWritesBeforeJoin(self):
+        modelModule = self.modelModule()
+        assistant = FakeIPC()
+        connect = sqlite3.connect
+        memoryURI = f'file:research_models_{uuid.uuid4().hex}?mode=memory&cache=shared'
+        mainThreadID = threading.get_ident()
+        sqlThreads = []
+        def openMemoryDatabase(path):
+            sqlThreads.append(threading.get_ident())
+            return connect(memoryURI, uri = True)
+        description = {'type': 'MLP', 'nKlines': 2, 'hiddenLayers': [{'size': 1}], 'outputLayer': {'size': 1},
+                        'generationTime': 17, 'hashedControlKey': b'hashed',
+                        'connections': [('weight', 'i-0', (0, 1), '0.125')]}
+        reader = connect(memoryURI, uri = True)
+        self.addCleanup(reader.close)
+        with mock.patch.object(modelModule.os, 'makedirs'), \
+             mock.patch.object(modelModule.sqlite3, 'connect', side_effect = openMemoryDatabase), \
+             mock.patch.object(modelModule, 'loadModelDescriptions', return_value = {}):
+            worker = modelModule.ModelWorker('unused-project', {'print_Error': False}, assistant)
+            worker.start()
+            try:
+                assistant.handlers['addNeuralNetworkDescription'][0]('TRADEMANAGER', 'MODEL', description)
+                assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {'epoch': 1})
+                assistant.handlers['loadNeuralNetworkDescriptions'][0]('TRADEMANAGER', 91)
+            finally:
+                worker.terminate()
+        self.assertTrue(worker.initialTaskComplete())
+        self.assertIsNone(worker.lastError)
+        self.assertFalse(worker._ModelWorker__wThread.is_alive())
+        self.assertEqual(worker._ModelWorker__taskQueue.unfinished_tasks, 0)
+        self.assertTrue(sqlThreads)
+        self.assertTrue(all(threadID != mainThreadID for threadID in sqlThreads))
+        stored = readDescriptions(reader)['MODEL']
+        self.assertEqual(stored['neuralNetworkConnectionData'], [('weight', 'i-0', [0, 1], '0.125')])
+        self.assertEqual(stored['trainingLogs'], [{'epoch': 1}])
+        self.assertEqual(assistant.replies[0]['requestID'], 91)
+        self.assertEqual(assistant.replies[0]['functionResult']['MODEL']['trainingLogs'], [{'epoch': 1}])
+
+    def testModelSQLInitializationFailureRespondsClearlyAndJoins(self):
+        modelModule = self.modelModule()
+        assistant = FakeIPC()
+        with mock.patch.object(modelModule.os, 'makedirs'), \
+             mock.patch.object(modelModule.sqlite3, 'connect', side_effect = OSError('model file denied')):
+            worker = modelModule.ModelWorker('unused-project', {'print_Error': False}, assistant)
+            worker.start()
+            try:
+                assistant.handlers['loadNeuralNetworkDescriptions'][0]('TRADEMANAGER', 91)
+            finally:
+                worker.terminate()
+        self.assertFalse(worker.initialTaskComplete())
+        self.assertFalse(worker._ModelWorker__wThread.is_alive())
+        self.assertEqual(worker._ModelWorker__taskQueue.unfinished_tasks, 0)
+        self.assertIn('model file denied', worker.lastError)
+        self.assertFalse(assistant.replies[0]['functionResult']['result'])
+        self.assertIn('model file denied', assistant.replies[0]['functionResult']['errorMsg'])
+
+    def testBadTrainingCallbackDoesNotStopStatusOrFollowingCommands(self):
+        ResearchJobs = loadCoreClass('src/research/core/managers/research_jobs.py', 'ResearchJobs',
+                                      queue = queue, time = time, traceback = traceback,
+                                      termcolor = types.SimpleNamespace(colored = lambda text, color: text))
+        jobs = ResearchJobs.__new__(ResearchJobs)
+        jobs.ipcA = FakeIPC()
+        jobs.lastError = None
+        jobs._ResearchJobs__commands = queue.Queue()
+        jobs._ResearchJobs__modelWorker = mock.Mock(lastError = None)
+        jobs._ResearchJobs__processLoopContinue = True
+        jobs._ResearchJobs__neuralNetwork_currentProcessCode = 'JOB'
+        jobs._ResearchJobs__neuralNetwork_currentProcessInternalData = {}
+        jobs._ResearchJobs__neuralNetwork_processes = {'JOB': {'neuralNetworkCode': 'MODEL', 'status': 'TRAINING'}}
+        jobs._ResearchJobs__neuralNetworks = {'MODEL': {'status': 'TRAINING'}}
+        jobs._ResearchJobs__processNeuralNetworks = mock.Mock()
+        statuses = []
+        def badCallback():
+            raise ValueError('malformed market response')
+        def goodCommand():
+            statuses.append(jobs._ResearchJobs__far_getResearchJobStatus('TEST', 1))
+        def stopCommand():
+            jobs._ResearchJobs__processLoopContinue = False
+        for callback in (badCallback, goodCommand, stopCommand):
+            jobs._ResearchJobs__commands.put((callback, {}))
+        thread = threading.Thread(target = jobs._ResearchJobs__run, daemon = False)
+        jobs._ResearchJobs__thread = thread
+        with mock.patch('builtins.print') as printError:
+            thread.start()
+            try:
+                thread.join(2.0)
+            finally:
+                jobs.terminate()
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(jobs._ResearchJobs__commands.unfinished_tasks, 0)
+        jobs._ResearchJobs__modelWorker.terminate.assert_called_once()
+        self.assertEqual(len(statuses), 1)
+        self.assertEqual(statuses[0]['lastError']['error'], 'malformed market response')
+        self.assertEqual(statuses[0]['processes']['JOB']['status'], 'ERROR')
+        self.assertEqual(statuses[0]['neuralNetworks']['MODEL']['status'], 'STANDBY')
+        printError.assert_called_once()
+
+    def testSimulationStartReachesMarketFetchWithAndWithoutStoredModel(self):
+        for useModel in (False, True):
+            with self.subTest(useModel = useModel):
+                network = mock.Mock()
+                networkFactory = mock.Mock(return_value = network)
+                storedModel = {'neuralNetworkCode': 'MODEL', 'nKlines': 2,
+                               'hiddenLayers': [{'size': 1}], 'outputLayer': {'size': 1},
+                               'connections': [('weight', 'i-0', [0, 1], '0.125')]}
+                loadModel = mock.Mock(return_value = storedModel)
+                analyzerDependencies = types.SimpleNamespace(
+                    constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda **kwargs: ({'BASE_0': {}}, []),
+                    ANALYSIS_GENERATIONORDER = ('BASE',))
+                auxiliaryDependencies = types.SimpleNamespace(
+                    formatInvalidLinesReportToString = mock.Mock(),
+                    getNextIntervalTickTimestamp = lambda intervalID, timestamp, nTicks: timestamp + nTicks * 60)
+                Simulation = loadCoreClass('src/research/core/managers/workers/simulator/simulation.py', 'Simulation',
+                                             analyzers = analyzerDependencies, auxiliaries = auxiliaryDependencies,
+                                             deque = deque, KLINTERVAL = 0, _FETCHCHUNKSIZE = 1440,
+                                             trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
+                                             loadModelData = loadModel,
+                                             neural_networks = types.SimpleNamespace(neuralNetwork_MLP = networkFactory))
+                simulation = Simulation.__new__(Simulation)
+                simulation.path_project = 'unused-project'
+                simulation.simulatorIndex = 0
+                simulation.ipcA = FakeIPC()
+                configuration = {'NNA_Master': useModel}
+                if useModel:
+                    configuration.update(NNA_0_LineActive = True, NNA_0_NeuralNetworkCode = 'MODEL')
+                fields = {'currencyAnalysisConfigurations': {'CONFIG': {1: configuration}},
+                          'positions_def': {'BTCUSDT': {'currencyAnalysisConfigurationCode': 'CONFIG', 'precisions': {},
+                                                       'dataRanges': {'kline': [(100, 199)], 'depth': [], 'aggTrade': [], 'metric': []}}},
+                          'assets_def': {'USDT': {'initialWalletBalance': 1000}},
+                          'simulationRange': (100, 199), 'simulationCode': 'RUN',
+                          'data_nextFetchPoint': None, 'status': 'QUEUED', 'completion': None}
+                for name in ('data_raw', 'data_agg', 'data_timestamps', 'lastClosedAggregations',
+                              'lastClosedAggregations_timestamps', 'neuralNetworks', 'data_fetchRIDs', 'data_fetchGroups'):
+                    fields[name] = {}
+                for name, value in fields.items():
+                    setattr(simulation, '_Simulation__' + name, value)
+                simulation.start()
+                marketRequests = [call for call in simulation.ipcA.calls if call['functionID'] == 'fetchMarketData']
+                self.assertEqual(len(marketRequests), 1)
+                self.assertEqual(marketRequests[0]['targetProcess'], 'DATAMANAGER')
+                self.assertEqual(marketRequests[0]['functionParams'], {'symbol': 'BTCUSDT', 'target': 'kline', 'fetchRange': (100, 199)})
+                self.assertEqual(simulation.getStatus(), 'PROCESSING')
+                self.assertEqual(simulation._Simulation__nextAnalysisTarget, 100)
+                if useModel:
+                    loadModel.assert_called_once_with('unused-project', 'MODEL')
+                    networkFactory.assert_called_once_with(nKlines = 2, hiddenLayers = storedModel['hiddenLayers'], outputLayer = storedModel['outputLayer'], device = 'cpu')
+                    network.importConnectionsData.assert_called_once_with(connections = storedModel['connections'])
+                    network.setEvaluationMode.assert_called_once()
+                    self.assertIs(simulation._Simulation__neuralNetworks['MODEL'], network)
+                else:
+                    loadModel.assert_not_called()
+                    networkFactory.assert_not_called()

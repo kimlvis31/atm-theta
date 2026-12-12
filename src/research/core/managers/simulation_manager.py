@@ -2,6 +2,7 @@
 import ipc
 from common.market_analysis import analyzers
 import auxiliaries
+from research.core.managers.result_store import ResultWorker
 
 #Python Modules
 import time
@@ -50,6 +51,8 @@ class SimulationManager:
             self.__simulators_central['simulatorActivation'][simulatorIndex] = False
         self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATORCENTRAL', prdContent = self.__simulators_central)
 
+        self.__results = ResultWorker(path_project, ipcA)
+
         #Simulations
         self.__simulations = dict()
         self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATIONS', prdContent = self.__simulations)
@@ -74,37 +77,43 @@ class SimulationManager:
 
     #Manager Process Functions ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def start(self):
-        dim_sims = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = 'SIMULATIONS')
-        for simCode, sim in dim_sims.items():
-            self.__simulations[simCode] = {'simulationRange':                sim['simulationRange'],
-                                           'considerSlippage':               sim['considerSlippage'],
-                                           'analysisExport':                 sim['analysisExport'],
-                                           'assets':                         sim['assets'],
-                                           'positions':                      sim['positions'],
-                                           'currencyAnalysisConfigurations': sim['currencyAnalysisConfigurations'],
-                                           'tradeConfigurations':            sim['tradeConfigurations'],
-                                           'creationTime':                   sim['creationTime'],
-                                           '_status':                        'COMPLETED',
-                                           '_allocatedSimulator':            None,
-                                           '_completion':                    None,
-                                           '_simulationSummary':             sim['simulationSummary']}
-        self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATIONS', prdContent = self.__simulations)
-        self.__simulators_central_recomputeNumberOfSimulationsByStatus = True
-        while self.__processLoopContinue:
-            #Process any existing FAR and FARRs
-            self.ipcA.processFARs()
-            self.ipcA.processFARRs()
-            #Compute Number Of Currency Analysis By Status
-            self.__computeNumberOfSimulationsByStatus()
-            #Process Loop Control
-            if self.__loopSleepDeterminer(): 
-                time.sleep(0.001)
+        dim_sims = self.__results.store.descriptions()
+        self.__results.start()
+        try:
+            for simCode, sim in dim_sims.items():
+                self.__simulations[simCode] = {'simulationRange':                sim['simulationRange'],
+                                               'considerSlippage':               sim['considerSlippage'],
+                                               'analysisExport':                 sim['analysisExport'],
+                                               'assets':                         sim['assets'],
+                                               'positions':                      sim['positions'],
+                                               'currencyAnalysisConfigurations': sim['currencyAnalysisConfigurations'],
+                                               'tradeConfigurations':            sim['tradeConfigurations'],
+                                               'creationTime':                   sim['creationTime'],
+                                               '_status':                        'COMPLETED',
+                                               '_allocatedSimulator':            None,
+                                               '_completion':                    None,
+                                               '_simulationSummary':             sim['simulationSummary']}
+            self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATIONS', prdContent = self.__simulations)
+            self.__simulators_central_recomputeNumberOfSimulationsByStatus = True
+            while self.__processLoopContinue:
+                #Process any existing FAR and FARRs
+                self.ipcA.processFARs()
+                self.ipcA.processFARRs()
+                #Compute Number Of Currency Analysis By Status
+                self.__computeNumberOfSimulationsByStatus()
+                #Process Loop Control
+                if self.__loopSleepDeterminer():
+                    time.sleep(0.001)
+
+        finally:
+            self.__results.terminate()
 
     def __loopSleepDeterminer(self):
         return True
 
     def terminate(self, requester):
         self.__processLoopContinue = False
+        self.__results.terminate()
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -249,10 +258,7 @@ class SimulationManager:
         #[3]: Removal
         sim_allocSim = sim['_allocatedSimulator']
         if sim_allocSim is None:
-            func_sendFAR(targetProcess  = 'DATAMANAGER',                                          
-                         functionID     = 'removeSimulationData', 
-                         functionParams = {'simulationCode': simCode}, 
-                         farrHandler    = None)
+            self.__results.remove(simCode)
         else:
             func_sendFAR(targetProcess  = f'SIMULATOR{sim_allocSim}', 
                          functionID     = 'removeSimulation',     

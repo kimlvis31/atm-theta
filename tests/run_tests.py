@@ -1,15 +1,32 @@
 import argparse
+import importlib
 import sys
 import unittest
 from pathlib import Path
 
 
+TEST_MODULES = {
+    'test_ipc_socket': Path('common/test_ipc_socket.py'),
+    'test_prog_config': Path('common/test_prog_config.py'),
+    'test_data_manager': Path('common/test_data_manager.py'),
+    'test_core_messaging': Path('common/test_core_messaging.py'),
+    'test_model_store': Path('common/test_model_store.py'),
+    'test_live_core_split': Path('live/test_live_core_split.py'),
+    'test_research_data_manager': Path('research/test_research_data_manager.py'),
+    'test_research_core_split': Path('research/test_research_core_split.py'),
+}
+
+
 def main():
     testDir = Path(__file__).resolve().parent
     sys.dont_write_bytecode = True
-    sys.path[:0] = [str(testDir.parent / 'src'), str(testDir / 'common')]
+    projectDir = testDir.parent
+    testPaths = [testDir / 'common', testDir / 'live', testDir / 'research']
+    sys.path[:0] = [str(projectDir), str(projectDir / 'src'),
+                    str(projectDir / 'src' / 'common'), str(projectDir / 'sys'),
+                    *(str(path) for path in testPaths)]
 
-    modules = ('test_ipc_socket', 'test_prog_config')
+    modules = tuple(TEST_MODULES)
     parser = argparse.ArgumentParser(description='Run selected ATM test modules.')
     parser.add_argument('modules', nargs='*', metavar='MODULE', help=', '.join(modules))
     selected = parser.parse_args().modules or modules
@@ -17,7 +34,11 @@ def main():
         if name not in modules:
             parser.error(f'Unknown test module: {name}')
 
-    suite = unittest.defaultTestLoader.loadTestsFromNames(selected)
+    suite = unittest.TestSuite()
+    for name in selected:
+        module = importlib.import_module(name)
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
+
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1
 

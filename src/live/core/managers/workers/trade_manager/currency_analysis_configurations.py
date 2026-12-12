@@ -18,7 +18,7 @@ class CurrencyAnalysisConfigurations:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig):
         #[1]: System
-        self.__path_cac = Path(path_project)/'sys'/'data'/'tm'/'cac'
+        self.__path_cac = Path(path_project)/'sys'/'data'/'live'/'core'/'tm'/'cac'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
 
@@ -35,10 +35,9 @@ class CurrencyAnalysisConfigurations:
         self.__read()
 
         #[5]: Initial Announcement
-        for tProcName in ('GUI', 'SIMULATIONMANAGER'): 
-            ipcA.sendPRDEDIT(targetProcess = tProcName, 
-                             prdAddress    = 'CURRENCYANALYSISCONFIGURATIONS', 
-                             prdContent    = self.__configurations)
+        ipcA.sendPRDEDIT(targetProcess = 'GUI',
+                         prdAddress    = 'CURRENCYANALYSISCONFIGURATIONS',
+                         prdContent    = self.__configurations)
     #Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 

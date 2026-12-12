@@ -2,6 +2,7 @@
 import ipc
 import auxiliaries
 import constants
+from common.market_data import reader
 
 #Python Modules
 import time
@@ -125,26 +126,7 @@ _MARKETDATA_ANNOUNCEMENT_KEYS = {'contractType',
                                  'collecting',
                                  'info_server'}
 
-PGQUERY_READFROMDB = {'kline':    """SELECT t_open, t_close, p_open, p_high, p_low, p_close, ntrades, v, q, v_tb, q_tb, ktype
-                                     FROM klines
-                                     WHERE symbol = %s AND to_timestamp(%s) <= time AND time <= to_timestamp(%s)
-                                     ORDER BY time ASC;
-                                  """,
-                      'depth':    """SELECT t_open, t_close, bids5, bids4, bids3, bids2, bids1, bids0, asks0, asks1, asks2, asks3, asks4, asks5, dtype
-                                     FROM depths
-                                     WHERE symbol = %s AND to_timestamp(%s) <= time AND time <= to_timestamp(%s)
-                                     ORDER BY time ASC;
-                                  """,
-                      'aggTrade': """SELECT t_open, t_close, quantity_buy, quantity_sell, ntrades_buy, ntrades_sell, notional_buy, notional_sell, attype
-                                     FROM aggtrades
-                                     WHERE symbol = %s AND to_timestamp(%s) <= time AND time <= to_timestamp(%s)
-                                     ORDER BY time ASC;
-                                  """,
-                      'metric':  """SELECT t_open, t_close, open_interest, open_interest_value, long_short_ratio, mtype
-                                    FROM metrics
-                                    WHERE symbol = %s AND to_timestamp(%s) <= time AND time <= to_timestamp(%s)
-                                    ORDER BY time ASC;
-                                  """}
+PGQUERY_READFROMDB = reader.PGQUERY_READFROMDB
 
 PGQUERY_FETCHSAVE_DATA = {'kline':    """INSERT INTO klines (time, symbol, t_open, t_close, p_open, p_high, p_low, p_close, ntrades, v, q, v_tb, q_tb, ktype)
                                          VALUES %s
@@ -262,13 +244,16 @@ def checkNewRangeOverlap(ranges, range_new):
     return any(grc(bRange, range_new) not in (0b0000, 0b1111) for bRange in ranges)
 
 class Worker:
-    def __init__(self, path_project, dmConfig, ipcA, portNumber):
+    def __init__(self, path_project, dmConfig, ipcA, portNumber, recipientProcesses = None):
         #[1]: Base Parameters & Instances
-        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'db')
+        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'common', 'market')
         self.__path_project  = path_project
         self.__path_dbFolder = path_dbFolder
         self.__dmConfig      = dmConfig
         self.__ipcA          = ipcA
+        self.__recipients    = tuple(recipientProcesses or ())
+        self.__baseSubscribers = set(name for name in self.__recipients if name == 'TRADEMANAGER' or name.startswith('ANALYZER'))
+        self.initializationError = None
 
         #[2]: Task Data
         self.__marketData        = dict()
@@ -291,7 +276,7 @@ class Worker:
                               'estimatedTimeOfCompletion': None}
         
         #[3]: Initial PRD Announcement
-        for processName in ('GUI', 'TRADEMANAGER', 'SIMULATIONMANAGER', 'NEURALNETWORKMANAGER'):
+        for processName in self.__recipients:
             ipcA.sendPRDEDIT(targetProcess = processName, prdAddress = 'CURRENCIES', prdContent = dict())
         ipcA.sendPRDEDIT(targetProcess = 'GUI',        prdAddress = 'FETCHSTATUS',      prdContent = self.__fetchStatus.copy())
         ipcA.sendPRDEDIT(targetProcess = 'BINANCEAPI', prdAddress = 'STREAMINGSYMBOLS', prdContent = set(symbol for symbol, coll in self.__collectingSymbols.items() if coll['collectingStream']))
@@ -327,6 +312,9 @@ class Worker:
         self.__wThread            = threading.Thread(target = self.__processLoop, args = (), daemon = False)
         self.__taskPool           = ThreadPoolExecutor(max_workers=10, thread_name_prefix="apw_dm_market_tpool")
         self.__pgPool             = self.__getPGThreadedConnectionPool(minConn = 1, maxConn = 12)
+        if self.__pgPool is None:
+            self.__taskPool.shutdown(wait = True)
+            raise RuntimeError('Live market database connection failed')
 
         #---[6-2]: Write-Designated Connection
         if self.__pgPool is not None:
@@ -454,6 +442,8 @@ class Worker:
                 continue
             #[2-3]: Exception Handling
             except Exception as e: 
+                if task is not None and task['type'] == 'initialDBRead':
+                    self.initializationError = e
                 logger(message = (f"An Unexpected Error Occurred While Attempting To Handle A Task\n"
                                   f" * Error:          {e}\n"
                                   f" * Detailed Trace: {traceback.format_exc()}"),
@@ -468,6 +458,10 @@ class Worker:
 
         #[4]: Thread Pools Close
         self.__taskPool.shutdown(wait=True)
+        if self.__pgCursor_write is not None:
+            self.__pgCursor_write.close()
+        if self.__pgConn_write is not None:
+            self.__pgPool.putconn(self.__pgConn_write)
         self.__pgPool.closeall()
 
     def runPeriodicProcesses(self, ignoreTimer = False):
@@ -501,6 +495,11 @@ class Worker:
         self.__taskQueue.put(None)
         if self.__wThread.is_alive():
             self.__wThread.join()
+        elif self.__wThread.ident is None:
+            self.__taskPool.shutdown(wait = True)
+            self.__pgCursor_write.close()
+            self.__pgPool.putconn(self.__pgConn_write)
+            self.__pgPool.closeall()
 
     def __logger(self, message, logType, color):
         if not self.__dmConfig[f'print_{logType}']:
@@ -1420,27 +1419,25 @@ class Worker:
         pgConn.commit()
 
         #[4]: Read From DB
-        pgCursor.execute("SELECT * FROM descriptors")
-        db_descriptors  = pgCursor.fetchall()
-        baseSubscribers = {'GUI', 'TRADEMANAGER', 'SIMULATIONMANAGER', 'NEURALNETWORKMANAGER'}
-        for summaryRow in db_descriptors:
-            symbol                    = summaryRow[0]
-            contractType              = summaryRow[1]
-            precisions                = summaryRow[2]
-            baseAsset                 = summaryRow[3]
-            quoteAsset                = summaryRow[4]
-            kline_firstOpenTS         = summaryRow[5]
-            depth_firstOpenTS         = summaryRow[6]
-            aggTrade_firstOpenTS      = summaryRow[7]
-            metric_firstOpenTS        = summaryRow[8]
-            klines_availableRanges    = summaryRow[9]
-            depths_availableRanges    = summaryRow[10]
-            aggTrades_availableRanges = summaryRow[11]
-            metrics_availableRanges   = summaryRow[12]
-            klines_dummyRanges        = summaryRow[13]
-            depths_dummyRanges        = summaryRow[14]
-            aggTrades_dummyRanges     = summaryRow[15]
-            metrics_dummyRanges       = summaryRow[16]
+        db_descriptors  = reader.readDescriptors(pgCursor)
+        baseSubscribers = self.__baseSubscribers
+        for symbol, descriptor in db_descriptors.items():
+            contractType              = descriptor['contractType']
+            precisions                = descriptor['precisions']
+            baseAsset                 = descriptor['baseAsset']
+            quoteAsset                = descriptor['quoteAsset']
+            kline_firstOpenTS         = descriptor['kline_firstOpenTS']
+            depth_firstOpenTS         = descriptor['depth_firstOpenTS']
+            aggTrade_firstOpenTS      = descriptor['aggTrade_firstOpenTS']
+            metric_firstOpenTS        = descriptor['metric_firstOpenTS']
+            klines_availableRanges    = descriptor['klines_availableRanges']
+            depths_availableRanges    = descriptor['depths_availableRanges']
+            aggTrades_availableRanges = descriptor['aggTrades_availableRanges']
+            metrics_availableRanges   = descriptor['metrics_availableRanges']
+            klines_dummyRanges        = descriptor['klines_dummyRanges']
+            depths_dummyRanges        = descriptor['depths_dummyRanges']
+            aggTrades_dummyRanges     = descriptor['aggTrades_dummyRanges']
+            metrics_dummyRanges       = descriptor['metrics_dummyRanges']
             coll = cSymbols.get(symbol, None)
             if coll is None:
                 collStrm = False
@@ -1487,7 +1484,7 @@ class Worker:
 
         #[5]: Announce The Market (Currency) Info
         md_announce = {symbol: {k: v for k, v in data.items() if k in _MARKETDATA_ANNOUNCEMENT_KEYS} for symbol, data in md.items()}
-        for processName in ('GUI', 'TRADEMANAGER', 'SIMULATIONMANAGER', 'NEURALNETWORKMANAGER'):
+        for processName in self.__recipients:
             func_sendPRDEDIT(targetProcess = processName,
                              prdAddress    = 'CURRENCIES',
                              prdContent    = md_announce)
@@ -1664,7 +1661,7 @@ class Worker:
                          '_fetch_metrics_fill':       {'data': list(), 'availableRanges': None, 'dummyRanges': None},
                          '_fetch_metrics_refetch':    {'data': list(), 'availableRanges': None},
                          '_fetch_metrics_import':     {'data': list(), 'availableRanges': None},
-                         '_subscribers':              {'GUI', 'TRADEMANAGER', 'SIMULATIONMANAGER', 'NEURALNETWORKMANAGER'}}
+                         '_subscribers':              self.__baseSubscribers.copy()}
             self.__marketData[symbol] = md_symbol
 
             #[3-2]: DB Update
@@ -2747,133 +2744,17 @@ class Worker:
         finally:
             if pgConn is not None: pgPool.putconn(pgConn)
         
+    def fetchMarketData(self, symbol, target, fetchRange):
+        return reader.fetchMarketData(self.__pgPool, self.__marketData, symbol, target, fetchRange)
+
     def __teh_fetchMarketData(self, requester, requestID, symbol, target, fetchRange):
-        #[1]: Instances
-        pgPool = self.__pgPool
-        md     = self.__marketData
-        func_sendFARR = self.__ipcA.sendFARR
-        md_symbol = md.get(symbol, None)
-        if md_symbol is None:
-            func_sendFARR(targetProcess  = requester, 
-                          functionResult = {'result': 'SNF', #SNF: Symbol Not Found
-                                            'data':   None}, 
-                          requestID      = requestID, 
-                          complete       = True)
-            return
-        
-        #[2]: Target Check
-        if target not in ('kline', 'depth', 'aggTrade', 'metric'):
-            func_sendFARR(targetProcess  = requester, 
-                          functionResult = {'result': 'UDT', #UDT: Unexpected Data Type
-                                            'data':   None}, 
-                          requestID      = requestID, 
-                          complete       = True)
-            return
-
-        #[3]: Data Availability Check
-        dataAvailable = False
-        aRanges = md_symbol[f'{target}s_availableRanges']
-        if aRanges:
-            fRange_beg, fRange_end = fetchRange
-            for aRange_beg, aRange_end in md_symbol[f'{target}s_availableRanges']:
-                classification = 0
-                classification += 0b1000*(0 <= aRange_beg-fRange_beg)
-                classification += 0b0100*(0 <= aRange_beg-fRange_end)
-                classification += 0b0010*(0 <  aRange_end-fRange_beg)
-                classification += 0b0001*(0 <  aRange_end-fRange_end)
-                if classification in (0b0010, 0b1010, 0b1011, 0b0011):
-                    dataAvailable = True
-                    break
-        if not dataAvailable:
-            func_sendFARR(targetProcess  = requester, 
-                          functionResult = {'result': 'DNA', #DNA: Data Not Available
-                                            'data':   None}, 
-                          requestID      = requestID, 
-                          complete       = True)
-            return 
-
-        #[4]: Data Fetch
-        pgConn = None
-        #---[4-1]: Fetch Attempt
+        #[1]: Shared SELECT and formatting preserve the original response shape.
         try:
-            #[4-1-1]: Instances
-            pgConn   = pgPool.getconn()
-            pgCursor = pgConn.cursor()
-            func_gnitt = auxiliaries.getNextIntervalTickTimestamp
-
-            #[4-1-2]: Fetch Data
-            fr_beg, fr_end = fetchRange
-            pgCursor.execute(PGQUERY_READFROMDB[target], (symbol, fr_beg, fr_end))
-            data_DB = pgCursor.fetchall()
-            dIdx_openTS = COMMONDATAINDEXES['openTime'][target]
-            if target == 'kline':    
-                fetchedData  = {fd[dIdx_openTS]: fd[:11]+(True, fd[11]) for fd in data_DB}
-                dummyBaseLen = 9
-            elif target == 'depth':    
-                fetchedData  = {fd[dIdx_openTS]: fd[:14]+(True, fd[14]) for fd in data_DB}
-                dummyBaseLen = 12
-            elif target == 'aggTrade': 
-                fetchedData  = {fd[dIdx_openTS]: fd[: 8]+(True, fd[ 8]) for fd in data_DB}
-                dummyBaseLen = 6
-            elif target == 'metric': 
-                fetchedData  = {fd[dIdx_openTS]: fd[: 5]+(True, fd[ 5]) for fd in data_DB}
-                dummyBaseLen = 3
-            tsList_expeceted = auxiliaries.getTimestampList_byRange(intervalID        = KLINTERVAL,
-                                                                    mrktReg           = None, 
-                                                                    timestamp_beg     = fr_beg, 
-                                                                    timestamp_end     = fr_end, 
-                                                                    lastTickInclusive = True)
-            fetchedData_dummyFilled = []
-            for ts_exp in tsList_expeceted:
-                if ts_exp in fetchedData:
-                    fetchedData_dummyFilled.append(fetchedData[ts_exp])
-                else:
-                    ts_exp_close = func_gnitt(intervalID = KLINTERVAL, 
-                                              timestamp  = ts_exp, 
-                                              mrktReg    = None, 
-                                              nTicks     = 1)-1
-                    dummy = [ts_exp, ts_exp_close] + [None]*dummyBaseLen + [True, FORMATTEDDATATYPE_DUMMY]
-                    fetchedData_dummyFilled.append(tuple(dummy))
-
-            #[4-1-3]: Close Transaction
-            pgConn.rollback()
-
-            #[4-1-4]: Result Dispatch
-            func_sendFARR(targetProcess  = requester, 
-                          functionResult = {'result':     'SDF', #SDF: Successful Data Fetch
-                                            'data':       fetchedData_dummyFilled, 
-                                            'fetchRange': fetchRange}, 
-                          requestID      = requestID, 
-                          complete       = True)
-            
-        #---[4-2]: Exception Handling
+            result = self.fetchMarketData(symbol, target, fetchRange)
         except Exception as e:
-            #[4-2-1]: Return Return
-            self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Fetch Market Data From The Database.\n"
-                                     f" * Requester:      {requester}\n"
-                                     f" * RequestID:      {requestID}\n"
-                                     f" * Symbol:         {symbol}\n"
-                                     f" * Target:         {target}\n"
-                                     f" * Fetch Range:    {fetchRange}\n"
-                                     f" * Error:          {e}\n"
-                                     f" * Detailed Trace: {traceback.format_exc()}"
-                                    ), 
-                          logType = 'Error', 
-                          color   = 'light_red')
-            
-            #[4-2-2]: Logging
-            func_sendFARR(targetProcess  = requester, 
-                          functionResult = {'result': 'UEO', #UEO: Unexpected Error Occurred
-                                            'data':   None}, 
-                          requestID      = requestID, 
-                          complete       = True)
-            
-            #[4-2-3]: Rollback
-            if pgConn is not None: pgConn.rollback()
-            
-        #---[5-3]: Connection Retrieval
-        finally:
-            if pgConn is not None: pgPool.putconn(pgConn)
+            self.__logger(message = f'Market data query failed: {e}\n{traceback.format_exc()}', logType = 'Error', color = 'light_red')
+            result = {'result': 'UEO', 'data': None}
+        self.__ipcA.sendFARR(targetProcess = requester, functionResult = result, requestID = requestID, complete = True)
     #Thread Execution Handlers END --------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -3259,4 +3140,4 @@ class Worker:
                      farrHandler    = None)
     #Auxilliary Functions END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
-    
+

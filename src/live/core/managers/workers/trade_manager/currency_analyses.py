@@ -35,7 +35,7 @@ class CurrencyAnalyses:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig, analyzerProcessNames, currencies, currencyAnalysisConfigurations):
         #[1]: System
-        self.__path_cal = Path(path_project)/'sys'/'data'/'tm'/'cal.json'
+        self.__path_cal = Path(path_project)/'sys'/'data'/'live'/'core'/'tm'/'cal.json'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
 

@@ -18,7 +18,7 @@ class TradeConfigurations:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig):
         #[1]: System
-        self.__path_tc  = Path(path_project)/'sys'/'data'/'tm'/'tc'
+        self.__path_tc  = Path(path_project)/'sys'/'data'/'research'/'core'/'tm'/'tc'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
 

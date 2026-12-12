@@ -1,5 +1,6 @@
 #ATM Modules
 import ipc
+from common.neural_networks.model_store import loadModelDescriptions
 
 #Python Modules
 import threading
@@ -16,11 +17,13 @@ from datetime import datetime
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
-class Worker:
+class ModelWorker:
     def __init__(self, path_project, dmConfig, ipcA):
         #[1]: Base Parameters & Instances
-        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'db')
+        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'common', 'neural-networks')
+        os.makedirs(path_dbFolder, exist_ok = True)
         self.__path_dbFolder = path_dbFolder
+        self.__path_project  = path_project
         self.__dmConfig      = dmConfig
         self.__ipcA          = ipcA
 
@@ -30,12 +33,12 @@ class Worker:
 
         #[3]: FAR Handlers Setup
         ipcA.addFARHandler('readNeuralNetworkDBStatus',          self.__far_readDBStatus,          executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #GUI
-        ipcA.addFARHandler('loadNeuralNetworkDescriptions',      self.__far_loadDescriptions,      executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
-        ipcA.addFARHandler('addNeuralNetworkDescription',        self.__far_addDescription,        executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
-        ipcA.addFARHandler('removeNeuralNetworkDescription',     self.__far_removeDescription,     executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
-        ipcA.addFARHandler('updateNeuralNetworkConnectionData',  self.__far_updateConnectionData,  executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
-        ipcA.addFARHandler('addNeuralNetworkTrainingLog',        self.__far_addTrainingLog,        executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
-        ipcA.addFARHandler('addNeuralNetworkPerformanceTestLog', self.__far_addPerformanceTestLog, executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #NEURALNETWORKMANAGER
+        ipcA.addFARHandler('loadNeuralNetworkDescriptions',      self.__far_loadDescriptions,      executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
+        ipcA.addFARHandler('addNeuralNetworkDescription',        self.__far_addDescription,        executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
+        ipcA.addFARHandler('removeNeuralNetworkDescription',     self.__far_removeDescription,     executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
+        ipcA.addFARHandler('updateNeuralNetworkConnectionData',  self.__far_updateConnectionData,  executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
+        ipcA.addFARHandler('addNeuralNetworkTrainingLog',        self.__far_addTrainingLog,        executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
+        ipcA.addFARHandler('addNeuralNetworkPerformanceTestLog', self.__far_addPerformanceTestLog, executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #TRADEMANAGER
 
         #[4]: Task Handling Thread Setup
         self.__taskQueue = queue.Queue()
@@ -51,6 +54,7 @@ class Worker:
         
         #[5]: Initial Task Completion Flag
         self.__initialTaskComplete = False
+        self.lastError = None
 
     #System -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __processLoop(self):
@@ -60,8 +64,13 @@ class Worker:
         logger    = self.__logger
 
         #[2]: Sqlite3 Connection & Cursor
-        sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_neuralNetworks.db'))
-        sqlCursor = sqlConn.cursor()
+        sqlConn   = None
+        sqlCursor = None
+        try:
+            sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_neuralNetworks.db'))
+            sqlCursor = sqlConn.cursor()
+        except Exception as error:
+            self.lastError = str(error)
         
         #[3]: Task Handling Loop
         while True:
@@ -75,13 +84,19 @@ class Worker:
                     tQueue.task_done()
                     break
                 #[3-1-3]: Task Handling
+                if sqlConn is None:
+                    raise RuntimeError(f'Model database could not be opened: {self.lastError}')
+                self.__ensureCanonical(sqlConn, sqlCursor, task)
                 tHandlers[task['type']](sqlConn   = sqlConn,
                                         sqlCursor = sqlCursor,
                                         task      = task)
                 tQueue.task_done()
             #[3-2]: Exception Handling
             except Exception as e: 
+                self.lastError = str(e)
                 if task is not None: tQueue.task_done()
+                if task is not None and task.get('requestID') is not None:
+                    self.__ipcA.sendFARR(targetProcess = task['requester'], requestID = task['requestID'], functionResult = {'result': False, 'errorMsg': str(e)}, complete = True)
                 logger(message = (f"An Unexpected Error Occurred While Attempting To Handle A Task\n"
                                   f" * Error:          {e}\n"
                                   f" * Detailed Trace: {traceback.format_exc()}"),
@@ -89,7 +104,8 @@ class Worker:
                        color   = 'light_red')
 
         #[4]: Sqlite3 Connection Close
-        sqlConn.close()
+        if sqlConn is not None:
+            sqlConn.close()
 
     def start(self):
         #[1]: Initial DB Read Task
@@ -111,7 +127,7 @@ class Worker:
         if not self.__dmConfig[f'print_{logType}']:
             return
         time_str = datetime.fromtimestamp(time.time()).strftime("%Y/%m/%d %H:%M:%S")
-        msg      = f"[DATAMANAGER-NEURALNETWORKDATAWORKER-{time_str}] {message}"
+        msg      = f"[RESEARCH-MODELSTORE-{time_str}] {message}"
         print(termcolor.colored(msg, color))
     
     def initialTaskComplete(self):
@@ -123,6 +139,29 @@ class Worker:
 
 
     #Task Handlers ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __ensureCanonical(self, sqlConn, sqlCursor, task):
+        if task['type'] not in ('updateConnectionData', 'addTrainingLog', 'addPerformanceTestLog'):
+            return
+        code = task['params']['neuralNetworkCode']
+        if code in self.__neuralNetworkDescriptions:
+            return
+        description = loadModelDescriptions(self.__path_project).get(code)
+        if description is None:
+            raise KeyError(f'Unknown neural network: {code}')
+        # Copy only on an explicit write request; the legacy database is never changed.
+        newDescription = {'type': description['neuralNetworkType'],
+                          'nKlines': description['nKlines'], 'hiddenLayers': description['hiddenLayers'],
+                          'outputLayer': description['outputLayer'], 'generationTime': description['generationTime'],
+                          'hashedControlKey': description['hashedControlKey'],
+                          'connections': description['neuralNetworkConnectionData']}
+        self.__th_addDescription(sqlConn, sqlCursor, {'params': {'neuralNetworkCode': code, 'neuralNetworkDescription': newDescription}})
+        if code not in self.__neuralNetworkDescriptions:
+            raise RuntimeError(f'Could not persist neural network: {code}')
+        for log in description['trainingLogs']:
+            self.__th_addTrainingLog(sqlConn, sqlCursor, {'params': {'neuralNetworkCode': code, 'trainingLog': log}})
+        for log in description['performanceTestLogs']:
+            self.__th_addPerformanceTestLog(sqlConn, sqlCursor, {'params': {'neuralNetworkCode': code, 'performanceTestLog': log}})
+
     def __th_initialDBRead(self, sqlConn, sqlCursor, task):
         #[1]: Table Check & Creation
         sqlCursor.execute("SELECT name FROM sqlite_master WHERE type = 'table';")
@@ -141,6 +180,9 @@ class Worker:
                                trainingLogsTableName          TEXT,
                                performanceTestLogsTableName   TEXT)""")
         
+        sqlCursor.execute('CREATE TABLE IF NOT EXISTS modelTombstones (neuralNetworkCode TEXT PRIMARY KEY)')
+        sqlConn.commit()
+
         #[2]: Initial Task Completion Flag
         self.__initialTaskComplete = True
                     
@@ -185,7 +227,7 @@ class Worker:
         nnCodes_byID = self.__neuralNetworkCodesByID
 
         #[2]: Descriptions Fetch
-        nnDescs_announce = dict()
+        nnDescs_announce = loadModelDescriptions(self.__path_project)
         sqlCursor.execute("SELECT * FROM neuralNetworkDescriptions")
         dbTableData_neuralNetworkDescriptions = sqlCursor.fetchall()
         for summaryRow in dbTableData_neuralNetworkDescriptions:
@@ -274,9 +316,9 @@ class Worker:
         neuralNetworkDescription_dbID = 0
         while neuralNetworkDescription_dbID in nnCodes_byID: 
             neuralNetworkDescription_dbID += 1
-        networkConnectionDataTableName = f"ncdt_{neuralNetworkCode}"
-        trainingLogsTableName          = f"tlt_{neuralNetworkCode}"
-        performanceTestLogsTableName   = f"ptlt_{neuralNetworkCode}"
+        networkConnectionDataTableName = f"ncdt_{neuralNetworkCode.encode('utf-8').hex()}"
+        trainingLogsTableName          = f"tlt_{neuralNetworkCode.encode('utf-8').hex()}"
+        performanceTestLogsTableName   = f"ptlt_{neuralNetworkCode.encode('utf-8').hex()}"
         nnDesc = {'dbID':                           neuralNetworkDescription_dbID,
                   'neuralNetworkType':              neuralNetworkDescription['type'],
                   'nKlines':                        neuralNetworkDescription['nKlines'],
@@ -347,6 +389,8 @@ class Worker:
                                 performanceTestLogsTableName
                                ))
             
+            sqlCursor.execute('DELETE FROM modelTombstones WHERE neuralNetworkCode = ?', (neuralNetworkCode,))
+
             #[3-4]: Commit
             sqlConn.commit()
 
@@ -378,6 +422,7 @@ class Worker:
                                      f" * Detailed Trace:      {traceback.format_exc()}"),
                           logType = 'Error', 
                           color   = 'light_red')
+            raise
 
     def __th_removeDescription(self, sqlConn, sqlCursor, task):
         #[1]: Instances
@@ -385,6 +430,8 @@ class Worker:
         nnCodes_byID = self.__neuralNetworkCodesByID
         tParams      = task['params']
         neuralNetworkCode = tParams['neuralNetworkCode']
+        sqlCursor.execute('INSERT OR IGNORE INTO modelTombstones (neuralNetworkCode) VALUES (?)', (neuralNetworkCode,))
+        sqlConn.commit()
 
         #[2]: Neural Network Check
         nnDesc = nnDescs.get(neuralNetworkCode, None)
@@ -509,7 +556,7 @@ class Worker:
     
     def __far_loadDescriptions(self, requester, requestID):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = None, 
                                  requestID      = requestID,
@@ -526,7 +573,7 @@ class Worker:
     
     def __far_addDescription(self, requester, neuralNetworkCode, neuralNetworkDescription):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             return
         
         #[2]: Task Generation & Add
@@ -540,7 +587,7 @@ class Worker:
     
     def __far_removeDescription(self, requester, neuralNetworkCode):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             return
         
         #[2]: Task Generation & Add
@@ -553,7 +600,7 @@ class Worker:
     
     def __far_updateConnectionData(self, requester, neuralNetworkCode, newNeuralNetworkConnectionData):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             return
         
         #[2]: Task Generation & Add
@@ -567,7 +614,7 @@ class Worker:
     
     def __far_addTrainingLog(self, requester, neuralNetworkCode, trainingLog):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             return
         
         #[2]: Task Generation & Add
@@ -581,7 +628,7 @@ class Worker:
     
     def __far_addPerformanceTestLog(self, requester, neuralNetworkCode, performanceTestLog):
         #[1]: Source Check
-        if requester != 'NEURALNETWORKMANAGER':
+        if requester != 'TRADEMANAGER':
             return
         
         #[2]: Task Generation & Add

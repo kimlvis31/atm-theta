@@ -8,6 +8,11 @@ import constants
 
 #Python Modules
 import time
+import queue
+import threading
+import traceback
+from research.core.managers.model_worker import ModelWorker
+from research.core.managers.training_ipc import TrainingIPC
 import termcolor
 import pprint
 import bcrypt
@@ -76,16 +81,19 @@ _TORCHDTYPE = neural_networks._TORCHDTYPE
 
 KLINTERVAL = constants.KLINTERVAL
 
-class NeuralNetworkManager:
+class ResearchJobs:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA):
-        print(termcolor.colored("   Initializing", 'green'), termcolor.colored("NEURALNETWORKMANAGER", 'light_blue'), termcolor.colored("--------------------------------------------------------------------------------------------------------------", 'green'))
+        print(termcolor.colored("   Initializing", 'green'), termcolor.colored("RESEARCHJOBS", 'light_blue'), termcolor.colored("--------------------------------------------------------------------------------------------------------------", 'green'))
         #IPC Assistance
-        self.ipcA = ipcA
+        self.__commands = queue.Queue()
+        self.ipcA = TrainingIPC(ipcA, self.__commands)
+        self.__modelWorker = ModelWorker(path_project, {'print_Update': True, 'print_Warning': True, 'print_Error': True}, self.ipcA.storeIPC)
+        self.__thread = threading.Thread(target = self.__run, name = 'ResearchTraining', daemon = False)
         
         #Project Path
         self.path_project = path_project
-        self.path_manager = os.path.join(self.path_project, 'sys', 'data', 'nnm')
+        self.path_manager = os.path.join(self.path_project, 'sys', 'data', 'research', 'core', 'jobs')
         
         #Constants Share
         self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'NEURALNETWORKTYPES',  prdContent = _NEURALNETWORKTYPES)
@@ -118,37 +126,68 @@ class NeuralNetworkManager:
         #---COMMON
         self.ipcA.addFARHandler('getNeuralNetworkConnections', self.__far_getNeuralNetworkConnections, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
+        self.ipcA.addFARHandler('getResearchJobStatus', self.__far_getResearchJobStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+
         #Process Control
         self.__processLoopContinue = True
-        print(termcolor.colored("   NEURALNETWORKMANAGER", 'light_blue'), termcolor.colored("Initialization Complete! --------------------------------------------------------------------------------------------------", 'green'))
+        self.lastError = None
+        print(termcolor.colored("   RESEARCHJOBS", 'light_blue'), termcolor.colored("Initialization Complete! --------------------------------------------------------------------------------------------------", 'green'))
     #Manager Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
 
     #Manager Process Functions ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def start(self):
-        #Get Currencies & Account Data from DATAMANAGER
-        self.__currencies = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = 'CURRENCIES')
-        self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'loadNeuralNetworkDescriptions', functionParams = None, farrHandler = self.__farr_onNeuralNetworkDescriptionLoadRequestResponse)
+        self.__currencies = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = 'CURRENCIES') or {}
+        self.__modelWorker.start()
+        self.__thread.start()
 
-        while (self.__processLoopContinue == True):
-            #Process any existing FAR and FARRs
-            self.ipcA.processFARs()
-            self.ipcA.processFARRs()
-            #Process Neural Networks
-            self.__processNeuralNetworks()
-            #Process Loop Control
-            if (self.__loopSleepDeterminer() == True): time.sleep(0.001)
+    def __run(self):
+        try:
+            self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'loadNeuralNetworkDescriptions', functionParams = None, farrHandler = self.__farr_onNeuralNetworkDescriptionLoadRequestResponse)
+            while self.__processLoopContinue:
+                # Only the owning TradeManager loop processes IPC FARs and FARRs.
+                for _ in range(64):
+                    try:
+                        callback, arguments = self.__commands.get_nowait()
+                    except queue.Empty:
+                        break
+                    try:
+                        callback(**arguments)
+                    except Exception as error:
+                        self.__onJobError(error)
+                    finally:
+                        self.__commands.task_done()
+                try:
+                    self.__processNeuralNetworks()
+                except Exception as error:
+                    self.__onJobError(error)
 
-    def __loopSleepDeterminer(self):
-        sleepLoop = True
-        if (self.__neuralNetwork_currentProcessCode != None):
-            _process = self.__neuralNetwork_processes[self.__neuralNetwork_currentProcessCode]
-            if (_process['status'] == _PROCESS_STATUS_GENERATING): sleepLoop = False
-        return sleepLoop
+                time.sleep(0.001)
+        except Exception as error:
+            self.__onJobError(error)
+            self.__processLoopContinue = False
+        finally:
+            self.__modelWorker.terminate()
 
-    def terminate(self, requester):
+    def __onJobError(self, error):
+        self.lastError = {'error': str(error), 'traceback': traceback.format_exc()}
+        code = self.__neuralNetwork_currentProcessCode
+        process = self.__neuralNetwork_processes.get(code)
+        if process is not None:
+            process['status'] = 'ERROR'
+            process['errorMsg'] = str(error)
+            model = self.__neuralNetworks.get(process['neuralNetworkCode'])
+            if model is not None:
+                model['status'] = 'STANDBY'
+            self.__neuralNetwork_currentProcessCode = None
+            self.__neuralNetwork_currentProcessInternalData = None
+        print(termcolor.colored(f"[RESEARCHJOBS] Job processing failed: {error}\n{self.lastError['traceback']}", 'light_red'))
+
+    def terminate(self, requester = None):
         self.__processLoopContinue = False
+        if self.__thread.is_alive():
+            self.__thread.join()
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -225,8 +264,9 @@ class NeuralNetworkManager:
                 self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onProcessUpdate', functionParams = {'updateType': 'STATUS', 'updatedContent': self.__neuralNetwork_currentProcessCode}, farrHandler = None)
                 #Klines Request
                 self.__neuralNetwork_currentProcessInternalData['klineFetchRequestRID'] = self.ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
-                                                                                                            functionID     = 'fetchKlines',
+                                                                                                            functionID     = 'fetchMarketData',
                                                                                                             functionParams = {'symbol':     _process['targetCurrencySymbol'],
+                                                                                                                              'target': 'kline',
                                                                                                                               'fetchRange': _process['targetRange']},
                                                                                                             farrHandler    = self.__farr_onKlineFetchRequestResponse)
         #Processing Traning / Performance Test
@@ -519,12 +559,12 @@ class NeuralNetworkManager:
                                         'targetRange': _process['targetRange'],
                                         'lossAverage': _lossAverage}
                         _neuralNetwork['trainingLogs'].append(_trainingLog)
-                        self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'addNeuralNetworkTrainingLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'trainingLog': _trainingLog}, farrHandler = None)
+                        self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'addNeuralNetworkTrainingLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'trainingLog': _trainingLog}, farrHandler = None)
                         self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'TRAININGLOG', 'updatedContent': (_process['neuralNetworkCode'], _trainingLog)}, farrHandler = None)
                         #New connections data save request & announcement to subscribers
                         _connections = _neuralNetwork['instance'].getConnections()
                         _neuralNetwork['connections'] = _connections
-                        self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
+                        self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
                     #---[2-2]: Performance Test
                     elif (_cpi['type'] == _PROCESS_TYPE_PERFORMANCETEST):
                         _lossAverage = _cpi['result']['loss_sum']/_cpi['result']['loss_n']
@@ -534,7 +574,7 @@ class NeuralNetworkManager:
                                                'targetRange': _process['targetRange'],
                                                'lossAverage': _lossAverage}
                         _neuralNetwork['performanceTestLogs'].append(_performanceTestLog)
-                        self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'addNeuralNetworkPerformanceTestLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'performanceTestLog': _performanceTestLog}, farrHandler = None)
+                        self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'addNeuralNetworkPerformanceTestLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'performanceTestLog': _performanceTestLog}, farrHandler = None)
                         self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'PERFORMANCETESTLOG', 'updatedContent': (_process['neuralNetworkCode'], _performanceTestLog)}, farrHandler = None)
                     #[3]: Update Status
                     #---Neural Network
@@ -570,7 +610,7 @@ class NeuralNetworkManager:
                 if (_initResult == True):
                     _connections = _neuralNetwork['instance'].getConnections()
                     _neuralNetwork['connections'] = _connections
-                    self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': neuralNetworkCode, 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
+                    self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': neuralNetworkCode, 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
                     #If there exists an on-going process for this neural network, remove it
                     _processCodes_thisNN = [_pCode for _pCode in self.__neuralNetwork_processes if (self.__neuralNetwork_processes[_pCode]['neuralNetworkCode'] == neuralNetworkCode)]
                     for _pCode in _processCodes_thisNN:
@@ -638,7 +678,7 @@ class NeuralNetworkManager:
                                  'generationTime':   _generationTime,
                                  'hashedControlKey': _hashedControlKey,
                                  'connections':      _connections}
-            self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'addNeuralNetworkDescription', functionParams = {'neuralNetworkCode': neuralNetworkCode, 'neuralNetworkDescription': _neuralNetwork_db}, farrHandler = None)
+            self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'addNeuralNetworkDescription', functionParams = {'neuralNetworkCode': neuralNetworkCode, 'neuralNetworkDescription': _neuralNetwork_db}, farrHandler = None)
             self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('NEURALNETWORKS', neuralNetworkCode), prdContent = _neuralNetwork_gui)
             self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'ADDED', 'updatedContent': neuralNetworkCode}, farrHandler = None)
             return {'result': True, 'message': "Neural Network '{:s}' Generation Successful!".format(neuralNetworkCode)}
@@ -702,7 +742,7 @@ class NeuralNetworkManager:
                         self.__neuralNetwork_currentProcessInternalData = None
                     else: self.__neuralNetwork_processQueues.remove(_pCode)
                 #Send neural network data removal request to DATAMANAGER
-                self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'removeNeuralNetworkDescription', functionParams = {'neuralNetworkCode': neuralNetworkCode}, farrHandler = None)
+                self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'removeNeuralNetworkDescription', functionParams = {'neuralNetworkCode': neuralNetworkCode}, farrHandler = None)
                 #Announce the removals
                 self.ipcA.sendPRDREMOVE(targetProcess = 'GUI', prdAddress = ('NEURALNETWORKS', neuralNetworkCode))
                 self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'REMOVED', 'updatedContent': neuralNetworkCode}, farrHandler = None)
@@ -780,7 +820,7 @@ class NeuralNetworkManager:
         _testPassed = False
         if (targetCurrencySymbol in self.__currencies):
             _currency            = self.__currencies[targetCurrencySymbol]
-            _availableDataRanges = _currency['kline_availableRanges']
+            _availableDataRanges = _currency['klines_availableRanges']
             if (targetRange[0] < targetRange[1]):
                 for _availableDataRange in _availableDataRanges:
                     if ((_availableDataRange[0] <= targetRange[0]) and (targetRange[1] <= _availableDataRange[1])): _testPassed = True; break
@@ -827,6 +867,12 @@ class NeuralNetworkManager:
 
 
     #FAR Handlers -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __far_getResearchJobStatus(self, requester, requestID):
+        return {'result': True, 'lastError': self.lastError, 'storageError': self.__modelWorker.lastError,
+                'processes': {code: process.copy() for code, process in self.__neuralNetwork_processes.items()},
+                'neuralNetworks': {code: {key: value for key, value in model.items() if key not in ('instance', 'hashedControlKey')}
+                                   for code, model in self.__neuralNetworks.items()}}
+
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):
         if (requester == 'DATAMANAGER'):
@@ -835,16 +881,19 @@ class NeuralNetworkManager:
                 contentID = updatedContent['id']
                 self.__currencies[symbol] = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol))
     def __farr_onNeuralNetworkDescriptionLoadRequestResponse(self, responder, requestID, functionResult):
-        if (responder == 'DATAMANAGER'):
+        if (responder == 'MODELSTORE'):
+            if not isinstance(functionResult, dict) or functionResult.get('result') is False:
+                self.lastError = {'error': functionResult.get('errorMsg') if isinstance(functionResult, dict) else str(functionResult)}
+                return
             neuralNetworkDescriptions = functionResult
             for _neuralNetworkCode in neuralNetworkDescriptions: self.__importNeuralNetwork(neuralNetworkCode = _neuralNetworkCode, neuralNetworkDescription = neuralNetworkDescriptions[_neuralNetworkCode])
     def __farr_onKlineFetchRequestResponse(self, responder, requestID, functionResult):
         if (responder == 'DATAMANAGER'):
             if ((self.__neuralNetwork_currentProcessInternalData != None) and (requestID == self.__neuralNetwork_currentProcessInternalData['klineFetchRequestRID'])):
-                _rr_result = functionResult['result']
-                _rr_klines = functionResult['klines']
+                _rr_result = functionResult.get('result') if isinstance(functionResult, dict) else str(functionResult)
+                _rr_klines = functionResult.get('data') if isinstance(functionResult, dict) else None
                 #[1]: Successful Kline Fetch
-                if (_rr_result == 'SKF'):
+                if (_rr_result == 'SDF'):
                     #Save the received klines
                     _klines_raw       = self.__neuralNetwork_currentProcessInternalData['klines']['raw']
                     _klines_rawStatus = self.__neuralNetwork_currentProcessInternalData['klines']['raw_status']
@@ -861,14 +910,21 @@ class NeuralNetworkManager:
                     #Move to the next phase of the processing
                     self.__neuralNetwork_currentProcessInternalData['status'] = _PROCESS_STATUS_KLINESRECEIVED
                 #[2]: Unexpected Error Occurrance
-                elif (_rr_result == 'UEO'): pass
+                else:
+                    self.lastError = {'error': functionResult.get('message', _rr_result) if isinstance(functionResult, dict) else str(functionResult)}
+                    process = self.__neuralNetwork_processes[self.__neuralNetwork_currentProcessCode]
+                    process['status'] = 'ERROR'
+                    process['errorMsg'] = self.lastError['error']
+                    self.__neuralNetworks[process['neuralNetworkCode']]['status'] = 'STANDBY'
+                    self.__neuralNetwork_currentProcessCode = None
+                    self.__neuralNetwork_currentProcessInternalData = None
     #<GUI>
     def __far_initializeNeuralNetwork(self, requester, requestID, neuralNetworkCode, initialization, controlKey):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__initializeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, initialization = initialization, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'INITIALIZENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_generateNeuralNetwork(self, requester, requestID, neuralNetworkCode, neuralNetworkType, initialization, nKlines, hiddenLayers, outputLayer, controlKey):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__generateNeuralNetwork(neuralNetworkCode  = neuralNetworkCode, 
                                                    neuralNetworkType  = neuralNetworkType, 
                                                    initialization     = initialization, 
@@ -878,11 +934,11 @@ class NeuralNetworkManager:
                                                    controlKey         = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'GENERATENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_removeNeuralNetwork(self, requester, requestID, neuralNetworkCode, controlKey):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
                                          targetCurrencySymbol = targetCurrencySymbol, 
@@ -895,7 +951,7 @@ class NeuralNetworkManager:
                                          learningRate         = learningRate)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_runPerformanceTest(self, requester, requestID, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__addPerformanceTest(neuralNetworkCode    = neuralNetworkCode, 
                                                 targetCurrencySymbol = targetCurrencySymbol, 
                                                 targetRange          = targetRange, 
@@ -903,7 +959,7 @@ class NeuralNetworkManager:
                                                 swingRange           = swingRange)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNPERFORMANCETESTREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_removeProcess(self, requester, requestID, processCode, controlKey):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__removeProcess(processCode = processCode, controlKey = controlKey)
             return {'processCode': processCode, 'responseOn': 'REMOVEPROCESSREQUEST', 'result': _result['result'], 'message': _result['message']}
     #<COMMON>

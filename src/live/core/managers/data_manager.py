@@ -1,26 +1,20 @@
 #ATM Modules
 import ipc
-import auxiliaries
-import constants
-from managers.workers.data_manager import account, market, neural_network
-from managers.workers.data_manager import simulation
+from common.data_manager import BaseDataManager
+from common import program_config
+from managers.workers.data_manager import market
 
 #Python Modules
 import time
 import os
 import termcolor
-import sqlite3
 import json
 import traceback
 import subprocess
-import shutil
-import pprint
 import platform
 import socket
-from collections     import deque
-from datetime        import datetime, timedelta, timezone
-from psycopg2.pool   import ThreadedConnectionPool
-from psycopg2.extras import execute_values, execute_batch
+from datetime import datetime
+from pathlib import Path
 
 #Constants
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
@@ -28,74 +22,37 @@ _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 PGSQLDOCKERCONTAINERNAME = 'atmTheta'
 
-class DataManager:
+class DataManager(BaseDataManager):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, ipcA):
-        print(termcolor.colored("   Initializing", 'green'), termcolor.colored("DATAMANAGER", 'light_blue'), termcolor.colored("-----------------------------------------------------------------------------------------------------------------------", 'green'))
-        
-        #[1]: IPC Assistance
-        self.ipcA = ipcA
+    def __init__(self, path_project, ipcA, recipientProcesses = None):
+        #[1]: Shared lifecycle is initialized before any derived worker setup.
+        super().__init__(path_project, ipcA, recipientProcesses)
+        self.path_dbFolder = os.path.join(path_project, 'sys', 'data', 'common', 'market')
 
-        #[2]: Paths
-        path_dbFolder = os.path.join(path_project, 'sys', 'data', 'db')
-        if not os.path.isdir(path_dbFolder): os.mkdir(path_dbFolder)
-        self.path_project  = path_project
-        self.path_dbFolder = path_dbFolder
-        
-        #[3]: Manager Configuration
+        #[2]: Live alone owns database administration and collection.
         self.__config_DataManager = None
         self.__readDataManagerConfig()
-        self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'CONFIGURATION', prdContent = self.__config_DataManager.copy())
-
-        #[4]: Setup Docker (PostgreSQL)
         pgPortNumber = self.__setupDocker()
+        if pgPortNumber is None:
+            raise RuntimeError('Live market database setup failed')
+        self.__saveDatabaseEndpoint(pgPortNumber)
 
-        #[5]: Workers Initialization & Start
-        dmConfig = self.__config_DataManager
-        self.__workers = {'market':        market.Worker(path_project        = path_project, dmConfig = dmConfig, ipcA = ipcA, portNumber = pgPortNumber),
-                          'account':       account.Worker(path_project       = path_project, dmConfig = dmConfig, ipcA = ipcA),
-                          'simulation':    simulation.Worker(path_project    = path_project, dmConfig = dmConfig, ipcA = ipcA),
-                          'neuralNetwork': neural_network.Worker(path_project = path_project, dmConfig = dmConfig, ipcA = ipcA)}
-        for worker in self.__workers.values():
-            worker.start()
-        print("    * Workers Initialized and Started!")
-        while any(not worker.initialTaskComplete() for worker in self.__workers.values()):
-            time.sleep(0.01)
-        print("    * Workers Initial Tasks Complete!")
-
-        #[6]: FAR Registration
+        #[3]: Account, simulation, and neural data belong to their runtime owners.
+        worker = market.Worker(path_project       = path_project,
+                               dmConfig           = self.__config_DataManager,
+                               ipcA               = ipcA,
+                               portNumber         = pgPortNumber,
+                               recipientProcesses = self.recipientProcesses)
+        self._startWorkers({'market': worker})
+        self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'CONFIGURATION', prdContent = self.__config_DataManager.copy())
         self.ipcA.addFARHandler('updateConfiguration', self.__far_updateConfiguration, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
-        #[7]: Process Control
-        self.__processLoopContinue = True
-
-        print(termcolor.colored("   DATAMANAGER", 'light_blue'), termcolor.colored("Initialization Complete! -----------------------------------------------------------------------------------------------------------", 'green'))
     #Manager Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     
     
 
 
     
-    #Manager Process Functions ------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def start(self):
-        while self.__processLoopContinue:
-            #Process any exsiting FAR and FARRs
-            self.ipcA.processFARs()
-            self.ipcA.processFARRs()
-            
-            #Loop Sleep
-            time.sleep(0.001)
-    
-    def terminate(self, requester):
-        for worker in self.__workers.values():
-            worker.terminate()
-        self.__processLoopContinue = False
-    #Manager Process Functions END --------------------------------------------------------------------------------------------------------------------------------------------------------------------
-
-
-
-
-
     #Docker Setup -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __getUnavailablePortNumberRanges(self):
         unavailablePortRanges = []
@@ -255,9 +212,16 @@ class DataManager:
 
         #[2]: Exception Handling
         except Exception as e:
+            errorText = f'Docker command failed (exit code {e.returncode})' if isinstance(e, subprocess.CalledProcessError) else str(e)
+            traceText = ''.join(traceback.format_tb(e.__traceback__))
+            for field in ('pg_password', 'pg_readPassword'):
+                secret = self.__config_DataManager.get(field)
+                if isinstance(secret, str) and secret:
+                    errorText = errorText.replace(secret, '<redacted>')
+                    traceText = traceText.replace(secret, '<redacted>')
             print(termcolor.colored((f"    * An Unexpected Error Occurred While Attempting To Setup Docker Container. Make Sure Docker Desktop Is Running.\n"
-                                     f"      * Error:          {e}\n"
-                                     f"      * Detailed Trace: {traceback.format_exc()}"
+                                     f"      * Error:          {errorText}\n"
+                                     f"      * Detailed Trace: {traceText}"
                                      ),
                                      'light_red'))
             return None
@@ -268,6 +232,16 @@ class DataManager:
 
 
     #Manager Internal Functions -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __saveDatabaseEndpoint(self, portNumber):
+        #[1]: Keep the effective port in the existing common program file only.
+        configPath = Path(self.path_project) / 'sys' / 'configs' / 'common' / 'prog.config'
+        with program_config._configLock():
+            config = program_config._readConfig(configPath)
+            endpoint = {'host': 'localhost', 'port': portNumber}
+            if config.get('marketDB') != endpoint:
+                config['marketDB'] = endpoint
+                program_config._writeConfig(configPath, config)
+
     def __readDataManagerConfig(self):
         #[1]: Configuration File Read
         try:
@@ -311,7 +285,8 @@ class DataManager:
         pg_sharedBuffer = min(pg_sharedBuffer, 8)
 
         #[3]: Update and save the configuration
-        self.__config_DataManager = {'print_Update':    print_update,
+        self.__config_DataManager = {**config_loaded,
+                                     'print_Update':    print_update,
                                      'print_Warning':   print_warning,
                                      'print_Error':     print_error,
                                      'pg_dbName':       pg_dbName,

@@ -4,6 +4,7 @@ from common.market_analysis import analyzers
 from common.market_data import aggregators
 import auxiliaries
 from common.neural_networks import neural_networks
+from common.neural_networks.model_store import loadModelData
 import constants
 
 #Python Modules
@@ -96,7 +97,6 @@ DUMMYFRAMES = constants.DUMMYFRAMES
 
 
 #Internal Constants
-STATUS_WAITINGNEURALNETWORK = 0
 STATUS_WAITINGSTREAM        = 1
 STATUS_WAITINGDATAAVAILABLE = 2
 STATUS_QUEUED               = 3
@@ -116,9 +116,10 @@ _ANALYSISCHUNKSIZE        = 1_440
 
 class CurrencyAnalysis:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration):
+    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project):
         #[1]: Instances
-        self.ipcA = ipcA
+        self.ipcA         = ipcA
+        self.path_project = path_project
 
         #[2]: Identity
         self.__currencyAnalysisCode              = currencyAnalysisCode
@@ -147,7 +148,6 @@ class CurrencyAnalysis:
 
         #[4]: Analysis Control
         self.__neuralNetworks           = dict()
-        self.__neuralNetworks_rIDs      = dict()
         self.__analysisParams           = None
         self.__analysisToProcess_sorted = None
         self.__analysisKwargs           = None
@@ -219,9 +219,6 @@ class CurrencyAnalysis:
 
         #[4]: Neural Network Codes
         nns      = dict()
-        nns_rIDs = dict()
-        func_sendFAR = self.ipcA.sendFAR
-        func_onncdrr = self.__farr_onNeuralNetworkConnectionsDataRequestResponse
         for cac_iID in cac_all.values():
             if not cac_iID['NNA_Master']:
                 continue
@@ -234,16 +231,7 @@ class CurrencyAnalysis:
                 lIdx += 1
                 laCode = f'NNA_{lIdx}_LineActive'
                 
-        if nns and self.__status != STATUS_ERROR:
-            for nnCode in nns:
-                rID = func_sendFAR(targetProcess  = "NEURALNETWORKMANAGER",
-                                   functionID     = 'getNeuralNetworkConnections',
-                                   functionParams = {'neuralNetworkCode': nnCode},
-                                   farrHandler    = func_onncdrr)
-                nns_rIDs[rID] = nnCode
-            self.__updateStatus(status = STATUS_WAITINGNEURALNETWORK)
-        self.__neuralNetworks      = nns
-        self.__neuralNetworks_rIDs = nns_rIDs
+        self.__neuralNetworks = nns
 
         #[5]: Required Minimum Data Length Determination
         mc = dict()
@@ -259,6 +247,10 @@ class CurrencyAnalysis:
                        'maxMarketDataReferenceLength': mmdrl}
         self.__memCtrl = mc
 
+        #[6]: Load persisted inference models without another process.
+        if nns and self.__status != STATUS_ERROR:
+            self.__loadNeuralNetworks()
+
     def getCurrencySymbol(self):
         return self.__currencySymbol
 
@@ -270,40 +262,27 @@ class CurrencyAnalysis:
         if self.__status == STATUS_WAITINGDATAAVAILABLE:
             if self.__checkDataAvailable(): self.__updateStatus(status = STATUS_QUEUED)
 
-    def __farr_onNeuralNetworkConnectionsDataRequestResponse(self, responder, requestID, functionResult):
-        #[1]: Responder Check
-        if responder != 'NEURALNETWORKMANAGER': return
-
-        #[2]: Instances
-        nns      = self.__neuralNetworks
-        nns_rIDs = self.__neuralNetworks_rIDs
-        mc       = self.__memCtrl
-        neuralNetworkCode = functionResult['neuralNetworkCode']
-        nKlines           = functionResult['nKlines']
-        hiddenLayers      = functionResult['hiddenLayers']
-        outputLayer       = functionResult['outputLayer']
-        connections       = functionResult['connections']
-
-        #[3]: Request ID Check
-        if nns_rIDs.get(requestID, None) != neuralNetworkCode: 
-            return
-
-        #[4]: Fetch Success Check & Instance Generation
-        if neuralNetworkCode is None:
+    def __loadNeuralNetworks(self):
+        #[1]: Use the same saved topology and connections as Research.
+        nns = self.__neuralNetworks
+        mc  = self.__memCtrl
+        try:
+            for neuralNetworkCode in nns:
+                modelData = loadModelData(self.path_project, neuralNetworkCode)
+                if modelData is None:
+                    raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
+                nn = neural_networks.neuralNetwork_MLP(nKlines      = modelData['nKlines'],
+                                                       hiddenLayers = modelData['hiddenLayers'],
+                                                       outputLayer  = modelData['outputLayer'],
+                                                       device       = 'cpu')
+                nn.importConnectionsData(connections = modelData['connections'])
+                nn.setEvaluationMode()
+                nns[neuralNetworkCode] = nn
+        except Exception as error:
+            print(termcolor.colored(f"[ANALYZER] Unable to load saved neural network '{neuralNetworkCode}': {error}", 'light_red'))
             self.__updateStatus(status = STATUS_ERROR)
             return
-        nn = neural_networks.neuralNetwork_MLP(nKlines      = nKlines, 
-                                               hiddenLayers = hiddenLayers, 
-                                               outputLayer  = outputLayer, 
-                                               device       = 'cpu')
-        nn.importConnectionsData(connections = connections)
-        nn.setEvaluationMode()
-        nns[neuralNetworkCode] = nn
 
-        #[5]: Check If All Neural Networks Are Ready
-        if any(_nn is None for _nn in nns.values()):
-            return
-        
         #[6]: Target Intervals
         iIDs_applied = dict()
         for iID, aParams_iID in self.__analysisParams.items():
@@ -492,7 +471,7 @@ class CurrencyAnalysis:
                 if ls_closed: aCheck = (nextOpenTS, stream_openTime-1)
                 else:         aCheck = (ls_openTS,  stream_openTime-1)
                 self.__availabilityChecks[target].append(aCheck)
-                if self.__status not in (STATUS_WAITINGNEURALNETWORK, STATUS_WAITINGSTREAM):
+                if self.__status != STATUS_WAITINGSTREAM:
                     self.__updateStatus(status = STATUS_WAITINGDATAAVAILABLE)
                         
         #[5]: Data Record

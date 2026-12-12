@@ -18,7 +18,7 @@ class CurrencyAnalysisConfigurations:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig):
         #[1]: System
-        self.__path_cac = Path(path_project)/'sys'/'data'/'tm'/'cac'
+        self.__path_cac = Path(path_project)/'sys'/'data'/'research'/'core'/'tm'/'cac'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
 

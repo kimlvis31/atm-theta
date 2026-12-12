@@ -21,10 +21,11 @@ _VIRTUALACCOUNTS_UPDATE_INTERVAL_NS = 200e6
 
 class Accounts:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, ipcA, tmConfig, currencies, currencies_lastKline, virtualServer, currencyAnalyses, tradeConfigurations):
+    def __init__(self, ipcA, tmConfig, currencies, currencies_lastKline, virtualServer, currencyAnalyses, tradeConfigurations, accountStorage):
         #[1]: System
         self.__ipcA                 = ipcA
         self.__tmConfig             = tmConfig
+        self.__accountStorage       = accountStorage
         self.__currencies           = currencies
         self.__currencies_lastKline = currencies_lastKline
         self.__virtualServer        = virtualServer
@@ -55,7 +56,7 @@ class Accounts:
         ipcA.addFARHandler('onAccountDataReceival',                 self.__far_onAccountDataReceival,                 executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #BINANCEAPI
         
         #[4]: Request Account Data & Announce For Initial PRD Formatting
-        ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
+        ipcA.sendFAR(targetProcess  = 'TRADEMANAGER',
                      functionID     = 'loadAccountDescriptions',
                      functionParams = None, 
                      farrHandler    = self.__farr_onAccountDescriptionsLoadRequestResponse)
@@ -66,7 +67,7 @@ class Accounts:
     #IPC Handlers ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __farr_onAccountDescriptionsLoadRequestResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
-        if responder != 'DATAMANAGER':
+        if responder != 'TRADEMANAGER':
             return
 
         #[2]: Descriptions Read
@@ -654,7 +655,8 @@ class Accounts:
         #[2]: Account Generation
         try:
             #[2-1]: Instance Generation
-            account = Account(ipcA                 = self.__ipcA, 
+            account = Account(accountStorage       = self.__accountStorage,
+                              ipcA                 = self.__ipcA,
                               tmConfig             = self.__tmConfig, 
                               currencies           = self.__currencies, 
                               currencies_lastKline = self.__currencies_lastKline, 
