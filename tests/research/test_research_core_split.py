@@ -50,6 +50,42 @@ class FakeIPC:
 
 
 class ResearchCoreSplitTests(unittest.TestCase):
+    def testSimulatorStatusProjectsRuntimeFieldsForLocalMainOnly(self):
+        SimulationManager = loadCoreClass('src/research/core/simulation/simulation_manager.py', 'SimulationManager')
+        manager = SimulationManager.__new__(SimulationManager)
+        manager._SimulationManager__simulators = [{'processName': 'SIMULATOR0', 'allocated_simulationCodes': {'RUN'}}]
+        manager._SimulationManager__simulators_central = {'simulatorActivation': {0: True}}
+        manager._SimulationManager__simulations = {
+            'RUN': {'_status': 'PROCESSING', '_allocatedSimulator': 0, '_completion': 0.5, 'assets': {'private': 100}},
+            'DONE': {'_status': 'COMPLETED', '_allocatedSimulator': None, '_completion': None}}
+        status = manager._SimulationManager__far_getSimulatorStatus('MAIN')
+        self.assertTrue(status['result'])
+        self.assertEqual(status['simulators'], [{'name': 'SIMULATOR0', 'active': True, 'simulations': ['RUN']}])
+        self.assertEqual(status['simulations']['RUN'], {'status': 'PROCESSING', 'simulator': 'SIMULATOR0', 'completion': 0.5})
+        self.assertIsNone(status['simulations']['DONE']['simulator'])
+        for requester in ('research-core/MAIN', 'live-core/MAIN', 'research-gui/GUI'):
+            self.assertFalse(manager._SimulationManager__far_getSimulatorStatus(requester)['result'])
+
+    def testSimulatorActivationValidatesBeforeExistingOperation(self):
+        SimulationManager = loadCoreClass('src/research/core/simulation/simulation_manager.py', 'SimulationManager')
+        manager = SimulationManager.__new__(SimulationManager)
+        manager.ipcA = mock.Mock()
+        manager.ipcA.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'research-gui/GUI'
+        manager._SimulationManager__simulators = [{'processName': 'SIMULATOR0'}]
+        operation = mock.Mock(return_value = {'result': False, 'responseOn': 'SIMULATORACTIVATION'})
+        manager._SimulationManager__setSimulatorActivation = operation
+        handler = manager._SimulationManager__far_setSimulatorActivation
+        for target in (-1, 1, True, False, '0', None, []):
+            self.assertFalse(handler('MAIN', 1, target, True)['result'])
+        for activation in (0, 1, 'true', None):
+            self.assertFalse(handler('MAIN', 1, 0, activation)['result'])
+        for requester in ('research-core/MAIN', 'live-core/MAIN', 'live-gui/GUI'):
+            self.assertFalse(handler(requester, 1, 0, True)['result'])
+        operation.assert_not_called()
+        for requester, target in (('MAIN', 0), ('research-gui/GUI', 'all')):
+            self.assertEqual(handler(requester, 1, target, False)['responseOn'], 'SIMULATORACTIVATION')
+        self.assertEqual(operation.call_count, 2)
+
     def modelModule(self):
         ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0, _THREADTYPE_AT = 1)
         with mock.patch.object(importlib.import_module('common.comm'), 'ipc', ipcModule, create = True):

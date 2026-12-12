@@ -717,6 +717,18 @@ class Accounts:
 
 
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def getStatus(self, code = None):
+        items = []
+        for localID, account in self.__accounts.items():
+            if code is not None and localID != code:
+                continue
+            description = account.getAccountDescription()
+            items.append({'id': localID,
+                          'virtual': account.isVirtual(),
+                          'status': description['status'],
+                          'tradeStatus': description['tradeStatus']})
+        return items
+
     def process(self):
         #[1]: Instances
         vs         = self.__virtualServer

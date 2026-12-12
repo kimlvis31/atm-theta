@@ -8,6 +8,12 @@ from unittest import mock
 from common import program_config
 
 
+CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCriticalErrors': True},
+                 'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 30,
+                             'queueSize': 10000, 'flushInterval_s': 1.0},
+                 'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
+
+
 class ProgramConfigTests(unittest.TestCase):
     def setUp(self):
         #All configuration contents stay in memory; no project or temp files.
@@ -57,9 +63,10 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(set(self.readPaths), {self.commonPath, *self.rolePaths.values()})
         self.assertEqual(set(self.files), {self.commonPath, *self.rolePaths.values()})
         self.assertNotIn('nAnalyzers', saved)
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 1})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 1, **CORE_DEFAULTS})
         for programID in self.programs[1:]:
-            self.assertEqual(json.loads(self.files[self.rolePaths[programID]]), {})
+            expected = CORE_DEFAULTS if programID == 'research-core' else {}
+            self.assertEqual(json.loads(self.files[self.rolePaths[programID]]), expected)
         for programID, result in results.items():
             config = result['IPC']
             self.assertNotIn('enabled', config)
@@ -96,7 +103,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(saved['IPC']['extra'], original['IPC']['extra'])
         self.assertEqual(result['IPC']['extra'], original['IPC']['extra'])
         self.assertNotIn('nAnalyzers', saved)
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 4})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 4, **CORE_DEFAULTS})
         self.assertNotIn(self.legacyPath, self.files)
         self.assertEqual(self.removedPaths, [self.legacyPath])
 
@@ -124,9 +131,9 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(result['IPC']['authKey'], 'b' * 32)
         self.assertEqual(result['IPC']['extra'], {'legacy': True})
         self.assertEqual(result['custom'], {'legacy': True, 'priority': 'new'})
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), live)
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {**live, **CORE_DEFAULTS})
         self.assertEqual(json.loads(self.files[self.rolePaths['live-gui']]), gui)
-        self.assertNotIn(self.rolePaths['live-core'], self.writePaths)
+        self.assertIn(self.rolePaths['live-core'], self.writePaths)
         self.assertNotIn(self.rolePaths['live-gui'], self.writePaths)
         self.assertEqual(self.writePaths[-1], self.commonPath)
         self.assertNotIn(self.legacyPath, self.files)
@@ -143,8 +150,8 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(result['IPC']['authKey'], 'a' * 32)
         self.assertEqual(result['marketDB'], {'host': 'localhost', 'port': 14567})
         self.assertTrue(result['custom'])
-        self.assertEqual(json.loads(self.files[rolePath]), role)
-        self.assertNotIn(rolePath, self.writePaths)
+        self.assertEqual(json.loads(self.files[rolePath]), {**role, **CORE_DEFAULTS})
+        self.assertIn(rolePath, self.writePaths)
 
     def testFailedCommonCommitKeepsLegacyAndRetryPreservesMigratedCount(self):
         legacy = {'nAnalyzers': 7, 'IPC': {'authKey': 'a' * 32}, 'custom': [1, 2]}
@@ -161,7 +168,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(self.files[self.legacyPath], original)
         self.assertNotIn(self.commonPath, self.files)
         self.assertEqual(self.removedPaths, [])
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 7})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 7, **CORE_DEFAULTS})
         result = program_config.loadProgramConfig(self.project, 'live-core')
         self.assertEqual(result['nAnalyzers'], 7)
         self.assertEqual(result['IPC']['authKey'], 'a' * 32)
@@ -183,7 +190,7 @@ class ProgramConfigTests(unittest.TestCase):
                     self.assertIn('nSimulators', result)
                 saved = json.loads(self.files[livePath])
                 self.assertIs(type(saved['nAnalyzers']), int)
-                self.assertEqual(saved, {'nAnalyzers': expected, 'keep': True})
+                self.assertEqual(saved, {'nAnalyzers': expected, 'keep': True, **CORE_DEFAULTS})
                 self.assertNotIn('nAnalyzers', json.loads(self.files[self.commonPath]))
                 for programID in self.programs[1:]:
                     self.assertNotIn('nAnalyzers', json.loads(self.files[self.rolePaths[programID]]))
@@ -270,6 +277,44 @@ class ProgramConfigTests(unittest.TestCase):
                     program_config.loadProgramConfig(self.project, 'live-core')
                 self.assertEqual(self.writePaths, [])
                 self.assertEqual(self.files, {self.commonPath: original})
+
+    def testCoreDefaultsPreserveRoleValuesAndUnknownFields(self):
+        rolePath = self.rolePaths['research-core']
+        original = {'CLI': {'historySize': 250, 'custom': 'keep'},
+                    'Logging': {'level': 'DEBUG', 'retentionDays': 90, 'future': True},
+                    'LogViewer': {'initialLines': 400, 'custom': [1, 2]},
+                    'nSimulators': 3}
+        self.files[rolePath] = json.dumps(original)
+        result = program_config.loadProgramConfig(self.project, 'research-core')
+        saved = json.loads(self.files[rolePath])
+        self.assertEqual(saved['CLI'], {**CORE_DEFAULTS['CLI'], **original['CLI']})
+        self.assertEqual(saved['Logging'], {**CORE_DEFAULTS['Logging'], **original['Logging']})
+        self.assertEqual(saved['LogViewer'], {**CORE_DEFAULTS['LogViewer'], **original['LogViewer']})
+        self.assertEqual(saved['nSimulators'], 3)
+        self.assertEqual(result['CLI'], saved['CLI'])
+        self.writePaths.clear()
+        program_config.loadProgramConfig(self.project, 'research-core')
+        self.assertEqual(self.writePaths, [])
+
+    def testInvalidCoreRoleSettingsFailBeforeAnyWrite(self):
+        invalidRoles = (
+            {'CLI': {'historySize': True}}, {'CLI': {'autoComplete': 1}},
+            {'CLI': {'showCriticalErrors': 'true'}},
+            {'Logging': {'level': 'TRACE'}}, {'Logging': {'maxFileSize_MB': 0}},
+            {'Logging': {'maxFileSize_MB': float('inf')}},
+            {'Logging': {'retentionDays': 0}}, {'Logging': {'queueSize': 1.5}},
+            {'Logging': {'flushInterval_s': float('nan')}},
+            {'LogViewer': {'initialLines': 5001}}, {'LogViewer': {'refreshInterval_ms': 19}},
+        )
+        rolePath = self.rolePaths['live-core']
+        for role in invalidRoles:
+            with self.subTest(role = role):
+                original = json.dumps(role)
+                self.files[rolePath] = original
+                with self.assertRaises(ValueError):
+                    program_config.loadProgramConfig(self.project, 'live-core')
+                self.assertEqual(self.writePaths, [])
+                self.assertEqual(self.files, {rolePath: original})
 
 
     def testLiveCoreAnalyzerCountIsClampedWithoutResearchCap(self):

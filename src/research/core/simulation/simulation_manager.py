@@ -60,6 +60,7 @@ class SimulationManager:
         #FAR Registration
         #---GUI
         self.ipcA.addFARHandler('setSimulatorActivation', self.__far_setSimulatorActivation, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getSimulatorStatus', self.__far_getSimulatorStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('addSimulation',          self.__far_addSimulation,          executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('removeSimulation',       self.__far_removeSimulation,       executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         #---SIMULATOR
@@ -336,9 +337,27 @@ class SimulationManager:
 
     #FAR Handlers -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     #<GUI>
+    def __far_getSimulatorStatus(self, requester, requestID = None):
+        if requester != 'MAIN':
+            return {'result': False, 'message': 'Invalid requester'}
+        simulators = [{'name': simulator['processName'],
+                       'active': self.__simulators_central['simulatorActivation'][index],
+                       'simulations': sorted(simulator['allocated_simulationCodes'])}
+                      for index, simulator in enumerate(self.__simulators)]
+        simulations = {code: {'status': simulation['_status'],
+                               'simulator': self.__simulators[simulation['_allocatedSimulator']]['processName'] if simulation['_allocatedSimulator'] is not None else None,
+                               'completion': simulation['_completion']}
+                       for code, simulation in self.__simulations.items()}
+        return {'result': True, 'simulators': simulators, 'simulations': simulations}
+
     def __far_setSimulatorActivation(self, requester, requestID, targetSimulatorIndex, activation):
         #[1]: Source Check
-        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
+        if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
+            return {'result': False, 'message': 'Invalid requester'}
+        if type(activation) is not bool:
+            return {'result': False, 'message': 'activation must be a boolean'}
+        if targetSimulatorIndex != 'all' and (type(targetSimulatorIndex) is not int or not 0 <= targetSimulatorIndex < len(self.__simulators)):
+            return {'result': False, 'message': 'Invalid simulator index'}
 
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)

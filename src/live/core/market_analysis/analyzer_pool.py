@@ -6,6 +6,7 @@ import threading
 import time
 
 from common.comm.ipc import _MESSAGETYPE_FARR
+from common.logs.logger import configureProducer, closeProducer, getLogger
 
 MAX_ANALYZERS = 20
 _REQUEST_STRIDE = 1 << 96
@@ -104,8 +105,11 @@ class AnalyzerMailbox:
         self.queue.cancel_join_thread()
 
 
-def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generation):
+def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generation,
+                    logQueue = None, logDropped = None, logLevel = 'INFO'):
     """Real spawn entrypoint; deliberately independent of live.core.main."""
+    if logQueue is not None:
+        configureProducer(logQueue, processName, logDropped, logLevel)
     def watchOwner():
         parent = multiprocessing.parent_process()
         while True:
@@ -141,15 +145,22 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
         ready.set()
         if not stop.is_set():
             manager.start()
+    except BaseException:
+        getLogger(__name__).exception('Analyzer process failed')
+        raise
     finally:
-        if ipcA is not None:
-            ipcA.terminate()
-            ipcA.processFARRs()
+        try:
+            if ipcA is not None:
+                ipcA.terminate()
+                ipcA.processFARRs()
+        finally:
+            if logQueue is not None:
+                closeProducer()
 
 
 class AnalyzerPool:
     def __init__(self, ipcQueues, socketConfig, timeout_s = 60, stopTimeout_s = 3,
-                 processTarget = analyzerProcess):
+                 processTarget = analyzerProcess, logQueue = None, logDropped = None, logLevel = 'INFO'):
         self.ipcQueues = ipcQueues
         self.socketConfig = socketConfig
         self.timeout_s = timeout_s
@@ -160,6 +171,7 @@ class AnalyzerPool:
         self.context = multiprocessing.get_context('spawn')
         self.ipcA = None
         self.purges = {}
+        self.logParams = {} if logQueue is None else {'logQueue': logQueue, 'logDropped': logDropped, 'logLevel': logLevel}
 
     def setIPC(self, ipcA):
         self.ipcA = ipcA
@@ -224,6 +236,7 @@ class AnalyzerPool:
             ready, stop = self.context.Event(), self.context.Event()
             process = self.context.Process(target = self.processTarget,
                                           args = (name, self.ipcQueues, self.socketConfig, ready, stop, generation),
+                                          kwargs = self.logParams,
                                           name = name)
             self.children[name] = {'process': process, 'ready': ready, 'stop': stop}
             process.start()

@@ -16,13 +16,23 @@ class AnalyzerControl:
             self.currencyAnalyses.setAnalyzerLiveness(lambda: list(self.pool.names))
 
     def status(self):
+        analyses = self.currencyAnalyses.getStatus()
+        children = getattr(self.pool, 'children', {}) if self.pool is not None else {}
+        names = list(self.pool.names) if self.pool is not None else list(self.confirmedNames)
+        analyzers = []
+        for name in names:
+            process = children.get(name, {}).get('process')
+            analyzers.append({'name': name,
+                              'pid': process.pid if process is not None else None,
+                              'analyses': [analysis['code'] for analysis in analyses if analysis['analyzer'] == name]})
         return {'nAnalyzers': self.confirmedCount,
                 'nRunningAnalyzers': self.pool.actualCount if self.pool is not None else 0,
                 'busy': self.operation is not None,
                 'operationID': self.operationID,
                 'operation': dict(self.operation) if self.operation is not None else None,
                 'lastResult': dict(self.lastResult) if self.lastResult is not None else None,
-                'placement': self.currencyAnalyses.getAnalyzerMoveStatus()}
+                'placement': self.currencyAnalyses.getAnalyzerMoveStatus(),
+                'analyzers': analyzers}
 
     def process(self):
         if self.pool is not None:

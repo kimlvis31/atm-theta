@@ -14,6 +14,11 @@ _PROGRAM_PORTS = {'live-core':     48100,
                   'live-gui':      48101,
                   'research-core': 48102,
                   'research-gui':  48103}
+_CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCriticalErrors': True},
+                  'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 30,
+                              'queueSize': 10000, 'flushInterval_s': 1.0},
+                  'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
+_LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
 
 
 #Configuration Validation -------------------------------------------------------------------------------
@@ -80,6 +85,43 @@ def _normalizeSharedConfig(config, commonAuthKey):
     if type(size) is not int or not 1 <= size <= 0xffffffff:
         raise ValueError('IPC.maxMessageBytes must be an integer between 1 and 4294967295')
     result['IPC'] = socketConfig
+    return result
+
+
+def _normalizeCoreConfig(config):
+    result = config.copy()
+    for section, defaults in _CORE_DEFAULTS.items():
+        values = config.get(section, {})
+        if not isinstance(values, dict):
+            raise ValueError(f'{section} must be an object')
+        normalized = defaults.copy()
+        normalized.update(values)
+        result[section] = normalized
+
+    cli = result['CLI']
+    if type(cli['historySize']) is not int or cli['historySize'] <= 0:
+        raise ValueError('CLI.historySize must be a positive integer')
+    for name in ('autoComplete', 'showCriticalErrors'):
+        if type(cli[name]) is not bool:
+            raise ValueError(f'CLI.{name} must be a boolean')
+
+    logging = result['Logging']
+    if logging['level'] not in _LOG_LEVELS:
+        raise ValueError('Logging.level must be a known log level')
+    for name in ('maxFileSize_MB', 'flushInterval_s'):
+        value = logging[name]
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError(f'Logging.{name} must be a finite positive number')
+    for name in ('retentionDays', 'queueSize'):
+        if type(logging[name]) is not int or logging[name] <= 0:
+            raise ValueError(f'Logging.{name} must be a positive integer')
+
+    viewer = result['LogViewer']
+    if type(viewer['initialLines']) is not int or not 1 <= viewer['initialLines'] <= 5000:
+        raise ValueError('LogViewer.initialLines must be an integer between 1 and 5000')
+    interval = viewer['refreshInterval_ms']
+    if type(interval) not in (int, float) or not 20 <= interval <= 10000:
+        raise ValueError('LogViewer.refreshInterval_ms must be between 20 and 10000')
     return result
 
 
@@ -192,6 +234,8 @@ def loadProgramConfig(pathProject, programID):
         liveConfig['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
         updatedRoles = roles.copy()
         updatedRoles['live-core'] = liveConfig
+        for roleID in ('live-core', 'research-core'):
+            updatedRoles[roleID] = _normalizeCoreConfig(updatedRoles[roleID])
         merged.pop('nAnalyzers', None)
         commonIPC = merged.get('IPC', {})
         if not isinstance(commonIPC, dict):

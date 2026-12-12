@@ -2909,7 +2909,7 @@ class Worker:
 
     def __far_readDBStatus(self, requester, requestID):
         #[1]: Requester Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if requester != 'MAIN' and not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__ipcA.sendFARR(targetProcess  = requester, 
                                  functionResult = {'type':     'market',
                                                    'result':   False, 

@@ -103,7 +103,7 @@ class CurrencyAnalyses:
     
     def __far_restartCurrencyAnalysis(self, requester, requestID, currencyAnalysisCode):
         #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+        if requester != 'MAIN' and not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return {'result':               False,
                     'responseOn':           'RESTARTCURRENCYANALYSIS',
                     'currencyAnalysisCode': currencyAnalysisCode,
@@ -963,6 +963,13 @@ class CurrencyAnalyses:
                 self.__analyzers[owner]['currencySymbols'].add(ca['currencySymbol'])
         self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'ANALYZERCENTRAL', prdContent = central)
         self.__ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onAnalyzerCentralUpdate', functionParams = {'updatedContents': [('nAnalyzers',), ('nCurrencyAnalysis',), ('averageAnalysisGenerationTime_ns',)]}, farrHandler = None)
+
+    def getStatus(self, code = None):
+        return [{'code': caCode,
+                 'symbol': analysis['currencySymbol'],
+                 'status': analysis['status'],
+                 'analyzer': self.__analyzers[analysis['allocatedAnalyzer']]['processName'] if analysis['allocatedAnalyzer'] is not None else None}
+                for caCode, analysis in self.__currencyAnalyses.items() if code is None or caCode == code]
 
     def getUpdates(self):
         #[1]: Updates Copy

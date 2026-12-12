@@ -236,6 +236,7 @@ class TradeManager:
         self.ipcA.addFARHandler('setAnalyzerCount', self.__far_setAnalyzerCount, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('rebalanceAnalyzers', self.__far_rebalanceAnalyzers, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getAnalyzerStatus', self.__far_getAnalyzerStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getLiveStatus', self.__far_getLiveStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
     def __analyzerRequesterAllowed(self, requester):
         return requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',))
@@ -254,6 +255,23 @@ class TradeManager:
         if not self.__analyzerRequesterAllowed(requester):
             return {'result': False, 'message': 'Invalid requester'}
         return {'result': True, **self.__analyzerControl.status()}
+
+    def __far_getLiveStatus(self, requester, requestID = None, section = None, code = None):
+        if requester != 'MAIN':
+            return {'result': False, 'message': 'Invalid requester'}
+        if section not in ('analysis', 'market', 'account'):
+            return {'result': False, 'message': 'section must be analysis, market or account'}
+        if code is not None and not isinstance(code, str):
+            return {'result': False, 'message': 'code must be a string or None'}
+        if section == 'analysis':
+            items = self.__currencyAnalyses.getStatus(code)
+        elif section == 'account':
+            items = self.__accounts.getStatus(code)
+        else:
+            items = [{'symbol': symbol,
+                      'status': currency['info_server']['status'] if currency.get('info_server') is not None else None}
+                     for symbol, currency in self.__currencies.items() if code is None or symbol == code]
+        return {'result': True, 'items': items}
 
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):

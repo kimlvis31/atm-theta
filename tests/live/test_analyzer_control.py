@@ -62,6 +62,9 @@ class FakePlacements:
     def getAnalyzerMoveStatus(self):
         return {'busy': self.callback is not None}
 
+    def getStatus(self, code = None):
+        return [{'code': 'CA0', 'symbol': 'BTCUSDT', 'status': 'ANALYZING', 'analyzer': 'ANALYZER0'}]
+
     def resumeAnalyzerMoves(self):
         self.resumes += 1
 
@@ -166,7 +169,7 @@ class AnalyzerControlTests(unittest.TestCase):
         manager._TradeManager__analyzerControl = controller
         manager._TradeManager__registerAnalyzerHandlers()
         handlers = {call.args[0]: call.args[1] for call in manager.ipcA.addFARHandler.call_args_list}
-        self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus'})
+        self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus', 'getLiveStatus'})
         self.assertEqual(handlers['setAnalyzerCount']('live-gui/GUI', 100, nAnalyzers = 2)['operationID'], 7)
         self.assertEqual(handlers['rebalanceAnalyzers']('MAIN', 101)['operationID'], 8)
         self.assertEqual(handlers['getAnalyzerStatus']('MAIN', 102)['nAnalyzers'], 2)
@@ -175,6 +178,66 @@ class AnalyzerControlTests(unittest.TestCase):
         controller.rebalance.assert_called_once_with()
         for call in manager.ipcA.addFARHandler.call_args_list:
             self.assertTrue(call.kwargs['immediateResponse'])
+
+    def testAnalyzerStatusIncludesProcessAndOwnedAnalyses(self):
+        self.pool.children = {'ANALYZER0': {'process': Mock(pid = 123)}}
+        status = self.control.status()
+        self.assertEqual(status['analyzers'], [
+            {'name': 'ANALYZER0', 'pid': 123, 'analyses': ['CA0']},
+            {'name': 'ANALYZER1', 'pid': None, 'analyses': []},
+            {'name': 'ANALYZER2', 'pid': None, 'analyses': []}])
+
+    def testLiveStatusUsesSafeProjectionAndRejectsRemoteMain(self):
+        from live.core.trading.trade_manager import TradeManager
+        from live.core.trading.accounts.accounts import Accounts
+        from live.core.market_analysis.currency_analyses import CurrencyAnalyses
+        analyses = CurrencyAnalyses.__new__(CurrencyAnalyses)
+        analyses._CurrencyAnalyses__analyzers = [{'processName': 'ANALYZER0'}]
+        analyses._CurrencyAnalyses__currencyAnalyses = {
+            'CA0': {'currencySymbol': 'BTCUSDT', 'status': 'ANALYZING', 'allocatedAnalyzer': 0,
+                    'appliedAccounts': {'private': object()}}}
+        accounts = Accounts.__new__(Accounts)
+        account = Mock()
+        account.isVirtual.return_value = True
+        account.getAccountDescription.return_value = {'status': 'ACTIVE', 'tradeStatus': False,
+                                                       'hashedPassword': b'secret', 'assets': {'USDT': 100}, 'positions': {}}
+        accounts._Accounts__accounts = {'PAPER': account}
+        manager = TradeManager.__new__(TradeManager)
+        manager._TradeManager__currencyAnalyses = analyses
+        manager._TradeManager__accounts = accounts
+        manager._TradeManager__currencies = {'BTCUSDT': {'info_server': {'status': 'TRADING', 'extra': 'private'}}}
+        read = manager._TradeManager__far_getLiveStatus
+        self.assertEqual(read('MAIN', section = 'account')['items'],
+                         [{'id': 'PAPER', 'virtual': True, 'status': 'ACTIVE', 'tradeStatus': False}])
+        self.assertEqual(read('MAIN', section = 'analysis')['items'],
+                         [{'code': 'CA0', 'symbol': 'BTCUSDT', 'status': 'ANALYZING', 'analyzer': 'ANALYZER0'}])
+        self.assertEqual(read('MAIN', section = 'market')['items'], [{'symbol': 'BTCUSDT', 'status': 'TRADING'}])
+        self.assertEqual(read('MAIN', section = 'account', code = 'MISSING')['items'], [])
+        for requester in ('live-core/MAIN', 'research-core/MAIN', 'GUI'):
+            self.assertFalse(read(requester, section = 'account')['result'])
+        self.assertFalse(read('MAIN', section = 'trade')['result'])
+        self.assertFalse(read('MAIN', section = 'market', code = [])['result'])
+
+    def testRestartAndMarketDbStatusAllowOnlyLocalMainAndExistingGui(self):
+        from live.core.market_analysis.currency_analyses import CurrencyAnalyses
+        from live.core.market_data.market import Worker
+        analyses = CurrencyAnalyses.__new__(CurrencyAnalyses)
+        assistant = Mock()
+        assistant.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'live-gui/GUI'
+        analyses._CurrencyAnalyses__ipcA = assistant
+        analyses._CurrencyAnalyses__restartCurrencyAnalysis = Mock(return_value = {'result': True})
+        market = Worker.__new__(Worker)
+        market._Worker__ipcA = assistant
+        market._Worker__taskPool = Mock()
+        for requester in ('MAIN', 'live-gui/GUI'):
+            self.assertTrue(analyses._CurrencyAnalyses__far_restartCurrencyAnalysis(requester, 1, 'CA0')['result'])
+            market._Worker__far_readDBStatus(requester, 1)
+        self.assertEqual(market._Worker__taskPool.submit.call_count, 2)
+        for requester in ('live-core/MAIN', 'research-core/MAIN'):
+            self.assertFalse(analyses._CurrencyAnalyses__far_restartCurrencyAnalysis(requester, 1, 'CA0')['result'])
+            market._Worker__far_readDBStatus(requester, 1)
+        self.assertEqual(market._Worker__taskPool.submit.call_count, 2)
+        self.assertEqual(analyses._CurrencyAnalyses__restartCurrencyAnalysis.call_count, 2)
 
     def testPendingStatusSeparatesConfirmedAndStartingWorkers(self):
         self.control.setCount(4)
