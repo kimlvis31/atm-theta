@@ -14,10 +14,12 @@ for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys'),
 import multiprocessing.shared_memory
 import ipc
 from common.program_config import loadProgramConfig
-from common.core_messaging import CoreIPC
-from common.core_startup import waitForManager, cleanupProcesses
-from common.trade_core.loader import loadTradeManager
-from managers import analyzer, binance_api, data_manager
+from common.communication.core_messaging import CoreIPC
+from common.runtime.core_startup import waitForManager, cleanupProcesses
+from common.runtime.loader import loadTradeManager
+from live.core.market_analysis import analyzer
+from live.core.exchange import binance_api
+from live.core.market_data import data_manager
 
 #Python Modules
 import multiprocessing

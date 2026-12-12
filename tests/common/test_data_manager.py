@@ -14,7 +14,7 @@ commonPath  = projectPath / 'src' / 'common'
 if str(commonPath) not in sys.path:
     sys.path.insert(0, str(commonPath))
 
-from common.data_manager import BaseDataManager
+from common.market_data.data_manager import BaseDataManager
 from common.market_data import fetcher
 from common.market_data import reader
 
@@ -111,11 +111,11 @@ class DataManagerLifecycleTests(unittest.TestCase):
 
     def testLiveEndpointUpdatePreservesUnknownFieldsUnderSharedLock(self):
         #[1]: Load the actual manager with a mocked market module; no Docker call.
-        workers = types.ModuleType('managers.workers.data_manager')
+        workers = types.ModuleType('live.core.market_data')
         workers.market = mock.Mock()
-        spec   = importlib.util.spec_from_file_location('live_data_manager_test', projectPath / 'src' / 'live' / 'core' / 'managers' / 'data_manager.py')
+        spec   = importlib.util.spec_from_file_location('live_data_manager_test', projectPath / 'src' / 'live' / 'core' / 'market_data' / 'data_manager.py')
         module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {'managers.workers.data_manager': workers}):
+        with mock.patch.dict(sys.modules, {'live.core.market_data': workers}):
             spec.loader.exec_module(module)
         manager = module.DataManager.__new__(module.DataManager)
         BaseDataManager.__init__(manager, 'memory-project', mock.Mock())

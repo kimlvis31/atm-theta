@@ -1,6 +1,6 @@
 #ATM Modules
 import constants
-from managers.workers.trade_manager.account_virtual_server import VirtualAccount
+from live.core.trading.paper.account_virtual_server import VirtualAccount
 
 
 #Python Modules

@@ -1,8 +1,8 @@
 #ATM Modules
 import ipc
-from common.data_manager import BaseDataManager
+from common.market_data.data_manager import BaseDataManager
 from common import program_config
-from managers.workers.data_manager import market
+from live.core.market_data import market
 
 #Python Modules
 import time

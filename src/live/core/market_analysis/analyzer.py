@@ -4,7 +4,7 @@ from common.market_analysis import analyzers
 import auxiliaries
 import constants
 from common.constants import KLINDEX_OPENTIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE
-from managers.workers.currency_analysis import currency_analysis
+from live.core.market_analysis import currency_analysis
 
 #Python Modules
 import time

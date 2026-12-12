@@ -1,12 +1,12 @@
 #ATM Modules
 import ipc
 import constants
-from managers.workers.trade_manager.trade_configurations             import TradeConfigurations
-from managers.workers.trade_manager.currency_analysis_configurations import CurrencyAnalysisConfigurations
-from managers.workers.trade_manager.currency_analyses                import CurrencyAnalyses
-from managers.workers.trade_manager.accounts                         import Accounts
-from managers.workers.trade_manager.virtual_server                   import VirtualServer
-from managers.workers.trade_manager.account_storage                  import AccountStorage
+from live.core.trading.trade_configurations                      import TradeConfigurations
+from live.core.market_analysis.currency_analysis_configurations  import CurrencyAnalysisConfigurations
+from live.core.market_analysis.currency_analyses                 import CurrencyAnalyses
+from live.core.trading.accounts.accounts                         import Accounts
+from live.core.trading.paper.virtual_server                      import VirtualServer
+from live.core.trading.accounts.account_storage                  import AccountStorage
 
 #Python Modules
 import time

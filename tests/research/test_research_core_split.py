@@ -2,7 +2,6 @@ import ast
 import importlib
 import hashlib
 import io
-import json
 import pickle
 import queue
 import sqlite3
@@ -17,9 +16,8 @@ from pathlib import Path
 from collections import deque
 from unittest import mock
 
-from research.core.managers.result_store import ResultStore, ResultWorker, readResult, writeResult
-from research.core.managers.legacy_results import readLegacyDescriptions, readLegacyDetail
-from research.core.managers.training_ipc import TrainingIPC
+from research.core.simulation.results.result_store import ResultStore, ResultWorker, readResult, writeResult
+from research.core.training.training_ipc import TrainingIPC
 from common.neural_networks.model_store import readDescriptions
 
 _PROJECT = Path(__file__).resolve().parents[2]
@@ -55,7 +53,7 @@ class FakeIPC:
 class ResearchCoreSplitTests(unittest.TestCase):
     def modelModule(self):
         with mock.patch.dict(sys.modules, {'ipc': types.SimpleNamespace(_THREADTYPE_MT = 0, _THREADTYPE_AT = 1)}):
-            return importlib.import_module('research.core.managers.model_worker')
+            return importlib.import_module('research.core.training.model_worker')
 
     def testResearchTopologyContainsOnlyHistoricalCoreProcesses(self):
         tree = ast.parse((_PROJECT / 'src/research/core/main.py').read_text(encoding = 'utf-8'))
@@ -65,8 +63,9 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 break
         else:
             self.fail('Research process topology was not declared')
-        for relative in ('binance_api.py', 'analyzer.py', 'neural_network_manager.py', 'workers/data_manager/neural_network.py', 'workers/data_manager/simulation.py', 'workers/data_manager/account.py'):
-            self.assertFalse((_PROJECT / 'src/research/core/managers' / relative).exists())
+        for relative in ('exchange/binance_api.py', 'market_analysis/analyzer.py', 'neural_network_manager.py',
+                         'market_data/neural_network.py', 'market_data/simulation.py', 'market_data/account.py'):
+            self.assertFalse((_PROJECT / 'src/research/core' / relative).exists())
 
     def testTrainingCommandIsDeferredAndRespondsAfterExecution(self):
         ipcA = FakeIPC()
@@ -158,23 +157,41 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertFalse(ipcA.replies[0]['functionResult']['saveResult'])
         self.assertEqual(ipcA.replies[0]['functionResult']['errorMsg'], 'disk full')
 
-    def testLegacyHistoryAndDetailsReadInMemoryWithoutChanges(self):
-        with sqlite3.connect(':memory:') as sqlConn:
-            sqlConn.execute('CREATE TABLE simulationDescriptions (id INTEGER PRIMARY KEY, simulationCode TEXT, simulationRange TEXT, considerSlippage INTEGER, analysisExport INTEGER, creationTime REAL, simulationSummary TEXT, currencyAnalysisConfigurationsTableName TEXT, tradeConfigurationsTableName TEXT, assetsTableName TEXT, positionsTableName TEXT, tradeLogsTableName TEXT, periodicReportsTableName TEXT)')
-            sqlConn.execute('CREATE TABLE cac (id INTEGER PRIMARY KEY, code TEXT, configuration TEXT)')
-            sqlConn.execute('INSERT INTO cac VALUES (0, ?, ?)', ('CA', json.dumps({'1': {'x': 2}})))
-            sqlConn.execute('CREATE TABLE logs (id INTEGER PRIMARY KEY, log TEXT)')
-            sqlConn.execute('INSERT INTO logs VALUES (4, ?)', (json.dumps({'value': 5}),))
-            sqlConn.execute('CREATE TABLE reports (id INTEGER PRIMARY KEY, timestamp INTEGER, report TEXT)')
-            sqlConn.execute('INSERT INTO reports VALUES (0, 42, ?)', (json.dumps({'value': 9}),))
-            sqlConn.execute('INSERT INTO simulationDescriptions VALUES (0, ?, ?, 1, 0, 17, ?, ?, NULL, NULL, NULL, ?, ?)', ('OLD', json.dumps([1, 2]), json.dumps({'profit': 1}), 'cac', 'logs', 'reports'))
-            sqlConn.commit()
-            before = sqlConn.total_changes
-            description = readLegacyDescriptions(sqlConn)['OLD']
-            self.assertEqual(description['currencyAnalysisConfigurations']['CA'], {1: {'x': 2}})
-            self.assertEqual(readLegacyDetail(sqlConn, description, 'tradeLogs'), [{'value': 5, 'logIndex': 4}])
-            self.assertEqual(readLegacyDetail(sqlConn, description, 'periodicReports'), {42: {'value': 9}})
-            self.assertEqual(sqlConn.total_changes, before)
+    def testDescriptionsAndDetailsUseBinaryResultsAndIgnoreLegacyDatabase(self):
+        store = ResultStore('unused-project')
+        binaryPath = store.resultPath('BIN')
+        deletedPath = store.resultPath('DELETED')
+        legacyPath = Path('unused-project') / 'sys' / 'data' / 'db' / 'atmTheta_simulations.db'
+        records = {}
+        for path, code, result, deleted in (
+                (binaryPath, 'BIN', {'simulationRange': (1, 2), 'tradeLogs': [{'value': 5}],
+                                     'periodicReports': {42: {'value': 9}}}, False),
+                (deletedPath, 'DELETED', None, True)):
+            stream = io.BytesIO()
+            writeResult(stream, code, result, deleted)
+            records[path] = stream.getvalue()
+        opened = []
+        def openBinary(path, mode = 'r', *args, **kwargs):
+            opened.append(path)
+            return io.BytesIO(records[path])
+        def isFile(path):
+            return path in (binaryPath, deletedPath, legacyPath)
+        with mock.patch.object(type(store.path_results), 'glob', return_value = [binaryPath, deletedPath]), \
+             mock.patch.object(type(store.path_results), 'is_file', autospec = True, side_effect = isFile), \
+             mock.patch.object(type(store.path_results), 'open', autospec = True, side_effect = openBinary), \
+             mock.patch.object(sqlite3, 'connect') as connect:
+            self.assertTrue(legacyPath.is_file())
+            descriptions = store.descriptions()
+            self.assertEqual(set(descriptions), {'BIN'})
+            self.assertEqual(descriptions['BIN']['simulationRange'], (1, 2))
+            self.assertEqual(store.detail('BIN', 'tradeLogs'), [{'value': 5}])
+            self.assertEqual(store.detail('BIN', 'periodicReports'), {42: {'value': 9}})
+            with self.assertRaises(KeyError):
+                store.detail('DELETED', 'tradeLogs')
+            with self.assertRaises(KeyError):
+                store.detail('OLD', 'tradeLogs')
+            connect.assert_not_called()
+        self.assertNotIn(legacyPath, opened)
 
     def testExplicitLegacyModelUpdateCopiesLogsAndDeletionPersistsTombstone(self):
         # Construct the storage worker without its directory/thread setup; run real SQL handlers in memory.
@@ -262,7 +279,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertIn('model file denied', assistant.replies[0]['functionResult']['errorMsg'])
 
     def testBadTrainingCallbackDoesNotStopStatusOrFollowingCommands(self):
-        ResearchJobs = loadCoreClass('src/research/core/managers/research_jobs.py', 'ResearchJobs',
+        ResearchJobs = loadCoreClass('src/research/core/training/research_jobs.py', 'ResearchJobs',
                                       queue = queue, time = time, traceback = traceback,
                                       termcolor = types.SimpleNamespace(colored = lambda text, color: text))
         jobs = ResearchJobs.__new__(ResearchJobs)
@@ -317,7 +334,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 auxiliaryDependencies = types.SimpleNamespace(
                     formatInvalidLinesReportToString = mock.Mock(),
                     getNextIntervalTickTimestamp = lambda intervalID, timestamp, nTicks: timestamp + nTicks * 60)
-                Simulation = loadCoreClass('src/research/core/managers/workers/simulator/simulation.py', 'Simulation',
+                Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
                                              analyzers = analyzerDependencies, auxiliaries = auxiliaryDependencies,
                                              deque = deque, KLINTERVAL = 0, _FETCHCHUNKSIZE = 1440,
                                              trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),

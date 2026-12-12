@@ -13,9 +13,9 @@ for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys'), os
 import multiprocessing.shared_memory
 import ipc
 from common.program_config import loadProgramConfig
-from common.trade_core.loader import loadTradeManager
-from common.core_messaging import CoreIPC
-from common.core_startup import waitForManager, cleanupProcesses
+from common.runtime.loader import loadTradeManager
+from common.communication.core_messaging import CoreIPC
+from common.runtime.core_startup import waitForManager, cleanupProcesses
 
 #Python Modules
 import multiprocessing
@@ -46,15 +46,15 @@ def managerProcess(processType, ipc_Queues, socketConfig, simulatorProcesses):
         ipcA.removePRD(targetProcess = 'MAIN', prdAddress = '_INITIALIZEMANAGER')
         #Initialize the process manager
         if processType == 'DATAMANAGER':
-            from research.core.managers.data_manager import DataManager
+            from research.core.market_data.data_manager import DataManager
             manager = DataManager(path_PROJECT, ipcA, recipientProcesses = ['TRADEMANAGER', 'SIMULATIONMANAGER'] + simulatorProcesses)
         elif processType == 'TRADEMANAGER':
             manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA)
         elif processType == 'SIMULATIONMANAGER':
-            from research.core.managers.simulation_manager import SimulationManager
+            from research.core.simulation.simulation_manager import SimulationManager
             manager = SimulationManager(path_PROJECT, ipcA, simulatorProcesses)
         elif processType.startswith('SIMULATOR'):
-            from research.core.managers.simulator import Simulator
+            from research.core.simulation.simulator import Simulator
             manager = Simulator(path_PROJECT, ipcA, int(processType[9:]))
         else: raise ValueError(f'Unknown Research process: {processType}')
 

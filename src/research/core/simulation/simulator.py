@@ -1,6 +1,6 @@
 #ATM Modules
 import ipc
-from research.core.managers.workers.simulator import simulation
+from research.core.simulation import simulation
 
 #Python Modules
 import time

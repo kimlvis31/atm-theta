@@ -3,11 +3,8 @@ import os
 import hashlib
 import pickle
 import queue
-import sqlite3
 import threading
 from pathlib import Path
-from contextlib import closing
-from research.core.managers.legacy_results import readLegacyDescriptions, readLegacyDetail
 
 _MAGIC   = b'ATMTHETA-SIM\x00'
 _VERSION = 1
@@ -31,21 +28,14 @@ def readResult(stream):
 class ResultStore:
     def __init__(self, path_project):
         self.path_results = Path(path_project) / 'sys' / 'data' / 'research' / 'core' / 'simulations'
-        self.path_legacy  = Path(path_project) / 'sys' / 'data' / 'db' / 'atmTheta_simulations.db'
 
     def resultPath(self, simulationCode):
         # The envelope retains the full code; fixed length filenames also support long Unicode codes.
         digest = hashlib.sha256(simulationCode.encode('utf-8')).hexdigest()
         return self.path_results / ('sim_' + digest + '.bin')
 
-    def __legacyConnection(self):
-        return sqlite3.connect(self.path_legacy.resolve().as_uri() + '?mode=ro', uri = True)
-
     def descriptions(self):
         descriptions = {}
-        if self.path_legacy.is_file():
-            with closing(self.__legacyConnection()) as sqlConn:
-                descriptions.update(readLegacyDescriptions(sqlConn))
         for path in self.path_results.glob('sim_*.bin'):
             with path.open('rb') as stream:
                 record = readResult(stream)
@@ -75,7 +65,7 @@ class ResultStore:
                 pendingPath.unlink()
 
     def remove(self, simulationCode):
-        # A tombstone hides historical SQLite data while leaving its original database untouched.
+        # Tombstones preserve deleted-code compatibility for existing binary result records.
         self.__write(simulationCode, None, True)
 
     def detail(self, simulationCode, dataName):
@@ -88,11 +78,7 @@ class ResultStore:
             if record['deleted']:
                 raise KeyError(simulationCode)
             return record['result'][dataName]
-        if not self.path_legacy.is_file():
-            raise KeyError(simulationCode)
-        with closing(self.__legacyConnection()) as sqlConn:
-            description = readLegacyDescriptions(sqlConn)[simulationCode]
-            return readLegacyDetail(sqlConn, description, dataName)
+        raise KeyError(simulationCode)
 
 
 class ResultWorker:

@@ -1,7 +1,7 @@
 #ATM Modules
 import ipc
 import constants
-from managers.workers.trade_manager.account import Account
+from live.core.trading.accounts.account import Account
 
 #Python Modules
 import time

@@ -11,8 +11,8 @@ import time
 import queue
 import threading
 import traceback
-from research.core.managers.model_worker import ModelWorker
-from research.core.managers.training_ipc import TrainingIPC
+from research.core.training.model_worker import ModelWorker
+from research.core.training.training_ipc import TrainingIPC
 import termcolor
 import pprint
 import bcrypt

@@ -1,9 +1,9 @@
 #ATM Modules
 import ipc
 import constants
-from research.core.managers.workers.trade_manager.trade_configurations             import TradeConfigurations
-from research.core.managers.workers.trade_manager.currency_analysis_configurations import CurrencyAnalysisConfigurations
-from research.core.managers.research_jobs import ResearchJobs
+from research.core.trading.trade_configurations                     import TradeConfigurations
+from research.core.market_analysis.currency_analysis_configurations import CurrencyAnalysisConfigurations
+from research.core.training.research_jobs import ResearchJobs
 
 #Python Modules
 import time

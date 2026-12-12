@@ -1,7 +1,7 @@
 #ATM Modules
-from common.data_manager import BaseDataManager
+from common.market_data.data_manager import BaseDataManager
 from common.market_data.reader import readDatabaseEndpoint
-from managers.workers.data_manager import market
+from research.core.market_data import market
 
 #Python Modules
 import os

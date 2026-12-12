@@ -13,7 +13,7 @@ if str(commonPath) not in sys.path:
 
 
 def loadMarketWorker():
-    path = projectPath / 'src' / 'research' / 'core' / 'managers' / 'workers' / 'data_manager' / 'market.py'
+    path = projectPath / 'src' / 'research' / 'core' / 'market_data' / 'market.py'
     spec = importlib.util.spec_from_file_location('research_market_worker_test', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -22,13 +22,13 @@ def loadMarketWorker():
 
 class ResearchMarketWorkerTests(unittest.TestCase):
     def testManagerUsesExistingResearchConfigurationAndFallsBackOnlyWhenAbsent(self):
-        from common.data_manager import BaseDataManager
-        workers = types.ModuleType('managers.workers.data_manager')
+        from common.market_data.data_manager import BaseDataManager
+        workers = types.ModuleType('research.core.market_data')
         workers.market = mock.Mock()
-        path = projectPath / 'src' / 'research' / 'core' / 'managers' / 'data_manager.py'
+        path = projectPath / 'src' / 'research' / 'core' / 'market_data' / 'data_manager.py'
         spec = importlib.util.spec_from_file_location('research_data_manager_test', path)
         module = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {'managers.workers.data_manager': workers}):
+        with mock.patch.dict(sys.modules, {'research.core.market_data': workers}):
             spec.loader.exec_module(module)
         self.assertTrue(issubclass(module.DataManager, BaseDataManager))
         config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}

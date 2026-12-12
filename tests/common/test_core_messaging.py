@@ -3,10 +3,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from common.core_messaging import CoreIPC
-from common.core_startup import waitForManager, cleanupProcesses
+from common.communication.core_messaging import CoreIPC
+from common.runtime.core_startup import waitForManager, cleanupProcesses
 from common.ipc import _THREADTYPE_MT, _THREADTYPE_AT
-from common.trade_core.loader import loadTradeManager
+from common.runtime.loader import loadTradeManager
 
 
 class CoreMessagingTests(unittest.TestCase):
@@ -99,14 +99,14 @@ class CoreMessagingTests(unittest.TestCase):
         unstarted.terminate.assert_not_called()
 
     def testTradeManagerLoaderImportsOnlyTheRequestedRole(self):
-        for programID, moduleName in (('live-core', 'live.core.managers.trade_manager'),
-                                       ('research-core', 'research.core.managers.trade_manager')):
-            with self.subTest(programID = programID), mock.patch('common.trade_core.loader.importlib.import_module') as importer:
+        for programID, moduleName in (('live-core', 'live.core.trading.trade_manager'),
+                                       ('research-core', 'research.core.trading.trade_manager')):
+            with self.subTest(programID = programID), mock.patch('common.runtime.loader.importlib.import_module') as importer:
                 managerClass = object()
                 importer.return_value.TradeManager = managerClass
                 self.assertIs(loadTradeManager(programID), managerClass)
                 importer.assert_called_once_with(moduleName)
-        with mock.patch('common.trade_core.loader.importlib.import_module') as importer:
+        with mock.patch('common.runtime.loader.importlib.import_module') as importer:
             with self.assertRaises(ValueError):
                 loadTradeManager('live-gui')
             importer.assert_not_called()

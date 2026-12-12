@@ -35,7 +35,7 @@ class StorageIPC:
 class LiveCoreSplitTests(unittest.TestCase):
     def storageModule(self):
         with mock.patch.dict('sys.modules', {'ipc': ipc}):
-            return importlib.import_module('live.core.managers.workers.trade_manager.account_storage')
+            return importlib.import_module('live.core.trading.accounts.account_storage')
 
     def makeStorage(self, module, assistant):
         with mock.patch.object(module.os, 'makedirs'), mock.patch.object(module.os.path, 'isfile', return_value = False):
@@ -146,7 +146,7 @@ class LiveCoreSplitTests(unittest.TestCase):
         with mock.patch.dict('sys.modules', imports), \
              mock.patch.object(analysisPackage, 'analyzers', analysisModule, create = True), \
              mock.patch.object(networkPackage, 'neural_networks', networkModule, create = True):
-            module = importlib.import_module('live.core.managers.workers.currency_analysis.currency_analysis')
+            module = importlib.import_module('live.core.market_analysis.currency_analysis')
 
         saved = {'neuralNetworkCode': 'saved', 'nKlines': 20, 'hiddenLayers': [{'size': 2}],
                  'outputLayer': {'type': 'SIGMOID', 'params': {}}, 'connections': [('weight', '0', [0, 0], 0.25)]}

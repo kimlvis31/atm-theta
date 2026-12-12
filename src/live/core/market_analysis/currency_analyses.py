@@ -2,7 +2,7 @@
 import ipc
 import auxiliaries
 import constants
-import managers.workers.currency_analysis.currency_analysis as caWorker
+import live.core.market_analysis.currency_analysis as caWorker
 
 #Python Modules
 import time

@@ -2,7 +2,7 @@
 import ipc
 from common.market_analysis import analyzers
 import auxiliaries
-from research.core.managers.result_store import ResultWorker
+from research.core.simulation.results.result_store import ResultWorker
 
 #Python Modules
 import time
