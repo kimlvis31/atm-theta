@@ -13,6 +13,7 @@ for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys'),
 #ATM Modules
 import multiprocessing.shared_memory
 import ipc
+from common.program_config import loadProgramConfig
 from managers import analyzer, binance_api, data_manager, gui_manager, neural_network_manager, simulation_manager, simulator, trade_manager
 
 #Python Modules
@@ -22,59 +23,15 @@ import termcolor
 import psutil
 import shutil
 import colorama
-import json
 from datetime import datetime, timedelta, timezone
 
 import pyglet
 from pyglet.image.codecs import pil
 pyglet.image.codecs.add_decoders(pil)
 
-#Program Config
-#---Configuration File Read
-config_dir = os.path.join(path_PROJECT, 'sys', 'configs', 'live', 'core', 'programConfig.config')
-try:
-    with open(config_dir, 'r') as f:
-        config_loaded = json.load(f)
-except:
-    config_loaded = dict()
-#---Configuration Tests
-#------SAC (Singular Application Check) Max Attempts
-sacMaxAttempts = config_loaded.get('SACMaxAttempts', 10)
-if not isinstance(sacMaxAttempts, int): sacMaxAttempts = 10
-if not 1 <= sacMaxAttempts:             sacMaxAttempts = 10
-#------SAC (Singular Application Check) Interval
-sacInterval_s = config_loaded.get('SACInterval_s', 0.2)
-if type(sacInterval_s) not in (float, int): sacInterval_s = 0.1
-if not (0.0 < sacInterval_s):               sacInterval_s = 0.1
-#------Number of Analyzers
-nAnalyzers = config_loaded.get('nAnalyzers', 1)
-if not isinstance(nAnalyzers, int): nAnalyzers = 1
-if not 1 <= nAnalyzers:             nAnalyzers = 1
-#------Number of Simulators
-nSimulators = config_loaded.get('nSimulators', 1)
-if not isinstance(nSimulators, int): nSimulators = 1
-if not 1 <= nSimulators:             nSimulators = 1
-#------Finally
-programConfig = {'SACMaxAttempts': sacMaxAttempts,
-                 'SACInterval_s':  sacInterval_s,
-                 'nAnalyzers':     nAnalyzers,
-                 'nSimulators':    nSimulators}
-#---Configuration Save
-with open(config_dir, 'w') as f:
-    json.dump(programConfig, f, indent=4)
-
 #ATM Constants
+_PROGRAM_ID = 'live-core'
 _PROCESSES_SUBS = ['GUI', 'DATAMANAGER', 'BINANCEAPI', 'TRADEMANAGER', 'SIMULATIONMANAGER', 'NEURALNETWORKMANAGER']
-if (True): #nAnalyzers and nSimulators Determination
-    nRem = max(os.cpu_count()-len(_PROCESSES_SUBS)-2, 0)
-    nRem_Analyzers  = min(nRem,                programConfig['nAnalyzers']-1)
-    nRem_Simulators = min(nRem-nRem_Analyzers, programConfig['nSimulators']-1)
-    nAnalyzers  = 1+nRem_Analyzers
-    nSimulators = 1+nRem_Simulators
-_PROCESSES_ANALYZERS  = [f"ANALYZER{analyzerIndex}"   for analyzerIndex  in range (0, nAnalyzers)]
-_PROCESSES_SIMULATORS = [f"SIMULATOR{simulatorIndex}" for simulatorIndex in range (0, nSimulators)]
-_SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
-_SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
 _SYSREQ_MINPROCESSORTHREADS  = 8
 _SYSREQ_MINTOTALMEMORY_GB    = 12.00
 _SYSREQ_MINTOTALDISKSPACE_GB = 256.00
@@ -83,8 +40,8 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #PROCESSES ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def managerProcess(processType, ipc_Queues, **puParams):
-    ipcA = ipc.IPCAssistant(processType, ipc_Queues)
+def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, simulatorProcesses):
+    ipcA = ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig)
     #Wait until manager initialization command is given by MAIN
     while (ipcA.getPRD('MAIN', '_INITIALIZEMANAGER') != True): time.sleep(0.001)
     ipcA.removePRD(targetProcess = 'MAIN', prdAddress = '_INITIALIZEMANAGER')
@@ -92,8 +49,8 @@ def managerProcess(processType, ipc_Queues, **puParams):
     if   (processType == 'GUI'):                  manager = gui_manager.GUIManager(path_PROJECT,                            ipcA)
     elif (processType == 'DATAMANAGER'):          manager = data_manager.DataManager(path_PROJECT,                   ipcA)
     elif (processType == 'BINANCEAPI'):           manager = binance_api.BinanceAPIManager(path_PROJECT,              ipcA)
-    elif (processType == 'TRADEMANAGER'):         manager = trade_manager.TradeManager(path_PROJECT,                 ipcA, _PROCESSES_ANALYZERS)
-    elif (processType == 'SIMULATIONMANAGER'):    manager = simulation_manager.SimulationManager(path_PROJECT,       ipcA, _PROCESSES_SIMULATORS)
+    elif (processType == 'TRADEMANAGER'):         manager = trade_manager.TradeManager(path_PROJECT,                 ipcA, analyzerProcesses)
+    elif (processType == 'SIMULATIONMANAGER'):    manager = simulation_manager.SimulationManager(path_PROJECT,       ipcA, simulatorProcesses)
     elif (processType == 'NEURALNETWORKMANAGER'): manager = neural_network_manager.NeuralNetworkManager(path_PROJECT, ipcA)
     elif (processType.startswith('ANALYZER')):    manager = analyzer.Analyzer(path_PROJECT,                         ipcA, int(processType[8:]))
     elif (processType.startswith('SIMULATOR')):   manager = simulator.Simulator(path_PROJECT,                       ipcA, int(processType[9:]))
@@ -129,6 +86,18 @@ def far_terminateProgram(*functionParams):
 
 #'__main__' Function
 if __name__ == "__main__":
+    programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
+    if (True): #nAnalyzers and nSimulators Determination
+        nRem = max(os.cpu_count()-len(_PROCESSES_SUBS)-2, 0)
+        nRem_Analyzers  = min(nRem,                programConfig['nAnalyzers']-1)
+        nRem_Simulators = min(nRem-nRem_Analyzers, programConfig['nSimulators']-1)
+        nAnalyzers  = 1+nRem_Analyzers
+        nSimulators = 1+nRem_Simulators
+    _PROCESSES_ANALYZERS  = [f"ANALYZER{analyzerIndex}"   for analyzerIndex  in range (0, nAnalyzers)]
+    _PROCESSES_SIMULATORS = [f"SIMULATOR{simulatorIndex}" for simulatorIndex in range (0, nSimulators)]
+    _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
+    _SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
+
     #Multiprocessing Start Method Setup
     multiprocessing.set_start_method('spawn')
 
@@ -145,7 +114,7 @@ if __name__ == "__main__":
     saiCheck_nAttempts = 0
     programIDMemory = None
     while (saiCheck_nAttempts < _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS):
-        try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = "ATMTHETA_PROGRAMID", create = True, size = 4096); break
+        try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = f"ATMTHETA_{_PROGRAM_ID}", create = True, size = 4096); break
         except: saiCheck_nAttempts += 1; time.sleep(_SYS_SINGULARAPPLICATIONCHECKINTERVAL)
     if (programIDMemory == None): print(termcolor.colored("The Application is Already Running, Terminating...", 'light_red')); exit()
 
@@ -204,7 +173,7 @@ if __name__ == "__main__":
         print(" * Multiprocessing Queues Generated")
         #MAIN IPC Assistant Initialization
         global ipcA
-        ipcA = ipc.IPCAssistant('MAIN', ipc_Queues)
+        ipcA = ipc.IPCAssistant('MAIN', ipc_Queues, programID = _PROGRAM_ID, socketConfig = programConfig['IPC'])
         ipcA.addFARHandler('TERMINATEPROGRAM', far_terminateProgram, executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
         print(" * MAIN Process IPCA Initialized")
         #Completion Comment
@@ -216,20 +185,22 @@ if __name__ == "__main__":
         print(termcolor.colored("\n[3/4] Generating and Starting Processes...", 'green'))
         #Processes Generation
         processes = dict()
+        managerParams = {'socketConfig': programConfig['IPC'], 'analyzerProcesses': _PROCESSES_ANALYZERS,
+                         'simulatorProcesses': _PROCESSES_SIMULATORS}
         for processName in _PROCESSES_SUBS:
-            process = multiprocessing.Process(target = managerProcess, args = (processName, ipc_Queues))
+            process = multiprocessing.Process(target = managerProcess, args = (processName, ipc_Queues), kwargs = managerParams)
             process.start()
             processes[processName] = process
             print(f" * {processName} Process Generated <PID: {process.pid}>")
 
         for analyzerName in _PROCESSES_ANALYZERS:  
-            process = multiprocessing.Process(target = managerProcess, args = (analyzerName, ipc_Queues))
+            process = multiprocessing.Process(target = managerProcess, args = (analyzerName, ipc_Queues), kwargs = managerParams)
             process.start()
             processes[analyzerName] = process
             print(f" * Analyzer Process '{analyzerName}' Generated <PID: {process.pid}>")
 
         for simulatorName in _PROCESSES_SIMULATORS: 
-            process = multiprocessing.Process(target = managerProcess, args = (simulatorName, ipc_Queues))
+            process = multiprocessing.Process(target = managerProcess, args = (simulatorName, ipc_Queues), kwargs = managerParams)
             process.start()
             processes[simulatorName] = process
             print(f" * Simulator Process '{simulatorName}' Generated <PID: {process.pid}>")

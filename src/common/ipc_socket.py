@@ -1,0 +1,286 @@
+"""Authenticated loopback transport between program MAIN processes."""
+
+import hashlib
+import hmac
+import ipaddress
+import math
+import os
+import queue
+import socket
+import struct
+import threading
+import time
+from contextlib import contextmanager
+
+
+_PROTOCOL = b'ATM-IPC\x01'
+_NONCE_BYTES = 32
+_DIGEST_BYTES = hashlib.sha256().digest_size
+_FRAME_LENGTH = struct.Struct('!I')
+_MAX_INCOMING = 16
+_QUEUE_LIMIT = 256
+
+
+def _programName(name):
+    if not isinstance(name, str) or not name or '/' in name or len(name.encode('utf-8')) > 255:
+        raise ValueError('IPC program ID must be 1..255 UTF-8 bytes without a slash')
+    return name
+
+
+def _endpoint(config):
+    host = config['host']
+    if host == 'localhost':
+        host = '127.0.0.1'
+    if not isinstance(host, str) or not ipaddress.IPv4Address(host).is_loopback:
+        raise ValueError('IPC sockets require an IPv4 loopback address')
+    port = config['port']
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('IPC port must be in the range 1..65535')
+    return host, port
+
+
+class SocketSettings:
+    #Initialization ----------------------------------------------------------------------------------
+    def __init__(self, programID, config):
+        self.programID = _programName(programID if programID is not None else config['programID'])
+        if config.get('programID', self.programID) != self.programID:
+            raise ValueError('IPC program IDs disagree')
+        self.endpoint = _endpoint(config)
+        self.peers = {_programName(name): _endpoint(peer) for name, peer in config['peers'].items()}
+        if self.programID in self.peers:
+            raise ValueError('IPC peer list must exclude the local program')
+        key = config['authKey']
+        if not isinstance(key, str) or len(key.encode('utf-8')) < 32:
+            raise ValueError('IPC requires a shared random authKey of at least 32 UTF-8 bytes')
+        self.authKey = key.encode('utf-8')
+        self.maxMessageBytes = config.get('maxMessageBytes', 16 * 1024 * 1024)
+        if type(self.maxMessageBytes) is not int or not 1 <= self.maxMessageBytes <= 0xFFFFFFFF:
+            raise ValueError('Invalid IPC maxMessageBytes')
+        for name, default in (('connectTimeout_s', 2.0), ('requestTimeout_s', 30.0), ('reconnectInterval_s', 0.25)):
+            value = config.get(name, default)
+            if type(value) not in (float, int) or not math.isfinite(value) or value <= 0:
+                raise ValueError(f'Invalid IPC {name}')
+            setattr(self, name, value)
+
+
+def _timeLeft(deadline):
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError('IPC message deadline expired')
+    return seconds
+
+
+def _read(sock, size, deadline):
+    data = bytearray(size)
+    view = memoryview(data)
+    while view:
+        sock.settimeout(_timeLeft(deadline))
+        count = sock.recv_into(view)
+        if not count:
+            raise ConnectionError('IPC socket closed mid-frame')
+        view = view[count:]
+    return data
+
+
+def _write(sock, data, deadline):
+    sock.settimeout(_timeLeft(deadline))
+    sock.sendall(data)
+
+
+def _nameField(name):
+    encoded = name.encode('utf-8')
+    return bytes([len(encoded)]) + encoded
+
+
+def _tag(key, role, context, data = b''):
+    mac = hmac.new(key, role + context, hashlib.sha256)
+    mac.update(data)
+    return mac.digest()
+
+
+def _verify(received, expected):
+    if not hmac.compare_digest(received, expected):
+        raise ValueError('IPC peer authentication failed')
+
+
+class SocketBridge:
+    #Initialization ----------------------------------------------------------------------------------
+    # One FIFO sender per peer. Each message gets fresh client and server challenges.
+    def __init__(self, settings, receive, failed, log):
+        self.settings = settings
+        self.receive = receive
+        self.failed = failed
+        self.log = log
+        self.stopped = threading.Event()
+        self.lock = threading.Lock()
+        self.sockets = set()
+        self.incoming = set()
+        self.outboxes = {name: queue.Queue(_QUEUE_LIMIT) for name in settings.peers}
+        self.workers = []
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            if hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+                self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            else:
+                self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.listener.bind(settings.endpoint)
+            self.listener.listen(_MAX_INCOMING)
+            self.listener.settimeout(0.25)
+            for peer in self.outboxes:
+                self._start(self._sendLoop, (peer,))
+            self._start(self._acceptLoop, ())
+        except BaseException:
+            self.close()
+            raise
+
+    def _start(self, target, args):
+        worker = threading.Thread(target = target,
+                                  args   = args,
+                                  name   = f'IPC-{self.settings.programID}-{target.__name__}')
+        worker.start()
+        self.workers.append(worker)
+
+    #Process -----------------------------------------------------------------------------------------
+    @contextmanager
+    def _tracked(self, sock):
+        try:
+            with self.lock:
+                if self.stopped.is_set():
+                    raise ConnectionAbortedError('IPC bridge closed')
+                self.sockets.add(sock)
+            yield sock
+        finally:
+            with self.lock:
+                self.sockets.discard(sock)
+            sock.close()
+
+    def _sendLoop(self, peer):
+        outbox = self.outboxes[peer]
+        while not self.stopped.is_set():
+            try:
+                payload, deadline, failureInfo = outbox.get(timeout = 0.25)
+            except queue.Empty:
+                continue
+            try:
+                self._sendToPeer(peer, payload, deadline)
+            except Exception as error:
+                self.failed(*failureInfo, error)
+
+    def _sendToPeer(self, peer, payload, deadline):
+        cfg = self.settings
+        connectDeadline = min(deadline, time.monotonic() + cfg.connectTimeout_s)
+        while not self.stopped.is_set():
+            with self._tracked(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as sock:
+                sock.settimeout(_timeLeft(connectDeadline))
+                try:
+                    sock.connect(cfg.peers[peer])
+                except OSError:
+                    wait = min(cfg.reconnectInterval_s, _timeLeft(connectDeadline))
+                    self.stopped.wait(wait)
+                    continue
+                # Once connected, a failure may mean the recipient already accepted the command.
+                # Only connection establishment is retried.
+                client = _nameField(cfg.programID)
+                server = _nameField(peer)
+                clientNonce = os.urandom(_NONCE_BYTES)
+                _write(sock, _PROTOCOL + client + clientNonce, deadline)
+                serverNonce = _read(sock, _NONCE_BYTES, deadline)
+                context = _PROTOCOL + client + server + clientNonce + serverNonce
+                _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'server', context))
+                length = _FRAME_LENGTH.pack(len(payload))
+                _write(sock, _tag(cfg.authKey, b'client', context + length) + length, deadline)
+                _write(sock, payload, deadline)
+                _write(sock, _tag(cfg.authKey, b'message', context + length, payload), deadline)
+                _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'accepted', context))
+                return
+        raise ConnectionAbortedError('IPC bridge closed')
+
+    def _acceptLoop(self):
+        while not self.stopped.is_set():
+            try:
+                sock, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError as error:
+                if not self.stopped.is_set():
+                    self.log(f'IPC listener error: {error}')
+                return
+            with self.lock:
+                if self.stopped.is_set() or len(self.incoming) >= _MAX_INCOMING:
+                    sock.close()
+                    continue
+                worker = threading.Thread(target = self._readConnection,
+                                          args   = (sock,),
+                                          name   = f'IPC-{self.settings.programID}-reader')
+                self.incoming.add(worker)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self.incoming.discard(worker)
+                    sock.close()
+
+    def _readConnection(self, sock):
+        cfg = self.settings
+        try:
+            with self._tracked(sock):
+                deadline = time.monotonic() + cfg.connectTimeout_s
+                if _read(sock, len(_PROTOCOL), deadline) != _PROTOCOL:
+                    raise ValueError('Invalid IPC protocol')
+                size = _read(sock, 1, deadline)[0]
+                peer = _read(sock, size, deadline).decode('utf-8')
+                if peer not in cfg.peers:
+                    raise ValueError('Unknown IPC peer')
+                clientNonce = _read(sock, _NONCE_BYTES, deadline)
+                serverNonce = os.urandom(_NONCE_BYTES)
+                context = _PROTOCOL + _nameField(peer) + _nameField(cfg.programID) + clientNonce + serverNonce
+                _write(sock, serverNonce + _tag(cfg.authKey, b'server', context), deadline)
+                clientTag = _read(sock, _DIGEST_BYTES, deadline)
+                length = _read(sock, _FRAME_LENGTH.size, deadline)
+                _verify(clientTag, _tag(cfg.authKey, b'client', context + length))
+                size, = _FRAME_LENGTH.unpack(length)
+                if not 0 < size <= cfg.maxMessageBytes:
+                    raise ValueError('Invalid IPC message size')
+                deadline = time.monotonic() + cfg.requestTimeout_s
+                payload = _read(sock, size, deadline)
+                _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'message', context + length, payload))
+                self.receive(peer, payload)
+                _write(sock, _tag(cfg.authKey, b'accepted', context), deadline)
+        except Exception as error:
+            if not self.stopped.is_set():
+                self.log(f'IPC connection rejected: {error}')
+        finally:
+            with self.lock:
+                self.incoming.discard(threading.current_thread())
+
+    #Interfaces --------------------------------------------------------------------------------------
+    def send(self, peer, payload, deadline, failureInfo):
+        with self.lock:
+            if self.stopped.is_set():
+                raise ConnectionError('IPC bridge closed')
+            self.outboxes[peer].put_nowait((payload, deadline, failureInfo))
+
+    def close(self):
+        with self.lock:
+            self.stopped.set()
+            sockets = tuple(self.sockets)
+        self.listener.close()
+        for sock in sockets:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for worker in self.workers:
+            if worker is not threading.current_thread():
+                worker.join()
+        with self.lock:
+            readers = tuple(self.incoming)
+        for worker in readers:
+            if worker is not threading.current_thread():
+                worker.join()
+        for outbox in self.outboxes.values():
+            while True:
+                try:
+                    _, _, failureInfo = outbox.get_nowait()
+                except queue.Empty:
+                    break
+                self.failed(*failureInfo, ConnectionAbortedError('IPC bridge closed before delivery'))
