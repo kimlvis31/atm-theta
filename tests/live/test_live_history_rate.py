@@ -32,6 +32,383 @@ def covered_seconds(ranges, lower, upper):
 
 
 class LiveHistoryRate(unittest.TestCase):
+    def test_full_gap_archive_diagnostic(self):
+        """Exhaustive, resumable local-gap versus same-day archive comparison."""
+        if os.environ.get('ATM_DIAG_FULL_GAPS') != '1':
+            self.skipTest('명시 실행 필요: ATM_DIAG_FULL_GAPS=1')
+        target = os.environ.get('ATM_FULL_TARGET')
+        self.assertIn(target, TARGETS, 'ATM_FULL_TARGET=depth/aggtrade/metric/kline 필수')
+        try:
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+        except (KeyError, ValueError):
+            self.fail('ATM_COLLECTION_PORT 정수 필수')
+        self.assertTrue(1 <= port <= 65535)
+        import csv
+        import hashlib
+        import io
+        import math
+        import zipfile
+        import psycopg2
+        import requests
+
+        numeric_columns = {
+            'kline': ('p_open', 'p_high', 'p_low', 'p_close', 'ntrades', 'v', 'q', 'v_tb', 'q_tb'),
+            'depth': tuple(f'bids{i}' for i in range(6)) + tuple(f'asks{i}' for i in range(6)),
+            'aggtrade': ('quantity_buy', 'quantity_sell', 'ntrades_buy', 'ntrades_sell', 'notional_buy', 'notional_sell'),
+            'metric': ('open_interest', 'open_interest_value', 'long_short_ratio'),
+        }
+        index = TARGETS.index(target)
+        table = PLURALS[index]
+        source = ('ktype', 'dtype', 'attype', 'mtype')[index]
+        cutoff = int(datetime(2026, 12, 12, 9, 26, tzinfo=timezone.utc).timestamp())
+        width = 300 if target == 'metric' else 60
+
+        def utc(tick):
+            return datetime.fromtimestamp(tick, timezone.utc).isoformat()
+
+        def ranges(ticks):
+            result = []
+            for tick in sorted(ticks):
+                if result and result[-1][1] + 60 == tick:
+                    result[-1][1] = tick
+                else:
+                    result.append([tick, tick])
+            return ', '.join(f'[{utc(a)}, {utc(b + 59)}]' for a, b in result) or '-'
+
+        def date_option(name):
+            value = os.environ.get(name)
+            return (int(datetime.strptime(value, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
+                    if value else None)
+
+        conn = None
+        empty = set()
+        stream_null = set()
+        try:
+            config = json.loads((Path(__file__).resolve().parents[2]
+                                 / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            conn = psycopg2.connect(
+                host='127.0.0.1', port=port, dbname=config['pg_dbName'],
+                user=config['pg_user'], password=config['pg_password'], connect_timeout=5,
+                options='-c default_transaction_read_only=on -c statement_timeout=10000')
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute(f'SELECT {target}_firstopents FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                descriptor = cur.fetchone()
+                self.assertTrue(descriptor is not None and descriptor[0] is not None,
+                                '최초 과거 시각 descriptor가 없어 전수 조회 범위를 확정할 수 없습니다.')
+                lower = int(descriptor[0]) // 86400 * 86400
+                requested_from, requested_until = date_option('ATM_FULL_FROM'), date_option('ATM_FULL_UNTIL')
+                if requested_from is not None:
+                    lower = max(lower, requested_from)
+                upper = min(cutoff, requested_until if requested_until is not None else cutoff)
+                self.assertLess(lower, upper, 'FROM은 포함, UNTIL은 제외 UTC날짜이며 조회 범위가 비었습니다.')
+                print(f'전수 gap 진단 {target} BTCUSDT [{utc(lower)}, {utc(upper)}) '
+                      'source=1 전체 및 source=3 수치열NULL; 30일 독립 읽기 스냅샷, 쿼리당10초. '
+                      '고정 cutoff=2026-12-12T09:26:00Z 미만.', flush=True)
+                null_predicate = ' OR '.join(f'{name} IS NULL' for name in numeric_columns[target])
+                while lower < upper:
+                    end = min(lower + 30 * 86400, upper)
+                    cur.execute(f'SELECT t_open, {source} FROM {table} WHERE symbol=%s '
+                                'AND time >= %s AND time < %s '
+                                f'AND ({source}=1 OR ({source}=3 AND ({null_predicate}))) ORDER BY time',
+                                ('BTCUSDT', datetime.fromtimestamp(lower, timezone.utc),
+                                 datetime.fromtimestamp(end, timezone.utc)))
+                    for tick, provenance in cur.fetchall():
+                        self.assertTrue(tick is not None and tick % 60 == 0 and lower <= tick < end,
+                                        '분 경계/t_open과 DB time 범위 불일치')
+                        (empty if provenance == 1 else stream_null).add(tick)
+                    print(f'로컬30일 완료 [{utc(lower)}, {utc(end)}) '
+                          f'누적EMPTY={len(empty)}분 streamNULL={len(stream_null)}분', flush=True)
+                    lower = end
+            conn.close()
+            conn = None
+        except self.failureException:
+            raise
+        except Exception as exc:
+            self.fail(f'전수 로컬 조회 실패 ({type(exc).__name__}); 비밀정보 출력 생략')
+        finally:
+            if conn is not None:
+                conn.close()
+
+        by_day = {}
+        for tick in sorted(empty):
+            by_day.setdefault(tick // 86400 * 86400, []).append(tick)
+        stream_days = {}
+        for tick in sorted(stream_null):
+            stream_days.setdefault(tick // 86400 * 86400, []).append(tick)
+        print(f'로컬 확정 {target}: EMPTY={len(empty)}분/{len(by_day)}일 '
+              f'streamNULL={len(stream_null)}분/{len(stream_days)}일', flush=True)
+        for day, ticks in stream_days.items():
+            print(f'streamNULL 로컬분포 {utc(day)} {len(ticks)}분 {ranges(ticks)}', flush=True)
+        if target == 'kline':
+            print(f'kline 로컬전용 EMPTY={len(empty)}분 {ranges(empty)}; '
+                  f'이번원본검증=0분/이번원본미검증={len(empty)}분; '
+                  '기존 REST 검증 대상이며 이 실행은 외부 요청을 하지 않습니다.', flush=True)
+            return
+        if not empty and not (target == 'metric' and stream_null):
+            print('EMPTY=0분; archive 요청 없음, 검증=0/미검증=0분', flush=True)
+            return
+
+        class PublicStop(Exception):
+            pass
+
+        # Status is committed only after full-file SHA256/ZIP/CSV validation.
+        verified = set()
+        same_present = set()
+        same_valid = set()
+        same_invalid = set()
+        cross_present = set()
+        cross_valid = set()
+        rest_verified = set()
+        rest_both_valid = set()
+        current_day = None
+        reason = None
+        archive_type = {'depth': 'bookDepth', 'aggtrade': 'aggTrades', 'metric': 'metrics'}[target]
+        compressed_limit = 160_000_000 if target == 'aggtrade' else 8_000_000
+        csv_limit = 1_500_000_000 if target == 'aggtrade' else 64_000_000
+        all_buckets = {tick // width * width for tick in empty}
+        ticks_by_bucket = {}
+        for tick in empty:
+            ticks_by_bucket.setdefault(tick // width * width, []).append(tick)
+        last_start = None
+        previous_log_day = None
+
+        def report_evidence(ticks, evidence, label):
+            groups = {}
+            for tick in ticks:
+                record = evidence.get(tick // width * width)
+                # [rows, valid rows, invalid field names, first-row-valid]
+                key = ('없음', 0, 0, '-', False) if record is None else (
+                    '존재', record[0], record[1], ','.join(sorted(record[2])) or '-', record[3])
+                groups.setdefault(key, []).append(tick)
+            for (presence, rows, valid_rows, bad, first_valid), group in groups.items():
+                print(f'  {label} {len(group)}분 {ranges(group)} timestamp={presence} '
+                      f'원본행수/버킷={rows} 유효수치행수/버킷={valid_rows} '
+                      f'비유효필드={bad} 첫행수치유효={first_valid}', flush=True)
+
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+                def download(url, limit, params=None):
+                    nonlocal last_start
+                    if last_start is not None:
+                        time.sleep(max(0, last_start + 1.05 - time.monotonic()))
+                    last_start = time.monotonic()
+                    print(f'공개GET 시작 {url} params={params}', flush=True)
+                    buffer = io.BytesIO()
+                    hasher = hashlib.sha256()
+                    try:
+                        with session.get(url, params=params, stream=True, timeout=(5, 30), allow_redirects=False) as response:
+                            print(f'공개GET HTTP={response.status_code} {url}', flush=True)
+                            if response.status_code != 200:
+                                raise PublicStop(f'HTTP={response.status_code}; 재시도/추가요청 중단')
+                            if int(response.headers.get('Content-Length', 0)) > limit:
+                                raise PublicStop(f'압축/응답 크기 상한 {limit}bytes 초과')
+                            count = 0
+                            for chunk in response.iter_content(65536):
+                                count += len(chunk)
+                                if count > limit:
+                                    raise PublicStop(f'수신 크기 상한 {limit}bytes 초과')
+                                hasher.update(chunk)
+                                buffer.write(chunk)
+                    except Exception:
+                        buffer.close()
+                        raise
+                    buffer.seek(0)
+                    return buffer, hasher.hexdigest()
+
+                if target == 'metric' and stream_null:
+                    # Separate current public REST evidence from historical ZIPs.
+                    now = int(time.time())
+                    eligible = {tick for tick in stream_null if now - 30 * 86400 <= tick // 300 * 300 <= now}
+                    ineligible = stream_null - eligible
+                    if ineligible:
+                        print(f'in-stream NULL REST30일범위밖/미래={len(ineligible)}분 '
+                              f'{ranges(ineligible)}; 현재 REST 대조 미실시', flush=True)
+                    buckets = sorted({tick // 300 * 300 for tick in eligible})
+                    batches = []
+                    for bucket in buckets:
+                        if not batches or bucket - batches[-1][0] >= 500 * 300:
+                            batches.append([bucket, bucket])
+                        else:
+                            batches[-1][1] = bucket
+                    for first, last in batches:
+                        responses = []
+                        for endpoint, keys in (
+                                ('openInterestHist', ('sumOpenInterest', 'sumOpenInterestValue')),
+                                ('globalLongShortAccountRatio', ('longShortRatio',))):
+                            raw, _ = download(
+                                'https://fapi.binance.com/futures/data/' + endpoint, 1_000_000,
+                                {'symbol': 'BTCUSDT', 'period': '5m', 'startTime': first * 1000,
+                                 'endTime': (last + 299) * 1000, 'limit': 500})
+                            with raw:
+                                payload = json.loads(raw.read())
+                            if not isinstance(payload, list):
+                                raise PublicStop('in-stream NULL REST 응답 목록 형식 오류')
+                            by_bucket = {}
+                            for row in payload:
+                                if not isinstance(row, dict) or row.get('symbol') != 'BTCUSDT':
+                                    raise PublicStop('in-stream NULL REST 행 형식/심볼 오류')
+                                stamp = int(row['timestamp']) // 1000
+                                valid = True
+                                for key in keys:
+                                    try:
+                                        number = float(row[key])
+                                        valid = valid and math.isfinite(number) and number >= 0
+                                    except (KeyError, TypeError, ValueError):
+                                        valid = False
+                                by_bucket[stamp] = valid
+                            responses.append(by_bucket)
+                        grouped = {}
+                        for tick in eligible:
+                            bucket = tick // 300 * 300
+                            if not first <= bucket <= last:
+                                continue
+                            oi, ls = responses
+                            status = (bucket in oi, oi.get(bucket, False), bucket in ls, ls.get(bucket, False))
+                            grouped.setdefault(status, []).append(tick)
+                            rest_verified.add(tick)
+                            if status == (True, True, True, True):
+                                rest_both_valid.add(tick)
+                        for (oi_exists, oi_valid, ls_exists, ls_valid), ticks in grouped.items():
+                            print(f'in-stream NULL 현재REST {len(ticks)}분 {ranges(ticks)} '
+                                  f'openInterest존재={oi_exists} 수치유효={oi_valid} '
+                                  f'longShort존재={ls_exists} 수치유효={ls_valid}; '
+                                  '5분원본 기준이며 원래 수신 당시 응답은 증명하지 않습니다.', flush=True)
+
+                for day, ticks in by_day.items():
+                    current_day = day
+                    date = datetime.fromtimestamp(day, timezone.utc).strftime('%Y-%m-%d')
+                    url = ('https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/'
+                           f'data/futures/um/daily/{archive_type}/BTCUSDT/BTCUSDT-{archive_type}-{date}.zip')
+                    checksum, _ = download(url + '.CHECKSUM', 4096)
+                    with checksum:
+                        expected = checksum.read().decode('ascii').split()[0].lower()
+                    if len(expected) != 64 or any(c not in '0123456789abcdef' for c in expected):
+                        raise PublicStop('CHECKSUM 형식 오류')
+                    payload, actual = download(url, compressed_limit)
+                    evidence = {}
+                    raw_rows = 0
+                    first_stamp = last_stamp = None
+                    with payload:
+                        if actual != expected:
+                            raise PublicStop('SHA256 불일치')
+                        with zipfile.ZipFile(payload) as archive:
+                            members = archive.infolist()
+                            if (len(members) != 1 or not members[0].filename.endswith('.csv')
+                                    or members[0].file_size > csv_limit or members[0].flag_bits & 1
+                                    or members[0].compress_type not in (zipfile.ZIP_DEFLATED, zipfile.ZIP_STORED)):
+                                raise PublicStop(f'ZIP 형식/해제 크기 상한 {csv_limit}bytes 위반')
+                            with archive.open(members[0]) as binary, io.TextIOWrapper(binary, encoding='utf-8-sig') as stream:
+                                for row in csv.reader(stream):
+                                    raw_rows += 1
+                                    try:
+                                        stamp = (int(row[5]) // 1000 if target == 'aggtrade' else
+                                                 int(datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S')
+                                                     .replace(tzinfo=timezone.utc).timestamp()))
+                                    except (ValueError, IndexError):
+                                        header = {'depth': 'timestamp', 'metric': 'create_time',
+                                                  'aggtrade': 'agg_trade_id'}[target]
+                                        if raw_rows == 1 and row and row[0].strip().lower() == header:
+                                            continue
+                                        raise PublicStop(f'CSV timestamp 형식 오류, 행={raw_rows}')
+                                    first_stamp = stamp if first_stamp is None else min(first_stamp, stamp)
+                                    last_stamp = stamp if last_stamp is None else max(last_stamp, stamp)
+                                    bucket = stamp // width * width
+                                    if bucket not in all_buckets:
+                                        continue
+                                    fields = ({1: 'percentage', 2: 'depth', 3: 'notional'} if target == 'depth' else
+                                              {2: 'open_interest', 3: 'open_interest_value', 6: 'long_short_ratio'}
+                                              if target == 'metric' else
+                                              {1: 'price', 2: 'quantity', 3: 'first_trade_id', 4: 'last_trade_id'})
+                                    bad = set()
+                                    values = {}
+                                    for column, name in fields.items():
+                                        try:
+                                            value = float(row[column])
+                                            if not math.isfinite(value):
+                                                raise ValueError()
+                                            if name != 'percentage' and value < 0:
+                                                raise ValueError()
+                                            values[name] = value
+                                        except (ValueError, IndexError):
+                                            bad.add(name)
+                                    if target == 'aggtrade':
+                                        if (len(row) < 7 or row[6].strip().lower() not in ('true', 'false', '1', '0', 't', 'f')):
+                                            bad.add('is_buyer_maker')
+                                        if (not bad and (values['first_trade_id'] > values['last_trade_id']
+                                                         or values['first_trade_id'] % 1 or values['last_trade_id'] % 1)):
+                                            bad.add('trade_id_range')
+                                    record = evidence.setdefault(bucket, [0, 0, set(), not bad])
+                                    record[0] += 1
+                                    record[1] += not bad
+                                    record[2].update(bad)
+                    # EOF validates ZIP CRC; only now commit all evidence for this date.
+                    verified.update(ticks)
+                    for tick in ticks:
+                        record = evidence.get(tick // width * width)
+                        if record:
+                            same_present.add(tick)
+                            valid = record[3] if target == 'metric' else record[1] == record[0]
+                            (same_valid if valid else same_invalid).add(tick)
+                    cross_ticks = []
+                    for bucket, record in evidence.items():
+                        for tick in ticks_by_bucket[bucket]:
+                            if tick // 86400 * 86400 != day:
+                                cross_ticks.append(tick)
+                                cross_present.add(tick)
+                                if (record[3] if target == 'metric' else record[1] == record[0]):
+                                    cross_valid.add(tick)
+                    print(f'원본날짜={date} SHA256일치 ZIP/CSV완독 '
+                          f'원본UTC최소={utc(first_stamp) if first_stamp is not None else None} '
+                          f'최대={utc(last_stamp) if last_stamp is not None else None} '
+                          f'CSV행수(헤더포함)={raw_rows} 대상={len(ticks)}분', flush=True)
+                    report_evidence(ticks, evidence, '동일날짜파일')
+                    if cross_ticks:
+                        report_evidence(cross_ticks, evidence, f'다른날짜대상/파일={date}')
+                    if previous_log_day is None or day - previous_log_day >= 30 * 86400:
+                        print(f'원본진행 {date} 누적검증={len(verified)}분 '
+                              f'미검증={len(empty - verified)}분', flush=True)
+                        previous_log_day = day
+        except PublicStop as exc:
+            reason = str(exc)
+        except Exception as exc:
+            reason = f'{type(exc).__name__}; 상세 연결정보 생략, 추가 요청 중단'
+        finally:
+            unverified = empty - verified
+            absent = verified - same_present
+            print(f'전수최종 {target}: 로컬EMPTY={len(empty)}분 '
+                  f'검증={len(verified)}분 미검증={len(unverified)}분 '
+                  f'동일일파일timestamp존재={len(same_present)}분 '
+                  f'존재수치유효={len(same_valid)}분 존재수치비유효={len(same_invalid)}분 '
+                  f'동일일파일timestamp부재={len(absent)}분 '
+                  f'다른실제조회파일존재={len(cross_present)}분 '
+                  f'그중수치유효={len(cross_valid)}분 '
+                  f'동일일부재지만다른조회파일존재={len(absent & cross_present)}분 '
+                  f'streamNULL={len(stream_null)}분 '
+                  f'in-streamNULL현재REST검증={len(rest_verified)}분 '
+                  f'양쪽원본수치유효={len(rest_both_valid)}분 '
+                  f'in-streamNULL REST미검증={len(stream_null - rest_verified)}분', flush=True)
+            if target == 'metric' and stream_null - rest_verified:
+                print(f'in-stream NULL REST미검증 정확구간 {ranges(stream_null - rest_verified)}', flush=True)
+            if reason:
+                print(f'중단UTC일={utc(current_day) if current_day is not None else None} 이유={reason}', flush=True)
+            pending_days = {}
+            for tick in sorted(unverified):
+                pending_days.setdefault(tick // 86400 * 86400, []).append(tick)
+            for day, ticks in pending_days.items():
+                print(f'미검증UTC일={utc(day)} {len(ticks)}분 {ranges(ticks)}', flush=True)
+            print('같은 UTC일 운영 경로만 요청했습니다. 추가 날짜 탐색은 하지 않았고, '
+                  '이미 검증한 파일의 다른 날짜 timestamp는 별도 집계했습니다. '
+                  '수치유효=필수열 finite/nonnegative(percentage 부호 허용), '
+                  'metric은 운영과 동일한 5분버킷 첫행 유지 기준입니다. '
+                  '현재 공개 원본 대조이며 과거 요청 당시 응답 또는 재시작 인과를 증명하지 않습니다.', flush=True)
+        if reason:
+            self.fail(f'전수 원본 진단 중단; 위 미검증 날짜/분수를 확인하십시오. {reason}')
+
     def test_gap_archive_diagnostic(self):
         """Bounded sample diagnosis; explicitly opt in to one public target."""
         if os.environ.get('ATM_DIAG_GAPS') != '1':

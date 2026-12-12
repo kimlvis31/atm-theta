@@ -50,6 +50,498 @@ def exact_ranges(ticks):
 
 
 class LiveCollectionSnapshot(unittest.TestCase):
+    def test_optional_archive_count_diagnostic(self):
+        if os.environ.get('ATM_DIAG_ARCHIVE_COUNT') != '1':
+            return
+        import csv
+        import hashlib
+        import io
+        import zipfile
+        from bisect import bisect_left, bisect_right
+        from decimal import Decimal
+        import requests
+        date = os.environ.get('ATM_COUNT_DATE', '2026-12-06')
+        try:
+            day = datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+            if not 1 <= port <= 65535:
+                raise ValueError()
+            config = json.loads((Path(__file__).resolve().parents[2] /
+                                 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            import psycopg2
+            conn = psycopg2.connect(host='127.0.0.1', port=port,
+                                    dbname=config['pg_dbName'], user=config['pg_user'],
+                                    password=config['pg_password'], connect_timeout=5,
+                                    options='-c default_transaction_read_only=on -c statement_timeout=10000')
+        except Exception as exc:
+            raise self.failureException(f'아카이브 진단 날짜/로컬설정 실패 ({type(exc).__name__})') from None
+        try:
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute('SELECT k.t_open, k.ntrades, k.v, '
+                            'a.ntrades_buy+a.ntrades_sell, a.quantity_buy+a.quantity_sell '
+                            'FROM klines k JOIN aggtrades a ON a.symbol=k.symbol AND a.time=k.time '
+                            'WHERE k.symbol=%s AND k.time >= %s AND k.time < %s '
+                            'AND a.time >= %s AND a.time < %s AND k.ktype=0 AND a.attype=0 ORDER BY k.time',
+                            ('BTCUSDT', day, datetime.fromtimestamp(day.timestamp() + 86400, timezone.utc),
+                             day, datetime.fromtimestamp(day.timestamp() + 86400, timezone.utc)))
+                common = cur.fetchall()
+        except Exception as exc:
+            raise self.failureException(f'아카이브 진단 DB조회 실패 ({type(exc).__name__})') from None
+        finally:
+            conn.close()
+        samples = [row for row in common if all(v is not None for v in row)
+                   and row[1] - row[3] == -1
+                   and math.isclose(row[2], row[4], rel_tol=0, abs_tol=1e-8)]
+        print(f'\n일별 count 진단 {date}: source0 공통={len(common)}/1440 '
+              f'Kline-agg=-1/거래량동일(절대오차1e-8)={len(samples)}분 '
+              f'전체해당분=[{exact_ranges(row[0] for row in samples)}]', flush=True)
+        if not samples:
+            print('대상 없음: 공개 다운로드하지 않습니다.', flush=True)
+            return
+        samples = samples[:20]
+        targets = {row[0]: row for row in samples}
+        raw, aggregate = {}, []
+        last_finished = None
+        session = requests.Session()
+        session.trust_env = False
+        session.auth = None
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+        def download(url, cap):
+            nonlocal last_finished
+            if last_finished is not None:
+                time.sleep(max(0, 1.1 - (time.monotonic() - last_finished)))
+            output = io.BytesIO()
+            try:
+                with session.get(url, timeout=(5, 30), allow_redirects=False, stream=True) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise self.failureException(f'아카이브 HTTP={response.status_code}; 전체 중단')
+                    for chunk in response.iter_content(1024 * 1024):
+                        if output.tell() + len(chunk) > cap:
+                            raise self.failureException('아카이브 다운로드 크기 제한 초과; 전체 중단')
+                        output.write(chunk)
+            finally:
+                last_finished = time.monotonic()
+            output.seek(0)
+            return output
+
+        def relevant(timestamp):
+            minute = timestamp // 60000 * 60
+            return (minute in targets or (timestamp % 60000 >= 59000 and minute + 60 in targets)
+                    or (timestamp % 60000 < 1000 and minute - 60 in targets))
+
+        try:
+            for kind in ('trades', 'aggTrades'):
+                name = f'BTCUSDT-{kind}-{date}.zip'
+                url = f'https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/daily/{kind}/BTCUSDT/{name}'
+                checksum = download(url + '.CHECKSUM', 4096).getvalue().decode('ascii').split()[0]
+                if len(checksum) != 64 or any(c not in '0123456789abcdefABCDEF' for c in checksum):
+                    raise self.failureException('CHECKSUM 형식 오류; 전체 중단')
+                data = download(url, 200 * 1024 * 1024)
+                if hashlib.sha256(data.getbuffer()).hexdigest().lower() != checksum.lower():
+                    raise self.failureException('ZIP SHA256 불일치; 전체 중단')
+                with zipfile.ZipFile(data) as archive:
+                    entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+                    if (len(entries) != 1 or not entries[0].filename.lower().endswith('.csv')
+                            or entries[0].file_size > 1536 * 1024 * 1024):
+                        raise self.failureException('ZIP CSV/해제1.5GB 제한 위반; 전체 중단')
+                    with archive.open(entries[0]) as stream:
+                        for row in csv.reader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline='')):
+                            if not row or not row[0].isdigit():
+                                continue  # Archive header.
+                            timestamp = int(row[4] if kind == 'trades' else row[5])
+                            if relevant(timestamp):
+                                if kind == 'trades':
+                                    raw[int(row[0])] = (Decimal(row[2]), timestamp)
+                                else:
+                                    aggregate.append((int(row[0]), Decimal(row[2]), int(row[3]), int(row[4]), timestamp))
+                print(f'{kind}: SHA256검증 완료, 압축bytes={data.getbuffer().nbytes}, '
+                      f'CSVbytes={entries[0].file_size}', flush=True)
+                data.close()
+        except self.failureException:
+            raise
+        except Exception as exc:
+            raise self.failureException(f'아카이브 진단 실패 ({type(exc).__name__}); 상세정보 생략') from None
+        finally:
+            session.close()
+        ids = sorted(raw)
+        classifications = Counter()
+        examples = []
+        for tick, dbrow in targets.items():
+            minute_ids = [key for key in ids if tick * 1000 <= raw[key][1] < (tick + 60) * 1000]
+            context_ids = [key for key in ids if tick * 1000 - 1000 <= raw[key][1] < (tick + 60) * 1000 + 1000]
+            minute_agg = [row for row in aggregate if tick * 1000 <= row[4] < (tick + 60) * 1000]
+            missing, crossing, quantities = [], [], []
+            for aid, qty, first_id, last_id, timestamp in minute_agg:
+                members = context_ids[bisect_left(context_ids, first_id):bisect_right(context_ids, last_id)]
+                covered = bool(context_ids and context_ids[0] <= first_id <= last_id <= context_ids[-1])
+                if covered:
+                    cursor = first_id
+                    gaps = []
+                    for key in members:
+                        if cursor < key:
+                            gaps.append((cursor, key - 1))
+                        cursor = key + 1
+                    if cursor <= last_id:
+                        gaps.append((cursor, last_id))
+                    if gaps:
+                        missing.append((aid, first_id, last_id, gaps, timestamp))
+                    total = sum((raw[key][0] for key in members), Decimal(0))
+                    if total != qty:
+                        quantities.append((aid, str(qty - total)))
+                times = [raw[key][1] for key in members]
+                if times and (min(times) < tick * 1000 or max(times) >= (tick + 60) * 1000):
+                    crossing.append((aid, first_id, last_id, timestamp, min(times), max(times)))
+            raw_qty = sum((raw[key][0] for key in minute_ids), Decimal(0))
+            agg_qty = sum((row[1] for row in minute_agg), Decimal(0))
+            agg_count = sum(row[3] - row[2] + 1 for row in minute_agg)
+            labels = []
+            if missing:
+                labels.append('agg범위내rawID누락')
+            if crossing:
+                labels.append('분경계걸침')
+            if quantities:
+                labels.append('agg수량불일치')
+            if len(minute_ids) != dbrow[1]:
+                labels.append('candle/raw수불일치')
+            if agg_count != dbrow[3]:
+                labels.append('DB/archiveagg수불일치')
+            classifications.update(labels or ['위증거로미설명'])
+            if len(examples) < 3:
+                examples.append((tick, len(minute_ids), dbrow[1], agg_count, str(raw_qty), str(agg_qty),
+                                 missing, crossing, quantities, labels))
+        print(f'집중표본={len(targets)}분 (선별순 첫20분) 원인별증거분수={dict(classifications)}', flush=True)
+        for example in examples:
+            print(f'  예시 UTC={utc(example[0])} '
+                  f'(raw수,candle수,aggspan합,rawq,aggq,누락(a,f,l,ID범위,T),경계,수량차이,분류)={example[1:]}', flush=True)
+        print('한계: 이 날짜의 공개 아카이브 증거이며 기존17시3분의 직접 증거는 아닙니다. '
+              '누락은 선택 분±1초 raw문맥이 범위 양끝을 덮을 때만 계산하며 분류는 복수 집계됩니다.', flush=True)
+
+    def test_optional_raw_trade_diagnostic(self):
+        """Overlapping recent public trades in memory; no account/historical API."""
+        if os.environ.get('ATM_DIAG_RAW_RECHECK') == '1':
+            import requests
+            start = int(datetime(2026, 12, 12, 12, 18, tzinfo=timezone.utc).timestamp())
+            end = int(datetime(2026, 12, 12, 12, 34, tzinfo=timezone.utc).timestamp())
+            try:
+                with requests.Session() as session:
+                    session.trust_env = False
+                    session.auth = None
+                    session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                    with session.get('https://fapi.binance.com/fapi/v1/klines',
+                                     params={'symbol': 'BTCUSDT', 'interval': '1m',
+                                             'startTime': start * 1000, 'endTime': end * 1000 - 1,
+                                             'limit': 100}, timeout=(5, 10), allow_redirects=False) as response:
+                        if not 200 <= response.status_code < 300:
+                            raise self.failureException(f'봉 사후확인 HTTP={response.status_code}; 중단')
+                        rows = response.json()
+                        if not isinstance(rows, list):
+                            raise self.failureException('봉 사후확인 응답 형식 오류')
+                        for row in rows:
+                            tick = int(row[0]) // 1000
+                            if start <= tick < end:
+                                print(f'{utc(tick)} n={row[8]} v={row[5]}', flush=True)
+            except self.failureException:
+                raise
+            except Exception as exc:
+                raise self.failureException(f'봉 사후확인 실패 ({type(exc).__name__}); 상세정보 생략') from None
+            return
+        if os.environ.get('ATM_DIAG_RAW') != '1':
+            return
+        import requests
+        from decimal import Decimal
+        from bisect import bisect_left, bisect_right
+        started = time.monotonic()
+        deadline = started + 900
+        budget, mismatches, complete = 130, 0, 0
+        last_finished = None
+        segment, previous, examined = {}, set(), set()
+        overlap_counts, disjoint_pages = [], 0
+        failure = None
+        session = requests.Session()
+        session.trust_env = False
+        session.auth = None
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+        def get(endpoint, params):
+            nonlocal budget, last_finished
+            if budget <= 0 or time.monotonic() >= deadline:
+                return None
+            if last_finished is not None:
+                time.sleep(max(0, 1.1 - (time.monotonic() - last_finished)))
+            if time.monotonic() >= deadline:
+                return None
+            budget -= 1
+            try:
+                with session.get('https://fapi.binance.com/fapi/v1/' + endpoint,
+                                 params={'symbol': 'BTCUSDT', **params},
+                                 timeout=(5, 10), allow_redirects=False) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise self.failureException(f'HTTP={response.status_code}; 전체 요청 중단')
+                    result = response.json()
+                    if not isinstance(result, list):
+                        raise self.failureException('응답 형식 오류; 전체 요청 중단')
+                    return result
+            finally:
+                last_finished = time.monotonic()
+
+        def aggregate_evidence(tick, raw):
+            begin, end = tick * 1000, (tick + 60) * 1000
+            aggregate = {}
+            params = {'startTime': begin - 1000, 'endTime': end + 999, 'limit': 1000}
+            seen_after = False
+            calls = 0
+            for _ in range(6):
+                page = get('aggTrades', params)
+                if page is None:
+                    break
+                calls += 1
+                if not page:
+                    break
+                aggregate.update((int(row['a']), row) for row in page)
+                if any(int(row['T']) >= end for row in page):
+                    seen_after = True
+                    break
+                if len(page) < 1000:
+                    break
+                next_id = max(int(row['a']) for row in page) + 1
+                if 'fromId' in params and next_id <= params['fromId']:
+                    raise self.failureException('aggTrade 페이지 ID 진행 없음; 전체 요청 중단')
+                params = {'fromId': next_id, 'limit': 1000}
+            ordered = [aggregate[key] for key in sorted(aggregate)]
+            selected = [row for row in ordered if begin <= int(row['T']) < end]
+            context = [row for row in ordered if begin - 1000 <= int(row['T']) <= end + 999]
+            before = any(int(row['T']) < begin for row in context)
+            id_gaps = [(int(a['a']), int(b['a'])) for a, b in zip(ordered, ordered[1:])
+                       if int(b['a']) != int(a['a']) + 1]
+            raw_ids = sorted(raw)
+            missing, crossings, volume_differences = [], [], []
+            for row in context:
+                first_id, last_id = int(row['f']), int(row['l'])
+                members = [raw[key] for key in raw_ids[bisect_left(raw_ids, first_id):bisect_right(raw_ids, last_id)]]
+                known = {int(item['id']) for item in members}
+                # A range is fully testable only when raw context brackets both
+                # endpoints. Otherwise a boundary truncation is not an ID hole.
+                covered = bool(raw_ids and raw_ids[0] <= first_id <= last_id <= raw_ids[-1])
+                absent = []
+                if covered:
+                    cursor = first_id
+                    for key in sorted(known):
+                        if cursor < key:
+                            absent.append((cursor, key - 1))
+                        cursor = key + 1
+                    if cursor <= last_id:
+                        absent.append((cursor, last_id))
+                if absent:
+                    missing.append((row['a'], first_id, last_id, absent))
+                times = [int(item['time']) for item in members]
+                if times and (min(times) < begin <= max(times) or min(times) < end <= max(times)):
+                    crossings.append((row['a'], first_id, last_id, row['T'], min(times), max(times)))
+                quantity = sum((Decimal(item['qty']) for item in members), Decimal(0))
+                if covered and quantity != Decimal(row['q']):
+                    volume_differences.append((row['a'], str(Decimal(row['q']) - quantity)))
+            count = sum(int(row['l']) - int(row['f']) + 1 for row in selected)
+            quantity = sum((Decimal(row['q']) for row in selected), Decimal(0))
+            print(f'  agg진단: 요청={calls}/6 rows={len(selected)} Σ(l-f+1)={count} q={quantity} '
+                  f'앞뒤경계={before}/{seen_after} aggID불연속={id_gaps} '
+                  f'ID범위={(selected[0]["f"], selected[-1]["l"]) if selected else None}', flush=True)
+            print(f'  raw로검증된범위내ID누락={missing} '
+                  f'분경계걸침(a,f,l,aggT,raw최소T,raw최대T)={crossings} '
+                  f'온전한agg범위의q차이={volume_differences}', flush=True)
+            print('  한계: raw 문맥이 agg 범위 양끝을 덮지 않으면 범위 내부 누락을 판정하지 않습니다. '
+                  '앞뒤경계/ID연속 미충족 또는 6회 제한에서는 agg 완전취득을 주장하지 않습니다.', flush=True)
+
+        print(f'\nraw 체결 진단 시작 UTC={utc(time.time())}: 최근1000건 약10초 간격, '
+              '최대15분/130요청, 불일치3분이면 종료; 공개·무인증·메모리 전용', flush=True)
+        try:
+            while time.monotonic() < deadline and budget > 0 and mismatches < 3:
+                cycle = time.monotonic()
+                page = get('trades', {'limit': 1000})
+                if page is None:
+                    break
+                if not page:
+                    raise self.failureException('raw trades 빈 응답; 전체 요청 중단')
+                current = {int(row['id']): row for row in page}
+                overlap = previous & current.keys()
+                if previous and not overlap:
+                    disjoint_pages += 1
+                    print(f'raw 페이지 겹침 없음: 이전문맥 폐기, 해당 분 제외; '
+                          f'새ID범위={min(current)}..{max(current)}', flush=True)
+                    segment = {}
+                elif previous:
+                    overlap_counts.append(len(overlap))
+                    changed = [key for key in overlap if segment.get(key) != current[key]]
+                    if changed:
+                        raise self.failureException('동일 raw ID의 응답 내용 변경; 전체 요청 중단')
+                segment.update(current)
+                previous = set(current)
+                first_time = min(int(row['time']) for row in segment.values())
+                last_time = max(int(row['time']) for row in segment.values())
+                # Strictly earlier context and a trade at/after the exclusive end.
+                first_tick = (first_time // 60000 + 1) * 60
+                for tick in range(first_tick, last_time // 60000 * 60, 60):
+                    if tick in examined:
+                        continue
+                    examined.add(tick)
+                    rows = [row for row in segment.values() if tick * 1000 <= int(row['time']) < (tick + 60) * 1000]
+                    if not rows:
+                        continue
+                    complete += 1
+                    ids = sorted(int(row['id']) for row in rows)
+                    quantity = sum((Decimal(row['qty']) for row in rows), Decimal(0))
+                    candles = get('klines', {'interval': '1m', 'startTime': tick * 1000,
+                                             'endTime': (tick + 60) * 1000 - 1, 'limit': 1})
+                    if candles is None:
+                        break
+                    if len(candles) != 1 or int(candles[0][0]) != tick * 1000:
+                        raise self.failureException('대상 candle 부재/경계 불일치; 전체 요청 중단')
+                    candle = candles[0]
+                    difference = (int(candle[8]) != len(ids) or len(ids) != ids[-1] - ids[0] + 1
+                                  or Decimal(candle[5]) != quantity)
+                    print(f'{utc(tick)} raw완전분: candle_n={candle[8]} raw고유ID={len(ids)} '
+                          f'IDspan={ids[-1] - ids[0] + 1} ID범위={ids[0]}..{ids[-1]} '
+                          f'시간범위ms={min(int(r["time"]) for r in rows)}..{max(int(r["time"]) for r in rows)} '
+                          f'raw_q={quantity} candle_q차이={Decimal(candle[5]) - quantity} '
+                          f'불일치={difference}', flush=True)
+                    if difference:
+                        mismatches += 1
+                        aggregate_evidence(tick, segment)
+                    if mismatches >= 3:
+                        break
+                # Keep enough context for the next minute and page-overlap proof.
+                keep_after = (last_time // 60000 - 1) * 60000
+                segment = {key: row for key, row in segment.items()
+                           if int(row['time']) >= keep_after or key in previous}
+                pause = min(10 - (time.monotonic() - cycle), deadline - time.monotonic())
+                if pause > 0 and mismatches < 3 and budget:
+                    time.sleep(pause)
+        except Exception as exc:
+            failure = str(exc) if isinstance(exc, self.failureException) else type(exc).__name__
+            print(f'raw 진단 중단: {failure}; 재시도 없음', flush=True)
+        finally:
+            session.close()
+            print(f'raw 진단 종료: 완전분={complete} 불일치분={mismatches}/3 '
+                  f'요청={130 - budget}/130 경과={time.monotonic() - started:.1f}s; '
+                  f'겹침검증페이지={len(overlap_counts)} 최소겹침ID={min(overlap_counts) if overlap_counts else None} '
+                  f'겹침없어문맥폐기={disjoint_pages}; '
+                  '같은 현상의 새 표본이며 과거3분의 직접 증거는 아닙니다.', flush=True)
+        if failure:
+            raise self.failureException(f'raw 진단 실패: {failure}') from None
+
+    def test_optional_metric_latency_distribution(self):
+        """Scheduled, opt-in public observations; no collector or DB access."""
+        if os.environ.get('ATM_DIAG_LATENCY') != '1':
+            return
+        try:
+            count = int(os.environ.get('ATM_LATENCY_BUCKETS', '6'))
+        except ValueError:
+            raise self.failureException('ATM_LATENCY_BUCKETS는 1~12 정수여야 합니다.') from None
+        self.assertTrue(1 <= count <= 12, 'ATM_LATENCY_BUCKETS는 1~12여야 합니다.')
+        import requests
+        first = (int(time.time()) // 300 + 1) * 300
+        offsets = (3, 10, 20, 40, 65, 95, 125, 180, 240, 285)
+        endpoints = {'openInterestHist': ('sumOpenInterest', 'sumOpenInterestValue'),
+                     'globalLongShortAccountRatio': ('longShortRatio',)}
+        samples = []
+        requests_count = 0
+        last_finished = None
+        failure = None
+
+        def wait_until(deadline):
+            while True:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return
+                time.sleep(min(30, remaining))
+
+        print(f'\nmetric 지연 실측 시작 UTC={utc(time.time())} 첫버킷={utc(first)} '
+              f'계획표본={count} 관측offset={offsets} 최대요청={count * len(offsets) * 2}', flush=True)
+        print('운영 REST_metric과 동일: BTCUSDT/5m, startTime=t*1000, '
+              'endTime=(t+299)*1000, limit=500. 확인된 endpoint는 해당 버킷에서 더 요청하지 않습니다.', flush=True)
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                for tick in range(first, first + count * 300, 300):
+                    state = {name: {'last_missing': None, 'first_seen': None, 'requests': 0}
+                             for name in endpoints}
+                    samples.append((tick, state))
+                    params = {'symbol': 'BTCUSDT', 'period': '5m', 'startTime': tick * 1000,
+                              'endTime': (tick + 299) * 1000, 'limit': 500}
+                    for offset in offsets:
+                        if all(value['first_seen'] is not None for value in state.values()):
+                            break
+                        wait_until(tick + offset)
+                        for endpoint, keys in endpoints.items():
+                            item = state[endpoint]
+                            if item['first_seen'] is not None:
+                                continue
+                            if last_finished is not None:
+                                remaining = 1.05 - (time.monotonic() - last_finished)
+                                if remaining > 0:
+                                    time.sleep(remaining)
+                            sent = time.time()
+                            requests_count += 1
+                            item['requests'] += 1
+                            try:
+                                with session.get(f'https://fapi.binance.com/futures/data/{endpoint}',
+                                                 params=params, timeout=(5, 10),
+                                                 allow_redirects=False) as response:
+                                    if not 200 <= response.status_code < 300:
+                                        raise self.failureException(f'HTTP={response.status_code}; 전체 요청 즉시 중단')
+                                    payload = response.json()
+                                    if not isinstance(payload, list):
+                                        raise self.failureException('응답 형식 오류; 전체 요청 즉시 중단')
+                                    received = time.time()
+                            finally:
+                                last_finished = time.monotonic()
+                            matches = [row for row in payload if isinstance(row, dict)
+                                       and row.get('symbol') == 'BTCUSDT'
+                                       and row.get('timestamp') == tick * 1000]
+                            present = False
+                            for row in matches:
+                                try:
+                                    present |= all(math.isfinite(float(row[key])) for key in keys)
+                                except (KeyError, TypeError, ValueError):
+                                    pass
+                            if present:
+                                item['first_seen'] = received - tick
+                            else:
+                                item['last_missing'] = received - tick
+                            print(f'{utc(tick)} {endpoint} 계획=+{offset}s '
+                                  f'전송=+{sent - tick:.3f}s 수신UTC={utc(received)} '
+                                  f'수신=+{received - tick:.3f}s 일치행={len(matches)} 유효값={present} '
+                                  f'직전미관측={item["last_missing"]} 최초확인={item["first_seen"]} '
+                                  f'누적요청={requests_count}', flush=True)
+                    print(f'버킷완료 {utc(tick)} 확인endpoint='
+                          f'{sum(value["first_seen"] is not None for value in state.values())}/2', flush=True)
+        except Exception as exc:
+            failure = str(exc) if isinstance(exc, self.failureException) else type(exc).__name__
+            print(f'실측중단: {failure}; 재시도/후속요청 없음', flush=True)
+        finally:
+            print(f'지연실측 집계: 시작표본={len(samples)}/{count} 총요청={requests_count}', flush=True)
+            for endpoint in endpoints:
+                confirmed = []
+                for tick, state in samples:
+                    item = state[endpoint]
+                    if item['first_seen'] is not None:
+                        confirmed.append(item['first_seen'])
+                    label = ('최초관측부터가용' if item['first_seen'] is not None and item['last_missing'] is None
+                             else '구간내최초확인' if item['first_seen'] is not None
+                             else '최종관측까지미확인' if item['last_missing'] is not None and item['last_missing'] >= 285
+                             else '중단으로미확인' if failure else '최종관측까지미확인')
+                    print(f'  {endpoint} {utc(tick)} {label} '
+                          f'(직전미관측s,최초확인s]=({item["last_missing"]},{item["first_seen"]}] '
+                          f'요청={item["requests"]}', flush=True)
+                print(f'  {endpoint} 확인표본={len(confirmed)}/{len(samples)} '
+                      f'최초수신offsets={confirmed}', flush=True)
+            print('한계: 관측 간격으로 제한한 클라이언트 수신 기준 구간이며 서버의 정확한 게시 시각은 아닙니다. '
+                  'timeout/직렬 요청으로 계획시각보다 늦을 수 있고 미확인 표본은 지연 상한으로 간주하지 않습니다.', flush=True)
+        if failure:
+            raise self.failureException(f'지표 지연 실측 중단: {failure}') from None
+
     def test_optional_metric_late_diagnostic(self):
         if os.environ.get('ATM_DIAG_METRIC_LATE') != '1':
             return
