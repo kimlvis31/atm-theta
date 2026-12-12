@@ -19,6 +19,8 @@ _DIGEST_BYTES = hashlib.sha256().digest_size
 _FRAME_LENGTH = struct.Struct('!I')
 _MAX_INCOMING = 16
 _QUEUE_LIMIT = 256
+_PROBE_PAYLOAD = b'ATM-IPC-PROBE\x01'
+_MAX_PROBES = 4
 
 
 class DeliveryUnknown(ConnectionError):
@@ -110,16 +112,25 @@ def _verify(received, expected):
 class SocketBridge:
     #Initialization ----------------------------------------------------------------------------------
     # One FIFO sender per peer. Each message gets fresh client and server challenges.
-    def __init__(self, settings, receive, failed, log, resync = None):
+    def __init__(self, settings, receive, failed, log, resync = None, ready = None):
         self.settings = settings
         self.receive = receive
         self.failed = failed
         self.log = log
         self.resync = resync
+        self.ready = ready
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.sockets = set()
         self.incoming = set()
+        self.probes = set()
+        self.probeQueue = queue.Queue()
+        self.listening = False
+        self.statistics = {peer: dict(sent = 0, received = 0, failures = 0, retries = 0,
+                                      lastOutcome = None, lastTime = None, lastLatency_s = None,
+                                      probePending = False, lastProbeOutcome = None,
+                                      lastProbeTime = None, lastProbeRTT_s = None)
+                           for peer in settings.peers}
         self.outboxes = {name: queue.Queue(_QUEUE_LIMIT) for name in settings.peers}
         self.workers = []
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -131,6 +142,7 @@ class SocketBridge:
             self.listener.bind(settings.endpoint)
             self.listener.listen(_MAX_INCOMING)
             self.listener.settimeout(0.25)
+            self.listening = True
             for peer in self.outboxes:
                 self._start(self._sendLoop, (peer,))
             self._start(self._acceptLoop, ())
@@ -184,6 +196,22 @@ class SocketBridge:
                 nextResync = time.monotonic()
 
     def _sendToPeer(self, peer, payload, deadline):
+        started = time.monotonic()
+        try:
+            self._transmit(peer, payload, deadline)
+        except Exception:
+            self._record(peer, 'failed', started)
+            raise
+        self._record(peer, 'sent', started)
+
+    def _record(self, peer, outcome, started):
+        now = time.monotonic()
+        with self.lock:
+            stats = self.statistics[peer]
+            stats['failures' if outcome == 'failed' else outcome] += 1
+            stats.update(lastOutcome = outcome, lastTime = now, lastLatency_s = now - started)
+
+    def _transmit(self, peer, payload, deadline, probe = False):
         cfg = self.settings
         connectDeadline = min(deadline, time.monotonic() + cfg.connectTimeout_s)
         while not self.stopped.is_set():
@@ -192,6 +220,10 @@ class SocketBridge:
                 try:
                     sock.connect(cfg.peers[peer])
                 except OSError:
+                    if probe:
+                        raise
+                    with self.lock:
+                        self.statistics[peer]['retries'] += 1
                     wait = min(cfg.reconnectInterval_s, _timeLeft(connectDeadline))
                     self.stopped.wait(wait)
                     continue
@@ -223,6 +255,8 @@ class SocketBridge:
             except TimeoutError:
                 continue
             except OSError as error:
+                with self.lock:
+                    self.listening = False
                 if not self.stopped.is_set():
                     self.log(f'IPC listener error: {error}')
                 return
@@ -242,6 +276,7 @@ class SocketBridge:
 
     def _readConnection(self, sock):
         cfg = self.settings
+        started = time.monotonic()
         try:
             with self._tracked(sock):
                 deadline = time.monotonic() + cfg.connectTimeout_s
@@ -264,7 +299,12 @@ class SocketBridge:
                 deadline = time.monotonic() + cfg.requestTimeout_s
                 payload = _read(sock, size, deadline)
                 _verify(_read(sock, _DIGEST_BYTES, deadline), _tag(cfg.authKey, b'message', context + length, payload))
-                self.receive(peer, payload)
+                if payload == _PROBE_PAYLOAD:
+                    if self.ready is None or not self.ready():
+                        raise ConnectionError('IPC remote endpoint is not ready')
+                else:
+                    self.receive(peer, payload)
+                    self._record(peer, 'received', started)
                 _write(sock, _tag(cfg.authKey, b'accepted', context), deadline)
         except Exception as error:
             if not self.stopped.is_set():
@@ -274,6 +314,81 @@ class SocketBridge:
                 self.incoming.discard(threading.current_thread())
 
     #Interfaces --------------------------------------------------------------------------------------
+    def getStatus(self):
+        now = time.monotonic()
+        with self.lock:
+            peers = {}
+            for peer, stats in self.statistics.items():
+                item = dict(stats)
+                item['lastAge_s'] = None if item['lastTime'] is None else max(0.0, now - item['lastTime'])
+                item['lastProbeAge_s'] = None if item['lastProbeTime'] is None else max(0.0, now - item['lastProbeTime'])
+                del item['lastTime'], item['lastProbeTime']
+                item['queued'] = self.outboxes[peer].qsize()
+                peers[peer] = item
+            return dict(listening = self.listening and not self.stopped.is_set(), activeConnections = len(self.sockets),
+                        incomingConnections = len(self.incoming), peers = peers)
+
+    def probePeers(self, peer = None):
+        if peer is not None and (not isinstance(peer, str) or peer not in self.statistics):
+            raise ValueError('IPC peer is not configured')
+        scheduled = 0
+        with self.lock:
+            for name in self.statistics if peer is None else (peer,):
+                if self.stopped.is_set():
+                    break
+                if self.statistics[name]['probePending']:
+                    continue
+                self.statistics[name]['probePending'] = True
+                self.probeQueue.put_nowait(name)
+                scheduled += 1
+            while not self.stopped.is_set() and len(self.probes) < min(_MAX_PROBES, self.probeQueue.qsize()):
+                worker = threading.Thread(target = self._probeLoop,
+                                          name = f'IPC-{self.settings.programID}-probe')
+                self.probes.add(worker)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    self.probes.discard(worker)
+                    if not self.probes:
+                        while True:
+                            try:
+                                name = self.probeQueue.get_nowait()
+                            except queue.Empty:
+                                break
+                            self.statistics[name].update(probePending = False, lastProbeOutcome = 'failed',
+                                                         lastProbeTime = time.monotonic(), lastProbeRTT_s = None)
+                        scheduled = 0
+                    break
+        return scheduled
+
+    def _probeLoop(self):
+        try:
+            while not self.stopped.is_set():
+                with self.lock:
+                    try:
+                        peer = self.probeQueue.get_nowait()
+                    except queue.Empty:
+                        self.probes.discard(threading.current_thread())
+                        return
+                self._probe(peer)
+        finally:
+            with self.lock:
+                self.probes.discard(threading.current_thread())
+
+    def _probe(self, peer):
+        started = time.monotonic()
+        outcome = 'failed'
+        try:
+            self._transmit(peer, _PROBE_PAYLOAD, started + self.settings.connectTimeout_s, probe = True)
+            outcome = 'ready'
+        except Exception:
+            pass
+        finally:
+            now = time.monotonic()
+            with self.lock:
+                self.statistics[peer].update(probePending = False, lastProbeOutcome = outcome,
+                                             lastProbeTime = now, lastProbeRTT_s = now - started)
+
     def send(self, peer, payload, deadline, failureInfo):
         with self.lock:
             if self.stopped.is_set():
@@ -285,13 +400,20 @@ class SocketBridge:
         with self.lock:
             self.stopped.set()
             sockets = tuple(self.sockets)
+            probes = tuple(self.probes)
+            while True:
+                try:
+                    peer = self.probeQueue.get_nowait()
+                except queue.Empty:
+                    break
+                self.statistics[peer]['probePending'] = False
         self.listener.close()
         for sock in sockets:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        for worker in self.workers:
+        for worker in (*self.workers, *probes):
             if worker is not threading.current_thread():
                 worker.join(max(0.0, deadline - time.monotonic()))
         with self.lock:
@@ -306,5 +428,5 @@ class SocketBridge:
                 except queue.Empty:
                     break
                 self.failed(*failureInfo, ConnectionAbortedError('IPC bridge closed before delivery'))
-        return not any(worker.is_alive() for worker in (*self.workers, *readers)
+        return not any(worker.is_alive() for worker in (*self.workers, *readers, *probes)
                        if worker is not threading.current_thread())

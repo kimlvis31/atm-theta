@@ -29,6 +29,32 @@ _FAR_DELIVERYFAILED    = '#DELIVERYFAILED#'
 _FAR_DELIVERYUNKNOWN   = '#DELIVERYUNKNOWN#'
 _FAR_TIMEOUT           = '#TIMEOUT#'
 
+_SECRET_PARAMETERS = {'password', 'passwd', 'secret', 'authkey', 'apikey', 'apisecret',
+                      'token', 'accesstoken', 'refreshtoken', 'controlkey', 'privatekey'}
+
+
+def _secretParameter(name):
+    return isinstance(name, str) and name.lower().replace('_', '') in _SECRET_PARAMETERS
+
+
+def _sensitiveFAR(functionID, params):
+    return functionID == 'addVirtualAccount' or isinstance(params, dict) and any(_secretParameter(key) for key in params)
+
+
+def _loggedFARParams(functionID, params):
+    if functionID == 'addVirtualAccount':
+        return '[REDACTED]'
+    if isinstance(params, dict):
+        return {key: '[REDACTED]' if _secretParameter(key) else value for key, value in params.items()}
+    return params
+
+
+def _farError(error, functionID, params):
+    if _sensitiveFAR(functionID, params):
+        return type(error).__name__, '[REDACTED]'
+    return str(error), traceback.format_exc()
+
+
 class IPCAssistant:
     #Initialization ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, processName, queues, programID = None, socketConfig = None, remoteReady = True):
@@ -60,6 +86,8 @@ class IPCAssistant:
         self.__FARHandlers  = dict()
         self.__FARRHandlers = dict()
         self.__requestLock = threading.RLock()
+        self.__sentMessages = 0
+        self.__receivedMessages = 0
         self.__remoteRequests = dict()
         self.__remotePRDVersions = dict()
         self.__outgoingPRD = dict()
@@ -144,6 +172,8 @@ class IPCAssistant:
                 processFrom, messageType, messageContent = myQueue.get(timeout = 0.1 if self.__settings is not None else 1)
                 if not self.__continueLoop:
                     break
+                with self.__requestLock:
+                    self.__receivedMessages += 1
                 mis[messageType](processFrom, messageContent)
             #[2-2]: On Queue Empty - Simply Ignore (When Queue Timeout Occurs While Being Empty)
             except queue.Empty:
@@ -243,6 +273,12 @@ class IPCAssistant:
         functionID, functionParams, requestID = content
         if deadline is not None and time.monotonic() >= deadline:
             return
+        if functionID == 'getLocalIPCStatus':
+            allowed = requester == 'MAIN' and type(functionParams) is dict and not functionParams
+            result = self.getLocalIPCStatus() if allowed else _FAR_INVALIDFUNCTIONID
+            if requestID is not None:
+                self.sendFARR(requester, result, requestID)
+            return
 
         #[2]: Function ID Check
         farHandler = self.__FARHandlers.get(functionID, None)
@@ -251,7 +287,7 @@ class IPCAssistant:
             self.__logger(message = (f"A FAR For An Unregistered Function ID Detected\n"
                                      f" * Requester:       {requester}\n"
                                      f" * Function ID:     {functionID}\n"
-                                     f" * Function Params: {functionParams}\n"
+                                     f" * Function Params: {_loggedFARParams(functionID, functionParams)}\n"
                                      f" * Request ID:      {requestID}"),
                           color   = 'light_red')
             return
@@ -281,9 +317,10 @@ class IPCAssistant:
                 if immedResponse and requestID is not None:
                     self.sendFARR(requester, functionResult, requestID)
             except Exception as e:
+                detail, trace = _farError(e, functionID, functionParams)
                 self.__logger(message = (f"An Unexpected Error Occurred While Processing A FAR on Assistant Thread\n"
-                                        f" * Error:          {e}\n"
-                                        f" * Detailed Trace: {traceback.format_exc()}"),
+                                        f" * Error:          {detail}\n"
+                                        f" * Detailed Trace: {trace}"),
                               color   = 'light_red')
 
     #---FARR
@@ -394,9 +431,10 @@ class IPCAssistant:
 
             #[2-2]: Exception Handling
             except Exception as e:
+                detail, trace = _farError(e, functionID, functionParams)
                 logger(message = (f"An Unexpected Error Occurred While Attempting To Process FAR\n"
-                                  f" * Error:          {e}\n"
-                                  f" * Detailed Trace: {traceback.format_exc()}"),
+                                  f" * Error:          {detail}\n"
+                                  f" * Detailed Trace: {trace}"),
                        color   = 'light_red')
 
     def processFARRs(self):
@@ -419,6 +457,41 @@ class IPCAssistant:
 
 
     #Interfaces -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    @staticmethod
+    def __queueSize(mailbox):
+        try:
+            underlying = mailbox if hasattr(mailbox, 'qsize') else getattr(mailbox, 'queue', mailbox)
+            return max(0, underlying.qsize())
+        except (AttributeError, NotImplementedError, OSError, ValueError):
+            return None
+
+    def getLocalIPCStatus(self):
+        with self.__requestLock:
+            return dict(processName = self.processName, running = self.__continueLoop,
+                        remoteReady = self.__remoteReady, sentMessages = self.__sentMessages,
+                        receivedMessages = self.__receivedMessages, pendingRequests = len(self.__FARRHandlers),
+                        pendingMTRequests = len(self.__FARs_MT),
+                        estimatedQueueSize = self.__queueSize(self.__queues[self.processName]))
+
+    def getIPCStatus(self):
+        result = self.getLocalIPCStatus()
+        result['programID'] = self.programID
+        result['localQueues'] = {name: dict(estimatedSize = self.__queueSize(mailbox))
+                                 for name, mailbox in self.__queues.items()}
+        for name, mailbox in self.__queues.items():
+            active = getattr(mailbox, 'active', None)
+            if active is not None and type(getattr(active, 'value', None)) in (bool, int):
+                result['localQueues'][name]['active'] = bool(active.value)
+        result['transport'] = self.__bridge.getStatus() if self.__bridge is not None else None
+        return result
+
+    def probePeers(self, peer = None):
+        if peer is not None and (not isinstance(peer, str) or self.__settings is None or peer not in self.__settings.peers):
+            raise ValueError('IPC peer is not configured')
+        if self.__bridge is None or not self.__continueLoop or not self.__remoteReady:
+            return 0
+        return self.__bridge.probePeers(peer)
+
     def startRemote(self):
         # Applications defer this until all local handlers and managers are ready.
         with self.__requestLock:
@@ -433,7 +506,8 @@ class IPCAssistant:
                 if self.processName == 'MAIN':
                     from common.comm.ipc_socket import SocketBridge
                     self.__bridge = SocketBridge(self.__settings, self.__receiveRemote, self.__deliveryFailed,
-                                                 lambda message: self.__logger(message, 'light_red'), self.__resyncPRD)
+                                                 lambda message: self.__logger(message, 'light_red'), self.__resyncPRD,
+                                                 lambda: self.__continueLoop and self.__remoteReady)
             except BaseException:
                 self.__remoteReady = False
                 raise
@@ -557,6 +631,8 @@ class IPCAssistant:
             peer, process = self.__splitAddress(targetProcess)
             if peer is None:
                 self.__queues[process].put((self.processName, msgType, msg))
+                with self.__requestLock:
+                    self.__sentMessages += 1
                 return True
             if not self.__remoteReady:
                 raise ConnectionError('IPC remote endpoint is not ready')
@@ -573,6 +649,8 @@ class IPCAssistant:
                 if msgType in (_MESSAGETYPE_PRDEDIT, _MESSAGETYPE_PRDREMOVE):
                     payload = self.__retainPRD(peer, self.processName, process, msgType, msg, deadline)
                 self.__bridge.send(peer, payload, deadline, (self.processName, targetProcess, requestID))
+            with self.__requestLock:
+                self.__sentMessages += 1
             return True
         except Exception as e: 
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Send A Message\n"

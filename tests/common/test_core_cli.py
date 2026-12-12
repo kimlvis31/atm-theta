@@ -1,6 +1,8 @@
-"""In-memory CLI regressions. No application startup, filesystem or network use."""
+"""CLI regressions with in-memory fakes and explicit authenticated loopback IPC."""
 import asyncio
 import io
+import queue
+import time
 import unittest
 from unittest import mock
 
@@ -14,6 +16,27 @@ class FakeIPC:
         self.requests = []
         self.callbacks = {}
         self.canceled = []
+        self.probes = []
+        self.status = {'localQueues': {}, 'transport': {'peers': {
+            'research-core': {'probePending': False, 'lastProbeOutcome': None, 'lastProbeRTT_s': None}}}}
+
+    def getIPCStatus(self):
+        return self.status
+
+    def probePeers(self, peer = None):
+        names = list(self.status['transport']['peers']) if peer is None else [peer]
+        count = 0
+        for name in names:
+            stats = self.status['transport']['peers'][name]
+            if not stats['probePending']:
+                self.probes.append(name)
+                stats['probePending'] = True
+                count += 1
+        return count
+
+    def finishProbe(self, outcome, peer = 'research-core'):
+        self.status['transport']['peers'][peer].update(probePending=False, lastProbeOutcome=outcome,
+                                                      lastProbeRTT_s=0.01)
 
     def sendFAR(self, **request):
         rid = len(self.requests)
@@ -55,6 +78,135 @@ class CoreCLITests(unittest.TestCase):
         self.assertEqual(ipc.requests[0]['functionID'], 'setAnalyzerCount')
         self.assertEqual(ipc.requests[0]['functionParams'], {'nAnalyzers': 3})
         self.assertIn('awaiting manager reply', output.getvalue())
+
+    def testIPCPingIsExplicitNonblockingAndDisplaysCompletionForBothRoles(self):
+        for program in ('live-core', 'research-core'):
+            with self.subTest(program=program):
+                console, ipc, output, *_ = self.console(program)
+                console.process()
+                self.assertEqual(ipc.probes, [])
+                self.command(console, 'ipc status')
+                self.assertIn('configured', output.getvalue())
+                self.assertIn('pendingReplies', output.getvalue())
+                self.assertEqual(ipc.probes, [])
+                self.command(console, 'ipc ping research-core')
+                self.assertEqual(ipc.probes, ['research-core'])
+                self.assertEqual(ipc.requests, [])
+                self.command(console, 'ipc ping research-core')
+                self.assertEqual(ipc.probes, ['research-core'])
+                ipc.finishProbe('ready')
+                console.process()
+                self.assertIn('"probe": "ready"', output.getvalue())
+                self.assertFalse(console._ipcAwaiting)
+                self.command(console, 'ipc ping unknown')
+                self.assertEqual(ipc.probes, ['research-core'])
+
+    def testIPCWatchFiveSecondLossRestorationAndStop(self):
+        console, ipc, output, _, _, clock = self.console()
+        self.command(console, 'ipc watch')
+        self.assertEqual(len(ipc.probes), 1)
+        ipc.finishProbe('ready')
+        console.process()
+        self.assertIn('research-core ready', output.getvalue())
+        clock.return_value = 4.99
+        console.process()
+        self.assertEqual(len(ipc.probes), 1)
+        clock.return_value = 5.0
+        console.process()
+        self.assertEqual(len(ipc.probes), 2)
+        ipc.finishProbe('failed')
+        console.process()
+        self.assertIn('research-core lost', output.getvalue())
+        clock.return_value = 10.0
+        console.process()
+        ipc.finishProbe('ready')
+        console.process()
+        self.assertIn('research-core restored', output.getvalue())
+        self.command(console, 'ipc watch off')
+        clock.return_value = 30.0
+        console.process()
+        self.assertEqual(len(ipc.probes), 3)
+        self.command(console, 'ipc watch')
+        count = len(ipc.probes)
+        self.command(console, 'exit')
+        clock.return_value = 40.0
+        console.process()
+        self.assertEqual(len(ipc.probes), count)
+
+    def testIPCWatchOnlyTracksSelectedPeer(self):
+        console, ipc, output, *_ = self.console()
+        ipc.status['transport']['peers']['live-gui'] = dict(ipc.status['transport']['peers']['research-core'])
+        self.command(console, 'ipc watch research-core')
+        self.command(console, 'ipc ping live-gui')
+        ipc.finishProbe('failed', 'live-gui')
+        console.process()
+        self.assertNotIn('IPC watch: live-gui', output.getvalue())
+        self.assertNotIn('live-gui', console._ipcHealth)
+
+    def testIPCProcessUsesOnlyFixedLocalStatusOperation(self):
+        console, ipc, output, *_ = self.console()
+        console.processes['TRADEMANAGER'] = mock.Mock(is_alive=mock.Mock(return_value=True))
+        console.processes['DEAD'] = mock.Mock(is_alive=mock.Mock(return_value=False))
+        ipc.status['localQueues'] = {'ANALYZER0': {'active': True}, 'ANALYZER1': {'active': False}}
+        for name in ('MAIN', 'TRADEMANAGER', 'ANALYZER0'):
+            self.command(console, 'ipc process ' + name)
+            self.assertEqual(ipc.requests[-1]['targetProcess'], name)
+            self.assertEqual(ipc.requests[-1]['functionID'], 'getLocalIPCStatus')
+            self.assertEqual(ipc.requests[-1]['functionParams'], {})
+        count = len(ipc.requests)
+        for name in ('DEAD', 'ANALYZER1', 'UNKNOWN', 'research-core/MAIN'):
+            self.command(console, 'ipc process ' + name)
+        self.assertEqual(len(ipc.requests), count)
+        with self.assertRaises(ValueError):
+            console.request('Unsafe', 'getLocalIPCStatus', {'arbitrary': True}, lambda result: None, target='MAIN')
+        ipc.reply(0, {'processName': 'MAIN', 'sentMessages': 2, 'authKey': 'secret'})
+        self.assertNotIn('secret', output.getvalue())
+
+    def testTwoRealAssistantsConsolePingProcessMainAndReconnect(self):
+        from common.comm.ipc import IPCAssistant
+        from test_ipc_socket import makeConfigs
+        configs = makeConfigs()
+        assistants, consoles = [], []
+        now = [0.0]
+        def makePeer(program):
+            assistant = IPCAssistant('MAIN', {'MAIN': queue.Queue()}, program, configs[program])
+            assistants.append(assistant)
+            return assistant
+        live, research = makePeer('live-core'), makePeer('research-core')
+        self.addCleanup(lambda: [assistant.terminate() for assistant in assistants])
+        for program, assistant in (('live-core', live), ('research-core', research)):
+            console = CoreConsole('.', program, {'CLI': {'showCriticalErrors': False}}, assistant, {}, lambda: None,
+                                  output=io.StringIO(), input=io.StringIO(), logViewer=mock.Mock(), clock=lambda: now[0])
+            consoles.append(console)
+            self.addCleanup(console.close)
+        def waitFor(condition):
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                for assistant in assistants:
+                    assistant.processFARRs()
+                for console in consoles:
+                    console.process()
+                if condition():
+                    return
+                time.sleep(0.005)
+            self.fail('Loopback IPC console result timed out')
+        for console in consoles:
+            console.submit('ipc ping')
+            console.submit('ipc process MAIN')
+        waitFor(lambda: all(not console._pending and not console._ipcAwaiting
+                            and '"processName": "MAIN"' in console.output.getvalue() for console in consoles))
+        for console in consoles:
+            self.assertIn('"probe": "ready"', console.output.getvalue())
+        consoles[0].submit('ipc watch research-core')
+        waitFor(lambda: consoles[0]._ipcHealth.get('research-core') is True)
+        research.terminate()
+        now[0] = 5.0
+        waitFor(lambda: consoles[0]._ipcHealth.get('research-core') is False)
+        research = makePeer('research-core')
+        now[0] = 10.0
+        waitFor(lambda: consoles[0]._ipcHealth.get('research-core') is True)
+        self.assertIn('research-core lost', consoles[0].output.getvalue())
+        self.assertIn('research-core restored', consoles[0].output.getvalue())
 
     def testAnalyzerCompletionMatchesOperationWithoutMutationRetry(self):
         console, ipc, output, _, _, clock = self.console()

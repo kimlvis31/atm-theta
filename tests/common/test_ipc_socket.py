@@ -1,4 +1,5 @@
 import multiprocessing
+import json
 import os
 import queue
 import secrets
@@ -77,6 +78,119 @@ class IPCTests(unittest.TestCase):
         gateway = self.makeAssistant('MAIN', queues, config)
         worker = self.makeAssistant('WORKER', queues, config)
         return gateway, worker
+
+    def testMonitoringIsSafeAndDoesNotProbeByDefault(self):
+        configs = makeConfigs()
+        gateway, worker = self.makeProgram(configs['live-core'])
+        status = gateway.getIPCStatus()
+        self.assertEqual(status['transport']['peers']['research-core']['sent'], 0)
+        self.assertFalse(status['transport']['peers']['research-core']['probePending'])
+        self.assertIsNone(status['transport']['peers']['research-core']['lastProbeOutcome'])
+        encoded = json.dumps(status)
+        self.assertNotIn(configs['live-core']['authKey'], encoded)
+        self.assertNotIn('payload', encoded)
+        self.assertIsNone(worker.getIPCStatus()['transport'])
+        self.assertEqual(worker.probePeers(), 0)
+        with self.assertRaises(ValueError):
+            gateway.probePeers('unknown')
+        with self.assertRaises(ValueError):
+            gateway.probePeers([])
+
+    def testAuthenticatedProbeReadinessWithoutBusinessMessages(self):
+        configs = makeConfigs()
+        source, _ = self.makeProgram(configs['live-core'])
+        target, _ = self.makeProgram(configs['research-core'])
+        self.assertEqual(source.probePeers('research-core'), 1)
+        self.waitFor(lambda: not source.getIPCStatus()['transport']['peers']['research-core']['probePending'])
+        stats = source.getIPCStatus()['transport']['peers']['research-core']
+        self.assertEqual(stats['lastProbeOutcome'], 'ready')
+        self.assertGreaterEqual(stats['lastProbeRTT_s'], 0)
+        self.assertEqual(stats['sent'], 0)
+        self.assertEqual(target.getIPCStatus()['transport']['peers']['live-core']['received'], 0)
+        self.assertEqual(target.getLocalIPCStatus()['receivedMessages'], 0)
+        target.stopRemote()
+        self.assertEqual(source.probePeers(), 1)
+        self.waitFor(lambda: not source.getIPCStatus()['transport']['peers']['research-core']['probePending'])
+        self.assertEqual(source.getIPCStatus()['transport']['peers']['research-core']['lastProbeOutcome'], 'failed')
+        target.terminate()
+        target = self.makeAssistant('MAIN', {name: queue.Queue() for name in ('MAIN', 'WORKER')}, configs['research-core'])
+        self.assertEqual(source.probePeers(), 1)
+        self.waitFor(lambda: not source.getIPCStatus()['transport']['peers']['research-core']['probePending'])
+        self.assertEqual(source.getIPCStatus()['transport']['peers']['research-core']['lastProbeOutcome'], 'ready')
+
+    def testProbeDeduplicationAndShutdown(self):
+        source, _ = self.makeProgram(makeConfigs()['live-core'])
+        bridge = source._IPCAssistant__bridge
+        entered, release = threading.Event(), threading.Event()
+        def blocked(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+        with mock.patch.object(bridge, '_transmit', side_effect=blocked):
+            self.assertEqual(source.probePeers(), 1)
+            self.assertTrue(entered.wait(1))
+            try:
+                self.assertEqual(source.probePeers(), 0)
+                self.assertTrue(source.getIPCStatus()['transport']['peers']['research-core']['probePending'])
+            finally:
+                release.set()
+            self.waitFor(lambda: not bridge.getStatus()['peers']['research-core']['probePending'])
+        source.terminate()
+        self.assertEqual(source.probePeers(), 0)
+        self.assertFalse(bridge.getStatus()['listening'])
+        self.assertFalse(any(thread.is_alive() for thread in bridge.probes))
+
+    def testLocalStatusOnlyAcceptsMainWithoutArguments(self):
+        queues = {name: queue.Queue() for name in ('MAIN', 'WORKER', 'OTHER')}
+        main = self.makeAssistant('MAIN', queues)
+        worker = self.makeAssistant('WORKER', queues)
+        other = self.makeAssistant('OTHER', queues)
+        replies = []
+        main.sendFAR('WORKER', 'getLocalIPCStatus', {}, lambda *args: replies.append(args[-1]))
+        self.waitFor(lambda: len(replies) == 1, drainFARs=False)
+        self.assertEqual(replies[0]['processName'], 'WORKER')
+        self.assertEqual(replies[0]['receivedMessages'], 1)
+        self.assertTrue(all(value is None or type(value) in (str, int, bool, float) for value in replies[0].values()))
+        for sender, params in ((other, {}), (main, {'secret': True}), (main, None)):
+            sender.sendFAR('WORKER', 'getLocalIPCStatus', params, lambda *args: replies.append(args[-1]))
+            self.waitFor(lambda: len(replies) >= 2)
+            self.assertEqual(replies.pop(), ipc._FAR_INVALIDFUNCTIONID)
+        worker._IPCAssistant__messageInterpreter_FAR('research-core/MAIN', ('getLocalIPCStatus', {}, None))
+        self.assertEqual(main.getLocalIPCStatus()['sentMessages'], 3)
+
+    def testQueueEstimateSupportsMailboxAndUnsupportedQueue(self):
+        queues = {'MAIN': queue.Queue()}
+        main = self.makeAssistant('MAIN', queues)
+        mailbox = mock.Mock(spec=['queue'])
+        mailbox.queue.qsize.return_value = 7
+        activeMailbox = mock.Mock(spec=['queue', 'active'])
+        activeMailbox.queue.qsize.return_value = 2
+        activeMailbox.active = multiprocessing.RawValue('b', True)
+        unavailable = mock.Mock(spec=['qsize'])
+        unavailable.qsize.side_effect = NotImplementedError
+        queues.update(ANALYZER=mailbox, ACTIVE=activeMailbox, UNAVAILABLE=unavailable)
+        status = main.getIPCStatus()
+        self.assertEqual(status['localQueues']['ANALYZER']['estimatedSize'], 7)
+        self.assertIsNone(status['localQueues']['UNAVAILABLE']['estimatedSize'])
+        self.assertIs(status['localQueues']['ACTIVE']['active'], True)
+        self.assertIsInstance(status['localQueues']['MAIN']['estimatedSize'], int)
+
+    def testSensitiveFARLoggingDoesNotExposeParametersOrExceptionText(self):
+        source = self.makeAssistant('MAIN', {'MAIN': queue.Queue()})
+        secret = 'do-not-log-this-password'
+        with mock.patch.object(source, '_IPCAssistant__logger') as logger:
+            for functionID, params in (('addVirtualAccount', {'data': {'password': secret}}),
+                                       ('missing', {'controlKey': secret, 'value': 'visible'})):
+                source._IPCAssistant__messageInterpreter_FAR('MAIN', (functionID, params, None))
+            def fail(*args, **kwargs):
+                raise ValueError(secret)
+            for mode in (ipc._THREADTYPE_MT, ipc._THREADTYPE_AT):
+                source.addFARHandler('addVirtualAccount', fail, mode)
+                source._IPCAssistant__messageInterpreter_FAR('MAIN', ('addVirtualAccount', {'password': secret}, None))
+                source.processFARs()
+            messages = str(logger.call_args_list)
+            self.assertNotIn(secret, messages)
+            self.assertIn('visible', messages)
+            self.assertIn('[REDACTED]', messages)
 
     def testLocalQueuesAndStreamingResponses(self):
         queues = {name: queue.Queue() for name in ('MAIN', 'WORKER')}

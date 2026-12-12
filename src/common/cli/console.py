@@ -20,6 +20,8 @@ _COMMANDS = {'TRADEMANAGER': {'getAnalyzerStatus', 'setAnalyzerCount', 'rebalanc
              'DATAMANAGER': {'readMarketDBStatus'}}
 _MUTATIONS = {'setAnalyzerCount', 'rebalanceAnalyzers', 'restartCurrencyAnalysis',
               'setSimulatorActivation', 'addSimulation', 'runTraining'}
+_LOCAL_IPC_FIELDS = ('processName', 'running', 'remoteReady', 'sentMessages', 'receivedMessages',
+                     'pendingRequests', 'pendingMTRequests', 'estimatedQueueSize')
 
 
 def safeFields(item, fields):
@@ -92,6 +94,12 @@ class CoreConsole:
         self._nextHealthCheck = 0
         self._reportedExits = set()
         self._exitRequested = False
+        self._ipcWatching = False
+        self._ipcWatchPeer = None
+        self._ipcNextProbe = 0
+        self._ipcAwaiting = set()
+        self._ipcPings = set()
+        self._ipcHealth = {}
         settings = programConfig.get('CLI', {})
         self.settings = settings if isinstance(settings, dict) else {}
         ipcSettings = programConfig.get('IPC', {})
@@ -179,7 +187,8 @@ class CoreConsole:
 
         commands = {'help': None, 'status': None, 'process': {'list': None, 'status': None},
                     'database': {'status': None}, 'exchange': {'status': None},
-                    'ipc': {'status': None}, 'config': {'show': None}, 'clear': None, 'exit': None,
+                    'ipc': {'status': None, 'ping': None, 'watch': {'off': None}, 'process': None},
+                    'config': {'show': None}, 'clear': None, 'exit': None,
                     'logs': {name: None for name in ('open', 'close', 'status', 'filter', 'clear',
                                                      'pause', 'resume', 'reset', 'process', 'level', 'search', 'tail')}}
         commands.update(self.role.completions)
@@ -311,12 +320,15 @@ class CoreConsole:
                 self.notify(f"{request['label']}: reply timed out; outcome may be unknown. No retry was sent.")
                 request['callback'](None)
         self.role.process(now)
+        self._processIPC(now)
 
     def request(self, label, functionID, params, callback, target = 'TRADEMANAGER', quiet = False,
                 sensitive = False):
         researchStart = self.programID == 'research-core' and (target, functionID) in (
             ('SIMULATIONMANAGER', 'addSimulation'), ('TRADEMANAGER', 'runTraining'))
-        if not researchStart and functionID not in _COMMANDS.get(target, set()):
+        localIPC = (functionID == 'getLocalIPCStatus' and type(params) is dict and not params
+                    and self._localIPCTarget(target))
+        if not researchStart and not localIPC and functionID not in _COMMANDS.get(target, set()):
             raise ValueError('This IPC operation is not available from the console')
         if self._closed.is_set() or self._shutdownRequested.is_set():
             return False
@@ -378,7 +390,8 @@ class CoreConsole:
         if command in ('exit', 'quit') and not args:
             self._shutdownRequested.set()
         elif command == 'help' and not args:
-            self.notify('help | status | process list | process status [NAME] | ipc status | config show | clear | exit\n'
+            self.notify('help | status | process list | process status [NAME] | config show | clear | exit\n'
+                        'ipc status | ipc ping [PEER] | ipc watch [PEER] | ipc watch off | ipc process NAME\n'
                         'database status | exchange status (local worker only)\n'
                         'log open|close|status|clear|pause|resume|reset\n'
                         'log filter [--process NAME|ALL] [--level DEBUG|INFO|WARNING|ERROR|CRITICAL] [--search "TEXT"] [--lines N]\n'
@@ -396,7 +409,32 @@ class CoreConsole:
         elif command == 'ipc' and args == ['status']:
             self.show({'program': self.programID, 'process': getattr(self.ipcA, 'processName', 'MAIN'),
                        'pendingReplies': len(self._pending), 'configured': safeConfig(self.config).get('IPC', {}),
-                       'peerHealth': 'Not probed; configured endpoints do not establish connectivity.'})
+                       'watchEnabled': self._ipcWatching, 'status': self.ipcA.getIPCStatus(),
+                       'peerHealth': 'On-demand snapshots; no permanent connection is maintained.'})
+        elif command == 'ipc' and args and args[0] in ('ping', 'watch') and len(args) <= 2:
+            peer = args[1] if len(args) == 2 else None
+            if args[0] == 'watch' and peer == 'off':
+                self._ipcWatching = False
+                self.notify('IPC watch disabled; no further heartbeat probes will be sent.')
+            elif args[0] == 'ping':
+                self._scheduleIPCProbe(peer, ping = True)
+            else:
+                self._ipcPeerNames(peer)
+                self._ipcWatching = True
+                self._ipcWatchPeer = peer
+                self._ipcNextProbe = self.clock()
+                self._ipcHealth.clear()
+                self.notify('IPC watch enabled: authenticated readiness heartbeat every 5 seconds.')
+        elif command == 'ipc' and len(args) == 2 and args[0] == 'process':
+            target = args[1].upper()
+            if not self._localIPCTarget(target):
+                raise ValueError('Choose MAIN or a currently active local process; remote addresses are not allowed')
+            def showLocal(result):
+                if isinstance(result, dict):
+                    self.show(safeFields(result, _LOCAL_IPC_FIELDS))
+                else:
+                    self.notify(f'IPC process {target}: status unavailable.')
+            self.request(f'IPC process {target}', 'getLocalIPCStatus', {}, showLocal, target = target)
         elif command == 'config' and args == ['show']:
             self.show(safeConfig(self.config))
         elif command in ('database', 'db') and args == ['status']:
@@ -417,6 +455,68 @@ class CoreConsole:
             self._logs(args)
         elif not self.role.execute(command, args):
             raise ValueError('Unknown command or arguments; type help')
+
+    def _localIPCTarget(self, target):
+        if not isinstance(target, str) or '/' in target:
+            return False
+        if target == 'MAIN':
+            return True
+        if target in self.processes:
+            return self.processes[target].is_alive()
+        if self.programID == 'live-core' and target.startswith('ANALYZER') and target[8:].isdigit():
+            queues = self.ipcA.getIPCStatus().get('localQueues', {})
+            return queues.get(target, {}).get('active') is True
+        return False
+
+    def _ipcPeerNames(self, peer):
+        status = self.ipcA.getIPCStatus()
+        transport = status.get('transport') or {}
+        peers = transport.get('peers', {})
+        if peer is not None and peer not in peers:
+            raise ValueError('IPC peer is not configured or the local endpoint is not started')
+        return [peer] if peer is not None else list(peers)
+
+    def _scheduleIPCProbe(self, peer, ping = False):
+        names = self._ipcPeerNames(peer)
+        with self._submissionLock:
+            if self._closed.is_set() or self._shutdownRequested.is_set():
+                return
+            scheduled = self.ipcA.probePeers(peer)
+        transport = self.ipcA.getIPCStatus().get('transport') or {}
+        stats = transport.get('peers', {})
+        waiting = {name for name in names if scheduled or stats.get(name, {}).get('probePending')}
+        self._ipcAwaiting.update(waiting)
+        if ping:
+            self._ipcPings.update(waiting)
+            self.notify(f'IPC ping: {scheduled} probe(s) scheduled; {len(waiting)} peer result(s) pending.'
+                        if waiting else 'IPC ping: no probe scheduled; endpoint may be stopped or unconfigured.')
+
+    def _processIPC(self, now):
+        if self._closed.is_set() or self._shutdownRequested.is_set():
+            return
+        if self._ipcAwaiting:
+            transport = self.ipcA.getIPCStatus().get('transport') or {}
+            peers = transport.get('peers', {})
+            for peer in tuple(self._ipcAwaiting):
+                stats = peers.get(peer, {})
+                if stats.get('probePending'):
+                    continue
+                self._ipcAwaiting.discard(peer)
+                outcome = stats.get('lastProbeOutcome')
+                ready = outcome == 'ready'
+                if peer in self._ipcPings:
+                    self._ipcPings.discard(peer)
+                    self.show({'peer': peer, 'probe': outcome or 'unavailable',
+                               'rtt_s': stats.get('lastProbeRTT_s')})
+                if self._ipcWatching and self._ipcWatchPeer in (None, peer):
+                    previous = self._ipcHealth.get(peer)
+                    if previous is None or previous != ready:
+                        state = ('restored' if ready else 'lost') if previous is not None else ('ready' if ready else 'unavailable')
+                        self.notify(f'IPC watch: {peer} {state}.')
+                    self._ipcHealth[peer] = ready
+        if self._ipcWatching and now >= self._ipcNextProbe:
+            self._ipcNextProbe = now + 5.0
+            self._scheduleIPCProbe(self._ipcWatchPeer)
 
     def _logs(self, args):
         if not args:
@@ -482,6 +582,9 @@ class CoreConsole:
                 return
             self._closed.set()
             self._shutdownRequested.set()
+            self._ipcWatching = False
+            self._ipcAwaiting.clear()
+            self._ipcPings.clear()
         notices = []
         for request in self._pending.values():
             self.ipcA.cancelFAR(request['rid'])
