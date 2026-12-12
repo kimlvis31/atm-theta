@@ -1,6 +1,6 @@
 #ATM Modules
 from common import ipc
-from common.market_data import reader
+from common.market_data import fetcher, reader
 
 #Python Modules
 import threading
@@ -44,11 +44,16 @@ class Worker:
         self.__thread   = threading.Thread(target = self.__processLoop, name = 'research_market_metadata')
 
         #[2]: Only query and subscription operations are exposed.
-        handlers = {'fetchMarketData':                     self.__far_fetchMarketData,
-                     'readMarketDBStatus':                 self.__far_readMarketDBStatus,
+        handlers = {'readMarketDBStatus':                 self.__far_readMarketDBStatus,
                      'registerCurrecnyInfoSubscription':   self.__far_registerCurrencyInfoSubscription,
                      'unregisterCurrecnyInfoSubscription': self.__far_unregisterCurrencyInfoSubscription}
         try:
+            self.__marketDataFetchHandler = fetcher.MarketDataFetchHandler(ipcA             = ipcA,
+                                                                            executionThread  = ipc._THREADTYPE_AT,
+                                                                            executorProvider = lambda: self.__taskPool,
+                                                                            fetchFunction    = self.fetchMarketData,
+                                                                            onError          = self.__onFetchError,
+                                                                            canSubmit        = lambda: not self.__stopped.is_set())
             for functionID, handler in handlers.items():
                 ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_AT, immediateResponse = False)
         except BaseException:
@@ -169,17 +174,8 @@ class Worker:
             metadata = self.__marketData.copy()
         return reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange)
 
-    def __sendFetchResult(self, requester, requestID, symbol, target, fetchRange):
-        try:
-            result = self.fetchMarketData(symbol, target, fetchRange)
-        except Exception:
-            self.__logger('Market data query failed', traceback.format_exc())
-            result = {'result': 'UEO', 'data': None}
-        self.__ipcA.sendFARR(targetProcess = requester, functionResult = result, requestID = requestID, complete = True)
-
-    def __far_fetchMarketData(self, requester, requestID, symbol, target, fetchRange):
-        if not self.__stopped.is_set():
-            self.__taskPool.submit(self.__sendFetchResult, requester, requestID, symbol, target, fetchRange)
+    def __onFetchError(self, error):
+        self.__logger('Market data query failed', traceback.format_exc())
 
     def __readDBStatus(self, requester, requestID):
         status = {'location': self.__dmConfig.get('pg_directory'), 'driveSize_total': None, 'driveSize_used': None,

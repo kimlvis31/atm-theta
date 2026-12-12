@@ -103,6 +103,24 @@ class ResearchMarketWorkerTests(unittest.TestCase):
                 worker.terminate()
         pool.closeall.assert_called_once()
 
+    def testSharedFetchHandlerKeepsResearchStopGuard(self):
+        module = loadMarketWorker()
+        pool   = mock.Mock()
+        ipcA   = mock.Mock()
+        config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}
+        with mock.patch.object(module, 'ThreadedConnectionPool', return_value = pool), \
+             mock.patch.object(module, 'ThreadPoolExecutor') as taskPool:
+            worker = module.Worker('memory-project', config, ipcA, 14567)
+            callback = next(call.args[1] for call in ipcA.addFARHandler.call_args_list
+                            if call.args[0] == 'fetchMarketData')
+            from common.market_data.fetcher import MarketDataFetchHandler
+            self.assertIsInstance(callback.__self__, MarketDataFetchHandler)
+            worker.terminate()
+            callback('REQUESTER', 31, 'BTCUSDT', 'kline', [0, 60])
+            taskPool.return_value.submit.assert_not_called()
+            ipcA.sendFARR.assert_not_called()
+        pool.closeall.assert_called_once()
+
     def testTerminationCancelsActiveMetadataQueryBeforeClosingPool(self):
         module = loadMarketWorker()
         pool   = mock.Mock()

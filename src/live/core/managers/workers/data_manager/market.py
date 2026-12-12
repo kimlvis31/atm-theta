@@ -2,7 +2,7 @@
 import ipc
 import auxiliaries
 import constants
-from common.market_data import reader
+from common.market_data import fetcher, reader
 
 #Python Modules
 import time
@@ -301,7 +301,11 @@ class Worker:
         ipcA.addFARHandler('resetMarketData',                     self.__far_resetMarketData,                     executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #GUI
         ipcA.addFARHandler('refetchDummyMarketData',              self.__far_refetchDummyMarketData,              executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #GUI
         ipcA.addFARHandler('loadDummyMarketDataFromLocalNetwork', self.__far_loadDummyMarketDataFromLocalNetwork, executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #GUI
-        ipcA.addFARHandler('fetchMarketData',                     self.__far_fetchMarketData,                     executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #COMMON
+        self.__marketDataFetchHandler = fetcher.MarketDataFetchHandler(ipcA             = ipcA,
+                                                                        executionThread  = _IPC_THREADTYPE_AT,
+                                                                        executorProvider = lambda: self.__taskPool,
+                                                                        fetchFunction    = self.fetchMarketData,
+                                                                        onError          = self.__onFetchError)
         ipcA.addFARHandler('registerCurrecnyInfoSubscription',    self.__far_registerCurrecnyInfoSubscription,    executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #COMMON
         ipcA.addFARHandler('unregisterCurrecnyInfoSubscription',  self.__far_unregisterCurrecnyInfoSubscription,  executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #COMMON
 
@@ -2747,14 +2751,8 @@ class Worker:
     def fetchMarketData(self, symbol, target, fetchRange):
         return reader.fetchMarketData(self.__pgPool, self.__marketData, symbol, target, fetchRange)
 
-    def __teh_fetchMarketData(self, requester, requestID, symbol, target, fetchRange):
-        #[1]: Shared SELECT and formatting preserve the original response shape.
-        try:
-            result = self.fetchMarketData(symbol, target, fetchRange)
-        except Exception as e:
-            self.__logger(message = f'Market data query failed: {e}\n{traceback.format_exc()}', logType = 'Error', color = 'light_red')
-            result = {'result': 'UEO', 'data': None}
-        self.__ipcA.sendFARR(targetProcess = requester, functionResult = result, requestID = requestID, complete = True)
+    def __onFetchError(self, error):
+        self.__logger(message = f'Market data query failed: {error}\n{traceback.format_exc()}', logType = 'Error', color = 'light_red')
     #Thread Execution Handlers END --------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -2991,10 +2989,6 @@ class Worker:
                }
         self.__taskQueue_priority.put(task)
 
-    def __far_fetchMarketData(self, requester, requestID, symbol, target, fetchRange):
-        #[1]: Task Submit
-        self.__taskPool.submit(self.__teh_fetchMarketData, requester, requestID, symbol, target, fetchRange)
-    
     def __far_registerCurrecnyInfoSubscription(self, requester, symbol):
         #[1]: Task Generation & Add
         task = {'type':      'registerCurrencyInfoSubscription',

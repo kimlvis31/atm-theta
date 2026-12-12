@@ -1,8 +1,10 @@
 import copy
 import importlib.util
 import sys
+import threading
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
@@ -13,6 +15,7 @@ if str(commonPath) not in sys.path:
     sys.path.insert(0, str(commonPath))
 
 from common.data_manager import BaseDataManager
+from common.market_data import fetcher
 from common.market_data import reader
 
 
@@ -128,3 +131,90 @@ class DataManagerLifecycleTests(unittest.TestCase):
         self.assertEqual(write.call_args.args[1], expected)
         self.assertEqual(write.call_args.args[0], Path('memory-project') / 'sys' / 'configs' / 'common' / 'prog.config')
         self.assertTrue(issubclass(module.DataManager, BaseDataManager))
+
+
+class MarketDataFetchHandlerTests(unittest.TestCase):
+    def testFetchRunsAsynchronouslyAndReturnsOriginalResult(self):
+        ipcA       = mock.Mock()
+        queryStart = threading.Event()
+        release    = threading.Event()
+        completed  = threading.Event()
+        queryCalls = []
+        result     = {'result': 'SDF', 'data': [('original',)]}
+        ipcA.sendFARR.side_effect = lambda **kwargs: completed.set()
+
+        def fetch(symbol, target, fetchRange):
+            queryCalls.append((symbol, target, fetchRange, threading.get_ident()))
+            queryStart.set()
+            if not release.wait(2.0):
+                raise AssertionError('Fetch query was not released')
+            return result
+
+        with ThreadPoolExecutor(max_workers = 1) as executor:
+            handler = fetcher.MarketDataFetchHandler(ipcA, 'ASYNC', lambda: executor, fetch, mock.Mock())
+            registered = ipcA.addFARHandler.call_args
+            self.assertEqual(registered.args[0], 'fetchMarketData')
+            self.assertIs(registered.args[1].__self__, handler)
+            self.assertEqual(registered.kwargs, {'executionThread': 'ASYNC', 'immediateResponse': False})
+
+            callerThread = threading.get_ident()
+            self.assertIsNone(registered.args[1]('REQUESTER', 17, 'BTCUSDT', 'kline', [0, 60]))
+            self.assertTrue(queryStart.wait(1.0))
+            self.assertEqual(queryCalls[0][:3], ('BTCUSDT', 'kline', [0, 60]))
+            self.assertNotEqual(queryCalls[0][3], callerThread)
+            ipcA.sendFARR.assert_not_called()
+            release.set()
+            self.assertTrue(completed.wait(1.0))
+            ipcA.sendFARR.assert_called_once_with(targetProcess = 'REQUESTER', functionResult = result,
+                                                  requestID = 17, complete = True)
+            self.assertIs(ipcA.sendFARR.call_args.kwargs['functionResult'], result)
+
+    def testFetchExceptionReturnsUEOAndCallsInjectedLogger(self):
+        ipcA   = mock.Mock()
+        logged = threading.Event()
+        completed = threading.Event()
+        ipcA.sendFARR.side_effect = lambda **kwargs: completed.set()
+
+        def onError(error):
+            self.assertIsInstance(error, RuntimeError)
+            logged.set()
+
+        with ThreadPoolExecutor(max_workers = 1) as executor:
+            fetcher.MarketDataFetchHandler(ipcA, 'ASYNC', lambda: executor,
+                                           mock.Mock(side_effect = RuntimeError('query failed')), onError)
+            callback = ipcA.addFARHandler.call_args.args[1]
+            callback('REQUESTER', 23, 'BTCUSDT', 'kline', [0, 60])
+            self.assertTrue(logged.wait(1.0))
+            self.assertTrue(completed.wait(1.0))
+            ipcA.sendFARR.assert_called_once_with(targetProcess = 'REQUESTER',
+                                                  functionResult = {'result': 'UEO', 'data': None},
+                                                  requestID = 23, complete = True)
+
+    def testSubmitProviderIsLazyAndSubmitFailuresPropagate(self):
+        ipcA = mock.Mock()
+        executorProvider = mock.Mock()
+        fetchFunction = mock.Mock()
+        fetcher.MarketDataFetchHandler(ipcA = ipcA, executionThread = 'ASYNC',
+                                       executorProvider = executorProvider,
+                                       fetchFunction = fetchFunction, onError = mock.Mock(),
+                                       canSubmit = lambda: False)
+        executorProvider.assert_not_called()
+        callback = ipcA.addFARHandler.call_args.args[1]
+        self.assertIsNone(callback('REQUESTER', 29, 'BTCUSDT', 'kline', [0, 60]))
+        executorProvider.assert_not_called()
+        fetchFunction.assert_not_called()
+
+        ipcA = mock.Mock()
+        executor = mock.Mock()
+        executor.submit.side_effect = RuntimeError('executor stopping')
+        executorProvider = mock.Mock(return_value = executor)
+        onError = mock.Mock()
+        fetcher.MarketDataFetchHandler(ipcA = ipcA, executionThread = 'ASYNC',
+                                       executorProvider = executorProvider,
+                                       fetchFunction = fetchFunction, onError = onError)
+        callback = ipcA.addFARHandler.call_args.args[1]
+        with self.assertRaisesRegex(RuntimeError, 'executor stopping'):
+            callback('REQUESTER', 30, 'BTCUSDT', 'kline', [0, 60])
+        fetchFunction.assert_not_called()
+        onError.assert_not_called()
+        ipcA.sendFARR.assert_not_called()
