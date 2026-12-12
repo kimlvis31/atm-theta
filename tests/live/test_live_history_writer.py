@@ -4,6 +4,9 @@ ATM_DIAG_WRITER=1 ATM_WRITER_PORT=20000..65000 ATM_WRITER_PASSWORD=...
 ATM_WRITER_ID=<32 lowercase hexadecimal characters>
 Optional ATM_WRITER_DAYS=90 (30..730), ATM_WRITER_MARKERS=1 (1..10),
 ATM_WRITER_DAY_INTERVAL_MS=0 (0..500), ATM_WRITER_TIMEOUT=180 (30..600).
+ATM_WRITER_LARGE=1 enables 30..2400 days (default 730) and releases the parent's
+input reference after producer handoff; select 0ms pacing for data-only pressure.
+Independent read-only mode: ATM_DIAG_WRITER_EXPLAIN=1 (no writer/container needed).
 Run: python tests/run_tests.py test_live_history_writer
 
 The caller owns the approved ephemeral container. No files, Docker commands,
@@ -106,15 +109,21 @@ def writer_producer(channels, chunks, markers, ready, stop, complete, counts,
             channel.close()
 
 
-def source_input(days, markerCount):
-    """Only SELECTs against the explicitly fixed production port 10000."""
+def source_connection():
+    """An always-read-only connection to the fixed production port 10000."""
     import psycopg2
-    from live.core.market_data import market
     root = Path(__file__).resolve().parents[2]
     config = json.loads((root / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
-    conn = psycopg2.connect(host='127.0.0.1', port=10000, dbname=config['pg_dbName'],
-                            user=config['pg_user'], password=config['pg_password'], connect_timeout=5,
-                            options='-c default_transaction_read_only=on -c statement_timeout=15000')
+    return psycopg2.connect(host='127.0.0.1', port=10000, dbname=config['pg_dbName'],
+                           user=config['pg_user'], password=config['pg_password'], connect_timeout=5,
+                           options='-c default_transaction_read_only=on -c statement_timeout=15000')
+
+
+def source_input(days, markerCount):
+    """Only SELECTs; preload the bounded history with periodic input/RSS progress."""
+    from live.core.market_data import market
+    import psutil
+    conn = source_connection()
     try:
         conn.set_session(readonly=True, autocommit=True)
         with conn.cursor() as cur:
@@ -130,19 +139,29 @@ def source_input(days, markerCount):
                         ('BTCUSDT', market.FORMATTEDDATATYPE_FETCHED,
                          datetime.fromtimestamp(upper-days*86400, timezone.utc),
                          datetime.fromtimestamp(upper, timezone.utc), days*1440))
-            data = cur.fetchall()
+            history = []
+            inputProcess, nextReport = psutil.Process(), time.monotonic()+5
+            while True:
+                batch = cur.fetchmany(10000)
+                if not batch:
+                    break
+                if not all(all(value is not None for value in row) for row in batch):
+                    raise ValueError('Source history contains NULL')
+                history.extend(tuple(row)+(True, market.FORMATTEDDATATYPE_FETCHED) for row in batch)
+                if time.monotonic() >= nextReport:
+                    print(f'WRITER source_preload rows={len(history)} RSS_bytes={inputProcess.memory_info().rss}', flush=True)
+                    nextReport = time.monotonic()+5
             cur.execute(f'SELECT {columns} FROM klines WHERE symbol=%s AND ktype=%s '
                         'AND time >= %s ORDER BY time LIMIT %s',
                         ('BTCUSDT', market.FORMATTEDDATATYPE_STREAMED,
                          datetime.fromtimestamp(upper, timezone.utc), markerCount))
             streamed = cur.fetchall()
-        if not data or len(streamed) != markerCount:
+        if not history or len(streamed) != markerCount:
             raise ValueError('Insufficient actual history or later actual stream markers')
-        if not all(all(value is not None for value in row) for row in data + streamed):
+        if not all(all(value is not None for value in row) for row in streamed):
             raise ValueError('Source input contains NULL')
         if any(streamed[index][0] != streamed[0][0]+60*index for index in range(markerCount)):
             raise ValueError('Actual source markers are not consecutive minutes')
-        history = [tuple(row)+(True, market.FORMATTEDDATATYPE_FETCHED) for row in data]
         markers = [tuple(row)+(True, market.FORMATTEDDATATYPE_STREAMED) for row in streamed]
         return daily_chunks(history), markers
     finally:
@@ -155,6 +174,147 @@ def guard(conn, probeID):
         if cur.fetchone() != ('atm_pressure_lab', 'atm_probe', probeID):
             raise ValueError('Isolated writer database identity mismatch')
     conn.rollback()
+
+
+def original_target_chunks_select():
+    """Keep the original first CTE byte-for-byte; discard every later CTE/call."""
+    from live.core.market_data import market
+    tree = ast.parse(textwrap.dedent(inspect.getsource(market.Worker._Worker__pp_saveFetchedData)))
+    values = [node.value.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == 'batch_decompress_query'
+                      for target in node.targets)
+              and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str)]
+    if len(values) != 1:
+        raise ValueError('Original batch query changed; review required')
+    original = values[0]
+    begin = re.match(r'\s*WITH\s+target_chunks\s+AS\s*\(', original, re.IGNORECASE)
+    if begin is None:
+        raise ValueError('Original first CTE changed; review required')
+    depth, quote, closing = 1, None, None
+    index = begin.end()
+    while index < len(original):
+        char = original[index]
+        if quote:
+            if char == quote:
+                if index+1 < len(original) and original[index+1] == quote:
+                    index += 1
+                else:
+                    quote = None
+        elif char in ("'", '"'):
+            quote = char
+        elif char == '(':
+            depth += 1
+        elif char == ')':
+            depth -= 1
+            if depth == 0:
+                closing = index
+                break
+        index += 1
+    if closing is None:
+        raise ValueError('Original CTE boundary not found')
+    query = original[:closing+1]+' SELECT c_name FROM target_chunks'
+    if (query.count('%s') != 2 or 'show_chunks' not in query
+            or re.search(r'\b(decompress_chunk|compress_chunk|insert|update|delete|create|alter|drop)\b', query, re.IGNORECASE)):
+        raise ValueError('Read-only target_chunks extraction safety check failed')
+    return query
+
+
+class OriginalTargetChunksExplainTests(unittest.TestCase):
+    def test_readonly_original_target_chunks_explain(self):
+        if os.environ.get('ATM_DIAG_WRITER_EXPLAIN') != '1':
+            self.skipTest('Requires ATM_DIAG_WRITER_EXPLAIN=1; no container needed')
+        from live.core.market_data import market
+        conn = None
+        stage = 'extract_original_target_chunks'
+        try:
+            query = original_target_chunks_select()
+            stage = 'read_only_production_connect'
+            conn = source_connection()
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute("SELECT current_setting('track_commit_timestamp')")
+                print(f'EXPLAIN track_commit_timestamp={cur.fetchone()[0]} '
+                      '(current setting only; historical commit-time availability is not established)')
+                cur.execute('SELECT t_open FROM klines WHERE symbol=%s AND ktype=%s '
+                            'ORDER BY time DESC LIMIT 1', ('BTCUSDT', market.FORMATTEDDATATYPE_FETCHED))
+                latest = cur.fetchone()
+                self.assertIsNotNone(latest, 'No actual fetched kline input')
+                upper = int(latest[0])+60
+                cur.execute('SELECT t_open FROM klines WHERE symbol=%s AND ktype=%s '
+                            'AND time >= %s AND time < %s ORDER BY time LIMIT 43200',
+                            ('BTCUSDT', market.FORMATTEDDATATYPE_FETCHED,
+                             datetime.fromtimestamp(upper-30*86400, timezone.utc),
+                             datetime.fromtimestamp(upper, timezone.utc)))
+                ticks = [int(row[0]) for row in cur.fetchall()]
+                days = {}
+                for tick in ticks:
+                    days.setdefault(tick//86400, []).append(tick)
+                day = next((values for values in days.values() if len(values) == 1440
+                            and values[0] % 86400 == 0
+                            and all(tick == values[0]+index*60 for index, tick in enumerate(values))), None)
+                self.assertIsNotNone(day, 'No complete actual UTC day available in 30-day input window')
+                self.assertGreaterEqual(len(ticks), 10000, 'Need 10000 actual fetched rows')
+                for label, sample in (('UTC_day_1440', day), ('original_save_batch_10000', ticks[:10000])):
+                    stage = 'EXPLAIN_'+label
+                    began = time.perf_counter()
+                    # Analyze executes only the extracted SELECT. No write,
+                    # compression, SET, additional lookup, or retry is included.
+                    cur.execute('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+query,
+                                (['klines']*len(sample), sample))
+                    result = cur.fetchone()[0]
+                    if isinstance(result, str):
+                        result = json.loads(result)
+                    report = result[0]
+                    plan = report['Plan']
+                    self.assertEqual(plan['Actual Loops'], 1)
+                    print(f'EXPLAIN sample={label} input_rows={len(sample)} '
+                          f'unique_chunks={plan["Actual Rows"]} execution_ms={report["Execution Time"]} '
+                          f'planning_ms={report.get("Planning Time")} client_elapsed_s={time.perf_counter()-began:.6f}')
+
+                    def nodes(node, path='0'):
+                        buffers = {key: value for key, value in node.items()
+                                   if key.endswith('Blocks') or key.endswith('Read Time') or key.endswith('Write Time')}
+                        print(f'EXPLAIN node={path} type={node["Node Type"]} '
+                              f'rows_per_loop={node.get("Actual Rows")} loops={node.get("Actual Loops")} '
+                              f'actual_total_time_ms_per_loop={node.get("Actual Total Time")} '
+                              f'buffers={json.dumps(buffers, sort_keys=True)}')
+                        for index, child in enumerate(node.get('Plans', [])):
+                            nodes(child, f'{path}.{index}')
+                    nodes(plan)
+                    stage = 'readonly_chunk_catalog_comparison_'+label
+                    cur.execute('SELECT chunk_schema,chunk_name::text,range_start,range_end,is_compressed '
+                                'FROM timescaledb_information.chunks '
+                                'WHERE hypertable_name=%s AND hypertable_schema=%s '
+                                'AND range_start <= %s AND range_end > %s ORDER BY range_start',
+                                ('klines', 'public', datetime.fromtimestamp(max(sample), timezone.utc),
+                                 datetime.fromtimestamp(min(sample), timezone.utc)))
+                    catalog = cur.fetchall()
+                    print(f'EXPLAIN sample={label} overlapping_catalog_chunks={len(catalog)}')
+                    for chunkSchema, chunkName, start, end, compressed in catalog:
+                        print(f'EXPLAIN catalog_chunk schema={chunkSchema} name={chunkName} '
+                              f'start={start.isoformat()} end={end.isoformat()} compressed={compressed}')
+                    if catalog:
+                        chunkSchema, chunkName, start, end, compressed = catalog[0]
+                        cur.execute("SELECT show_chunks('klines', newer_than => %s::timestamptz - INTERVAL '1 second', "
+                                    "older_than => %s::timestamptz + INTERVAL '1 second')::text", (start, end))
+                        names = [row[0] for row in cur.fetchall()]
+                        print(f'EXPLAIN widened_one_chunk_show_chunks={json.dumps(names)} '
+                              f'schema_qualified={json.dumps(["." in name for name in names])} '
+                              f'matches_catalog_chunk_name_text={json.dumps([name == chunkName for name in names])} '
+                              f'catalog_chunk_schema={chunkSchema} catalog_chunk_name={chunkName}')
+            print('EXPLAIN scope: original first target_chunks CTE only, actual timestamp arguments; '
+                  '15s statement limit, no timeout retry, no decompression/compression or production writes. '
+                  'Node rows/time are per-loop PostgreSQL values; buffers may overlap across plan ancestors.')
+        except self.failureException:
+            raise
+        except Exception as error:
+            pgcode = getattr(error, 'pgcode', None)
+            pgcode = pgcode if isinstance(pgcode, str) and re.fullmatch('[A-Z0-9]{5}', pgcode) else 'none'
+            raise self.failureException(f'Read-only EXPLAIN failed stage={stage} '
+                                        f'class={type(error).__name__} pgcode={pgcode}; no retry; details suppressed') from None
+        finally:
+            if conn is not None:
+                conn.close()
 
 
 def initialize_schema(conn, schema):
@@ -237,19 +397,21 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
         from psycopg2.pool import ThreadedConnectionPool
         import psutil
         try:
+            large = os.environ.get('ATM_WRITER_LARGE') == '1'
             port = int(os.environ['ATM_WRITER_PORT'])
             probeID = os.environ['ATM_WRITER_ID']
             password = os.environ['ATM_WRITER_PASSWORD']
-            days = int(os.environ.get('ATM_WRITER_DAYS', '90'))
+            days = int(os.environ.get('ATM_WRITER_DAYS', '730' if large else '90'))
             markerCount = int(os.environ.get('ATM_WRITER_MARKERS', '1'))
             interval = int(os.environ.get('ATM_WRITER_DAY_INTERVAL_MS', '0'))/1000
             timeout = int(os.environ.get('ATM_WRITER_TIMEOUT', '180'))
+            pollSeconds = float(os.environ.get('ATM_WRITER_POLL_SECONDS', '2' if large else '.2'))
         except (KeyError, ValueError):
             self.fail('Missing/invalid explicit isolated writer environment; details suppressed')
         self.assertTrue(20000 <= port <= 65000 and port != 10000)
         self.assertTrue(re.fullmatch('[0-9a-f]{32}', probeID) is not None)
-        self.assertTrue(password and 30 <= days <= 730 and 1 <= markerCount <= 10
-                        and 0 <= interval <= .5 and 30 <= timeout <= 600)
+        self.assertTrue(password and 30 <= days <= (2400 if large else 730) and 1 <= markerCount <= 10
+                        and 0 <= interval <= .5 and 30 <= timeout <= 600 and .2 <= pollSeconds <= 30)
         schema = 'probe_'+uuid.uuid4().hex
         options = f'-c statement_timeout=15000 -c lock_timeout=3000 -c search_path={schema},public'
         settings = dict(host='127.0.0.1', port=port, dbname='atm_pressure_lab', user='atm_probe',
@@ -318,6 +480,15 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
             guard(check, probeID)  # MUST precede any DDL/DML or Worker write connection.
             stage = 'production_SELECT_input'
             chunks, markers = source_input(days, markerCount)
+            expected = sum(map(len, chunks))
+            firstOpen, lastClose = chunks[0][0][0], chunks[-1][-1][1]
+            actualDays = len({chunk[0][0]//86400 for chunk in chunks})
+            actualChunks = len(chunks)
+            preloadRSS = psutil.Process().memory_info().rss
+            print(f'WRITER preload_complete mode={"large" if large else "original"} '
+                  f'requested_days={days} actual_UTC_days={actualDays} rows={expected} chunks={actualChunks} '
+                  f'actual_extent_days={(lastClose-firstOpen+1)/86400:.6f} '
+                  f'preload_parent_RSS_bytes={preloadRSS}; input included in this baseline', flush=True)
             stage = 'isolated_schema_original_DDL'
             initialize_schema(check, schema)
             stage = 'isolated_descriptor_seed'
@@ -356,13 +527,20 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                                        args=(channels, chunks, markers, ready, stop, complete, counts,
                                              sent, interval, timeout))
             producer.start()
+            if large:
+                del chunks  # Spawn owns its independent input; main only needs metadata now.
             deadline, began = time.monotonic()+timeout, time.perf_counter_ns()
             self.assertTrue(ready.wait(min(15, timeout)), 'Producer readiness timeout')
             mainProcess, childProcess = psutil.Process(), psutil.Process(producer.pid)
             rssBase = mainProcess.memory_info().rss
+            childBase = childProcess.memory_info().rss
+            print(f'WRITER handoff_baseline parent_RSS_bytes={rssBase} '
+                  f'producer_input_inclusive_RSS_bytes={childBase} '
+                  f'parent_input_reference_released={large} '
+                  f'parent_change_since_preload_bytes={rssBase-preloadRSS}', flush=True)
             peakRSS, peakChildRSS, peakTaskRows, peakBufferRows = rssBase, 0, 0, 0
-            expected = sum(map(len, chunks))
             nextPoll, dbHistory, dbMarkers = 0.0, 0, set()
+            nextProgress, countMax, markerPollMax, countTotal, countCalls = 0.0, 0.0, 0.0, 0.0, 0
             while time.monotonic() < deadline:
                 self.assertTrue(producer.is_alive(), 'Producer exited unexpectedly')
                 self.assertTrue(worker._Worker__wThread.is_alive(), 'Original worker loop exited unexpectedly')
@@ -377,19 +555,42 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                 if time.monotonic() >= nextPoll:
                     stage = 'isolated_visibility_SELECT'
                     with observer.cursor() as cur:
+                        countStarted = time.perf_counter()
                         cur.execute('SELECT ktype,count(*) FROM klines WHERE symbol=%s GROUP BY ktype', ('BTCUSDT',))
                         totals = dict(cur.fetchall())
+                        countElapsed = time.perf_counter()-countStarted
+                        countMax, countTotal, countCalls = max(countMax, countElapsed), countTotal+countElapsed, countCalls+1
                         dbHistory = totals.get(market.FORMATTEDDATATYPE_FETCHED, 0)
+                        markerPollStarted = time.perf_counter()
                         cur.execute('SELECT t_open FROM klines WHERE symbol=%s AND ktype=%s AND t_open=ANY(%s)',
                                     ('BTCUSDT', market.FORMATTEDDATATYPE_STREAMED, [marker[0] for marker in markers]))
                         visible = {row[0] for row in cur.fetchall()}
+                        markerPollMax = max(markerPollMax, time.perf_counter()-markerPollStarted)
                     now = time.perf_counter_ns()
                     with traceLock:
                         for timestamp in visible-dbMarkers:
                             markersTrace.setdefault(timestamp, {})['db_visible'] = now
                     dbMarkers |= visible
-                    nextPoll = time.monotonic()+.2
+                    nextPoll = time.monotonic()+pollSeconds
                     stage = 'original_Worker_observation'
+                if time.monotonic() >= nextProgress:
+                    with dataIPC._IPCAssistant__requestLock:
+                        waiting = tuple(dataIPC._IPCAssistant__FARRs_MT)
+                    pendingRows = sum(len(item[3]['data']) for item in waiting)
+                    taskRows = sum(len(task['params']['data']) for task in queued
+                                   if task and task['type'] == 'saveDataFetchResult')
+                    with counts.get_lock():
+                        dispatched, dispatchedChunks, pausesNow, resumesNow = counts[:]
+                    print(f'WRITER progress elapsed_s={(time.perf_counter_ns()-began)/1e9:.3f} '
+                          f'dispatched_rows={dispatched}/{expected} chunks={dispatchedChunks}/{actualChunks} '
+                          f'pending_FARR_rows={pendingRows} task_count={len(queued)} task_rows={taskRows} '
+                          f'buffer_rows={worker._Worker__fetchRequests["validBufferLength"]} '
+                          f'db_rows_last_observed={dbHistory} pause={pausesNow} continue={resumesNow} '
+                          f'parent_RSS_bytes={mainProcess.memory_info().rss} '
+                          f'parent_RSS_delta_handoff_bytes={mainProcess.memory_info().rss-rssBase} '
+                          f'producer_input_inclusive_RSS_bytes={childProcess.memory_info().rss} '
+                          f'count_query_max_s={countMax:.6f}', flush=True)
+                    nextProgress = time.monotonic()+5
                 if complete.is_set() and dbHistory == expected and len(dbMarkers) == markerCount:
                     break
                 time.sleep(.01)
@@ -401,12 +602,16 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
             self.assertEqual(produced, expected)
             self.assertEqual(dbHistory, expected)
             print(f'WRITER requested_window_days={days} '
-                  f'actual_extent_days={(chunks[-1][-1][1]-chunks[0][0][0]+1)/86400:.6f} '
+                  f'actual_UTC_days={actualDays} actual_extent_days={(lastClose-firstOpen+1)/86400:.6f} '
                   f'input_rows={expected} output_history_rows={dbHistory} '
                   f'difference={dbHistory-expected} chunks={producedChunks} pause={pauses} continue={resumes} '
                   f'peak_task_rows_sampled={peakTaskRows} peak_buffer_rows_sampled={peakBufferRows} '
                   f'main_peak_RSS_delta_bytes={peakRSS-rssBase} producer_peak_RSS_bytes={peakChildRSS} '
                   f'all_rows_DB_visible_s={(time.perf_counter_ns()-began)/1e9:.6f}')
+            print(f'WRITER observer_count_calls={countCalls} total_count_s={countTotal:.6f} '
+                  f'max_count_and_MT_pump_block_s={countMax:.6f} max_marker_poll_s={markerPollMax:.6f} '
+                  f'poll_after_completion_interval_s={pollSeconds}; observer SELECTs consume DB resources '
+                  'and block this observer thread MT callback pumping while they execute')
             with traceLock:
                 for name, (calls, total, maximum) in sorted(timings.items()):
                     print(f'WRITER phase={name} calls={calls} total_s={total:.6f} max_s={maximum:.6f}')
@@ -424,7 +629,10 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                   'constructor and config-writing initialDBRead skipped, original literal DDL extracted. '
                   'Actual source rows only, missing minutes not fabricated; fresh isolated hypertables, '
                   'not a production/compressed-history performance reproduction. Queue/memory maxima sampled; '
-                  'DB visibility includes up to 200ms polling interval; profiling adds overhead. '
+                  'DB visibility includes polling/query time; profiling adds overhead. '
+                  'Parent handoff RSS baseline follows source preloading and optional input-reference release; '
+                  'libpq/Python allocator retention or later release can distort signed RSS deltas. '
+                  'Producer RSS includes its complete input copy; memory deltas are not pure queue memory. '
                   'Container owner removes all test schemas with the approved ephemeral container.')
         except self.failureException:
             raise

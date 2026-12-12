@@ -32,6 +32,524 @@ def covered_seconds(ranges, lower, upper):
 
 
 class LiveHistoryRate(unittest.TestCase):
+    def test_readonly_storage_timeline(self):
+        """Bounded evidence of chunk creation and tuple transaction ordering."""
+        if os.environ.get('ATM_DIAG_TIMELINE') != '1':
+            self.skipTest('명시 실행 필요: ATM_DIAG_TIMELINE=1 및 ATM_COLLECTION_PORT=10000')
+        self.assertEqual(os.environ.get('ATM_COLLECTION_PORT'), '10000', '명시 로컬 포트10000 전용')
+        import psycopg2
+        from psycopg2 import sql
+
+        class StopTimeline(Exception):
+            pass
+
+        root = Path(__file__).resolve().parents[2]
+        lower = datetime(2026, 12, 12, 8, 48, tzinfo=timezone.utc)
+        upper = datetime(2026, 12, 12, 9, 8, tzinfo=timezone.utc)
+        focus_lower = int(datetime(2026, 12, 12, 8, 51, tzinfo=timezone.utc).timestamp())
+        focus_upper = focus_lower + 180
+        started = time.monotonic()
+        query_count = 0
+        conn = None
+        samples = []
+        stream_klines = []
+        transaction_rows = {}
+        counted_chunks = 0
+        selected_uncompressed = None
+
+        def utc(value):
+            return value.astimezone(timezone.utc).isoformat() if value is not None else None
+
+        try:
+            config = json.loads((root / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            conn = psycopg2.connect(
+                host='127.0.0.1', port=10000, dbname=config['pg_dbName'], user=config['pg_user'],
+                password=config['pg_password'], connect_timeout=5,
+                options='-c default_transaction_read_only=on -c statement_timeout=1000')
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                def select(query, params=()):
+                    nonlocal query_count
+                    # Reserve the full one-second server deadline before starting.
+                    if query_count >= 400 or time.monotonic() - started >= 29:
+                        raise StopTimeline('안전제한: 최대400쿼리/전체30초(마지막1초 예약)')
+                    query_count += 1
+                    cur.execute(query, params)
+                    return cur.fetchall()
+
+                print(f'읽기전용 저장시계열 UTC=[{utc(lower)}, {utc(upper)}) '
+                      '최대400쿼리/건당1초/전체30초, 미압축청크당 BTCUSDT XID별 GROUP BY 1회', flush=True)
+                setting = select("SELECT current_setting('track_commit_timestamp', true), "
+                                 "to_regprocedure('pg_xact_commit_timestamp(xid)') IS NOT NULL")[0]
+                commit_available = setting[0] == 'on' and setting[1]
+                print(f'track_commit_timestamp={setting[0]} 함수지원={setting[1]} '
+                      f'커밋시각조회가능={commit_available}', flush=True)
+                commit_expr = 'pg_xact_commit_timestamp(xmin)' if commit_available else 'NULL::timestamptz'
+                for table, source in zip(PLURALS, ('ktype', 'dtype', 'attype', 'mtype')):
+                    rows = select(f'SELECT t_open, {source}, xmin::text, {commit_expr} '
+                                  f'FROM {table} WHERE symbol=%s AND time >= %s AND time < %s ORDER BY time',
+                                  ('BTCUSDT', lower, upper))
+                    by_tick = {row[0]: row[1:] for row in rows}
+                    print(f'{table} 전체20분: 행수={len(rows)} 누락분='
+                          f'{20 - len(by_tick)} source분포='
+                          f'{dict((value, sum(row[1] == value for row in rows)) for value in sorted({row[1] for row in rows}))}', flush=True)
+                    for tick in range(int(lower.timestamp()), int(upper.timestamp()), 60):
+                        if not focus_lower <= tick < focus_upper:
+                            continue
+                        row = by_tick.get(tick)
+                        print(f'{table} UTC={datetime.fromtimestamp(tick, timezone.utc).isoformat()} '
+                              f'행존재={row is not None} source/xmin/commitUTC='
+                              f'{(row[0], row[1], utc(row[2])) if row is not None else None}', flush=True)
+                    if table == 'klines':
+                        stream_klines = [(tick, int(source_value), int(xmin), commit)
+                                         for tick, source_value, xmin, commit in rows if source_value == 3]
+
+                supported = {row[0] for row in select(
+                    'SELECT column_name FROM information_schema.columns '
+                    'WHERE table_schema=%s AND table_name=%s', ('timescaledb_information', 'chunks'))}
+                required = {'chunk_schema', 'chunk_name', 'chunk_creation_time', 'range_start', 'range_end',
+                            'is_compressed', 'hypertable_name', 'hypertable_schema'}
+                if not required <= supported:
+                    raise StopTimeline(f'청크 view 미지원 열={sorted(required - supported)}; 추가 조회 중단')
+                chunks = select(
+                    'SELECT chunk_schema,chunk_name,chunk_creation_time,range_start,range_end,is_compressed '
+                    'FROM timescaledb_information.chunks WHERE hypertable_name=%s '
+                    'AND hypertable_schema=current_schema() AND chunk_creation_time >= %s '
+                    'AND chunk_creation_time < %s ORDER BY chunk_creation_time,chunk_schema,chunk_name',
+                    ('klines', lower, upper))
+                print(f'당시생성 klines청크={len(chunks)}개; 압축청크는 행 조회 생략', flush=True)
+                selected_uncompressed = sum(not chunk[5] for chunk in chunks)
+                catalog_rows = None
+                catalog_origin = '_timescaledb_catalog.chunk'
+
+                def report_catalog_error(label, exc):
+                    diag = getattr(exc, 'diag', None)
+                    print(f'{label} 실패 {type(exc).__name__} SQLSTATE={exc.pgcode} '
+                          f'SQL오류문자위치={getattr(diag, "statement_position", None)} '
+                          f'열={getattr(diag, "column_name", None)} '
+                          f'원인={str(getattr(diag, "message_primary", ""))[:240]}; '
+                          '권한/스키마 변경 없이 읽기전용 대안 사용', flush=True)
+
+                try:
+                    relation = select(
+                        'SELECT c.relkind,array_agg(a.attname::text ORDER BY a.attnum) '
+                        "FILTER (WHERE a.attname IN ('schema_name','table_name','xmin')) "
+                        'FROM pg_catalog.pg_class AS c '
+                        'JOIN pg_catalog.pg_namespace AS n ON n.oid=c.relnamespace '
+                        'LEFT JOIN pg_catalog.pg_attribute AS a ON a.attrelid=c.oid AND NOT a.attisdropped '
+                        'WHERE n.nspname=%s AND c.relname=%s GROUP BY c.oid,c.relkind',
+                        ('_timescaledb_catalog', 'chunk'))
+                    relkind, attributes = relation[0] if relation else (None, [])
+                    attributes = set(attributes or [])
+                    direct_supported = relkind == 'r' and {'schema_name', 'table_name', 'xmin'} <= attributes
+                    print(f'내부chunk관계 메타데이터 relkind={relkind} '
+                          f'필요열지원={sorted(attributes)} 일반테이블/xmin직접지원={direct_supported}', flush=True)
+                    if direct_supported:
+                        catalog_rows = select(
+                            'SELECT v.chunk_schema,v.chunk_name,v.chunk_creation_time,c.xmin::text '
+                            'FROM timescaledb_information.chunks AS v '
+                            'JOIN _timescaledb_catalog.chunk AS c '
+                            'ON c.schema_name=v.chunk_schema AND c.table_name=v.chunk_name '
+                            'WHERE v.hypertable_name=%s AND v.hypertable_schema=current_schema() '
+                            'AND v.chunk_creation_time >= %s AND v.chunk_creation_time < %s '
+                            'ORDER BY v.chunk_creation_time,v.chunk_schema,v.chunk_name',
+                            ('klines', lower, upper))
+                except psycopg2.DatabaseError as exc:
+                    report_catalog_error('내부청크카탈로그', exc)
+                if catalog_rows is not None and len(catalog_rows) != len(chunks):
+                    print('내부카탈로그 JOIN 청크수가 view와 불일치; 물리관계 카탈로그로 대조', flush=True)
+                    catalog_rows = None
+                use_minimum_xmin = catalog_rows is None
+                if catalog_rows is None:
+                    catalog_origin = 'pg_catalog.pg_class(물리chunk관계)'
+                    try:
+                        catalog_rows = select(
+                            'SELECT v.chunk_schema,v.chunk_name,v.chunk_creation_time,c.xmin::text '
+                            'FROM timescaledb_information.chunks AS v '
+                            'JOIN pg_catalog.pg_namespace AS n ON n.nspname=v.chunk_schema '
+                            'JOIN pg_catalog.pg_class AS c ON c.relnamespace=n.oid AND c.relname=v.chunk_name '
+                            'WHERE v.hypertable_name=%s AND v.hypertable_schema=current_schema() '
+                            'AND v.chunk_creation_time >= %s AND v.chunk_creation_time < %s '
+                            'ORDER BY v.chunk_creation_time,v.chunk_schema,v.chunk_name',
+                            ('klines', lower, upper))
+                    except psycopg2.DatabaseError as exc:
+                        report_catalog_error('물리청크 pg_class 대안', exc)
+                print(f'청크1행 표본기준={"BTCUSDT 최소xmin::text::bigint" if use_minimum_xmin else "BTCUSDT 최초event time"}; '
+                      '최소xmin도 현재 남은 tuple 중 최소이며 삭제/UPDATE/freeze/wrap 이전 최초입력은 증명하지 않습니다.', flush=True)
+                if catalog_rows is not None:
+                    catalog = [{'chunk': f'{schema}.{name}', 'created': created, 'xmin': int(xmin)}
+                               for schema, name, created, xmin in catalog_rows]
+                    regressions = [(a['chunk'], utc(a['created']), a['xmin'],
+                                    b['chunk'], utc(b['created']), b['xmin'])
+                                   for a, b in zip(catalog, catalog[1:]) if a['xmin'] > b['xmin']]
+                    print(f'카탈로그행 직접대조 origin={catalog_origin}: 청크={len(catalog)} '
+                          f'view청크와개수일치={len(catalog) == len(chunks)} '
+                          f'생성순카탈로그xmin비감소={not regressions} '
+                          f'비교쌍={max(0, len(catalog) - 1)} 역전수={len(regressions)} '
+                          f'역전쌍(청크/생성UTC/xmin)={regressions}', flush=True)
+                    for tick, _, xmin, commit in stream_klines:
+                        if not focus_lower <= tick < focus_upper:
+                            continue
+                        earlier = [row for row in catalog if row['xmin'] <= xmin]
+                        later = [row for row in catalog if row['xmin'] >= xmin]
+                        before = max(earlier, key=lambda row: row['xmin']) if earlier else None
+                        after = min(later, key=lambda row: row['xmin']) if later else None
+
+                        def catalog_summary(row):
+                            if row is None:
+                                return None
+                            ties = [item for item in catalog if item['xmin'] == row['xmin']]
+                            return {'대표chunk': row['chunk'], 'catalog_xmin': row['xmin'],
+                                    'stream_xmin차이': row['xmin'] - xmin, '동일xmin청크수': len(ties),
+                                    'creationUTC최소': utc(min(item['created'] for item in ties)),
+                                    'creationUTC최대': utc(max(item['created'] for item in ties))}
+
+                        print(f'카탈로그최근접 origin={catalog_origin} streamKlineUTC='
+                              f'{datetime.fromtimestamp(tick, timezone.utc).isoformat()} xmin={xmin} '
+                              f'commitUTC={utc(commit)} 앞={catalog_summary(before)} '
+                              f'뒤={catalog_summary(after)}', flush=True)
+                for position, (schema, name, created, range_start, range_end, compressed) in enumerate(chunks, 1):
+                    if compressed:
+                        continue
+                    # Names come from catalog and are quoted as identifiers.
+                    grouped_commit = ('pg_xact_commit_timestamp(xid_text::xid)' if commit_available
+                                      else 'NULL::timestamptz')
+                    query = sql.SQL(
+                        'SELECT min_open,min_time,xid_text,{commit},row_count FROM ('
+                        'SELECT xmin::text AS xid_text,min(t_open) AS min_open,min(time) AS min_time,'
+                        'count(*) AS row_count FROM {chunk} '
+                        'WHERE symbol=%s AND time >= %s AND time < %s GROUP BY xmin::text'
+                        ') AS per_xid ORDER BY xid_text::bigint').format(
+                            commit=sql.SQL(grouped_commit), chunk=sql.Identifier(schema, name))
+                    rows = select(query, ('BTCUSDT', range_start, range_end))
+                    counted_chunks += 1
+                    for _, _, xid, _, count in rows:
+                        transaction_rows[int(xid)] = transaction_rows.get(int(xid), 0) + int(count)
+                    if not rows:
+                        continue
+                    chosen = min(rows, key=lambda row: int(row[2]) if use_minimum_xmin else row[0])
+                    tick, row_time, xmin, commit, _ = chosen
+                    samples.append({'created': created, 'xmin': int(xmin), 'chunk': f'{schema}.{name}',
+                                    'tick': tick, 'range_start': range_start, 'range_end': range_end})
+
+                by_age = sorted(samples, key=lambda row: (row['range_start'], row['range_end'], row['chunk']))
+                print(f'행표본수={len(samples)} '
+                      f'과거범위순처음/끝={([row["chunk"] for row in by_age[:3]], [row["chunk"] for row in by_age[-3:]])} '
+                      f'생성순처음/끝={([row["chunk"] for row in samples[:3]], [row["chunk"] for row in samples[-3:]])}', flush=True)
+                regressions = [(a['chunk'], a['xmin'], b['chunk'], b['xmin'])
+                               for a, b in zip(samples, samples[1:]) if a['xmin'] > b['xmin']]
+                print(f'생성순 xmin(32bit원값) 비감소={not regressions} '
+                      f'비교쌍={max(0, len(samples) - 1)} 감소쌍수={len(regressions)} '
+                      f'최초3쌍={regressions[:3]}', flush=True)
+                for tick, _, xmin, commit in stream_klines:
+                    if not focus_lower <= tick < focus_upper:
+                        continue
+                    before = [row for row in samples if row['xmin'] <= xmin]
+                    after = [row for row in samples if row['xmin'] >= xmin]
+                    before = max(before, key=lambda row: (row['xmin'], row['created'])) if before else None
+                    after = min(after, key=lambda row: (row['xmin'], row['created'])) if after else None
+
+                    def render(row):
+                        return None if row is None else {
+                            'chunk': row['chunk'], 'creationUTC': utc(row['created']), 'xmin': row['xmin'],
+                            'eventUTC': datetime.fromtimestamp(row['tick'], timezone.utc).isoformat(),
+                            'xmin차이': row['xmin'] - xmin}
+
+                    print(f'streamKline {datetime.fromtimestamp(tick, timezone.utc).isoformat()} '
+                          f'xmin={xmin} commitUTC={utc(commit)} '
+                          f'가장가까운앞={render(before)} 가장가까운뒤={render(after)}', flush=True)
+        except StopTimeline as exc:
+            print(f'시계열 진단 중단: {exc}; 부분 관측만 유효', flush=True)
+        except Exception as exc:
+            print(f'시계열 진단 중단: SELECT 환경/미지원/제한 오류 ({type(exc).__name__}); '
+                  '추가 조회 없음, 연결상세 생략, 부분 관측만 유효', flush=True)
+        finally:
+            if conn is not None:
+                conn.close()
+            print('XID별BTCUSDT행수는 당시생성·현재미압축청크의 부분집계: '
+                  f'완료청크={counted_chunks}/{selected_uncompressed} '
+                  '같은XID는 조회한 청크끼리만 합산했으며 전체DB/전체기간/전체트랜잭션의 수량이 아닙니다.', flush=True)
+            for label, predicate in (
+                    ('7797 < xmin < 8827', lambda xid: 7797 < xid < 8827),
+                    ('8827 < xmin < 8850', lambda xid: 8827 < xid < 8850),
+                    ('xmin >= 8850 (8850 포함)', lambda xid: xid >= 8850)):
+                counts = [count for xid, count in transaction_rows.items() if predicate(xid)]
+                print(f'XID부분집계 {label}: 고유XID수={len(counts)} '
+                      f'정확1440행XID수={sum(count == 1440 for count in counts)} '
+                      f'행수합={sum(counts)} 최대XID행수={max(counts, default=0)}', flush=True)
+            print(f'구간경계 별도: xmin=7797 행수={transaction_rows.get(7797, 0)} '
+                  f'xmin=8827 행수={transaction_rows.get(8827, 0)}', flush=True)
+            print(f'시계열 종료 쿼리수={query_count} 경과={time.monotonic() - started:.3f}초; '
+                  'xmin은 현재 보이는 tuple 버전의 트랜잭션ID이고 생성/삽입벽시각이 아닙니다. '
+                  'UPDATE/freeze/XID wrap 및 동시성으로 순서가 달라질 수 있습니다. '
+                  '내부카탈로그 xmin도 현재 카탈로그행 버전이므로 생성 후 UPDATE 여부에 따라 달라집니다. '
+                  'pg_class xmin 역시 관계 메타데이터 UPDATE로 바뀔 수 있어 최초관계 생성TXID를 보장하지 않습니다. '
+                  '청크생성은 최초행 커밋시각을 증명하지 않습니다. 커밋추적 비활성/NULL이면 '
+                  '생성시각과 TXID순서의 간접대조만 가능하며 시간/처리량 추정에 한계가 있습니다.', flush=True)
+
+    def test_restart_gap_diagnostic(self):
+        """Restart observation and original-method, memory-only path replay."""
+        if os.environ.get('ATM_DIAG_RESTART') != '1':
+            self.skipTest('명시 실행 필요: ATM_DIAG_RESTART=1 및 ATM_COLLECTION_PORT=10000')
+        self.assertEqual(os.environ.get('ATM_COLLECTION_PORT'), '10000', '재시작 진단은 명시 포트10000 전용')
+        import copy
+        import queue
+        from collections import deque
+        from live.core.exchange.binance_api import BinanceAPIManager
+        from live.core.market_data import market
+        import psycopg2
+        import requests
+
+        root = Path(__file__).resolve().parents[2]
+        restart = int(datetime(2026, 12, 12, 9, 2, tzinfo=timezone.utc).timestamp())
+        targets = ('kline', 'depth', 'aggTrade', 'metric')
+        sources = ('ktype', 'dtype', 'attype', 'mtype')
+
+        def utc(tick):
+            return datetime.fromtimestamp(tick, timezone.utc).isoformat()
+
+        def compact(ticks):
+            result = []
+            for tick in sorted(ticks):
+                if result and result[-1][1] + 60 == tick:
+                    result[-1][1] = tick
+                else:
+                    result.append([tick, tick])
+            return [(utc(a), utc(b + 59)) for a, b in result]
+
+        missing = {}
+        metric_null = []
+        conn = None
+        try:
+            config = json.loads((root / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            conn = psycopg2.connect(
+                host='127.0.0.1', port=10000, dbname=config['pg_dbName'], user=config['pg_user'],
+                password=config['pg_password'], connect_timeout=5,
+                options='-c default_transaction_read_only=on -c statement_timeout=5000')
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                print('재시작 실제DB 대조: UTC09:02~09:03 두 분; 전후 UTC08:59~09:07 표시', flush=True)
+                for target, table, source in zip(targets, PLURALS, sources):
+                    cur.execute(f'SELECT t_open, {source} FROM {table} WHERE symbol=%s '
+                                'AND time >= %s AND time < %s ORDER BY time',
+                                ('BTCUSDT', datetime.fromtimestamp(restart - 180, timezone.utc),
+                                 datetime.fromtimestamp(restart + 360, timezone.utc)))
+                    rows = dict(cur.fetchall())
+                    for tick in range(restart - 180, restart + 360, 60):
+                        print(f'{target} {utc(tick)} 행존재={tick in rows} source={rows.get(tick)}', flush=True)
+                    missing[target] = [tick for tick in (restart, restart + 60) if tick not in rows]
+                    column = f'{table}_dummyranges'
+                    cur.execute(f'SELECT coalesce(jsonb_array_length({column}),0) '
+                                'FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                    length = cur.fetchone()
+                    self.assertTrue(length is not None and length[0] <= 4096, 'descriptor 없음/4096구간 제한 초과')
+                    cur.execute(f'SELECT {column} FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                    dummy = cur.fetchone()[0] or []
+                    overlaps = [(utc(a), utc(b)) for a, b in dummy
+                                if a < restart + 120 and b >= restart]
+                    print(f'{target} 실제누락={compact(missing[target])} '
+                          f'descriptor dummy재시작중첩(양끝포함)={overlaps}', flush=True)
+                for date in ('2026-11-29', '2026-12-12'):
+                    lower = int(datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
+                    upper = min(lower + 86400, restart + 24 * 60)
+                    cur.execute('SELECT t_open, mtype, open_interest IS NULL, open_interest_value IS NULL, '
+                                'long_short_ratio IS NULL FROM metrics WHERE symbol=%s '
+                                'AND time >= %s AND time < %s ORDER BY time',
+                                ('BTCUSDT', datetime.fromtimestamp(lower, timezone.utc),
+                                 datetime.fromtimestamp(upper, timezone.utc)))
+                    rows = {row[0]: row[1:] for row in cur.fetchall()}
+                    nulls = [tick for tick, row in rows.items() if row[0] == 3 and any(row[1:])]
+                    metric_null.extend(nulls)
+                    print(f'metric {date} source3 NULL={len(nulls)}분 {compact(nulls)} '
+                          f'5분버킷={[utc(t) for t in sorted({t // 300 * 300 for t in nulls})]}', flush=True)
+                    for tick in sorted({tick + delta for tick in nulls for delta in (-60, 0, 60)}):
+                        print(f'  metric전후 {utc(tick)} 5분={utc(tick // 300 * 300)} '
+                              f'(source,OI_NULL,OIvalue_NULL,LS_NULL)={rows.get(tick)}', flush=True)
+        except self.failureException:
+            raise
+        except Exception as exc:
+            self.fail(f'재시작 로컬 조회 실패 ({type(exc).__name__}); 연결상세 생략')
+        finally:
+            if conn is not None:
+                conn.close()
+
+        # Read only bounded lifecycle records; never start a logger/runtime.
+        lifecycle = []
+        read_bytes = 0
+        files = sorted((root / 'logs/live/core').glob('2026-12-12*.log'))
+        for path in files[:16]:
+            size = path.stat().st_size
+            if size > 20_000_000 or read_bytes + size > 50_000_000:
+                print(f'로그 안전크기 제한: {path.name} 미검증', flush=True)
+                continue
+            read_bytes += size
+            with path.open(encoding='utf-8') as stream:
+                for line in stream:
+                    try:
+                        record = json.loads(line)
+                        stamp = datetime.fromisoformat(record['timestamp'].replace('Z', '+00:00')).timestamp()
+                    except (ValueError, KeyError, TypeError):
+                        continue
+                    message = str(record.get('message', '')).splitlines()
+                    message = message[0] if message else ''
+                    if (restart - 180 <= stamp < restart + 360
+                            and any(word in message.lower() for word in
+                                    ('shutdown', 'terminat', 'initializ', 'started', 'startup', 'starting'))):
+                        lifecycle.append((stamp, record.get('process'), message[:240], path.name))
+        for stamp, process, message, filename in sorted(lifecycle):
+            print(f'종료/시작로그 UTC={utc(stamp)} process={process} file={filename} {message}', flush=True)
+        if not lifecycle:
+            print('설정된 로그 범위에 종료/시작 기록 없음; 실제 프로세스 종료시각을 추정하지 않습니다.', flush=True)
+        if len(files) > 16:
+            print('로그16파일 제한으로 일부 파일 미검증', flush=True)
+
+        head_status = {}
+        with requests.Session() as session:
+            session.trust_env = False
+            session.auth = None
+            session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+            last_start = None
+            for target, archive in (('depth', 'bookDepth'), ('aggTrade', 'aggTrades')):
+                if last_start is not None:
+                    time.sleep(max(0, last_start + 1.1 - time.monotonic()))
+                last_start = time.monotonic()
+                url = ('https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/'
+                       f'data/futures/um/daily/{archive}/BTCUSDT/BTCUSDT-{archive}-2026-12-12.zip')
+                try:
+                    with session.head(url, timeout=(5, 10), allow_redirects=False) as response:
+                        status = response.status_code
+                except Exception as exc:
+                    self.fail(f'재시작 HEAD 실패 ({type(exc).__name__}); 추가 요청 중단')
+                print(f'재시작ZIP HEAD {url} HTTP={status}; 현재 제공여부이며 재시작 당시 응답은 아닙니다.', flush=True)
+                if status not in (200, 404):
+                    self.fail(f'HEAD HTTP={status}; 418/429 포함 비정상응답 즉시 중단, 재시도 없음')
+                head_status[target] = status
+
+        class RecordingBoundary:
+            def __init__(self):
+                self.results = []
+
+            def sendFARR(self, targetProcess, functionResult, requestID, complete):
+                if targetProcess != 'DATAMANAGER':
+                    raise AssertionError('예상 밖 IPC 대상')
+                self.results.append(copy.deepcopy(functionResult))
+
+            def sendFAR(self, **kwargs):
+                if kwargs.get('targetProcess') not in ('GUI', 'BINANCEAPI'):
+                    raise AssertionError('예상 밖 FAR 대상')
+
+            def sendPRDEDIT(self, **kwargs):
+                if kwargs.get('targetProcess') != 'GUI':
+                    raise AssertionError('예상 밖 PRDEDIT 대상')
+
+        boundary = RecordingBoundary()
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        api.ipcA = boundary
+        api.config_BinanceAPI = {'print_Error': True, 'print_Warning': False, 'print_Update': False}
+        api._BinanceAPIManager__binance_visionExecutor = None
+        api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__binance_TWM_StreamingData = {
+            'BTCUSDT': {'quotePrecision': 2, 'quantityPrecision': 3,
+                        'metrics': {'buffer': deque(), 'metrics': {}, 'lastInterval': None,
+                                    'lastStream': None, 'waitingFetch': False}, 'updatedTypes': 0}}
+
+        def receive_original(target, result, mode):
+            # Exact production receive/filter handler, with only recording IPC.
+            worker = market.Worker.__new__(market.Worker)
+            worker._Worker__ipcA = boundary
+            worker._Worker__taskQueue = queue.Queue()
+            buffer = {'data': [], 'availableRanges': None, 'dummyRanges': None}
+            worker._Worker__marketData = {'BTCUSDT': {
+                f'{target}s_availableRanges': None,
+                f'_fetch_{target}s_{"fill" if mode == "FILL" else "refetch"}': buffer,
+                f'_fetch_{target}s_import': {'availableRanges': None}}}
+            request = {'type': mode, 'symbol': 'BTCUSDT', 'fetchedRanges': [],
+                       'fetchTargetRanges': [result['fetchedRange']]}
+            requests_state = {'active': {name: {} for name in targets},
+                              'pending': {name: set() for name in targets},
+                              'pauseRequested': False, 'validBufferLength': 0}
+            requests_state['active'][target][7] = request
+            worker._Worker__fetchRequests = requests_state
+            worker._Worker__fetchStatus = {f'fetchSpeed_{name}': None for name in targets}
+            worker._Worker__th_saveDataFetchResult({'params': {
+                'requestID': 7, 'target': target, 'fetchedRange': result['fetchedRange'],
+                'status': 'complete', 'data': copy.deepcopy(result['data'])}})
+            print(f'원본Worker {target} {mode}: 버퍼행={len(buffer["data"])} '
+                  f'유효저장대상={requests_state["validBufferLength"]} '
+                  f'dummyRanges={buffer["dummyRanges"]}', flush=True)
+            return buffer, requests_state
+
+        for target in targets:
+            ticks = missing[target]
+            if not ticks:
+                ticks = sorted({tick for actual in missing.values() for tick in actual})
+                print(f'{target}: 자체DB누락 없음; 다른 자료형에서 실제 관측한 재시작 '
+                      f'공통공백={compact(ticks)}을 조건부 입력으로 경로만 대조합니다.', flush=True)
+                if not ticks:
+                    continue
+            fetch_ranges = [[tick, tick + 59] for tick in ticks]
+            files = []
+            if head_status.get(target) == 200:
+                archive = 'bookDepth' if target == 'depth' else 'aggTrades'
+                files = [f'data/futures/um/daily/{archive}/BTCUSDT/BTCUSDT-{archive}-2026-12-12.zip']
+            tasks = api._BinanceAPIManager__generateFetchTasks(target, files, 'timestamp', fetch_ranges)
+            evidence = ('HEAD실측' if target in head_status else '파일미제공 조건부(이 자료형 HEAD 안함)')
+            print(f'원본generateFetchTasks {target} {evidence} '
+                  f'현재시각={utc(time.time())} 입력={fetch_ranges} '
+                  f'결과={[(task["source"], task.get("dummyFill"), task["fetchTarget"]) for task in tasks]}', flush=True)
+            for task in tasks:
+                if not task.get('dummyFill'):
+                    continue  # No REST client or Vision executor may be invoked.
+                boundary.results.clear()
+                handler = getattr(api, '_BinanceAPIManager__handleFetchTask_VISION_' + target)
+                handler('BTCUSDT', 'dm', task, True, 7)
+                self.assertTrue(boundary.results, '원본 dummy formatting/dispatch 결과 없음')
+                for result in boundary.results[:]:
+                    print(f'원본dummy formatter {target} '
+                          f'분/source={[(utc(row[0]), row[-1]) for row in result["data"]]}', flush=True)
+                    self.assertTrue(all(row[-1] == market.FORMATTEDDATATYPE_DUMMY for row in result['data']))
+                    for mode in ('FILL', 'REFETCH'):
+                        buffer, state = receive_original(target, result, mode)
+                        self.assertEqual(state['validBufferLength'], 0)
+                        if mode == 'REFETCH':
+                            self.assertFalse(buffer['data'])
+            print(f'{target}: SQL저장 제외 원본상수={market._FORMATTEDDATATYPE_NOSAVE}; '
+                  'DB writer/flush는 실행하지 않았습니다.', flush=True)
+
+        # Reproduce fetched->poll->internal-stream using original methods, no client.
+        buckets = sorted({tick // 300 * 300 for tick in metric_null})
+        if not buckets:
+            buckets = [restart // 300 * 300]
+        for bucket in buckets:
+            tick = next((tick for tick in metric_null if tick // 300 * 300 == bucket), bucket)
+            for case in ('both_present', 'open_interest_only', 'long_short_only'):
+                metrics = {'buffer': deque(), 'metrics': {}, 'lastInterval': None,
+                           'lastStream': None, 'waitingFetch': False}
+                api._BinanceAPIManager__binance_TWM_StreamingData['BTCUSDT']['metrics'] = metrics
+                oi = [{'timestamp': bucket * 1000, 'sumOpenInterest': '1', 'sumOpenInterestValue': '2'}]
+                ls = [{'timestamp': bucket * 1000, 'longShortRatio': '3'}]
+                if case == 'open_interest_only':
+                    ls = []
+                elif case == 'long_short_only':
+                    oi = []
+                task = {'status': 'fetched', 'fetchTarget': None,
+                        'data': ((tick, tick + 59), (bucket, bucket + 299), oi, ls)}
+                api._BinanceAPIManager__handleFetchTask_REST_metric('BTCUSDT', 'poll', task, True, 7)
+                produced = metrics['metrics'].get(tick)
+                self.assertIsNotNone(produced, '원본REST poll→stream 결과 없음')
+                self.assertEqual(produced[-1], market.FORMATTEDDATATYPE_STREAMED)
+                if case != 'both_present':
+                    self.assertEqual(produced[2:5], (None, None, None))
+                else:
+                    self.assertEqual(produced[2:5], (1.0, 2.0, 3.0))
+                print(f'명시적합성응답 원본REST_handler→poll→stream '
+                      f'실제NULL기준분={utc(tick)} 5분버킷={utc(bucket)} case={case} '
+                      f'결과수치={produced[2:5]} source={produced[-1]}', flush=True)
+        print('증거한계: 현재DB·현재HEAD·기존로그 및 원본 메서드 메모리 재현입니다. '
+              '과거 HTTP 응답/실제종료 직전 메시지는 재생하지 않았습니다. '
+              '합성응답은 코드 경로 재현이며 당시 한쪽 API 부재를 확정하지 않습니다. '
+              '운영 메서드/시계/임계값은 교체하지 않았고 생성자·작업루프·DB writer는 실행하지 않았습니다.', flush=True)
+
     def test_full_gap_archive_diagnostic(self):
         """Exhaustive, resumable local-gap versus same-day archive comparison."""
         if os.environ.get('ATM_DIAG_FULL_GAPS') != '1':

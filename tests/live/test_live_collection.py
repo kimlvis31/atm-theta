@@ -50,6 +50,206 @@ def exact_ranges(ticks):
 
 
 class LiveCollectionSnapshot(unittest.TestCase):
+    def test_optional_original_trade_diagnostic(self):
+        """Original three minutes, using public access only and bounded memory."""
+        if os.environ.get('ATM_DIAG_TRADE_ORIGINAL') != '1':
+            return
+        import csv
+        import hashlib
+        import io
+        import zipfile
+        import requests
+        from decimal import Decimal
+        from bisect import bisect_left, bisect_right
+        targets = (1797062520, 1797062580, 1797063180)
+        budget, last_finished = 32, None
+        source, archived = None, {}
+        session = requests.Session()
+        session.trust_env = False
+        session.auth = None
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+        def request(url, params=None, head=False, cap=None, allowed=()):
+            nonlocal budget, last_finished
+            if not budget:
+                raise self.failureException('기존분 진단: 32요청 상한; 추가 요청 중단')
+            if last_finished is not None:
+                time.sleep(max(0, 1.1 - (time.monotonic() - last_finished)))
+            budget -= 1
+            try:
+                with session.request('HEAD' if head else 'GET', url, params=params,
+                                     timeout=(5, 30 if cap else 10), stream=True,
+                                     allow_redirects=False) as response:
+                    status = response.status_code
+                    if status in allowed:
+                        return status, None
+                    if not 200 <= status < 300:
+                        raise self.failureException(f'기존분 진단 HTTP={status}; 전체 요청 중단')
+                    if head:
+                        size = int(response.headers.get('Content-Length', 0))
+                        if size > 200 * 1024 * 1024:
+                            raise self.failureException('공개ZIP 압축200MiB 상한 초과; 중단')
+                        return status, None
+                    if cap is None:
+                        result = response.json()
+                        if not isinstance(result, list):
+                            raise self.failureException('기존분 공개 응답 형식 오류; 중단')
+                        return status, result
+                    output = io.BytesIO()
+                    for chunk in response.iter_content(1024 * 1024):
+                        if output.tell() + len(chunk) > cap:
+                            raise self.failureException('공개자료 크기 상한 초과; 중단')
+                        output.write(chunk)
+                    output.seek(0)
+                    return status, output
+            finally:
+                last_finished = time.monotonic()
+
+        def rest(endpoint, params, allowed=()):
+            return request('https://fapi.binance.com/fapi/v1/' + endpoint,
+                           {'symbol': 'BTCUSDT', **params}, allowed=allowed)
+
+        print('\n기존08:02/03/13 UTC 공개 raw 증거 진단: 최대32요청/무인증/무우회', flush=True)
+        try:
+            url = ('https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/'
+                   'daily/trades/BTCUSDT/BTCUSDT-trades-2026-12-12.zip')
+            status, _ = request(url, head=True, allowed=(404,))
+            print(f'당일 trades ZIP HEAD HTTP={status}', flush=True)
+            if status == 200:
+                _, checksum_data = request(url + '.CHECKSUM', cap=4096)
+                checksum = checksum_data.getvalue().decode('ascii').split()[0]
+                if len(checksum) != 64 or any(c not in '0123456789abcdefABCDEF' for c in checksum):
+                    raise self.failureException('CHECKSUM 형식 오류; 중단')
+                _, data = request(url, cap=200 * 1024 * 1024)
+                if hashlib.sha256(data.getbuffer()).hexdigest().lower() != checksum.lower():
+                    raise self.failureException('기존분 ZIP SHA256 불일치; 중단')
+                with zipfile.ZipFile(data) as archive:
+                    entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+                    if (len(entries) != 1 or not entries[0].filename.lower().endswith('.csv')
+                            or entries[0].file_size > 1536 * 1024 * 1024):
+                        raise self.failureException('ZIP CSV/해제1.5GiB 상한 위반; 중단')
+                    with archive.open(entries[0]) as stream:
+                        for row in csv.reader(io.TextIOWrapper(stream, encoding='utf-8-sig', newline='')):
+                            if not row or not row[0].isdigit():
+                                continue
+                            timestamp = int(row[4])
+                            if any(t * 1000 - 60000 <= timestamp < (t + 60) * 1000 + 60000 for t in targets):
+                                archived[int(row[0])] = (Decimal(row[2]), timestamp)
+                data.close()
+                source = 'SHA256검증된당일trades아카이브'
+                print(f'공개ZIP 검증/CSV순회 완료; 대상±1분 raw문맥행={len(archived)}', flush=True)
+            else:
+                # Exactly one unauthenticated access probe; no credential or
+                # alternative-host fallback when access requires authentication.
+                status, probe = rest('historicalTrades', {'limit': 1}, allowed=(401, 403))
+                print(f'당일ZIP미공개; historicalTrades 무인증 접근 HTTP={status}', flush=True)
+                if status in (401, 403):
+                    print('공개 raw 접근 불가: 인증 요청/우회 없이 즉시 종료. 기존3분 개별체결 원인 미확정.', flush=True)
+                    return
+                if not probe or not all(key in probe[0] for key in ('id', 'qty', 'time')):
+                    raise self.failureException('historicalTrades 공개 probe 형식 오류; 중단')
+                source = '무인증historicalTrades'
+            _, candle_rows = rest('klines', {'interval': '1m', 'startTime': targets[0] * 1000,
+                                            'endTime': (targets[-1] + 60) * 1000 - 1, 'limit': 500})
+            candles = {int(row[0]) // 1000: row for row in candle_rows}
+            for tick in targets:
+                begin, end = tick * 1000, (tick + 60) * 1000
+                aggregate = {}
+                params = {'startTime': begin - 1000, 'endTime': end + 999, 'limit': 1000}
+                after = False
+                for _ in range(4):
+                    if not budget:
+                        break
+                    _, page = rest('aggTrades', params)
+                    if not page:
+                        break
+                    aggregate.update((int(row['a']), row) for row in page)
+                    if any(int(row['T']) >= end for row in page):
+                        after = True
+                        break
+                    if len(page) < 1000:
+                        break
+                    next_id = max(int(row['a']) for row in page) + 1
+                    if 'fromId' in params and next_id <= params['fromId']:
+                        raise self.failureException('agg ID페이지 진행 없음; 중단')
+                    params = {'fromId': next_id, 'limit': 1000}
+                rows = [aggregate[key] for key in sorted(aggregate)]
+                selected = [row for row in rows if begin <= int(row['T']) < end]
+                context = [row for row in rows if begin - 1000 <= int(row['T']) < end + 1000]
+                if not context:
+                    print(f'{utc(tick)} agg자료 없음/요청상한: 원인 미확정', flush=True)
+                    continue
+                raw = {key: value for key, value in archived.items()
+                       if begin - 60000 <= value[1] < end + 60000}
+                full_raw = source == 'SHA256검증된당일trades아카이브'
+                if not full_raw:
+                    lower = min(int(row['f']) for row in context)
+                    upper = max(int(row['l']) for row in context)
+                    next_id = lower
+                    for _ in range(11):
+                        if not budget:
+                            break
+                        _, page = rest('historicalTrades', {'fromId': next_id, 'limit': 1000})
+                        if not page:
+                            break
+                        raw.update((int(row['id']), (Decimal(row['qty']), int(row['time']))) for row in page)
+                        last_id = max(int(row['id']) for row in page)
+                        if last_id >= upper:
+                            full_raw = True
+                            break
+                        if last_id < next_id:
+                            raise self.failureException('raw ID페이지 진행 없음; 중단')
+                        next_id = last_id + 1
+                ids = sorted(raw)
+                minute = [key for key in ids if begin <= raw[key][1] < end]
+                evidence, crossing, quantity_diff = [], [], []
+                for row in context:
+                    first_id, last_id = int(row['f']), int(row['l'])
+                    members = ids[bisect_left(ids, first_id):bisect_right(ids, last_id)]
+                    covered = full_raw and (source == '무인증historicalTrades' or
+                                             bool(ids and ids[0] <= first_id <= last_id <= ids[-1]))
+                    if covered:
+                        gaps, cursor = [], first_id
+                        for key in members:
+                            if cursor < key:
+                                gaps.append((cursor, key - 1))
+                            cursor = key + 1
+                        if cursor <= last_id:
+                            gaps.append((cursor, last_id))
+                        if gaps:
+                            evidence.append((row['a'], first_id, last_id, row['T'], gaps))
+                        total = sum((raw[key][0] for key in members), Decimal(0))
+                        if total != Decimal(row['q']):
+                            quantity_diff.append((row['a'], str(Decimal(row['q']) - total)))
+                    times = [raw[key][1] for key in members]
+                    if times and (min(times) < begin <= max(times) or min(times) < end <= max(times)):
+                        crossing.append((row['a'], first_id, last_id, row['T'], min(times), max(times)))
+                candle = candles.get(tick)
+                raw_qty = sum((raw[key][0] for key in minute), Decimal(0))
+                agg_qty = sum((Decimal(row['q']) for row in selected), Decimal(0))
+                agg_count = sum(int(row['l']) - int(row['f']) + 1 for row in selected)
+                gaps = [(a['a'], b['a']) for a, b in zip(rows, rows[1:]) if int(b['a']) != int(a['a']) + 1]
+                raw_gaps = [(a + 1, b - 1) for a, b in zip(minute, minute[1:]) if b != a + 1]
+                minute_complete = full_raw and (source == 'SHA256검증된당일trades아카이브' or
+                                                (any(int(r['T']) < begin for r in rows) and after and not gaps))
+                print(f'{utc(tick)} source={source} raw범위취득={full_raw} '
+                      f'agg앞뒤경계={any(int(r["T"]) < begin for r in rows)}/{after} aggID불연속={gaps} '
+                      f'candle(n,v)={(candle[8], candle[5]) if candle else None} '
+                      f'raw(고유ID수,q)=({len(minute)},{raw_qty}) agg(span수,q)=({agg_count},{agg_qty}) '
+                      f'rawID범위={(minute[0], minute[-1]) if minute else None} '
+                      f'raw분내ID불연속={raw_gaps} '
+                      f'candle수=raw수={int(candle[8]) == len(minute) if candle and minute_complete else "미확정"}', flush=True)
+                print(f'  agg범위내raw누락(a,f,l,T,ID범위)={evidence} '
+                      f'경계걸침={crossing} 개별q합과aggq차이={quantity_diff}', flush=True)
+                print('  미재현/취득불완전은 누락 없음의 증거가 아닙니다. 사후 REST/아카이브와 당시 stream 증거를 구분합니다.', flush=True)
+        except self.failureException:
+            raise
+        except Exception as exc:
+            raise self.failureException(f'기존분 공개 진단 실패 ({type(exc).__name__}); 추가 요청 중단') from None
+        finally:
+            session.close()
+            print(f'기존분 공개 진단 종료: 요청={32 - budget}/32; 키/인증/프록시/임시파일 사용 없음', flush=True)
+
     def test_optional_archive_count_diagnostic(self):
         if os.environ.get('ATM_DIAG_ARCHIVE_COUNT') != '1':
             return
@@ -1089,3 +1289,144 @@ class LiveCollectionSnapshot(unittest.TestCase):
         if not expected:
             self.skipTest('초기 시작/종료 유예: 아직 검증할 성숙한 완전 구간이 없습니다.')
         print('판정: 네 자료형 각각의 성숙한 완전 UTC 구간 연속성 확인 완료')
+
+
+class PublicMetricPollPathTests(unittest.TestCase):
+    def test_actual_public_response_poll_path(self):
+        """Next real UTC bucket, public responses and unchanged production handlers."""
+        if os.environ.get('ATM_DIAG_POLL_PATH') != '1':
+            self.skipTest('명시 실행 필요: ATM_DIAG_POLL_PATH=1')
+        try:
+            buckets = int(os.environ.get('ATM_POLL_PATH_BUCKETS', '1'))
+        except ValueError:
+            self.fail('ATM_POLL_PATH_BUCKETS는 1..3 정수여야 합니다.')
+        self.assertTrue(1 <= buckets <= 3)
+        import requests
+        from live.core.exchange.binance_api import BinanceAPIManager
+
+        endpoints = (
+            ('openInterestHist', ('sumOpenInterest', 'sumOpenInterestValue')),
+            ('globalLongShortAccountRatio', ('longShortRatio',)),
+        )
+        first = (int(time.time()) // 300 + 1) * 300
+        deadline = time.monotonic() + (buckets + 1) * 300 + 60
+        lastSent, requestsCount = {}, {name: 0 for name, _ in endpoints}
+        print(f'실제 poll 경로: 다음 UTC버킷={utc(first)} 버킷상한={buckets}; '
+              '원본 int(time.time()) > tick+3 조건(최초 +4초) 후 OI→LS 순서, '
+              '부재한 endpoint만 버킷+30/90/180/270초 재확인합니다.', flush=True)
+
+        def wait_until(timestamp):
+            nextReport = time.monotonic() + 30
+            while time.time() < timestamp:
+                self.assertLess(time.monotonic(), deadline, 'poll 경로 전체 관측 제한시간 초과')
+                if time.monotonic() >= nextReport:
+                    print(f'poll 경로 대기 UTC={utc(time.time())} 목표={utc(timestamp)}', flush=True)
+                    nextReport = time.monotonic() + 30
+                time.sleep(min(1, max(.01, timestamp-time.time())))
+
+        def run_original(bucket, responses, label):
+            # A fresh data-only object isolates each actual-response snapshot.
+            # No constructor/client, request scheduler, DB, or app is started.
+            api = BinanceAPIManager.__new__(BinanceAPIManager)
+            api.config_BinanceAPI = {'print_Error': True, 'print_Warning': False, 'print_Update': False}
+            metrics = {'buffer': [], 'metrics': {}, 'lastInterval': None,
+                       'lastStream': None, 'waitingFetch': True}
+            api._BinanceAPIManager__binance_TWM_StreamingData = {
+                'BTCUSDT': {'metrics': metrics, 'updatedTypes': 0}}
+            task = {'status': 'fetched', 'fetchTarget': None,
+                    'data': ((bucket, bucket+59), (bucket, bucket+299),
+                             responses['openInterestHist'], responses['globalLongShortAccountRatio'])}
+            api._BinanceAPIManager__handleFetchTask_REST_metric('BTCUSDT', 'poll', task, True, 7)
+            self.assertEqual(task['status'], 'complete', '원본 poll formatter 처리 미완료')
+            produced = metrics['metrics'].get(bucket)
+            self.assertIsNotNone(produced, '원본 poll→internal stream 결과 없음')
+            formatted = task['data'][0]
+            print(f'실제응답 원본경로 {label} bucket={utc(bucket)} '
+                  f'formatted_source={formatted[-1]} formatted_values={formatted[2:5]} '
+                  f'stream_source={produced[-1]} stream_values={produced[2:5]} '
+                  f'stream_has_all_values={all(value is not None for value in produced[2:5])} '
+                  f'closed={produced[-2]}', flush=True)
+
+        with requests.Session() as session:
+            session.trust_env = False  # No environment proxy/.netrc authentication.
+            session.auth = None
+            session.proxies.clear()
+            session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+            def fetch(endpoint, keys, bucket, label):
+                # Per-endpoint monotonic spacing, including all correction GETs.
+                while endpoint in lastSent and time.monotonic()-lastSent[endpoint] < 10:
+                    self.assertLess(time.monotonic(), deadline, 'endpoint 간격 대기 제한시간 초과')
+                    time.sleep(max(0, min(.25, 10-(time.monotonic()-lastSent[endpoint]))))
+                self.assertLess(time.monotonic(), deadline, '공개 GET 전 관측 제한시간 초과')
+                sent = time.time()
+                lastSent[endpoint] = time.monotonic()
+                requestsCount[endpoint] += 1
+                params = {'symbol': 'BTCUSDT', 'period': '5m', 'startTime': bucket*1000,
+                          'endTime': (bucket+299)*1000, 'limit': 500}
+                try:
+                    with session.get(f'https://fapi.binance.com/futures/data/{endpoint}',
+                                     params=params, timeout=(5, 10), allow_redirects=False) as response:
+                        if response.status_code != 200:
+                            raise self.failureException(
+                                f'공개 GET 즉시 중단 endpoint={endpoint} HTTP={response.status_code}; 재시도 없음')
+                        data = response.json()
+                    if not isinstance(data, list):
+                        raise ValueError('Response must be a list')
+                    for row in data:
+                        if (not isinstance(row, dict) or not isinstance(row.get('timestamp'), int)
+                                or any(key not in row or not math.isfinite(float(row[key])) for key in keys)):
+                            raise ValueError('Malformed public response row')
+                except self.failureException:
+                    raise
+                except Exception as error:
+                    raise self.failureException(
+                        f'공개 GET 즉시 중단 endpoint={endpoint} class={type(error).__name__}; '
+                        '추가요청/재시도 없음, 상세정보 생략') from None
+                received = time.time()
+                present = any(row['timestamp'] == bucket*1000 for row in data)
+                print(f'실제공개응답 {label} endpoint={endpoint} UTC={utc(sent)} '
+                      f'bucket_offset_s={sent-bucket:.3f} elapsed_s={received-sent:.3f} '
+                      f'rows={len(data)} current_bucket_present={present} '
+                      f'timestamps={[row["timestamp"] for row in data]}', flush=True)
+                return data, present, received
+
+            delayedBucket = None
+            for index in range(buckets):
+                bucket = first + index*300
+                wait_until(bucket+4)
+                self.assertGreater(int(time.time()), bucket+3, '원본 poll 시간조건 미충족')
+                responses, present, receivedAt = {}, {}, {}
+                for endpoint, keys in endpoints:
+                    responses[endpoint], present[endpoint], receivedAt[endpoint] = fetch(
+                        endpoint, keys, bucket, 'initial_poll')
+                run_original(bucket, responses, 'initial_poll')
+                if all(present.values()):
+                    print(f'poll bucket={utc(bucket)} 최초 양쪽 가용; 이 버킷 추가요청 없음', flush=True)
+                    continue
+                delayedBucket = bucket
+                for offset in (30, 90, 180, 270):
+                    wait_until(bucket+offset)
+                    for endpoint, keys in endpoints:
+                        if present[endpoint]:
+                            continue
+                        responses[endpoint], present[endpoint], receivedAt[endpoint] = fetch(
+                            endpoint, keys, bucket, f'correction_+{offset}s')
+                    print(f'poll 보정대조 bucket={utc(bucket)} planned_offset={offset} '
+                          f'endpoint_present={present} '
+                          f'response_snapshot_age_s='
+                          f'{ {name: round(time.time()-receivedAt[name], 3) for name, _ in endpoints} }', flush=True)
+                    run_original(bucket, responses, f'correction_+{offset}s')
+                    if all(present.values()):
+                        print(f'poll 지연표본 보정가능 최초관측 bucket={utc(bucket)} '
+                              f'offset_s={time.time()-bucket:.3f}; 추가요청 중단', flush=True)
+                        break
+                print(f'poll 지연표본 최종 bucket={utc(bucket)} endpoint_present={present}; '
+                      '해당 버킷 보정관측 완료 후 전체 종료', flush=True)
+                break
+        print(f'poll 경로 요약 endpoint_GET횟수={requestsCount} '
+              f'지연버킷={utc(delayedBucket) if delayedBucket is not None else "관측없음"}', flush=True)
+        print('한계: 현재 실제 공개응답으로 원본 fetched→poll→internal stream 경로만 관측합니다. '
+              '보정 시 이미 정상인 endpoint는 이전 실제응답을 유지하며 응답 시각 차이를 표시합니다. '
+              '보정 GET은 이 진단에만 있는 가용시각 조사이며 운영 poll의 자동 재요청을 뜻하지 않습니다. '
+              '다른 프로세스/실앱/DB/인증/프록시/주문 및 시계·타이머 변경은 하지 않습니다.', flush=True)

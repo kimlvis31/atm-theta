@@ -127,6 +127,128 @@ def unique_bytes(value):
     return size(value)
 
 
+def backlog_producer(queues, limits, ready, finished, stop, slots, counters, result, deadline):
+    """Read one UTC day at a time; never transfer preloaded history at spawn."""
+    import psutil
+    import psycopg2
+    from multiprocessing.reduction import ForkingPickler
+    from common.comm import ipc
+    from live.core.exchange.binance_api import BinanceAPIManager
+    assistant = ipc.IPCAssistant('BINANCEAPI', queues)
+    process = psutil.Process()
+    api = BinanceAPIManager.__new__(BinanceAPIManager)
+    api.ipcA = assistant
+    api._BinanceAPIManager__binance_visionExecutor = None
+    api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+    layouts = (
+        ('kline', 'klines', '2019-09-08', 'ktype',
+         't_open,t_close,p_open,p_high,p_low,p_close,ntrades,v,q,v_tb,q_tb'),
+        ('depth', 'depths', '2023-01-01', 'dtype',
+         't_open,t_close,bids5,bids4,bids3,bids2,bids1,bids0,asks0,asks1,asks2,asks3,asks4,asks5'),
+        ('aggTrade', 'aggtrades', '2019-12-31', 'attype',
+         't_open,t_close,quantity_buy,quantity_sell,ntrades_buy,ntrades_sell,notional_buy,notional_sell'))
+    reason = 'not_started'
+    conn = None
+
+    def permitted():
+        nonlocal reason
+        if stop.is_set():
+            reason = 'parent_stop'
+        elif time.monotonic() >= deadline:
+            reason = '300s_limit'
+        elif psutil.virtual_memory().available < 8 * 1024**3:
+            reason = 'available_memory_below_8GiB'
+        elif process.memory_info().rss >= 1024**3:
+            reason = 'producer_RSS_1GiB'
+        else:
+            return True
+        return False
+
+    def send(requester, requestID):
+        nonlocal conn, reason
+        try:
+            config = json.loads((Path(__file__).resolve().parents[2] /
+                                 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            conn = psycopg2.connect(host='127.0.0.1', port=10000, dbname=config['pg_dbName'],
+                                    user=config['pg_user'], password=config['pg_password'], connect_timeout=5,
+                                    options='-c default_transaction_read_only=on -c statement_timeout=10000')
+            conn.set_session(readonly=True)
+            upper = int(datetime(2026, 12, 13, tzinfo=timezone.utc).timestamp())
+            for index, (target, table, start, source, columns) in enumerate(layouts):
+                if not limits[index]:
+                    continue
+                sampled = False
+                lower = int(datetime.strptime(start, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
+                handler = getattr(api, '_BinanceAPIManager__handleFetchTask_VISION_' + target)
+                while lower < upper and permitted():
+                    with counters.get_lock():
+                        remaining = limits[index] - counters[index]
+                    if remaining <= 0:
+                        break
+                    with conn.cursor(name='backlog_day') as cur:
+                        cur.itersize = 1440
+                        cur.execute(f'SELECT {columns},{source} FROM {table} '
+                                    f'WHERE symbol=%s AND time >= %s AND time < %s AND {source} IN (0,1) '
+                                    'ORDER BY time LIMIT %s',
+                                    ('BTCUSDT', datetime.fromtimestamp(lower, timezone.utc),
+                                     datetime.fromtimestamp(min(lower + 86400, upper), timezone.utc),
+                                     min(1440, remaining)))
+                        rows = cur.fetchmany(1440)
+                    conn.commit()  # End the read-only day transaction/cursor.
+                    formatted = [tuple(row[:-1]) + (True, row[-1]) for row in rows]
+                    del rows
+                    for chunk in daily_chunks(formatted):
+                        while permitted() and not slots.acquire(timeout=0.1):
+                            pass
+                        if not permitted():
+                            break
+                        task = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunk]}
+                        if not sampled:
+                            envelope = ('BINANCEAPI', ipc._MESSAGETYPE_FARR,
+                                        ({'target': target, 'fetchedRange': [chunk[0][0], chunk[-1][1]],
+                                          'status': 'fetching', 'data': chunk}, requestID, False))
+                            wire_size = len(ForkingPickler.dumps(envelope))
+                            print(f'BACKLOG producer_sample PID={os.getpid()} target={target} rows={len(chunk)} '
+                                  f'source0={sum(row[-1] == 0 for row in chunk)} '
+                                  f'source1={sum(row[-1] == 1 for row in chunk)} '
+                                  f'actual_queue_envelope_pickle_bytes={wire_size} '
+                                  f'chunk_unique_python_bytes={unique_bytes(chunk)} '
+                                  f'producer_RSS={process.memory_info().rss}', flush=True)
+                            del envelope
+                            sampled = True
+                        handler('BTCUSDT', 'dm', task, False, requestID)
+                        if task['status'] != 'complete':
+                            raise RuntimeError('Original formatted handler did not complete')
+                        with counters.get_lock():
+                            counters[index] += len(chunk)
+                            counters[3] += 1
+                    lower += 86400
+                if not permitted():
+                    break
+            if permitted():
+                reason = 'actual_data_exhausted_or_requested_limits_reached'
+        except Exception as error:
+            reason = 'producer_error_' + type(error).__name__
+        finally:
+            if conn is not None:
+                conn.close()
+            result.put(reason)
+            finished.set()
+
+    try:
+        assistant.addFARHandler('backlogFetch', send, executionThread=ipc._THREADTYPE_MT,
+                                immediateResponse=False)
+        ready.set()
+        while not stop.is_set() and time.monotonic() < deadline:
+            assistant.processFARs()
+            stop.wait(0.01)
+    finally:
+        assistant.terminate()
+        for channel in queues.values():
+            channel.cancel_join_thread()
+            channel.close()
+
+
 class RecordingIPC:
     """Only the IPC boundary is substituted; no production method is replaced."""
     def __init__(self):
@@ -153,6 +275,275 @@ class RecordingIPC:
 
 
 class LiveHistoryPipelineTests(unittest.TestCase):
+    def test_controlled_receiver_backlog(self):
+        if os.environ.get('ATM_DIAG_BACKLOG') != '1':
+            return
+        import psutil
+        from common.comm import ipc
+        caps = (3820000, 2080000, 3660000)
+        names = ('ATM_BACKLOG_KLINES', 'ATM_BACKLOG_DEPTHS', 'ATM_BACKLOG_AGGTRADES')
+        try:
+            limits = tuple(int(os.environ.get(name, default))
+                           for name, default in zip(names, ('100000', '100000', '0')))
+        except ValueError:
+            raise self.failureException('Backlog row limits must be integers') from None
+        self.assertTrue(all(0 <= value <= cap for value, cap in zip(limits, caps))
+                        and 0 < sum(limits) <= 7300000, 'Per-type/total backlog row limits exceeded')
+        self.assertGreaterEqual(psutil.virtual_memory().available, 8 * 1024**3,
+                                'Available memory below 8GiB: experiment not started')
+        context = multiprocessing.get_context('spawn')
+        queues = {name: context.Queue() for name in ('DATAMANAGER', 'BINANCEAPI', 'GUI')}
+        ready, finished, stop = (context.Event() for _ in range(3))
+        slots = context.BoundedSemaphore(4)
+        counters = context.Array('q', 4)
+        result = context.Queue()
+        deadline = time.monotonic() + 300
+        producer = context.Process(target=backlog_producer,
+                                   args=(queues, limits, ready, finished, stop, slots, counters, result, deadline))
+        assistant = None
+        reason, acknowledged, received_rows = 'not_started', 0, 0
+        reports_at = 0
+        exit_code = None
+        try:
+            assistant = ipc.IPCAssistant('DATAMANAGER', queues)
+            worker, _, _ = minimal_worker(assistant)
+            tasks = worker._Worker__taskQueue
+            consumer = psutil.Process()
+            baseline = consumer.memory_info().rss
+            producer.start()
+            child = psutil.Process(producer.pid)
+            print(f'BACKLOG controlled receiver={consumer.pid} producer={producer.pid} port=10000 '
+                  f'row_limits={dict(zip(names, limits))} in_flight_chunks<=4 '
+                  'range_end=2026-12-13T00:00:00Z(exclusive); main has no history preload; '
+                  'original callbacks enqueue tasks, save handlers never run', flush=True)
+            while not ready.is_set():
+                if time.monotonic() >= deadline or not producer.is_alive():
+                    raise self.failureException('Backlog producer readiness failed')
+                time.sleep(0.05)
+            assistant.sendFAR('BINANCEAPI', 'backlogFetch', {},
+                              farrHandler=worker._Worker__farr_getDataFetchRequestResult)
+            while True:
+                assistant.processFARRs()  # Original Worker callback only.
+                with tasks.mutex:
+                    chunk_count = len(tasks.queue)
+                    arrived = list(tasks.queue)[acknowledged:]
+                received_rows += sum(len(task['params']['data']) for task in arrived)
+                for _ in range(chunk_count - acknowledged):
+                    slots.release()  # Only acknowledge completed receiver callbacks.
+                acknowledged = chunk_count
+                with counters.get_lock():
+                    sent = tuple(counters[:])
+                rss = consumer.memory_info().rss
+                child_rss = child.memory_info().rss if producer.is_alive() else 0
+                if received_rows >= reports_at or finished.is_set():
+                    with assistant._IPCAssistant__requestLock:
+                        pending = tuple(assistant._IPCAssistant__FARRs_MT)
+                    pending_rows = sum(len(item[3]['data']) for item in pending if isinstance(item[3], dict))
+                    sample = arrived[0]['params']['data'][:128] if arrived else []
+                    print(f'BACKLOG received_rows={received_rows} stored_task_chunks={chunk_count} '
+                          f'pending_callback_rows={pending_rows} sent_by_type={sent[:3]} '
+                          f'transit_rows_estimate={max(0, sum(sent[:3]) - received_rows - pending_rows)} '
+                          f'consumer_PID={consumer.pid} consumer_RSS={rss} consumer_RSS_delta={rss-baseline} '
+                          f'consumer_peak_wset={getattr(consumer.memory_info(), "peak_wset", None)} '
+                          f'producer_PID={producer.pid} producer_RSS={child_rss} '
+                          f'available_memory={psutil.virtual_memory().available} '
+                          f'sample_rows={len(sample)} sample_python_bytes={unique_bytes(sample)}', flush=True)
+                    reports_at = received_rows + 100000
+                if rss >= 4 * 1024**3:
+                    reason = 'consumer_RSS_4GiB'
+                elif child_rss >= 1024**3:
+                    reason = 'producer_RSS_1GiB'
+                elif psutil.virtual_memory().available < 8 * 1024**3:
+                    reason = 'available_memory_below_8GiB'
+                elif time.monotonic() >= deadline:
+                    reason = '300s_limit'
+                elif finished.is_set() and received_rows == sum(sent[:3]):
+                    reason = result.get(timeout=1)
+                elif not producer.is_alive():
+                    reason = 'producer_exited_before_delivery_completed'
+                else:
+                    time.sleep(0.02)
+                    continue
+                break
+            print(f'BACKLOG stop={reason} receiver_pending_rows={received_rows}; '
+                  'controlled no-save receiver experiment, not production writing or PID5132 replay. '
+                  'No reverse fitting to 2.7GB; envelope sizes are actual sampled serialization, '
+                  'Python sample size and RSS include different allocation/IPC costs.', flush=True)
+        finally:
+            stop.set()
+            if producer.pid is not None:
+                producer.join(3)
+                if producer.is_alive():
+                    producer.terminate()
+                    producer.join(3)
+                if producer.is_alive():
+                    producer.kill()
+                    producer.join(3)
+                exit_code = producer.exitcode
+                if not producer.is_alive():
+                    producer.close()
+            if assistant is not None:
+                assistant.terminate()
+            for channel in (*queues.values(), result):
+                channel.cancel_join_thread()
+                channel.close()
+        self.assertFalse(reason.startswith('producer_error_') or reason.startswith('producer_exited'), reason)
+
+    def test_original_vision_aggtrade_memory(self):
+        """One real Vision day through the unchanged fetched-stage formatter."""
+        if os.environ.get('ATM_DIAG_VISION_MEMORY') != '1':
+            return
+        import hashlib
+        import inspect
+        import io
+        import zipfile
+        import requests
+        import psutil
+        import polars
+        from live.core.exchange.binance_api import BinanceAPIManager
+        date = os.environ.get('ATM_VISION_DATE', '2026-12-06')
+        try:
+            day = datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+            self.assertLess(day.timestamp(), int(time.time()) // 86400 * 86400,
+                            'ATM_VISION_DATE must be a completed past UTC day')
+        except ValueError:
+            raise self.failureException('ATM_VISION_DATE must be YYYY-MM-DD') from None
+        process = psutil.Process()
+        started = time.perf_counter()
+        observations = []
+
+        def observe(stage, frame=None, result=None, extra=None):
+            memory = process.memory_info()
+            frames = {}
+            if frame is not None:
+                for name, value in frame.f_locals.items():
+                    if isinstance(value, polars.DataFrame):
+                        frames[name] = {'rows': value.height, 'estimated_bytes': value.estimated_size()}
+            if isinstance(result, polars.DataFrame):
+                frames['returned_dataframe'] = {'rows': result.height, 'estimated_bytes': result.estimated_size()}
+            entry = {'stage': stage, 'seconds': round(time.perf_counter() - started, 6),
+                     'rss': memory.rss, 'peak_wset': getattr(memory, 'peak_wset', None),
+                     'line': frame.f_lineno if frame else None, 'dataframes': frames, 'extra': extra}
+            observations.append(entry)
+            print(f'VISION_MEMORY {entry}', flush=True)
+
+        url = ('https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/data/futures/um/'
+               f'daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-{date}.zip')
+        observe('before_download', extra={'date': date})
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                with session.get(url + '.CHECKSUM', timeout=(5, 10), allow_redirects=False,
+                                 stream=True) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise self.failureException(f'Vision CHECKSUM HTTP={response.status_code}; stopped')
+                    checksum_bytes = response.raw.read(4097)
+                    if len(checksum_bytes) > 4096:
+                        raise self.failureException('Vision CHECKSUM size limit exceeded')
+                    checksum = checksum_bytes.decode('ascii').split()[0]
+                    if len(checksum) != 64 or any(c not in '0123456789abcdefABCDEF' for c in checksum):
+                        raise self.failureException('Vision CHECKSUM format invalid')
+                time.sleep(1.1)
+                output = io.BytesIO()
+                with session.get(url, timeout=(5, 30), allow_redirects=False, stream=True) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise self.failureException(f'Vision ZIP HTTP={response.status_code}; stopped')
+                    for chunk in response.iter_content(1024 * 1024):
+                        if output.tell() + len(chunk) > 200 * 1024 * 1024:
+                            raise self.failureException('Vision compressed 200MiB limit exceeded')
+                        output.write(chunk)
+                payload = output.getvalue()
+                output.close()
+                del output, chunk
+            if hashlib.sha256(payload).hexdigest().lower() != checksum.lower():
+                raise self.failureException('Vision SHA256 mismatch')
+            # Metadata-only preflight; no CSV decompression or parsing here.
+            with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                entries = [entry for entry in archive.infolist() if not entry.is_dir()]
+                if (len(entries) != 1 or not entries[0].filename.lower().endswith('.csv')
+                        or entries[0].file_size > 1536 * 1024 * 1024):
+                    raise self.failureException('Vision single CSV / 1.5GiB expanded limit violated')
+                expanded_size = entries[0].file_size
+            compressed_size = len(payload)
+            observe('verified_compressed_bytes', extra={'compressed_bytes': compressed_size,
+                                                       'declared_csv_bytes': expanded_size})
+        except self.failureException:
+            raise
+        except Exception as error:
+            raise self.failureException(f'Vision input unavailable ({type(error).__name__}); details suppressed') from None
+
+        class Boundary:
+            rows = 0
+            calls = 0
+
+            def sendFARR(self, targetProcess, functionResult, requestID, complete):
+                if targetProcess != 'DATAMANAGER' or functionResult['target'] != 'aggTrade':
+                    raise AssertionError('Unexpected original dispatch boundary')
+                self.rows += len(functionResult['data'])
+                self.calls += 1
+                observe('original_dispatch_boundary', extra={'rows': self.rows, 'calls': self.calls})
+
+        boundary = Boundary()
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        api.ipcA = boundary
+        api._BinanceAPIManager__binance_visionExecutor = None
+        api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        # Explicit formatting metadata matches the BTCUSDT example embedded in
+        # binance_api.py; this is not a current exchangeInfo validation.
+        api._BinanceAPIManager__binance_TWM_StreamingData = {
+            'BTCUSDT': {'quantityPrecision': 3, 'quotePrecision': 8}}
+        lower = int(day.timestamp())
+        task = {'status': 'fetched', 'dummyFill': False,
+                'fetchTarget': (None, [(lower, lower + 86400 - 1)]), 'data': payload}
+        del payload  # Task owns the sole retained diagnostic ZIP reference.
+        handler = api._BinanceAPIManager__handleFetchTask_VISION_aggTrade
+        lines, first_line = inspect.getsourcelines(handler)
+        markers = ('with zipfile.ZipFile', 'fetchedAggTrades = polars.read_csv',
+                   'if not fetchedAggTrades.is_empty()', 'fetchedAggTrades = (fetchedAggTrades.lazy()',
+                   'aggTrades_dict = {', 'del fetchedAggTrades',
+                   "fetchTask['status'] = 'formatted'", 'self.ipcA.sendFARR')
+        selected = {first_line + index: text.strip() for index, text in enumerate(lines)
+                    if any(marker in text for marker in markers)}
+        seen = set()
+
+        def trace(frame, event, arg):
+            if frame.f_code is not handler.__func__.__code__:
+                return None
+            if event == 'line' and frame.f_lineno in selected and frame.f_lineno not in seen:
+                seen.add(frame.f_lineno)
+                observe('original_line: ' + selected[frame.f_lineno], frame)
+            return trace
+
+        def profile(frame, event, arg):
+            module = frame.f_globals.get('__name__', '')
+            name = frame.f_code.co_name
+            if event == 'return' and module == 'zipfile' and name == 'read' and isinstance(arg, bytes):
+                observe('zipfile.read_return', frame, extra={'expanded_bytes': len(arg)})
+            elif module.startswith('polars') and name in ('read_csv', 'collect'):
+                if event == 'call' or (event == 'return' and isinstance(arg, polars.DataFrame)):
+                    observe(f'original_polars_{name}_{event}', frame, arg)
+
+        previous_trace, previous_profile = sys.gettrace(), sys.getprofile()
+        observe('before_original_fetched_stage')
+        try:
+            sys.settrace(trace)
+            sys.setprofile(profile)
+            handler('BTCUSDT', 'dm', task, True, 1)
+        finally:
+            sys.setprofile(previous_profile)
+            sys.settrace(previous_trace)
+            observe('after_original_handler', extra={'task_status': task['status'],
+                                                     'dispatch_rows': boundary.rows})
+        self.assertEqual(task['status'], 'complete')
+        print('VISION_MEMORY scope: real one-day ZIP and unchanged production ZipFile/read_csv/collect/format/dispatch. '
+              'Only IPC boundary records counts without payload duplication; no DB, manager constructor, GC calls, '
+              'algorithm substitution or files. Precision metadata=3/8 from embedded example; not current exchangeInfo. '
+              'RSS is current process memory; peak_wset is process lifetime high-water (None if unsupported); '
+              'DataFrame estimated_size excludes Python/allocator/native overhead. Trace/profile add timing overhead; '
+              'not a complete running-service reproduction.', flush=True)
+
     def test_logical_history_pipeline(self):
         if os.environ.get('ATM_DIAG_PIPELINE') != '1':
             self.skipTest('Requires ATM_DIAG_PIPELINE=1 and ATM_COLLECTION_PORT')
