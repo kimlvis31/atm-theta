@@ -3,7 +3,7 @@ import ipc
 from common.market_analysis import analyzers
 from common.market_data import aggregators
 import auxiliaries
-from common.trade_core import auxiliaries_trade
+from common.trade_core import fees, margin, slippage, trade_control_tracker
 from common.neural_networks import neural_networks
 import constants
 from common.trade_strat import teffunctions
@@ -106,7 +106,7 @@ DUMMYFRAMES = constants.DUMMYFRAMES
 #Internal Constants
 _FETCHCHUNKSIZE    = 1440
 _PROCESSTIMEOUT_NS = 100e6
-_TRADINGFEE                = auxiliaries_trade.TRADINGFEE
+_TRADINGFEE                = fees.TRADINGFEE
 _MARKETOPENLOSSRATE        = 0.0015
 _BASEASSETALLOCATABLERATIO = 0.95
 _ASSETPRECISIONS = {'USDT': 8,
@@ -300,7 +300,7 @@ class Simulation:
         #[5]: Format Positions
         sc_positions = dict()
         sRange       = self.__simulationRange
-        func_gitct   = auxiliaries_trade.getInitializedTradeControlTracker
+        func_gitct   = trade_control_tracker.getInitializedTradeControlTracker
         func_gnitt   = auxiliaries.getNextIntervalTickTimestamp
         for symbol, position_def in self.__positions_def.items():
             #[5-1]: Generation Range Determination
@@ -1029,7 +1029,7 @@ class Simulation:
             if   o_orderType == 'LIMIT':  t_price = o_price
             elif o_orderType == 'MARKET': 
                 if self.__considerSlippage:
-                    t_price = auxiliaries_trade.getSlippedPrice(side            = o_side,
+                    t_price = slippage.getSlippedPrice(side            = o_side,
                                                                 quantity        = o_quantity,
                                                                 reference_price = o_price,
                                                                 depth           = depth_prev,
@@ -1062,8 +1062,8 @@ class Simulation:
         func_rlr         = self.__readLiquidationReport
         func_ct          = self.__checkTrade
         func_rab         = self.__releaseAllocatedBalance
-        get_mmraa        = auxiliaries_trade.getMaintenanceMarginRateAndAmount
-        compute_liqPrice = auxiliaries_trade.computeLiquidationPrice
+        get_mmraa        = margin.getMaintenanceMarginRateAndAmount
+        compute_liqPrice = margin.computeLiquidationPrice
 
         #[2]: Update Positions
         for symbol, position in positions.items():
@@ -1756,7 +1756,7 @@ class Simulation:
 
         #[2]: Trade Control Tracker Update
         if ocr['tcTrackerUpdate'] is not None:
-            auxiliaries_trade.updateTradeControlTracker(position                  = position,
+            trade_control_tracker.updateTradeControlTracker(position                  = position,
                                                         tradeControlTrackerUpdate = ocr['tcTrackerUpdate'], 
                                                         updateMode                = 'onComplete')
             
@@ -1916,7 +1916,7 @@ class Simulation:
                                 quantity_new        = quantity_new,
                                 entryPrice_new      = entryPrice_new,
                                 walletBalance       = ocr_result['walletBalance'],
-                                tradeControlTracker = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker']))
+                                tradeControlTracker = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker']))
             
             #[2-3]: Update Periodic Report
             self.__updatePeriodicReport_onTrade(timestamp     = ocr_result['timestamp'],
@@ -1951,7 +1951,7 @@ class Simulation:
                             quantity_new        = 0,
                             entryPrice_new      = None,
                             walletBalance       = liqReport['walletBalance'],
-                            tradeControlTracker = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker']))
+                            tradeControlTracker = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker']))
 
         #[4]: Update Periodic Report
         self.__updatePeriodicReport_onTrade(timestamp     = liqReport['timestamp'],
@@ -1969,7 +1969,7 @@ class Simulation:
 
         #[6]: Trade Hanlders & Trade Control Tracker Clearing
         position['_tradeHandlers'].clear()
-        position['tradeControlTracker'] = auxiliaries_trade.getInitializedTradeControlTracker()
+        position['tradeControlTracker'] = trade_control_tracker.getInitializedTradeControlTracker()
 
         #[7]: Report Clearing
         position['_liquidationReport'] = None

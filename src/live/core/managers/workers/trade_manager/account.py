@@ -2,7 +2,7 @@
 from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSED
 import ipc
 import auxiliaries
-from common.trade_core import auxiliaries_trade
+from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker
 import constants
 from common.trade_strat import teffunctions
 
@@ -97,7 +97,7 @@ _VIRTUALACCOUNTDBANNOUNCEMENT_POSITIONDATANAMES = {'quantity',
 
 
 #Trade Constants ----------------------------------------------------------------------------------
-_TRADINGFEE                                   = auxiliaries_trade.TRADINGFEE
+_TRADINGFEE                                   = fees.TRADINGFEE
 _TRADE_ANALYSISHANDLINGFILTER_KLINECLOSEPRICE = 0.005
 _TRADE_MAXIMUMOCRGENERATIONATTEMPTS           = 5
 _TRADE_TRADEHANDLER_LIFETIME_NS               = int(KLINTERVAL_S*1e9/5)
@@ -347,7 +347,7 @@ class Account:
         func_rab    = self.__releaseAllocatedBalance
         func_cpt    = self.__checkPositionTradability
         func_rmtalu = self.__requestMarginTypeAndLeverageUpdate
-        func_clp    = auxiliaries_trade.computeLiquidationPrice
+        func_clp    = margin.computeLiquidationPrice
 
         #[2]: Save previous data
         assets_prev    = {assetName: {dKey: asset[dKey]    for dKey in _GUIANNOUCEMENT_ASSETDATANAMES}    for assetName, asset    in assets.items()}
@@ -761,7 +761,7 @@ class Account:
                     'unrealizedPNL':           None,
                     'liquidationPrice':        None,
                     #Trade Control
-                    'tradeControlTracker': auxiliaries_trade.getInitializedTradeControlTracker(),
+                    'tradeControlTracker': trade_control_tracker.getInitializedTradeControlTracker(),
                     #Positional Distribution
                     'assumedRatio':        0,
                     'allocatedBalance':    0,
@@ -1280,7 +1280,7 @@ class Account:
                 tcTracker['slExited'] = None
         #---[5-2]: Control Tracker Save (If Not Based On Expired Linearized Analysis Result)
         if not ar_expired:
-            tcTracker_copied = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = tcTracker)
+            tcTracker_copied = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = tcTracker)
             self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
                                     prdAddress = ('ACCOUNTS', lID, 'positions', symbol, 'tradeControlTracker'), 
                                     prdContent = tcTracker_copied)
@@ -1362,7 +1362,7 @@ class Account:
         tcs_loaded = self.__tradeConfigurations_loaded
         currencies = self.__currencies
         assets     = self.__assets
-        func_gfOCRs   = auxiliaries_trade.getFormattedOCRString
+        func_gfOCRs   = order_formatting.getFormattedOCRString
         func_allocBal = self.__allocateBalance
 
         #[2]: Trade Handlers Processing
@@ -1503,7 +1503,7 @@ class Account:
                     continue
 
                 #[2-5-1-5]: Server Filter Test
-                serverFilterTest = auxiliaries_trade.checkServerFilters(serverFilters = serverFilters,
+                serverFilterTest = order_filters.checkServerFilters(serverFilters = serverFilters,
                                                                         orderType     = tc_orderType,
                                                                         quantity      = quantity,
                                                                         price         = tc_orderPrice,
@@ -1575,7 +1575,7 @@ class Account:
                     continue
 
                 #[2-5-2-2]: Server Filter Test
-                serverFilterTest = auxiliaries_trade.checkServerFilters(serverFilters = serverFilters,
+                serverFilterTest = order_filters.checkServerFilters(serverFilters = serverFilters,
                                                                         orderType     = tc_orderType,
                                                                         quantity      = quantity,
                                                                         price         = tc_orderPrice,
@@ -1670,7 +1670,7 @@ class Account:
                     continue
 
                 #[2-5-3-3]: Server Filter Test
-                serverFilterTest = auxiliaries_trade.checkServerFilters(serverFilters = serverFilters,
+                serverFilterTest = order_filters.checkServerFilters(serverFilters = serverFilters,
                                                                         orderType     = tc_orderType,
                                                                         quantity      = quantity,
                                                                         price         = tc_orderPrice,
@@ -1741,7 +1741,7 @@ class Account:
                     continue
 
                 #[2-5-4-2]: Server Filter Test
-                serverFilterTest = auxiliaries_trade.checkServerFilters(serverFilters = serverFilters,
+                serverFilterTest = order_filters.checkServerFilters(serverFilters = serverFilters,
                                                                         orderType     = 'MARKET',
                                                                         quantity      = quantity,
                                                                         price         = None,
@@ -1923,10 +1923,10 @@ class Account:
 
         #[3]: Trade Control Tracker Update
         if ocr['tcTrackerUpdate'] is not None:
-            auxiliaries_trade.updateTradeControlTracker(position                  = position, 
+            trade_control_tracker.updateTradeControlTracker(position                  = position,
                                                         tradeControlTrackerUpdate = ocr['tcTrackerUpdate'], 
                                                         updateMode                = updateMode)
-            tcTracker_copied = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
+            tcTracker_copied = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
             self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
                                     prdAddress    = ('ACCOUNTS', lID, 'positions', symbol, 'tradeControlTracker'), 
                                     prdContent    = tcTracker_copied)
@@ -2011,7 +2011,7 @@ class Account:
         ocr        = position['_orderCreationRequest']
         asset      = self.__assets[qAsset]
         func_log    = self.__logger
-        func_gfOCRs = auxiliaries_trade.getFormattedOCRString
+        func_gfOCRs = order_formatting.getFormattedOCRString
 
         #[2]: Trade Quantity Tracking
         if ocr is None:
@@ -2104,7 +2104,7 @@ class Account:
                                 'totalQuantity':      quantity_new_ocr,
                                 'entryPrice':         entryPrice_new_ocr,
                                 'walletBalance':      walletBalance_new,
-                                'tradeControlTracker': auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
+                                'tradeControlTracker': trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
                     self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
                                         functionID     = 'addAccountTradeLog', 
                                         functionParams = {'localID':  lID, 
@@ -2225,7 +2225,7 @@ class Account:
                         'totalQuantity':       quantity_new,
                         'entryPrice':          entryPrice_new,
                         'walletBalance':       None,
-                        'tradeControlTracker': auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
+                        'tradeControlTracker': trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])}
             self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
                                 functionID     = 'addAccountTradeLog', 
                                 functionParams = {'localID':  lID, 
@@ -2249,10 +2249,10 @@ class Account:
             #[3-2-4]: Trade Handlers Clearing & Trade Control Initialization (In Case No Processing OCR Exists. Otherwise, in will be handlded along with the OCR)
             if ocr is None:
                 position['_tradeHandlers'].clear()
-                position['tradeControlTracker'] = auxiliaries_trade.getInitializedTradeControlTracker()
+                position['tradeControlTracker'] = trade_control_tracker.getInitializedTradeControlTracker()
                 self.__ipcA.sendFAR(targetProcess  = 'DATAMANAGER', 
                                     functionID     = 'editAccountData', 
-                                    functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])),]}, 
+                                    functionParams = {'updates': [((lID, 'positions', symbol, 'tradeControlTracker'), trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])),]},
                                     farrHandler    = None)
                 
             #[3-2-5]: Console Print
@@ -2890,7 +2890,7 @@ class Account:
             if ocr['status'] == 'RESTING':
                 self.__orderCreationRequest_cancel(symbol = symbol)
                 self.__logger(message = (f"OCR Canceling For {self.__localID}-{symbol} Before Termination In Response To Force Clear. Needs Force Clear Re-Attempt.\n"
-                                         f" * OCR: {auxiliaries_trade.getFormattedOCRString(ocr = position['_orderCreationRequest'])}"),
+                                         f" * OCR: {order_formatting.getFormattedOCRString(ocr = position['_orderCreationRequest'])}"),
                               logType = 'Update', 
                               color   = 'light_blue')
                 return {'result':  False, 
@@ -2925,7 +2925,7 @@ class Account:
                                                             tradeHandlerID  = None)
         if ocrGenResult:
             self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} For Force Clear.\n"
-                                     f" * OCR: {auxiliaries_trade.getFormattedOCRString(ocr = position['_orderCreationRequest'])}"),
+                                     f" * OCR: {order_formatting.getFormattedOCRString(ocr = position['_orderCreationRequest'])}"),
                          logType = 'Update', 
                          color   = 'light_green')
         
@@ -3090,9 +3090,9 @@ class Account:
         if position['tradeConfigurationCode'] != newTradeConfigurationCode:
             if newTradeConfigurationCode is None or tcs.exists(code = newTradeConfigurationCode):
                 self.__registerPositionTradeConfiguration(symbol = symbol, tradeConfigurationCode = newTradeConfigurationCode)
-                position['tradeControlTracker'] = auxiliaries_trade.getInitializedTradeControlTracker()
+                position['tradeControlTracker'] = trade_control_tracker.getInitializedTradeControlTracker()
                 db_uReqs.append(((lID, 'positions', symbol, 'tradeConfigurationCode'), position['tradeConfigurationCode']))
-                db_uReqs.append(((lID, 'positions', symbol, 'tradeControlTracker'),    auxiliaries_trade.copyTradeControlTracker(position['tradeControlTracker'])))
+                db_uReqs.append(((lID, 'positions', symbol, 'tradeControlTracker'),    trade_control_tracker.copyTradeControlTracker(position['tradeControlTracker'])))
 
         #---[4-3]: Assumed Ratio
         if position['assumedRatio'] != newAssumedRatio:
@@ -3151,13 +3151,13 @@ class Account:
         
         #[2]: Trade Control Reset (Run-Time Specific Parameters Are Not Reset)
         position = self.__positions[symbol]
-        tcTracker_prev              = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
-        tcTracker_new               = auxiliaries_trade.getInitializedTradeControlTracker()
+        tcTracker_prev              = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
+        tcTracker_new               = trade_control_tracker.getInitializedTradeControlTracker()
         tcTracker_new['teff_model'] = tcTracker_prev['teff_model'].copy()
         position['tradeControlTracker'] = tcTracker_new
 
         #[3]: Announcement
-        tcTracker_copied = auxiliaries_trade.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
+        tcTracker_copied = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
         self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
                                 prdAddress = ('ACCOUNTS', self.__localID, 'positions', symbol, 'tradeControlTracker'), 
                                 prdContent = tcTracker_copied)

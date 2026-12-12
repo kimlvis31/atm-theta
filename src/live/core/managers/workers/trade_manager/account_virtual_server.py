@@ -1,5 +1,5 @@
 #ATM Modules
-from common.trade_core import auxiliaries_trade
+from common.trade_core import fees, margin, slippage
 import constants
 
 #Python Modules
@@ -47,7 +47,7 @@ _ACCOUNT_READABLEASSETS = ('USDT', 'USDC')
 _ACCOUNT_ASSETPRECISIONS = {'USDT': 8,
                             'USDC': 8}
 
-_VIRTUALTRADE_TRADINGFEE                             = auxiliaries_trade.TRADINGFEE
+_VIRTUALTRADE_TRADINGFEE                             = fees.TRADINGFEE
 _VIRTUALTRADE_MARKETOPENLOSSRATE                     = 0.0015
 _VIRTUALTRADE_SERVER_PROBABILITY_SUCCESS             = 0.95
 _VIRTUALTRADE_SERVER_PROBABILITY_INCOMPLETEEXECUTION = 0.10
@@ -186,7 +186,7 @@ class VirtualAccount:
         assets           = self.__assets
         positions        = self.__positions
         responses        = []
-        func_comLiqPrice = auxiliaries_trade.computeLiquidationPrice
+        func_comLiqPrice = margin.computeLiquidationPrice
 
         #[2]: Liquidation Price Computation Parameters
         lpcps = {}
@@ -653,7 +653,7 @@ class VirtualAccount:
         lID       = self.__localID
         positions = self.__positions
         responses = []
-        func_gsp  = auxiliaries_trade.getSlippedPrice
+        func_gsp  = slippage.getSlippedPrice
 
         #[2]: Positions Loop
         for symbol, position in positions.items():
@@ -917,7 +917,7 @@ class VirtualAccount:
                 position['unrealizedPNL'] = round((ep-cp)*qt_abs, precisions['quote'])
             elif 0 < quantity: 
                 position['unrealizedPNL'] = round((cp-ep)*qt_abs, precisions['quote'])
-            mmr, ma = auxiliaries_trade.getMaintenanceMarginRateAndAmount(positionSymbol = symbol, notional = notional_current)
+            mmr, ma = margin.getMaintenanceMarginRateAndAmount(positionSymbol = symbol, notional = notional_current)
             position['maintenanceMargin'] = round(notional_current*mmr-ma, precisions['quote'])
 
         #[3]: Open Order Initial Margin Computation
