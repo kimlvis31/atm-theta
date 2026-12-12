@@ -1,0 +1,208 @@
+"""TradeManager Analyzer control without processes, network or files."""
+import unittest
+from unittest.mock import Mock, patch
+
+from live.core.trading.analyzer_control import AnalyzerControl
+
+
+class FakePool:
+    def __init__(self, count, events):
+        self.count = count
+        self.events = events
+        self.pending = None
+
+    @property
+    def names(self):
+        return [f'ANALYZER{index}' for index in range(self.count)]
+
+    @property
+    def actualCount(self):
+        return self.count
+
+    def resize(self, count, callback):
+        self.events.append(('pool', count))
+        self.pending = (count, callback)
+
+    def process(self):
+        if self.pending is not None:
+            self.count, callback = self.pending
+            self.pending = None
+            callback({'result': True, 'nAnalyzers': self.count})
+
+
+class FakePlacements:
+    def __init__(self, events):
+        self.events = events
+        self.callback = None
+        self.names = []
+        self.resumes = 0
+
+    def resizeAnalyzers(self, names, callback):
+        self.events.append(('placement', len(names)))
+        self.names = names
+        self.callback = callback
+
+    def rebalanceAnalyzers(self, callback):
+        self.events.append(('rebalance',))
+        self.callback = callback
+
+    def processAnalyzerMoves(self):
+        pass
+
+    def complete(self, moved = (), success = True):
+        callback, self.callback = self.callback, None
+        callback({'result': success, 'moved': list(moved), 'message': ''})
+
+    def getAnalyzerMoveStatus(self):
+        return {'busy': self.callback is not None}
+
+    def resumeAnalyzerMoves(self):
+        self.resumes += 1
+
+
+class AnalyzerControlTests(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.pool = FakePool(3, self.events)
+        self.placements = FakePlacements(self.events)
+        self.control = AnalyzerControl('in-memory', self.pool, self.placements)
+        self.savePatch = patch('live.core.trading.analyzer_control.saveAnalyzerCount')
+        self.save = self.savePatch.start()
+        self.addCleanup(self.savePatch.stop)
+
+    def testGrowthPreservesPlacementUntilChildrenReady(self):
+        response = self.control.setCount(20)
+        self.assertTrue(response['result'])
+        self.assertEqual(self.events, [('pool', 20)])
+        self.control.process()
+        self.assertEqual(self.events, [('pool', 20), ('placement', 20)])
+        self.placements.complete()
+        self.assertEqual(self.control.status()['lastResult']['moved'], [])
+        self.save.assert_called_once_with('in-memory', 20)
+
+    def testShrinkMovesBeforeStoppingChildren(self):
+        self.control.setCount(1)
+        self.assertEqual(self.events, [('placement', 1)])
+        self.placements.complete(['CA2'])
+        self.assertEqual(self.events, [('placement', 1), ('pool', 1)])
+        self.assertEqual(self.pool.actualCount, 3)
+        self.control.process()
+        self.assertEqual(self.control.status()['lastResult']['moved'], ['CA2'])
+        self.assertEqual(self.pool.actualCount, 1)
+
+    def testStrictCountAndOverlapRejectionAndExplicitResume(self):
+        for count in (True, False, 0, 21, 1.5, '2', None):
+            self.assertFalse(self.control.setCount(count)['result'])
+        accepted = self.control.setCount(2)
+        self.assertFalse(self.control.setCount(4)['result'])
+        self.assertFalse(self.control.rebalance()['result'])
+        resumed = self.control.setCount(2)
+        self.assertEqual(resumed['operationID'], accepted['operationID'])
+        self.assertEqual(self.placements.resumes, 1)
+
+    def testPersistenceFailureCanRetrySameRuntimeCount(self):
+        self.save.side_effect = OSError('read only')
+        self.control.setCount(3)
+        result = self.control.status()['lastResult']
+        self.assertEqual(result['nAnalyzers'], 3)
+        self.assertFalse(result['persisted'])
+        self.assertFalse(result['result'])
+        self.save.side_effect = None
+        self.control.setCount(3)
+        self.assertTrue(self.control.status()['lastResult']['persisted'])
+        self.assertEqual(self.events, [])
+
+    def testManualRebalanceDoesNotSaveCount(self):
+        self.control.rebalance()
+        self.placements.complete(['CA1'])
+        self.assertFalse(self.control.status()['busy'])
+        self.assertEqual(self.control.status()['lastResult']['moved'], ['CA1'])
+        self.save.assert_not_called()
+
+    def testPlacementFailureKeepsShrinkChildrenAlive(self):
+        self.control.setCount(1)
+        self.placements.complete(success = False)
+        self.assertEqual(self.pool.actualCount, 3)
+        self.assertEqual(self.events, [('placement', 1)])
+        self.save.assert_not_called()
+
+    def testGrowthPlacementFailureRollsBackNewWorkers(self):
+        self.control.setCount(4)
+        self.control.process()
+        self.placements.complete(success = False)
+        self.control.process()
+        self.assertEqual(self.pool.actualCount, 3)
+        self.assertFalse(self.control.status()['lastResult']['result'])
+        self.save.assert_not_called()
+
+    def testTradeManagerCommandsAuthorizeExactRoles(self):
+        from live.core.trading.trade_manager import TradeManager
+        manager = TradeManager.__new__(TradeManager)
+        manager.ipcA = Mock()
+        manager.ipcA.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'live-gui/GUI'
+        manager._TradeManager__analyzerControl = self.control
+        for requester in ('BINANCEAPI', 'research-gui/GUI', 'live-gui/MAIN'):
+            self.assertFalse(manager._TradeManager__far_setAnalyzerCount(requester, nAnalyzers = 2)['result'])
+        self.assertTrue(manager._TradeManager__far_getAnalyzerStatus('MAIN')['result'])
+        self.assertTrue(manager._TradeManager__far_setAnalyzerCount('live-gui/GUI', nAnalyzers = 2)['result'])
+
+
+    def testRealRuntimeLoaderRegistersControlHandlers(self):
+        from common.runtime.loader import loadTradeManager
+        managerClass = loadTradeManager('live-core')
+        manager = managerClass.__new__(managerClass)
+        manager.ipcA = Mock()
+        manager.ipcA.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'live-gui/GUI'
+        controller = Mock()
+        controller.setCount.return_value = {'result': True, 'operationID': 7}
+        controller.rebalance.return_value = {'result': True, 'operationID': 8}
+        controller.status.return_value = {'nAnalyzers': 2, 'busy': True}
+        manager._TradeManager__analyzerControl = controller
+        manager._TradeManager__registerAnalyzerHandlers()
+        handlers = {call.args[0]: call.args[1] for call in manager.ipcA.addFARHandler.call_args_list}
+        self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus'})
+        self.assertEqual(handlers['setAnalyzerCount']('live-gui/GUI', 100, nAnalyzers = 2)['operationID'], 7)
+        self.assertEqual(handlers['rebalanceAnalyzers']('MAIN', 101)['operationID'], 8)
+        self.assertEqual(handlers['getAnalyzerStatus']('MAIN', 102)['nAnalyzers'], 2)
+        self.assertFalse(handlers['getAnalyzerStatus']('research-gui/GUI', 103)['result'])
+        controller.setCount.assert_called_once_with(2)
+        controller.rebalance.assert_called_once_with()
+        for call in manager.ipcA.addFARHandler.call_args_list:
+            self.assertTrue(call.kwargs['immediateResponse'])
+
+    def testPendingStatusSeparatesConfirmedAndStartingWorkers(self):
+        self.control.setCount(4)
+        self.control.process()
+        status = self.control.status()
+        self.assertTrue(status['busy'])
+        self.assertEqual(status['nAnalyzers'], 3)
+        self.assertEqual(status['nRunningAnalyzers'], 4)
+        self.placements.complete()
+        self.assertEqual(self.control.status()['nAnalyzers'], 4)
+
+
+    def testLostIdleChildCannotSilentlySaveOrRebalanceStaleOwnership(self):
+        self.pool.count = 2
+        for count in (2, 3, 4):
+            result = self.control.setCount(count)
+            self.assertFalse(result['result'])
+            self.assertIn('confirmed placement', result['message'])
+        self.assertFalse(self.control.rebalance()['result'])
+        self.assertEqual(self.control.status()['nAnalyzers'], 3)
+        self.assertEqual(self.control.status()['nRunningAnalyzers'], 2)
+        self.assertEqual(self.events, [])
+        self.save.assert_not_called()
+
+    def testFailedPoolChangePreservesConfirmedCount(self):
+        self.control.setCount(1)
+        self.placements.complete(['CA2'])
+        self.pool.count = 2
+        _, callback = self.pool.pending
+        self.pool.pending = None
+        callback({'result': False, 'message': 'child shutdown failed'})
+        status = self.control.status()
+        self.assertEqual(status['nAnalyzers'], 3)
+        self.assertEqual(status['nRunningAnalyzers'], 2)
+        self.assertEqual(status['lastResult']['nAnalyzers'], 3)
+        self.assertFalse(status['lastResult']['result'])
+        self.save.assert_not_called()

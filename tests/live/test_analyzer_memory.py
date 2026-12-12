@@ -24,24 +24,23 @@ class AnalyzerMemoryTests(unittest.TestCase):
     def testAnalyzerMemory(self):
         from common.comm import ipc
         from common.program_config import normalizeProgramConfig
-        from live.core.main import managerProcess
+        from live.core.market_analysis.analyzer_pool import analyzerProcess, AnalyzerMailbox
 
         context = multiprocessing.get_context('spawn')
         processNames = ('MAIN', 'DATAMANAGER', 'BINANCEAPI', 'TRADEMANAGER', 'ANALYZER0')
-        ipcQueues = {name: context.Queue() for name in processNames}
+        ipcQueues = {name: context.Queue() for name in processNames if not name.startswith('ANALYZER')}
+        ipcQueues['ANALYZER0'] = AnalyzerMailbox(context)
+        generation = ipcQueues['ANALYZER0'].activate()
+        ready, stop = context.Event(), context.Event()
         socketConfig = normalizeProgramConfig({}, 'live-core', secrets.token_hex(32))['IPC']
         assistant = None
-        process = context.Process(target = managerProcess,
-                                  args = ('ANALYZER0', ipcQueues, socketConfig, ['ANALYZER0']))
+        process = context.Process(target = analyzerProcess,
+                                  args = ('ANALYZER0', ipcQueues, socketConfig, ready, stop, generation))
         try:
             assistant = ipc.IPCAssistant('MAIN', ipcQueues, programID = 'live-core',
                                          socketConfig = socketConfig, remoteReady = False)
             process.start()
-            self.assertTrue(assistant.sendPRDEDIT('ANALYZER0', '_INITIALIZEMANAGER', True))
-            self.waitUntil(process,
-                           lambda: assistant.getPRD('ANALYZER0', '_MANAGERINITIALIZED') is True,
-                           'manager initialization')
-            self.assertTrue(assistant.sendPRDEDIT('ANALYZER0', '_STARTPROCESSLOOP', True))
+            self.waitUntil(process, ready.is_set, 'manager initialization')
 
             def receivedSummary():
                 try:

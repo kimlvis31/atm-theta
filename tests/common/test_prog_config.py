@@ -170,3 +170,28 @@ class ProgramConfigTests(unittest.TestCase):
                 self.assertEqual(self.writePaths, [])
                 self.assertEqual(self.files, {self.commonPath: original})
                 self.assertEqual(set(self.readPaths), {self.commonPath})
+
+
+    def testLiveCoreAnalyzerCountIsClampedWithoutResearchCap(self):
+        for count, expected in ((99, 20), (20, 20), (1, 1), (0, 1), (True, 1), ('4', 1)):
+            with self.subTest(count = count):
+                live = program_config.normalizeProgramConfig({'nAnalyzers': count}, 'live-core', 'a' * 32)
+                self.assertEqual(live['nAnalyzers'], expected)
+                self.assertIs(type(live['nAnalyzers']), int)
+        research = program_config.normalizeProgramConfig({'nAnalyzers': 99}, 'research-core', 'a' * 32)
+        self.assertEqual(research['nAnalyzers'], 99)
+
+    def testSaveAnalyzerCountChangesOnlyOneFieldAndIsIdempotent(self):
+        original = {'nAnalyzers': 4, 'other': {'untouched': [1, 2]}, 'IPC': {'authKey': 'a' * 32}}
+        self.files[self.commonPath] = json.dumps(original)
+        program_config.saveAnalyzerCount(self.project, 20)
+        expected = dict(original, nAnalyzers = 20)
+        self.assertEqual(json.loads(self.files[self.commonPath]), expected)
+        self.assertEqual(self.writePaths, [self.commonPath])
+        program_config.saveAnalyzerCount(self.project, 20)
+        self.assertEqual(self.writePaths, [self.commonPath])
+        self.assertEqual(set(self.readPaths), {self.commonPath})
+        for count in (True, 0, 21, '2', 2.0):
+            with self.assertRaises(ValueError):
+                program_config.saveAnalyzerCount(self.project, count)
+        self.assertEqual(json.loads(self.files[self.commonPath]), expected)

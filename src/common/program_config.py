@@ -85,6 +85,9 @@ def _normalizeSharedConfig(config, commonAuthKey):
 
 def _selectProgramConfig(shared, programID):
     config       = shared.copy()
+    if programID == 'live-core':
+        count = config.get('nAnalyzers', 1)
+        config['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
     socketConfig = shared['IPC'].copy()
     ports        = socketConfig['ports']
 
@@ -169,3 +172,16 @@ def loadProgramConfig(pathProject, programID):
         if shared != common:
             _writeConfig(commonPath, shared)
     return _selectProgramConfig(shared, programID)
+
+
+def saveAnalyzerCount(pathProject, nAnalyzers):
+    #[1]: Only update this value while holding the existing shared config lock.
+    if type(nAnalyzers) is not int or not 1 <= nAnalyzers <= 20:
+        raise ValueError('nAnalyzers must be an integer between 1 and 20')
+    commonPath = Path(pathProject) / 'sys' / 'configs' / 'common' / 'prog.config'
+    with _configLock():
+        common = _readConfig(commonPath)
+        if type(common.get('nAnalyzers')) is int and common['nAnalyzers'] == nAnalyzers:
+            return
+        common['nAnalyzers'] = nAnalyzers
+        _writeConfig(commonPath, common)

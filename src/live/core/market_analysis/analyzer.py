@@ -39,6 +39,8 @@ class Analyzer:
         self.__currencyAnalysis_currentPrep = None
         self.__currencyAnalysis_prepQueue   = deque()
         self.__marketDataSubscription       = dict()
+        self.__pendingAnalysisMoves          = dict()
+        self.__completedAnalysisMoveID       = 0
 
         #Analyzer Status Trackers
         self.__analyzerSummary = {'averageAnalysisGenerationTime_ns':   None,
@@ -57,8 +59,13 @@ class Analyzer:
         self.ipcA.addFARHandler('registerCurrencyAnalysisSubscription',   self.__far_registerCurrencyAnalysisSubscription,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #GUI
         self.ipcA.addFARHandler('unregisterCurrencyAnalysisSubscription', self.__far_unregisterCurrencyAnalysisSubscription, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #GUI
 
+        self.ipcA.addFARHandler('prepareAnalysisMoves', self.__far_prepareAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('cancelAnalysisMoves', self.__far_cancelAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('commitAnalysisMoves', self.__far_commitAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+
         #IPCA PRD Formatting
-        self.ipcA.formatPRD('DATAMANAGER', 'CURRENCIES', dict())
+        if self.ipcA.getPRD('DATAMANAGER', 'CURRENCIES') == _IPC_PRD_INVALIDADDRESS:
+            self.ipcA.formatPRD('DATAMANAGER', 'CURRENCIES', dict())
 
         #Process Control
         self.__processLoopContinue = True
@@ -157,18 +164,24 @@ class Analyzer:
 
         #[2]: Instances
         cas          = self.__currencyAnalysis
-        func_sendFAR = self.ipcA.sendFAR
 
         #[3]: Currency Analysis Generation
+        if currencyAnalysisCode in cas:
+            return
         ca = currency_analysis.CurrencyAnalysis(path_project                      = self.path_project,
                                                ipcA                              = self.ipcA,
                                                currencyAnalysisCode              = currencyAnalysisCode,
                                                currencySymbol                    = currencySymbol,
                                                currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode,
                                                currencyAnalysisConfiguration     = currencyAnalysisConfiguration)
-        cas[currencyAnalysisCode] = ca
+        self.__activateCurrencyAnalysis(currencyAnalysisCode, ca)
 
-        #[4]: Market Data Subscription
+    def __activateCurrencyAnalysis(self, currencyAnalysisCode, ca):
+        self.__currencyAnalysis[currencyAnalysisCode] = ca
+        currencySymbol = ca.getCurrencySymbol()
+        func_sendFAR = self.ipcA.sendFAR
+
+        #[1]: Market Data Subscription
         mds = self.__marketDataSubscription
         if currencySymbol in mds:
             mds[currencySymbol].add(currencyAnalysisCode)
@@ -183,6 +196,58 @@ class Analyzer:
                          functionID     = 'registerCurrecnyInfoSubscription', 
                          functionParams = {'symbol': currencySymbol}, 
                          farrHandler    = None)
+
+    def __far_prepareAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None):
+        #[1]: Validate the complete destination before changing live ownership.
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'message': 'Invalid requester'}
+        if moveID <= self.__completedAnalysisMoveID or moveID in self.__pendingAnalysisMoves:
+            return self.__analysisMoveResponse(moveID, 'prepare', True)
+        pending = {}
+        try:
+            for parameters in analyses:
+                caCode = parameters['currencyAnalysisCode']
+                if caCode in pending or caCode in self.__currencyAnalysis:
+                    raise ValueError('Currency analysis already exists')
+                ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+                                                        ipcA = self.ipcA, pending = True,
+                                                        **parameters)
+                pending[caCode] = ca
+                if not ca.isPreparationValid():
+                    raise ValueError('Currency analysis preparation failed')
+        except Exception as error:
+            for ca in pending.values():
+                ca.dispose()
+            return self.__analysisMoveResponse(moveID, 'prepare', False, str(error))
+        self.__pendingAnalysisMoves[moveID] = pending
+        return self.__analysisMoveResponse(moveID, 'prepare', True)
+
+    def __far_cancelAnalysisMoves(self, requester, moveID):
+        if requester != 'TRADEMANAGER':
+            return
+        for ca in self.__pendingAnalysisMoves.pop(moveID, {}).values():
+            ca.dispose()
+
+    def __far_commitAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None):
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'message': 'Invalid requester'}
+        if moveID <= self.__completedAnalysisMoveID:
+            return self.__analysisMoveResponse(moveID, 'commit', True)
+        for caCode in removeCodes:
+            self.__far_removeCurrencyAnalysis(requester, caCode)
+        for caCode, ca in self.__pendingAnalysisMoves.pop(moveID, {}).items():
+            self.__activateCurrencyAnalysis(caCode, ca)
+            ca.activate()
+        self.__completedAnalysisMoveID = moveID
+        return self.__analysisMoveResponse(moveID, 'commit', True)
+
+    def __analysisMoveResponse(self, moveID, phase, result, message = ''):
+        self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER',
+                         functionID = 'onAnalysisMovesResponse',
+                         functionParams = {'moveID': moveID, 'phase': phase,
+                                           'result': result, 'message': message},
+                         farrHandler = None)
+        return {'result': result, 'message': message}
 
     def __far_restartCurrencyAnalysis(self, requester, currencyAnalysisCode, currencyAnalysisConfiguration):
         #[1]: Requester Check
@@ -226,13 +291,14 @@ class Analyzer:
                          farrHandler    = None)
 
         #[5]: Currency Analysis
+        ca.dispose()
         del cas[currencyAnalysisCode]
         if ca_cp == currencyAnalysisCode:
             self.__currencyAnalysis_currentPrep                          = None
             self.__analyzerSummary['currentlyPreparingCurrencyAnalysis'] = None
             func_sendPRDEDIT(targetProcess = 'TRADEMANAGER', prdAddress = ('ANALYZERSUMMARY', 'currentlyPreparingCurrencyAnalysis'), prdContent = None)
             func_sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalyzerSummaryUpdate', functionParams = {'updatedSummary': 'currentlyPreparingCurrencyAnalysis'}, farrHandler = None)
-        elif currencyAnalysisCode in ca_pq:
+        while currencyAnalysisCode in ca_pq:
             ca_pq.remove(currencyAnalysisCode)
 
 
@@ -318,6 +384,8 @@ class Analyzer:
         #[3]: Update Read
         for uContent in updatedContents:
             symbol = uContent['symbol']
+            if symbol not in mds:
+                continue
             #[3-1]: Currency Analysis Response
             cInfo = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', symbol))
             for caCode in mds[symbol]:

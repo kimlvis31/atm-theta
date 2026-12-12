@@ -12,11 +12,16 @@ TEST_MODULES = {
     'test_core_messaging': Path('common/test_core_messaging.py'),
     'test_model_store': Path('common/test_model_store.py'),
     'test_live_core_split': Path('live/test_live_core_split.py'),
+    'test_analyzer_worker': Path('live/test_analyzer_worker.py'),
+    'test_analyzer_control': Path('live/test_analyzer_control.py'),
+    'test_analyzer_placement': Path('live/test_analyzer_placement.py'),
+    'test_analyzer_pool': Path('live/test_analyzer_pool.py'),
     'test_research_data_manager': Path('research/test_research_data_manager.py'),
     'test_research_core_split': Path('research/test_research_core_split.py'),
 }
 
-OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py')}
+OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
+                         'test_analyzer_integration': Path('live/test_analyzer_integration.py')}
 
 
 def main():

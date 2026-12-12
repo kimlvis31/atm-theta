@@ -1,5 +1,6 @@
 #ATM Modules
 from common.comm import ipc
+from live.core.trading.analyzer_control import AnalyzerControl
 import constants
 from live.core.trading.trade_configurations                      import TradeConfigurations
 from live.core.market_analysis.currency_analysis_configurations  import CurrencyAnalysisConfigurations
@@ -22,12 +23,13 @@ _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 class TradeManager:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, ipcA, analyzerProcessNames):
+    def __init__(self, path_project, ipcA, analyzerProcessNames, analyzerPool = None):
         print(termcolor.colored("   Initializing", 'green'), termcolor.colored("TRADEMANAGER Manager", 'light_blue'), termcolor.colored("--------------------------------------------------------------------------------------------------------------", 'green'))
         
         #[1]: System
         self.path_project = path_project
         self.ipcA         = ipcA
+        self.__analyzerPool = analyzerPool
         self.__config_TradeManager = {'print_Update':  True,
                                       'print_Warning': True,
                                       'print_Error':   True}
@@ -62,6 +64,11 @@ class TradeManager:
                                               ipcA         = ipcA)
         self.__accountStorage.start()
         try:
+            if self.__analyzerPool is not None:
+                result = self.__analyzerPool.start(analyzerProcessNames)
+                if not result.get('result'):
+                    raise RuntimeError(result.get('message', 'Analyzer initialization failed'))
+            self.__analyzerControl = AnalyzerControl(path_project, analyzerPool, self.__currencyAnalyses)
             self.__virtualServer = VirtualServer(tmConfig   = self.__config_TradeManager,
                                                  currencies = self.__currencies)
             self.__accounts = Accounts(accountStorage       = self.__accountStorage,
@@ -81,10 +88,16 @@ class TradeManager:
             self.ipcA.addDummyFARHandler(functionID = 'onAggTradeStreamReceival')                                                                              #BINANCEAPI
             self.ipcA.addDummyFARHandler(functionID = 'onMetricStreamReceival')                                                                                #BINANCEAPI
 
+            self.__registerAnalyzerHandlers()
+
             #[8]: Process Control
             self.__processLoopContinue = True
         except Exception:
-            self.__accountStorage.terminate()
+            try:
+                if self.__analyzerPool is not None:
+                    self.__analyzerPool.close()
+            finally:
+                self.__accountStorage.terminate()
             raise
 
         print(termcolor.colored("   TRADEMANAGER Manager", 'light_blue'), termcolor.colored("Initialization Complete! --------------------------------------------------------------------------------------------------", 'green'))
@@ -109,6 +122,7 @@ class TradeManager:
                 #[4-1]: Process any existing FAR and FARRs
                 self.ipcA.processFARs()
                 self.ipcA.processFARRs()
+                self.__analyzerControl.process()
 
                 #[4-2]: Virtual Server Processing
                 self.__virtualServer.process()
@@ -125,7 +139,11 @@ class TradeManager:
                 time.sleep(0.001)
         finally:
             #[5]: Flush queued account writes before the manager IPC terminates.
-            self.__accountStorage.terminate()
+            try:
+                if self.__analyzerPool is not None:
+                    self.__analyzerPool.close()
+            finally:
+                self.__accountStorage.terminate()
 
     def process_TradeConfigurationUpdates(self):
         accounts = self.__accounts
@@ -214,6 +232,29 @@ class TradeManager:
 
 
     #FAR Handlers -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __registerAnalyzerHandlers(self):
+        self.ipcA.addFARHandler('setAnalyzerCount', self.__far_setAnalyzerCount, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('rebalanceAnalyzers', self.__far_rebalanceAnalyzers, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getAnalyzerStatus', self.__far_getAnalyzerStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+
+    def __analyzerRequesterAllowed(self, requester):
+        return requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',))
+
+    def __far_setAnalyzerCount(self, requester, requestID = None, nAnalyzers = None):
+        if not self.__analyzerRequesterAllowed(requester):
+            return {'result': False, 'message': 'Invalid requester'}
+        return self.__analyzerControl.setCount(nAnalyzers)
+
+    def __far_rebalanceAnalyzers(self, requester, requestID = None):
+        if not self.__analyzerRequesterAllowed(requester):
+            return {'result': False, 'message': 'Invalid requester'}
+        return self.__analyzerControl.rebalance()
+
+    def __far_getAnalyzerStatus(self, requester, requestID = None):
+        if not self.__analyzerRequesterAllowed(requester):
+            return {'result': False, 'message': 'Invalid requester'}
+        return {'result': True, **self.__analyzerControl.status()}
+
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):
         #[1]: Source Check

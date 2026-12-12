@@ -17,7 +17,7 @@ from common.program_config import loadProgramConfig
 from common.comm.core_messaging import CoreIPC
 from common.runtime.core_startup import waitForManager, cleanupProcesses
 from common.runtime.loader import loadTradeManager
-from live.core.market_analysis import analyzer
+from live.core.market_analysis.analyzer_pool import AnalyzerPool, AnalyzerMailbox, MAX_ANALYZERS
 from live.core.exchange import binance_api
 from live.core.market_data import data_manager
 
@@ -43,15 +43,17 @@ _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 #PROCESSES ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses):
     ipcA = CoreIPC(ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig, remoteReady = False))
+    analyzerPool = None
     try:
         #Wait until manager initialization command is given by MAIN
         while (ipcA.getPRD('MAIN', '_INITIALIZEMANAGER') != True): time.sleep(0.001)
         ipcA.removePRD(targetProcess = 'MAIN', prdAddress = '_INITIALIZEMANAGER')
         #Initialize the process manager
-        if   (processType == 'DATAMANAGER'):          manager = data_manager.DataManager(path_PROJECT, ipcA, recipientProcesses = tuple(ipc_Queues))
+        if   (processType == 'DATAMANAGER'):          manager = data_manager.DataManager(path_PROJECT, ipcA, recipientProcesses = tuple(name for name in ipc_Queues if not name.startswith('ANALYZER')))
         elif (processType == 'BINANCEAPI'):           manager = binance_api.BinanceAPIManager(path_PROJECT,              ipcA)
-        elif (processType == 'TRADEMANAGER'):         manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA, analyzerProcesses)
-        elif (processType.startswith('ANALYZER')):    manager = analyzer.Analyzer(path_PROJECT,                         ipcA, int(processType[8:]))
+        elif (processType == 'TRADEMANAGER'):
+            analyzerPool = AnalyzerPool(ipc_Queues, socketConfig)
+            manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA, analyzerProcesses, analyzerPool = analyzerPool)
 
         #---Register Manager Termination Function
         ipcA.addFARHandler('TERMINATEMANAGER', manager.terminate, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
@@ -67,6 +69,8 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses):
         #Start the manager process
         manager.start()
     finally:
+        if analyzerPool is not None:
+            analyzerPool.close()
         ipcA.terminate()
         ipcA.processFARRs()
 #PROCESSES END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -78,7 +82,6 @@ def far_terminateProgram(*functionParams):
     global ipcA
     global continueLoop
     for processName   in _PROCESSES_SUBS:       ipcA.sendFAR(targetProcess = processName,   functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
-    for analyzerName  in _PROCESSES_ANALYZERS:  ipcA.sendFAR(targetProcess = analyzerName,  functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
     ipcA.terminate()
     ipcA.processFARRs()
     continueLoop = False
@@ -86,10 +89,7 @@ def far_terminateProgram(*functionParams):
 #'__main__' Function
 if __name__ == "__main__":
     programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
-    if (True): #Analyzer Count Determination
-        nRem = max(os.cpu_count()-len(_PROCESSES_SUBS)-2, 0)
-        nRem_Analyzers  = min(nRem,                programConfig['nAnalyzers']-1)
-        nAnalyzers  = 1+nRem_Analyzers
+    nAnalyzers = max(1, min(MAX_ANALYZERS, int(programConfig['nAnalyzers'])))
     _PROCESSES_ANALYZERS  = [f"ANALYZER{analyzerIndex}"   for analyzerIndex  in range (0, nAnalyzers)]
     _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
     _SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
@@ -163,7 +163,8 @@ if __name__ == "__main__":
         ipc_Queues = dict()
         ipc_Queues['MAIN'] = multiprocessing.Queue()
         for process       in _PROCESSES_SUBS:       ipc_Queues[process]       = multiprocessing.Queue()
-        for analyzerName  in _PROCESSES_ANALYZERS:  ipc_Queues[analyzerName]  = multiprocessing.Queue()
+        for index in range(MAX_ANALYZERS):
+            ipc_Queues[f'ANALYZER{index}'] = AnalyzerMailbox()
         print(" * Multiprocessing Queues Generated")
         #MAIN IPC Assistant Initialization
         global ipcA
@@ -186,12 +187,6 @@ if __name__ == "__main__":
             processes[processName] = process
             print(f" * {processName} Process Generated <PID: {process.pid}>")
 
-        for analyzerName in _PROCESSES_ANALYZERS:  
-            process = multiprocessing.Process(target = managerProcess, args = (analyzerName, ipc_Queues), kwargs = managerParams)
-            process.start()
-            processes[analyzerName] = process
-            print(f" * Analyzer Process '{analyzerName}' Generated <PID: {process.pid}>")
-
         #Completion Comment
         print(termcolor.colored("[3/4] Processes Generation and Start Complete!", 'light_green'))
     except Exception as e:
@@ -211,10 +206,6 @@ if __name__ == "__main__":
             ipcA.sendPRDEDIT(targetProcess = processName, prdAddress = '_INITIALIZEMANAGER', prdContent = True)
             waitForManager(ipcA, processName, processes[processName])
             print(f" * Process Manager '{processName}' Initialized")
-        for analyzerName in _PROCESSES_ANALYZERS:
-            ipcA.sendPRDEDIT(targetProcess = analyzerName, prdAddress = '_INITIALIZEMANAGER', prdContent = True)
-            waitForManager(ipcA, analyzerName, processes[analyzerName])
-            print(f" * Analyzer Process '{analyzerName}' Initialized")
         #Completion Comment
         print(termcolor.colored("[4/4] Process Managers Initialization Complete!", 'light_green'))
     except Exception as e:
@@ -230,7 +221,6 @@ if __name__ == "__main__":
 
     #Send Process Loop Start command and set process termination variable via PRD
     for processName   in _PROCESSES_SUBS:       ipcA.sendPRDEDIT(targetProcess = processName,   prdAddress = '_STARTPROCESSLOOP', prdContent = True)
-    for analyzerName  in _PROCESSES_ANALYZERS:  ipcA.sendPRDEDIT(targetProcess = analyzerName,  prdAddress = '_STARTPROCESSLOOP', prdContent = True)
 
     try:
         ipcA.startRemote()
@@ -245,12 +235,12 @@ if __name__ == "__main__":
     #Termination
     print(termcolor.colored("<Terminating Program!>", 'cyan'))
     #---Join child processes
-    for processName in _PROCESSES_SUBS:
-        while (processes[processName].is_alive() == True): time.sleep(0.001)
+    for processName in ('TRADEMANAGER', 'DATAMANAGER', 'BINANCEAPI'):
+        processes[processName].join()
         print(f" * Process '{processName}' Terminated")
-    for analyzerName in _PROCESSES_ANALYZERS:
-        while (processes[analyzerName].is_alive() == True): time.sleep(0.001)
-        print(f" * Analyzer Process '{analyzerName}' Terminated")
+    for ipcQueue in ipc_Queues.values():
+        ipcQueue.cancel_join_thread()
+        ipcQueue.close()
     print(termcolor.colored("<Program Terminated!>", 'cyan'))
     exit()
 #MAIN END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

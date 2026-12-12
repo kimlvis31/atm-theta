@@ -116,7 +116,7 @@ _ANALYSISCHUNKSIZE        = 1_440
 
 class CurrencyAnalysis:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project):
+    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False):
         #[1]: Instances
         self.ipcA         = ipcA
         self.path_project = path_project
@@ -126,6 +126,8 @@ class CurrencyAnalysis:
         self.__currencySymbol                    = currencySymbol
         self.__currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode
         self.__currencyAnalysisConfiguration     = currencyAnalysisConfiguration
+        self.__disposed                          = False
+        self.__pending                           = pending
         self.__status                            = STATUS_WAITINGSTREAM
         self.__needQueueAppend                   = False
 
@@ -250,6 +252,21 @@ class CurrencyAnalysis:
         #[6]: Load persisted inference models without another process.
         if nns and self.__status != STATUS_ERROR:
             self.__loadNeuralNetworks()
+
+    def isPreparationValid(self):
+        return not self.__disposed and self.__status != STATUS_ERROR
+
+    def activate(self):
+        self.__pending = False
+        self.__updateStatus(status = self.__status)
+
+    def dispose(self):
+        #[1]: Stop detached instances and ignore outstanding fetch responses.
+        self.__disposed = True
+        self.__fetchRequests.clear()
+        self.__analysisQueue.clear()
+        self.__subscribers.clear()
+        self.__needQueueAppend = False
 
     def getCurrencySymbol(self):
         return self.__currencySymbol
@@ -524,16 +541,18 @@ class CurrencyAnalysis:
         return True
 
     def __onFetchRequestResponse_FARR(self, responder, requestID, functionResult):
-        #[1]: Instances
-        fr_result     = functionResult['result']
-        fr_data       = functionResult['data']
-        fr_fetchRange = functionResult.get('fetchRange', None)
-
-        #[2]: Request ID Check
+        #[1]: Detached or stale fetch responses have no effect.
+        if self.__disposed:
+            return
         fReq = self.__fetchRequests.get(requestID, None)
         if fReq is None:
             return
-        target = fReq['target']
+
+        #[2]: Instances
+        target        = fReq['target']
+        fr_result     = functionResult['result']
+        fr_data       = functionResult['data']
+        fr_fetchRange = functionResult.get('fetchRange', None)
 
         #[3]: Result Check <TO BE IMPLEMENTED>
         if fr_result != 'SDF':
@@ -832,6 +851,8 @@ class CurrencyAnalysis:
 
     def __updateStatus(self, status):
         self.__status = status
+        if self.__disposed or self.__pending:
+            return
         self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
                           functionID     = 'onCurrencyAnalysisStatusUpdate', 
                           functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode, 

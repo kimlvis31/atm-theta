@@ -22,8 +22,7 @@ KLINTERVAL_S = constants.KLINTERVAL_S
 
 ANALYSISRESULT_BUFFERSIZE = 1440*90
 
-_CURRENCYANALYSIS_STATUSINTERPRETATIONS = {caWorker.STATUS_WAITINGNEURALNETWORK: 'WAITINGNEURALNETWORK',
-                                           caWorker.STATUS_WAITINGSTREAM:        'WAITINGSTREAM',
+_CURRENCYANALYSIS_STATUSINTERPRETATIONS = {caWorker.STATUS_WAITINGSTREAM:        'WAITINGSTREAM',
                                            caWorker.STATUS_WAITINGDATAAVAILABLE: 'WAITINGDATAAVAILABLE',
                                            caWorker.STATUS_QUEUED:               'QUEUED',
                                            caWorker.STATUS_FETCHING:             'FETCHING',
@@ -38,6 +37,9 @@ class CurrencyAnalyses:
         self.__path_cal = Path(path_project)/'sys'/'data'/'live'/'core'/'tm'/'cal.json'
         self.__ipcA     = ipcA
         self.__tmConfig = tmConfig
+        self.__analysisMoves = None
+        self.__analysisMoveSequence = 0
+        self.__deferredPlacementUpdates = deque()
 
         #[2]: External Data Instances
         self.__currencies = currencies
@@ -71,6 +73,7 @@ class CurrencyAnalyses:
         ipcA.addFARHandler('onAnalyzerSummaryUpdate',        self.__far_onAnalyzerSummaryUpdate,        executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         ipcA.addFARHandler('onCurrencyAnalysisStatusUpdate', self.__far_onCurrencyAnalysisStatusUpdate, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         ipcA.addFARHandler('onAnalysisGeneration',           self.__far_onAnalysisGeneration,           executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        ipcA.addFARHandler('onAnalysisMovesResponse',        self.__far_onAnalysisMovesResponse,        executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
         #[6]: Read Currency Analyses List
         self.__readCurrencyAnalysisList()
@@ -121,7 +124,7 @@ class CurrencyAnalyses:
     
     def __far_onAnalyzerSummaryUpdate(self, requester, updatedSummary):
         #[1]: Source Check
-        if not requester.startswith('ANALYZER'): 
+        if requester not in {a['processName'] for a in self.__analyzers}:
             return
 
         #[2]: Content Check
@@ -146,7 +149,7 @@ class CurrencyAnalyses:
     
     def __far_onCurrencyAnalysisStatusUpdate(self, requester, currencyAnalysisCode, newStatus):
         #[1]: Source Check
-        if not requester.startswith('ANALYZER'): 
+        if not self.__isAnalysisOwner(requester, currencyAnalysisCode) or newStatus not in _CURRENCYANALYSIS_STATUSINTERPRETATIONS:
             return
 
         #[2]: Status Interpretation
@@ -165,7 +168,7 @@ class CurrencyAnalyses:
     
     def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis):
         #[1]: Requester Check
-        if not requester.startswith('ANALYZER'): 
+        if not self.__isAnalysisOwner(requester, currencyAnalysisCode):
             return
         
         #[2]: Instances
@@ -288,6 +291,8 @@ class CurrencyAnalyses:
                           color   = 'light_red')
     
     def __addCurrencyAnalysis(self, code, symbol, configCode, isImport):
+        if self.__analysisMoves is not None:
+            return {'result': False, 'responseOn': 'ADDCURRENCYANALYSIS', 'message': 'Analyzer placement is in progress.'}
         #[1]: Instances
         currencies   = self.__currencies
         caConfigs    = self.__caConfigs
@@ -378,6 +383,8 @@ class CurrencyAnalyses:
                 'message':    f"Currency Analysis '{code}' Successfully Added!"}
     
     def __removeCurrencyAnalysis(self, code):
+        if self.__analysisMoves is not None:
+            return {'result': False, 'responseOn': 'REMOVECURRENCYANALYSIS', 'message': 'Analyzer placement is in progress.'}
         #[1]: Instances
         caConfigs    = self.__caConfigs
         aCentral     = self.__analyzers_central
@@ -451,6 +458,8 @@ class CurrencyAnalyses:
                 'message':              f"Currency Analysis '{code}' Successfully Removed!"}
         
     def __restartCurrencyAnalysis(self, code):
+        if self.__analysisMoves is not None:
+            return {'result': False, 'responseOn': 'RESTARTCURRENCYANALYSIS', 'message': 'Analyzer placement is in progress.'}
         #[1]: Instances
         caConfigs = self.__caConfigs
         analyzers = self.__analyzers
@@ -515,6 +524,8 @@ class CurrencyAnalyses:
                 'message':              f"Currency Analysis '{code}' Successfully Restarted!"}
     
     def __allocateCurrencyAnalysisToAnAnalyzer(self, code):
+        if self.__analysisMoves is not None:
+            return
         #[1]: Instances
         analyzers = self.__analyzers
         aCentral  = self.__analyzers_central
@@ -583,6 +594,191 @@ class CurrencyAnalyses:
 
     
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __isAnalysisOwner(self, requester, code):
+        ca = self.__currencyAnalyses.get(code)
+        if ca is None or ca['allocatedAnalyzer'] is None:
+            return False
+        transaction = self.__analysisMoves
+        if transaction is not None and transaction['phase'] == 'commit' and code in transaction['moves']:
+            return requester == transaction['names'][transaction['moves'][code]]
+        owner = ca['allocatedAnalyzer']
+        return 0 <= owner < len(self.__analyzers) and requester == self.__analyzers[owner]['processName']
+
+    def resizeAnalyzers(self, analyzerProcessNames, onComplete):
+        names = list(analyzerProcessNames)
+        current = [a['processName'] for a in self.__analyzers]
+        if (not 1 <= len(names) <= 20 or names != [f'ANALYZER{i}' for i in range(len(names))]
+                or current[:min(len(current), len(names))] != names[:min(len(current), len(names))]):
+            onComplete({'result': False, 'moved': [], 'message': 'Invalid analyzer process list.', 'nAnalyzers': len(current)})
+            return
+        self.__startAnalyzerMoves(names, False, onComplete)
+
+    def rebalanceAnalyzers(self, onComplete):
+        self.__startAnalyzerMoves([a['processName'] for a in self.__analyzers], True, onComplete)
+
+    def __startAnalyzerMoves(self, names, rebalance, onComplete):
+        if self.__analysisMoves is not None:
+            onComplete({'result': False, 'moved': [], 'message': 'Analyzer placement is in progress.', 'nAnalyzers': len(self.__analyzers)})
+            return
+        assignments = {code: ca['allocatedAnalyzer'] for code, ca in self.__currencyAnalyses.items() if ca['allocatedAnalyzer'] is not None}
+        loads = [sum(owner == i for owner in assignments.values()) for i in range(len(names))]
+        if rebalance:
+            base, remainder = divmod(len(assignments), len(names))
+            # Give the larger target to existing larger owners, retaining the maximum work.
+            larger = set(sorted(range(len(names)), key=lambda i: (-loads[i], i))[:remainder])
+            targets = [base + (i in larger) for i in range(len(names))]
+            for code in sorted(assignments):
+                owner = assignments[code]
+                if loads[owner] <= targets[owner]:
+                    continue
+                destination = next(i for i in range(len(names)) if loads[i] < targets[i])
+                assignments[code] = destination
+                loads[owner] -= 1
+                loads[destination] += 1
+        else:
+            symbolOwners = {}
+            for code, owner in assignments.items():
+                if owner < len(names):
+                    symbolOwners.setdefault(self.__currencyAnalyses[code]['currencySymbol'], set()).add(owner)
+            for code in sorted(assignments):
+                if assignments[code] < len(names):
+                    continue
+                symbol = self.__currencyAnalyses[code]['currencySymbol']
+                matches = symbolOwners.get(symbol, set())
+                destination = min(matches) if matches else min(range(len(names)), key=lambda i: (loads[i], i))
+                assignments[code] = destination
+                loads[destination] += 1
+                symbolOwners.setdefault(symbol, set()).add(destination)
+        moves = {code: destination for code, destination in assignments.items() if self.__currencyAnalyses[code]['allocatedAnalyzer'] != destination}
+        self.__analysisMoveSequence += 1
+        transaction = {'id': self.__analysisMoveSequence, 'names': names, 'moves': moves, 'callback': onComplete,
+                       'phase': 'prepare', 'pending': set(), 'sent': time.monotonic(), 'attempts': 0,
+                       'sources': {code: self.__currencyAnalyses[code]['allocatedAnalyzer'] for code in moves}}
+        self.__analysisMoves = transaction
+        if not moves:
+            self.__finishAnalyzerMoves(True, 'Analyzer placement completed.')
+            return
+        transaction['pending'] = {names[destination] for destination in moves.values()}
+        for name in sorted(transaction['pending']):
+            analyses = []
+            for code, destination in sorted(moves.items()):
+                if names[destination] != name:
+                    continue
+                ca = self.__currencyAnalyses[code]
+                analyses.append({'currencyAnalysisCode': code, 'currencySymbol': ca['currencySymbol'],
+                                 'currencyAnalysisConfigurationCode': ca['currencyAnalysisConfigurationCode'],
+                                 'currencyAnalysisConfiguration': ca['currencyAnalysisConfiguration']})
+            self.__sendMoveRequest(name, 'prepareAnalysisMoves', {'moveID': transaction['id'], 'analyses': analyses})
+
+    def __sendMoveRequest(self, name, functionID, params):
+        self.__ipcA.sendFAR(targetProcess = name, functionID = functionID, functionParams = params,
+                            farrHandler = None)
+
+    def __far_onAnalysisMovesResponse(self, requester, moveID, phase, result, message = ''):
+        transaction = self.__analysisMoves
+        if (transaction is None or moveID != transaction['id'] or phase != transaction['phase']
+                or requester not in transaction['pending']):
+            return
+        if result is not True:
+            if phase == 'prepare':
+                self.__finishAnalyzerMoves(False, 'Analyzer preparation failed: ' + message)
+            return
+        transaction['pending'].discard(requester)
+        if not transaction['pending']:
+            if phase == 'prepare':
+                self.__commitAnalyzerMoves()
+            else:
+                self.__finishAnalyzerMoves(True, 'Analyzer placement completed.')
+
+    def __commitAnalyzerMoves(self):
+        transaction = self.__analysisMoves
+        transaction['phase'] = 'commit'
+        for code in sorted(transaction['moves']):
+            ca = self.__currencyAnalyses[code]
+            result = self.__linearizedAnalyses[code]
+            result['data'].clear()
+            result['timestamps'].clear()
+            result['lastReceived'] = None
+            ca['status'] = 'WAITINGSTREAM'
+            for receiver in ca['appliedAccounts'].values():
+                receiver(currencyAnalysisCode = code, symbol = ca['currencySymbol'], linearizedAnalysis = None)
+        transaction['pending'] = ({transaction['names'][i] for i in transaction['moves'].values()} |
+                                  {self.__analyzers[i]['processName'] for i in transaction['sources'].values()})
+        self.__sendAnalyzerCommits()
+
+    def __sendAnalyzerCommits(self):
+        transaction = self.__analysisMoves
+        transaction['sent'] = time.monotonic()
+        transaction['attempts'] += 1
+        for name in sorted(transaction['pending']):
+            removeCodes = sorted(code for code, owner in transaction['sources'].items() if self.__analyzers[owner]['processName'] == name)
+            self.__sendMoveRequest(name, 'commitAnalysisMoves', {'moveID': transaction['id'], 'removeCodes': removeCodes})
+
+    def processAnalyzerMoves(self):
+        transaction = self.__analysisMoves
+        if transaction is None or time.monotonic() - transaction['sent'] < 5:
+            return
+        if transaction['phase'] == 'prepare':
+            self.__finishAnalyzerMoves(False, 'Analyzer preparation timed out.')
+        elif transaction['attempts'] < 3:
+            # A commit may already have succeeded remotely. Retry idempotently; never shrink early.
+            self.__sendAnalyzerCommits()
+
+    def getAnalyzerMoveStatus(self):
+        transaction = self.__analysisMoves
+        if transaction is None:
+            return {'busy': False, 'awaitingRetry': False}
+        awaitingRetry = transaction['phase'] == 'commit' and transaction['attempts'] >= 3 and time.monotonic() - transaction['sent'] >= 5
+        return {'busy': True, 'phase': transaction['phase'], 'awaitingRetry': awaitingRetry,
+                'pending': sorted(transaction['pending']), 'nAnalyzers': len(self.__analyzers),
+                'message': 'Commit acknowledgment missing; repeat the same request to retry.' if awaitingRetry else 'Analyzer placement is in progress.'}
+
+    def resumeAnalyzerMoves(self):
+        transaction = self.__analysisMoves
+        if transaction is None:
+            return False
+        if transaction['phase'] == 'commit':
+            transaction['attempts'] = 0
+            self.__sendAnalyzerCommits()
+        return True
+
+    def __finishAnalyzerMoves(self, success, message):
+        transaction = self.__analysisMoves
+        moved = sorted(transaction['moves']) if success else []
+        if not success:
+            for name in sorted({transaction['names'][i] for i in transaction['moves'].values()}):
+                self.__ipcA.sendFAR(targetProcess = name, functionID = 'cancelAnalysisMoves', functionParams = {'moveID': transaction['id']}, farrHandler = None)
+        else:
+            names = transaction['names']
+            for code in moved:
+                ca = self.__currencyAnalyses[code]
+                ca['allocatedAnalyzer'] = transaction['moves'][code]
+                self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('CURRENCYANALYSIS', code, 'allocatedAnalyzer'), prdContent = ca['allocatedAnalyzer'])
+                self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('CURRENCYANALYSIS', code, 'status'), prdContent = ca['status'])
+                self.__ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onCurrencyAnalysisUpdate', functionParams = {'updateType': 'UPDATE_ANALYZER', 'currencyAnalysisCode': code}, farrHandler = None)
+            self.__analyzers = [{'processName': name, 'currencyAnalysisCodes': set(), 'currencySymbols': set()} for name in names]
+            central = self.__analyzers_central
+            timings = central['averageAnalysisGenerationTime_ns']
+            central['nAnalyzers'] = len(names)
+            central['nCurrencyAnalysis'] = {'UNALLOCATED': 0, **{i: 0 for i in range(len(names))}}
+            central['averageAnalysisGenerationTime_ns'] = {i: timings.get(i) for i in range(len(names))}
+            for code, ca in self.__currencyAnalyses.items():
+                owner = ca['allocatedAnalyzer']
+                central['nCurrencyAnalysis']['UNALLOCATED' if owner is None else owner] += 1
+                if owner is not None:
+                    self.__analyzers[owner]['currencyAnalysisCodes'].add(code)
+                    self.__analyzers[owner]['currencySymbols'].add(ca['currencySymbol'])
+            self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'ANALYZERCENTRAL', prdContent = central)
+            self.__ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onAnalyzerCentralUpdate', functionParams = {'updatedContents': [('nAnalyzers',), ('nCurrencyAnalysis',), ('averageAnalysisGenerationTime_ns',)]}, farrHandler = None)
+        self.__analysisMoves = None
+        while self.__deferredPlacementUpdates:
+            update = self.__deferredPlacementUpdates.popleft()
+            if update[0] == 'currency':
+                self.onCurrencyStatusUpdate(*update[1:])
+            else:
+                self.onNewCurrencyAnalysisConfiguration(update[1])
+        transaction['callback']({'result': success, 'moved': moved, 'message': message, 'nAnalyzers': len(self.__analyzers)})
+
     def getUpdates(self):
         #[1]: Updates Copy
         updates = self.__updates.copy()
@@ -594,6 +790,9 @@ class CurrencyAnalyses:
         return updates
     
     def onCurrencyStatusUpdate(self, symbol, status):
+        if self.__analysisMoves is not None:
+            self.__deferredPlacementUpdates.append(('currency', symbol, status))
+            return
         #[1]: Instances
         cas          = self.__currencyAnalyses
         cas_bySymbol = self.__currencyAnalyses_bySymbol
@@ -638,6 +837,9 @@ class CurrencyAnalyses:
                 func_sendFAR(targetProcess = 'GUI', functionID = 'onCurrencyAnalysisUpdate', functionParams = {'updateType': 'UPDATE_STATUS', 'currencyAnalysisCode': code}, farrHandler = None)
     
     def onNewCurrencyAnalysisConfiguration(self, cacCode):
+        if self.__analysisMoves is not None:
+            self.__deferredPlacementUpdates.append(('configuration', cacCode))
+            return
         #[1]: Instances
         currencies = self.__currencies
         caConfigs  = self.__caConfigs

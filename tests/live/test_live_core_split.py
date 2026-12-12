@@ -129,19 +129,12 @@ class LiveCoreSplitTests(unittest.TestCase):
         from common import constants
         with mock.patch.dict('sys.modules', {'constants': constants}):
             from common import auxiliaries
-        analysisPackage = importlib.import_module('common.market_analysis')
-        networkPackage  = importlib.import_module('common.neural_networks')
         model = mock.Mock()
         model.getNKlines.return_value = 20
         networkModule = SimpleNamespace(neuralNetwork_MLP = mock.Mock(return_value = model))
         analysisModule = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ['NNA'],
                                          constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda config: ({'NNA_0': {'nnCode': 'saved'}}, []))
-        imports = {'constants': constants, 'auxiliaries': auxiliaries,
-                   'common.market_analysis.analyzers': analysisModule,
-                   'common.neural_networks.neural_networks': networkModule}
-        with mock.patch.dict('sys.modules', imports), \
-             mock.patch.object(analysisPackage, 'analyzers', analysisModule, create = True), \
-             mock.patch.object(networkPackage, 'neural_networks', networkModule, create = True):
+        with mock.patch.dict('sys.modules', {'constants': constants, 'auxiliaries': auxiliaries}):
             module = importlib.import_module('live.core.market_analysis.currency_analysis')
 
         saved = {'neuralNetworkCode': 'saved', 'nKlines': 20, 'hiddenLayers': [{'size': 2}],
@@ -150,7 +143,9 @@ class LiveCoreSplitTests(unittest.TestCase):
                          'NNA_0_NeuralNetworkCode': 'saved', 'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}}
         assistant = mock.Mock()
         assistant.getPRD.return_value = {}
-        with mock.patch.object(module, 'loadModelData', return_value = saved) as loader:
+        with mock.patch.object(module, 'analyzers', analysisModule), \
+             mock.patch.object(module, 'neural_networks', networkModule), \
+             mock.patch.object(module, 'loadModelData', return_value = saved) as loader:
             analysis = module.CurrencyAnalysis(assistant, 'analysis', 'BTCUSDT', 'configuration', config,
                                                path_project = str(projectPath))
         loader.assert_called_once_with(str(projectPath), 'saved')
@@ -160,7 +155,9 @@ class LiveCoreSplitTests(unittest.TestCase):
         self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_WAITINGSTREAM)
         self.assertTrue(all(call.kwargs['targetProcess'] == 'TRADEMANAGER' for call in assistant.sendFAR.call_args_list))
 
-        with mock.patch.object(module, 'loadModelData', return_value = None), mock.patch('builtins.print'):
+        with mock.patch.object(module, 'analyzers', analysisModule), \
+             mock.patch.object(module, 'neural_networks', networkModule), \
+             mock.patch.object(module, 'loadModelData', return_value = None), mock.patch('builtins.print'):
             analysis = module.CurrencyAnalysis(assistant, 'missing', 'BTCUSDT', 'configuration', config,
                                                path_project = str(projectPath))
         self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
