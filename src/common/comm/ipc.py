@@ -140,8 +140,7 @@ class IPCAssistant:
         while self.__continueLoop:
             #[2-1]: Expected Handling
             try: 
-                while self.__FARRs_AT:
-                    self.__invokeFARR(*self.__FARRs_AT.popleft())
+                self.__processATFARRs()
                 processFrom, messageType, messageContent = myQueue.get(timeout = 0.1 if self.__settings is not None else 1)
                 if not self.__continueLoop:
                     break
@@ -158,8 +157,7 @@ class IPCAssistant:
                            color   = 'light_red')
 
         # Preserve AT callback affinity; a blocked handler delays these callbacks.
-        while self.__FARRs_AT:
-            self.__invokeFARR(*self.__FARRs_AT.popleft())
+        self.__processATFARRs()
         with self.__requestLock:
             for requestID in self.__FARRHandlers:
                 self.__retrieveRequestID(requestID)
@@ -351,10 +349,8 @@ class IPCAssistant:
     def __retrieveRequestID(self, requestID):
         rIDs_avails = self.requestIDs_Availables
         if requestID not in rIDs_avails:
-            if requestID == self.requestIDs_nPrepared-1 and _RID_INITIALAVAILABLES <= requestID:
-                self.requestIDs_nPrepared -= 1
-            else: 
-                rIDs_avails.add(requestID)
+            # Keep the high-water mark monotonic so canceled IDs cannot be issued again.
+            rIDs_avails.add(requestID)
         else:
             self.__logger(message = (f"Unexpected Request ID Retrieval Attempted\n"
                                      f" * RequestID: {requestID}"),
@@ -404,8 +400,20 @@ class IPCAssistant:
                        color   = 'light_red')
 
     def processFARRs(self):
-        while self.__FARRs_MT:
-            self.__invokeFARR(*self.__FARRs_MT.popleft())
+        while True:
+            with self.__requestLock:
+                if not self.__FARRs_MT:
+                    return
+                invocation = self.__FARRs_MT.popleft()
+            self.__invokeFARR(*invocation)
+
+    def __processATFARRs(self):
+        while True:
+            with self.__requestLock:
+                if not self.__FARRs_AT:
+                    return
+                invocation = self.__FARRs_AT.popleft()
+            self.__invokeFARR(*invocation)
     #Process END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -666,6 +674,21 @@ class IPCAssistant:
             self.__remoteRequests.pop(requestID, None)
         return None
         
+    def cancelFAR(self, requestID):
+        #[1]: Detach local callbacks, including responses already queued for execution.
+        # A dispatched request can still reply: canceled local IDs must never be recycled.
+        with self.__requestLock:
+            found = self.__FARRHandlers.pop(requestID, None) is not None
+            self.__remoteRequests.pop(requestID, None)
+            for callbacks in (self.__FARRs_MT, self.__FARRs_AT):
+                retained = [invocation for invocation in callbacks if invocation[2] != requestID]
+                found = found or len(retained) != len(callbacks)
+                callbacks.clear()
+                callbacks.extend(retained)
+            if found:
+                self.requestIDs_Availables.discard(requestID)
+            return found
+
     def sendFARR(self, targetProcess, functionResult, requestID, complete = True):
         return self.__sendMessage(targetProcess = targetProcess, 
                                   msgType       = _MESSAGETYPE_FARR, 

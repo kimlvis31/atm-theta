@@ -24,6 +24,7 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         self.pool = AnalyzerPool(self.queues, socketConfig, timeout_s = 60, stopTimeout_s = 2)
         self.rawIPC = ipc.IPCAssistant('TRADEMANAGER', self.queues, programID = 'live-core',
                                      socketConfig = socketConfig, remoteReady = False)
+        self.pool.setIPC(CoreIPC(self.rawIPC))
         self.addCleanup(self.close)
         self.pool.start(['ANALYZER0'])
         configs = Mock()
@@ -56,7 +57,11 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         for name in ('BINANCEAPI', 'DATAMANAGER'):
             while True:
                 try:
-                    self.messages.append((name, self.queues[name].get_nowait()))
+                    message = self.queues[name].get_nowait()
+                    self.messages.append((name, message))
+                    sender, kind, body = message
+                    if kind == ipc._MESSAGETYPE_FAR and body[0] == 'cleanupAnalyzerSubscriptions':
+                        self.queues[sender].put((name, ipc._MESSAGETYPE_FARR, ({'result': True}, body[2], True)))
                 except queue.Empty:
                     break
 
@@ -138,3 +143,50 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         self.waitFor(lambda: self.subscriptionCount('ANALYZER1', 'registerStreamSubscription') == 2,
                      'Reused Analyzer slot did not subscribe after real move acknowledgment')
         self.assertFalse(self.analyses.getAnalyzerMoveStatus()['busy'])
+
+    def testNormalSameSymbolRemovalThenImmediateShrinkAndReuse(self):
+        self.finishOperation(self.control.setCount(2))
+        for code in ('CA1', 'CA2', 'CA3', 'CA4'):
+            result = self.analyses._CurrencyAnalyses__far_addCurrencyAnalysis('GUI', None, 'BTCUSDT', code, 'CONFIG')
+            self.assertTrue(result['result'], result)
+        self.finishOperation(self.control.rebalance())
+        retired = [code for code, owner in self.owners().items() if owner == 1]
+        self.assertEqual(len(retired), 2)
+        removed = self.analyses._CurrencyAnalyses__far_removeCurrencyAnalysis('GUI', None, retired[0])
+        self.assertTrue(removed['result'], removed)
+        self.finishOperation(self.control.setCount(1))
+        self.assertEqual(set(self.owners().values()), {0})
+        self.assertTrue(any(target in ('BINANCEAPI', 'DATAMANAGER') and body[0] == 'cleanupAnalyzerSubscriptions'
+                            and body[1]['analyzerProcess'] == 'ANALYZER1'
+                            for target, (sender, kind, body) in self.messages if kind == ipc._MESSAGETYPE_FAR))
+        self.finishOperation(self.control.setCount(2))
+        self.finishOperation(self.control.rebalance())
+        self.assertEqual(set(self.owners().values()), {0, 1})
+
+    def testUnexpectedIdleOwnerExitPurgesAndRestartsAnalysisOnSurvivor(self):
+        self.finishOperation(self.control.setCount(2))
+        for code in ('CA1', 'CA2'):
+            result = self.analyses._CurrencyAnalyses__far_addCurrencyAnalysis('GUI', None, 'BTCUSDT', code, 'CONFIG')
+            self.assertTrue(result['result'], result)
+        self.finishOperation(self.control.rebalance())
+        affected = next(code for code, owner in self.owners().items() if owner == 1)
+        receiver = Mock()
+        self.analyses.attachAccount(affected, 'account', receiver)
+        with patch('live.core.trading.analyzer_control.saveAnalyzerCount') as saving:
+            # Stop only the child owned by this isolated test; leave its assignment in place.
+            self.pool.children['ANALYZER1']['stop'].set()
+            self.waitFor(lambda: self.owners()[affected] is None
+                         and 'ANALYZER1' in self.pool.purges
+                         and not self.pool.purges['ANALYZER1']['waiting'],
+                         'Exited idle owner was not failed and externally purged')
+            self.assertEqual(self.pool.names, ['ANALYZER0'])
+            self.assertIsNone(self.pool.purges['ANALYZER1']['error'])
+            self.assertEqual(self.analyses._CurrencyAnalyses__currencyAnalyses[affected]['status'], 'ERROR')
+            receiver.assert_called_once_with(currencyAnalysisCode = affected, symbol = 'BTCUSDT', linearizedAnalysis = None)
+            restart = self.analyses._CurrencyAnalyses__far_restartCurrencyAnalysis('GUI', None, affected)
+            self.assertTrue(restart['result'], restart)
+            self.assertEqual(self.owners()[affected], 0)
+            self.assertFalse(self.analyses._CurrencyAnalyses__isAnalysisOwner('ANALYZER1', affected))
+            self.assertTrue(self.analyses._CurrencyAnalyses__isAnalysisOwner('ANALYZER0', affected))
+            self.assertFalse(self.control.status()['busy'])
+            saving.assert_not_called()

@@ -1,15 +1,20 @@
 """Network-free Analyzer move lifecycle checks."""
 import unittest
+import threading
 from collections import deque
 from unittest.mock import patch
 
 from live.core.market_analysis import analyzer, currency_analysis
+from common.comm import ipc
+from common.comm.core_messaging import CoreIPC
 
 
 class FakeIPC:
     def __init__(self):
         self.calls = []
         self.prd = analyzer._IPC_PRD_INVALIDADDRESS
+        self.cancelled = []
+        self.nextRequestID = 0
 
     def addFARHandler(self, *args, **kwargs):
         pass
@@ -22,6 +27,15 @@ class FakeIPC:
 
     def sendFAR(self, **kwargs):
         self.calls.append(kwargs)
+        if kwargs.get('farrHandler') is not None:
+            self.nextRequestID += 1
+            return self.nextRequestID
+
+    def cancelFAR(self, requestID):
+        self.cancelled.append(requestID)
+
+    def requesterMatches(self, requester, process, allowedPrograms):
+        return requester in (process, 'live-gui/' + process)
 
     def sendPRDEDIT(self, **kwargs):
         pass
@@ -63,9 +77,61 @@ class AnalyzerWorkerTests(unittest.TestCase):
         self.worker._Analyzer__far_commitAnalysisMoves('TRADEMANAGER', 2, 10, [])
         ca = self.worker._Analyzer__currencyAnalysis['CA1']
         self.assertTrue(ca.active)
-        self.worker._Analyzer__far_commitAnalysisMoves('TRADEMANAGER', 3, 10, ['CA1'])
+        self.assertFalse(self.worker._Analyzer__far_commitAnalysisMoves('TRADEMANAGER', 3, 10, ['CA1'])['result'])
+        self.assertTrue(self.worker._Analyzer__far_commitAnalysisMoves('TRADEMANAGER', 4, 10, [])['result'])
         self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], ca)
         self.assertFalse(ca.disposed)
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testActivationRequiresExactPreparedCodes(self):
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 12, [self.parameters])
+        result = self.worker._Analyzer__far_activateAnalysisMoves('TRADEMANAGER', 2, 12, [])
+        self.assertFalse(result['result'])
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis, {})
+        self.assertFalse(self.worker._Analyzer__far_commitAnalysisMoves('TRADEMANAGER', 3, 999, [])['result'])
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testPartialActivationRollsBackAndPreservesSources(self):
+        source = dict(self.parameters, currencyAnalysisCode = 'SOURCE')
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **source)
+        second = dict(self.parameters, currencyAnalysisCode = 'CA2')
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 13, [self.parameters, second])
+        pending = dict(self.worker._Analyzer__pendingAnalysisMoves[13])
+        with patch.object(pending['CA2'], 'activate', side_effect = RuntimeError('activation failed')):
+            result = self.worker._Analyzer__far_activateAnalysisMoves('TRADEMANAGER', 2, 13, ['CA1', 'CA2'])
+        self.assertFalse(result['result'])
+        self.assertEqual(set(self.worker._Analyzer__currencyAnalysis), {'SOURCE'})
+        self.assertTrue(all(ca.disposed for ca in pending.values()))
+        self.assertEqual(self.worker._Analyzer__marketDataSubscription, {'BTCUSDT': {'SOURCE'}})
+        self.assertTrue(self.worker._Analyzer__far_rollbackAnalysisMoves('TRADEMANAGER', 3, 13, ['CA1', 'CA2'])['result'])
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testSourceRecoveryAfterLostFinalizationAndLateFinalize(self):
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 14, [])
+        self.assertTrue(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 2, 14, ['CA1'])['result'])
+        self.assertNotIn('CA1', self.worker._Analyzer__currencyAnalysis)
+        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 3, 14, [self.parameters])['result'])
+        recovered = self.worker._Analyzer__currencyAnalysis['CA1']
+        self.assertTrue(recovered.active)
+        self.assertFalse(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 4, 14, ['CA1'])['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], recovered)
+        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 5, 14, [self.parameters])['result'])
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testDuplicateFinalizeAndStaleMoveDoNotRemoveReaddedAnalysis(self):
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 15, [])
+        self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 2, 15, ['CA1'])
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        replacement = self.worker._Analyzer__currencyAnalysis['CA1']
+        self.assertTrue(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 3, 15, ['CA1'])['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], replacement)
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 4, 16, [])
+        self.assertEqual(set(self.worker._Analyzer__analysisMoves), {16})
+        self.assertFalse(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 5, 15, ['CA1'])['result'])
+        self.assertFalse(self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 6, 15, [])['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], replacement)
 
     @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
     def testCancelAndNormalRemoval(self):
@@ -85,8 +151,7 @@ class AnalyzerWorkerTests(unittest.TestCase):
         self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 'CA1')
 
     def testDisposedFetchCallbackDoesNotReadPayload(self):
-        ca = currency_analysis.CurrencyAnalysis.__new__(currency_analysis.CurrencyAnalysis)
-        ca._CurrencyAnalysis__disposed = True
+        ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG', {}, '')
         ca._CurrencyAnalysis__fetchRequests = {1: {}}
         ca._CurrencyAnalysis__analysisQueue = deque([1])
         ca._CurrencyAnalysis__subscribers = {('receiver', 1): None}
@@ -216,3 +281,130 @@ class CurrencyAnalysisSnapshotTests(unittest.TestCase):
         self.assertIs(type(firstRow), tuple)
         self.assertIsNot(firstRow, row)
         self.assertIsNot(firstRow, secondRow)
+
+    def testFetchErrorCancelsOnlyOutstandingRequestsAndReleasesData(self):
+        ca = self.first
+        ca._CurrencyAnalysis__fetchRequests = {
+            1: {'target': 'kline', 'complete': True},
+            2: {'target': 'depth', 'complete': False},
+            3: {'target': 'metric', 'complete': False}}
+        ca._CurrencyAnalysis__analysisQueue.append(60000)
+        ca._CurrencyAnalysis__data_raw['kline'][60000] = self.makeRow('kline')
+        ca._CurrencyAnalysis__neuralNetworks['model'] = object()
+        ca._CurrencyAnalysis__analysisKwargs = {'retained': object()}
+        ca._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 2, {'result': 'DNA', 'data': None})
+        self.assertEqual(ca._CurrencyAnalysis__status, currency_analysis.STATUS_ERROR)
+        self.assertEqual(self.ipc.cancelled, [2, 3])
+        self.assertEqual(ca._CurrencyAnalysis__fetchRequests, {})
+        self.assertEqual(ca._CurrencyAnalysis__data_raw['kline'], {})
+        self.assertEqual(ca._CurrencyAnalysis__neuralNetworks, {})
+        self.assertIsNone(ca._CurrencyAnalysis__analysisKwargs)
+        self.assertFalse(ca.isBusy())
+        ca._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 3, None)
+
+    def testFetchTimeoutFreesAnalyzerPreparationSlot(self):
+        ca = self.first
+        ca._CurrencyAnalysis__status = currency_analysis.STATUS_FETCHING
+        ca._CurrencyAnalysis__fetchRequests = {7: {'target': 'kline', 'complete': False, 'deadline': 10}}
+        self.worker._Analyzer__currencyAnalysis_currentPrep = 'CA1'
+        self.worker._Analyzer__currencyAnalysis_prepQueue.append('CA2')
+        with patch.object(currency_analysis.time, 'monotonic', return_value = 11):
+            self.worker._Analyzer__process()
+        self.assertEqual(ca._CurrencyAnalysis__status, currency_analysis.STATUS_ERROR)
+        self.assertIsNone(self.worker._Analyzer__currencyAnalysis_currentPrep)
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis_prepQueue, deque(['CA2']))
+        self.assertIn(7, self.ipc.cancelled)
+
+    def testFailedFetchDispatchDoesNotQueueNoneRequestID(self):
+        ca = self.first
+        ca._CurrencyAnalysis__status = currency_analysis.STATUS_QUEUED
+        ca._CurrencyAnalysis__availabilityChecks['kline'] = [(60000, 119999)]
+        with patch.object(self.ipc, 'sendFAR', return_value = None):
+            ca.process(allowPrep = True)
+        self.assertEqual(ca._CurrencyAnalysis__status, currency_analysis.STATUS_ERROR)
+        self.assertEqual(ca._CurrencyAnalysis__fetchRequests, {})
+
+    def testRestartAndDisposalResetRemoteSubscribersThroughCoreIPC(self):
+        self.worker.ipcA = CoreIPC(self.ipc)
+        self.first.ipcA = self.worker.ipcA
+        for action in ('restart', 'dispose'):
+            with self.subTest(action = action):
+                self.worker._Analyzer__far_registerCurrencyAnalysisSubscription('live-gui/GUI', 41, 'CA1', 'receiveAnalysis')
+                self.first._CurrencyAnalysis__fetchRequests = {55: {'complete': False}}
+                if action == 'restart':
+                    self.first.restart({})
+                else:
+                    self.first.dispose()
+                reset = [call for call in self.ipc.calls if call['functionID'] == 'receiveAnalysis'][-1]
+                self.assertEqual(reset['targetProcess'], 'live-gui/GUI')
+                self.assertEqual(reset['functionParams'], {'currencyAnalysisCode': 'CA1', 'subRequestID': 41, 'data_agg': None})
+                self.assertEqual(self.first._CurrencyAnalysis__subscribers, {})
+                self.assertEqual(self.first._CurrencyAnalysis__subscriberTargets, {})
+                self.assertIn(55, self.ipc.cancelled)
+
+    def testMalformedFetchResponseEntersError(self):
+        ca = self.first
+        ca._CurrencyAnalysis__fetchRequests = {9: {'target': 'kline', 'complete': False}}
+        ca._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 9, ipc._FAR_TIMEOUT)
+        self.assertEqual(ca._CurrencyAnalysis__status, currency_analysis.STATUS_ERROR)
+
+    def testMoveCompletionReannouncesOwnedStatusWithoutChangingPreparation(self):
+        self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 20, [])
+        self.first._CurrencyAnalysis__status = currency_analysis.STATUS_QUEUED
+        self.first._CurrencyAnalysis__needQueueAppend = False
+        self.worker._Analyzer__currencyAnalysis_prepQueue.append('CA2')
+        self.worker._Analyzer__currencyAnalysis_currentPrep = 'CA2'
+        self.ipc.calls.clear()
+        self.worker._Analyzer__far_cancelAnalysisMoves('TRADEMANAGER', 20, ['CA1', 'CA1', 'MISSING'])
+        self.assertEqual(len(self.ipc.calls), 1)
+        self.assertEqual(self.ipc.calls[0]['functionID'], 'onCurrencyAnalysisStatusUpdate')
+        self.assertEqual(self.ipc.calls[0]['functionParams'], {'currencyAnalysisCode': 'CA1', 'newStatus': currency_analysis.STATUS_QUEUED})
+        self.assertFalse(self.first._CurrencyAnalysis__needQueueAppend)
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis_prepQueue, deque(['CA2']))
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis_currentPrep, 'CA2')
+        self.worker._Analyzer__far_cancelAnalysisMoves('TRADEMANAGER', 19, ['CA2'])
+        self.assertEqual(len(self.ipc.calls), 1)
+
+
+class FetchCallbackCancellationTests(unittest.TestCase):
+    def makeAssistant(self):
+        # Exercise request bookkeeping without receiver threads, sockets or app processes.
+        assistant = ipc.IPCAssistant.__new__(ipc.IPCAssistant)
+        assistant.processName = 'ANALYZER0'
+        assistant._IPCAssistant__requestLock = threading.RLock()
+        assistant._IPCAssistant__continueLoop = True
+        assistant._IPCAssistant__FARRHandlers = {}
+        assistant._IPCAssistant__remoteRequests = {}
+        assistant._IPCAssistant__FARRs_MT = deque()
+        assistant._IPCAssistant__FARRs_AT = deque()
+        assistant.requestIDs_Availables = {0}
+        assistant.requestIDs_nPrepared = 1
+        assistant._IPCAssistant__sendMessage = lambda *args, **kwargs: True
+        return assistant
+
+    def testCancelledRequestCannotBeReusedByLateResponse(self):
+        assistant = self.makeAssistant()
+        received = []
+        first = assistant.sendFAR('DATAMANAGER', 'fetchMarketData', {}, lambda *args: received.append(args))
+        self.assertTrue(assistant.cancelFAR(first))
+        second = assistant.sendFAR('DATAMANAGER', 'fetchMarketData', {}, lambda *args: received.append(args))
+        self.assertNotEqual(first, second)
+        assistant._IPCAssistant__messageInterpreter_FARR('DATAMANAGER', ({'result': 'SDF'}, first, True))
+        assistant.processFARRs()
+        self.assertEqual(received, [])
+        assistant._IPCAssistant__messageInterpreter_FARR('DATAMANAGER', ('second', second, True))
+        assistant.processFARRs()
+        self.assertEqual(received[0][2], 'second')
+        self.assertNotIn(first, assistant.requestIDs_Availables)
+
+    def testCancelQueuedResponsesDropsCallbacksAndPreservesOtherCalls(self):
+        assistant = self.makeAssistant()
+        received = []
+        requestID = assistant.sendFAR('DATAMANAGER', 'fetchMarketData', {}, lambda *args: received.append(args))
+        assistant._IPCAssistant__messageInterpreter_FARR('DATAMANAGER', ('queued', requestID, True))
+        self.assertTrue(assistant.cancelFAR(requestID))
+        self.assertEqual(assistant._IPCAssistant__FARRs_MT, deque())
+        self.assertEqual(assistant._IPCAssistant__FARRHandlers, {})
+        assistant.processFARRs()
+        self.assertEqual(received, [])
+        self.assertNotIn(requestID, assistant.requestIDs_Availables)

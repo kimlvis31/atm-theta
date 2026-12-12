@@ -53,6 +53,7 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses):
         elif (processType == 'BINANCEAPI'):           manager = binance_api.BinanceAPIManager(path_PROJECT,              ipcA)
         elif (processType == 'TRADEMANAGER'):
             analyzerPool = AnalyzerPool(ipc_Queues, socketConfig)
+            analyzerPool.setIPC(ipcA)
             manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA, analyzerProcesses, analyzerPool = analyzerPool)
 
         #---Register Manager Termination Function
@@ -235,11 +236,21 @@ if __name__ == "__main__":
     #Termination
     print(termcolor.colored("<Terminating Program!>", 'cyan'))
     #---Join child processes
-    for processName in ('TRADEMANAGER', 'DATAMANAGER', 'BINANCEAPI'):
-        processes[processName].join()
-        print(f" * Process '{processName}' Terminated")
     for ipcQueue in ipc_Queues.values():
         ipcQueue.cancel_join_thread()
+    deadline = time.monotonic() + 15
+    for processName in ('TRADEMANAGER', 'DATAMANAGER', 'BINANCEAPI'):
+        processes[processName].join(max(0, deadline - time.monotonic()))
+    cleanupProcesses(processes)
+    for processName, process in processes.items():
+        if process.is_alive():
+            process.kill()
+            process.join(2)
+        if process.is_alive():
+            print(f" * Process '{processName}' Could Not Be Stopped")
+        else:
+            print(f" * Process '{processName}' Terminated")
+    for ipcQueue in ipc_Queues.values():
         ipcQueue.close()
     print(termcolor.colored("<Program Terminated!>", 'cyan'))
     exit()

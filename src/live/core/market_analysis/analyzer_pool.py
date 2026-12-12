@@ -9,36 +9,56 @@ from common.comm.ipc import _MESSAGETYPE_FARR
 
 MAX_ANALYZERS = 20
 _REQUEST_STRIDE = 1 << 96
+_MAILBOX_LOCK_TIMEOUT_S = 0.1
 
 
 class AnalyzerMailbox:
     def __init__(self, context = None):
         context = context or multiprocessing.get_context('spawn')
         self.queue = context.Queue()
-        self.generation = context.Value('q', 0)
-        self.active = context.Value('b', False)
+        # One bounded lock guards these raw values. A child's abandoned Value
+        # lock must never prevent its owner from stopping the remaining pool.
+        self.generation = context.Value('q', 0, lock = False)
+        self.active = context.Value('b', False, lock = False)
+        self.poisoned = context.Value('b', False, lock = False)
         self.lock = context.RLock()
         self.readerGeneration = None
 
     def activate(self):
-        with self.lock:
+        if not self.lock.acquire(timeout = _MAILBOX_LOCK_TIMEOUT_S):
+            self.poisoned.value = True
+            raise RuntimeError('Analyzer mailbox lock is unavailable')
+        try:
+            if self.poisoned.value:
+                raise RuntimeError('Analyzer mailbox cannot be safely reused')
             self.generation.value += 1
             self.active.value = True
             return self.generation.value
+        finally:
+            self.lock.release()
 
     def deactivate(self):
-        with self.lock:
+        if not self.lock.acquire(timeout = _MAILBOX_LOCK_TIMEOUT_S):
             self.active.value = False
+            self.poisoned.value = True
+            return False
+        try:
+            self.active.value = False
+            return True
+        finally:
+            self.lock.release()
 
     def put(self, message, block = True, timeout = None):
-        with self.lock:
-            if not self.active.value:
-                return
-            generation = self.generation.value
-            # Fetch responses retain their originating request IDs across slot reuse.
-            if message[1] == _MESSAGETYPE_FARR and message[2][1] // _REQUEST_STRIDE != generation:
-                return
-            self.queue.put((generation, message), block, timeout)
+        # Producers never wait behind a reader deserializing a large payload.
+        # A racing retirement can only enqueue an old generation, which get
+        # discards. It cannot deliver that message to a reused slot.
+        generation = self.generation.value
+        if not self.active.value or self.poisoned.value:
+            return
+        # Fetch responses retain their originating request IDs across slot reuse.
+        if message[1] == _MESSAGETYPE_FARR and message[2][1] // _REQUEST_STRIDE != generation:
+            return
+        self.queue.put((generation, message), block, timeout)
 
     def put_nowait(self, message):
         return self.put(message, False)
@@ -48,9 +68,11 @@ class AnalyzerMailbox:
         while True:
             # Deactivation acquires this same lock before a forced stop. No child
             # can be killed while owning Queue's shared reader lock afterwards.
-            with self.lock:
+            acquired = self.lock.acquire(timeout = min(_MAILBOX_LOCK_TIMEOUT_S, max(0, deadline - time.monotonic()))
+                                         if deadline is not None else _MAILBOX_LOCK_TIMEOUT_S)
+            try:
                 expected = self.readerGeneration if self.readerGeneration is not None else self.generation.value
-                if self.active.value and expected == self.generation.value:
+                if acquired and not self.poisoned.value and self.active.value and expected == self.generation.value:
                     try:
                         generation, message = self.queue.get_nowait()
                     except queue.Empty:
@@ -59,6 +81,9 @@ class AnalyzerMailbox:
                         if generation == expected:
                             return message
                         continue
+            finally:
+                if acquired:
+                    self.lock.release()
             if not block or (deadline is not None and time.monotonic() >= deadline):
                 raise queue.Empty
             remaining = 0.1 if deadline is None else min(0.1, max(0, deadline - time.monotonic()))
@@ -88,6 +113,9 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
             if parent is not None and not parent.is_alive():
                 os._exit(1)
     threading.Thread(target = watchOwner, daemon = True).start()
+    # No exiting Analyzer may wait for a feeder to flush into a stopped peer.
+    for mailbox in ipcQueues.values():
+        mailbox.cancel_join_thread()
     ipcA = None
     try:
         from common.comm import ipc
@@ -130,6 +158,50 @@ class AnalyzerPool:
         self.children = {}
         self.pending = None
         self.context = multiprocessing.get_context('spawn')
+        self.ipcA = None
+        self.purges = {}
+
+    def setIPC(self, ipcA):
+        self.ipcA = ipcA
+
+    def _purge(self, name):
+        state = self.purges.get(name)
+        if state is not None:
+            if state['waiting'] and time.monotonic() >= state['deadline']:
+                state['error'] = f'Analyzer subscription cleanup timed out for {name}'
+                for target in tuple(state['waiting']):
+                    requestID = state['requests'].pop(target, None)
+                    if requestID is not None:
+                        self.ipcA.cancelFAR(requestID)
+                state['waiting'].clear()
+            return state
+        state = {'waiting': set(), 'requests': {}, 'error': None, 'deadline': time.monotonic() + self.timeout_s}
+        self.purges[name] = state
+        if self.ipcA is None:
+            return state
+        state['waiting'] = {'BINANCEAPI', 'DATAMANAGER'}
+        def onCleanup(requester, requestID, result):
+            if requester not in state['waiting']:
+                return
+            if not isinstance(result, dict) or result.get('result') is not True:
+                state['error'] = f'Analyzer subscription cleanup failed for {name}: {requester}'
+            state['waiting'].discard(requester)
+            state['requests'].pop(requester, None)
+        for target in tuple(state['waiting']):
+            try:
+                requestID = self.ipcA.sendFAR(targetProcess = target,
+                                             functionID = 'cleanupAnalyzerSubscriptions',
+                                             functionParams = {'analyzerProcess': name},
+                                             farrHandler = onCleanup)
+                if requestID is None:
+                    state['error'] = f'Analyzer subscription cleanup could not be sent for {name}: {target}'
+                    state['waiting'].discard(target)
+                elif target in state['waiting']:
+                    state['requests'][target] = requestID
+            except Exception as error:
+                state['error'] = str(error)
+                state['waiting'].discard(target)
+        return state
 
     @property
     def names(self):
@@ -141,6 +213,11 @@ class AnalyzerPool:
 
     def _spawn(self, name):
         mailbox = self.ipcQueues[name]
+        purge = self.purges.get(name)
+        if purge is not None:
+            if purge['waiting'] or purge['error'] is not None:
+                raise RuntimeError(f'Analyzer subscription cleanup is incomplete for {name}')
+            del self.purges[name]
         process = None
         try:
             generation = mailbox.activate()
@@ -179,15 +256,19 @@ class AnalyzerPool:
         if type(count) is not int or not 1 <= count <= MAX_ANALYZERS:
             onComplete({'result': False, 'message': 'Analyzer count must be an integer within 1..20', 'nAnalyzers': self.actualCount})
             return
-        if any(not child['process'].is_alive() for child in self.children.values()):
+        target = {f'ANALYZER{index}' for index in range(count)}
+        if any(name in target and not child['process'].is_alive() for name, child in self.children.items()):
             onComplete({'result': False, 'message': 'An existing Analyzer has exited unexpectedly', 'nAnalyzers': self.actualCount})
             return
-        target = {f'ANALYZER{index}' for index in range(count)}
+        if any((state['waiting'] or state['error'] is not None) and not (name in self.children and name not in target)
+               for name, state in self.purges.items()):
+            onComplete({'result': False, 'message': 'Analyzer subscription cleanup is incomplete', 'nAnalyzers': self.actualCount})
+            return
         added = sorted(target - set(self.children))
         removed = sorted(set(self.children) - target)
         self.pending = {'added': added, 'removed': removed, 'callback': onComplete,
                         'deadline': time.monotonic() + self.timeout_s, 'phase': 'starting', 'error': None,
-                        'toSpawn': list(added)}
+                        'toSpawn': list(added), 'target': target, 'retired': []}
         try:
             if removed:
                 self._stop(removed)
@@ -199,7 +280,7 @@ class AnalyzerPool:
     def _stop(self, names):
         for name in names:
             self.ipcQueues[name].deactivate()
-            if name in self.children:
+            if name in self.children and self.children[name]['process'].is_alive():
                 self.children[name]['stop'].set()
 
     def _rollback(self, message):
@@ -210,6 +291,8 @@ class AnalyzerPool:
         self.pending['deadline'] = time.monotonic() + self.stopTimeout_s
 
     def process(self):
+        for name in tuple(self.purges):
+            self._purge(name)
         pending = self.pending
         if pending is None:
             for name, child in self.children.items():
@@ -217,6 +300,9 @@ class AnalyzerPool:
                     self.ipcQueues[name].deactivate()
                     self._drain(name)
                     child['reaped'] = True
+                    self._purge(name)
+                elif child.get('reaped'):
+                    self._purge(name)
             return
         if pending['phase'] == 'starting':
             if time.monotonic() >= pending['deadline']:
@@ -254,25 +340,61 @@ class AnalyzerPool:
                     process.close()
                     del self.children[name]
                     self._drain(name)
+                    # Added children have not been published to the manager;
+                    # failed growth cannot have committed subscriptions.
+                    if not (pending['error'] is not None and name in pending['added']):
+                        self._purge(name)
+                        pending['retired'].append(name)
                     pending['removed'].remove(name)
             if pending['removed']:
                 return
+            for name in pending['retired']:
+                purge = self._purge(name)
+                if purge['error'] is not None:
+                    pending['error'] = pending['error'] or purge['error']
+                elif purge['waiting']:
+                    return
+        if pending['error'] is None and set(self.names) != pending['target']:
+            pending['error'] = 'Analyzer survivor set does not match the requested slots'
         self.pending = None
         pending['callback']({'result': pending['error'] is None,
                              'message': pending['error'] or 'Analyzer process count updated',
                              'nAnalyzers': self.actualCount})
 
-    def _drain(self, name):
+    def _drain(self, name, timeout_s = None):
         mailbox = self.ipcQueues[name]
-        while True:
+        if mailbox.poisoned.value:
+            return False
+        finished = threading.Event()
+        def drain():
             try:
-                mailbox.queue.get_nowait()
-            except queue.Empty:
-                return
+                while True:
+                    try:
+                        mailbox.queue.get_nowait()
+                    except queue.Empty:
+                        return
+            except (EOFError, OSError, ValueError):
+                mailbox.poisoned.value = True
+            finally:
+                finished.set()
+        # Queue.get_nowait() may still block in recv_bytes after a partial write.
+        # A dead child can also leave Queue's reader lock acquired permanently.
+        threading.Thread(target = drain, daemon = True).start()
+        if not finished.wait(self.stopTimeout_s if timeout_s is None else timeout_s):
+            mailbox.poisoned.value = True
+            return False
+        return not mailbox.poisoned.value
 
     def close(self):
         # Shutdown owns every child, including a partially initialized resize.
         self.pending = None
+        for mailbox in self.ipcQueues.values():
+            if isinstance(mailbox, AnalyzerMailbox):
+                mailbox.cancel_join_thread()
+        if self.ipcA is not None:
+            for state in self.purges.values():
+                for requestID in state['requests'].values():
+                    self.ipcA.cancelFAR(requestID)
         self._stop(list(self.children))
         deadline = time.monotonic() + self.stopTimeout_s
         for child in self.children.values():
@@ -293,6 +415,7 @@ class AnalyzerPool:
             process.join(max(0, deadline - time.monotonic()))
             if not process.is_alive():
                 process.close()
+        deadline = time.monotonic() + self.stopTimeout_s
         for name in self.children:
-            self._drain(name)
+            self._drain(name, max(0, deadline - time.monotonic()))
         self.children.clear()

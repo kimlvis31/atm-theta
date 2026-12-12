@@ -11,6 +11,7 @@ import time
 import termcolor
 import gc
 from collections import deque
+from copy import deepcopy
 
 #Constants
 _IPC_THREADTYPE_MT         = ipc._THREADTYPE_MT
@@ -41,6 +42,7 @@ class Analyzer:
         self.__marketDataSubscription       = dict()
         self.__pendingAnalysisMoves          = dict()
         self.__completedAnalysisMoveID       = 0
+        self.__analysisMoves                 = dict()
 
         #Analyzer Status Trackers
         self.__analyzerSummary = {'averageAnalysisGenerationTime_ns':   None,
@@ -62,6 +64,10 @@ class Analyzer:
         self.ipcA.addFARHandler('prepareAnalysisMoves', self.__far_prepareAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('cancelAnalysisMoves', self.__far_cancelAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('commitAnalysisMoves', self.__far_commitAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('activateAnalysisMoves', self.__far_activateAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('finalizeAnalysisMoves', self.__far_finalizeAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('rollbackAnalysisMoves', self.__far_rollbackAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('recoverAnalysisMoves', self.__far_recoverAnalysisMoves, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
         #IPCA PRD Formatting
         if self.ipcA.getPRD('DATAMANAGER', 'CURRENCIES') == _IPC_PRD_INVALIDADDRESS:
@@ -127,7 +133,7 @@ class Analyzer:
                 ca_pQueue.append(caCode)
 
             #[3-2]: Preparing Target Update
-            if preparingCA and ca.isRunning():
+            if preparingCA and ca.hasPreparationFinished():
                 self.__currencyAnalysis_currentPrep = None
                 aSummary['currentlyPreparingCurrencyAnalysis'] = None
                 func_sendPRDEDIT(targetProcess = 'TRADEMANAGER', prdAddress = ('ANALYZERSUMMARY', 'currentlyPreparingCurrencyAnalysis'), prdContent = None)
@@ -201,10 +207,20 @@ class Analyzer:
         #[1]: Validate the complete destination before changing live ownership.
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
-        if moveID <= self.__completedAnalysisMoveID or moveID in self.__pendingAnalysisMoves:
-            return self.__analysisMoveResponse(moveID, 'prepare', True)
         pending = {}
         try:
+            if type(moveID) is not int or moveID < 1 or not isinstance(analyses, list):
+                raise ValueError('Invalid move preparation')
+            parametersByCode = {parameters['currencyAnalysisCode']: deepcopy(parameters) for parameters in analyses}
+            if len(parametersByCode) != len(analyses):
+                raise ValueError('Duplicate currency analysis code')
+            previous = self.__analysisMoves.get(moveID)
+            if previous is not None:
+                if previous['parameters'] != parametersByCode:
+                    raise ValueError('Move preparation manifest changed')
+                return self.__analysisMoveResponse(moveID, 'prepare', not previous['rolledBack'])
+            if moveID <= self.__completedAnalysisMoveID:
+                raise ValueError('Stale move preparation')
             for parameters in analyses:
                 caCode = parameters['currencyAnalysisCode']
                 if caCode in pending or caCode in self.__currencyAnalysis:
@@ -219,27 +235,152 @@ class Analyzer:
             for ca in pending.values():
                 ca.dispose()
             return self.__analysisMoveResponse(moveID, 'prepare', False, str(error))
+        # The coordinator serializes moves; a newer manifest retires stale protocol state.
+        for previousPending in self.__pendingAnalysisMoves.values():
+            for ca in previousPending.values():
+                ca.dispose()
+        self.__pendingAnalysisMoves.clear()
+        self.__analysisMoves.clear()
+        self.__completedAnalysisMoveID = moveID
         self.__pendingAnalysisMoves[moveID] = pending
+        self.__analysisMoves[moveID] = {'parameters': parametersByCode, 'activated': False,
+                                       'removed': None, 'finalized': False,
+                                       'rolledBack': False, 'recovered': {}}
         return self.__analysisMoveResponse(moveID, 'prepare', True)
 
-    def __far_cancelAnalysisMoves(self, requester, moveID):
+    def __far_cancelAnalysisMoves(self, requester, moveID, refreshCodes = None):
         if requester != 'TRADEMANAGER':
             return
         for ca in self.__pendingAnalysisMoves.pop(moveID, {}).values():
             ca.dispose()
+        record = self.__analysisMoves.get(moveID)
+        if record is not None and not record['activated']:
+            record['rolledBack'] = True
+        if record is not None and refreshCodes is not None:
+            for caCode in set(refreshCodes):
+                ca = self.__currencyAnalysis.get(caCode)
+                if ca is not None:
+                    ca.announceStatus()
 
     def __far_commitAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None):
+        # Compatibility path: activate destinations before removing any sources.
+        record = self.__analysisMoves.get(moveID)
+        if record is None:
+            return self.__analysisMoveResponse(moveID, 'commit', False, 'Move was not prepared')
+        result = self.__far_activateAnalysisMoves(requester, requestID, moveID, list(record['parameters']))
+        if result['result']:
+            result = self.__far_finalizeAnalysisMoves(requester, requestID, moveID, removeCodes)
+        return self.__analysisMoveResponse(moveID, 'commit', result['result'], result.get('message', ''))
+
+    def __far_activateAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None):
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
-        if moveID <= self.__completedAnalysisMoveID:
-            return self.__analysisMoveResponse(moveID, 'commit', True)
-        for caCode in removeCodes:
-            self.__far_removeCurrencyAnalysis(requester, caCode)
-        for caCode, ca in self.__pendingAnalysisMoves.pop(moveID, {}).items():
-            self.__activateCurrencyAnalysis(caCode, ca)
-            ca.activate()
-        self.__completedAnalysisMoveID = moveID
-        return self.__analysisMoveResponse(moveID, 'commit', True)
+        record = self.__analysisMoves.get(moveID)
+        try:
+            if (record is None or not isinstance(activateCodes, list)
+                    or len(activateCodes) != len(set(activateCodes))
+                    or set(activateCodes) != set(record['parameters'])):
+                raise ValueError('Activation manifest does not match preparation')
+            if record['rolledBack']:
+                raise ValueError('Move was rolled back')
+            if record['activated']:
+                return self.__analysisMoveResponse(moveID, 'activate', True)
+            pending = self.__pendingAnalysisMoves[moveID]
+            for caCode, ca in pending.items():
+                if caCode in self.__currencyAnalysis:
+                    raise ValueError('Currency analysis already exists')
+                self.__activateCurrencyAnalysis(caCode, ca)
+                ca.activate()
+            record['activated'] = True
+            self.__pendingAnalysisMoves.pop(moveID)
+        except Exception as error:
+            # Include the failing object: activation may have inserted it before raising.
+            if record is not None and not record['activated']:
+                for caCode, ca in self.__pendingAnalysisMoves.pop(moveID, {}).items():
+                    if self.__currencyAnalysis.get(caCode) is ca:
+                        self.__far_removeCurrencyAnalysis(requester, caCode)
+                    else:
+                        ca.dispose()
+                record['rolledBack'] = True
+            return self.__analysisMoveResponse(moveID, 'activate', False, str(error))
+        return self.__analysisMoveResponse(moveID, 'activate', True)
+
+    def __far_finalizeAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None):
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'message': 'Invalid requester'}
+        record = self.__analysisMoves.get(moveID)
+        try:
+            if (record is None or not isinstance(removeCodes, list)
+                    or len(removeCodes) != len(set(removeCodes))
+                    or set(removeCodes) & set(record['parameters']) or record['rolledBack']
+                    or record['recovered'] or (record['parameters'] and not record['activated'])):
+                raise ValueError('Invalid source removal manifest')
+            codes = frozenset(removeCodes)
+            if record['removed'] is not None and record['removed'] != codes:
+                raise ValueError('Source removal manifest changed')
+            if record['finalized']:
+                return self.__analysisMoveResponse(moveID, 'finalize', True)
+            record['removed'] = codes
+            for caCode in removeCodes:
+                self.__far_removeCurrencyAnalysis(requester, caCode)
+            record['finalized'] = True
+        except Exception as error:
+            return self.__analysisMoveResponse(moveID, 'finalize', False, str(error))
+        return self.__analysisMoveResponse(moveID, 'finalize', True)
+
+    def __far_rollbackAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None):
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'message': 'Invalid requester'}
+        record = self.__analysisMoves.get(moveID)
+        if (record is None or not isinstance(activateCodes, list)
+                or len(activateCodes) != len(set(activateCodes))
+                or set(activateCodes) != set(record['parameters'])):
+            return self.__analysisMoveResponse(moveID, 'rollback', False, 'Rollback manifest does not match preparation')
+        if not record['rolledBack']:
+            for caCode in activateCodes:
+                if record['activated']:
+                    self.__far_removeCurrencyAnalysis(requester, caCode)
+            for ca in self.__pendingAnalysisMoves.pop(moveID, {}).values():
+                ca.dispose()
+            record['rolledBack'] = True
+        return self.__analysisMoveResponse(moveID, 'rollback', True)
+
+    def __far_recoverAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None):
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'message': 'Invalid requester'}
+        record = self.__analysisMoves.get(moveID)
+        created = []
+        try:
+            if record is None or not isinstance(analyses, list):
+                raise ValueError('Move was not prepared')
+            codes = [parameters['currencyAnalysisCode'] for parameters in analyses]
+            if len(codes) != len(set(codes)):
+                raise ValueError('Duplicate recovery code')
+            allowed = set(record['parameters']) | set(record['removed'] or ()) | set(self.__currencyAnalysis)
+            if not set(codes) <= allowed:
+                raise ValueError('Recovery manifest contains an unknown analysis')
+            for parameters in analyses:
+                caCode = parameters['currencyAnalysisCode']
+                if caCode in record['recovered'] and record['recovered'][caCode] != parameters:
+                    raise ValueError('Recovery manifest changed')
+                if caCode not in self.__currencyAnalysis:
+                    ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+                                                           ipcA = self.ipcA, pending = True, **parameters)
+                    if not ca.isPreparationValid():
+                        ca.dispose()
+                        raise ValueError('Recovery preparation failed')
+                    created.append((caCode, ca))
+                    self.__activateCurrencyAnalysis(caCode, ca)
+                    ca.activate()
+                record['recovered'][caCode] = deepcopy(parameters)
+        except Exception as error:
+            for caCode, ca in created:
+                if self.__currencyAnalysis.get(caCode) is ca:
+                    self.__far_removeCurrencyAnalysis(requester, caCode)
+                else:
+                    ca.dispose()
+            return self.__analysisMoveResponse(moveID, 'recover', False, str(error))
+        return self.__analysisMoveResponse(moveID, 'recover', True)
 
     def __analysisMoveResponse(self, moveID, phase, result, message = ''):
         self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER',
@@ -259,6 +400,13 @@ class Analyzer:
 
         #[3]: Restart
         ca.restart(currencyAnalysisConfiguration = currencyAnalysisConfiguration)
+        if self.__currencyAnalysis_currentPrep == currencyAnalysisCode:
+            self.__currencyAnalysis_currentPrep = None
+            self.__analyzerSummary['currentlyPreparingCurrencyAnalysis'] = None
+            self.ipcA.sendPRDEDIT(targetProcess = 'TRADEMANAGER', prdAddress = ('ANALYZERSUMMARY', 'currentlyPreparingCurrencyAnalysis'), prdContent = None)
+            self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalyzerSummaryUpdate', functionParams = {'updatedSummary': 'currentlyPreparingCurrencyAnalysis'}, farrHandler = None)
+        while currencyAnalysisCode in self.__currencyAnalysis_prepQueue:
+            self.__currencyAnalysis_prepQueue.remove(currencyAnalysisCode)
 
     def __far_removeCurrencyAnalysis(self, requester, currencyAnalysisCode):
         #[1]: Requester Check
@@ -410,7 +558,7 @@ class Analyzer:
         ca = self.__currencyAnalysis.get(currencyAnalysisCode, None)
         if ca is None:
             return None
-        return ca.addSubscriber(subscriber = dataReceiver, requestID = requestID)
+        return ca.addSubscriber(subscriber = dataReceiver, requestID = requestID, targetProcess = requester)
         
     def __far_unregisterCurrencyAnalysisSubscription(self, requester, currencyAnalysisCode, dataReceiver, subRequestID):
         #[1]: Source Check

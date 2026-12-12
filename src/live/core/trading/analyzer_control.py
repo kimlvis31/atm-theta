@@ -11,6 +11,9 @@ class AnalyzerControl:
         self.operation = None
         self.lastResult = None
         self.confirmedCount = pool.actualCount if pool is not None else 0
+        self.confirmedNames = list(pool.names) if pool is not None else []
+        if pool is not None:
+            self.currencyAnalyses.setAnalyzerLiveness(lambda: list(self.pool.names))
 
     def status(self):
         return {'nAnalyzers': self.confirmedCount,
@@ -24,6 +27,7 @@ class AnalyzerControl:
     def process(self):
         if self.pool is not None:
             self.pool.process()
+            self.currencyAnalyses.setLiveAnalyzerNames(self.pool.names)
         self.currencyAnalyses.processAnalyzerMoves()
 
     def setCount(self, count):
@@ -66,16 +70,20 @@ class AnalyzerControl:
                 return {'result': True, 'operationID': self.operationID, 'message': 'Existing operation resumed'}
             return {'result': False, 'message': 'Analyzer operation is already in progress',
                     'operationID': self.operationID}
-        if self.pool.actualCount != self.confirmedCount:
+        if list(self.pool.names) != self.confirmedNames:
             return {'result': False, 'message': 'Analyzer child count differs from confirmed placement; restart the core to restore consistent ownership',
                     'nAnalyzers': self.confirmedCount, 'nRunningAnalyzers': self.pool.actualCount}
         self.operationID += 1
-        self.operation = {'kind': kind, 'target': target, 'moved': []}
+        self.operation = {'kind': kind, 'target': target, 'moved': [],
+                          'expectedNames': [f'ANALYZER{i}' for i in range(target)] if kind == 'resize' else list(self.pool.names)}
         return None
 
     def __onGrowth(self, result, originalCount):
         if not result.get('result'):
             self.__finish(result)
+            return
+        if list(self.pool.names) != self.operation['expectedNames']:
+            self.__finish({'result': False, 'message': 'Analyzer survivors differ from the requested process list.'})
             return
         def onPlacement(placementResult):
             if placementResult.get('result'):
@@ -98,8 +106,13 @@ class AnalyzerControl:
     def __finish(self, result, persist = False):
         if self.operation is None:
             return
+        survivingNames = list(self.pool.names)
+        self.currencyAnalyses.setLiveAnalyzerNames(survivingNames)
+        if result.get('result') and survivingNames != self.operation['expectedNames']:
+            result = {**result, 'result': False, 'message': 'Analyzer survivors differ from the requested process list.'}
         if result.get('result'):
-            self.confirmedCount = self.pool.actualCount
+            self.confirmedCount = len(survivingNames)
+            self.confirmedNames = survivingNames
         final = {'result': bool(result.get('result')),
                  'operationID': self.operationID,
                  'nAnalyzers': self.confirmedCount,
@@ -108,11 +121,11 @@ class AnalyzerControl:
                  'persisted': None}
         if persist and final['result']:
             try:
-                saveAnalyzerCount(self.pathProject, self.pool.actualCount)
+                saveAnalyzerCount(self.pathProject, len(survivingNames))
                 final['persisted'] = True
             except Exception as error:
                 final['result'] = False
                 final['persisted'] = False
-                final['message'] = 'Analyzer count changed, but saving prog.config failed: ' + str(error)
+                final['message'] = 'Analyzer count changed, but saving system.config failed: ' + str(error)
         self.lastResult = final
         self.operation = None

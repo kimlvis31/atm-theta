@@ -269,6 +269,7 @@ class BinanceAPIManager:
         #---#COMMON#
         self.ipcA.addFARHandler('registerStreamSubscription',   self.__far_registerStreamSubscription,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('unregisterStreamSubscription', self.__far_unregisterStreamSubscription, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('cleanupAnalyzerSubscriptions', self.__far_cleanupAnalyzerSubscriptions, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
         #Process Control
         self.__processLoopContinue = True
@@ -5453,6 +5454,10 @@ class BinanceAPIManager:
             self.__initializeStreamingDataForSymbol(symbol = currencySymbol)
         sd = self.__binance_TWM_StreamingData[currencySymbol]
 
+        if any(subscription['subscriber'] == requester and subscription['subscriptionID'] == subscriptionID
+               for subscription in sd['subscriptions']):
+            return
+
         #[2}: Subscription
         if subscriptionID is None:
             fID_kline    = 'onKlineStreamReceival'
@@ -5511,14 +5516,11 @@ class BinanceAPIManager:
         sd = self.__binance_TWM_StreamingData[currencySymbol]
 
         #[3]: Subscription Search & Removal
-        subscriptionIndex = None
-        for sIndex, subscription in enumerate(sd['subscriptions']):
-            if (subscription['subscriber'] == requester) and (subscription['subscriptionID'] == subscriptionID): 
-                subscriptionIndex = sIndex
-                break
+        sd['subscriptions'][:] = [subscription for subscription in sd['subscriptions']
+                                   if (subscription['subscriber'], subscription['subscriptionID']) != (requester, subscriptionID)]
 
         #[4]: Fetch Priority Re-evalution (If needed)
-        subscribers = set(_subscription['subscriber'] for sIndex, _subscription in enumerate(sd['subscriptions']) if sIndex != subscriptionIndex)
+        subscribers = set(_subscription['subscriber'] for _subscription in sd['subscriptions'])
         subscribers_hasAnalyzer = False
         subscribers_hasGUI      = False
         for subscriber in subscribers:
@@ -5531,6 +5533,15 @@ class BinanceAPIManager:
         if currencySymbol in self.__binance_fetchRequests:                                        self.__binance_fetchRequests_SymbolsByPriority[newFetchPriority].add(currencySymbol)
 
         #[5]: Finally
-        if subscriptionIndex is not None: sd['subscriptions'].pop(subscriptionIndex)
         sd['fetchPriority'] = newFetchPriority
+
+    def __far_cleanupAnalyzerSubscriptions(self, requester, analyzerProcess):
+        if requester != 'TRADEMANAGER' or not isinstance(analyzerProcess, str) or not analyzerProcess.startswith('ANALYZER') or not analyzerProcess[8:].isdigit():
+            return {'result': False, 'message': 'Invalid Analyzer cleanup request'}
+        for symbol, sd in self.__binance_TWM_StreamingData.items():
+            subscriptionIDs = {subscription['subscriptionID'] for subscription in sd['subscriptions']
+                               if subscription['subscriber'] == analyzerProcess}
+            for subscriptionID in subscriptionIDs:
+                self.__far_unregisterStreamSubscription(analyzerProcess, subscriptionID, symbol)
+        return {'result': True}
     #FAR Handlers END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

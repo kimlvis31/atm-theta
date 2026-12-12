@@ -1,6 +1,8 @@
 """Pool lifecycle tests use spawned lightweight workers, never exchanges or databases."""
 import multiprocessing
+import os
 import queue
+import threading
 import time
 import unittest
 from unittest import mock
@@ -19,6 +21,29 @@ def failedAnalyzer(name, queues, socketConfig, ready, stop, generation):
         return
     ready.set()
     stop.wait()
+
+
+def abandonedMailboxAnalyzer(mailbox, ready):
+    mailbox.lock.acquire()
+    ready.set()
+    os._exit(1)
+
+
+class CleanupIPC:
+    def __init__(self):
+        self.requests = []
+        self.canceled = []
+
+    def sendFAR(self, **request):
+        self.requests.append(request)
+        return len(self.requests)
+
+    def cancelFAR(self, requestID):
+        self.canceled.append(requestID)
+
+    def acknowledge(self, index, result = True):
+        request = self.requests[index]
+        request['farrHandler'](request['targetProcess'], index + 1, {'result': result})
 
 
 class AnalyzerPoolTests(unittest.TestCase):
@@ -131,3 +156,175 @@ class AnalyzerPoolTests(unittest.TestCase):
         self.assertFalse(results[0]['result'])
         self.assertEqual(self.pool.children, {})
         self.assertTrue(all(not mailbox.active.value for mailbox in self.queues.values()))
+
+    def testAbandonedMailboxLockCannotHangRetirement(self):
+        mailbox = self.queues['ANALYZER0']
+        mailbox.activate()
+        ready = self.context.Event()
+        process = self.context.Process(target = abandonedMailboxAnalyzer, args = (mailbox, ready))
+        process.start()
+        try:
+            self.assertTrue(ready.wait(5))
+            process.join(5)
+            self.assertFalse(process.is_alive())
+            started = time.monotonic()
+            self.assertFalse(mailbox.deactivate())
+            self.assertLess(time.monotonic() - started, 1)
+            self.assertTrue(mailbox.poisoned.value)
+            self.assertFalse(mailbox.active.value)
+            with self.assertRaises(RuntimeError):
+                mailbox.activate()
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            process.close()
+
+    def testProducerDoesNotWaitBehindMailboxReader(self):
+        mailbox = self.queues['ANALYZER0']
+        mailbox.activate()
+        entered, release = threading.Event(), threading.Event()
+        def holdLock():
+            with mailbox.lock:
+                entered.set()
+                release.wait(5)
+        thread = threading.Thread(target = holdLock)
+        thread.start()
+        try:
+            self.assertTrue(entered.wait(2))
+            mailbox.put(('DM', 0, 'payload'))
+        finally:
+            release.set()
+            thread.join(2)
+        self.assertEqual(mailbox.get(timeout = 2)[2], 'payload')
+
+    def testBlockedDrainIsBoundedAndPreventsReuse(self):
+        mailbox = self.queues['ANALYZER0']
+        release = threading.Event()
+        def blockedGet():
+            release.wait(5)
+            raise queue.Empty
+        try:
+            with mock.patch.object(mailbox.queue, 'get_nowait', side_effect = blockedGet):
+                started = time.monotonic()
+                self.assertFalse(self.pool._drain('ANALYZER0'))
+                self.assertLess(time.monotonic() - started, 1)
+                self.assertTrue(mailbox.poisoned.value)
+                with self.assertRaises(RuntimeError):
+                    mailbox.activate()
+        finally:
+            release.set()
+
+    def testShrinkRejectsMissingSurvivor(self):
+        self.pool.start(['ANALYZER0', 'ANALYZER1'])
+        results = []
+        self.pool.resize(1, results.append)
+        survivor = self.pool.children['ANALYZER0']['process']
+        survivor.kill()
+        survivor.join(5)
+        deadline = time.monotonic() + 5
+        while not results and time.monotonic() < deadline:
+            self.pool.process()
+            time.sleep(0.01)
+        self.assertTrue(results)
+        self.assertFalse(results[0]['result'])
+        self.assertIn('survivor set', results[0]['message'])
+        self.assertEqual(results[0]['nAnalyzers'], 0)
+
+    def testShrinkWaitsForBothCleanupAcknowledgements(self):
+        self.pool.start(['ANALYZER0', 'ANALYZER1'])
+        assistant = CleanupIPC()
+        self.pool.setIPC(assistant)
+        results = []
+        self.pool.resize(1, results.append)
+        deadline = time.monotonic() + 5
+        while not assistant.requests and time.monotonic() < deadline:
+            self.pool.process()
+            time.sleep(0.01)
+        self.assertEqual(len(assistant.requests), 2)
+        self.assertEqual(results, [])
+        self.assertNotIn('ANALYZER1', self.pool.children)
+        self.assertTrue(all(request['functionParams'] == {'analyzerProcess': 'ANALYZER1'}
+                            for request in assistant.requests))
+        assistant.acknowledge(0)
+        self.pool.process()
+        self.assertEqual(results, [])
+        assistant.acknowledge(1)
+        self.pool.process()
+        self.assertTrue(results[0]['result'])
+        self.assertTrue(self.completeResize(2)['result'])
+
+    def testCleanupTimeoutCancelsCallbacksAndBlocksReuse(self):
+        self.pool.start(['ANALYZER0', 'ANALYZER1'])
+        assistant = CleanupIPC()
+        self.pool.setIPC(assistant)
+        results = []
+        self.pool.resize(1, results.append)
+        deadline = time.monotonic() + 5
+        while not assistant.requests and time.monotonic() < deadline:
+            self.pool.process()
+            time.sleep(0.01)
+        self.assertEqual(len(assistant.requests), 2)
+        self.pool.purges['ANALYZER1']['deadline'] = time.monotonic() - 1
+        self.pool.process()
+        self.assertFalse(results[0]['result'])
+        self.assertEqual(set(assistant.canceled), {1, 2})
+        self.assertFalse(self.completeResize(2)['result'])
+        self.assertEqual(self.pool.names, ['ANALYZER0'])
+
+    def testFailedStartupDoesNotWaitForUnassignedSlotCleanup(self):
+        assistant = CleanupIPC()
+        self.pool.setIPC(assistant)
+        self.pool.processTarget = failedAnalyzer
+        self.pool.start(['ANALYZER0'])
+        result = self.completeResize(2)
+        self.assertFalse(result['result'])
+        self.assertEqual(assistant.requests, [])
+
+
+class SubscriptionCleanupTests(unittest.TestCase):
+    def testBinanceRegistrationIsIdempotentAndCleanupRemovesLegacyDuplicates(self):
+        from live.core.exchange import binance_api
+        manager = object.__new__(binance_api.BinanceAPIManager)
+        assistant = mock.Mock()
+        manager.ipcA = assistant
+        symbolData = {'subscriptions': [], 'fetchPriority': 2}
+        for meta in binance_api._BINANCE_TWM_ANNOUNCE_META.values():
+            symbolData[meta['container']] = {'lastInterval': None}
+        manager._BinanceAPIManager__binance_TWM_StreamingData = {'BTCUSDT': symbolData}
+        manager._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {0: set(), 1: set(), 2: set()}
+        manager._BinanceAPIManager__binance_fetchRequests = {}
+        register = manager._BinanceAPIManager__far_registerStreamSubscription
+        register('ANALYZER1', 'CA1', 'BTCUSDT')
+        register('ANALYZER1', 'CA1', 'BTCUSDT')
+        self.assertEqual(len(symbolData['subscriptions']), 1)
+        symbolData['subscriptions'].append(dict(symbolData['subscriptions'][0]))
+        register('ANALYZER0', 'CA0', 'BTCUSDT')
+        result = manager._BinanceAPIManager__far_cleanupAnalyzerSubscriptions('TRADEMANAGER', 'ANALYZER1')
+        self.assertTrue(result['result'])
+        self.assertEqual([entry['subscriber'] for entry in symbolData['subscriptions']], ['ANALYZER0'])
+        self.assertEqual(symbolData['fetchPriority'], 0)
+        assistant.sendFAR.assert_not_called()
+
+    def testDataManagerCleanupAcknowledgesAfterQueuedRegistration(self):
+        from live.core.market_data import market
+        worker = object.__new__(market.Worker)
+        assistant = mock.Mock()
+        worker._Worker__ipcA = assistant
+        worker._Worker__taskQueue_priority = queue.Queue()
+        symbolData = {key: None for key in market._MARKETDATA_ANNOUNCEMENT_KEYS}
+        symbolData['_subscribers'] = set()
+        worker._Worker__marketData = {'BTCUSDT': symbolData,
+                                     'ETHUSDT': {'_subscribers': {'ANALYZER0', 'ANALYZER1'}}}
+        worker._Worker__far_registerCurrecnyInfoSubscription('ANALYZER1', 'BTCUSDT')
+        worker._Worker__far_cleanupAnalyzerSubscriptions('TRADEMANAGER', 77, 'ANALYZER1')
+        assistant.sendFARR.assert_not_called()
+        tasks = worker._Worker__taskQueue_priority
+        worker._Worker__th_registerCurrencyInfoSubscription(tasks.get_nowait())
+        self.assertIn('ANALYZER1', worker._Worker__marketData['BTCUSDT']['_subscribers'])
+        worker._Worker__th_cleanupAnalyzerSubscriptions(tasks.get_nowait())
+        self.assertEqual(worker._Worker__marketData['BTCUSDT']['_subscribers'], set())
+        self.assertEqual(worker._Worker__marketData['ETHUSDT']['_subscribers'], {'ANALYZER0'})
+        assistant.sendFARR.assert_called_once_with(targetProcess = 'TRADEMANAGER',
+                                                   functionResult = {'result': True},
+                                                   requestID = 77, complete = True)

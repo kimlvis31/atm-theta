@@ -308,6 +308,7 @@ class Worker:
                                                                         onError          = self.__onFetchError)
         ipcA.addFARHandler('registerCurrecnyInfoSubscription',    self.__far_registerCurrecnyInfoSubscription,    executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #COMMON
         ipcA.addFARHandler('unregisterCurrecnyInfoSubscription',  self.__far_unregisterCurrecnyInfoSubscription,  executionThread = _IPC_THREADTYPE_AT, immediateResponse = False) #COMMON
+        ipcA.addFARHandler('cleanupAnalyzerSubscriptions',       self.__far_cleanupAnalyzerSubscriptions,       executionThread = _IPC_THREADTYPE_AT, immediateResponse = False)
 
         #[6]: Task Handling Setup
         #---[6-1]: Tasks Queue, Worker Thread, Task Pool, and PostgreSQL Pool
@@ -349,7 +350,8 @@ class Worker:
                                'refetchDummyMarketData':              self.__th_refetchDummyMarketData,
                                'loadDummyMarketDataFromLocalNetwork': self.__th_loadDummyMarketDataFromLocalNetwork,
                                'registerCurrencyInfoSubscription':    self.__th_registerCurrencyInfoSubscription,
-                               'unregisterCurrencyInfoSubscription':  self.__th_unregisterCurrencyInfoSubscription}
+                               'unregisterCurrencyInfoSubscription':  self.__th_unregisterCurrencyInfoSubscription,
+                               'cleanupAnalyzerSubscriptions':       self.__th_cleanupAnalyzerSubscriptions}
         
         #[7]: Initial Task Completion Flag
         self.__initialTaskComplete = False
@@ -2679,6 +2681,14 @@ class Worker:
             md_symbol['_subscribers'].remove(requester)
             self.__ipcA.sendPRDREMOVE(targetProcess = requester, 
                                       prdAddress    = ('CURRENCIES', symbol))
+
+    def __th_cleanupAnalyzerSubscriptions(self, task):
+        analyzerProcess = task['params']['analyzerProcess']
+        for md_symbol in self.__marketData.values():
+            md_symbol['_subscribers'].discard(analyzerProcess)
+        self.__ipcA.sendFARR(targetProcess = task['requester'],
+                             functionResult = {'result': True},
+                             requestID = task['requestID'], complete = True)
     #Task Handlers END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -3006,6 +3016,18 @@ class Worker:
                 'params':    {'symbol': symbol}
                }
         self.__taskQueue_priority.put(task)
+
+    def __far_cleanupAnalyzerSubscriptions(self, requester, requestID, analyzerProcess):
+        if requester != 'TRADEMANAGER' or not isinstance(analyzerProcess, str) or not analyzerProcess.startswith('ANALYZER') or not analyzerProcess[8:].isdigit():
+            self.__ipcA.sendFARR(targetProcess = requester,
+                                 functionResult = {'result': False, 'message': 'Invalid Analyzer cleanup request'},
+                                 requestID = requestID, complete = True)
+            return
+        # Share the subscription task queue: ACK only after earlier registration
+        # and removal tasks have finished, before a slot can be reused.
+        self.__taskQueue_priority.put({'type': 'cleanupAnalyzerSubscriptions',
+                                        'requester': requester, 'requestID': requestID,
+                                        'params': {'analyzerProcess': analyzerProcess}})
     #FAR & FARR Handlers END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 

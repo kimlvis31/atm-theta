@@ -49,6 +49,12 @@ class FakePlacements:
     def processAnalyzerMoves(self):
         pass
 
+    def setAnalyzerLiveness(self, provider):
+        self.liveness = provider
+
+    def setLiveAnalyzerNames(self, names):
+        self.liveNames = list(names)
+
     def complete(self, moved = (), success = True):
         callback, self.callback = self.callback, None
         callback({'result': success, 'moved': list(moved), 'message': ''})
@@ -205,4 +211,20 @@ class AnalyzerControlTests(unittest.TestCase):
         self.assertEqual(status['nRunningAnalyzers'], 2)
         self.assertEqual(status['lastResult']['nAnalyzers'], 3)
         self.assertFalse(status['lastResult']['result'])
+        self.save.assert_not_called()
+
+    def testExactSurvivorsCheckedBeforeSuccessAndSave(self):
+        self.control.setCount(4)
+        self.control.process()
+        self.pool.count = 3
+        self.placements.complete()
+        self.assertFalse(self.control.status()['lastResult']['result'])
+        self.assertFalse(self.control.status()['busy'])
+        self.save.assert_not_called()
+
+    def testEqualCountWithWrongSurvivingNamesCannotSucceed(self):
+        self.control.rebalance()
+        with patch.object(FakePool, 'names', new_callable = lambda: property(lambda pool: ['ANALYZER0', 'ANALYZER2', 'ANALYZER3'])):
+            self.placements.complete()
+        self.assertFalse(self.control.status()['lastResult']['result'])
         self.save.assert_not_called()

@@ -112,6 +112,7 @@ _STREAMCONTINUITY_FUTURE  = 2
 _DATAFETCHCHUNKSIZE       = 43_200
 _AGGREGATIONCHUNKSIZE     = 14_400
 _ANALYSISCHUNKSIZE        = 1_440
+_FETCHREQUESTTIMEOUT_S    = 30.0
 
 
 
@@ -139,7 +140,7 @@ class CurrencyAnalysis:
         self.__currencyAnalysisCode              = currencyAnalysisCode
         self.__currencySymbol                    = currencySymbol
         self.__currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode
-        self.__currencyAnalysisConfiguration     = currencyAnalysisConfiguration
+        self.__currencyAnalysisConfiguration     = deepcopy(currencyAnalysisConfiguration)
         self.__disposed                          = False
         self.__pending                           = pending
         self.__status                            = STATUS_WAITINGSTREAM
@@ -175,12 +176,13 @@ class CurrencyAnalysis:
 
         #[6]: Subscription
         self.__subscribers = dict()
+        self.__subscriberTargets = dict()
 
         #[7]: Currency Information Read
         self.__currencyInfo = deepcopy(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', currencySymbol)))
 
         #[8]: Analysis Control Preparation
-        self.__initializeAnalysisControl(currencyAnalysisConfiguration = currencyAnalysisConfiguration)
+        self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
     def __initializeAnalysisControl(self, currencyAnalysisConfiguration):
         cac_all = currencyAnalysisConfiguration
@@ -196,7 +198,7 @@ class CurrencyAnalysis:
             if invalidLines:
                 invalidFound = True
                 invalidLines_str = func_filrts(invalidLines = invalidLines)
-                print(termcolor.colored((f"[ANALYZER{self.analyzerIndex}] Invalid Lines Detected In Interval '{iID}' While Attempting To Add Currency Analysis."+invalidLines_str), 'light_red'))
+                print(termcolor.colored((f"[ANALYSIS {self.__currencyAnalysisCode}] Invalid Lines Detected In Interval '{iID}' While Attempting To Add Currency Analysis."+invalidLines_str), 'light_red'))
             elif aParams_iID:
                 aParams_all[iID] = aParams_iID
             else:
@@ -278,10 +280,39 @@ class CurrencyAnalysis:
     def dispose(self):
         #[1]: Stop detached instances and ignore outstanding fetch responses.
         self.__disposed = True
+        self.__resetSubscribers()
+        self.__releaseWork()
+
+    def __cancelFetchRequests(self):
+        for requestID, request in tuple(self.__fetchRequests.items()):
+            if not request.get('complete', False):
+                self.ipcA.cancelFAR(requestID)
         self.__fetchRequests.clear()
-        self.__analysisQueue.clear()
+
+    def __resetSubscribers(self):
+        targets = self.__subscriberTargets
+        for dRecv, subRequestID in tuple(self.__subscribers):
+            self.ipcA.sendFAR(targetProcess = targets.get((dRecv, subRequestID), 'GUI'),
+                              functionID = dRecv,
+                              functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode,
+                                                'subRequestID': subRequestID, 'data_agg': None},
+                              farrHandler = None)
         self.__subscribers.clear()
+        targets.clear()
+
+    def __releaseWork(self):
+        self.__cancelFetchRequests()
+        self.__analysisQueue.clear()
         self.__needQueueAppend = False
+        for containers in (self.__data_raw, self.__data_agg, self.__data_timestamps,
+                           self.__availabilityChecks, self.__lastClosedAggregations,
+                           self.__lastClosedAggregations_timestamps):
+            for container in containers.values():
+                container.clear()
+        for state in self.__stream.values():
+            state['lastStream'] = None
+        self.__neuralNetworks.clear()
+        self.__analysisKwargs = None
 
     def getCurrencySymbol(self):
         return self.__currencySymbol
@@ -335,12 +366,13 @@ class CurrencyAnalysis:
         #[8]: Status Update
         self.__updateStatus(status = STATUS_WAITINGSTREAM)
 
-    def addSubscriber(self, subscriber, requestID):
+    def addSubscriber(self, subscriber, requestID, targetProcess = 'GUI'):
         #[1]: Instance
         subs = self.__subscribers
 
         #[2]: Subscriber Update
         subs[(subscriber, requestID)] = None
+        self.__subscriberTargets[(subscriber, requestID)] = targetProcess
         
         #[3]: Analysis Parameters Return
         return {'currencyAnalysisCode': self.__currencyAnalysisCode,
@@ -354,6 +386,7 @@ class CurrencyAnalysis:
         subID = (subscriber, subRequestID)
         if subID in subs:
             del subs[subID]
+        self.__subscriberTargets.pop(subID, None)
 
     def isBusy(self):
         return (0 < len(self.__analysisQueue))
@@ -361,12 +394,17 @@ class CurrencyAnalysis:
     def isRunning(self):
         return (self.__status == STATUS_ANALYZING)
 
+    def hasPreparationFinished(self):
+        return self.__status in (STATUS_ANALYZING, STATUS_ERROR) or self.__disposed
+
     def needQueueAppend(self):
         need = self.__needQueueAppend
         self.__needQueueAppend = False
         return need
 
     def process(self, allowPrep):
+        if self.__disposed:
+            return None
         #[1]: Instances
         status = self.__status
 
@@ -396,14 +434,23 @@ class CurrencyAnalysis:
                                                                  'target':     t,
                                                                  'fetchRange': (chunkBeg, chunkEnd_eff)},
                                                farrHandler    = self.__onFetchRequestResponse_FARR)
+                            if rID is None:
+                                self.__updateStatus(status = STATUS_ERROR)
+                                return None
                             frs[rID] = {'target':            t,
                                         'fetchRequestRange': (chunkBeg, chunkEnd_eff),
                                         'fetchedRange':      None,
-                                        'complete':          False}
+                                        'complete':          False,
+                                        'deadline':          time.monotonic() + _FETCHREQUESTTIMEOUT_S}
                             chunkBeg = chunkEnd_eff+1
                     acs[t].clear()
                 if frs: self.__updateStatus(status = STATUS_FETCHING)
                 else:   self.__updateStatus(status = STATUS_INITIALANALYZING)
+
+        elif status == STATUS_FETCHING:
+            if any(not request['complete'] and time.monotonic() >= request['deadline']
+                   for request in self.__fetchRequests.values()):
+                self.__updateStatus(status = STATUS_ERROR)
 
         #---[3-3]: Initial Analyzing
         elif status == STATUS_INITIALANALYZING:
@@ -424,6 +471,10 @@ class CurrencyAnalysis:
         return aGenTime_ns
 
     def restart(self, currencyAnalysisConfiguration):
+        self.__cancelFetchRequests()
+        self.__resetSubscribers()
+        self.__releaseWork()
+        self.__needQueueAppend = False
         #[1]: State Reset
         self.__data_raw                          = {target: dict()  for target in ('kline', 'depth', 'aggTrade', 'metric')}
         self.__data_agg                          = dict()
@@ -439,22 +490,12 @@ class CurrencyAnalysis:
         self.__updateStatus(status = STATUS_WAITINGSTREAM)
 
         #[2]: Analysis Control Re-initialization
-        self.__initializeAnalysisControl(currencyAnalysisConfiguration = currencyAnalysisConfiguration)
-
-        #[3]: Subscriber Notification & Reset
-        func_sendFAR = self.ipcA.sendFAR
-        for dRecv, subRequestID in self.__subscribers:
-            func_sendFAR(targetProcess  = 'GUI',
-                         functionID     = dRecv,
-                         functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode,
-                                           'subRequestID':         subRequestID,
-                                           'data_agg':             None},
-                         farrHandler    = None)
-        self.__subscribers.clear()
+        self.__currencyAnalysisConfiguration = deepcopy(currencyAnalysisConfiguration)
+        self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
     def onDataStreamReceival(self, target, stream):
         #[1]: Error Raised Check
-        if self.__status == STATUS_ERROR:
+        if self.__disposed or self.__status == STATUS_ERROR:
             return
         
         #[2]: Instances
@@ -564,33 +605,30 @@ class CurrencyAnalysis:
             return
 
         #[2]: Instances
+        if (responder != 'DATAMANAGER' or not isinstance(functionResult, dict)
+                or functionResult.get('result') != 'SDF'
+                or not isinstance(functionResult.get('data'), (tuple, list))
+                or not isinstance(functionResult.get('fetchRange'), (tuple, list))
+                or len(functionResult['fetchRange']) != 2):
+            self.__updateStatus(status = STATUS_ERROR)
+            return
         target        = fReq['target']
-        fr_result     = functionResult['result']
         fr_data       = functionResult['data']
-        fr_fetchRange = functionResult.get('fetchRange', None)
-
-        #[3]: Result Check <TO BE IMPLEMENTED>
-        if fr_result != 'SDF':
-            if fr_result == 'SNF':
-                return
-            elif fr_result == 'UDT':
-                return
-            elif fr_result == 'DNA':
-                return
-            elif fr_result == 'UEO':
-                return
-            else:
-                return
+        fr_fetchRange = functionResult['fetchRange']
 
         #[4]: Data Record
         dRaw_target = self.__data_raw[target]
         dTSs_raw    = self.__data_timestamps['raw']
         dIdx_openTime = COMMONDATAINDEXES['openTime'][target]
-        for dl in fr_data:
-            dl_openTime = dl[dIdx_openTime]
-            if dl_openTime not in dRaw_target:
-                dTSs_raw[target].append(dl_openTime)
-            dRaw_target[dl_openTime] = _snapshotMarketRow(dl)
+        try:
+            for dl in fr_data:
+                dl_openTime = dl[dIdx_openTime]
+                if dl_openTime not in dRaw_target:
+                    dTSs_raw[target].append(dl_openTime)
+                dRaw_target[dl_openTime] = _snapshotMarketRow(dl)
+        except (TypeError, ValueError, IndexError, KeyError):
+            self.__updateStatus(status = STATUS_ERROR)
+            return
 
         #[5]: Completion Check & Fetch Continuation
         fReq['complete']     = True
@@ -854,7 +892,7 @@ class CurrencyAnalysis:
                 subs[(dRecv, subRequestID)] = aTargetTS
 
                 #[3-3]: Data Dispatch
-                func_sendFAR(targetProcess  = 'GUI', 
+                func_sendFAR(targetProcess  = self.__subscriberTargets.get((dRecv, subRequestID), 'GUI'),
                              functionID     = dRecv, 
                              functionParams = {'currencyAnalysisCode': caCode, 
                                                'subRequestID':         subRequestID,
@@ -866,12 +904,20 @@ class CurrencyAnalysis:
 
     def __updateStatus(self, status):
         self.__status = status
+        if status == STATUS_ERROR:
+            self.__resetSubscribers()
+            self.__releaseWork()
+        if self.__disposed or self.__pending:
+            return
+        self.announceStatus()
+        if status == STATUS_QUEUED:
+            self.__needQueueAppend = True
+
+    def announceStatus(self):
         if self.__disposed or self.__pending:
             return
         self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
                           functionID     = 'onCurrencyAnalysisStatusUpdate', 
                           functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode, 
-                                            'newStatus':            status}, 
+                                            'newStatus':            self.__status},
                           farrHandler    = None)
-        if status == STATUS_QUEUED:
-            self.__needQueueAppend = True
