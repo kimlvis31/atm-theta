@@ -18,6 +18,7 @@ from unittest import mock
 from research.core.simulation.results.result_store import ResultStore, ResultWorker, readResult, writeResult
 from research.core.training.training_ipc import TrainingIPC
 from common.neural_networks.model_store import readDescriptions
+from common.runtime.core_startup import SAVE_STATE_SIZE
 
 _PROJECT = Path(__file__).resolve().parents[2]
 
@@ -194,6 +195,68 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertFalse(ipcA.replies[0]['functionResult']['saveResult'])
         self.assertEqual(ipcA.replies[0]['functionResult']['errorMsg'], 'disk full')
 
+    def resultWorkerWithProgress(self):
+        assistant = FakeIPC()
+        assistant.saveProgress = [0] * SAVE_STATE_SIZE
+        ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0)
+        with mock.patch.object(importlib.import_module('common.comm'), 'ipc', ipcModule, create = True):
+            worker = ResultWorker('unused-project', assistant)
+        return worker, assistant, assistant.saveProgress
+
+    def testResultWriteProgressCountsBeforeEnqueueAndOnlyFinishesAfterStorage(self):
+        worker, assistant, progress = self.resultWorkerWithProgress()
+        entered, release = threading.Event(), threading.Event()
+        def save(code, result):
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError('test did not release storage')
+            raise OSError('disk full')
+        worker.store = mock.Mock()
+        worker.store.save.side_effect = save
+        put = worker.tasks.put
+        def enqueue(task):
+            if task is not None and task[0] in ('save', 'remove'):
+                self.assertGreater(progress[0], progress[1])
+            put(task)
+        worker.tasks.put = enqueue
+        worker.start()
+        try:
+            assistant.handlers['saveSimulationData'][0]('SIMULATOR0', 1, 'RUN')
+            self.assertTrue(entered.wait(2))
+            self.assertEqual(progress[:4], [1, 0, 0, 0])
+            worker.remove('OLD')
+            assistant.handlers['fetchSimulationTradeLogs'][0]('GUI', 2, 'RUN')
+            self.assertEqual(progress[:4], [2, 0, 0, 0])
+        finally:
+            release.set()
+            worker.terminate()
+        self.assertEqual(progress[:4], [2, 2, 1, 0])
+        self.assertFalse(worker.thread.is_alive())
+
+    def testResultEnqueueFailureSettlesAcceptedWriteAndFreezeDoesNotAccept(self):
+        worker, assistant, progress = self.resultWorkerWithProgress()
+        with mock.patch.object(worker.tasks, 'put', side_effect = queue.Full):
+            with self.assertRaises(queue.Full):
+                assistant.handlers['saveSimulationData'][0]('SIMULATOR0', 1, 'RUN')
+        self.assertEqual(progress[:4], [1, 1, 1, 0])
+        progress[4] = 1
+        with self.assertRaises(RuntimeError):
+            worker.remove('OLD')
+        self.assertEqual(progress[:4], [1, 1, 1, 0])
+
+    def testUnexpectedResultWorkerDeathFailsCurrentAndQueuedWrites(self):
+        worker, assistant, progress = self.resultWorkerWithProgress()
+        worker.store = mock.Mock()
+        worker.store.save.side_effect = SystemExit('worker stopped')
+        assistant.handlers['saveSimulationData'][0]('SIMULATOR0', 1, 'RUN')
+        worker.remove('OLD')
+        with self.assertRaises(SystemExit):
+            worker._ResultWorker__run()
+        self.assertEqual(progress[:4], [2, 2, 2, 1])
+        self.assertEqual(worker.tasks.unfinished_tasks, 0)
+        worker.remove('LATE')
+        self.assertEqual(progress[:4], [2, 2, 2, 1])
+
     def testDescriptionsAndDetailsUseBinaryResultsAndIgnoreLegacyDatabase(self):
         store = ResultStore('unused-project')
         binaryPath = store.resultPath('BIN')
@@ -262,6 +325,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
     def testModelSQLThreadLoadsAndDrainsQueuedWritesBeforeJoin(self):
         modelModule = self.modelModule()
         assistant = FakeIPC()
+        assistant.saveProgress = [0] * SAVE_STATE_SIZE
         connect = sqlite3.connect
         memoryURI = f'file:research_models_{uuid.uuid4().hex}?mode=memory&cache=shared'
         mainThreadID = threading.get_ident()
@@ -282,6 +346,10 @@ class ResearchCoreSplitTests(unittest.TestCase):
             try:
                 assistant.handlers['addNeuralNetworkDescription'][0]('TRADEMANAGER', 'MODEL', description)
                 assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {'epoch': 1})
+                assistant.handlers['updateNeuralNetworkConnectionData'][0]('TRADEMANAGER', 'MODEL', description['connections'])
+                assistant.handlers['addNeuralNetworkPerformanceTestLog'][0]('TRADEMANAGER', 'MODEL', {'loss': 2})
+                assistant.handlers['addNeuralNetworkDescription'][0]('TRADEMANAGER', 'REMOVED', description)
+                assistant.handlers['removeNeuralNetworkDescription'][0]('TRADEMANAGER', 'REMOVED')
                 assistant.handlers['loadNeuralNetworkDescriptions'][0]('TRADEMANAGER', 91)
             finally:
                 worker.terminate()
@@ -289,22 +357,29 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertIsNone(worker.lastError)
         self.assertFalse(worker._ModelWorker__wThread.is_alive())
         self.assertEqual(worker._ModelWorker__taskQueue.unfinished_tasks, 0)
+        self.assertEqual(assistant.saveProgress[:4], [6, 6, 0, 0])
+        assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {'epoch': 2})
+        self.assertEqual(assistant.saveProgress[:4], [6, 6, 0, 0])
         self.assertTrue(sqlThreads)
         self.assertTrue(all(threadID != mainThreadID for threadID in sqlThreads))
         stored = readDescriptions(reader)['MODEL']
         self.assertEqual(stored['neuralNetworkConnectionData'], [('weight', 'i-0', [0, 1], '0.125')])
         self.assertEqual(stored['trainingLogs'], [{'epoch': 1}])
+        self.assertEqual(stored['performanceTestLogs'], [{'loss': 2}])
+        self.assertNotIn('REMOVED', readDescriptions(reader))
         self.assertEqual(assistant.replies[0]['requestID'], 91)
         self.assertEqual(assistant.replies[0]['functionResult']['MODEL']['trainingLogs'], [{'epoch': 1}])
 
     def testModelSQLInitializationFailureRespondsClearlyAndJoins(self):
         modelModule = self.modelModule()
         assistant = FakeIPC()
+        assistant.saveProgress = [0] * SAVE_STATE_SIZE
         with mock.patch.object(modelModule.os, 'makedirs'), \
              mock.patch.object(modelModule.sqlite3, 'connect', side_effect = OSError('model file denied')):
             worker = modelModule.ModelWorker('unused-project', {'print_Error': False}, assistant)
             worker.start()
             try:
+                assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {'epoch': 1})
                 assistant.handlers['loadNeuralNetworkDescriptions'][0]('TRADEMANAGER', 91)
             finally:
                 worker.terminate()
@@ -314,6 +389,36 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertIn('model file denied', worker.lastError)
         self.assertFalse(assistant.replies[0]['functionResult']['result'])
         self.assertIn('model file denied', assistant.replies[0]['functionResult']['errorMsg'])
+        self.assertEqual(assistant.saveProgress[:4], [1, 1, 1, 0])
+
+    def testModelEnqueueFailureAndFreezeDoNotLeavePendingWrites(self):
+        modelModule = self.modelModule()
+        assistant = FakeIPC()
+        assistant.saveProgress = [0] * SAVE_STATE_SIZE
+        with mock.patch.object(modelModule.os, 'makedirs'):
+            worker = modelModule.ModelWorker('unused-project', {'print_Error': False}, assistant)
+        with mock.patch.object(worker._ModelWorker__taskQueue, 'put', side_effect = queue.Full):
+            with self.assertRaises(queue.Full):
+                assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {})
+        self.assertEqual(assistant.saveProgress[:4], [1, 1, 1, 0])
+        assistant.saveProgress[4] = 1
+        with self.assertRaises(RuntimeError):
+            assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {})
+        self.assertEqual(assistant.saveProgress[:4], [1, 1, 1, 0])
+
+    def testUnexpectedModelWorkerDeathFailsQueuedWritesWithoutHanging(self):
+        modelModule = self.modelModule()
+        assistant = FakeIPC()
+        assistant.saveProgress = [0] * SAVE_STATE_SIZE
+        with mock.patch.object(modelModule.os, 'makedirs'):
+            worker = modelModule.ModelWorker('unused-project', {'print_Error': False}, assistant)
+        assistant.handlers['addNeuralNetworkTrainingLog'][0]('TRADEMANAGER', 'MODEL', {})
+        assistant.handlers['removeNeuralNetworkDescription'][0]('TRADEMANAGER', 'OLD')
+        with mock.patch.object(modelModule.sqlite3, 'connect', side_effect = SystemExit('worker stopped')):
+            with self.assertRaises(SystemExit):
+                worker._ModelWorker__processLoop()
+        self.assertEqual(assistant.saveProgress[:4], [2, 2, 2, 1])
+        self.assertEqual(worker._ModelWorker__taskQueue.unfinished_tasks, 0)
 
     def testBadTrainingCallbackDoesNotStopStatusOrFollowingCommands(self):
         ResearchJobs = loadCoreClass('src/research/core/training/research_jobs.py', 'ResearchJobs',

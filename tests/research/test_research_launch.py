@@ -314,3 +314,28 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertNotIn('private-manager-detail', output.getvalue())
         console.process()
         self.assertEqual(len(ipc.requests), 1)
+
+    def testShutdownDiscardsPreparedLaunchWithoutDispatch(self):
+        from research.core.cli import simulation_input
+        console, ipc, _, _ = self.console()
+        token = object()
+        console.role._launches[token] = ('simulation', simulation_input.validate(readInput(PROJECT, 'simulation', 'example.json')))
+        console._commands.put_nowait(('research-launch', token))
+        console.submit('exit')
+        console.process()
+        console.role.dispatchLaunch(token)
+        self.assertEqual(ipc.requests, [])
+        self.assertEqual(console.role._launches, {})
+        console.terminate.assert_called_once_with()
+
+    def testShutdownReportsUnconfirmedTrainingWithoutExposingInput(self):
+        console, ipc, output, _ = self.console()
+        console.request('Training start', 'runTraining', {'controlKey': 'private-control-key'},
+                        mock.Mock(), sensitive = True)
+        console.stopInput()
+        ipc.reply({'responseOn': 'RUNTRAININGREQUEST', 'result': True})
+        console.process()
+        self.assertEqual(len(ipc.requests), 1)
+        self.assertEqual(ipc.canceled, [1])
+        self.assertIn('outcome may be unknown', output.getvalue())
+        self.assertNotIn('private-control-key', output.getvalue())

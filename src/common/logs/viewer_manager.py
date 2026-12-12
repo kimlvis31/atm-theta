@@ -10,7 +10,7 @@ import time
 from multiprocessing import shared_memory
 from pathlib import Path
 
-from .viewer import LEVELS, SLOT_SIZE, readSlot, writeSlot
+from .viewer import HEARTBEAT_TIMEOUT, LEVELS, SLOT_SIZE, readSlot, writeSlot
 
 
 class LogViewerManager:
@@ -35,6 +35,10 @@ class LogViewerManager:
         self._wake = threading.Event()
         self._thread = None
         self._message = 'Log viewer is closed.'
+        self._closing = False
+        self._closingSince = 0
+        self._terminatedAt = None
+        self._forced = False
 
     def _defaults(self):
         return {'process': 'ALL', 'level': 'DEBUG', 'search': '',
@@ -61,9 +65,29 @@ class LogViewerManager:
     def _publish(self):
         if self._memory is not None:
             writeSlot(self._memory.buf, 0, dict(self._state, token = self._token,
-                                               heartbeat = time.monotonic(), closing = False))
+                                               heartbeat = time.monotonic(), closing = self._closing))
+
+    def _reap(self, timeout):
+        if self._process is None:
+            return True, False
+        forced = False
+        try:
+            self._process.wait(timeout = timeout)
+        except subprocess.TimeoutExpired:
+            forced = True
+            self._process.terminate()
+            try:
+                self._process.wait(timeout = 0.2)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                try:
+                    self._process.wait(timeout = 0.2)
+                except subprocess.TimeoutExpired:
+                    return False, forced
+        return True, forced
 
     def _release(self):
+        self._wake.set()
         memory, self._memory = self._memory, None
         if memory is not None:
             try:
@@ -74,6 +98,26 @@ class LogViewerManager:
                 except FileNotFoundError:
                     pass
         self._process = None
+        self._closing = False
+
+    def _closeStep(self, status = None):
+        """Advance interactive close without waiting in the core's IPC loop."""
+        now = time.monotonic()
+        acknowledged = (status is not None and status.get('token') == self._token
+                        and status.get('closed'))
+        exited = self._process is None or self._process.poll() is not None
+        if exited and (acknowledged or os.name == 'nt'
+                       or now - self._closingSince > HEARTBEAT_TIMEOUT + 1):
+            self._release()
+            self._message = ('Log viewer is closed.' if acknowledged else
+                             'Log viewer closed without an exit acknowledgement; its final display may be incomplete.')
+            return
+        if not exited and now - self._closingSince >= 0.5:
+            if self._terminatedAt is None:
+                self._process.terminate()
+                self._terminatedAt, self._forced = now, True
+            elif now - self._terminatedAt >= 0.2:
+                self._process.kill()
 
     def _check(self):
         if self._memory is None:
@@ -83,19 +127,25 @@ class LogViewerManager:
         exited = self._process is not None and self._process.poll() is not None
         dead = os.name == 'nt' and exited
         valid = status is not None and status.get('token') == self._token
+        if self._closing:
+            self._closeStep(status)
+            return self._memory is not None
         # Some Linux terminal launchers hand off to a daemon before Python starts.
         if valid:
-            dead = dead or status.get('closed', False) or now - status.get('heartbeat', 0) > 8
-        elif now - self._started > 8:
-            dead = True
+            dead = dead or status.get('closed', False)
+            stale = now - status.get('heartbeat', 0) > HEARTBEAT_TIMEOUT
+        else:
+            stale = now - self._started > HEARTBEAT_TIMEOUT
         if dead:
-            self._release()
-            self._message = 'Log viewer closed or failed to start; use logs open to reopen it.'
-            return False
+            self.close()
+            return self._memory is not None
+        if stale and not self._closing:
+            self.close()
+            return self._memory is not None
         return True
 
     def _heartbeat(self, wake, token):
-        while not wake.wait(0.5):
+        while not wake.wait(0.05):
             with self._lock:
                 if token != self._token or not self._check():
                     return
@@ -103,6 +153,8 @@ class LogViewerManager:
 
     def _open(self):
         if self._check():
+            if self._closing:
+                return 'Log viewer is still closing; wait for the previous window to exit before reopening.'
             return 'Log viewer is already open; controls apply to the existing window.'
         arguments, options = self._terminal(self._arguments())
         if arguments is None:
@@ -138,11 +190,11 @@ class LogViewerManager:
                 return self.close()
             if action == 'status':
                 opened = self._check()
-                return ('Log viewer ' + ('open' if opened else 'closed')
+                return ('Log viewer ' + ('closing' if self._closing else 'open' if opened else 'closed')
                         + (' (paused)' if self._state['paused'] else '')
                         + f"; process={self._state['process']}, level={self._state['level']}, "
                         + f"search={self._state['search']!r}, lines={self._state['lines']}."
-                        + ('' if opened else ' ' + self._message))
+                        + ('' if opened and not self._closing else ' ' + self._message))
             if action == 'filter':
                 unknown = set(options) - {'process', 'level', 'search', 'lines'}
                 if unknown:
@@ -178,12 +230,57 @@ class LogViewerManager:
             self._publish()
             return 'Log viewer controls updated.'
 
-    def close(self):
+    def close(self, final = False):
         with self._lock:
-            self._wake.set()
             if self._memory is not None:
+                if not self._closing:
+                    self._closingSince = time.monotonic()
+                    self._terminatedAt, self._forced = None, False
+                self._closing = True
                 writeSlot(self._memory.buf, 0, dict(self._state, token = self._token,
-                                                   heartbeat = time.monotonic(), closing = True))
-                self._release()
+                                                   heartbeat = time.monotonic(), closing = True, final = final))
+                if not final:
+                    self._message = 'Log viewer close requested.'
+                    self._closeStep(readSlot(self._memory.buf, 1))
+                    return self._message
+                self._wake.set()
+                deadline = time.monotonic() + 2.5
+                reaped, forced = self._reap(max(0, deadline - time.monotonic() - 0.4))
+                status = readSlot(self._memory.buf, 1)
+                acknowledged = (status is not None and status.get('token') == self._token
+                                and status.get('closed'))
+                # A POSIX terminal launcher may exit before the actual viewer.
+                # Keep its closing channel until the viewer acknowledges exit.
+                if reaped and (os.name == 'nt' or acknowledged):
+                    self._release()
+                    if forced:
+                        self._message = 'Log viewer closed after a forced stop; its final display may be incomplete.'
+                        return self._message
+                    if not acknowledged:
+                        self._message = 'Log viewer closed without an exit acknowledgement; its final display may be incomplete.'
+                        return self._message
+                    if not status.get('finalDrained'):
+                        self._message = 'Log viewer closed; its final log drain did not complete.'
+                        return self._message
+                else:
+                    # A detached terminal may still be acknowledging the final
+                    # drain. Its authenticated channel expires after a bounded
+                    # grace period; never target an unowned PID for cleanup.
+                    while not acknowledged and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                        status = readSlot(self._memory.buf, 1)
+                        acknowledged = (status is not None and status.get('token') == self._token
+                                        and status.get('closed'))
+                    if reaped:
+                        self._release()
+                    if not reaped:
+                        self._message = 'Log viewer could not be stopped; its final display may be incomplete.'
+                    elif not acknowledged:
+                        self._message = 'Log viewer closed without an exit acknowledgement; its final display may be incomplete.'
+                    elif not status.get('finalDrained'):
+                        self._message = 'Log viewer closed; its final log drain did not complete.'
+                    else:
+                        self._message = 'Log viewer is closed.'
+                    return self._message
             self._message = 'Log viewer is closed.'
             return self._message

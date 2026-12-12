@@ -164,7 +164,8 @@ class Worker:
                         self.__ipcA.sendFAR(targetProcess = recipient, functionID = 'onCurrenciesUpdate', functionParams = {'updatedContents': updates}, farrHandler = None)
 
     def __logger(self, message, details):
-        if self.__dmConfig.get('print_Error', True):
+        logType = 'Error'
+        if self.__dmConfig.get(f'print_{logType}', True):
             print(f'[DATAMANAGER-MARKETDATAWORKER] {message}\n{details}')
 
     #Queries --------------------------------------------------------------------------------------------

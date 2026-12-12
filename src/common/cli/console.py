@@ -18,6 +18,8 @@ _COMMANDS = {'TRADEMANAGER': {'getAnalyzerStatus', 'setAnalyzerCount', 'rebalanc
                              'getLiveStatus', 'restartCurrencyAnalysis', 'getResearchJobStatus'},
              'SIMULATIONMANAGER': {'getSimulatorStatus', 'setSimulatorActivation'},
              'DATAMANAGER': {'readMarketDBStatus'}}
+_MUTATIONS = {'setAnalyzerCount', 'rebalanceAnalyzers', 'restartCurrencyAnalysis',
+              'setSimulatorActivation', 'addSimulation', 'runTraining'}
 
 
 def safeFields(item, fields):
@@ -76,7 +78,10 @@ class CoreConsole:
         self.input = sys.__stdin__ if input is None else input
         self.clock = clock
         self._commands = queue.Queue(maxsize = 128)
+        self._submissionLock = threading.Lock()
         self._closed = threading.Event()
+        self._shutdownRequested = threading.Event()
+        self._viewerClosed = False
         self._thread = None
         self._loop = None
         self._inputTask = None
@@ -191,10 +196,11 @@ class CoreConsole:
             self._loop = asyncio.get_running_loop()
             self._inputTask = asyncio.current_task()
             self._messages = asyncio.Queue()
+            messages = self._messages
 
             async def displayMessages():
                 while True:
-                    message = await self._messages.get()
+                    message = await messages.get()
                     if message is None:
                         return
                     with set_app(activeSession.app):
@@ -229,27 +235,45 @@ class CoreConsole:
                         self.submit('exit')
                         break
                     self.submit(line)
+                    if self._shutdownRequested.is_set():
+                        break
             except asyncio.CancelledError:
                 pass
             finally:
-                self._messages.put_nowait(None)
+                self._messages = None
+                messages.put_nowait(None)
                 await display
 
     def submit(self, line):
-        if self._closed.is_set():
-            return False
         try:
-            self._commands.put_nowait(('command', line))
-            return True
-        except queue.Full:
-            self.notify('Command queue is full; wait for pending commands.')
-            return False
+            words = shlex.split(line)
+        except ValueError:
+            words = []
+        with self._submissionLock:
+            if self._closed.is_set() or self._shutdownRequested.is_set():
+                return False
+            if len(words) == 1 and words[0].lower() in ('exit', 'quit'):
+                # Shutdown must remain available even when ordinary commands fill the queue.
+                self._shutdownRequested.set()
+                return True
+            try:
+                self._commands.put_nowait(('command', line))
+                return True
+            except queue.Full:
+                self.notify('Command queue is full; wait for pending commands.')
+                return False
 
     def process(self):
         if self._closed.is_set() or self._exitRequested:
             return
+        if self._shutdownRequested.is_set():
+            self._shutdown()
+            return
         # Bound work per MAIN tick so commands cannot starve existing IPC work.
         for _ in range(16):
+            if self._shutdownRequested.is_set():
+                self._shutdown()
+                return
             try:
                 kind, value = self._commands.get_nowait()
             except queue.Empty:
@@ -270,6 +294,9 @@ class CoreConsole:
                     self.notify(f'Command failed: {error}')
             if self._exitRequested:
                 return
+        if self._shutdownRequested.is_set():
+            self._shutdown()
+            return
         now = self.clock()
         if self.settings.get('showCriticalErrors', True) and now >= self._nextHealthCheck:
             self._nextHealthCheck = now + 1
@@ -291,7 +318,7 @@ class CoreConsole:
             ('SIMULATIONMANAGER', 'addSimulation'), ('TRADEMANAGER', 'runTraining'))
         if not researchStart and functionID not in _COMMANDS.get(target, set()):
             raise ValueError('This IPC operation is not available from the console')
-        if self._closed.is_set():
+        if self._closed.is_set() or self._shutdownRequested.is_set():
             return False
         if len(self._pending) >= 32:
             self.notify('Too many pending requests; wait for replies.')
@@ -310,8 +337,15 @@ class CoreConsole:
                     callback(result)
 
         try:
-            rid = self.ipcA.sendFAR(targetProcess = target, functionID = functionID,
-                                    functionParams = params, farrHandler = onReply)
+            with self._submissionLock:
+                if self._closed.is_set() or self._shutdownRequested.is_set():
+                    return False
+                rid = self.ipcA.sendFAR(targetProcess = target, functionID = functionID,
+                                        functionParams = params, farrHandler = onReply)
+                if rid is not None:
+                    self._pending[token] = {'rid': rid, 'deadline': self.clock() + self.replyTimeout,
+                                            'label': label, 'callback': callback,
+                                            'mutation': functionID in _MUTATIONS}
         except Exception as error:
             detail = error.__class__.__name__ if sensitive else str(error)
             self.notify(f'{label}: request failed ({detail}); outcome may be unknown. No retry was sent.')
@@ -321,8 +355,6 @@ class CoreConsole:
             self.notify(f'{label}: request could not be sent. No retry was sent.')
             callback(None)
             return False
-        self._pending[token] = {'rid': rid, 'deadline': self.clock() + self.replyTimeout,
-                                'label': label, 'callback': callback}
         if not quiet:
             self.notify(f'{label}: request accepted locally (request {token}); awaiting manager reply.')
         return True
@@ -344,9 +376,7 @@ class CoreConsole:
             return
         command, args = words[0].lower(), words[1:]
         if command in ('exit', 'quit') and not args:
-            self._exitRequested = True
-            self.notify('Graceful shutdown requested.')
-            self.terminate()
+            self._shutdownRequested.set()
         elif command == 'help' and not args:
             self.notify('help | status | process list | process status [NAME] | ipc status | config show | clear | exit\n'
                         'database status | exchange status (local worker only)\n'
@@ -434,13 +464,39 @@ class CoreConsole:
             rows.append(row)
         return rows
 
-    def close(self):
-        if self._closed.is_set():
-            return
-        self._closed.set()
+    def _shutdown(self):
+        self._exitRequested = True
+        self.notify('Graceful shutdown requested.')
+        self.stopInput()
+        try:
+            self.terminate()
+        except Exception as error:
+            self.notify(f'Shutdown request failed ({type(error).__name__}); core cleanup must continue. No retry was sent.')
+            # MAIN owns cleanup. Swallowing this error would leave a frozen console
+            # attached to a still-running core with no way to request exit again.
+            raise
+
+    def stopInput(self):
+        with self._submissionLock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            self._shutdownRequested.set()
+        notices = []
         for request in self._pending.values():
             self.ipcA.cancelFAR(request['rid'])
+            if request['mutation']:
+                notices.append(f"{request['label']}: shutdown stopped waiting; outcome may be unknown. No retry was sent.")
         self._pending.clear()
+        operationNotice = self.role.cancelInputs()
+        if operationNotice:
+            notices.append(operationNotice)
+        with self._submissionLock:
+            while True:
+                try:
+                    self._commands.get_nowait()
+                except queue.Empty:
+                    break
         loop, task = self._loop, self._inputTask
         if loop is not None and task is not None:
             try:
@@ -451,9 +507,17 @@ class CoreConsole:
             self._thread.join(3)
             if self._thread.is_alive():
                 self._write('Console input thread did not stop within 3 seconds.')
-        if self.programID == 'research-core':
-            self.role.cancelInputs()
+        for notice in notices:
+            self._write(notice)
+
+    def close(self):
+        self.stopInput()
+        if self._viewerClosed:
+            return
+        self._viewerClosed = True
         try:
-            self.viewer.close()
+            result = self.viewer.close(final = True)
+            if isinstance(result, str) and result != 'Log viewer is closed.':
+                self._write(result)
         except Exception as error:
             self._write(f'Log viewer cleanup failed: {error}')

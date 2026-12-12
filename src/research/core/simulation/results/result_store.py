@@ -5,6 +5,7 @@ import pickle
 import queue
 import threading
 from pathlib import Path
+from common.runtime.core_startup import SaveProgress
 
 _MAGIC   = b'ATMTHETA-SIM\x00'
 _VERSION = 1
@@ -88,60 +89,111 @@ class ResultWorker:
         self.tasks   = queue.Queue()
         self.thread  = threading.Thread(target = self.__run, name = 'ResearchResults', daemon = False)
         self.stopped = False
+        self.__submissionLock = threading.Lock()
+        self.__progress = SaveProgress(getattr(ipcA, 'saveProgress', None))
         from common.comm import ipc
         for functionID, handler in (('saveSimulationData', self.__save), ('removeSimulationData', self.__remove),
                                      ('fetchSimulationTradeLogs', self.__tradeLogs), ('fetchSimulationPeriodicReports', self.__reports)):
             ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_MT, immediateResponse = False)
 
     def start(self):
-        self.thread.start()
+        try:
+            self.thread.start()
+        except BaseException:
+            self.__abandonPending()
+            raise
 
     def terminate(self):
-        self.stopped = True
+        with self.__submissionLock:
+            if not self.stopped:
+                self.stopped = True
+                if self.thread.is_alive():
+                    self.tasks.put(None)
         if self.thread.is_alive():
-            self.tasks.put(None)
             self.thread.join()
+        elif self.thread.ident is None:
+            self.__abandonPending()
+
+    def __enqueue(self, task):
+        with self.__submissionLock:
+            if self.stopped:
+                return
+            writing = task[0] in ('save', 'remove')
+            if writing:
+                self.__progress.accept()
+            try:
+                self.tasks.put(task)
+            except BaseException:
+                if writing:
+                    self.__progress.finish(False)
+                raise
+
+    def __abandonPending(self):
+        with self.__submissionLock:
+            self.stopped = True
+            self.__progress.failWorker()
+            while True:
+                try:
+                    task = self.tasks.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if task is not None and task[0] in ('save', 'remove'):
+                        self.__progress.finish(False)
+                finally:
+                    self.tasks.task_done()
 
     def __run(self):
-        while True:
-            task = self.tasks.get()
-            try:
-                if task is None:
-                    return
-                action, requester, requestID, code, parameters = task
-                response = {'simulationCode': code}
+        normalExit = False
+        try:
+            while True:
+                task = self.tasks.get()
                 try:
-                    if action == 'save':
-                        self.store.save(code, parameters)
-                        response.update(saveResult = True, errorMsg = None)
-                    elif action == 'remove':
-                        self.store.remove(code)
-                        response.update(result = True, errorMsg = None)
-                    else:
-                        response.update(result = True, failureType = None)
-                        response[action] = self.store.detail(code, action)
-                except Exception as error:
-                    response.update(result = False, saveResult = False, errorMsg = str(error), failureType = str(error))
-                if requestID is not None:
-                    self.ipcA.sendFARR(targetProcess = requester, requestID = requestID, functionResult = response, complete = True)
-            finally:
-                self.tasks.task_done()
+                    if task is None:
+                        normalExit = True
+                        return
+                    action, requester, requestID, code, parameters = task
+                    response = {'simulationCode': code}
+                    success = False
+                    try:
+                        if action == 'save':
+                            self.store.save(code, parameters)
+                            response.update(saveResult = True, errorMsg = None)
+                        elif action == 'remove':
+                            self.store.remove(code)
+                            response.update(result = True, errorMsg = None)
+                        else:
+                            response.update(result = True, failureType = None)
+                            response[action] = self.store.detail(code, action)
+                        success = True
+                    except Exception as error:
+                        response.update(result = False, saveResult = False, errorMsg = str(error), failureType = str(error))
+                    finally:
+                        if action in ('save', 'remove'):
+                            self.__progress.finish(success)
+                    if requestID is not None:
+                        self.ipcA.sendFARR(targetProcess = requester, requestID = requestID, functionResult = response, complete = True)
+                finally:
+                    self.tasks.task_done()
+        finally:
+            if not normalExit:
+                self.__abandonPending()
 
     def __save(self, requester, requestID, simulationCode, **parameters):
         if requester.startswith('SIMULATOR') and not self.stopped:
-            self.tasks.put(('save', requester, requestID, simulationCode, parameters))
+            self.__enqueue(('save', requester, requestID, simulationCode, parameters))
 
     def __remove(self, requester, simulationCode, requestID = None):
         if (requester == 'SIMULATIONMANAGER' or requester.startswith('SIMULATOR')) and not self.stopped:
-            self.tasks.put(('remove', requester, requestID, simulationCode, None))
+            self.__enqueue(('remove', requester, requestID, simulationCode, None))
 
     def remove(self, simulationCode):
         self.__remove('SIMULATIONMANAGER', simulationCode)
 
     def __tradeLogs(self, requester, requestID, simulationCode):
         if not self.stopped:
-            self.tasks.put(('tradeLogs', requester, requestID, simulationCode, None))
+            self.__enqueue(('tradeLogs', requester, requestID, simulationCode, None))
 
     def __reports(self, requester, requestID, simulationCode):
         if not self.stopped:
-            self.tasks.put(('periodicReports', requester, requestID, simulationCode, None))
+            self.__enqueue(('periodicReports', requester, requestID, simulationCode, None))

@@ -16,6 +16,8 @@ LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
 SLOT_SIZE = 32768
 _ESCAPE = re.compile(r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])')
 _SGR = re.compile(r'\x1b\[[0-9;:]*m\Z')
+CONTROL_INTERVAL = 0.1
+HEARTBEAT_TIMEOUT = 8
 
 
 def sanitizeStyled(text):
@@ -143,6 +145,16 @@ class LogTail:
         self._consume(data)
         return len(data)
 
+    def _rotationPaths(self, target):
+        firstDay, lastDay = self.path.name[:10], target.name[:10]
+        ordered = []
+        for path in self.directory.glob('*.log'):
+            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log', path.name)
+            if match and firstDay <= match[1] <= lastDay:
+                # Size archives precede the active file of the same date.
+                ordered.append(((match[1], int(match[2]) if match[2] else float('inf')), path))
+        return [path for _, path in sorted(ordered)]
+
     def poll(self):
         target = self._currentPath()
         try:
@@ -152,18 +164,29 @@ class LogTail:
                 self.offset = max(0, info.st_size - 4 * 1024 * 1024)
                 self.discarding = self.offset > 0
             elif target != self.path or identity != self.identity:
-                # Drain the previous inode (including a renamed size archive) first.
-                candidates = [self.path] + sorted(self.directory.glob(self.path.stem + '.*.log'))
+                # Follow every intervening archive in numeric sequence. A writer
+                # can rotate several times between two viewer refreshes.
+                candidates = self._rotationPaths(target)
+                found, budget = False, 1024 * 1024
                 for previous in candidates:
                     try:
                         oldInfo, oldIdentity = self._stat(previous)
                         if oldIdentity == self.identity:
-                            self._read(previous)
-                            if self.offset < oldInfo.st_size:
-                                return
-                            break
+                            found = True
+                        elif found:
+                            self.path = self.directory / (previous.name[:10] + '.log')
+                            self.identity = oldIdentity
+                            self.offset, self.fragment, self.discarding = 0, b'', False
+                        else:
+                            continue
+                        budget -= self._read(previous, budget)
+                        if self.offset < oldInfo.st_size or budget <= 0:
+                            return
                     except FileNotFoundError:
                         continue
+                if found:
+                    self.error = ''
+                    return
                 self.path, self.identity = target, identity
                 self.offset, self.fragment, self.discarding = 0, b'', False
             elif info.st_size < self.offset:
@@ -199,6 +222,15 @@ class LogTail:
             self.path, self.identity, self.offset = target, None, 0
             self.discarding = False
 
+    def caughtUp(self):
+        try:
+            info, identity = self._stat(self._currentPath())
+            return identity == self.identity and self.offset >= info.st_size
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+
     def visible(self, state, identities = False):
         process = state.get('process', 'ALL').upper()
         threshold = LEVELS[state.get('level', 'DEBUG')]
@@ -214,11 +246,23 @@ class LogTail:
             if search and search not in record['message'].casefold():
                 continue
             result.append(record)
-        rendered = []
+        rendered, active = [], ''
         for record in result[-state.get('lines', 200):]:
             styled = record.get('styled', record['message'])
             text = sanitizeStyled(styled if isinstance(styled, str) else record['message'])
+            prefix = record.get('stylePrefix', '')
+            prefix = sanitizeStyled(prefix) if isinstance(prefix, str) else ''
+            if prefix != active:
+                text = ('\x1b[0m' if active else '') + prefix + text
+            after = record.get('styleAfter', '')
+            active = sanitizeStyled(after) if isinstance(after, str) else ''
             rendered.append((id(record), text) if identities else text)
+        if rendered and active:
+            if identities:
+                identity, text = rendered[-1]
+                rendered[-1] = (identity, text + '\x1b[0m')
+            else:
+                rendered[-1] += '\x1b[0m'
         return rendered
 
 
@@ -239,6 +283,8 @@ def runViewer(directory, memory = None, token = None, initialLines = 200, interv
              'paused': False, 'clear': 0}
     tail = LogTail(directory)
     previous, clearCounter, previousKey = None, 0, None
+    nextRefresh, controlKey = 0, None
+    closingAt, finalRenderedAt, finalDrained = None, None, False
     if os.name == 'nt':
         # Enable virtual-terminal SGR on the newly created console only.
         kernel = ctypes.windll.kernel32
@@ -256,13 +302,25 @@ def runViewer(directory, memory = None, token = None, initialLines = 200, interv
             if memory is not None:
                 command = readSlot(memory.buf, 0)
                 if command is not None:
-                    if command.get('token') != token or command.get('closing'):
+                    if command.get('token') != token:
                         break
-                    if time.monotonic() - command.get('heartbeat', 0) > 8:
+                    if command.get('closing'):
+                        if not command.get('final'):
+                            break
+                        if closingAt is None:
+                            closingAt = time.monotonic()
+                    if time.monotonic() - command.get('heartbeat', 0) > HEARTBEAT_TIMEOUT:
                         break
                     state = command
                 writeSlot(memory.buf, 1, {'token': token, 'pid': os.getpid(),
                                           'heartbeat': time.monotonic(), 'error': tail.error})
+            now = time.monotonic()
+            controls = tuple(state.get(key) for key in ('process', 'level', 'search', 'lines', 'paused', 'clear'))
+            if closingAt is None and now < nextRefresh and controls == controlKey:
+                time.sleep(min(CONTROL_INTERVAL, nextRefresh - now))
+                continue
+            controlKey = controls
+            nextRefresh = now + interval
             if state['clear'] != clearCounter:
                 tail.clear()
                 clearCounter = state['clear']
@@ -297,13 +355,21 @@ def runViewer(directory, memory = None, token = None, initialLines = 200, interv
                     sys.stdout.flush()
                     previous = screen
                 previousKey = key
-            time.sleep(interval)
+            if closingAt is not None:
+                finalDrained = tail.caughtUp()
+                if finalDrained and finalRenderedAt is None:
+                    finalRenderedAt = time.monotonic()
+                if ((finalRenderedAt is not None and time.monotonic() - finalRenderedAt >= 1)
+                        or time.monotonic() - closingAt >= 2):
+                    break
+            time.sleep(min(interval, CONTROL_INTERVAL))
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     finally:
         if memory is not None:
             try:
                 writeSlot(memory.buf, 1, {'token': token, 'closed': True,
+                                          'finalDrained': finalDrained,
                                           'heartbeat': time.monotonic()})
             finally:
                 memory.close()

@@ -26,6 +26,7 @@ class LogWriter:
         self.warning = None
         self.stop = threading.Event()
         self.thread = None
+        self.drained = False
 
     def _prune(self, today):
         cutoff = today - datetime.timedelta(days = self.retentionDays)
@@ -60,9 +61,15 @@ class LogWriter:
             self._open(day)
         record = dict(record)
         styled = record.get('styled')
+        stylePrefix = record.get('stylePrefix')
+        styleAfter = record.get('styleAfter')
         record = sanitize(record)
         if styled is not None:
             record['styled'] = sanitizeStyled(styled)
+        if stylePrefix is not None:
+            record['stylePrefix'] = sanitizeStyled(stylePrefix)
+        if styleAfter is not None:
+            record['styleAfter'] = sanitizeStyled(styleAfter)
         line = json.dumps(record, ensure_ascii = False, default = str) + '\n'
         length = len(line.encode('utf-8'))
         if self.size and self.size + length > self.maxBytes:
@@ -99,6 +106,7 @@ class LogWriter:
                         break
                 else:
                     if record is None:
+                        self.drained = True
                         break
                     self.write(record)
                 if time.monotonic() - lastFlush >= self.flushInterval_s:
@@ -137,6 +145,7 @@ class CoreLogRuntime:
         self.reportedFailure = None
         self.reportedWarning = None
         self.closed = False
+        self.shutdownComplete = False
 
     def start(self):
         self.writer.start()
@@ -170,21 +179,27 @@ class CoreLogRuntime:
 
     def shutdown(self, timeout_s = 3.0):
         if self.closed:
-            return
+            return self.shutdownComplete
         self.closed = True
-        flushProducer()
-        deadline = time.monotonic() + timeout_s
         try:
-            # A sentinel is queued after MAIN's final records. Child feeder tails
-            # have already been joined before MAIN invokes shutdown.
-            self.queue.put(None, timeout = max(0, min(1.0, deadline - time.monotonic())))
-        except (queue.Full, OSError, ValueError):
-            self.writer.stop.set()
-        if self.writer.thread is not None:
-            self.writer.thread.join(max(0, deadline - time.monotonic()))
-            if self.writer.thread.is_alive():
-                self.consoleMessage('Log shutdown timed out; some final records may be missing.')
-        self.processDiagnostics(force = True)
-        sys.stdout, sys.stderr = self.stdout, self.stderr
-        self.queue.cancel_join_thread()
-        self.queue.close()
+            flushProducer()
+            deadline = time.monotonic() + timeout_s
+            try:
+                # Children have completed their feeder joins before this point.
+                self.queue.put(None, timeout = max(0, min(1.0, deadline - time.monotonic())))
+            except (queue.Full, OSError, ValueError):
+                self.writer.stop.set()
+                self.consoleMessage('Unable to queue log shutdown; final records may be missing.')
+            if self.writer.thread is not None:
+                self.writer.thread.join(max(0, deadline - time.monotonic()))
+                if self.writer.thread.is_alive():
+                    self.consoleMessage('Log shutdown timed out; some final records may be missing.')
+            self.processDiagnostics(force = True)
+            self.shutdownComplete = (self.writer.thread is None or not self.writer.thread.is_alive())
+            if self.shutdownComplete and self.writer.thread is not None and not self.writer.drained:
+                self.consoleMessage('Log writer stopped before its final drain completed; some final records may be missing.')
+            return self.shutdownComplete
+        finally:
+            sys.stdout, sys.stderr = self.stdout, self.stderr
+            self.queue.cancel_join_thread()
+            self.queue.close()

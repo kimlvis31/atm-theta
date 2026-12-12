@@ -15,7 +15,9 @@ from common.comm import ipc
 from common.program_config import loadProgramConfig
 from common.runtime.loader import loadTradeManager
 from common.comm.core_messaging import CoreIPC
-from common.runtime.core_startup import waitForManager, cleanupProcesses
+from common.runtime.core_startup import (waitForManager, SaveShutdownMonitor, SAVE_STATE_SIZE,
+                                         waitForProcessExit, cleanupResearchProcesses,
+                                         TRANSFER_DRAINING, TRANSFER_FLUSHED, TRANSFER_FAILED)
 from common.logs.logger import configureProducer, closeProducer, getLogger
 from common.logs.writer import CoreLogRuntime
 from common.cli.console import CoreConsole
@@ -42,12 +44,13 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #PROCESSES ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def managerProcess(processType, ipc_Queues, socketConfig, simulatorProcesses, logQueue = None, logDropped = None, logLevel = 'INFO'):
+def managerProcess(processType, ipc_Queues, socketConfig, simulatorProcesses, logQueue = None, logDropped = None, logLevel = 'INFO', saveProgress = None, simulatorTransfers = None):
     if logQueue is not None:
         configureProducer(logQueue, processType, logDropped, logLevel)
     ipcA = None
     try:
         ipcA = CoreIPC(ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig, remoteReady = False))
+        ipcA.saveProgress = (saveProgress or {}).get(processType)
         #Wait until manager initialization command is given by MAIN
         while (ipcA.getPRD('MAIN', '_INITIALIZEMANAGER') != True): time.sleep(0.001)
         ipcA.removePRD(targetProcess = 'MAIN', prdAddress = '_INITIALIZEMANAGER')
@@ -83,11 +86,27 @@ def managerProcess(processType, ipc_Queues, socketConfig, simulatorProcesses, lo
         getLogger(__name__).exception('Manager process failed')
         raise
     finally:
+        transfer = (simulatorTransfers or {}).get(processType)
+        if transfer is not None:
+            transfer.value = TRANSFER_DRAINING
         try:
             if ipcA is not None:
-                ipcA.terminate()
+                stopped = ipcA.terminate()
+                if not stopped:
+                    getLogger(__name__).error('Manager IPC shutdown is incomplete')
                 ipcA.processFARRs()
+                if transfer is not None:
+                    if stopped:
+                        # Only this producer's result pipe tail is protected.
+                        # Its receiver remains alive until MAIN joins simulators.
+                        ipc_Queues['SIMULATIONMANAGER'].close()
+                        ipc_Queues['SIMULATIONMANAGER'].join_thread()
+                        transfer.value = TRANSFER_FLUSHED
+                    else:
+                        transfer.value = TRANSFER_FAILED
         finally:
+            if transfer is not None and transfer.value == TRANSFER_DRAINING:
+                transfer.value = TRANSFER_FAILED
             if logQueue is not None:
                 closeProducer()
 #PROCESSES END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -95,19 +114,42 @@ def managerProcess(processType, ipc_Queues, socketConfig, simulatorProcesses, lo
 
 
 #MAIN -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+def reportResearchShutdown(message):
+    succeeded = 'completed successfully' in message.lower()
+    failed = not succeeded and any(word in message.lower() for word in ('failed', 'incomplete', 'abnormally', 'cannot be confirmed'))
+    logType = 'ERROR' if failed else 'INFO'
+    try:
+        print(termcolor.colored(message, 'light_red' if failed else 'light_green' if succeeded else 'light_yellow'))
+    except (OSError, ValueError):
+        getLogger(__name__).log(logType, message)
+    if logRuntime is not None:
+        try:
+            logRuntime.consoleMessage(message)
+        except (OSError, ValueError):
+            getLogger(__name__).warning('Terminal output is unavailable during Research shutdown')
+
+
 def far_terminateProgram(*functionParams):
     global ipcA
     global continueLoop
     global ipcStopped
-    if ipcStopped:
-        continueLoop = False
-        return
-    for processName   in _PROCESSES_SUBS:       ipcA.sendFAR(targetProcess = processName,   functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
-    for simulatorName in _PROCESSES_SIMULATORS: ipcA.sendFAR(targetProcess = simulatorName, functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
-    ipcA.terminate()
-    ipcA.processFARRs()
-    ipcStopped = True
+    global console
+    global shutdownRequested
+    global saveMonitor
     continueLoop = False
+    if console is not None:
+        try:
+            console.stopInput()
+        except Exception:
+            getLogger(__name__).exception('Unable to stop console input before shutdown')
+    if shutdownRequested:
+        return
+    shutdownRequested = True
+    ipcA.stopRemote()
+    saveMonitor = SaveShutdownMonitor(processes, saveProgress, reportResearchShutdown, transfers = simulatorTransfers)
+    saveMonitor.poll()
+    # Simulator feeder queues must flush before SIMULATIONMANAGER is stopped.
+    for simulatorName in _PROCESSES_SIMULATORS: ipcA.sendFAR(targetProcess = simulatorName, functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
 
 #'__main__' Function
 if __name__ == "__main__":
@@ -118,37 +160,46 @@ if __name__ == "__main__":
     processes = {}
     programIDMemory = None
     coreStarted = False
+    processLoopsStarted = False
+    shutdownRequested = False
+    saveProgress = {}
+    simulatorTransfers = {}
+    saveMonitor = None
     ipcStopped = False
     continueLoop = False
     try:
         multiprocessing.set_start_method('spawn')
         programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
-        logRuntime = CoreLogRuntime(path_PROJECT, _PROGRAM_ID, programConfig.get('Logging'))
-        logRuntime.start()
         nRem = max((os.cpu_count() or 1) - len(_PROCESSES_SUBS) - 2, 0)
         nSimulators = 1 + min(nRem, programConfig['nSimulators'] - 1)
         _PROCESSES_SIMULATORS = [f"SIMULATOR{simulatorIndex}" for simulatorIndex in range (0, nSimulators)]
         _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
         _SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
 
+        # Acquire the singleton before any writer opens this core's log files.
+        t_programStart = time.time()
+        saiCheck_nAttempts = 0
+        while (saiCheck_nAttempts < _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS):
+            try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = f"ATMTHETA_{_PROGRAM_ID}", create = True, size = 4096); break
+            except FileExistsError: saiCheck_nAttempts += 1; time.sleep(_SYS_SINGULARAPPLICATIONCHECKINTERVAL)
+        if programIDMemory is None:
+            print(termcolor.colored("<AUTO TRADE MACHINE - THETA>", 'light_cyan'))
+            print(f"Program Start Time: {datetime.fromtimestamp(t_programStart).strftime("%Y-%m-%d %H:%M")} LOCAL")
+            print(f"                    {datetime.fromtimestamp(t_programStart, tz = timezone.utc).strftime("%Y-%m-%d %H:%M")} UTC")
+            print(termcolor.colored("The Application is Already Running, Terminating...", 'light_red'))
+            exit()
+        logRuntime = CoreLogRuntime(path_PROJECT, _PROGRAM_ID, programConfig.get('Logging'))
+        logRuntime.start()
+
         #Multiprocessing uses the spawn context selected before log startup.
 
         #Print out program start time
-        t_programStart = time.time()
         print(termcolor.colored("<AUTO TRADE MACHINE - THETA>", 'light_cyan'))
         print(f"Program Start Time: {datetime.fromtimestamp(t_programStart).strftime("%Y-%m-%d %H:%M")} LOCAL")
         print(f"                    {datetime.fromtimestamp(t_programStart, tz = timezone.utc).strftime("%Y-%m-%d %H:%M")} UTC")
 
         #Console Colorama Initialization
         colorama.init(autoreset = False, strip = False, convert = False)
-
-        #Singular Application Instance Check
-        saiCheck_nAttempts = 0
-        programIDMemory = None
-        while (saiCheck_nAttempts < _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS):
-            try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = f"ATMTHETA_{_PROGRAM_ID}", create = True, size = 4096); break
-            except: saiCheck_nAttempts += 1; time.sleep(_SYS_SINGULARAPPLICATIONCHECKINTERVAL)
-        if (programIDMemory == None): print(termcolor.colored("The Application is Already Running, Terminating...", 'light_red')); exit()
 
         #Main Process Loop Control
         continueLoop = True
@@ -199,6 +250,9 @@ if __name__ == "__main__":
             ipc_Queues['MAIN'] = multiprocessing.Queue()
             for process       in _PROCESSES_SUBS:       ipc_Queues[process]       = multiprocessing.Queue()
             for simulatorName in _PROCESSES_SIMULATORS: ipc_Queues[simulatorName] = multiprocessing.Queue()
+            saveProgress = {name: multiprocessing.Array('q', SAVE_STATE_SIZE, lock = False)
+                            for name in ('SIMULATIONMANAGER', 'TRADEMANAGER')}
+            simulatorTransfers = {name: multiprocessing.Value('b', 0, lock = False) for name in _PROCESSES_SIMULATORS}
             print(" * Multiprocessing Queues Generated")
             #MAIN IPC Assistant Initialization
             ipcA = CoreIPC(ipc.IPCAssistant('MAIN', ipc_Queues, programID = _PROGRAM_ID, socketConfig = programConfig['IPC'], remoteReady = False))
@@ -215,6 +269,8 @@ if __name__ == "__main__":
             processes = dict()
             managerParams = {'socketConfig': programConfig['IPC'],
                              'simulatorProcesses': _PROCESSES_SIMULATORS,
+                             'saveProgress': saveProgress,
+                             'simulatorTransfers': simulatorTransfers,
                              'logQueue': logRuntime.queue, 'logDropped': logRuntime.dropped,
                              'logLevel': programConfig.get('Logging', {}).get('level', 'INFO')}
             for processName in _PROCESSES_SUBS:
@@ -258,6 +314,7 @@ if __name__ == "__main__":
         #Send Process Loop Start command and set process termination variable via PRD
         for processName   in _PROCESSES_SUBS:       ipcA.sendPRDEDIT(targetProcess = processName,   prdAddress = '_STARTPROCESSLOOP', prdContent = True)
         for simulatorName in _PROCESSES_SIMULATORS: ipcA.sendPRDEDIT(targetProcess = simulatorName, prdAddress = '_STARTPROCESSLOOP', prdContent = True)
+        processLoopsStarted = True
 
         try:
             ipcA.startRemote()
@@ -277,7 +334,7 @@ if __name__ == "__main__":
         if logRuntime is not None:
             getLogger(__name__).info('Shutdown requested by Ctrl+C')
     except SystemExit:
-        if not coreStarted:
+        if not coreStarted and programIDMemory is not None:
             output = logRuntime.consoleMessage if logRuntime is not None else lambda text: print(text, file = sys.__stderr__)
             output(f'{_PROGRAM_ID} startup did not complete. See logs/{_PROGRAM_ID.removesuffix("-core")}/core for details.')
         raise
@@ -291,8 +348,14 @@ if __name__ == "__main__":
     finally:
         # A second Ctrl+C must not abandon children while they are being reaped.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        resourcesStopped = True
         try:
-            if ipcA is not None and continueLoop:
+            if console is not None:
+                try:
+                    console.stopInput()
+                except Exception:
+                    getLogger(__name__).exception('Unable to stop console input during cleanup')
+            if ipcA is not None and not shutdownRequested:
                 try:
                     far_terminateProgram()
                 except Exception:
@@ -301,44 +364,62 @@ if __name__ == "__main__":
                 print(termcolor.colored("<Terminating Program!>", 'cyan'))
                 for ipcQueue in ipc_Queues.values():
                     ipcQueue.cancel_join_thread()
-                deadline = time.monotonic() + (15 if coreStarted else 0)
-                ordered = list(processes)
-                for processName in ordered:
-                    process = processes[processName]
-                    if process.pid is not None:
-                        process.join(max(0, deadline - time.monotonic()))
-                cleanupProcesses(processes)
+                if saveMonitor is None:
+                    saveMonitor = SaveShutdownMonitor(processes, saveProgress, reportResearchShutdown, transfers = simulatorTransfers)
+                simulators = {name: process for name, process in processes.items() if name.startswith('SIMULATOR')}
+                waitForProcessExit(simulators, time.monotonic() + (15 if processLoopsStarted else 0), saveMonitor)
+                cleanupResearchProcesses(simulators, saveMonitor)
+                for name, process in simulators.items():
+                    if process.is_alive() or process.exitcode not in (None, 0):
+                        reportResearchShutdown(f'Research simulator {name} exited abnormally (exit code: {process.exitcode}); '
+                                               'result transfers not completed before its exit cannot be confirmed.')
+                for processName in _PROCESSES_SUBS:
+                    ipcA.sendFAR(targetProcess = processName, functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
+                managers = {name: process for name, process in processes.items() if not name.startswith('SIMULATOR')}
+                # Give managers their own grace after all simulator transfers
+                # precede the manager termination messages in the shared pipe.
+                waitForProcessExit(managers, time.monotonic() + (15 if processLoopsStarted else 0), saveMonitor)
+                cleanupResearchProcesses(managers, saveMonitor)
+                saveMonitor.summarize()
                 for processName, process in processes.items():
                     if process.pid is not None and process.is_alive():
-                        process.kill()
-                        process.join(2)
-                    if process.pid is not None and process.is_alive():
                         print(f" * Process '{processName}' Could Not Be Stopped")
+                        resourcesStopped = False
                         if logRuntime is not None:
                             logRuntime.consoleMessage(f"Process '{processName}' could not be stopped (PID: {process.pid}).")
                     else:
+                        if process.exitcode not in (None, 0):
+                            reportResearchShutdown(f"Research process '{processName}' exited abnormally (exit code: {process.exitcode}).")
                         if processName.startswith('SIMULATOR'):
                             print(f" * Simulator Process '{processName}' Terminated")
                         else:
                             print(f" * Process '{processName}' Terminated")
             if ipcA is not None and not ipcStopped:
-                ipcA.terminate()
+                ipcStopped = ipcA.terminate()
                 ipcA.processFARRs()
-                ipcStopped = True
-            for ipcQueue in ipc_Queues.values():
-                ipcQueue.cancel_join_thread()
-                ipcQueue.close()
-            if programIDMemory is not None:
-                programIDMemory.close()
-                programIDMemory.unlink()
-            if coreStarted:
+            if ipcA is not None and not ipcStopped:
+                resourcesStopped = False
+                logRuntime.consoleMessage('MAIN IPC did not stop; its queues and singleton will remain owned until this process exits.')
+            if resourcesStopped:
+                for ipcQueue in ipc_Queues.values():
+                    ipcQueue.cancel_join_thread()
+                    ipcQueue.close()
+            if processLoopsStarted and resourcesStopped:
                 print(termcolor.colored("<Program Terminated!>", 'cyan'))
         except Exception as error:
+            resourcesStopped = False
             getLogger(__name__).exception('Core resource cleanup failed')
             if logRuntime is not None:
                 logRuntime.consoleMessage(f'Core cleanup failed: {type(error).__name__}: {error}')
         finally:
             try:
+                if logRuntime is not None:
+                    writerStopped = False
+                    try:
+                        writerStopped = logRuntime.shutdown()
+                    finally:
+                        resourcesStopped = writerStopped and resourcesStopped
+            finally:
                 if console is not None:
                     try:
                         console.close()
@@ -346,7 +427,7 @@ if __name__ == "__main__":
                         getLogger(__name__).exception('Core console cleanup failed')
                         if logRuntime is not None:
                             logRuntime.consoleMessage(f'Console cleanup failed: {type(error).__name__}: {error}')
-            finally:
-                if logRuntime is not None:
-                    logRuntime.shutdown()
+                if programIDMemory is not None and resourcesStopped:
+                    programIDMemory.close()
+                    programIDMemory.unlink()
 #MAIN END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

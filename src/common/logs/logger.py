@@ -23,6 +23,72 @@ _LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
 _producer = None
 
 
+def _sgrState(text, state = ''):
+    """Keep a bounded, replayable SGR state for independently displayed lines."""
+    active = {}
+    groups = {1: 'bold', 2: 'dim', 3: 'italic', 4: 'underline',
+              5: 'blink', 6: 'blink', 7: 'inverse', 8: 'conceal', 9: 'strike',
+              20: 'font', 21: 'underline', 26: 'proportional', 51: 'frame',
+              52: 'frame', 53: 'overline', 73: 'script', 74: 'script'}
+    off = {22: ('bold', 'dim'), 23: ('italic', 'font'), 24: ('underline',),
+           25: ('blink',), 27: ('inverse',), 28: ('conceal',), 29: ('strike',),
+           39: ('foreground',), 49: ('background',), 50: ('proportional',),
+           54: ('frame',), 55: ('overline',), 59: ('underlineColor',), 75: ('script',)}
+    for match in _SGR.finditer(state + text):
+        params = match[0][2:-1].split(';')
+        index = 0
+        while index < len(params):
+            item = params[index] or '0'
+            try:
+                code = int(item.split(':', 1)[0])
+            except ValueError:
+                index += 1
+                continue
+            if code == 0:
+                active.clear()
+            elif code in off:
+                for group in off[code]:
+                    active.pop(group, None)
+            else:
+                group = groups.get(code, code)
+                if 30 <= code <= 37 or 90 <= code <= 97 or code == 38:
+                    group = 'foreground'
+                elif 40 <= code <= 47 or 100 <= code <= 107 or code == 48:
+                    group = 'background'
+                elif code == 58:
+                    group = 'underlineColor'
+                elif 10 <= code <= 19:
+                    group = 'font'
+                if code in (38, 48, 58) and ':' not in item and index + 1 < len(params):
+                    count = 4 if params[index + 1] == '2' else 2 if params[index + 1] == '5' else 0
+                    item = ';'.join(params[index:index + count + 1])
+                    index += count
+                # SGR codes are numeric; replacing a category keeps repeated
+                # progress writes from accumulating an unbounded escape history.
+                if 0 <= code <= 107:
+                    active[group] = item
+            index += 1
+    return ''.join('\x1b[' + value + 'm' for value in active.values())
+
+
+def _legacyLevel(text, fallback):
+    codes = set()
+    for match in _SGR.finditer(text):
+        params, index = match[0][2:-1].split(';'), 0
+        while index < len(params):
+            part = params[index].split(':', 1)[0]
+            code = int(part) if part.isdigit() else 0
+            codes.add(code)
+            if code in (38, 48, 58) and ':' not in params[index] and index + 1 < len(params):
+                index += 4 if params[index + 1] == '2' else 2 if params[index + 1] == '5' else 0
+            index += 1
+    if codes.intersection((31, 91)):
+        return 'ERROR'
+    if codes.intersection((33, 93)) and _LEVELS[fallback] < _LEVELS['WARNING']:
+        return 'WARNING'
+    return fallback
+
+
 def sanitize(value):
     if isinstance(value, dict):
         return {str(key): '[REDACTED]' if _SECRET_KEY.search(str(key)) else sanitize(item)
@@ -111,7 +177,7 @@ class LogProducer:
         self.dropped = dropped
         self.level = _LEVELS.get(str(level).upper(), 20)
 
-    def emit(self, level, module, message, fields = None, styled = None):
+    def emit(self, level, module, message, fields = None, styled = None, stylePrefix = ''):
         level = str(level).upper()
         if _LEVELS.get(level, 20) < self.level:
             return
@@ -119,6 +185,11 @@ class LogProducer:
                   'level': level, 'process': self.processName, 'pid': os.getpid(),
                   'module': sanitize(module), 'message': sanitize(message),
                   'styled': sanitizeStyled(str(message) + '\n' if styled is None else styled)}
+        if stylePrefix:
+            record['stylePrefix'] = sanitizeStyled(stylePrefix)
+        after = _sgrState(record['styled'], stylePrefix)
+        if after:
+            record['styleAfter'] = after
         if fields:
             # Serialize before Queue's asynchronous feeder sees the record.
             record['context'] = json.loads(json.dumps(sanitize(fields), ensure_ascii = False, default = str))
@@ -174,11 +245,12 @@ class LogStream:
         self.level = level
         self.module = module
         self.buffers = {}
+        self.styles = {}
         self.lock = threading.RLock()
 
     def _metadata(self):
         frame = sys._getframe(2)
-        module, level = self.module, self.level
+        module, level, explicit = self.module, self.level, False
         try:
             for index in range(12):
                 if frame is None:
@@ -187,35 +259,51 @@ class LogStream:
                 if not name.startswith(('common.logs', 'colorama', 'termcolor')):
                     module = name or module
                     logType = str(frame.f_locals.get('logType', '')).upper()
+                    if logType == 'UPDATE':
+                        logType = 'INFO'
                     if logType in _LEVELS:
                         level = logType
+                        explicit = True
                     break
                 frame = frame.f_back
         finally:
             del frame
-        return level, module
+        return level, module, explicit
 
     def write(self, text):
         if not text:
             return 0
         with self.lock:
             threadID = threading.get_ident()
-            pending, level, module = self.buffers.pop(threadID, ('', *self._metadata()))
+            pending, level, module, explicit = self.buffers.pop(threadID, ('', *self._metadata()))
             pending += str(text)
             # Newlines are retained verbatim, including deliberately blank lines.
             while '\n' in pending:
                 line, pending = pending.split('\n', 1)
                 line += '\n'
-                self.producer.emit(level, module, line, styled = line)
+                prefix = self.styles.get(threadID, '')
+                self.producer.emit(level if explicit else _legacyLevel(prefix + line, level),
+                                   module, line, styled = line, stylePrefix = prefix)
+                active = _sgrState(line, prefix)
+                if active:
+                    self.styles[threadID] = active
+                else:
+                    self.styles.pop(threadID, None)
             if pending:
-                self.buffers[threadID] = (pending, level, module)
+                self.buffers[threadID] = (pending, level, module, explicit)
         return len(text)
 
     def flush(self):
         with self.lock:
-            for pending, level, module in self.buffers.values():
-                if _SGR.sub('', pending):
-                    self.producer.emit(level, module, pending, styled = pending)
+            for threadID, (pending, level, module, explicit) in self.buffers.items():
+                prefix = self.styles.get(threadID, '')
+                self.producer.emit(level if explicit else _legacyLevel(prefix + pending, level),
+                                   module, pending, styled = pending, stylePrefix = prefix)
+                active = _sgrState(pending, prefix)
+                if active:
+                    self.styles[threadID] = active
+                else:
+                    self.styles.pop(threadID, None)
             self.buffers.clear()
 
     def isatty(self):
@@ -245,18 +333,34 @@ def closeProducer(timeout_s = 1.0):
     """Allow normal child tail records to flush, with a bounded exit on failure."""
     flushProducer()
     if _producer is None:
-        return
+        return True
     logQueue = _producer.queue
+    failure = []
     try:
         logQueue.close()
         finished = threading.Event()
         def joinFeeder():
             try:
                 logQueue.join_thread()
+            except (OSError, ValueError, AssertionError) as error:
+                failure.append(f'{type(error).__name__}: {error}')
             finally:
                 finished.set()
         threading.Thread(target = joinFeeder, daemon = True).start()
         if not finished.wait(timeout_s):
             logQueue.cancel_join_thread()
-    except (OSError, ValueError):
-        pass
+            failure.append('feeder flush timed out; final records may be missing')
+    except (OSError, ValueError, AssertionError) as error:
+        failure.append(f'{type(error).__name__}: {error}')
+    if failure:
+        # The failed queue cannot reliably carry its own diagnostic. Use the
+        # original error stream only for this critical shutdown failure.
+        output = sys.__stderr__
+        if output is not None:
+            try:
+                output.write(f'[Core logs/{sanitize(_producer.processName)}] {sanitize(failure[0])}\n')
+                output.flush()
+            except (OSError, ValueError):
+                pass
+        return False
+    return True

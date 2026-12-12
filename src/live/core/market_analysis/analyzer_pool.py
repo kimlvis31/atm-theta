@@ -151,7 +151,8 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
     finally:
         try:
             if ipcA is not None:
-                ipcA.terminate()
+                if not ipcA.terminate():
+                    getLogger(__name__).error('Analyzer IPC shutdown is incomplete')
                 ipcA.processFARRs()
         finally:
             if logQueue is not None:

@@ -1,6 +1,7 @@
 """Research process inspection and explicitly confirmed research job launch."""
 import queue
 import re
+import threading
 
 from common.cli.console import safeFields
 from research.core.cli.launch import parseStart, readInput
@@ -19,6 +20,7 @@ class ResearchCommands:
     def __init__(self, console):
         self.console = console
         self._launches = {}
+        self._launchLock = threading.Lock()
 
     async def readCommand(self, line, ask):
         """Run exclusively in the existing input loop, never interrupting another prompt."""
@@ -47,15 +49,16 @@ class ResearchCommands:
             if (await ask(f'Start {kind}? [y/N]: ')).strip().lower() not in ('y', 'yes'):
                 self.console.notify(kind.title() + ' start canceled; no request was sent.')
                 return True
-            if self.console._closed.is_set():
-                return True
-            token = object()
-            self._launches[token] = (kind, params)
-            try:
-                self.console._commands.put_nowait(('research-launch', token))
-            except queue.Full:
-                self._launches.pop(token, None)
-                self.console.notify('Command queue is full; research start was not sent. Enter start again when ready.')
+            with self._launchLock:
+                if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+                    return True
+                token = object()
+                self._launches[token] = (kind, params)
+                try:
+                    self.console._commands.put_nowait(('research-launch', token))
+                except queue.Full:
+                    self._launches.pop(token, None)
+                    self.console.notify('Command queue is full; research start was not sent. Enter start again when ready.')
         except (KeyboardInterrupt, EOFError):
             self.console.notify(kind.title() + ' start canceled; no request was sent.')
         except (ValueError, TypeError, OSError, OverflowError, RecursionError, RuntimeError) as error:
@@ -72,7 +75,10 @@ class ResearchCommands:
         return True
 
     def dispatchLaunch(self, token):
-        prepared = self._launches.pop(token, None)
+        with self._launchLock:
+            prepared = self._launches.pop(token, None)
+        if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+            return
         if prepared is None:
             raise ValueError('Unknown or already dispatched research input')
         kind, params = prepared
@@ -189,4 +195,5 @@ class ResearchCommands:
         pass
 
     def cancelInputs(self):
-        self._launches.clear()
+        with self._launchLock:
+            self._launches.clear()

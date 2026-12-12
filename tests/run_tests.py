@@ -10,6 +10,7 @@ TEST_MODULES = {
     'test_prog_config': Path('common/test_prog_config.py'),
     'test_data_manager': Path('common/test_data_manager.py'),
     'test_core_messaging': Path('common/test_core_messaging.py'),
+    'test_core_shutdown': Path('common/test_core_shutdown.py'),
     'test_core_logs': Path('common/test_core_logs.py'),
     'test_core_cli': Path('common/test_core_cli.py'),
     'test_log_viewer': Path('common/test_log_viewer.py'),

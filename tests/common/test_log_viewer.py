@@ -113,6 +113,36 @@ class LogViewerTests(unittest.TestCase):
         tail.poll()
         self.assertEqual(self.messages(tail)[-1], 'short')
 
+    def testSeveralSizeRotationsBetweenPollsFollowEveryArchiveNumerically(self):
+        self.files.put(self.path, record('first'), inode = 1)
+        tail = self.tail()
+        tail.poll()
+        self.files.put(self.directory / '2026-12-12.9.log', record('first') + record('last in ninth'), inode = 1)
+        self.files.put(self.directory / '2026-12-12.10.log', record('tenth'), inode = 2)
+        self.files.put(self.directory / '2026-12-12.11.log', record('eleventh'), inode = 3)
+        self.files.put(self.path, record('active'), inode = 4)
+        tail.poll()
+        self.assertEqual(self.messages(tail), ['first', 'last in ninth', 'tenth', 'eleventh', 'active'])
+        self.assertTrue(tail.caughtUp())
+
+    def testRotationBudgetResumesArchiveAndContinuesAcrossMidnight(self):
+        self.files.put(self.path, record('first'), inode = 1)
+        tail = self.tail()
+        tail.poll()
+        # JSONL stores both message and styled, so 60 records total about 1.45 MiB.
+        large = b''.join(record('detail ' + str(index) + 'x' * 12000) for index in range(60))
+        self.files.put(self.directory / '2026-12-12.1.log', record('first') + large, inode = 1)
+        self.files.put(self.path, record('yesterday active'), inode = 2)
+        self.today = date(2026, 12, 13)
+        self.files.put(self.directory / '2026-12-13.1.log', record('today archive'), inode = 3)
+        self.files.put(self.directory / '2026-12-13.log', record('today active'), inode = 4)
+        tail.poll()
+        self.assertFalse(tail.caughtUp())
+        tail.poll()
+        self.assertTrue(tail.caughtUp())
+        self.assertEqual(len(self.messages(tail)), 64)
+        self.assertEqual(self.messages(tail)[-3:], ['yesterday active', 'today archive', 'today active'])
+
     def testClearSkipsOldRecordsAndIncompleteOldRecordWithoutWritingFiles(self):
         partial = record('unfinished')
         self.files.put(self.path, record('old') + partial[:-5])
@@ -204,6 +234,8 @@ class LogViewerTests(unittest.TestCase):
             manager.command('resume')
             manager.command('reset')
             self.assertEqual(readSlot(memory.buf, 0)['clear'], 1)
+            child.poll.return_value = 0
+            writeSlot(memory.buf, 1, {'token': manager._token, 'closed': True})
             manager.close()
             self.assertTrue(readSlot(memory.buf, 0)['closing'])
             memory.close.assert_called_once()
@@ -214,7 +246,7 @@ class LogViewerTests(unittest.TestCase):
         manager = LogViewerManager('/project', 'research-core')
         manager._memory, manager._token = memory, 'new-token'
         manager._process = mock.Mock()
-        manager._process.poll.return_value = None
+        manager._process.poll.return_value = 0
         manager._started = __import__('time').monotonic()
         writeSlot(memory.buf, 1, {'token': 'new-token', 'closed': True})
         self.assertIn('closed', manager.command('status'))
@@ -243,9 +275,12 @@ class LogViewerTests(unittest.TestCase):
                 self.assertEqual(readSlot(first.buf, 0)['clear'], 1)
                 self.assertIn('already open', manager.command('open'))
                 self.assertEqual(readSlot(first.buf, 0)['clear'], 1)
+                child.poll.return_value = 0
+                writeSlot(first.buf, 1, {'token': manager._token, 'closed': True})
                 manager.command('close')
 
                 self.files.put(self.path, record('checkpoint after close', 'ANALYZER2', 'ERROR'))
+                child.poll.return_value = None
                 manager.command('open')
                 controls = readSlot(reopened.buf, 0)
                 self.assertEqual(controls['clear'], 0)
@@ -318,6 +353,122 @@ class LogViewerTests(unittest.TestCase):
         self.assertIn('another terminal', message)
         self.assertIn('viewer.py', message)
         create.assert_not_called()
+
+    def testInteractiveCloseDoesNotWaitOrAllowDuplicateWindowAndHeartbeatKeepsClosing(self):
+        memory = FakeMemory()
+        manager = LogViewerManager('/project', 'live-core')
+        manager._memory, manager._token = memory, 'token'
+        manager._process = child = mock.Mock()
+        child.poll.return_value = None
+        with mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 100):
+            self.assertIn('close requested', manager.close())
+            child.wait.assert_not_called()
+            self.assertIn('still closing', manager.command('open'))
+            manager._publish()
+            self.assertTrue(readSlot(memory.buf, 0)['closing'])
+            writeSlot(memory.buf, 1, {'token': 'token', 'closed': True})
+            child.poll.return_value = 0
+            self.assertFalse(manager._check())
+        memory.close.assert_called_once()
+        memory.unlink.assert_called_once()
+
+    def testUnresponsiveOwnedViewerIsStoppedInNonblockingCloseSteps(self):
+        memory = FakeMemory()
+        manager = LogViewerManager('/project', 'live-core')
+        manager._memory, manager._token = memory, 'token'
+        manager._process = child = mock.Mock()
+        child.poll.return_value = None
+        with mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 100):
+            manager.close()
+        with mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 100.6):
+            manager._check()
+        child.terminate.assert_called_once()
+        with mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 100.9):
+            manager._check()
+        child.kill.assert_called_once()
+        child.wait.assert_not_called()
+        child.poll.return_value = 1
+        with mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 110):
+            self.assertFalse(manager._check())
+        self.assertIn('without an exit acknowledgement', manager._message)
+
+    def testDetachedLauncherWithoutAcknowledgementHasBoundedClosingChannel(self):
+        memory = FakeMemory()
+        manager = LogViewerManager('/project', 'research-core')
+        manager._memory, manager._token = memory, 'token'
+        manager._process = child = mock.Mock()
+        child.poll.return_value = 0
+        with mock.patch('common.logs.viewer_manager.os.name', 'posix'), \
+                mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 100):
+            manager.close()
+            self.assertIs(manager._memory, memory)
+        with mock.patch('common.logs.viewer_manager.os.name', 'posix'), \
+                mock.patch('common.logs.viewer_manager.time.monotonic', return_value = 110):
+            self.assertFalse(manager._check())
+        child.terminate.assert_not_called()
+        child.kill.assert_not_called()
+        memory.unlink.assert_called_once()
+
+    def testMaximumRefreshStillAcknowledgesControlsAndHeartbeatsPromptly(self):
+        memory = FakeMemory()
+        state = {'process': 'ALL', 'level': 'DEBUG', 'search': '', 'lines': 20,
+                 'paused': False, 'clear': 0, 'token': 'token', 'heartbeat': 100, 'closing': False}
+        writeSlot(memory.buf, 0, state)
+        tail = mock.Mock(revision = 0, error = '')
+        tail.visible.return_value = []
+        clock = [100.0]
+        heartbeats = []
+        def advance(duration):
+            heartbeats.append(readSlot(memory.buf, 1)['heartbeat'])
+            clock[0] += duration
+            if clock[0] >= 100.5:
+                writeSlot(memory.buf, 0, dict(state, closing = True))
+        with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+                mock.patch('common.logs.viewer.time.monotonic', side_effect = lambda: clock[0]), \
+                mock.patch('common.logs.viewer.time.sleep', side_effect = advance), \
+                mock.patch('sys.stdout', io.StringIO()):
+            runViewer(self.directory, memory, 'token', interval = 10)
+        self.assertEqual(tail.poll.call_count, 1)
+        self.assertGreater(heartbeats[-1], 100.3)
+        self.assertLessEqual(clock[0], 100.7)
+
+    def testFinalCloseReportsMissingAcknowledgementAndIncompleteDrain(self):
+        for status, expected in ((None, 'without an exit acknowledgement'),
+                                 ({'token': 'token', 'closed': True, 'finalDrained': False}, 'final log drain')):
+            with self.subTest(status = status):
+                memory = FakeMemory()
+                manager = LogViewerManager('/project', 'live-core')
+                manager._memory, manager._token = memory, 'token'
+                if status is not None:
+                    writeSlot(memory.buf, 1, status)
+                with mock.patch('common.logs.viewer_manager.os.name', 'nt'), \
+                        mock.patch.object(manager, '_reap', return_value = (True, False)):
+                    self.assertIn(expected, manager.close(final = True))
+                self.assertIsNone(manager._memory)
+
+    def testFinalCloseDrainsLastRecordsAndKeepsPauseAndFilters(self):
+        for paused in (False, True):
+            with self.subTest(paused = paused):
+                memory = FakeMemory()
+                state = {'process': 'MAIN', 'level': 'INFO', 'search': 'Terminated', 'lines': 20,
+                         'paused': paused, 'clear': 0, 'token': 'token', 'heartbeat': 100,
+                         'closing': True, 'final': True}
+                writeSlot(memory.buf, 0, state)
+                self.files.put(self.path, record('<Program Terminated!>') + record('hidden record'))
+                tail, output, clock = self.tail(), io.StringIO(), [100.0]
+                def advance(duration):
+                    clock[0] += duration
+                with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+                        mock.patch('common.logs.viewer.time.monotonic', side_effect = lambda: clock[0]), \
+                        mock.patch('common.logs.viewer.time.sleep', side_effect = advance), \
+                        mock.patch('sys.stdout', output):
+                    runViewer(self.directory, memory, 'token', interval = 10)
+                status = readSlot(memory.buf, 1)
+                self.assertTrue(status['closed'])
+                self.assertTrue(status['finalDrained'])
+                self.assertGreaterEqual(clock[0], 101)
+                self.assertNotIn('hidden record', output.getvalue())
+                self.assertEqual('<Program Terminated!>' in output.getvalue(), not paused)
 
     def testClearWhilePausedClearsConsoleImmediately(self):
         memory = FakeMemory()
@@ -437,13 +588,14 @@ class LogViewerSubprocessTests(unittest.TestCase):
                 ack = nextHeartbeat(ack)
 
                 start = time.monotonic()
-                self.assertIn('closed', manager.command('close'))
+                self.assertIn('close requested', manager.command('close'))
                 self.assertLess(time.monotonic() - start, 1,
                                 'Closing the viewer must promptly return control to the core CLI')
                 self.assertTrue(readSlot(observer.buf, 0)['closing'])
                 waitForStatus(lambda status: status.get('closed') is True)
                 stdout, stderr = child.communicate(timeout = 3)
                 self.assertEqual(child.returncode, 0, stderr.decode('utf-8', errors = 'replace'))
+                manager._check()
                 self.assertIsNone(manager._memory)
                 self.assertIsNone(manager._process)
                 self.assertIn('Log viewer closed', manager.command('status'))

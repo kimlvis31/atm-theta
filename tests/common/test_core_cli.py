@@ -127,8 +127,84 @@ class CoreCLITests(unittest.TestCase):
         console.close()
         console.close()
         self.assertEqual(ipc.canceled, [0])
-        viewer.close.assert_called_once_with()
+        viewer.close.assert_called_once_with(final = True)
         self.assertFalse(console.submit('help'))
+
+    def testExitBypassesFullQueueAndDoesNotDispatchQueuedMutation(self):
+        console, ipc, output, viewer, stop, _ = self.console()
+        for _ in range(console._commands.maxsize):
+            self.assertTrue(console.submit('analyzer set 3'))
+        self.assertTrue(console.submit('exit'))
+        self.assertFalse(console.submit('analyzer status'))
+        console.process()
+        console.process()
+        stop.assert_called_once_with()
+        self.assertEqual(ipc.requests, [])
+        self.assertTrue(console._commands.empty())
+        viewer.close.assert_not_called()
+        self.assertIn('Graceful shutdown requested', output.getvalue())
+
+    def testTerminateFailurePropagatesToMainCleanupWithoutRetry(self):
+        console, ipc, output, _, stop, _ = self.console()
+        stop.side_effect = RuntimeError('stop failed')
+        console.submit('exit')
+        with self.assertRaisesRegex(RuntimeError, 'stop failed'):
+            console.process()
+        console.process()
+        stop.assert_called_once_with()
+        self.assertFalse(console.submit('help'))
+        self.assertIn('core cleanup must continue', output.getvalue())
+
+    def testStopInputCancelsPendingMutationAndDefersViewerClose(self):
+        console, ipc, output, viewer, *_ = self.console()
+        self.command(console, 'analyzer set 3')
+        lateReply = ipc.callbacks[0]
+        console.stopInput()
+        lateReply('TRADEMANAGER', 0, {'result': True, 'operationID': 7})
+        console.process()
+        self.assertEqual(ipc.canceled, [0])
+        self.assertEqual(len(ipc.requests), 1)
+        self.assertIsNone(console.role.operation)
+        self.assertIn('outcome may be unknown', output.getvalue())
+        viewer.close.assert_not_called()
+        console.close()
+        console.close()
+        viewer.close.assert_called_once_with(final = True)
+
+    def testShutdownPreservesAcceptedOperationWarningWithoutPolling(self):
+        console, ipc, output, *_ = self.console()
+        self.command(console, 'analyzer set 3')
+        ipc.reply(0, {'result': True, 'operationID': 7})
+        console.submit('exit')
+        console.role.process(0)
+        console.process()
+        self.assertEqual(len(ipc.requests), 1)
+        self.assertIn('Analyzer operation 7: shutdown stopped waiting; outcome may be unknown', output.getvalue())
+
+    def testFinalViewerCloseFailureIsVisible(self):
+        console, _, output, viewer, *_ = self.console()
+        viewer.close.return_value = 'Log viewer final display may be incomplete.'
+        console.close()
+        self.assertIn('final display may be incomplete', output.getvalue())
+
+    def testLateAnalyzerPollCannotClearNewOperation(self):
+        console, ipc, _, _, _, clock = self.console(config = {'IPC': {'requestTimeout_s': 30}})
+        self.command(console, 'analyzer set 2')
+        ipc.reply(0, {'result': True, 'operationID': 1})
+        clock.return_value = 119
+        console.process()
+        oldPoll = ipc.callbacks[1]
+        clock.return_value = 120
+        console.process()
+        self.command(console, 'analyzer set 3')
+        ipc.reply(2, {'result': True, 'operationID': 2})
+        newOperation = console.role.operation
+        oldPoll('TRADEMANAGER', 1, {'result': True, 'operationID': 1, 'busy': False,
+                                     'lastResult': {'operationID': 1, 'result': True}})
+        self.assertIs(console.role.operation, newOperation)
+        clock.return_value = 150
+        console.process()
+        self.assertIs(console.role.operation, newOperation)
 
     def testNonTTYDoesNotReadOrStartThread(self):
         console, _, output, *_ = self.console()
@@ -235,10 +311,40 @@ class CoreCLITests(unittest.TestCase):
         queued = []
         while not console._commands.empty():
             queued.append(console._commands.get_nowait()[1])
-        self.assertEqual(queued, ['help', 'exit'])
+        self.assertEqual(queued, ['help'])
+        self.assertTrue(console._shutdownRequested.is_set())
         self.assertIn('A diagnostic above the prompt', output.getvalue())
         self.assertIsNotNone(sessions[0].completer)
         self.assertIn('help', sessions[0].history.get_strings())
+
+    def testRealPromptToolkitEOFBypassesFullQueue(self):
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        console, ipc, _, _, stop, _ = self.console()
+        for _ in range(console._commands.maxsize):
+            console.submit('analyzer rebalance')
+
+        async def exercise(pipe):
+            task = asyncio.create_task(console._readCommands())
+            try:
+                for _ in range(200):
+                    if console._inputTask is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                pipe.send_text('\x04')
+                await asyncio.wait_for(task, 3)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions = True)
+
+        with create_pipe_input() as pipe, \
+             mock.patch('prompt_toolkit.input.create_input', return_value = pipe), \
+             mock.patch('prompt_toolkit.output.create_output', return_value = DummyOutput()):
+            asyncio.run(exercise(pipe))
+        console.process()
+        stop.assert_called_once_with()
+        self.assertEqual(ipc.requests, [])
 
     def testRealPromptToolkitCancellationClosesInput(self):
         from prompt_toolkit.input import create_pipe_input

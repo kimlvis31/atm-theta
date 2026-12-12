@@ -439,6 +439,12 @@ class IPCAssistant:
                 raise
         return True
 
+    def stopRemote(self):
+        # Shutdown can continue draining local queues without admitting remote
+        # requests during a potentially long Research save.
+        with self.__requestLock:
+            self.__remoteReady = False
+
     def requesterMatches(self, requester, processName, allowedPrograms = ()):
         # The role check must not discard the program identity used to route replies.
         if not isinstance(requester, str) or not isinstance(processName, str) or not processName or '/' in processName:

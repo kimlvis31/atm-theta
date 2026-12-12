@@ -84,7 +84,8 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, log
             if analyzerPool is not None:
                 analyzerPool.close()
             if ipcA is not None:
-                ipcA.terminate()
+                if not ipcA.terminate():
+                    getLogger(__name__).error('Manager IPC shutdown is incomplete')
                 ipcA.processFARRs()
         finally:
             if logQueue is not None:
@@ -98,14 +99,20 @@ def far_terminateProgram(*functionParams):
     global ipcA
     global continueLoop
     global ipcStopped
+    global console
+    continueLoop = False
+    if console is not None:
+        try:
+            console.stopInput()
+        except Exception:
+            getLogger(__name__).exception('Unable to stop console input before shutdown')
     if ipcStopped:
-        continueLoop = False
         return
     for processName   in _PROCESSES_SUBS:       ipcA.sendFAR(targetProcess = processName,   functionID = 'TERMINATEMANAGER', functionParams = None, farrHandler = None)
-    ipcA.terminate()
+    ipcStopped = ipcA.terminate()
     ipcA.processFARRs()
-    ipcStopped = True
-    continueLoop = False
+    if not ipcStopped:
+        getLogger(__name__).error('MAIN IPC shutdown is incomplete; cleanup will retry before releasing resources')
 
 #'__main__' Function
 if __name__ == "__main__":
@@ -116,36 +123,41 @@ if __name__ == "__main__":
     processes = {}
     programIDMemory = None
     coreStarted = False
+    processLoopsStarted = False
     ipcStopped = False
     continueLoop = False
     try:
         multiprocessing.set_start_method('spawn')
         programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
-        logRuntime = CoreLogRuntime(path_PROJECT, _PROGRAM_ID, programConfig.get('Logging'))
-        logRuntime.start()
         nAnalyzers = max(1, min(MAX_ANALYZERS, int(programConfig['nAnalyzers'])))
         _PROCESSES_ANALYZERS  = [f"ANALYZER{analyzerIndex}"   for analyzerIndex  in range (0, nAnalyzers)]
         _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
         _SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
 
+        # Acquire the singleton before any writer opens this core's log files.
+        t_programStart = time.time()
+        saiCheck_nAttempts = 0
+        while (saiCheck_nAttempts < _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS):
+            try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = f"ATMTHETA_{_PROGRAM_ID}", create = True, size = 4096); break
+            except FileExistsError: saiCheck_nAttempts += 1; time.sleep(_SYS_SINGULARAPPLICATIONCHECKINTERVAL)
+        if programIDMemory is None:
+            print(termcolor.colored("<AUTO TRADE MACHINE - THETA>", 'light_cyan'))
+            print(f"Program Start Time: {datetime.fromtimestamp(t_programStart).strftime("%Y-%m-%d %H:%M")} LOCAL")
+            print(f"                    {datetime.fromtimestamp(t_programStart, tz = timezone.utc).strftime("%Y-%m-%d %H:%M")} UTC")
+            print(termcolor.colored("The Application is Already Running, Terminating...", 'light_red'))
+            exit()
+        logRuntime = CoreLogRuntime(path_PROJECT, _PROGRAM_ID, programConfig.get('Logging'))
+        logRuntime.start()
+
         #Multiprocessing uses the spawn context selected before log startup.
 
         #Print out program start time
-        t_programStart = time.time()
         print(termcolor.colored("<AUTO TRADE MACHINE - THETA>", 'light_cyan'))
         print(f"Program Start Time: {datetime.fromtimestamp(t_programStart).strftime("%Y-%m-%d %H:%M")} LOCAL")
         print(f"                    {datetime.fromtimestamp(t_programStart, tz = timezone.utc).strftime("%Y-%m-%d %H:%M")} UTC")
 
         #Console Colorama Initialization
         colorama.init(autoreset = False, strip = False, convert = False)
-
-        #Singular Application Instance Check
-        saiCheck_nAttempts = 0
-        programIDMemory = None
-        while (saiCheck_nAttempts < _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS):
-            try:    programIDMemory = multiprocessing.shared_memory.SharedMemory(name = f"ATMTHETA_{_PROGRAM_ID}", create = True, size = 4096); break
-            except: saiCheck_nAttempts += 1; time.sleep(_SYS_SINGULARAPPLICATIONCHECKINTERVAL)
-        if (programIDMemory == None): print(termcolor.colored("The Application is Already Running, Terminating...", 'light_red')); exit()
 
         #Main Process Loop Control
         continueLoop = True
@@ -244,6 +256,7 @@ if __name__ == "__main__":
 
         #Send Process Loop Start command and set process termination variable via PRD
         for processName   in _PROCESSES_SUBS:       ipcA.sendPRDEDIT(targetProcess = processName,   prdAddress = '_STARTPROCESSLOOP', prdContent = True)
+        processLoopsStarted = True
 
         try:
             ipcA.startRemote()
@@ -263,7 +276,7 @@ if __name__ == "__main__":
         if logRuntime is not None:
             getLogger(__name__).info('Shutdown requested by Ctrl+C')
     except SystemExit:
-        if not coreStarted:
+        if not coreStarted and programIDMemory is not None:
             output = logRuntime.consoleMessage if logRuntime is not None else lambda text: print(text, file = sys.__stderr__)
             output(f'{_PROGRAM_ID} startup did not complete. See logs/{_PROGRAM_ID.removesuffix("-core")}/core for details.')
         raise
@@ -277,7 +290,13 @@ if __name__ == "__main__":
     finally:
         # A second Ctrl+C must not abandon children while they are being reaped.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        resourcesStopped = True
         try:
+            if console is not None:
+                try:
+                    console.stopInput()
+                except Exception:
+                    getLogger(__name__).exception('Unable to stop console input during cleanup')
             if ipcA is not None and continueLoop:
                 try:
                     far_terminateProgram()
@@ -287,7 +306,7 @@ if __name__ == "__main__":
                 print(termcolor.colored("<Terminating Program!>", 'cyan'))
                 for ipcQueue in ipc_Queues.values():
                     ipcQueue.cancel_join_thread()
-                deadline = time.monotonic() + (15 if coreStarted else 0)
+                deadline = time.monotonic() + (15 if processLoopsStarted else 0)
                 ordered = [name for name in ('TRADEMANAGER', 'DATAMANAGER', 'BINANCEAPI') if name in processes]
                 for processName in ordered:
                     process = processes[processName]
@@ -299,29 +318,38 @@ if __name__ == "__main__":
                         process.kill()
                         process.join(2)
                     if process.pid is not None and process.is_alive():
+                        resourcesStopped = False
                         print(f" * Process '{processName}' Could Not Be Stopped")
                         if logRuntime is not None:
                             logRuntime.consoleMessage(f"Process '{processName}' could not be stopped (PID: {process.pid}).")
                     else:
                         print(f" * Process '{processName}' Terminated")
             if ipcA is not None and not ipcStopped:
-                ipcA.terminate()
+                ipcStopped = ipcA.terminate()
                 ipcA.processFARRs()
-                ipcStopped = True
-            for ipcQueue in ipc_Queues.values():
-                ipcQueue.cancel_join_thread()
-                ipcQueue.close()
-            if programIDMemory is not None:
-                programIDMemory.close()
-                programIDMemory.unlink()
-            if coreStarted:
+            if ipcA is not None and not ipcStopped:
+                resourcesStopped = False
+                logRuntime.consoleMessage('MAIN IPC did not stop; its queues and singleton will remain owned until this process exits.')
+            if resourcesStopped:
+                for ipcQueue in ipc_Queues.values():
+                    ipcQueue.cancel_join_thread()
+                    ipcQueue.close()
+            if processLoopsStarted and resourcesStopped:
                 print(termcolor.colored("<Program Terminated!>", 'cyan'))
         except Exception as error:
+            resourcesStopped = False
             getLogger(__name__).exception('Core resource cleanup failed')
             if logRuntime is not None:
                 logRuntime.consoleMessage(f'Core cleanup failed: {type(error).__name__}: {error}')
         finally:
             try:
+                if logRuntime is not None:
+                    writerStopped = False
+                    try:
+                        writerStopped = logRuntime.shutdown()
+                    finally:
+                        resourcesStopped = writerStopped and resourcesStopped
+            finally:
                 if console is not None:
                     try:
                         console.close()
@@ -329,7 +357,7 @@ if __name__ == "__main__":
                         getLogger(__name__).exception('Core console cleanup failed')
                         if logRuntime is not None:
                             logRuntime.consoleMessage(f'Console cleanup failed: {type(error).__name__}: {error}')
-            finally:
-                if logRuntime is not None:
-                    logRuntime.shutdown()
+                if programIDMemory is not None and resourcesStopped:
+                    programIDMemory.close()
+                    programIDMemory.unlink()
 #MAIN END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

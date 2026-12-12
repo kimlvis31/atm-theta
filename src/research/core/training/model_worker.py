@@ -1,6 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.neural_networks.model_store import loadModelDescriptions
+from common.runtime.core_startup import SaveProgress
 
 #Python Modules
 import threading
@@ -18,6 +19,9 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 class ModelWorker:
+    __writeTasks = frozenset(('addDescription', 'removeDescription', 'updateConnectionData',
+                              'addTrainingLog', 'addPerformanceTestLog'))
+
     def __init__(self, path_project, dmConfig, ipcA):
         #[1]: Base Parameters & Instances
         path_dbFolder = os.path.join(path_project, 'sys', 'data', 'common', 'neural-networks')
@@ -26,6 +30,9 @@ class ModelWorker:
         self.__path_project  = path_project
         self.__dmConfig      = dmConfig
         self.__ipcA          = ipcA
+        self.__progress      = SaveProgress(getattr(ipcA, 'saveProgress', None))
+        self.__submissionLock = threading.Lock()
+        self.__stopped = False
 
         #[2]: Task Data
         self.__neuralNetworkDescriptions = dict()
@@ -66,46 +73,74 @@ class ModelWorker:
         #[2]: Sqlite3 Connection & Cursor
         sqlConn   = None
         sqlCursor = None
+        normalExit = False
         try:
-            sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_neuralNetworks.db'))
-            sqlCursor = sqlConn.cursor()
-        except Exception as error:
-            self.lastError = str(error)
-        
-        #[3]: Task Handling Loop
-        while True:
-            #[3-1]: Handling Attempt
-            task = None
             try:
-                #[3-1-1]: Task
-                task = tQueue.get()
-                #[3-1-2]: Termination Check
-                if task is None: 
-                    tQueue.task_done()
-                    break
-                #[3-1-3]: Task Handling
-                if sqlConn is None:
-                    raise RuntimeError(f'Model database could not be opened: {self.lastError}')
-                self.__ensureCanonical(sqlConn, sqlCursor, task)
-                tHandlers[task['type']](sqlConn   = sqlConn,
-                                        sqlCursor = sqlCursor,
-                                        task      = task)
-                tQueue.task_done()
-            #[3-2]: Exception Handling
-            except Exception as e: 
-                self.lastError = str(e)
-                if task is not None: tQueue.task_done()
-                if task is not None and task.get('requestID') is not None:
-                    self.__ipcA.sendFARR(targetProcess = task['requester'], requestID = task['requestID'], functionResult = {'result': False, 'errorMsg': str(e)}, complete = True)
-                logger(message = (f"An Unexpected Error Occurred While Attempting To Handle A Task\n"
-                                  f" * Error:          {e}\n"
-                                  f" * Detailed Trace: {traceback.format_exc()}"),
-                       logType = 'Error', 
-                       color   = 'light_red')
+                sqlConn   = sqlite3.connect(os.path.join(self.__path_dbFolder, 'atmTheta_neuralNetworks.db'))
+                sqlCursor = sqlConn.cursor()
+            except Exception as error:
+                self.lastError = str(error)
 
-        #[4]: Sqlite3 Connection Close
-        if sqlConn is not None:
-            sqlConn.close()
+            #[3]: Task Handling Loop
+            while True:
+                task = tQueue.get()
+                writing = task is not None and task['type'] in self.__writeTasks
+                success = False
+                try:
+                    if task is None:
+                        normalExit = True
+                        break
+                    if sqlConn is None:
+                        raise RuntimeError(f'Model database could not be opened: {self.lastError}')
+                    self.__ensureCanonical(sqlConn, sqlCursor, task)
+                    tHandlers[task['type']](sqlConn = sqlConn, sqlCursor = sqlCursor, task = task)
+                    success = True
+                except Exception as e:
+                    self.lastError = str(e)
+                    if task is not None and task.get('requestID') is not None:
+                        self.__ipcA.sendFARR(targetProcess = task['requester'], requestID = task['requestID'], functionResult = {'result': False, 'errorMsg': str(e)}, complete = True)
+                    logger(message = (f"An Unexpected Error Occurred While Attempting To Handle A Task\n"
+                                      f" * Error:          {e}\n"
+                                      f" * Detailed Trace: {traceback.format_exc()}"),
+                           logType = 'Error', color = 'light_red')
+                finally:
+                    if writing:
+                        self.__progress.finish(success)
+                    tQueue.task_done()
+        finally:
+            if not normalExit:
+                self.__abandonPending()
+            if sqlConn is not None:
+                sqlConn.close()
+
+    def __enqueue(self, task):
+        with self.__submissionLock:
+            if self.__stopped:
+                return
+            writing = task['type'] in self.__writeTasks
+            if writing:
+                self.__progress.accept()
+            try:
+                self.__taskQueue.put(task)
+            except BaseException:
+                if writing:
+                    self.__progress.finish(False)
+                raise
+
+    def __abandonPending(self):
+        with self.__submissionLock:
+            self.__stopped = True
+            self.__progress.failWorker()
+            while True:
+                try:
+                    task = self.__taskQueue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if task is not None and task['type'] in self.__writeTasks:
+                        self.__progress.finish(False)
+                finally:
+                    self.__taskQueue.task_done()
 
     def start(self):
         #[1]: Initial DB Read Task
@@ -113,15 +148,25 @@ class ModelWorker:
                 'requester': None,
                 'requestID': None,
                 'params':    None}
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
 
         #[2]: Task Handler Thread Start
-        self.__wThread.start()
+        try:
+            self.__wThread.start()
+        except BaseException:
+            self.__abandonPending()
+            raise
 
     def terminate(self):
-        self.__taskQueue.put(None)
+        with self.__submissionLock:
+            if not self.__stopped:
+                self.__stopped = True
+                if self.__wThread.is_alive():
+                    self.__taskQueue.put(None)
         if self.__wThread.is_alive():
             self.__wThread.join()
+        elif self.__wThread.ident is None:
+            self.__abandonPending()
 
     def __logger(self, message, logType, color):
         if not self.__dmConfig[f'print_{logType}']:
@@ -552,7 +597,7 @@ class ModelWorker:
                 'requestID': requestID,
                 'params':    None
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_loadDescriptions(self, requester, requestID):
         #[1]: Source Check
@@ -569,7 +614,7 @@ class ModelWorker:
                 'requestID': requestID,
                 'params':    None
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_addDescription(self, requester, neuralNetworkCode, neuralNetworkDescription):
         #[1]: Source Check
@@ -583,7 +628,7 @@ class ModelWorker:
                 'params':    {'neuralNetworkCode':        neuralNetworkCode,
                               'neuralNetworkDescription': neuralNetworkDescription}
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_removeDescription(self, requester, neuralNetworkCode):
         #[1]: Source Check
@@ -596,7 +641,7 @@ class ModelWorker:
                 'requestID': None,
                 'params':    {'neuralNetworkCode': neuralNetworkCode}
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_updateConnectionData(self, requester, neuralNetworkCode, newNeuralNetworkConnectionData):
         #[1]: Source Check
@@ -610,7 +655,7 @@ class ModelWorker:
                 'params':    {'neuralNetworkCode':              neuralNetworkCode,
                               'newNeuralNetworkConnectionData': newNeuralNetworkConnectionData}
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_addTrainingLog(self, requester, neuralNetworkCode, trainingLog):
         #[1]: Source Check
@@ -624,7 +669,7 @@ class ModelWorker:
                 'params':    {'neuralNetworkCode': neuralNetworkCode,
                               'trainingLog':       trainingLog}
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     
     def __far_addPerformanceTestLog(self, requester, neuralNetworkCode, performanceTestLog):
         #[1]: Source Check
@@ -638,5 +683,5 @@ class ModelWorker:
                 'params':    {'neuralNetworkCode':  neuralNetworkCode,
                               'performanceTestLog': performanceTestLog}
                }
-        self.__taskQueue.put(task)
+        self.__enqueue(task)
     #FAR & FARR Handlers END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------

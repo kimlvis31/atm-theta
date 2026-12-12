@@ -92,6 +92,8 @@ class LiveCommands:
         self.console.notify(f"Analyzer operation {result['operationID']} accepted by manager; awaiting completion.")
 
     def process(self, now):
+        if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+            return
         operation = self.operation
         if operation is None:
             return
@@ -100,12 +102,15 @@ class LiveCommands:
             self.operation = None
         elif not operation['pending'] and now >= operation['nextPoll']:
             operation['pending'] = True
-            if not self.console.request('Analyzer operation status', 'getAnalyzerStatus', {}, self._status, quiet = True):
-                self.operation = None
+            if not self.console.request('Analyzer operation status', 'getAnalyzerStatus', {},
+                                        lambda result: self._status(result, operation), quiet = True):
+                if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+                    operation['pending'] = False
+                else:
+                    self.operation = None
 
-    def _status(self, result):
-        operation = self.operation
-        if operation is None:
+    def _status(self, result, operation):
+        if operation is not self.operation:
             return
         operation['pending'] = False
         if not isinstance(result, dict) or not result.get('result'):
@@ -122,3 +127,11 @@ class LiveCommands:
             self.operation = None
         else:
             operation['nextPoll'] = self.console.clock() + 0.5
+
+    def cancelInputs(self):
+        notice = None
+        if self.operation is not None:
+            notice = f"Analyzer operation {self.operation['id']}: shutdown stopped waiting; outcome may be unknown. No retry was sent."
+        self.operation = None
+        self.awaitingAcceptance = False
+        return notice

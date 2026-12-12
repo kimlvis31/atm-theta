@@ -1,12 +1,15 @@
 """Core logging tests use only memory queues/files, never application startup."""
 import datetime
+import ast
 import io
 import json
 import multiprocessing
 import queue
+import sys
 import threading
 import types
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from common.logs import logger
@@ -83,6 +86,98 @@ class MemoryPath:
 
 
 class CoreLogTests(unittest.TestCase):
+    def testMultilineStylesRestoreAtFilterAndInterleavedThreadBoundaries(self):
+        records = queue.Queue()
+        stream = logger.LogStream(logger.LogProducer(records, 'DATAMANAGER'), 'INFO', 'stdout')
+        with mock.patch.object(logger.threading, 'get_ident', side_effect = [1, 2, 1]):
+            stream.write('\x1b[1;31merror header\n')
+            stream.write('unrelated checkpoint\n')
+            stream.write('error detail\x1b[0m\n')
+        captured = list(records.queue)
+        self.assertEqual(''.join(item['styled'] for item in captured),
+                         '\x1b[1;31merror header\nunrelated checkpoint\nerror detail\x1b[0m\n')
+        tail = LogTail('unused')
+        tail._consume(b''.join((json.dumps(item) + '\n').encode() for item in captured))
+        state = {'process': 'ALL', 'level': 'DEBUG', 'search': '', 'lines': 100}
+        self.assertEqual(''.join(tail.visible(state)),
+                         '\x1b[1;31merror header\n\x1b[0munrelated checkpoint\n\x1b[1m\x1b[31merror detail\x1b[0m\n')
+        state.update(search = 'detail')
+        self.assertEqual(tail.visible(state), ['\x1b[1m\x1b[31merror detail\x1b[0m\n'])
+
+    def testUnfilteredMultilineStyledBytesAndStandaloneResetArePreserved(self):
+        records = queue.Queue()
+        stream = logger.LogStream(logger.LogProducer(records, 'MAIN'), 'INFO', 'stdout')
+        original = '\x1b[1;2;38;2;31;93;0mfirst\n\nlast\x1b[0m\n'
+        stream.write(original)
+        stream.write('\x1b[0m')
+        stream.flush()
+        captured = list(records.queue)
+        tail = LogTail('unused')
+        tail._consume(b''.join((json.dumps(item) + '\n').encode() for item in captured))
+        self.assertEqual(''.join(item['styled'] for item in captured), original + '\x1b[0m')
+        self.assertEqual(''.join(tail.visible({'lines': 100})), original + '\x1b[0m')
+        self.assertTrue(all(item['level'] == 'INFO' for item in captured))
+
+    def testLegacyColorsClassifyErrorsAndWarningsButExplicitUpdateWins(self):
+        records = queue.Queue()
+        stream = logger.LogStream(logger.LogProducer(records, 'MAIN'), 'INFO', 'stdout')
+        def legacy(message, logType = None):
+            print(message, file = stream)
+        legacy('\x1b[91merror\x1b[0m')
+        legacy('\x1b[33mwarning\x1b[0m')
+        legacy('\x1b[31mrate limit update\x1b[0m', 'Update')
+        legacy('\x1b[31mexplicit warning\x1b[0m', 'Warning')
+        self.assertEqual([item['level'] for item in records.queue], ['ERROR', 'WARNING', 'INFO', 'WARNING'])
+
+    def testResearchMarketErrorLoggerRetainsTextAndErrorLevel(self):
+        path = Path(__file__).resolve().parents[2] / 'src/research/core/market_data/market.py'
+        source = ast.parse(path.read_text(encoding = 'utf-8'))
+        worker = next(item for item in source.body if isinstance(item, ast.ClassDef) and item.name == 'Worker')
+        method = next(item for item in worker.body if isinstance(item, ast.FunctionDef) and item.name == '__logger')
+        namespace = {'__name__': 'research.core.market_data.market'}
+        exec(compile(ast.Module(body = [method], type_ignores = []), str(path), 'exec'), namespace)
+        records = queue.Queue()
+        stream = logger.LogStream(logger.LogProducer(records, 'DATAMANAGER'), 'INFO', 'stdout')
+        with mock.patch('sys.stdout', stream):
+            namespace['__logger'](types.SimpleNamespace(__dmConfig = {}), 'Query failed', 'traceback details')
+        actual = list(records.queue)
+        self.assertEqual([item['level'] for item in actual], ['ERROR', 'ERROR'])
+        self.assertEqual(''.join(item['styled'] for item in actual),
+                         '[DATAMANAGER-MARKETDATAWORKER] Query failed\ntraceback details\n')
+
+    def testProducerFlushTimeoutIsReportedThroughOriginalErrorStream(self):
+        producer = logger.LogProducer(mock.Mock(), 'SIMULATOR0')
+        finished = mock.Mock()
+        finished.wait.return_value = False
+        output = io.StringIO()
+        with mock.patch.object(logger, '_producer', producer), \
+                mock.patch.object(logger, 'flushProducer'), \
+                mock.patch.object(logger.threading, 'Event', return_value = finished), \
+                mock.patch.object(logger.threading, 'Thread'), \
+                mock.patch('sys.__stderr__', output):
+            self.assertFalse(logger.closeProducer())
+        producer.queue.cancel_join_thread.assert_called_once()
+        self.assertIn('SIMULATOR0', output.getvalue())
+        self.assertIn('final records may be missing', output.getvalue())
+
+    def testRuntimeShutdownReportsIncompleteDrainAndReturnsWriterStopped(self):
+        runtime = object.__new__(CoreLogRuntime)
+        runtime.closed, runtime.shutdownComplete = False, False
+        runtime.stdout, runtime.stderr = sys.stdout, sys.stderr
+        runtime.queue = mock.Mock()
+        runtime.queue.put.side_effect = queue.Full()
+        runtime.writer = types.SimpleNamespace(thread = mock.Mock(), stop = mock.Mock(), drained = False)
+        runtime.writer.thread.is_alive.return_value = False
+        runtime.processDiagnostics = mock.Mock()
+        runtime.consoleMessage = mock.Mock()
+        with mock.patch('common.logs.writer.flushProducer'):
+            self.assertTrue(runtime.shutdown())
+            self.assertTrue(runtime.shutdown())
+        messages = [call.args[0] for call in runtime.consoleMessage.call_args_list]
+        self.assertTrue(any('Unable to queue' in message for message in messages))
+        self.assertTrue(any('final drain' in message for message in messages))
+        runtime.queue.close.assert_called_once()
+
     def testOriginalStyleCheckpointsAndInlinePrintArePreserved(self):
         records = queue.Queue()
         stream = logger.LogStream(logger.LogProducer(records, 'MAIN'), 'INFO', 'stdout')
