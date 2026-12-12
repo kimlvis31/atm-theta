@@ -11,6 +11,7 @@ import constants
 import time
 import termcolor
 from collections import deque
+from copy import deepcopy
 
 #External Constants
 _IPC_THREADTYPE_MT         = ipc._THREADTYPE_MT
@@ -114,6 +115,19 @@ _ANALYSISCHUNKSIZE        = 1_440
 
 
 
+_MARKETDATA_SCALARTYPES = (type(None), bool, int, float, complex, str, bytes)
+
+
+def _snapshotMarketRow(row):
+    #[1]: Flat numeric rows use a shallow container copy; nested values are owned too.
+    if type(row) in (list, tuple):
+        snapshot = list(row)
+        if any(type(value) not in _MARKETDATA_SCALARTYPES for value in snapshot):
+            snapshot = deepcopy(snapshot)
+        return tuple(snapshot) if type(row) is tuple else snapshot
+    return deepcopy(row)
+
+
 class CurrencyAnalysis:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False):
@@ -163,7 +177,7 @@ class CurrencyAnalysis:
         self.__subscribers = dict()
 
         #[7]: Currency Information Read
-        self.__currencyInfo = self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', currencySymbol))
+        self.__currencyInfo = deepcopy(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', currencySymbol)))
 
         #[8]: Analysis Control Preparation
         self.__initializeAnalysisControl(currencyAnalysisConfiguration = currencyAnalysisConfiguration)
@@ -257,6 +271,7 @@ class CurrencyAnalysis:
         return not self.__disposed and self.__status != STATUS_ERROR
 
     def activate(self):
+        self.__currencyInfo = deepcopy(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', self.__currencySymbol)))
         self.__pending = False
         self.__updateStatus(status = self.__status)
 
@@ -273,7 +288,7 @@ class CurrencyAnalysis:
 
     def onCurrencyUpdate(self, currencyInfo):
         #[1]: Currency Info Update
-        self.__currencyInfo = currencyInfo
+        self.__currencyInfo = deepcopy(currencyInfo)
 
         #[2]: If Waiting Data Available, Check Data Availability And Move to Queued Status If So.
         if self.__status == STATUS_WAITINGDATAAVAILABLE:
@@ -500,7 +515,7 @@ class CurrencyAnalysis:
             dTSs_raw_target = self.__data_timestamps['raw'][target]
             if stream_openTime not in dRaw_target:
                 dTSs_raw_target.append(stream_openTime)
-            dRaw_target[stream_openTime] = stream
+            dRaw_target[stream_openTime] = _snapshotMarketRow(stream)
             #[5-3]: Aggregation Queue
             if self.__status == STATUS_ANALYZING and discontinuity == _STREAMCONTINUITY_NORMAL:
                 self.__aggregateData(target = target)
@@ -575,7 +590,7 @@ class CurrencyAnalysis:
             dl_openTime = dl[dIdx_openTime]
             if dl_openTime not in dRaw_target:
                 dTSs_raw[target].append(dl_openTime)
-            dRaw_target[dl_openTime] = dl
+            dRaw_target[dl_openTime] = _snapshotMarketRow(dl)
 
         #[5]: Completion Check & Fetch Continuation
         fReq['complete']     = True
