@@ -3,9 +3,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from common.communication.core_messaging import CoreIPC
+from common.comm.core_messaging import CoreIPC
 from common.runtime.core_startup import waitForManager, cleanupProcesses
-from common.ipc import _THREADTYPE_MT, _THREADTYPE_AT
+from common.comm.ipc import _THREADTYPE_MT, _THREADTYPE_AT
 from common.runtime.loader import loadTradeManager
 
 

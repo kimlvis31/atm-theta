@@ -5,7 +5,6 @@ import io
 import pickle
 import queue
 import sqlite3
-import sys
 import threading
 import time
 import traceback
@@ -52,7 +51,8 @@ class FakeIPC:
 
 class ResearchCoreSplitTests(unittest.TestCase):
     def modelModule(self):
-        with mock.patch.dict(sys.modules, {'ipc': types.SimpleNamespace(_THREADTYPE_MT = 0, _THREADTYPE_AT = 1)}):
+        ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0, _THREADTYPE_AT = 1)
+        with mock.patch.object(importlib.import_module('common.comm'), 'ipc', ipcModule, create = True):
             return importlib.import_module('research.core.training.model_worker')
 
     def testResearchTopologyContainsOnlyHistoricalCoreProcesses(self):
@@ -133,7 +133,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
     def testResultWorkerDrainsBeforeJoinAndAcknowledgesOnlyAfterSave(self):
         ipcA = FakeIPC()
         ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0)
-        with mock.patch.dict(sys.modules, {'ipc': ipcModule}):
+        with mock.patch.object(importlib.import_module('common.comm'), 'ipc', ipcModule, create = True):
             worker = ResultWorker('unused-project', ipcA)
         sequence = []
         worker.store = types.SimpleNamespace(save = lambda code, result: sequence.append(('saved', code, result)))
@@ -147,7 +147,8 @@ class ResearchCoreSplitTests(unittest.TestCase):
 
     def testSaveFailureIsReturnedInsteadOfCompleted(self):
         ipcA = FakeIPC()
-        with mock.patch.dict(sys.modules, {'ipc': types.SimpleNamespace(_THREADTYPE_MT = 0)}):
+        ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0)
+        with mock.patch.object(importlib.import_module('common.comm'), 'ipc', ipcModule, create = True):
             worker = ResultWorker('unused-project', ipcA)
         worker.store = mock.Mock()
         worker.store.save.side_effect = OSError('disk full')

@@ -1,4 +1,4 @@
-from common.ipc import _THREADTYPE_MT
+from common.comm.ipc import _THREADTYPE_MT
 
 
 class CoreIPC:

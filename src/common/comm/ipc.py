@@ -39,7 +39,7 @@ class IPCAssistant:
         self.__bridge    = None
         self.__remoteReady = False
         if socketConfig is not None:
-            from common.ipc_socket import SocketSettings
+            from common.comm.ipc_socket import SocketSettings
             self.__settings = SocketSettings(programID, socketConfig)
             self.programID = self.__settings.programID
         
@@ -423,7 +423,7 @@ class IPCAssistant:
             self.__remoteReady = True
             try:
                 if self.processName == 'MAIN':
-                    from common.ipc_socket import SocketBridge
+                    from common.comm.ipc_socket import SocketBridge
                     self.__bridge = SocketBridge(self.__settings, self.__receiveRemote, self.__deliveryFailed,
                                                  lambda message: self.__logger(message, 'light_red'), self.__resyncPRD)
             except BaseException:
@@ -527,7 +527,7 @@ class IPCAssistant:
             self.__deliveryFailed(sender, target, requestID, error)
 
     def __deliveryFailed(self, sender, target, requestID, error):
-        from common.ipc_socket import DeliveryUnknown
+        from common.comm.ipc_socket import DeliveryUnknown
         result = _FAR_DELIVERYUNKNOWN if isinstance(error, DeliveryUnknown) else _FAR_DELIVERYFAILED
         self.__logger(f'IPC delivery to {target} could not be confirmed: {error}', 'light_red')
         if requestID is not None and (self.__continueLoop or sender != self.processName):

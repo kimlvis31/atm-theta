@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 import constants
 from live.core.trading.accounts.account import Account
 

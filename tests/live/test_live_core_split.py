@@ -11,9 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from common import ipc
-
-
 projectPath = Path(__file__).resolve().parents[2]
 
 
@@ -34,8 +31,7 @@ class StorageIPC:
 
 class LiveCoreSplitTests(unittest.TestCase):
     def storageModule(self):
-        with mock.patch.dict('sys.modules', {'ipc': ipc}):
-            return importlib.import_module('live.core.trading.accounts.account_storage')
+        return importlib.import_module('live.core.trading.accounts.account_storage')
 
     def makeStorage(self, module, assistant):
         with mock.patch.object(module.os, 'makedirs'), mock.patch.object(module.os.path, 'isfile', return_value = False):
@@ -140,7 +136,7 @@ class LiveCoreSplitTests(unittest.TestCase):
         networkModule = SimpleNamespace(neuralNetwork_MLP = mock.Mock(return_value = model))
         analysisModule = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ['NNA'],
                                          constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda config: ({'NNA_0': {'nnCode': 'saved'}}, []))
-        imports = {'ipc': ipc, 'constants': constants, 'auxiliaries': auxiliaries,
+        imports = {'constants': constants, 'auxiliaries': auxiliaries,
                    'common.market_analysis.analyzers': analysisModule,
                    'common.neural_networks.neural_networks': networkModule}
         with mock.patch.dict('sys.modules', imports), \

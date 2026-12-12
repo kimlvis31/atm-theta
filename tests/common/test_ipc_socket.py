@@ -9,8 +9,7 @@ import unittest
 from contextlib import ExitStack
 from unittest import mock
 
-from common import ipc
-from common import ipc_socket
+from common.comm import ipc, ipc_socket
 
 
 def makeConfigs():

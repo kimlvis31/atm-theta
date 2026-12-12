@@ -12,9 +12,9 @@ for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys'),
 
 #ATM Modules
 import multiprocessing.shared_memory
-import ipc
+from common.comm import ipc
 from common.program_config import loadProgramConfig
-from common.communication.core_messaging import CoreIPC
+from common.comm.core_messaging import CoreIPC
 from common.runtime.core_startup import waitForManager, cleanupProcesses
 from common.runtime.loader import loadTradeManager
 from live.core.market_analysis import analyzer

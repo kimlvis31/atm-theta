@@ -1,6 +1,6 @@
 #ATM Modules
 import torch.random
-import ipc
+from common.comm import ipc
 import auxiliaries
 from common.neural_networks import neural_networks
 from common.market_analysis import analyzers

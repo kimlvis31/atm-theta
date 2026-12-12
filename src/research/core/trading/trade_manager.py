@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 import constants
 from research.core.trading.trade_configurations                     import TradeConfigurations
 from research.core.market_analysis.currency_analysis_configurations import CurrencyAnalysisConfigurations

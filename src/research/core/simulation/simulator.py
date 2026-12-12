@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 from research.core.simulation import simulation
 
 #Python Modules

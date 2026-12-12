@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 import auxiliaries
 import constants
 from common.market_data import fetcher, reader

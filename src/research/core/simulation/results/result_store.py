@@ -88,7 +88,7 @@ class ResultWorker:
         self.tasks   = queue.Queue()
         self.thread  = threading.Thread(target = self.__run, name = 'ResearchResults', daemon = False)
         self.stopped = False
-        import ipc
+        from common.comm import ipc
         for functionID, handler in (('saveSimulationData', self.__save), ('removeSimulationData', self.__remove),
                                      ('fetchSimulationTradeLogs', self.__tradeLogs), ('fetchSimulationPeriodicReports', self.__reports)):
             ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_MT, immediateResponse = False)

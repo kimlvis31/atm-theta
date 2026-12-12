@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 
 #Python Modules
 import threading

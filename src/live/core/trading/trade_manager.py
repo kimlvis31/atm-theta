@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 import constants
 from live.core.trading.trade_configurations                      import TradeConfigurations
 from live.core.market_analysis.currency_analysis_configurations  import CurrencyAnalysisConfigurations

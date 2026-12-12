@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 from common.neural_networks.model_store import loadModelDescriptions
 
 #Python Modules

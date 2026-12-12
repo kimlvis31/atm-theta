@@ -1,5 +1,5 @@
 #ATM Modules
-import ipc
+from common.comm import ipc
 from common.market_data.data_manager import BaseDataManager
 from common import program_config
 from live.core.market_data import market

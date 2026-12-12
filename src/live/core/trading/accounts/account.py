@@ -1,6 +1,6 @@
 #ATM Modules
 from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSED
-import ipc
+from common.comm import ipc
 import auxiliaries
 from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker
 import constants
