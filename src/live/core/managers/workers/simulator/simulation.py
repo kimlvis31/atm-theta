@@ -3,10 +3,10 @@ import ipc
 from common.market_analysis import analyzers
 from common.market_data import aggregators
 import auxiliaries
-import auxiliaries_trade
-import neural_networks
+from common.trade_core import auxiliaries_trade
+from common.neural_networks import neural_networks
 import constants
-import teffunctions
+from common.trade_strat import teffunctions
 from managers.workers.trade_manager.account import Account
 
 #Python Modules

@@ -1,7 +1,7 @@
 #ATM Modules
 import ipc
 import auxiliaries
-import teffunctions
+from common.trade_strat import teffunctions
 from common.market_analysis import analyzers
 from gui.go_simple.passiveGraphics_wrapperTypeB import passiveGraphics_wrapperTypeB
 from gui.go_simple.passiveGraphics_wrapperTypeC import passiveGraphics_wrapperTypeC

@@ -2,9 +2,9 @@
 from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSED
 import ipc
 import auxiliaries
-import auxiliaries_trade
+from common.trade_core import auxiliaries_trade
 import constants
-import teffunctions
+from common.trade_strat import teffunctions
 
 #Python Modules
 import time

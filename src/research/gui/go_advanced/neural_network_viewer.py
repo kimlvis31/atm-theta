@@ -13,7 +13,7 @@ from gui.go_simple.textInputBox_typeA import textInputBox_typeA
 import auxiliaries
 from common.market_analysis import analyzers
 import ipc
-import neural_networks
+from common.neural_networks import neural_networks
 
 #Python Modules
 import pyglet

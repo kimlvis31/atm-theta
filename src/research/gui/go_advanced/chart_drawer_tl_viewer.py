@@ -4,7 +4,7 @@ import auxiliaries
 from common.market_analysis import analyzers
 from common.market_data import aggregators
 import ipc
-import neural_networks
+from common.neural_networks import neural_networks
 import constants
 
 #Python Modules

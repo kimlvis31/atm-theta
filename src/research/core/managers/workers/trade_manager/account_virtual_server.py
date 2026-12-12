@@ -1,5 +1,5 @@
 #ATM Modules
-import auxiliaries_trade
+from common.trade_core import auxiliaries_trade
 import constants
 
 #Python Modules

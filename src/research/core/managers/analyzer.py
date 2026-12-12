@@ -2,7 +2,7 @@
 import ipc
 from common.market_analysis import analyzers
 import auxiliaries
-import neural_networks
+from common.neural_networks import neural_networks
 import constants
 from common.constants import KLINDEX_OPENTIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE
 from managers.workers.currency_analysis import currency_analysis
