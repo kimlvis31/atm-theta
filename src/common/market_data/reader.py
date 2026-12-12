@@ -89,9 +89,9 @@ def fetchMarketData(pgPool, marketData, symbol, target, fetchRange):
 
 def readDatabaseEndpoint(path_project):
     #[1]: A running database is sufficient; Research never needs a Live process.
-    commonPath = Path(path_project) / 'sys' / 'configs' / 'common' / 'prog.config'
+    commonPath = Path(path_project) / 'sys' / 'configs' / 'common' / 'system.config'
     endpoint   = program_config._readConfig(commonPath).get('marketDB')
     if not isinstance(endpoint, dict):
-        raise ValueError('marketDB endpoint is missing from common/prog.config; configure the existing database host and port or initialize Live once')
+        raise ValueError('marketDB endpoint is missing from common/system.config; configure the existing database host and port or initialize Live once')
     program_config._validateEndpoint(endpoint, 'marketDB')
     return endpoint.copy()

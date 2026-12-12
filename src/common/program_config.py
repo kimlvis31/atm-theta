@@ -155,33 +155,79 @@ def _configLock():
 
 
 #Program Configuration Initialization -------------------------------------------------------------------
+def _mergeConfig(original, overrides):
+    result = original.copy()
+    for name, value in overrides.items():
+        if isinstance(value, dict) and isinstance(result.get(name), dict):
+            result[name] = _mergeConfig(result[name], value)
+        else:
+            result[name] = value
+    return result
+
+
+def _systemConfigPaths(pathProject):
+    configPath = Path(pathProject) / 'sys' / 'configs'
+    commonPath = configPath / 'common' / 'system.config'
+    rolePaths  = {programID: configPath.joinpath(*programID.split('-'), 'system.config')
+                  for programID in _PROGRAM_PORTS}
+    return commonPath, rolePaths
+
+
 def loadProgramConfig(pathProject, programID):
     if programID not in _PROGRAM_PORTS:
         raise ValueError('Unknown program ID')
-    commonPath = Path(pathProject) / 'sys' / 'configs' / 'common' / 'prog.config'
+    commonPath, rolePaths = _systemConfigPaths(pathProject)
+    legacyPath = commonPath.with_name('prog.config')
     with _configLock():
-        #[1]: All entry points read and update only the original common file.
+        #[1]: Existing new settings take precedence over legacy values.
+        commonExists = commonPath.exists()
+        legacyExists = legacyPath.exists()
         common    = _readConfig(commonPath)
-        commonIPC = common.get('IPC', {})
+        legacy    = _readConfig(legacyPath) if legacyExists else {}
+        merged    = _mergeConfig(legacy, common)
+        roles     = {roleID: _readConfig(path) for roleID, path in rolePaths.items()}
+        roleExists = {roleID: path.exists() for roleID, path in rolePaths.items()}
+        liveConfig = roles['live-core'].copy()
+        count      = liveConfig.get('nAnalyzers', merged.get('nAnalyzers', 1))
+        liveConfig['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
+        updatedRoles = roles.copy()
+        updatedRoles['live-core'] = liveConfig
+        merged.pop('nAnalyzers', None)
+        commonIPC = merged.get('IPC', {})
         if not isinstance(commonIPC, dict):
             raise ValueError('Common IPC must be an object')
         authKey = commonIPC['authKey'] if 'authKey' in commonIPC else secrets.token_hex(32)
-        shared  = _normalizeSharedConfig(common, authKey)
+        shared  = _normalizeSharedConfig(merged, authKey)
+        shared.pop('nAnalyzers', None)
 
-        #[2]: Validate every shared endpoint before persisting defaults or a key.
-        if shared != common:
+        #[2]: Validate everything before writing; commit roles before removing legacy.
+        for roleID, path in rolePaths.items():
+            invalidCountType = roleID == 'live-core' and type(roles[roleID].get('nAnalyzers')) is not int
+            if not roleExists[roleID] or invalidCountType or updatedRoles[roleID] != roles[roleID]:
+                _writeConfig(path, updatedRoles[roleID])
+        if legacyExists or not commonExists or shared != common:
             _writeConfig(commonPath, shared)
-    return _selectProgramConfig(shared, programID)
+        if legacyExists:
+            legacyPath.unlink()
+        runtime = _mergeConfig(shared, updatedRoles[programID])
+        for name in ('IPC', 'marketDB'):
+            if name in shared:
+                runtime[name] = shared[name]
+            else:
+                runtime.pop(name, None)
+        runtime['nAnalyzers'] = liveConfig['nAnalyzers']
+    return _selectProgramConfig(runtime, programID)
 
 
 def saveAnalyzerCount(pathProject, nAnalyzers):
-    #[1]: Only update this value while holding the existing shared config lock.
+    #[1]: Only update Live Core's value while holding the shared config lock.
     if type(nAnalyzers) is not int or not 1 <= nAnalyzers <= 20:
         raise ValueError('nAnalyzers must be an integer between 1 and 20')
-    commonPath = Path(pathProject) / 'sys' / 'configs' / 'common' / 'prog.config'
+    _, rolePaths = _systemConfigPaths(pathProject)
+    livePath = rolePaths['live-core']
     with _configLock():
-        common = _readConfig(commonPath)
-        if type(common.get('nAnalyzers')) is int and common['nAnalyzers'] == nAnalyzers:
+        live = _readConfig(livePath)
+        if type(live.get('nAnalyzers')) is int and live['nAnalyzers'] == nAnalyzers:
             return
-        common['nAnalyzers'] = nAnalyzers
-        _writeConfig(commonPath, common)
+        live['nAnalyzers'] = nAnalyzers
+        _writeConfig(livePath, live)

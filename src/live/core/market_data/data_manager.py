@@ -233,8 +233,8 @@ class DataManager(BaseDataManager):
 
     #Manager Internal Functions -----------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __saveDatabaseEndpoint(self, portNumber):
-        #[1]: Keep the effective port in the existing common program file only.
-        configPath = Path(self.path_project) / 'sys' / 'configs' / 'common' / 'prog.config'
+        #[1]: Keep the effective port in the common system file only.
+        configPath = Path(self.path_project) / 'sys' / 'configs' / 'common' / 'system.config'
         with program_config._configLock():
             config = program_config._readConfig(configPath)
             endpoint = {'host': 'localhost', 'port': portNumber}

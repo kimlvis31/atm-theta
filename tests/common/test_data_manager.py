@@ -73,11 +73,12 @@ class MarketReaderTests(unittest.TestCase):
 
     def testReadEndpointDoesNotInitializeOrRewriteProgramConfig(self):
         saved = {'IPC': {'authKey': 'existing key'}, 'marketDB': {'host': 'localhost', 'port': 14567}}
-        with mock.patch.object(reader.program_config, '_readConfig', return_value = saved), \
+        with mock.patch.object(reader.program_config, '_readConfig', return_value = saved) as read, \
              mock.patch.object(reader.program_config, '_writeConfig') as write:
             endpoint = reader.readDatabaseEndpoint('memory-project')
         self.assertEqual(endpoint, saved['marketDB'])
         self.assertIsNot(endpoint, saved['marketDB'])
+        read.assert_called_once_with(Path('memory-project') / 'sys' / 'configs' / 'common' / 'system.config')
         write.assert_not_called()
 
     def testMissingEndpointFailsExplicitly(self):
@@ -129,7 +130,7 @@ class DataManagerLifecycleTests(unittest.TestCase):
         lock.assert_called_once()
         expected = dict(original, marketDB = {'host': 'localhost', 'port': 14567})
         self.assertEqual(write.call_args.args[1], expected)
-        self.assertEqual(write.call_args.args[0], Path('memory-project') / 'sys' / 'configs' / 'common' / 'prog.config')
+        self.assertEqual(write.call_args.args[0], Path('memory-project') / 'sys' / 'configs' / 'common' / 'system.config')
         self.assertTrue(issubclass(module.DataManager, BaseDataManager))
 
 

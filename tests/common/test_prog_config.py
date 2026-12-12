@@ -12,12 +12,16 @@ class ProgramConfigTests(unittest.TestCase):
     def setUp(self):
         #All configuration contents stay in memory; no project or temp files.
         self.project = Path('in-memory-project')
-        self.commonPath = self.project / 'sys' / 'configs' / 'common' / 'prog.config'
+        self.commonPath = self.project / 'sys' / 'configs' / 'common' / 'system.config'
+        self.legacyPath = self.commonPath.with_name('prog.config')
         self.programs = ('live-core', 'live-gui', 'research-core', 'research-gui')
+        self.rolePaths = {programID: self.project.joinpath('sys', 'configs', *programID.split('-'), 'system.config')
+                          for programID in self.programs}
         self.defaultPorts = dict(zip(self.programs, (48100, 48101, 48102, 48103)))
         self.files = {}
         self.readPaths = []
         self.writePaths = []
+        self.removedPaths = []
         def openConfig(path, mode = 'r', encoding = None):
             self.assertEqual(mode, 'r')
             self.readPaths.append(path)
@@ -27,13 +31,20 @@ class ProgramConfigTests(unittest.TestCase):
         def writeConfig(path, config):
             self.writePaths.append(path)
             self.files[path] = json.dumps(config)
+        def unlinkConfig(path, missing_ok = False):
+            self.removedPaths.append(path)
+            if path not in self.files and not missing_ok:
+                raise FileNotFoundError(path)
+            self.files.pop(path, None)
         stack = ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(Path, 'open', openConfig))
+        stack.enter_context(mock.patch.object(Path, 'exists', lambda path: path in self.files))
+        stack.enter_context(mock.patch.object(Path, 'unlink', unlinkConfig))
         stack.enter_context(mock.patch.object(program_config, '_writeConfig', writeConfig))
         stack.enter_context(mock.patch.object(program_config, '_configLock', nullcontext))
 
-    def testFourProgramsUseOnlyOneSharedConfigAndGeneratedKey(self):
+    def testFourProgramsShareKeyAndCreateIndependentSystemFiles(self):
         results = {programID: program_config.loadProgramConfig(self.project, programID)
                    for programID in self.programs}
         saved = json.loads(self.files[self.commonPath])
@@ -42,9 +53,13 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertGreaterEqual(len(sharedIPC['authKey'].encode('utf-8')), 32)
         self.assertEqual(sharedIPC['prdResyncInterval_s'], 5.0)
         self.assertNotIn('enabled', sharedIPC)
-        self.assertEqual(self.writePaths, [self.commonPath])
-        self.assertEqual(set(self.readPaths), {self.commonPath})
-        self.assertEqual(set(self.files), {self.commonPath})
+        self.assertEqual(self.writePaths, list(self.rolePaths.values()) + [self.commonPath])
+        self.assertEqual(set(self.readPaths), {self.commonPath, *self.rolePaths.values()})
+        self.assertEqual(set(self.files), {self.commonPath, *self.rolePaths.values()})
+        self.assertNotIn('nAnalyzers', saved)
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 1})
+        for programID in self.programs[1:]:
+            self.assertEqual(json.loads(self.files[self.rolePaths[programID]]), {})
         for programID, result in results.items():
             config = result['IPC']
             self.assertNotIn('enabled', config)
@@ -53,6 +68,8 @@ class ProgramConfigTests(unittest.TestCase):
             self.assertEqual(config['port'], self.defaultPorts[programID])
             self.assertEqual(config['authKey'], sharedIPC['authKey'])
             self.assertEqual(result['SACInterval_s'], 0.2)
+            self.assertEqual(result['nAnalyzers'], 1)
+            self.assertEqual(result['nSimulators'], 1)
             self.assertEqual(config['peers'],
                              {peerID: {'host': '127.0.0.1', 'port': port}
                               for peerID, port in self.defaultPorts.items() if peerID != programID})
@@ -67,7 +84,7 @@ class ProgramConfigTests(unittest.TestCase):
         original = {'SACMaxAttempts': 7, 'SACInterval_s': -1, 'nAnalyzers': 4,
                     'nSimulators': 'bad', 'custom': [1, 2],
                     'IPC': {'extra': {'keep': [1, {'future': True}]}}}
-        self.files[self.commonPath] = json.dumps(original)
+        self.files[self.legacyPath] = json.dumps(original)
         result = program_config.loadProgramConfig(self.project, 'live-gui')
         self.assertEqual(result['SACMaxAttempts'], 7)
         self.assertEqual(result['SACInterval_s'], 0.1)
@@ -78,7 +95,10 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(saved['custom'], original['custom'])
         self.assertEqual(saved['IPC']['extra'], original['IPC']['extra'])
         self.assertEqual(result['IPC']['extra'], original['IPC']['extra'])
-        self.assertEqual(set(self.readPaths + self.writePaths), {self.commonPath})
+        self.assertNotIn('nAnalyzers', saved)
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 4})
+        self.assertNotIn(self.legacyPath, self.files)
+        self.assertEqual(self.removedPaths, [self.legacyPath])
 
     def testLegacyEnabledFalseIsRemovedFromSavedAndRuntimeConfiguration(self):
         self.files[self.commonPath] = json.dumps({'IPC': {'enabled': False, 'authKey': 'a' * 32}})
@@ -86,6 +106,87 @@ class ProgramConfigTests(unittest.TestCase):
         saved = json.loads(self.files[self.commonPath])
         self.assertNotIn('enabled', result['IPC'])
         self.assertNotIn('enabled', saved['IPC'])
+
+    def testMigrationPreservesNewRoleSettingsAndExistingSharedKey(self):
+        legacy = {'nAnalyzers': 4, 'custom': {'legacy': True, 'priority': 'old'},
+                  'IPC': {'authKey': 'a' * 32, 'extra': {'legacy': True}}}
+        common = {'custom': {'priority': 'new'}, 'IPC': {'authKey': 'b' * 32}}
+        live = {'nAnalyzers': 9, 'futureSetting': {'keep': [1, 2]}}
+        gui = {'futureSetting': {'keep': True}}
+        self.files[self.legacyPath] = json.dumps(legacy)
+        self.files[self.commonPath] = json.dumps(common)
+        self.files[self.rolePaths['live-core']] = json.dumps(live)
+        self.files[self.rolePaths['live-gui']] = json.dumps(gui)
+        with mock.patch.object(program_config.secrets, 'token_hex') as generate:
+            result = program_config.loadProgramConfig(self.project, 'live-gui')
+        generate.assert_not_called()
+        self.assertEqual(result['nAnalyzers'], 9)
+        self.assertEqual(result['IPC']['authKey'], 'b' * 32)
+        self.assertEqual(result['IPC']['extra'], {'legacy': True})
+        self.assertEqual(result['custom'], {'legacy': True, 'priority': 'new'})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), live)
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-gui']]), gui)
+        self.assertNotIn(self.rolePaths['live-core'], self.writePaths)
+        self.assertNotIn(self.rolePaths['live-gui'], self.writePaths)
+        self.assertEqual(self.writePaths[-1], self.commonPath)
+        self.assertNotIn(self.legacyPath, self.files)
+
+    def testRoleEndpointsRemainOnDiskButCannotOverrideSharedEndpoints(self):
+        self.files[self.commonPath] = json.dumps({'IPC': {'authKey': 'a' * 32},
+                                                 'marketDB': {'host': 'localhost', 'port': 14567}})
+        role = {'IPC': {'host': '0.0.0.0', 'authKey': 'invalid'},
+                'marketDB': {'host': 'outside', 'port': 80}, 'custom': True}
+        rolePath = self.rolePaths['research-core']
+        self.files[rolePath] = json.dumps(role)
+        result = program_config.loadProgramConfig(self.project, 'research-core')
+        self.assertEqual(result['IPC']['host'], '127.0.0.1')
+        self.assertEqual(result['IPC']['authKey'], 'a' * 32)
+        self.assertEqual(result['marketDB'], {'host': 'localhost', 'port': 14567})
+        self.assertTrue(result['custom'])
+        self.assertEqual(json.loads(self.files[rolePath]), role)
+        self.assertNotIn(rolePath, self.writePaths)
+
+    def testFailedCommonCommitKeepsLegacyAndRetryPreservesMigratedCount(self):
+        legacy = {'nAnalyzers': 7, 'IPC': {'authKey': 'a' * 32}, 'custom': [1, 2]}
+        original = json.dumps(legacy)
+        self.files[self.legacyPath] = original
+        write = program_config._writeConfig
+        def failCommon(path, config):
+            if path == self.commonPath:
+                raise OSError('commit failed')
+            write(path, config)
+        with mock.patch.object(program_config, '_writeConfig', failCommon):
+            with self.assertRaisesRegex(OSError, 'commit failed'):
+                program_config.loadProgramConfig(self.project, 'live-core')
+        self.assertEqual(self.files[self.legacyPath], original)
+        self.assertNotIn(self.commonPath, self.files)
+        self.assertEqual(self.removedPaths, [])
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 7})
+        result = program_config.loadProgramConfig(self.project, 'live-core')
+        self.assertEqual(result['nAnalyzers'], 7)
+        self.assertEqual(result['IPC']['authKey'], 'a' * 32)
+        self.assertEqual(result['custom'], [1, 2])
+        self.assertNotIn(self.legacyPath, self.files)
+        self.writePaths.clear()
+        program_config.loadProgramConfig(self.project, 'live-core')
+        self.assertEqual(self.writePaths, [])
+
+    def testLoadedAnalyzerCountClampsAndPersistsIntegerInLiveCoreOnly(self):
+        livePath = self.rolePaths['live-core']
+        for count, expected in ((99, 20), (-4, 1), (True, 1), (1.0, 1), ('4', 1)):
+            with self.subTest(count = count):
+                self.files[livePath] = json.dumps({'nAnalyzers': count, 'keep': True})
+                for programID in self.programs:
+                    result = program_config.loadProgramConfig(self.project, programID)
+                    self.assertIs(type(result['nAnalyzers']), int)
+                    self.assertEqual(result['nAnalyzers'], expected)
+                    self.assertIn('nSimulators', result)
+                saved = json.loads(self.files[livePath])
+                self.assertIs(type(saved['nAnalyzers']), int)
+                self.assertEqual(saved, {'nAnalyzers': expected, 'keep': True})
+                self.assertNotIn('nAnalyzers', json.loads(self.files[self.commonPath]))
+                for programID in self.programs[1:]:
+                    self.assertNotIn('nAnalyzers', json.loads(self.files[self.rolePaths[programID]]))
 
     def testSharedSocketOverridesAndKeyRotationApplyToEveryProgram(self):
         sharedIPC = {'host': 'localhost', 'ports': self.defaultPorts,
@@ -121,7 +222,7 @@ class ProgramConfigTests(unittest.TestCase):
             else:
                 self.assertEqual(config['peers']['research-gui'], {'host': '127.0.0.1', 'port': 50333})
         self.assertEqual(self.writePaths, [])
-        self.assertEqual(set(self.readPaths), {self.commonPath})
+        self.assertEqual(set(self.readPaths), {self.commonPath, *self.rolePaths.values()})
 
     def testInvalidSharedSocketValuesFailWithoutWriting(self):
         invalid = (
@@ -169,7 +270,6 @@ class ProgramConfigTests(unittest.TestCase):
                     program_config.loadProgramConfig(self.project, 'live-core')
                 self.assertEqual(self.writePaths, [])
                 self.assertEqual(self.files, {self.commonPath: original})
-                self.assertEqual(set(self.readPaths), {self.commonPath})
 
 
     def testLiveCoreAnalyzerCountIsClampedWithoutResearchCap(self):
@@ -183,15 +283,16 @@ class ProgramConfigTests(unittest.TestCase):
 
     def testSaveAnalyzerCountChangesOnlyOneFieldAndIsIdempotent(self):
         original = {'nAnalyzers': 4, 'other': {'untouched': [1, 2]}, 'IPC': {'authKey': 'a' * 32}}
-        self.files[self.commonPath] = json.dumps(original)
+        livePath = self.rolePaths['live-core']
+        self.files[livePath] = json.dumps(original)
         program_config.saveAnalyzerCount(self.project, 20)
         expected = dict(original, nAnalyzers = 20)
-        self.assertEqual(json.loads(self.files[self.commonPath]), expected)
-        self.assertEqual(self.writePaths, [self.commonPath])
+        self.assertEqual(json.loads(self.files[livePath]), expected)
+        self.assertEqual(self.writePaths, [livePath])
         program_config.saveAnalyzerCount(self.project, 20)
-        self.assertEqual(self.writePaths, [self.commonPath])
-        self.assertEqual(set(self.readPaths), {self.commonPath})
+        self.assertEqual(self.writePaths, [livePath])
+        self.assertEqual(set(self.readPaths), {livePath})
         for count in (True, 0, 21, '2', 2.0):
             with self.assertRaises(ValueError):
                 program_config.saveAnalyzerCount(self.project, count)
-        self.assertEqual(json.loads(self.files[self.commonPath]), expected)
+        self.assertEqual(json.loads(self.files[livePath]), expected)
