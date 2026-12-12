@@ -50,6 +50,83 @@ def exact_ranges(ticks):
 
 
 class LiveCollectionSnapshot(unittest.TestCase):
+    def test_optional_history_audit(self):
+        """Explicit bounded-chunk aggregate audit; no historical rows returned."""
+        if not (os.environ.get('ATM_HISTORY_AUDIT_UNTIL') and os.environ.get('ATM_COLLECTION_PORT')):
+            return
+        try:
+            end = int(os.environ['ATM_HISTORY_AUDIT_UNTIL'])
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+        except ValueError:
+            raise self.failureException('HISTORY_AUDIT_UNTIL/PORT는 정수여야 합니다.') from None
+        self.assertTrue(0 < end <= time.time() and end % INTERVAL == 0,
+                        'HISTORY_AUDIT_UNTIL은 미래가 아닌 양수 UTC 분경계(배타적)여야 합니다.')
+        self.assertTrue(1 <= port <= 65535, '잘못된 로컬 DB 포트')
+        path = Path(__file__).resolve().parents[2] / 'sys/configs/live/core/dmConfig.config'
+        try:
+            config = json.loads(path.read_text(encoding='utf-8'))
+            import psycopg2
+            conn = psycopg2.connect(host='127.0.0.1', port=port,
+                                    dbname=config['pg_dbName'], user=config['pg_user'],
+                                    password=config['pg_password'], connect_timeout=5,
+                                    options='-c default_transaction_read_only=on -c statement_timeout=10000')
+        except Exception as exc:
+            raise self.failureException(f'과거감사 로컬 DB 설정/연결 실패 ({type(exc).__name__}); '
+                                        '상세정보 생략') from None
+        print(f'\nBTCUSDT 과거 집계 감사: 고정 배타적 종료={utc(end)}, 14일 청크, SELECT당 10초 제한')
+        try:
+            # Each SELECT has a fresh snapshot: avoid retaining a long-running
+            # historical snapshot while the live collector continues writing.
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute('SELECT kline_firstopents, depth_firstopents, '
+                            'aggtrade_firstopents, metric_firstopents '
+                            'FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                firsts = cur.fetchone()
+                if firsts is None:
+                    raise self.failureException('BTCUSDT descriptor가 없어 과거 시작점을 확인할 수 없습니다.')
+                for (table, source), start in zip(TABLES.items(), firsts):
+                    if start is None or start < 0 or start >= end:
+                        print(f'{table}: descriptor 시작={start}, 유효한 과거 범위 없음; 집계 불가')
+                        continue
+                    null = '(' + ' OR '.join(f't.{column} IS NULL' for column in CONTENT_COLUMNS[table]) + ')'
+                    expressions = ['count(*)']
+                    expressions += [f'count(*) FILTER (WHERE t.{source}={value})' for value in range(5)]
+                    expressions += [f'count(*) FILTER (WHERE {null})']
+                    expressions += [f'count(*) FILTER (WHERE {null} AND t.{source}={value})'
+                                    for value in range(5)]
+                    expressions += ['coalesce(sum(pg_column_size(t)),0)']
+                    totals = [0] * len(expressions)
+                    chunks = 0
+                    for lower in range(start, end, 14 * 86400):
+                        upper = min(lower + 14 * 86400, end)
+                        cur.execute(f'SELECT {", ".join(expressions)} FROM {table} AS t '
+                                    'WHERE t.symbol=%s AND t.time >= %s AND t.time < %s',
+                                    ('BTCUSDT', datetime.fromtimestamp(lower, timezone.utc),
+                                     datetime.fromtimestamp(upper, timezone.utc)))
+                        totals = [a + int(b) for a, b in zip(totals, cur.fetchone())]
+                        chunks += 1
+                    expected = (end - start + INTERVAL - 1) // INTERVAL
+                    print(f'{table}: 시작={utc(start)} 종료={utc(end)} 청크={chunks} '
+                          f'기대분수={expected} 실제행={totals[0]} 차이(실제-기대)={totals[0] - expected} '
+                          f'source0..4={dict(enumerate(totals[1:6]))} '
+                          f'기타source={totals[0] - sum(totals[1:6])} '
+                          f'수치NULL행={totals[6]} source별NULL0..4={dict(enumerate(totals[7:12]))} '
+                          f'기타sourceNULL={totals[6] - sum(totals[7:12])} '
+                          f'전체행pg_column_size합_bytes={totals[12]} '
+                          f'시작분경계={start % INTERVAL == 0}')
+        except self.failureException:
+            raise
+        except Exception as exc:
+            raise self.failureException(f'과거감사 집계 실패 ({type(exc).__name__}); '
+                                        '추가 조회 중단, 상세정보 생략') from None
+        finally:
+            conn.close()
+        print('한계: 기대분수는 descriptor 시작부터 매 60초를 가정한 산술값입니다. '
+              '행수 일치만으로 개별 분 연속성·값 정확성을 증명하지 않으며 차이/NULL은 진단으로 표시합니다.')
+        print('각 청크는 별도 읽기 시점이므로 동시 과거 채움/수정 시 전체가 단일 스냅샷은 아닙니다. '
+              '크기는 pg_column_size(전체행) 합계이며 압축·인덱스·TOAST를 포함한 실제 디스크 사용량이 아닙니다.')
+
     def test_public_metric_poll_compare(self):
         """Two public requests only on explicit opt-in; no collector/client setup."""
         if os.environ.get('ATM_COLLECTION_POLL_COMPARE') != '1':

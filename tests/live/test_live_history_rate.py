@@ -208,8 +208,11 @@ class LiveHistoryRate(unittest.TestCase):
             def database_snapshot(elapsed):
                 nonlocal baseline
                 with conn.cursor() as cur:
-                    cur.execute('SELECT pg_database_size(current_database())')
-                    size = cur.fetchone()[0]
+                    if os.environ.get('ATM_SKIP_DB_SIZE') == '1':
+                        size = None
+                    else:
+                        cur.execute('SELECT pg_database_size(current_database())')
+                        size = cur.fetchone()[0]
                     cur.execute(f'SELECT {columns} FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
                     row = cur.fetchone()
                 self.assertIsNotNone(row, 'BTCUSDT descriptor 없음')
@@ -230,8 +233,11 @@ class LiveHistoryRate(unittest.TestCase):
                           f'역사dummy={dummy_history:.1f}분 잔여={remaining}', flush=True)
                 if baseline is None:
                     baseline = (size, values)
-                print(f'DB t={elapsed:.1f}s 전체={size / 1e6:.3f}MB '
-                      f'증가={(size - baseline[0]) / 1e6:+.3f}MB', flush=True)
+                if size is None:
+                    print(f'DB t={elapsed:.1f}s (크기 미측정)', flush=True)
+                else:
+                    print(f'DB t={elapsed:.1f}s 전체={size / 1e6:.3f}MB '
+                          f'증가={(size - baseline[0]) / 1e6:+.3f}MB', flush=True)
 
             def counters():
                 self.assertEqual(process.create_time(), identity, 'PID 재사용 감지')
