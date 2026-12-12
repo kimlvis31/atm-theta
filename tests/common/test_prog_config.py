@@ -41,12 +41,13 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(sharedIPC['ports'], self.defaultPorts)
         self.assertGreaterEqual(len(sharedIPC['authKey'].encode('utf-8')), 32)
         self.assertEqual(sharedIPC['prdResyncInterval_s'], 5.0)
+        self.assertNotIn('enabled', sharedIPC)
         self.assertEqual(self.writePaths, [self.commonPath])
         self.assertEqual(set(self.readPaths), {self.commonPath})
         self.assertEqual(set(self.files), {self.commonPath})
         for programID, result in results.items():
             config = result['IPC']
-            self.assertTrue(config['enabled'])
+            self.assertNotIn('enabled', config)
             self.assertEqual(config['programID'], programID)
             self.assertEqual(config['host'], '127.0.0.1')
             self.assertEqual(config['port'], self.defaultPorts[programID])
@@ -79,14 +80,22 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(result['IPC']['extra'], original['IPC']['extra'])
         self.assertEqual(set(self.readPaths + self.writePaths), {self.commonPath})
 
+    def testLegacyEnabledFalseIsRemovedFromSavedAndRuntimeConfiguration(self):
+        self.files[self.commonPath] = json.dumps({'IPC': {'enabled': False, 'authKey': 'a' * 32}})
+        result = program_config.loadProgramConfig(self.project, 'live-gui')
+        saved = json.loads(self.files[self.commonPath])
+        self.assertNotIn('enabled', result['IPC'])
+        self.assertNotIn('enabled', saved['IPC'])
+
     def testSharedSocketOverridesAndKeyRotationApplyToEveryProgram(self):
-        sharedIPC = {'enabled': False, 'host': 'localhost', 'ports': self.defaultPorts,
+        sharedIPC = {'host': 'localhost', 'ports': self.defaultPorts,
                      'authKey': 'a' * 32, 'requestTimeout_s': 7,
                      'prdResyncInterval_s': 0.5, 'custom': {'nested': [True]}}
         self.files[self.commonPath] = json.dumps({'other': 'keep', 'IPC': sharedIPC})
         for programID in self.programs:
             result = program_config.loadProgramConfig(self.project, programID)
-            for field in ('enabled', 'host', 'authKey', 'requestTimeout_s', 'prdResyncInterval_s', 'custom'):
+            self.assertNotIn('enabled', result['IPC'])
+            for field in ('host', 'authKey', 'requestTimeout_s', 'prdResyncInterval_s', 'custom'):
                 self.assertEqual(result['IPC'][field], sharedIPC[field])
             self.assertEqual(result['other'], 'keep')
             for peer in result['IPC']['peers'].values():
@@ -116,7 +125,7 @@ class ProgramConfigTests(unittest.TestCase):
 
     def testInvalidSharedSocketValuesFailWithoutWriting(self):
         invalid = (
-            {'enabled': 1}, {'host': '0.0.0.0'}, {'authKey': 'short-key'},
+            {'host': '0.0.0.0'}, {'authKey': 'short-key'},
             {'connectTimeout_s': 0}, {'requestTimeout_s': float('nan')},
             {'reconnectInterval_s': -0.5}, {'prdResyncInterval_s': 0},
             {'prdResyncInterval_s': float('nan')}, {'maxMessageBytes': 0},

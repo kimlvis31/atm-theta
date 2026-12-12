@@ -23,7 +23,7 @@ def makeConfigs():
             ports[programID] = reservation.getsockname()[1]
     key = secrets.token_hex(32)
     return {
-        name: dict(enabled=True, programID=name, host='127.0.0.1', port=port,
+        name: dict(programID=name, host='127.0.0.1', port=port,
                    peers={peer: dict(host='127.0.0.1', port=peerPort)
                           for peer, peerPort in ports.items() if peer != name},
                    authKey=key, connectTimeout_s=0.5, requestTimeout_s=3.0,

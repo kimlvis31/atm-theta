@@ -54,8 +54,7 @@ def _normalizeSharedConfig(config, commonAuthKey):
     commonIPC = config.get('IPC', {})
     if not isinstance(commonIPC, dict):
         raise ValueError('IPC must be an object')
-    socketConfig = {'enabled':             True,
-                    'host':                '127.0.0.1',
+    socketConfig = {'host':                '127.0.0.1',
                     'ports':               _PROGRAM_PORTS.copy(),
                     'authKey':             commonAuthKey,
                     'connectTimeout_s':    2.0,
@@ -64,8 +63,7 @@ def _normalizeSharedConfig(config, commonAuthKey):
                     'prdResyncInterval_s': 5.0,
                     'maxMessageBytes':     16 * 1024 * 1024}
     socketConfig.update(commonIPC)
-    if type(socketConfig['enabled']) is not bool:
-        raise ValueError('IPC.enabled must be a boolean')
+    socketConfig.pop('enabled', None)
     ports = socketConfig['ports']
     if not isinstance(ports, dict) or set(ports) != set(_PROGRAM_PORTS):
         raise ValueError('IPC.ports must contain exactly the four program IDs')

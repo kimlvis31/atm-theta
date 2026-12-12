@@ -38,7 +38,7 @@ class IPCAssistant:
         self.__settings  = None
         self.__bridge    = None
         self.__remoteReady = False
-        if socketConfig is not None and socketConfig.get('enabled', False):
+        if socketConfig is not None:
             from common.ipc_socket import SocketSettings
             self.__settings = SocketSettings(programID, socketConfig)
             self.programID = self.__settings.programID
