@@ -3,7 +3,7 @@ import torch.random
 import ipc
 import auxiliaries
 import neural_networks
-import analyzers
+from common.market_analysis import analyzers
 import constants
 
 #Python Modules

@@ -11,7 +11,7 @@ from gui.go_simple.subPageBox_typeA import subPageBox_typeA
 from gui.go_simple.textBox_typeA import textBox_typeA
 from gui.go_simple.textInputBox_typeA import textInputBox_typeA
 import auxiliaries
-import analyzers
+from common.market_analysis import analyzers
 import ipc
 import neural_networks
 

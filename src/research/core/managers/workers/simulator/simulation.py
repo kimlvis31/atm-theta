@@ -1,6 +1,7 @@
 #ATM Modules
 import ipc
-import analyzers
+from common.market_analysis import analyzers
+from common.market_data import aggregators
 import auxiliaries
 import auxiliaries_trade
 import neural_networks
@@ -148,10 +149,10 @@ class Simulation:
         self.__data_fetchRIDs      = dict()
         self.__data_fetchGroups    = dict()
         self.__data_lastPrepared   = None
-        self.__aggregators         = {'kline':    analyzers.aggregator_kline,
-                                      'depth':    analyzers.aggregator_depth,
-                                      'aggTrade': analyzers.aggregator_aggTrade,
-                                      'metric':   analyzers.aggregator_metric}
+        self.__aggregators         = {'kline':    aggregators.aggregator_kline,
+                                      'depth':    aggregators.aggregator_depth,
+                                      'aggTrade': aggregators.aggregator_aggTrade,
+                                      'metric':   aggregators.aggregator_metric}
         self.__lastClosedAggregations            = dict()
         self.__lastClosedAggregations_timestamps = dict()
 

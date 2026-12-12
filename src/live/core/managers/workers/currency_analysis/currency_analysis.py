@@ -1,6 +1,7 @@
 #ATM Modules
 import ipc
-import analyzers
+from common.market_analysis import analyzers
+from common.market_data import aggregators
 import auxiliaries
 import neural_networks
 import constants
@@ -136,10 +137,10 @@ class CurrencyAnalysis:
                                      for target in ('kline', 'depth', 'aggTrade', 'metric')}
         self.__availabilityChecks = {target: [] for target in ('kline', 'depth', 'aggTrade', 'metric')}
         self.__fetchRequests      = dict()
-        self.__aggregators        = {'kline':    analyzers.aggregator_kline,
-                                     'depth':    analyzers.aggregator_depth,
-                                     'aggTrade': analyzers.aggregator_aggTrade,
-                                     'metric':   analyzers.aggregator_metric}
+        self.__aggregators        = {'kline':    aggregators.aggregator_kline,
+                                     'depth':    aggregators.aggregator_depth,
+                                     'aggTrade': aggregators.aggregator_aggTrade,
+                                     'metric':   aggregators.aggregator_metric}
         self.__lastAggregated     = {target: None for target in ('kline', 'depth', 'aggTrade', 'metric')}
         self.__lastClosedAggregations            = dict() #{intervalID: {target: dict()  for target in ('kline', 'depth', 'aggTrade', 'metric')}}
         self.__lastClosedAggregations_timestamps = dict() #{intervalID: {target: deque() for target in ('kline', 'depth', 'aggTrade', 'metric')}}

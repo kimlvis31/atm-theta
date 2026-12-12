@@ -5,7 +5,8 @@ import sys
 path_SRC     = os.path.dirname(os.path.realpath(__file__))
 path_PROJECT = os.path.abspath(os.path.join(path_SRC, '..', '..', '..'))
 path_DRIVE   = path_PROJECT.split("\\")[0]
-for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys')):
+for module_dir in (path_SRC, path_PROJECT, os.path.join(path_PROJECT, 'sys'),
+                   os.path.join(path_PROJECT, 'src'), os.path.join(path_PROJECT, 'src', 'common')):
     if module_dir not in sys.path:
         sys.path.insert(1, module_dir)
 

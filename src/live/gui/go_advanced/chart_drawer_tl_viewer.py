@@ -1,7 +1,8 @@
 #ATM Modules
 from .chart_drawer import chartDrawer
 import auxiliaries
-import analyzers
+from common.market_analysis import analyzers
+from common.market_data import aggregators
 import ipc
 import neural_networks
 import constants
@@ -71,10 +72,10 @@ class chartDrawer_tlViewer(chartDrawer):
     def __initializeDataControl(self):
         self.__tradeLogFetchRID       = None
         self.__fetchRequests          = dict()
-        self.__aggregators            = {'kline':    analyzers.aggregator_kline,
-                                         'depth':    analyzers.aggregator_depth,
-                                         'aggTrade': analyzers.aggregator_aggTrade,
-                                         'metric':   analyzers.aggregator_metric}
+        self.__aggregators            = {'kline':    aggregators.aggregator_kline,
+                                         'depth':    aggregators.aggregator_depth,
+                                         'aggTrade': aggregators.aggregator_aggTrade,
+                                         'metric':   aggregators.aggregator_metric}
         self.__lastClosedAggregations = {self.intervalID: {target: dict() for target in ('kline', 'depth', 'aggTrade', 'metric')}}
 
     def __initializeAnalysisControl(self):

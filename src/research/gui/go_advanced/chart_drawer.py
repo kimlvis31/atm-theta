@@ -16,7 +16,7 @@ from gui.go_simple.switch_typeC import switch_typeC
 from gui.go_simple.textBox_typeA import textBox_typeA
 from gui.go_simple.textInputBox_typeA import textInputBox_typeA
 import auxiliaries
-import analyzers
+from common.market_analysis import analyzers
 import constants
 import ipc
 

@@ -1,7 +1,7 @@
 #ATM Modules
 import ipc
 import auxiliaries
-import analyzers
+from common.market_analysis import analyzers
 from gui.go_simple.passiveGraphics_wrapperTypeC import passiveGraphics_wrapperTypeC
 from gui.go_simple.textBox_typeA import textBox_typeA
 from gui.go_simple.imageBox_typeA import imageBox_typeA

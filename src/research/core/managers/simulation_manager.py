@@ -1,6 +1,6 @@
 #ATM Modules
 import ipc
-import analyzers
+from common.market_analysis import analyzers
 import auxiliaries
 
 #Python Modules

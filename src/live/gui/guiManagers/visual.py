@@ -1,7 +1,7 @@
 from gui.textpack import text_pack
 import os
 import pyglet
-import analyzers
+from common.market_analysis import analyzers
 
 _SYSTEMFONT = {'ENG': 'Cascadia Mono', 'KOR': '맑은 고딕'}
 

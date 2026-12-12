@@ -2,7 +2,7 @@
 from .chart_drawer import chartDrawer
 import auxiliaries
 import ipc
-import analyzers
+from common.market_analysis import analyzers
 
 #Python Modules
 import time

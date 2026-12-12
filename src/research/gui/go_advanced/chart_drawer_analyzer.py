@@ -4,7 +4,8 @@ from .chart_drawer import (chartDrawer,
                            _MITYPES,
                            _SITYPES)
 import auxiliaries
-import analyzers
+from common.market_analysis import analyzers
+from common.market_data import aggregators
 import ipc
 import neural_networks
 import constants
@@ -171,10 +172,10 @@ class chartDrawer_analyzer(chartDrawer):
         self.__fetchedLeftBound   = {target: None for target in ('kline', 'depth', 'aggTrade', 'metric')}
 
         #[3]: Aggregation Control
-        self.__aggregators            = {'kline':    analyzers.aggregator_kline,
-                                         'depth':    analyzers.aggregator_depth,
-                                         'aggTrade': analyzers.aggregator_aggTrade,
-                                         'metric':   analyzers.aggregator_metric}
+        self.__aggregators            = {'kline':    aggregators.aggregator_kline,
+                                         'depth':    aggregators.aggregator_depth,
+                                         'aggTrade': aggregators.aggregator_aggTrade,
+                                         'metric':   aggregators.aggregator_metric}
         self.__aggregatedRanges       = {self.intervalID: {target: deque() for target in ('kline', 'depth', 'aggTrade', 'metric')}}
         self.__lastClosedAggregations = {self.intervalID: {target: dict()  for target in ('kline', 'depth', 'aggTrade', 'metric')}}
         self.__firstAggregation       = True
