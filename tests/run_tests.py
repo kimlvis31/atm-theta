@@ -16,6 +16,8 @@ TEST_MODULES = {
     'test_research_core_split': Path('research/test_research_core_split.py'),
 }
 
+OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py')}
+
 
 def main():
     testDir = Path(__file__).resolve().parent
@@ -26,10 +28,10 @@ def main():
                     str(projectDir / 'src' / 'common'), str(projectDir / 'sys'),
                     *(str(path) for path in testPaths)]
 
-    modules = tuple(TEST_MODULES)
+    modules = tuple(TEST_MODULES) + tuple(OPTIONAL_TEST_MODULES)
     parser = argparse.ArgumentParser(description='Run selected ATM test modules.')
     parser.add_argument('modules', nargs='*', metavar='MODULE', help=', '.join(modules))
-    selected = parser.parse_args().modules or modules
+    selected = parser.parse_args().modules or tuple(TEST_MODULES)
     for name in selected:
         if name not in modules:
             parser.error(f'Unknown test module: {name}')
