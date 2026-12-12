@@ -1,7 +1,8 @@
 """Opt-in observation of an already running collector; no collector startup.
 
 ATM_COLLECTION_PORT, ATM_BINANCE_PID and ATM_RATE_SECONDS are all required.
-Only localhost read-only SQL and Windows counter queries are performed.
+Uses localhost read-only SQL and Windows counters; explicit gap diagnostics
+may also make bounded public requests without authentication or retries.
 """
 import json
 import os
@@ -31,6 +32,302 @@ def covered_seconds(ranges, lower, upper):
 
 
 class LiveHistoryRate(unittest.TestCase):
+    def test_gap_archive_diagnostic(self):
+        """Bounded sample diagnosis; explicitly opt in to one public target."""
+        if os.environ.get('ATM_DIAG_GAPS') != '1':
+            self.skipTest('명시 실행 필요: ATM_DIAG_GAPS=1')
+        target = os.environ.get('ATM_DIAG_TARGET')
+        self.assertIn(target, TARGETS + ('local', 'depthdays'),
+                      'ATM_DIAG_TARGET=kline/depth/metric/aggtrade/local/depthdays 필수')
+        try:
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+        except (KeyError, ValueError):
+            self.fail('ATM_COLLECTION_PORT 정수 필수')
+        self.assertTrue(1 <= port <= 65535)
+        import csv
+        import hashlib
+        import io
+        import zipfile
+        import psycopg2
+        import requests
+
+        def utc(tick):
+            return datetime.fromtimestamp(tick, timezone.utc).isoformat()
+
+        restart = int(datetime(2026, 12, 12, 9, 2, tzinfo=timezone.utc).timestamp())
+        sources = ('ktype', 'dtype', 'attype', 'mtype')
+        conn = None
+        samples = {}
+        try:
+            config = json.loads((Path(__file__).resolve().parents[2]
+                                 / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+            conn = psycopg2.connect(
+                host='127.0.0.1', port=port, dbname=config['pg_dbName'],
+                user=config['pg_user'], password=config['pg_password'], connect_timeout=5,
+                options=('-c default_transaction_read_only=on -c statement_timeout='
+                         + ('10000' if target == 'local' else '5000')))
+            conn.set_session(readonly=True, isolation_level='REPEATABLE READ')
+            with conn.cursor() as cur:
+                cols = [f'{name}_{kind}ranges' for kind in ('dummy', 'available') for name in PLURALS]
+                cur.execute('SELECT ' + ', '.join(f'coalesce(jsonb_array_length({col}),0)' for col in cols)
+                            + ' FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                lengths = cur.fetchone()
+                self.assertIsNotNone(lengths, 'BTCUSDT descriptor 없음')
+                if max(lengths) > 4096:
+                    self.skipTest('안전 제한: descriptor 열별 4096구간 초과')
+                cur.execute('SELECT ' + ', '.join(cols) + ' FROM descriptors WHERE symbol=%s', ('BTCUSDT',))
+                descriptors = cur.fetchone()
+                if target == 'depthdays':
+                    depth_dummy = sorted(descriptors[1] or [])
+                    depth_days = []
+                    for date in ('2023-02-08', '2023-02-09', '2024-04-18', '2026-10-08'):
+                        lower = int(datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
+                        cursor = lower
+                        for left, right in depth_dummy:
+                            if left > cursor:
+                                break
+                            if right >= cursor:
+                                cursor = right + 1
+                            if cursor >= lower + 86400:
+                                break
+                        covered = cursor >= lower + 86400
+                        print(f'depth UTC일={date} DB dummy 하루전체포함={covered}', flush=True)
+                        if covered:
+                            depth_days.append(date)
+                else:
+                    depth_days = None
+                if target == 'local':
+                    # Release descriptor snapshot before the bounded chunk queries.
+                    conn.rollback()
+                    conn.set_session(readonly=True, autocommit=True)
+                    started = time.monotonic()
+                    end = (int(time.time()) // 86400 + 1) * 86400
+                    print('로컬 전용 EMPTY=1 UTC일 집계: 외부 요청 없음; '
+                          'descriptor 기록의 최초 구간부터 현재 UTC일까지 30일씩 조회. '
+                          '쿼리당10초/전체120초 제한, 각 쿼리 독립 읽기 스냅샷입니다.', flush=True)
+                    for index, (name, table, source) in enumerate(zip(TARGETS, PLURALS, sources)):
+                        ranges = (descriptors[index] or []) + (descriptors[index + 4] or [])
+                        if not ranges:
+                            print(f'{name}: descriptor 구간 없음; 집계 범위 확정 불가', flush=True)
+                            continue
+                        lower = min(item[0] for item in ranges) // 86400 * 86400
+                        initial_lower = lower
+                        days = []
+                        complete = True
+                        while lower < end:
+                            if time.monotonic() - started >= 120:
+                                complete = False
+                                break
+                            upper = min(lower + 30 * 86400, end)
+                            try:
+                                remaining_ms = int((120 - (time.monotonic() - started)) * 1000)
+                                if remaining_ms <= 0:
+                                    complete = False
+                                    break
+                                cur.execute("SELECT set_config('statement_timeout', %s, false)",
+                                            (str(min(10000, remaining_ms)),))
+                                cur.execute(
+                                    f"SELECT (t_open / 86400) * 86400 AS utc_day, count(*), "
+                                    'count(*) FILTER (WHERE mod(t_open, 86400) >= 86040) '
+                                    f'FROM {table} WHERE symbol=%s AND {source}=1 '
+                                    'AND time >= %s AND time < %s GROUP BY 1 ORDER BY 1',
+                                    ('BTCUSDT', datetime.fromtimestamp(lower, timezone.utc),
+                                     datetime.fromtimestamp(upper, timezone.utc)))
+                                days.extend(cur.fetchall())
+                            except psycopg2.errors.QueryCanceled:
+                                print(f'{name}: 쿼리 제한(최대10초/전체잔여시간) 초과; [{utc(lower)}, {utc(upper)}) '
+                                      '미집계, 이 자료형 추가 조회 중단', flush=True)
+                                complete = False
+                                break
+                            lower = upper
+                        total = sum(row[1] for row in days)
+                        last_six = sum(row[2] for row in days)
+                        print(f'{name}: 완료={complete} 조회범위=[{utc(initial_lower)}, {utc(lower)}) '
+                              f'EMPTY발생일수={len(days)} EMPTY총행/분수={total} '
+                              f'UTC마지막6분(23:54~23:59)={last_six} '
+                              f'비율={(last_six / total * 100) if total else 0:.2f}%', flush=True)
+                        render = lambda rows: [(utc(int(day)), count, tail) for day, count, tail in rows]
+                        print(f'  최초8일(UTC일,EMPTY분,마지막6분)={render(days[:8])}', flush=True)
+                        print(f'  최후3일(UTC일,EMPTY분,마지막6분)={render(days[-3:])}', flush=True)
+                        if not complete:
+                            print('  부분 집계입니다. 미조회 구간을 EMPTY 없음으로 해석하지 않습니다.', flush=True)
+                        if time.monotonic() - started >= 120:
+                            print('전체120초 제한 도달; 남은 자료형 조회 중단', flush=True)
+                            break
+                    print('로컬 요약은 저장 행의 source=1 분포이며 원본 누락 원인을 확정하지 않습니다.', flush=True)
+                    return
+                print('표본 진단 전용; 시각은 UTC. 재시작 비교=[2026-12-12T09:02:00Z,09:04:00Z) '
+                      '(KST 18:02~18:03 두 분). dummy=2와 EMPTY=1은 서로 다릅니다.', flush=True)
+                for index, (name, table, source) in enumerate(zip(TARGETS, PLURALS, sources)):
+                    if target == 'depthdays':
+                        break
+                    dummy, available = descriptors[index] or [], descriptors[index + 4] or []
+                    print(f'{name} dummy 정확구간 수={len(dummy)}', flush=True)
+                    for lower, upper in dummy:
+                        overlap = max(0, min(upper + 1, restart + 120) - max(lower, restart))
+                        print(f'  [{utc(lower)}, {utc(upper)}] 양끝포함 재시작중첩={overlap}초 '
+                              f'재시작전체포함={lower <= restart and upper >= restart + 119}', flush=True)
+                    # Inspect at most six explicit UTC days, never scan full history.
+                    dates = []
+                    override = os.environ.get('ATM_DIAG_DATE')
+                    if override:
+                        dates.append(int(datetime.strptime(override, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp()))
+                    else:
+                        for lower, upper in available[:3]:
+                            for tick in (lower, lower + 86400, upper):
+                                day = tick // 86400 * 86400
+                                if day < restart // 86400 * 86400 - 7 * 86400 and day not in dates:
+                                    dates.append(day)
+                    chosen = None
+                    for day in dates[:6]:
+                        cur.execute(f'SELECT {source}, count(*) FROM {table} WHERE symbol=%s '
+                                    f'AND time >= %s AND time < %s GROUP BY {source}',
+                                    ('BTCUSDT', datetime.fromtimestamp(day, timezone.utc),
+                                     datetime.fromtimestamp(day + 86400, timezone.utc)))
+                        counts = dict(cur.fetchall())
+                        print(f'  {name} 후보UTC일={utc(day)} source행수={counts}', flush=True)
+                        if counts.get(1):
+                            chosen = (day, counts)
+                            if counts.get(0) or counts.get(3):
+                                break
+                    if chosen:
+                        day, counts = chosen
+                        cur.execute(f'SELECT t_open FROM {table} WHERE symbol=%s AND {source}=1 '
+                                    'AND time >= %s AND time < %s ORDER BY time LIMIT 10',
+                                    ('BTCUSDT', datetime.fromtimestamp(day, timezone.utc),
+                                     datetime.fromtimestamp(day + 86400, timezone.utc)))
+                        ticks = [row[0] for row in cur.fetchall()]
+                        samples[name] = (day, ticks)
+                        print(f'  {name} EMPTY표본(최대10분)='
+                              f'{[(utc(t), utc(t + 59)) for t in ticks]}', flush=True)
+                    else:
+                        print(f'  {name}: 최대6개 후보일 내 EMPTY 표본 없음; 전체 이력 검색 생략.', flush=True)
+            if conn is not None:
+                conn.close()
+                conn = None
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                last_request = None
+
+                def request(method, url, limit, params=None):
+                    nonlocal last_request
+                    if last_request is not None:
+                        time.sleep(1)
+                    last_request = time.monotonic()
+                    with session.request(method, url, params=params, timeout=(5, 20),
+                                         allow_redirects=False, stream=True) as response:
+                        print(f'공개 {method} {url} HTTP={response.status_code}', flush=True)
+                        if response.status_code != 200:
+                            if response.status_code != 404:
+                                self.skipTest('공개 응답 비정상; 추가 요청 없이 중단')
+                            return None
+                        if method == 'HEAD':
+                            return b''
+                        if int(response.headers.get('Content-Length', 0)) > limit:
+                            self.skipTest('공개 파일 크기 상한 초과; 다운로드 중단')
+                        data = bytearray()
+                        for chunk in response.iter_content(65536):
+                            data.extend(chunk)
+                            if len(data) > limit:
+                                self.skipTest('공개 파일 수신 크기 상한 초과; 다운로드 중단')
+                        return bytes(data)
+
+                if target == 'depthdays':
+                    base = ('https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/'
+                            'data/futures/um/daily/bookDepth/BTCUSDT/')
+                    for date in depth_days:
+                        request('HEAD', f'{base}BTCUSDT-bookDepth-{date}.zip', 0)
+                    print(f'depthdays: DB에서 하루 전체 dummy로 확인한 {len(depth_days)}일만 '
+                          'HEAD 각1회 완료; HTTP404는 해당 공개경로 부재 관측값입니다.', flush=True)
+                    return
+                if target == 'kline':
+                    tick = int(datetime(2019, 9, 8, 19, tzinfo=timezone.utc).timestamp())
+                    payload = request('GET', 'https://fapi.binance.com/fapi/v1/klines', 100000,
+                                      {'symbol': 'BTCUSDT', 'interval': '1m', 'startTime': (tick - 120) * 1000,
+                                       'endTime': (tick + 180) * 1000 - 1, 'limit': 5})
+                    if payload is not None:
+                        rows = json.loads(payload)
+                        self.assertIsInstance(rows, list)
+                        print(f'kline REST 원본 19:00UTC 주변5분 open시각='
+                              f'{[utc(int(row[0]) // 1000) for row in rows]}; '
+                              f'19:00존재={any(int(row[0]) == tick * 1000 for row in rows)}', flush=True)
+                    return
+                base = 'https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/'
+                archive_type = {'depth': 'bookDepth', 'aggtrade': 'aggTrades', 'metric': 'metrics'}[target]
+
+                def archive_url(day):
+                    date = datetime.fromtimestamp(day, timezone.utc).strftime('%Y-%m-%d')
+                    return f'{base}data/futures/um/daily/{archive_type}/BTCUSDT/BTCUSDT-{archive_type}-{date}.zip'
+
+                if target in ('depth', 'aggtrade'):
+                    request('HEAD', archive_url(restart), 0)
+                if target not in samples:
+                    self.skipTest('선택 자료형에 bounded EMPTY 표본 없음; 아카이브 요청 생략')
+                day, ticks = samples[target]
+                archive_date = os.environ.get('ATM_DIAG_ARCHIVE_DATE')
+                archive_day = (int(datetime.strptime(archive_date, '%Y-%m-%d').replace(tzinfo=timezone.utc).timestamp())
+                               if archive_date else day)
+                url = archive_url(archive_day)
+                print(f'DB표본UTC일={utc(day)} 대조파일UTC일={utc(archive_day)}', flush=True)
+                checksum = request('GET', url + '.CHECKSUM', 4096)
+                if checksum is None:
+                    self.skipTest('표본 날짜 CHECKSUM HTTP404; 해당 날짜 비교 불가')
+                expected = checksum.decode('ascii').split()[0].lower()
+                self.assertTrue(len(expected) == 64 and all(c in '0123456789abcdef' for c in expected),
+                                'CHECKSUM 형식 오류')
+                payload = request('GET', url, 30_000_000)
+                if payload is None:
+                    self.skipTest('표본 날짜 ZIP HTTP404; 해당 날짜 비교 불가')
+                self.assertEqual(hashlib.sha256(payload).hexdigest(), expected, 'SHA256 불일치')
+                print(f'CHECKSUM SHA256 일치, 압축bytes={len(payload)}; 메모리에서만 CSV 읽기', flush=True)
+                wanted = {tick // (300 if target == 'metric' else 60)
+                          * (300 if target == 'metric' else 60) for tick in ticks}
+                matched = {tick: 0 for tick in wanted}
+                row_count = 0
+                first_stamp = last_stamp = None
+                with zipfile.ZipFile(io.BytesIO(payload)) as archive:
+                    members = archive.infolist()
+                    self.assertTrue(len(members) == 1 and members[0].filename.endswith('.csv'), 'ZIP 멤버 형식 오류')
+                    if members[0].file_size > 256_000_000:
+                        self.skipTest('안전 제한: 압축해제 크기 256MB 초과')
+                    with archive.open(members[0]) as binary, io.TextIOWrapper(binary, encoding='utf-8-sig') as stream:
+                        for row in csv.reader(stream):
+                            row_count += 1
+                            if row_count > 2_000_000:
+                                self.skipTest('안전 제한: CSV 200만행 초과; 부분 결과 미판정')
+                            try:
+                                stamp = (int(row[5]) // 1000 if target == 'aggtrade' else
+                                         int(datetime.strptime(row[0], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).timestamp()))
+                            except (ValueError, IndexError):
+                                if row_count == 1:
+                                    continue
+                                raise
+                            width = 300 if target == 'metric' else 60
+                            first_stamp = stamp if first_stamp is None else min(first_stamp, stamp)
+                            last_stamp = stamp if last_stamp is None else max(last_stamp, stamp)
+                            minute = stamp // width * width
+                            if minute in matched:
+                                matched[minute] += 1
+                print(f'ZIP 원본 최소UTC={utc(first_stamp) if first_stamp is not None else None} '
+                      f'최대UTC={utc(last_stamp) if last_stamp is not None else None} '
+                      f'읽은행수(헤더포함)={row_count}', flush=True)
+                for tick in ticks:
+                    width = 300 if target == 'metric' else 60
+                    key = tick // width * width
+                    print(f'{target} DB EMPTY={utc(tick)} 원본기준={utc(key)} '
+                          f'원본행수={matched[key]} 존재={matched[key] > 0}', flush=True)
+                print('표본 파일·표본 분에 한정한 대조입니다. metric은 운영과 동일한 5분 버킷을 비교합니다. '
+                      'dummy와 재시작의 시각 중첩만으로 인과관계를 확정하지 않습니다.', flush=True)
+        except (self.failureException, unittest.SkipTest):
+            raise
+        except Exception as exc:
+            self.fail(f'gap 표본 진단 실패 ({type(exc).__name__}); 연결/자격증명 상세 출력 생략')
+        finally:
+            if conn is not None:
+                conn.close()
+
     def test_history_db_payload_rate(self):
         """New historical availability, measured as fetched PostgreSQL row bytes."""
         if not (os.environ.get('ATM_HISTORY_PAYLOAD_SECONDS')

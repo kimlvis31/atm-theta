@@ -50,6 +50,242 @@ def exact_ranges(ticks):
 
 
 class LiveCollectionSnapshot(unittest.TestCase):
+    def test_optional_metric_late_diagnostic(self):
+        if os.environ.get('ATM_DIAG_METRIC_LATE') != '1':
+            return
+        import requests
+        fields = ('open_interest', 'open_interest_value', 'long_short_ratio')
+        try:
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+            if not 1 <= port <= 65535:
+                raise ValueError()
+            path = Path(__file__).resolve().parents[2] / 'sys/configs/live/core/dmConfig.config'
+            config = json.loads(path.read_text(encoding='utf-8'))
+            import psycopg2
+            conn = psycopg2.connect(host='127.0.0.1', port=port,
+                                    dbname=config['pg_dbName'], user=config['pg_user'],
+                                    password=config['pg_password'], connect_timeout=5,
+                                    options='-c default_transaction_read_only=on -c statement_timeout=10000')
+        except Exception as exc:
+            raise self.failureException(f'지연 metric 로컬 설정/연결 실패 ({type(exc).__name__})') from None
+        try:
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                cur.execute('SELECT t_open, open_interest, open_interest_value, long_short_ratio '
+                            'FROM metrics WHERE symbol=%s AND mtype=3 AND time >= %s AND time < %s '
+                            'ORDER BY time', ('BTCUSDT', datetime.fromtimestamp(1797062520, timezone.utc),
+                                             datetime.fromtimestamp(1797066120, timezone.utc)))
+                rows = cur.fetchall()
+        except Exception as exc:
+            raise self.failureException(f'지연 metric 로컬 조회 실패 ({type(exc).__name__})') from None
+        finally:
+            conn.close()
+        # binance_api.py metric formatting: floor(openTS/300)*300 lookup,
+        # float(sumOpenInterest), float(sumOpenInterestValue), float(longShortRatio).
+        params = {'symbol': 'BTCUSDT', 'period': '5m', 'startTime': 1797062400000,
+                  'endTime': 1797066119000, 'limit': 100}
+        raw = []
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                for index, endpoint in enumerate(('openInterestHist', 'globalLongShortAccountRatio')):
+                    if index:
+                        time.sleep(1.05)
+                    with session.get(f'https://fapi.binance.com/futures/data/{endpoint}', params=params,
+                                     timeout=(5, 10), allow_redirects=False) as response:
+                        if not 200 <= response.status_code < 300:
+                            raise self.failureException(f'지연 metric HTTP={response.status_code}; 즉시 중단')
+                        payload = response.json()
+                        if not isinstance(payload, list):
+                            raise self.failureException('지연 metric 응답 형식 오류; 즉시 중단')
+                        raw.append({int(row['timestamp']) // 1000: row for row in payload
+                                    if row.get('symbol') == 'BTCUSDT'})
+        except self.failureException:
+            raise
+        except Exception as exc:
+            raise self.failureException(f'지연 metric 공개조회 실패 ({type(exc).__name__}); 상세정보 생략') from None
+        available = {}
+        print(f'\n지연 metric 대조 UTC={utc(time.time())}: DB source=3 {len(rows)}/60분; '
+              '비교허용오차 rel_tol=1e-9, abs_tol=1e-9 (float 변환 후)')
+        for bucket in range(1797062400, 1797066120, 300):
+            oi, ls = raw[0].get(bucket, {}), raw[1].get(bucket, {})
+            values = (oi.get('sumOpenInterest'), oi.get('sumOpenInterestValue'), ls.get('longShortRatio'))
+            try:
+                converted = tuple(float(value) for value in values)
+                complete = all(math.isfinite(value) for value in converted)
+            except (ValueError, TypeError):
+                converted, complete = None, False
+            if complete:
+                available[bucket] = converted
+            print(f'  {utc(bucket)} openInterestHist키가용='
+                  f'{all(oi.get(key) is not None for key in ("sumOpenInterest", "sumOpenInterestValue"))} '
+                  f'longShortRatio키가용={ls.get("longShortRatio") is not None} 두자료유효={complete}')
+        nulls, filled, unavailable, compared, mismatched = set(), set(), set(), set(), set()
+        differences = {field: set() for field in fields}
+        for tick, *values in rows:
+            latest = available.get(tick // 300 * 300)
+            if any(value is None for value in values):
+                nulls.add(tick)
+                if latest is not None:
+                    filled.add(tick)
+                continue
+            if latest is None:
+                unavailable.add(tick)
+                continue
+            compared.add(tick)
+            for field, old, new in zip(fields, values, latest):
+                if not math.isfinite(old) or not math.isclose(old, new, rel_tol=1e-9, abs_tol=1e-9):
+                    differences[field].add(tick)
+                    mismatched.add(tick)
+        print(f'당시DB_NULL={len(nulls)}분 현재양쪽유효={len(filled)}분 [{exact_ranges(filled)}]; '
+              f'NULL중현재미가용=[{exact_ranges(nulls - filled)}]')
+        print(f'DB비NULL대조={len(compared)}분 불일치={len(mismatched)}분 '
+              f'[{exact_ranges(mismatched)}] 현재미가용=[{exact_ranges(unavailable)}]')
+        for field, ticks in differences.items():
+            print(f'  {field} 불일치={len(ticks)} [{exact_ranges(ticks)}]')
+        print('진단 전용: 현재 공개자료의 사후 가용성은 당시 요청 시점의 가용성·지연 원인 자체를 증명하지 않습니다.')
+
+    def test_optional_trade_count_diagnostic(self):
+        """Bounded public/local evidence only; no inference from a count delta alone."""
+        if os.environ.get('ATM_DIAG_COUNTS') != '1':
+            return
+        from decimal import Decimal
+        import requests
+        targets = (1797062520, 1797062580, 1797063180)
+        try:
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+            if not 1 <= port <= 65535:
+                raise ValueError()
+            path = Path(__file__).resolve().parents[2] / 'sys/configs/live/core/dmConfig.config'
+            config = json.loads(path.read_text(encoding='utf-8'))
+            import psycopg2
+            conn = psycopg2.connect(host='127.0.0.1', port=port,
+                                    dbname=config['pg_dbName'], user=config['pg_user'],
+                                    password=config['pg_password'], connect_timeout=5,
+                                    options='-c default_transaction_read_only=on -c statement_timeout=10000')
+        except Exception as exc:
+            raise self.failureException(f'체결수 진단 로컬 설정/연결 실패 ({type(exc).__name__})') from None
+        db = {}
+        controls = {tick + delta for tick in targets for delta in (-60, 60)} - set(targets)
+        try:
+            conn.set_session(readonly=True, autocommit=True)
+            with conn.cursor() as cur:
+                for table, columns in (
+                        ('klines', 'ntrades, v, ktype'),
+                        ('aggtrades', 'ntrades_buy+ntrades_sell, quantity_buy+quantity_sell, attype')):
+                    cur.execute(f'SELECT t_open, {columns} FROM {table} '
+                                'WHERE symbol=%s AND time >= %s AND time < %s ORDER BY time',
+                                ('BTCUSDT', datetime.fromtimestamp(min(targets) - 60, timezone.utc),
+                                 datetime.fromtimestamp(max(targets) + 120, timezone.utc)))
+                    db[table] = {row[0]: row[1:] for row in cur.fetchall()}
+        except Exception as exc:
+            raise self.failureException(f'체결수 진단 DB 조회 실패 ({type(exc).__name__})') from None
+        finally:
+            conn.close()
+        budget = 12
+        last_request = None
+        session = requests.Session()
+        session.trust_env = False
+        session.auth = None
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+
+        def get(endpoint, params):
+            nonlocal budget, last_request
+            if budget == 0:
+                return None
+            if last_request is not None:
+                time.sleep(max(0, 1.05 - (time.monotonic() - last_request)))
+            budget -= 1
+            try:
+                with session.get('https://fapi.binance.com/fapi/v1/' + endpoint,
+                                 params=params, allow_redirects=False, timeout=(5, 10)) as response:
+                    if not 200 <= response.status_code < 300:
+                        raise self.failureException(f'공개 체결수 진단 HTTP={response.status_code}; 즉시 중단')
+                    payload = response.json()
+                    if not isinstance(payload, list):
+                        raise self.failureException('공개 체결수 진단 응답 형식 오류; 즉시 중단')
+                    return payload
+            except self.failureException:
+                raise
+            except Exception as exc:
+                raise self.failureException(f'공개 체결수 진단 실패 ({type(exc).__name__}); 즉시 중단') from None
+            finally:
+                last_request = time.monotonic()
+
+        print('\n체결수 진단: Kline=n, aggTrades=Σ(l-f+1); ID 범위 크기가 실제 체결수와 같은지는 별도 증거가 필요합니다.')
+        try:
+            candles = get('klines', {'symbol': 'BTCUSDT', 'interval': '1m',
+                                    'startTime': (min(targets) - 60) * 1000,
+                                    'endTime': (max(targets) + 120) * 1000 - 1, 'limit': 500})
+            candles = {int(row[0]) // 1000: row for row in candles}
+            for tick in sorted(set(targets) | controls):
+                candle = candles.get(tick)
+                print(f'{utc(tick)} {"대상" if tick in targets else "인접대조"}: '
+                      f'REST_candle(n,v)={(candle[8], candle[5]) if candle else None} '
+                      f'DB_kline(n,v,source)={db["klines"].get(tick)} '
+                      f'DB_agg(n,q,source)={db["aggtrades"].get(tick)}')
+            for tick in targets:
+                begin, end = tick * 1000, (tick + 60) * 1000
+                params = {'symbol': 'BTCUSDT', 'startTime': begin - 1000,
+                          'endTime': end + 999, 'limit': 1000}
+                records = {}
+                duplicates = 0
+                exhausted = False
+                while budget:
+                    page = get('aggTrades', params)
+                    if not page:
+                        exhausted = True
+                        break
+                    for row in page:
+                        aggregate_id = int(row['a'])
+                        duplicates += aggregate_id in records
+                        records[aggregate_id] = row
+                    if any(int(row['T']) >= end for row in page):
+                        break
+                    if len(page) < 1000:
+                        exhausted = True
+                        break
+                    next_id = max(int(row['a']) for row in page) + 1
+                    if 'fromId' in params and next_id <= params['fromId']:
+                        raise self.failureException('aggTrade ID 페이지 진행 없음; 즉시 중단')
+                    params = {'symbol': 'BTCUSDT', 'fromId': next_id, 'limit': 1000}
+                ordered = [records[key] for key in sorted(records)]
+                selected = [row for row in ordered if begin <= int(row['T']) < end]
+                before = [row for row in ordered if int(row['T']) < begin]
+                after = [row for row in ordered if int(row['T']) >= end]
+                relevant = before[-1:] + selected + after[:1]
+                agg_gaps = [(int(a['a']), int(b['a'])) for a, b in zip(relevant, relevant[1:])
+                            if int(b['a']) != int(a['a']) + 1]
+                holes = [(int(a['l']), int(b['f'])) for a, b in zip(relevant, relevant[1:])
+                         if int(b['f']) != int(a['l']) + 1]
+                invalid = [int(row['a']) for row in selected if int(row['l']) < int(row['f'])]
+                backwards = sum(int(b['T']) < int(a['T']) for a, b in zip(ordered, ordered[1:]))
+                count = sum(int(row['l']) - int(row['f']) + 1 for row in selected)
+                volume = sum((Decimal(row['q']) for row in selected), Decimal(0))
+                candle = candles.get(tick)
+                boundary = lambda row: (row['a'], row['T'], row['f'], row['l'])
+                print(f'{utc(tick)} REST_agg: rows={len(selected)} Σ(l-f+1)={count} '
+                      f'quantity={volume} candle_n차이={int(candle[8]) - count if candle else None} '
+                      f'candle_v차이={Decimal(candle[5]) - volume if candle else None} '
+                      f'직전경계={boundary(before[-1]) if before else None} '
+                      f'첫행={boundary(selected[0]) if selected else None} '
+                      f'마지막행={boundary(selected[-1]) if selected else None} '
+                      f'직후경계={boundary(after[0]) if after else None}')
+                print(f'  aggID불연속={agg_gaps} 개별tradeID구멍/겹침(이전l,다음f)={holes} '
+                      f'역전범위={invalid} 페이지중복={duplicates} timestamp역행={backwards} '
+                      f'앞뒤경계관측={bool(before and after)} 요청잔여={budget} 빈/짧은끝페이지={exhausted}')
+                print('  한계: 앞뒤경계 미관측/요청예산 소진 시 완전취득을 증명하지 못합니다. '
+                      'ID가 연속이어도 각 범위 내부 실제 trade 존재는 이 API로 검증할 수 없습니다.')
+            print(f'공개요청수={12 - budget}/12; REST/DB 차이와 ID 증거는 진단이며 차이만으로 원인을 확정하지 않습니다.')
+        except self.failureException:
+            raise
+        except Exception as exc:
+            raise self.failureException(f'체결수 진단 처리 실패 ({type(exc).__name__}); 상세정보 생략') from None
+        finally:
+            session.close()
+
     def test_optional_history_audit(self):
         """Explicit bounded-chunk aggregate audit; no historical rows returned."""
         if not (os.environ.get('ATM_HISTORY_AUDIT_UNTIL') and os.environ.get('ATM_COLLECTION_PORT')):
