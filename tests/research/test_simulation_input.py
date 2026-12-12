@@ -1,0 +1,240 @@
+"""Permanent offline Research simulation input and queue-boundary regressions."""
+import ast
+import asyncio
+import copy
+import json
+import time
+import types
+import unittest
+from collections import defaultdict, deque
+from pathlib import Path
+from unittest import mock
+
+from research.core.cli.simulation_input import prompt, validate
+
+
+_PROJECT = Path(__file__).resolve().parents[2]
+
+
+def loadNode(relativePath, name, **dependencies):
+    path = _PROJECT / relativePath
+    tree = ast.parse(path.read_text(encoding = 'utf-8'))
+    node = next(node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name)
+    namespace = dict(dependencies, __name__ = 'simulation_input_test_runtime')
+    exec(compile(ast.Module(body = [node], type_ignores = []), str(path), 'exec'), namespace)
+    return namespace[name]
+
+
+class SimulationInputTests(unittest.TestCase):
+    def example(self):
+        return json.loads((_PROJECT / 'scripts/research/simulation/example.json').read_text(encoding = 'utf-8'))
+
+    def testExampleNormalizesFreshWorkerTypes(self):
+        source = self.example()
+        before = copy.deepcopy(source)
+        result = validate(source)
+        self.assertEqual(source, before)
+        self.assertEqual(result['simulationRange'], (1767225600, 1767312000))
+        self.assertIn(0, result['currencyAnalysisConfigurations']['SMA20'])
+        self.assertEqual(result['assets']['USDT']['_positionSymbols'], {'BTCUSDT'})
+        self.assertEqual(result['positions']['BTCUSDT']['dataRanges']['kline'], [(1767139200, 1767312000)])
+        self.assertEqual(result['tradeConfigurations']['PASSIVE']['teff_functionParams'], (0, 1, 1, 0, 1, 1))
+        self.assertEqual(result['positions']['BTCUSDT']['maxAllocatedBalance'], float('inf'))
+
+    def invalid(self, mutate, field):
+        data = self.example()
+        mutate(data)
+        with self.assertRaisesRegex(ValueError, field):
+            validate(data)
+
+    def testRangeAndBooleanTypes(self):
+        for value in ([10, 10], [True, 20], [0, float('nan')], [0, 10 ** 1000], ['2026-01-01T00:00:00', 20]):
+            with self.subTest(valueType = type(value[0]).__name__):
+                self.invalid(lambda data: data.update(simulationRange = value), 'simulationRange')
+        self.invalid(lambda data: data.update(analysisExport = 1), 'analysisExport')
+
+    def testUnsafePathsAndUnexpectedFieldsAreValueFree(self):
+        for code in ('../private-secret', 'C:\\private-secret', 'CON', 'private/secret', 'secret\nvalue'):
+            data = self.example()
+            data['simulationCode'] = code
+            with self.assertRaises(ValueError) as error:
+                validate(data)
+            self.assertNotIn(code, str(error.exception))
+        self.invalid(lambda data: data.update(private_secret = 'secret-value'), 'unsupported fields')
+
+    def testNestedReferencesAndTypes(self):
+        self.invalid(lambda data: data['positions']['BTCUSDT'].update(quoteAsset = 'MISSING'), 'quoteAsset')
+        self.invalid(lambda data: data['positions']['BTCUSDT'].update(tradeConfigurationCode = []), 'tradeConfigurationCode')
+        self.invalid(lambda data: data['positions']['BTCUSDT']['precisions'].update(price = True), 'precisions')
+        self.invalid(lambda data: data['positions']['BTCUSDT'].update(leverage = 2), 'leverage/isolated')
+        self.invalid(lambda data: data['assets']['USDT'].update(_positionSymbols_crossed = ['BTCUSDT']), '_positionSymbols_crossed')
+        self.invalid(lambda data: data['currencyAnalysisConfigurations']['SMA20'].update({'99': {}}), 'interval')
+        self.invalid(lambda data: data['currencyAnalysisConfigurations']['SMA20']['0'].update(SMA_Master = 'secret'), 'SMA_Master')
+        self.invalid(lambda data: data['positions']['BTCUSDT']['dataRanges'].update(kline = [[30, 40], [10, 20]]), 'dataRanges')
+        self.invalid(lambda data: data['positions']['BTCUSDT'].update(dataRanges = dict.fromkeys(('kline', 'depth', 'aggTrade', 'metric'))), 'dataRanges')
+
+    def testTEFRegistryDescriptorSupportsRegisteredCustomParameterTypes(self):
+        registry = types.SimpleNamespace(TEFFUNCTIONS_DESCRIPTORS = {
+            'CUSTOM': [{'isAcceptable': lambda value: value == 'typed-option'}]})
+        data = self.example()
+        data['tradeConfigurations']['PASSIVE'].update(teff_functionType = 'CUSTOM', teff_functionParams = ['typed-option'])
+        with mock.patch('research.core.cli.simulation_input.importlib.import_module', return_value = registry):
+            self.assertEqual(validate(data)['tradeConfigurations']['PASSIVE']['teff_functionParams'], ('typed-option',))
+        self.invalid(lambda data: data['tradeConfigurations']['PASSIVE'].update(teff_functionParams = [0]), 'teff_functionParams')
+
+    def testPromptCollectsIndividualFieldsAndDerivesInternalFields(self):
+        labels = []
+        async def ask(label):
+            labels.append(label)
+            if label.startswith('Simulation start'):
+                return '2026-01-01T00:00:00Z'
+            if label.startswith('Simulation end'):
+                return '2026-01-02T00:00:00Z'
+            return ''
+        result = validate(asyncio.run(prompt(ask)))
+        self.assertIsNone(result['simulationCode'])
+        self.assertEqual(result['assets']['USDT']['_positionSymbols_isolated'], {'BTCUSDT'})
+        self.assertTrue(any(label.startswith('positions precisions price') for label in labels))
+        self.assertTrue(any(label.startswith('tradeConfigurations leverage') for label in labels))
+        self.assertFalse(any('_positionSymbols' in label for label in labels))
+
+    def testPromptDoesNotExposeBadJSONOrSwallowCancellation(self):
+        async def bad(label):
+            if label.startswith('considerSlippage'):
+                return '{private-secret'
+            return ''
+        with self.assertRaisesRegex(ValueError, 'considerSlippage') as error:
+            asyncio.run(prompt(bad))
+        self.assertNotIn('private-secret', str(error.exception))
+        class Cancelled(Exception):
+            pass
+        async def cancel(label):
+            raise Cancelled()
+        with self.assertRaises(Cancelled):
+            asyncio.run(prompt(cancel))
+
+    def manager(self, activation = (False, False), counts = (0, 0)):
+        managerClass = loadNode('src/research/core/simulation/simulation_manager.py', 'SimulationManager', time = time,
+                                analyzers = types.SimpleNamespace(constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration =
+                                                                  lambda config: ({'SMA_0': {}}, {})))
+        manager = managerClass.__new__(managerClass)
+        manager.ipcA = mock.Mock()
+        manager.ipcA.requesterMatches.side_effect = lambda requester, *args, **kwargs: requester == 'research-gui/GUI'
+        manager._SimulationManager__simulations = {}
+        manager._SimulationManager__simulators = [
+            {'processName': f'SIMULATOR{index}', 'allocated_simulationCodes': {f'old{item}' for item in range(count)}}
+            for index, count in enumerate(counts)]
+        manager._SimulationManager__simulators_central = {'simulatorActivation': dict(enumerate(activation))}
+        return manager
+
+    def testRequesterBoundaryAndNoSimulator(self):
+        manager = self.manager()
+        handler = manager._SimulationManager__far_addSimulation
+        params = validate(self.example())
+        for requester in ('research-core/MAIN', 'live-core/MAIN', 'live-gui/GUI', 'MAIN/other'):
+            self.assertIsNone(handler(requester, 1, **params))
+        manager.ipcA.sendFAR.assert_not_called()
+        manager = self.manager((), ())
+        response = manager._SimulationManager__far_addSimulation('MAIN', 1, **params)
+        self.assertFalse(response['result'])
+        self.assertIn('No simulator', response['message'])
+        self.assertEqual(manager._SimulationManager__simulations, {})
+
+    def testMainAllOffQueuesAllOnStartsAndMixedPrefersActive(self):
+        for activation, counts, expected in (((False, False), (0, 1), 0),
+                                             ((True, True), (1, 0), 1),
+                                             ((False, True), (0, 3), 1),
+                                             ((True, True, True), (2, 1, 0), 2)):
+            with self.subTest(activation = activation):
+                manager = self.manager(activation, counts)
+                response = manager._SimulationManager__far_addSimulation('MAIN', 1, **validate(self.example()))
+                self.assertTrue(response['result'])
+                self.assertEqual(response['simulator'], f'SIMULATOR{expected}')
+                self.assertEqual(response['active'], activation[expected])
+                self.assertEqual(response['simulationCode'], 'example_sma_utc')
+                self.assertEqual(manager._SimulationManager__simulators_central['simulatorActivation'], dict(enumerate(activation)))
+                simulatorCalls = [call for call in manager.ipcA.sendFAR.call_args_list if call.kwargs['functionID'] == 'addSimulation']
+                self.assertEqual(simulatorCalls[0].kwargs['targetProcess'], f'SIMULATOR{expected}')
+                duplicate = manager._SimulationManager__far_addSimulation('MAIN', 2, **validate(self.example()))
+                self.assertFalse(duplicate['result'])
+
+    def testGuiKeepsExistingAllocationAndRangeChecks(self):
+        manager = self.manager((False, True), (0, 3))
+        params = validate(self.example())
+        response = manager._SimulationManager__far_addSimulation('research-gui/GUI', 1, **params)
+        self.assertTrue(response['result'])
+        self.assertNotIn('active', response)
+        self.assertEqual(manager._SimulationManager__simulations['example_sma_utc']['_allocatedSimulator'], 0)
+        params.update(simulationCode = 'invalid_range', simulationRange = (10, 0))
+        self.assertFalse(manager._SimulationManager__far_addSimulation('MAIN', 1, **params)['result'])
+
+    def testMainAnalysisValidationRejectsBeforeQueueWithoutRawValues(self):
+        for output, exception in ((({}, {}), None), (({'SMA_0': {}}, {'private-secret': ['secret-value']}), None),
+                                  (None, KeyError('secret-value'))):
+            with self.subTest(constructorError = exception is not None):
+                manager = self.manager()
+                constructor = mock.Mock(return_value = output, side_effect = exception)
+                methodGlobals = manager._SimulationManager__addSimulation.__func__.__globals__
+                methodGlobals['analyzers'] = types.SimpleNamespace(constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = constructor)
+                response = manager._SimulationManager__far_addSimulation('MAIN', 1, **validate(self.example()))
+                self.assertFalse(response['result'])
+                self.assertEqual(response['responseOn'], 'ADDREQUEST')
+                self.assertEqual(response['reason'], 'INVALID_ANALYSIS')
+                self.assertNotIn('secret', response['message'])
+                self.assertEqual(manager._SimulationManager__simulations, {})
+                manager.ipcA.sendFAR.assert_not_called()
+                self.assertTrue(all(not item['allocated_simulationCodes'] for item in manager._SimulationManager__simulators))
+                # Existing GUI behavior does not invoke this new MAIN-only check.
+                constructor.reset_mock()
+                self.assertTrue(manager._SimulationManager__far_addSimulation('research-gui/GUI', 1, **validate(self.example()))['result'])
+                constructor.assert_not_called()
+
+        manager = self.manager((), ())
+        methodGlobals = manager._SimulationManager__addSimulation.__func__.__globals__
+        constructor = mock.Mock(side_effect = AssertionError('must not validate without a worker'))
+        methodGlobals['analyzers'] = types.SimpleNamespace(constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = constructor)
+        response = manager._SimulationManager__far_addSimulation('MAIN', 1, **validate(self.example()))
+        self.assertIn('No simulator', response['message'])
+        constructor.assert_not_called()
+
+    def testExampleActualIndicatorConstructorsAndWorkerStartReachFakeFetch(self):
+        # Execute unchanged production constructors/class, omitting their GUI/torch
+        # module imports. IPC, aggregation and clock dependencies stay in memory.
+        analyses = {}
+        analysisDir = _PROJECT / 'sys/data/common/market-analysis'
+        for path in analysisDir.glob('*.py'):
+            if path.stem == 'template':
+                continue
+            tree = ast.parse(path.read_text(encoding = 'utf-8'))
+            constants = {}
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name) and target.id in ('ANALYSIS_CODE', 'NMAXLINES'):
+                            constants[target.id] = ast.literal_eval(node.value)
+            constructor = loadNode(str(path.relative_to(_PROJECT)), 'construct_analysis_parameters',
+                                   defaultdict = defaultdict, AC = constants['ANALYSIS_CODE'], **constants)
+            analyses[constants['ANALYSIS_CODE']] = {'FN_CONSTRUCT_AP': constructor}
+        construct = loadNode('src/common/market_analysis/analyzers.py', 'constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration',
+                             defaultdict = defaultdict, ANALYSES = analyses)
+        params = validate(self.example())
+        analysisParams, invalid = construct(params['currencyAnalysisConfigurations']['SMA20'][0])
+        self.assertFalse(invalid)
+        self.assertEqual(analysisParams['SMA_0']['nSamples'], 20)
+        aux = types.SimpleNamespace(getNextIntervalTickTimestamp = lambda intervalID, timestamp, nTicks: timestamp // 60 * 60 + nTicks * 60,
+                                    formatInvalidLinesReportToString = lambda **kwargs: '')
+        workerClass = loadNode('src/research/core/simulation/simulation.py', 'Simulation',
+                               auxiliaries = aux, KLINTERVAL = 0, _FETCHCHUNKSIZE = 60, deque = deque,
+                               analyzers = types.SimpleNamespace(constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = construct,
+                                                                 ANALYSIS_GENERATIONORDER = tuple(analyses)),
+                               aggregators = mock.Mock(), trade_control_tracker = mock.Mock(),
+                               termcolor = types.SimpleNamespace(colored = lambda text, *args: text))
+        ipc = mock.Mock()
+        ipc.sendFAR.side_effect = range(100)
+        worker = workerClass(path_project = '.', simulatorIndex = 0, ipcA = ipc, creationTime = 0, **params)
+        worker.start()
+        fetches = [call.kwargs for call in ipc.sendFAR.call_args_list if call.kwargs['functionID'] == 'fetchMarketData']
+        self.assertTrue(fetches)
+        self.assertEqual(fetches[0]['targetProcess'], 'DATAMANAGER')
+        self.assertEqual(fetches[0]['functionParams']['symbol'], 'BTCUSDT')
+        self.assertEqual(worker.getStatus(), 'PROCESSING')

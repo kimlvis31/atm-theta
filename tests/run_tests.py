@@ -21,6 +21,9 @@ TEST_MODULES = {
     'test_analyzer_pool': Path('live/test_analyzer_pool.py'),
     'test_research_data_manager': Path('research/test_research_data_manager.py'),
     'test_research_core_split': Path('research/test_research_core_split.py'),
+    'test_training_input': Path('research/test_training_input.py'),
+    'test_simulation_input': Path('research/test_simulation_input.py'),
+    'test_research_launch': Path('research/test_research_launch.py'),
 }
 
 OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py'),

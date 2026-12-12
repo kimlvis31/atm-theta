@@ -1,19 +1,117 @@
-"""Research process inspection without starting simulations or trading jobs."""
+"""Research process inspection and explicitly confirmed research job launch."""
+import queue
+import re
+
 from common.cli.console import safeFields
+from research.core.cli.launch import parseStart, readInput
 
 
 class ResearchCommands:
     help = ('simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
-            'simulation list | simulation status ID | model list | model info ID\n'
-            'training list | training status ID')
+            'simulation list | simulation status ID | simulation start [--file NAME.json]\n'
+            'model list | model info ID | training list | training status ID\n'
+            'training start [--file NAME.json]\n'
+            'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
-                   'simulation': {'list': None, 'status': None},
-                   'model': {'list': None, 'info': None}, 'training': {'list': None, 'status': None}}
+                   'simulation': {'list': None, 'status': None, 'start': {'--file': None}},
+                   'model': {'list': None, 'info': None}, 'training': {'list': None, 'status': None, 'start': {'--file': None}}}
 
     def __init__(self, console):
         self.console = console
+        self._launches = {}
+
+    async def readCommand(self, line, ask):
+        """Run exclusively in the existing input loop, never interrupting another prompt."""
+        try:
+            start = parseStart(line)
+        except ValueError as error:
+            self.console.notify('Research start input error: ' + str(error))
+            return True
+        if start is None:
+            return False
+        kind, name = start
+        secret = None
+        try:
+            from research.core.cli import simulation_input, training_input
+            module = simulation_input if kind == 'simulation' else training_input
+            data = readInput(self.console.pathProject, kind, name) if name is not None else await module.prompt(ask)
+            if kind == 'training':
+                if isinstance(data, dict) and isinstance(data.get('controlKey'), str):
+                    secret = data['controlKey']
+                data = training_input.validate(data, requireControlKey = False)
+                if 'controlKey' not in data:
+                    data['controlKey'] = await ask('Control key (hidden): ', secret = True)
+                secret = data.get('controlKey') if isinstance(data.get('controlKey'), str) else None
+            params = module.validate(data)
+            # No configuration dump: the confirmation and all results exclude credentials.
+            if (await ask(f'Start {kind}? [y/N]: ')).strip().lower() not in ('y', 'yes'):
+                self.console.notify(kind.title() + ' start canceled; no request was sent.')
+                return True
+            if self.console._closed.is_set():
+                return True
+            token = object()
+            self._launches[token] = (kind, params)
+            try:
+                self.console._commands.put_nowait(('research-launch', token))
+            except queue.Full:
+                self._launches.pop(token, None)
+                self.console.notify('Command queue is full; research start was not sent. Enter start again when ready.')
+        except (KeyboardInterrupt, EOFError):
+            self.console.notify(kind.title() + ' start canceled; no request was sent.')
+        except (ValueError, TypeError, OSError, OverflowError, RecursionError, RuntimeError) as error:
+            # JSON decoder exceptions and filesystem messages can contain the input or key.
+            if isinstance(error, (OSError, UnicodeError, RuntimeError)):
+                message = 'The JSON input file could not be read from the allowed research directory.'
+            elif isinstance(error, (OverflowError, RecursionError)):
+                message = 'Input numbers or nested objects exceed the supported size.'
+            else:
+                message = str(error)
+                if secret:
+                    message = message.replace(secret, '[hidden]')
+            self.console.notify(kind.title() + ' start input error: ' + message)
+        return True
+
+    def dispatchLaunch(self, token):
+        prepared = self._launches.pop(token, None)
+        if prepared is None:
+            raise ValueError('Unknown or already dispatched research input')
+        kind, params = prepared
+        response = 'ADDREQUEST' if kind == 'simulation' else 'RUNTRAININGREQUEST'
+
+        def confirmed(result):
+            if isinstance(result, dict) and result.get('responseOn') == response and result.get('result') is True:
+                message = kind.title() + ' start accepted into the manager queue; use ' + kind + ' list/status to inspect progress.'
+                if kind == 'simulation':
+                    code, simulator = result.get('simulationCode'), result.get('simulator')
+                    if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', code):
+                        message += ' Simulation code: ' + code + '.'
+                    if isinstance(simulator, str) and re.fullmatch(r'SIMULATOR[0-9]{1,6}', simulator):
+                        message += ' Assigned simulator: ' + simulator + '.'
+                if kind == 'simulation' and result.get('active') is False:
+                    simulator = result.get('simulator')
+                    suffix = simulator.removeprefix('SIMULATOR') if isinstance(simulator, str) else ''
+                    enable = 'simulator enable ' + suffix if re.fullmatch(r'[0-9]{1,6}', suffix) else 'simulator enable all'
+                    message += ' Queued while its simulator is disabled; use ' + enable + ' to start automatically.'
+                elif kind == 'simulation' and result.get('active') is True:
+                    message += ' Its simulator is enabled; execution starts automatically when available.'
+                self.console.notify(message)
+            elif isinstance(result, dict) and result.get('responseOn') == response and result.get('result') is False:
+                if kind == 'simulation' and result.get('reason') == 'INVALID_ANALYSIS':
+                    guidance = 'Check currency analysis settings: indicator parameters may be invalid or no indicator lines are active.'
+                else:
+                    guidance = ('Check duplicate simulation codes and simulator enable/status.' if kind == 'simulation' else
+                                'Check the existing model, control key, market data and whether this model is already training.')
+                self.console.notify(kind.title() + ' start rejected by manager. ' + guidance + ' No retry was sent.')
+            else:
+                self.console.notify(kind.title() + ' start was not confirmed; outcome may be unknown. No retry was sent.')
+
+        self.console.request(kind.title() + ' start', 'addSimulation' if kind == 'simulation' else 'runTraining',
+                             params, confirmed, target = 'SIMULATIONMANAGER' if kind == 'simulation' else 'TRADEMANAGER',
+                             sensitive = True)
 
     def execute(self, command, args):
+        if command in ('simulation', 'training') and args[:1] == ['start']:
+            raise ValueError('Use start from the interactive research console; input was not collected and no request was sent.')
         if command in ('model', 'training'):
             return self._jobs(command, args)
         if command not in ('simulator', 'simulators', 'simulation'):
@@ -68,7 +166,7 @@ class ResearchCommands:
         if not ((args == ['list']) or (len(args) == 2 and args[0] == ('info' if command == 'model' else 'status'))):
             raise ValueError(self.help)
         fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s') if command == 'model' else (
-            'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol',
+            'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol', 'targetCurrencySymbol',
             'nEpochs', 'batchSize', 'learningRate', 'generationTime')
 
         def show(result):
@@ -77,7 +175,8 @@ class ResearchCommands:
                 return
             source = result.get('neuralNetworks' if command == 'model' else 'processes', {})
             rows = [{'code': code, **safeFields(item, fields)} for code, item in source.items()
-                    if len(args) == 1 or code == args[1]]
+                    if (len(args) == 1 or code == args[1])
+                    and (command != 'training' or not isinstance(item, dict) or item.get('processType') in (None, 'TRAINING'))]
             if len(args) == 2 and not rows:
                 self.console.notify('Requested research item was not found.')
             self.console.show({'items': rows, 'jobError': result.get('lastError') is not None,
@@ -88,3 +187,6 @@ class ResearchCommands:
 
     def process(self, now):
         pass
+
+    def cancelInputs(self):
+        self._launches.clear()

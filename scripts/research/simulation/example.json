@@ -1,0 +1,82 @@
+{
+  "simulationCode": "example_sma_utc",
+  "simulationRange": ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"],
+  "considerSlippage": true,
+  "analysisExport": false,
+  "assets": {
+    "USDT": {
+      "initialWalletBalance": 10000,
+      "allocatableBalance": 4750,
+      "allocationRatio": 0.5,
+      "assumedRatio": 1,
+      "weightedAssumedRatio": 1,
+      "maxAllocatedBalance": null,
+      "_positionSymbols": ["BTCUSDT"],
+      "_positionSymbols_crossed": [],
+      "_positionSymbols_isolated": ["BTCUSDT"]
+    }
+  },
+  "positions": {
+    "BTCUSDT": {
+      "contractType": "PERPETUAL",
+      "quoteAsset": "USDT",
+      "precisions": {"price": 1, "quantity": 3, "quote": 8},
+      "dataRanges": {
+        "kline": [["2025-12-31T00:00:00Z", "2026-01-02T00:00:00Z"]],
+        "depth": null,
+        "aggTrade": null,
+        "metric": null
+      },
+      "currencyAnalysisConfigurationCode": "SMA20",
+      "tradeConfigurationCode": "PASSIVE",
+      "isolated": true,
+      "leverage": 1,
+      "assumedRatio": 1,
+      "weightedAssumedRatio": 1,
+      "maxAllocatedBalance": null,
+      "firstOpenTSs": {"kline": "2025-12-31T00:00:00Z", "depth": null, "aggTrade": null, "metric": null},
+      "tradable": true
+    }
+  },
+  "currencyAnalysisConfigurations": {
+    "SMA20": {
+      "0": {
+        "NI_MinCompleteAnalysis": 120,
+        "NI_NAnalysisToDisplay": 240,
+        "SMA_Master": true,
+        "SMA_0_LineActive": true,
+        "SMA_0_NSamples": 20,
+        "EMA_Master": false,
+        "WMA_Master": false,
+        "BOL_Master": false,
+        "DMIxADX_Master": false,
+        "IVP_Master": false,
+        "MST_Master": false,
+        "MFI_Master": false,
+        "MMACD_Master": false,
+        "NES_Master": false,
+        "NNA_Master": false,
+        "PSAR_Master": false,
+        "STS_Master": false,
+        "SWING_Master": false,
+        "TPD_Master": false,
+        "VOL_Master": false,
+        "WOI_Master": false
+      }
+    }
+  },
+  "tradeConfigurations": {
+    "PASSIVE": {
+      "leverage": 1,
+      "isolated": true,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0005,
+      "direction": "BOTH",
+      "fullStopLossImmediate": null,
+      "fullStopLossClose": null,
+      "postStopLossReentry": false,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [0, 1, 1, 0, 1, 1]
+    }
+  }
+}

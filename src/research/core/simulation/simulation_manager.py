@@ -163,7 +163,7 @@ class SimulationManager:
                 'result':     activation, 
                 'message':    responseMessage}
     
-    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations):
+    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False):
         #[1]: Instances
         simulations = self.__simulations
         simulators  = self.__simulators
@@ -192,9 +192,34 @@ class SimulationManager:
                     'message':    f"Simulation '{simCode}' Add Failed. 'Check Simulation Range'"}
 
         #[4]: Simulator Allocation
+        if not simulators:
+            return {'responseOn': 'ADDREQUEST',
+                    'result':     False,
+                    'message':    'Simulation Add Failed. No simulator is configured. Configure at least one simulator and restart Research core.'}
+        if requesterIsMain:
+            try:
+                if not currencyAnalysisConfigurations:
+                    raise ValueError('Empty analysis configurations')
+                for configuration in currencyAnalysisConfigurations.values():
+                    if not configuration:
+                        raise ValueError('Empty analysis intervals')
+                    for intervalConfiguration in configuration.values():
+                        analysisParams, invalidLines = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(intervalConfiguration)
+                        if not analysisParams or invalidLines:
+                            raise ValueError('Invalid analysis configuration')
+            except Exception:
+                return {'responseOn': 'ADDREQUEST',
+                        'result':     False,
+                        'reason':     'INVALID_ANALYSIS',
+                        'message':    'Simulation Add Failed. Invalid analysis configuration.'}
         simIdx_allocate = None
-        nSims_min       = min(len(simulators[simIdx]['allocated_simulationCodes']) for simIdx in range (len(simulators)))
-        for simIdx in range (len(simulators)):
+        candidates = list(range(len(simulators)))
+        if requesterIsMain:
+            activeCandidates = [index for index in candidates if self.__simulators_central['simulatorActivation'][index]]
+            if activeCandidates:
+                candidates = activeCandidates
+        nSims_min       = min(len(simulators[simIdx]['allocated_simulationCodes']) for simIdx in candidates)
+        for simIdx in candidates:
             if len(simulators[simIdx]['allocated_simulationCodes']) == nSims_min: 
                 simIdx_allocate = simIdx
                 break
@@ -238,9 +263,14 @@ class SimulationManager:
         self.__simulators_central_recomputeNumberOfSimulationsByStatus = True
 
         #[9]: Return The Result
-        return {'responseOn': 'ADDREQUEST', 
-                'result':     True,  
-                'message':    f"Simulation '{simCode}' Successfully Added!"}
+        response = {'responseOn': 'ADDREQUEST',
+                    'result':     True,
+                    'message':    f"Simulation '{simCode}' Successfully Added!"}
+        if requesterIsMain:
+            response.update(simulationCode = simCode,
+                            simulator = simulators[simIdx_allocate]['processName'],
+                            active = self.__simulators_central['simulatorActivation'][simIdx_allocate])
+        return response
     
     def __removeSimulation(self, simulationCode):
         #[1]: Instances
@@ -364,7 +394,7 @@ class SimulationManager:
     
     def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations):
         #[1]: Source Check
-        if not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
+        if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
 
         #[2]: Request Handling
         return self.__addSimulation(simulationCode                 = simulationCode,
@@ -374,7 +404,8 @@ class SimulationManager:
                                     assets                         = assets, 
                                     positions                      = positions,
                                     currencyAnalysisConfigurations = currencyAnalysisConfigurations,
-                                    tradeConfigurations            = tradeConfigurations)
+                                    tradeConfigurations            = tradeConfigurations,
+                                    requesterIsMain                = requester == 'MAIN')
     
     def __far_removeSimulation(self, requester, requestID, simulationCode):
         #[1]: Source Check

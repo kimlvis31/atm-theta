@@ -33,6 +33,11 @@ __pycache__/
 !tests/live/.gitkeep
 !tests/research/.gitkeep
 
+!scripts/live/
+!scripts/live/.gitkeep
+!scripts/research/simulation/example.json
+!scripts/research/training/example.json
+
 !/setup/setup-live-core.bat
 !/setup/setup-live-core.sh
 !/setup/setup-live-gui.bat

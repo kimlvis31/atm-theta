@@ -938,7 +938,7 @@ class ResearchJobs:
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
     def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate):
-        if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
+        if requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
                                          targetCurrencySymbol = targetCurrencySymbol, 

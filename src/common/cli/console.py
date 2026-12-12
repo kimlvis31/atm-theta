@@ -67,6 +67,7 @@ class CoreConsole:
         if programID not in ('live-core', 'research-core'):
             raise ValueError('CoreConsole requires live-core or research-core')
         self.programID = programID
+        self.pathProject = pathProject
         self.config = programConfig
         self.ipcA = ipcA
         self.processes = processes
@@ -147,6 +148,7 @@ class CoreConsole:
         from prompt_toolkit.application.current import set_app
         from prompt_toolkit.completion import NestedCompleter
         from prompt_toolkit.history import History
+        from prompt_toolkit.history import DummyHistory
         from prompt_toolkit.input import create_input
         from prompt_toolkit.output import create_output
         from collections import deque
@@ -179,9 +181,13 @@ class CoreConsole:
         completer = NestedCompleter.from_nested_dict(commands) if self.settings.get('autoComplete', True) else None
         # Explicit streams keep the logger's captured stdout/stderr intact.
         with closing(create_input(stdin = self.input)) as terminalInput:
-            session = PromptSession(input = terminalInput, output = create_output(stdout = self.output),
-                                    history = CommandHistory(), completer = completer,
+            history = CommandHistory()
+            terminalOutput = create_output(stdout = self.output)
+            session = PromptSession(input = terminalInput, output = terminalOutput,
+                                    history = history, completer = completer,
                                     complete_while_typing = False)
+            wizard = None
+            activeSession = session
             self._loop = asyncio.get_running_loop()
             self._inputTask = asyncio.current_task()
             self._messages = asyncio.Queue()
@@ -191,14 +197,32 @@ class CoreConsole:
                     message = await self._messages.get()
                     if message is None:
                         return
-                    with set_app(session.app):
+                    with set_app(activeSession.app):
                         await run_in_terminal(lambda: self._write(message))
 
             display = asyncio.create_task(displayMessages())
+
+            async def ask(label, secret = False):
+                # Every wizard answer, especially the control key, bypasses command history.
+                nonlocal wizard, activeSession
+                if wizard is None:
+                    wizard = PromptSession(input = terminalInput, output = terminalOutput,
+                                           history = DummyHistory(), completer = None)
+                activeSession = wizard
+                try:
+                    return await wizard.prompt_async(label, handle_sigint = False, is_password = secret)
+                finally:
+                    wizard.default_buffer.reset()
+                    activeSession = session
+
             try:
                 while not self._closed.is_set():
                     try:
-                        line = await session.prompt_async(f'{self.programID}> ', handle_sigint = False)
+                        line = await session.prompt_async(f'{self.programID}> ', handle_sigint = False,
+                                                          completer = completer,
+                                                          is_password = False)
+                        if self.programID == 'research-core' and await self.role.readCommand(line, ask):
+                            continue
                     except KeyboardInterrupt:
                         continue
                     except EOFError:
@@ -232,6 +256,11 @@ class CoreConsole:
                 break
             if kind == 'notice':
                 self.notify(value)
+            elif kind == 'research-launch' and self.programID == 'research-core':
+                try:
+                    self.role.dispatchLaunch(value)
+                except (ValueError, TypeError):
+                    self.notify('Research start rejected: validated input is no longer available.')
             else:
                 try:
                     self._execute(value)
@@ -256,8 +285,11 @@ class CoreConsole:
                 request['callback'](None)
         self.role.process(now)
 
-    def request(self, label, functionID, params, callback, target = 'TRADEMANAGER', quiet = False):
-        if functionID not in _COMMANDS.get(target, set()):
+    def request(self, label, functionID, params, callback, target = 'TRADEMANAGER', quiet = False,
+                sensitive = False):
+        researchStart = self.programID == 'research-core' and (target, functionID) in (
+            ('SIMULATIONMANAGER', 'addSimulation'), ('TRADEMANAGER', 'runTraining'))
+        if not researchStart and functionID not in _COMMANDS.get(target, set()):
             raise ValueError('This IPC operation is not available from the console')
         if self._closed.is_set():
             return False
@@ -272,7 +304,7 @@ class CoreConsole:
             request = self._pending.pop(token, None)
             if request is not None and not self._closed.is_set():
                 if responder != target:
-                    self.notify(f'{label}: unexpected responder {responder}')
+                    self.notify(f'{label}: unexpected responder' + ('' if sensitive else f' {responder}'))
                     callback(None)
                 else:
                     callback(result)
@@ -281,7 +313,8 @@ class CoreConsole:
             rid = self.ipcA.sendFAR(targetProcess = target, functionID = functionID,
                                     functionParams = params, farrHandler = onReply)
         except Exception as error:
-            self.notify(f'{label}: request failed ({error}); outcome may be unknown. No retry was sent.')
+            detail = error.__class__.__name__ if sensitive else str(error)
+            self.notify(f'{label}: request failed ({detail}); outcome may be unknown. No retry was sent.')
             callback(None)
             return False
         if rid is None:
@@ -418,6 +451,8 @@ class CoreConsole:
             self._thread.join(3)
             if self._thread.is_alive():
                 self._write('Console input thread did not stop within 3 seconds.')
+        if self.programID == 'research-core':
+            self.role.cancelInputs()
         try:
             self.viewer.close()
         except Exception as error:
