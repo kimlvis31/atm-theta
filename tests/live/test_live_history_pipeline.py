@@ -275,6 +275,272 @@ class RecordingIPC:
 
 
 class LiveHistoryPipelineTests(unittest.TestCase):
+    def test_public_depth_restart(self):
+        """Fresh public connection/state per attempt; no DB or constructor."""
+        if os.environ.get('ATM_DIAG_DEPTH_RESTART') != '1':
+            return
+        import asyncio
+        import re
+        import traceback
+        import requests
+        from websockets.legacy.client import connect
+        from live.core.exchange import binance_api
+        from live.core.market_data import market
+        modes = os.environ.get('ATM_DEPTH_RESTART_OFFSETS', 'now').split(',')
+        try:
+            offsets = [None if value.strip() == 'now' else float(value) for value in modes]
+            seconds = int(os.environ.get('ATM_DEPTH_RESTART_SECONDS', '90'))
+            self.assertTrue(1 <= len(offsets) <= 3 and all(value is None or -1 <= value <= 59 for value in offsets))
+            self.assertTrue(65 <= seconds <= 120)
+        except ValueError:
+            raise self.failureException('Depth offsets: now or float -1..59 seconds-before-minute; duration 65..120') from None
+        endpoint = 'wss://fstream.binance.com/public/stream?streams=btcusdt@depth'
+        print(f'\nDEPTH_RESTART endpoint={endpoint} attempts={len(offsets)} '
+              f'observation_limit_s={seconds} websocket<=3 REST_snapshot<=3 no retries; '
+              'fresh state per connection, precision example=price2/qty3/quote8', flush=True)
+        print('공식 경로 확인: https://developers.binance.com/en/docs/products/'
+              'derivatives-trading-usds-futures/websocket-market-streams/Connect; '
+              '운영과 동일한 public/stream 경로 및 @depth 기본속도입니다.', flush=True)
+
+        async def run_attempt(index, offset):
+            if offset is not None:
+                boundary_time = (int(time.time()) // 60 + 1) * 60
+                target = boundary_time - offset
+                if target <= time.time():
+                    boundary_time += 60
+                    target += 60
+                print(f'DEPTH planned local_boundary={datetime.fromtimestamp(boundary_time, timezone.utc).isoformat()} '
+                      f'offset={offset} connect_start_target={datetime.fromtimestamp(target, timezone.utc).isoformat()} '
+                      '(scheduling only; no clock/event alteration)', flush=True)
+                while time.time() < target:
+                    await asyncio.sleep(min(15, max(0, target - time.time())))
+            logs, announced, emitted, first_states = [], set(), [], set()
+            worker = None
+
+            def logger(message, logType='Update', **kwargs):
+                category = ('Skip' if 'Buffer Skip' in message else 'Discontinuity'
+                            if 'Buffer Discontinuity' in message else logType)
+                logs.append(category)
+                print(f'DEPTH original_log={category} UTC={datetime.now(timezone.utc).isoformat()}', flush=True)
+
+            class Boundary:
+                def sendFAR(self, targetProcess, functionID, functionParams, farrHandler=None):
+                    if functionID == 'onDepthStreamReceival':
+                        row = functionParams['depth']
+                        key = (targetProcess, row[0], row[14], row[15])
+                        if key not in announced:
+                            announced.add(key)
+                            print(f'DEPTH dispatch UTC={datetime.now(timezone.utc).isoformat()} '
+                                  f'target={targetProcess} open={row[0]} closed={row[14]} source={row[15]}', flush=True)
+                        if targetProcess == 'DATAMANAGER':
+                            worker._Worker__far_onDepthStreamReceival('BINANCEAPI', 'BTCUSDT', row)
+                            task = worker._Worker__taskQueue.get_nowait()
+                            before = len(worker._Worker__marketData['BTCUSDT']['_stream_depths']['depths'])
+                            worker._Worker__th_onDataStreamReceival(task)
+                            accepted = len(worker._Worker__marketData['BTCUSDT']['_stream_depths']['depths']) > before
+                            eligible = accepted and row[15] not in market._FORMATTEDDATATYPE_NOSAVE
+                            emitted.append((row[0], row[14], row[15], accepted, eligible))
+                            print(f'DEPTH Worker accepted={accepted} original_source_filter_save_candidate={eligible} '
+                                  f'open={row[0]} source={row[15]} UTC={datetime.now(timezone.utc).isoformat()}', flush=True)
+                    else:
+                        print(f'DEPTH additional_IPC={targetProcess}/{functionID}; network not dispatched', flush=True)
+                    return None
+
+            boundary = Boundary()
+            worker, _, _ = minimal_worker(boundary)
+            worker._Worker__logger = logger
+            worker._Worker__marketData['BTCUSDT'].update({
+                'collecting': (True, False), 'depth_firstOpenTS': None,
+                '_stream_depths': {'depths': [], 'ranges': [], 'firstOpenTS': None, 'lastOpenTS': None}})
+            api = binance_api.BinanceAPIManager.__new__(binance_api.BinanceAPIManager)
+            api.ipcA = boundary
+            api._BinanceAPIManager__logger = logger
+            api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols = {
+                'BTCUSDT': {'pricePrecision': 2, 'quantityPrecision': 3, 'quotePrecision': 8}}
+            api._BinanceAPIManager__binance_TWM_StreamingData = {}
+            api._BinanceAPIManager__binance_TWM_StreamingData_SubscriptionsBackUp = {}
+            api._BinanceAPIManager__initializeStreamingDataForSymbol('BTCUSDT')
+            api._BinanceAPIManager__binance_fetchRequests = {}
+            api._BinanceAPIManager__binance_fetchRequests_ByStreamPoll = set()
+            api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {0: set(), 1: set(), 2: set()}
+            api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
+            api._BinanceAPIManager__binance_visionExecutor = None
+            api._BinanceAPIManager__binance_fetchTaskHandlers = {
+                ('REST', 'depth'): api._BinanceAPIManager__handleFetchTask_REST_depth}
+            api._BinanceAPIManager__binance_TWM_StreamHandlers = {
+                'depthUpdate': api._BinanceAPIManager__processTWMStreamMessages_DepthUpdate}
+            connection = {'connectionID': index, 'buffer': deque()}
+            api._BinanceAPIManager__binance_TWM_Connections = {index: connection}
+            depth = api._BinanceAPIManager__binance_TWM_StreamingData['BTCUSDT']['depths']
+            incoming = asyncio.Queue(maxsize=1800)
+            snapshot, pending_snapshot, first_minute, updates = None, None, None, 0
+            snapshot_received, first_received, first_event_t, valid_first_minute = None, None, None, None
+            removed_by_minute = {}
+            fetched_without_match, last_stall_report = 0, 0.0
+            before_u = None
+            start = time.monotonic()
+
+            def fetch_snapshot():
+                with requests.Session() as session:
+                    session.trust_env = False
+                    session.auth = None
+                    session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                    with session.get('https://fapi.binance.com/fapi/v1/depth',
+                                     params={'symbol': 'BTCUSDT', 'limit': 1000}, timeout=(5, 10),
+                                     allow_redirects=False) as response:
+                        if not 200 <= response.status_code < 300:
+                            raise self.failureException(f'Depth snapshot HTTP={response.status_code}; all attempts stopped')
+                        value = response.json()
+                        if not all(key in value for key in ('lastUpdateId', 'bids', 'asks')):
+                            raise self.failureException('Depth snapshot invalid; all attempts stopped')
+                        return value, time.time()
+
+            def snapshot_path_result(request, before_buffer, force=False):
+                nonlocal valid_first_minute
+                remaining = {id(row) for row in depth['buffer']}
+                removed = [row for row in before_buffer if id(row) not in remaining]
+                for row in removed:
+                    removed_by_minute[row[0]] = removed_by_minute.get(row[0], 0) + 1
+                complete = request['_tasks'][0]['status'] == 'complete' and not depth['waitingFetch']
+                if complete and valid_first_minute is None:
+                    valid_first_minute = depth['buffer'][0][0] if depth['buffer'] else None
+                if force or complete or removed:
+                    print(f'DEPTH original_snapshot_result status={request["_tasks"][0]["status"]} '
+                          f'waitingFetch={depth["waitingFetch"]} buffer_before={len(before_buffer)} '
+                          f'buffer_after={len(depth["buffer"])} removed_buffer_by_minute={removed_by_minute} '
+                          f'removed_first_minute={removed_by_minute.get(first_minute, 0)} '
+                          f'valid_first_minute_after_complete={valid_first_minute}', flush=True)
+
+            async with connect(endpoint, open_timeout=5, close_timeout=2, ping_interval=None,
+                               max_size=1024 * 1024, max_queue=32) as websocket:
+                print(f'DEPTH connected attempt={index} UTC={datetime.now(timezone.utc).isoformat()} '
+                      f'seconds_to_boundary={60-time.time()%60:.3f}', flush=True)
+
+                async def receive():
+                    async for message in websocket:
+                        incoming.put_nowait((json.loads(message), time.time()))
+
+                receiver = asyncio.create_task(receive())
+                try:
+                    while time.monotonic() - start < seconds and updates < 1500:
+                        if receiver.done():
+                            receiver.result()
+                            break
+                        try:
+                            message, received = await asyncio.wait_for(incoming.get(), timeout=0.2)
+                        except asyncio.TimeoutError:
+                            continue
+                        data = message.get('data', message)
+                        if data.get('e') != 'depthUpdate' or data.get('s') != 'BTCUSDT':
+                            raise self.failureException('Unexpected public depth payload; stopped')
+                        updates += 1
+                        if first_minute is None:
+                            first_minute = int(data['T']) // 60000 * 60
+                            first_received, first_event_t = received, int(data['T'])
+                        if updates <= 3 or before_u is not None and data['pu'] != before_u:
+                            print(f'DEPTH received UTC={datetime.fromtimestamp(received, timezone.utc).isoformat()} '
+                                  f'E={data.get("E")} T={data["T"]} U={data["U"]} u={data["u"]} pu={data["pu"]} '
+                                  f'receive_minus_T_s={received-int(data["T"])/1000:.6f} '
+                                  f'previous_u={before_u} buffer_before={len(depth["buffer"])}', flush=True)
+                        before_u = data['u']
+                        connection['buffer'].append({'data': data})
+                        api._BinanceAPIManager__processTWMStreamMessages()
+                        if pending_snapshot is None and snapshot is None:
+                            pending_snapshot = asyncio.create_task(asyncio.to_thread(fetch_snapshot))
+                        if pending_snapshot is not None and pending_snapshot.done():
+                            snapshot, snapshot_received = pending_snapshot.result()
+                            snapshot_t = snapshot.get('T')
+                            print(f'DEPTH snapshot receivedUTC={datetime.fromtimestamp(snapshot_received, timezone.utc).isoformat()} '
+                                  f'E={snapshot.get("E")} T={snapshot_t} U={snapshot.get("U")} '
+                                  f'lastUpdateId={snapshot["lastUpdateId"]} '
+                                  f'local_receive_crossed_minute={int(snapshot_received)//60 > int(first_received)//60} '
+                                  f'event_T_crossed_minute={int(snapshot_t)//60000 > first_event_t//60000 if snapshot_t is not None else None} '
+                                  f'first_event_to_snapshot_receive_crossed={int(snapshot_received)//60 > first_minute//60} '
+                                  f'buffer_before={len(depth["buffer"])} '
+                                  f'buffer_first_Uu={(depth["buffer"][0][1:4]) if depth["buffer"] else None} '
+                                  f'buffer_last_Uu={(depth["buffer"][-1][1:4]) if depth["buffer"] else None}', flush=True)
+                            # Transport boundary supplies the real REST response in
+                            # fetched status. The original scheduler completes it
+                            # and clears waitingFetch; no parser logic is replaced.
+                            request = api._BinanceAPIManager__binance_fetchRequests['BTCUSDT'][('depth', 'stream')][0]
+                            request['_tasks'] = api._BinanceAPIManager__generateFetchTasks('depth', None, 'snapshot', [])
+                            request['_tasks'][0].update(status='fetched', data=snapshot)
+                            request['_status'] = 'handleTasks'
+                            before_buffer = list(depth['buffer'])
+                            api._BinanceAPIManager__processSymbolFetchRequests('BTCUSDT')
+                            snapshot_path_result(request, before_buffer, force=True)
+                            pending_snapshot = None
+                        elif snapshot is not None and depth['waitingFetch']:
+                            requests_for_symbol = api._BinanceAPIManager__binance_fetchRequests['BTCUSDT']
+                            if ('depth', 'stream') in requests_for_symbol:
+                                request = requests_for_symbol[('depth', 'stream')][0]
+                                if request['_tasks'][0]['status'] == 'pending':
+                                    print('DEPTH original requested another snapshot; no retry, unresolved', flush=True)
+                                    raise self.failureException('Original snapshot requested retry; all attempts stopped')
+                                before_buffer = list(depth['buffer'])
+                                api._BinanceAPIManager__processSymbolFetchRequests('BTCUSDT')
+                                snapshot_path_result(request, before_buffer)
+                                task_status = request['_tasks'][0]['status']
+                                if task_status == 'fetched' and depth['waitingFetch']:
+                                    fetched_without_match += 1
+                                    if time.monotonic() - last_stall_report >= 5:
+                                        candidate = next((row for row in depth['buffer']
+                                                          if row[2] >= snapshot['lastUpdateId']), None)
+                                        relation = (None if candidate is None else
+                                                    snapshot['lastUpdateId'] < candidate[1])
+                                        print(f'DEPTH unresolved_fetched_wait UTC={datetime.now(timezone.utc).isoformat()} '
+                                              f'checks={fetched_without_match} buffer={len(depth["buffer"])} '
+                                              f'snapshotUID={snapshot["lastUpdateId"]} '
+                                              f'first_u_ge_snapshot_Uu_pu={candidate[1:4] if candidate else None} '
+                                              f'snapshot_less_than_firstU={relation} '
+                                              'original empty-valid-buffer return precedes Skip retry handling', flush=True)
+                                        last_stall_report = time.monotonic()
+                        interval = depth['lastInterval']
+                        state = tuple((interval[i] for i in (0, 14, 15))) if interval is not None else None
+                        if state not in first_states:
+                            first_states.add(state)
+                            print(f'DEPTH original_interval(open,closed,source)={state} '
+                                  f'buffer={len(depth["buffer"])} waitingFetch={depth["waitingFetch"]}', flush=True)
+                        if any(row[0] == first_minute and row[1] for row in emitted):
+                            break
+                        if (not any(row[0] == first_minute for row in emitted)
+                                and any(row[0] == first_minute + 60 and row[1] for row in emitted)):
+                            print('DEPTH attempt complete: first minute absent, next minute closed received', flush=True)
+                            break
+                        if any(kind in ('Error', 'Warning', 'Discontinuity', 'Skip') for kind in logs):
+                            raise self.failureException('Original depth path reported an abnormal state; all attempts stopped')
+                finally:
+                    receiver.cancel()
+                    await asyncio.gather(receiver, return_exceptions=True)
+                    if pending_snapshot is not None:
+                        await pending_snapshot  # Bounded HTTP request; no abandoned retry.
+            print(f'DEPTH result attempt={index} first_received_minute={first_minute} '
+                  f'updates={updates} seconds={time.monotonic()-start:.3f} '
+                  f'fetched_waiting_checks={fetched_without_match} final_waitingFetch={depth["waitingFetch"]} '
+                  f'final_buffer={len(depth["buffer"])} '
+                  f'removed_buffer_by_minute={removed_by_minute} valid_first_minute={valid_first_minute} '
+                  f'first_minute_dispatch={[row for row in emitted if row[0] == first_minute]} '
+                  f'all_Worker_results={emitted}; absent/None=unresolved, not proof of a missing DB row', flush=True)
+
+        try:
+            for index, offset in enumerate(offsets, 1):
+                asyncio.run(run_attempt(index, offset))
+                if index < len(offsets):
+                    time.sleep(1.1)
+        except Exception as error:
+            positions = [(entry.filename, entry.lineno, entry.name)
+                         for entry in traceback.extract_tb(error.__traceback__)[-3:]]
+            status = getattr(error, 'status_code', None)
+            if not isinstance(status, int):
+                match = re.search(r'HTTP=(\d{3})', str(error)) if isinstance(error, self.failureException) else None
+                status = int(match.group(1)) if match else None
+            print(f'DEPTH_EXCEPTION last_three_positions={positions} HTTP_status={status}', flush=True)
+            raise self.failureException('Depth restart stopped; no retry; details suppressed') from None
+        print('DEPTH scope: original initialization/parser/snapshot scheduler/closed-only announcement/Worker receival; '
+              'recording IPC boundary, original NOSAVE source predicate only, no DB save/IO-busy/overlap SQL path executed. '
+              'Original code closes a created first interval at the next interval; snapshot UID pruning can leave '
+              'the first received minute uncreated. Observation alone must distinguish these cases.', flush=True)
+
     def test_controlled_receiver_backlog(self):
         if os.environ.get('ATM_DIAG_BACKLOG') != '1':
             return

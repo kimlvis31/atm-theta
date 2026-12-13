@@ -6,6 +6,11 @@ Optional ATM_WRITER_DAYS=90 (30..730), ATM_WRITER_MARKERS=1 (1..10),
 ATM_WRITER_DAY_INTERVAL_MS=0 (0..500), ATM_WRITER_TIMEOUT=180 (30..600).
 ATM_WRITER_LARGE=1 enables 30..2400 days (default 730) and releases the parent's
 input reference after producer handoff; select 0ms pacing for data-only pressure.
+ATM_WRITER_DESCRIPTORS=1 reads production descriptor symbol names only and adds
+empty inactive Worker states; BTCUSDT remains the only active/written symbol.
+ATM_WRITER_FINAL_READ_ONLY=1 defers observer COUNT/visibility SELECTs until all
+input commits are profiled; commit completion is the comparison clock, followed
+by one final verification. In this mode progress prints every 30 seconds.
 Independent read-only mode: ATM_DIAG_WRITER_EXPLAIN=1 (no writer/container needed).
 Run: python tests/run_tests.py test_live_history_writer
 
@@ -345,7 +350,41 @@ def initialize_schema(conn, schema):
     conn.commit()
 
 
-def prepare_worker(assistant, pool, chunks):
+def source_symbol_names():
+    """Public market names only; original descriptor read has no ORDER BY."""
+    conn = source_connection()
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+        with conn.cursor() as cur:
+            cur.execute('SELECT symbol FROM descriptors LIMIT 5001')
+            symbols = [row[0] for row in cur.fetchall()]
+        if (not symbols or len(symbols) > 5000 or 'BTCUSDT' not in symbols
+                or len(set(symbols)) != len(symbols)
+                or not all(isinstance(symbol, str) and symbol for symbol in symbols)):
+            raise ValueError('Invalid/bounded public descriptor name set')
+        return symbols
+    finally:
+        conn.close()
+
+
+def inactive_market_state():
+    """Empty shape from original initialDBRead; metadata is intentionally unread."""
+    state = {key: None for key in ('contractType', 'precisions', 'baseAsset', 'quoteAsset', 'info_server')}
+    state.update(collecting=(False, False), _subscribers=set())
+    for target in ('kline', 'depth', 'aggTrade', 'metric'):
+        state[f'{target}_firstOpenTS'] = None
+        state[f'{target}s_availableRanges'] = None
+        state[f'{target}s_dummyRanges'] = None
+        state[f'_stream_{target}s'] = {f'{target}s': [], 'ranges': [], 'firstOpenTS': None, 'lastOpenTS': None}
+        for kind in ('fill', 'refetch', 'import'):
+            buffer = {'data': [], 'availableRanges': None}
+            if kind == 'fill':
+                buffer['dummyRanges'] = None
+            state[f'_fetch_{target}s_{kind}'] = buffer
+    return state
+
+
+def prepare_worker(assistant, pool, chunks, symbolNames=None):
     """Data/connection state only; all dispatch, periodic and SQL methods are original."""
     from live.core.market_data import market
     worker = market.Worker.__new__(market.Worker)
@@ -372,6 +411,9 @@ def prepare_worker(assistant, pool, chunks):
               'periodicProcess_lastRun_ns': 0, 'periodicProcess_lastStreamDataSaved_s': 0}
     for name, value in fields.items():
         setattr(worker, '_Worker__'+name, value)
+    if symbolNames is not None:
+        worker._Worker__marketData = {symbol: state if symbol == 'BTCUSDT' else inactive_market_state()
+                                     for symbol in symbolNames}
     conn = pool.getconn()
     conn.autocommit = False
     worker._Worker__pgConn_write = conn
@@ -398,6 +440,7 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
         import psutil
         try:
             large = os.environ.get('ATM_WRITER_LARGE') == '1'
+            finalReadOnly = os.environ.get('ATM_WRITER_FINAL_READ_ONLY') == '1'
             port = int(os.environ['ATM_WRITER_PORT'])
             probeID = os.environ['ATM_WRITER_ID']
             password = os.environ['ATM_WRITER_PASSWORD']
@@ -422,10 +465,48 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
         traceLock = threading.Lock()
         timings, markersTrace, busy = {}, {}, [0, 0]
         active = {}
+        saveStarts, commitMeta = {}, {}
+        savedRows, commitRows = {}, {}
+        writerStats = dict(saved_calls=0, ge100ms=0, streak1440=0, max_streak1440=0,
+                           commits=0, queued_rows_total=0, queued_rows_max=0,
+                           buffer_before_max=0, waiting_pause_false=0, same_worker_next_tasks=0,
+                           next_task_gap_max_ms=0.0, gate_calls=0, gate_runs=0, gate_skips=0)
+        writerStats.update(transaction_streak1440=0, max_transaction_streak1440=0)
+        writerStats.update(successful_history_committed=0, history_last_commit_ns=0)
+        lastCommit = [None, None]
         stage = 'writer_preflight_connect'
 
         def profile(frame, event, arg):
             name = frame.f_code.co_name
+            if event == 'call' and name in ('__th_saveDataFetchResult', '__th_onDataStreamReceival'):
+                now = time.perf_counter_ns()
+                with traceLock:
+                    if lastCommit[0] is not None and lastCommit[1] == threading.get_ident():
+                        writerStats['same_worker_next_tasks'] += 1
+                        writerStats['next_task_gap_max_ms'] = max(
+                            writerStats['next_task_gap_max_ms'], (now-lastCommit[0])/1e6)
+                        lastCommit[0] = None
+            if name in ('__pp_saveStreamedData', '__pp_saveFetchedData'):
+                if event == 'call':
+                    saveStarts[id(frame)] = time.perf_counter_ns()
+                elif event == 'return':
+                    entered = saveStarts.pop(id(frame), None)
+                    if entered is not None and name == '__pp_saveFetchedData' and frame.f_locals.get('dbUpdated'):
+                        actual = frame.f_locals.get('nSaved_total', 0)
+                        with traceLock:
+                            savedRows[actual] = savedRows.get(actual, 0)+1
+                            writerStats['saved_calls'] += 1
+                            writerStats['ge100ms'] += time.perf_counter_ns()-entered >= market._PERIODICPROCESSINTERVAL_NS
+                            writerStats['streak1440'] = writerStats['streak1440']+1 if actual == 1440 else 0
+                            writerStats['max_streak1440'] = max(writerStats['max_streak1440'], writerStats['streak1440'])
+            if name == 'runPeriodicProcesses' and event == 'return':
+                original = frame.f_locals.get('self')
+                current = frame.f_locals.get('t_current_ns')
+                with traceLock:
+                    writerStats['gate_calls'] += 1
+                    ran = current is not None and original._Worker__periodicProcess_lastRun_ns == current
+                    writerStats['gate_runs'] += ran
+                    writerStats['gate_skips'] += not ran
             if name in ('__far_onKlineStreamReceival', '__th_onDataStreamReceival') and event == 'call':
                 row = frame.f_locals.get('kline') if name.startswith('__far_') else frame.f_locals['task']['params']['streamedData']
                 with traceLock:
@@ -464,6 +545,34 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                                 phase += '_upsert'
                             elif 'executemany' in line:
                                 phase += '_descriptor_ranges'
+                            if arg.__name__ == 'commit' and caller.f_code.co_name in ('__pp_saveFetchedData', '__pp_saveStreamedData'):
+                                original = caller.f_locals['self']
+                                with original._Worker__taskQueue.mutex:
+                                    queued = original._Worker__taskQueue.queue
+                                    queuedRows = sum(len(task['params']['data']) for task in queued
+                                                     if task and task['type'] == 'saveDataFetchResult')
+                                pending = original._Worker__fetchRequests
+                                params = caller.f_locals.get('pgParams_data', caller.f_locals.get('sqlParams_data_total', {}))
+                                actual = sum(len(rows) for rows in params.values())
+                                now = time.perf_counter_ns()
+                                markerTicks = []
+                                if caller.f_code.co_name == '__pp_saveStreamedData':
+                                    markerTicks = [row[0] for rows in params.values() for row in rows
+                                                   if row[1] == 'BTCUSDT' and row[0] in markersTrace]
+                                with traceLock:
+                                    writerStats['commits'] += 1
+                                    commitLabel = (caller.f_code.co_name, actual)
+                                    commitRows[commitLabel] = commitRows.get(commitLabel, 0)+1
+                                    writerStats['queued_rows_total'] += queuedRows
+                                    writerStats['queued_rows_max'] = max(writerStats['queued_rows_max'], queuedRows)
+                                    writerStats['buffer_before_max'] = max(writerStats['buffer_before_max'], pending['validBufferLength'])
+                                    writerStats['waiting_pause_false'] += queuedRows > 0 and not pending['pauseRequested']
+                                    for tick in markerTicks:
+                                        markersTrace[tick]['save_begin'] = saveStarts.get(id(caller), now)
+                                        markersTrace[tick]['commit_begin'] = now
+                                historyRows = (len(params.get('kline', []))
+                                               if caller.f_code.co_name == '__pp_saveFetchedData' else 0)
+                                commitMeta[key] = (actual, markerTicks, threading.get_ident(), historyRows)
                         active[key] = (time.perf_counter(), 'PG_'+phase+'_'+arg.__name__)
                     elif key in active:
                         started, phase = active.pop(key)
@@ -473,6 +582,19 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                             values[0] += 1
                             values[1] += elapsed
                             values[2] = max(values[2], elapsed)
+                            metadata = commitMeta.pop(key, None)
+                            if metadata is not None and event == 'c_return':
+                                now = time.perf_counter_ns()
+                                writerStats['successful_history_committed'] += metadata[3]
+                                if metadata[3]:
+                                    writerStats['history_last_commit_ns'] = now
+                                writerStats['transaction_streak1440'] = (writerStats['transaction_streak1440']+1
+                                                                         if metadata[0] == 1440 else 0)
+                                writerStats['max_transaction_streak1440'] = max(
+                                    writerStats['max_transaction_streak1440'], writerStats['transaction_streak1440'])
+                                lastCommit[:] = [now, metadata[2]]
+                                for tick in metadata[1]:
+                                    markersTrace[tick]['commit_end'] = now
 
         try:
             check = psycopg2.connect(**settings)
@@ -480,6 +602,7 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
             guard(check, probeID)  # MUST precede any DDL/DML or Worker write connection.
             stage = 'production_SELECT_input'
             chunks, markers = source_input(days, markerCount)
+            symbolNames = source_symbol_names() if os.environ.get('ATM_WRITER_DESCRIPTORS') == '1' else None
             expected = sum(map(len, chunks))
             firstOpen, lastClose = chunks[0][0][0], chunks[-1][-1][1]
             actualDays = len({chunk[0][0]//86400 for chunk in chunks})
@@ -515,7 +638,12 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
             for notification in ('onFetchStatusUpdate', 'onCurrenciesUpdate'):
                 guiIPC.addFARHandler(notification, lambda requester, **params: None,
                                      executionThread=ipc._THREADTYPE_AT, immediateResponse=True)
-            worker = prepare_worker(dataIPC, pool, chunks)
+            worker = prepare_worker(dataIPC, pool, chunks, symbolNames)
+            print(f'WRITER Worker_market_states={len(worker._Worker__marketData)} '
+                  f'inactive={len(worker._Worker__marketData)-1} active_symbol=BTCUSDT '
+                  f'BTCUSDT_iteration_position={list(worker._Worker__marketData).index("BTCUSDT")} '
+                  'optional descriptors read symbol only; metadata/history absent, source unordered names '
+                  'do not prove the historical 961-symbol ordering', flush=True)
             stage = 'isolated_Worker_connection_identity'
             guard(worker._Worker__pgConn_write, probeID)
             dataIPC.addFARHandler('onKlineStreamReceival', worker._Worker__far_onKlineStreamReceival,
@@ -540,6 +668,7 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                   f'parent_change_since_preload_bytes={rssBase-preloadRSS}', flush=True)
             peakRSS, peakChildRSS, peakTaskRows, peakBufferRows = rssBase, 0, 0, 0
             nextPoll, dbHistory, dbMarkers = 0.0, 0, set()
+            finalVerified = False
             nextProgress, countMax, markerPollMax, countTotal, countCalls = 0.0, 0.0, 0.0, 0.0, 0
             while time.monotonic() < deadline:
                 self.assertTrue(producer.is_alive(), 'Producer exited unexpectedly')
@@ -552,7 +681,12 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                 peakBufferRows = max(peakBufferRows, worker._Worker__fetchRequests['validBufferLength'])
                 peakRSS = max(peakRSS, mainProcess.memory_info().rss)
                 peakChildRSS = max(peakChildRSS, childProcess.memory_info().rss)
-                if time.monotonic() >= nextPoll:
+                with traceLock:
+                    committedHistory = writerStats['successful_history_committed']
+                    allMarkerCommits = all('commit_end' in markersTrace.get(marker[0], {}) for marker in markers)
+                finalReady = committedHistory >= expected and allMarkerCommits
+                if ((not finalReadOnly and time.monotonic() >= nextPoll)
+                        or (finalReadOnly and finalReady and not finalVerified)):
                     stage = 'isolated_visibility_SELECT'
                     with observer.cursor() as cur:
                         countStarted = time.perf_counter()
@@ -571,6 +705,10 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                         for timestamp in visible-dbMarkers:
                             markersTrace.setdefault(timestamp, {})['db_visible'] = now
                     dbMarkers |= visible
+                    if finalReadOnly:
+                        finalVerified = True
+                        self.assertEqual(dbHistory, expected, 'Final-only history count mismatch')
+                        self.assertEqual(len(dbMarkers), markerCount, 'Final-only marker visibility mismatch')
                     nextPoll = time.monotonic()+pollSeconds
                     stage = 'original_Worker_observation'
                 if time.monotonic() >= nextProgress:
@@ -585,12 +723,13 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                           f'dispatched_rows={dispatched}/{expected} chunks={dispatchedChunks}/{actualChunks} '
                           f'pending_FARR_rows={pendingRows} task_count={len(queued)} task_rows={taskRows} '
                           f'buffer_rows={worker._Worker__fetchRequests["validBufferLength"]} '
+                          f'history_rows_successfully_committed={committedHistory} '
                           f'db_rows_last_observed={dbHistory} pause={pausesNow} continue={resumesNow} '
                           f'parent_RSS_bytes={mainProcess.memory_info().rss} '
                           f'parent_RSS_delta_handoff_bytes={mainProcess.memory_info().rss-rssBase} '
                           f'producer_input_inclusive_RSS_bytes={childProcess.memory_info().rss} '
                           f'count_query_max_s={countMax:.6f}', flush=True)
-                    nextProgress = time.monotonic()+5
+                    nextProgress = time.monotonic()+(30 if finalReadOnly else 5)
                 if complete.is_set() and dbHistory == expected and len(dbMarkers) == markerCount:
                     break
                 time.sleep(.01)
@@ -613,9 +752,24 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                   f'poll_after_completion_interval_s={pollSeconds}; observer SELECTs consume DB resources '
                   'and block this observer thread MT callback pumping while they execute')
             with traceLock:
+                if finalReadOnly:
+                    historyEnd = writerStats['history_last_commit_ns']
+                    allEnd = max([historyEnd]+[markersTrace[marker[0]]['commit_end'] for marker in markers])
+                    print(f'WRITER FINAL_READ_ONLY comparison_basis=successful_original_commit_return '
+                          f'history_commit_completion_s={(historyEnd-began)/1e9:.6f} '
+                          f'all_input_commit_completion_s={(allEnd-began)/1e9:.6f} '
+                          f'final_verified_history_rows={dbHistory} final_verified_markers={len(dbMarkers)} '
+                          f'observer_COUNT_batches={countCalls}; no observer query during input writes; '
+                          'final COUNT/visibility time is excluded from commit completion', flush=True)
                 for name, (calls, total, maximum) in sorted(timings.items()):
                     print(f'WRITER phase={name} calls={calls} total_s={total:.6f} max_s={maximum:.6f}')
                 print(f'WRITER DB_busy_checks={busy[0]} DB_busy_true={busy[1]}')
+                print(f'WRITER original_gate_ns={market._PERIODICPROCESSINTERVAL_NS} '
+                      f'actual_successful_saved_rows_histogram={savedRows} '
+                      f'precommit_phase_rowcount_histogram={commitRows} stats={writerStats} '
+                      f'successful_save_ge_gate_fraction={writerStats["ge100ms"]/max(1, writerStats["saved_calls"]):.6f} '
+                      'cost includes original save through range/buffer updates and profiler overhead; '
+                      'commit queue snapshots scan task references, not row contents')
                 for index, marker in enumerate(markers):
                     stages = markersTrace.get(marker[0], {})
                     self.assertTrue(all(key in stages for key in ('callback', 'handler', 'db_visible')),
@@ -625,6 +779,12 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                           f'send_to_callback_ms={(stages["callback"]-origin)/1e6:.6f} '
                           f'callback_to_handler_ms={(stages["handler"]-stages["callback"])/1e6:.6f} '
                           f'handler_to_DB_visibility_ms={(stages["db_visible"]-stages["handler"])/1e6:.6f}')
+                    if all(key in stages for key in ('save_begin', 'commit_begin', 'commit_end')):
+                        print(f'WRITER marker_open={marker[0]} '
+                              f'handler_to_save_begin_ms={(stages["save_begin"]-stages["handler"])/1e6:.6f} '
+                              f'save_begin_to_commit_begin_ms={(stages["commit_begin"]-stages["save_begin"])/1e6:.6f} '
+                              f'commit_ms={(stages["commit_end"]-stages["commit_begin"])/1e6:.6f} '
+                              f'send_to_commit_end_ms={(stages["commit_end"]-origin)/1e6:.6f}')
             print('Scope: real original Worker loop/periodic gates/10000-row save/pause threshold, real IPC; '
                   'constructor and config-writing initialDBRead skipped, original literal DDL extracted. '
                   'Actual source rows only, missing minutes not fabricated; fresh isolated hypertables, '
