@@ -5,6 +5,7 @@ ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
 ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
+chunk_eof checks the catalog and saved minutes after the 04:26 ZIL backfill incident.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
 """
 import ast
@@ -354,10 +355,45 @@ def archived(conn, path):
          relative_tolerance=RTOL, absolute_tolerance=ATOL)
 
 
+def chunk_eof(conn):
+    """Read only the two logged chunks and previously observed interior gaps."""
+    started = time.time()
+    with conn.cursor() as cur:
+        cur.execute("SELECT oid, pg_filenode_relation(0, 13307685)::text "
+                    "FROM pg_database WHERE datname=current_database()")
+        database, relation = cur.fetchone()
+        emit('eof_catalog', epoch=started, database_oid=database, current_mapping=relation,
+             limitation='Current relfilenode mapping does not prove incident-time identity.')
+        cur.execute("SELECT chunk_name, hypertable_name, EXTRACT(EPOCH FROM range_start)::bigint, "
+                    "EXTRACT(EPOCH FROM range_end)::bigint, is_compressed "
+                    "FROM timescaledb_information.chunks WHERE chunk_schema='_timescaledb_internal' "
+                    "AND chunk_name IN ('_hyper_1_130_chunk','_hyper_1_131_chunk') ORDER BY chunk_name")
+        chunks = cur.fetchall()
+        emit('eof_chunks', epoch=time.time(), chunks=chunks)
+        if len(chunks) != 2 or any(table != 'klines' for _, table, *_ in chunks):
+            raise ValueError('check logged chunk mapping before row verification')
+        windows = [(name, lower, upper) for name, _, lower, upper, _ in chunks]
+        windows.extend([('five_day_gap', 1606694400, 1607126400), ('one_day_gap', 1759622400, 1759708800)])
+        for label, lower, upper in windows:
+            if not (0 < lower < upper <= int(started) and upper-lower <= 31*86400 and lower % 60 == upper % 60 == 0):
+                raise ValueError('unexpected chunk bounds')
+            for symbol in ('ZILUSDT', 'BTCUSDT'):
+                before = time.time()
+                cur.execute('SELECT count(*), count(DISTINCT time), count(*) FILTER (WHERE '
+                            't_open IS DISTINCT FROM EXTRACT(EPOCH FROM time) OR mod(t_open,60) <> 0 '
+                            'OR t_close IS DISTINCT FROM t_open+59) FROM public.klines '
+                            'WHERE symbol=%s AND time >= to_timestamp(%s) AND time < to_timestamp(%s)',
+                            (symbol, lower, upper))
+                rows, minutes, invalid = cur.fetchone()
+                emit('eof_coverage', epoch=time.time(), label=label, symbol=symbol, lower=lower,
+                     upper_exclusive=upper, expected=(upper-lower)//60, rows=rows, distinct_times=minutes,
+                     invalid_time_rows=invalid, elapsed_ms=round((time.time()-before)*1000, 2))
+
+
 class LiveMultisymbolRecheck(unittest.TestCase):
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'chunk_eof'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
             if mode in ('confirm', 'boundaries', 'metric_ranges'):
@@ -369,13 +405,15 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                 if not (0 < lower < upper <= int(time.time())//60*60 and lower % 60 == upper % 60 == 0 and upper-lower <= 21600):
                     raise ValueError('closed aligned window <=6h required')
                 emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols)
-            else:
+            elif mode == 'archived':
                 path = Path(os.environ['ATM_MULTI_CORELOG'])
                 if not path.is_file() or path.name != '2026-12-13.log':
                     raise ValueError('existing expected core log required')
             conn = connect()
             try:
-                if mode == 'metric_ranges':
+                if mode == 'chunk_eof':
+                    chunk_eof(conn)
+                elif mode == 'metric_ranges':
                     metric_ranges(conn, symbols, lower, upper)
                 elif mode in ('confirm', 'boundaries'):
                     confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
