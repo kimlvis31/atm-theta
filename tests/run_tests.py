@@ -29,6 +29,7 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
+                         'test_live_multisymbol': Path('live/test_live_multisymbol.py'),
                          'test_analyzer_integration': Path('live/test_analyzer_integration.py'),
                          'test_live_collection': Path('live/test_live_collection.py'),
                          'test_live_history_rate': Path('live/test_live_history_rate.py'),
