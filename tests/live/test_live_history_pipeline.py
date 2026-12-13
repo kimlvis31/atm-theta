@@ -43,7 +43,6 @@ def minimal_worker(ipcA):
     from common.comm import ipc
     worker = market.Worker.__new__(market.Worker)
     worker._Worker__ipcA = ipcA
-    worker._Worker__taskQueue = queue.Queue()
     targets = ('kline', 'depth', 'aggTrade', 'metric')
     requests = {'active': {target: {} for target in targets},
                 'pauseRequested': False, 'validBufferLength': 0}
@@ -310,6 +309,22 @@ class RecordingIPC:
 
 
 class LiveHistoryFlowControlTests(unittest.TestCase):
+    def loop_worker(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from edge_dispatch import _worker
+        worker, _ = _worker()
+        worker._Worker__marketData = {}
+        worker._Worker__periodicProcesses = {}
+        worker._Worker__periodicProcess_lastRun_ns = 0
+        worker._Worker__taskPool = ThreadPoolExecutor(max_workers=1)
+        worker._Worker__pgCursor_write = None
+        worker._Worker__pgConn_write = None
+        class Pool:
+            def closeall(self):
+                pass
+        worker._Worker__pgPool = Pool()
+        return worker
+
     def api(self):
         from live.core.exchange.binance_api import BinanceAPIManager
         api = BinanceAPIManager.__new__(BinanceAPIManager)
@@ -377,11 +392,7 @@ class LiveHistoryFlowControlTests(unittest.TestCase):
         self.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
 
     def test_stream_history_fifo_and_control_priority(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from edge_dispatch import _worker
-        worker, _ = _worker()
-        worker._Worker__marketData = {}
-        worker._Worker__taskQueue_priority = queue.Queue()
+        worker = self.loop_worker()
         seen = []
         worker._Worker__taskHandlers = {'record': lambda task: seen.append(task['label'])}
         for target, labels in ((worker._Worker__taskQueue_priority, ('control1', 'control2')),
@@ -390,18 +401,121 @@ class LiveHistoryFlowControlTests(unittest.TestCase):
                                (worker._Worker__taskQueue_fetch, ('history1', 'history2'))):
             for label in labels:
                 target.put({'type': 'record', 'label': label})
-        worker._Worker__periodicProcesses = {}
-        worker._Worker__periodicProcess_lastRun_ns = 0
-        worker._Worker__taskPool = ThreadPoolExecutor(max_workers=1)
-        worker._Worker__pgCursor_write = None
-        worker._Worker__pgConn_write = None
-        class Pool:
-            def closeall(self):
-                pass
-        worker._Worker__pgPool = Pool()
         worker._Worker__shuttingDown = True
         worker._Worker__processLoop()
         self.assertEqual(seen, ['control1', 'control2', 'normal', 'stream1', 'history1', 'stream2', 'history2'])
+
+    def test_every_queue_put_wakes_worker(self):
+        worker = self.loop_worker()
+        try:
+            for name in ('taskQueue_priority', 'taskQueue', 'taskQueue_stream', 'taskQueue_fetch'):
+                pending = getattr(worker, '_Worker__'+name)
+                for put in (pending.put, pending.put_nowait):
+                    worker._Worker__taskWakeEvent.clear()
+                    task = {'type': 'record'}
+                    put(task)
+                    self.assertTrue(worker._Worker__taskWakeEvent.is_set())
+                    self.assertIs(pending.get_nowait(), task)
+        finally:
+            worker._Worker__taskPool.shutdown(wait=True)
+
+    def test_enqueue_after_empty_check_keeps_wakeup(self):
+        import threading
+        from live.core.market_data.market import _WorkerTaskQueue
+        worker = self.loop_worker()
+        class WakeEvent:
+            def __init__(self):
+                self.event = threading.Event()
+                self.signaledWaits = []
+            def set(self):
+                self.event.set()
+            def clear(self):
+                self.event.clear()
+            def wait(self, timeout):
+                self.signaledWaits.append(self.event.is_set())
+                return self.event.wait(timeout)
+        wake = WakeEvent()
+        class QueueAfterEmpty(_WorkerTaskQueue):
+            armed = True
+            def get_nowait(self):
+                try:
+                    return super().get_nowait()
+                except queue.Empty:
+                    if self.armed:
+                        self.armed = False
+                        self.put_nowait({'type': 'record'})
+                    raise
+        worker._Worker__taskWakeEvent = wake
+        for name in ('taskQueue_priority', 'taskQueue', 'taskQueue_stream'):
+            setattr(worker, '_Worker__'+name, _WorkerTaskQueue(wake))
+        worker._Worker__taskQueue_fetch = QueueAfterEmpty(wake)
+        worker._Worker__periodicProcess_lastRun_ns = time.perf_counter_ns()
+        seen = []
+        def record(task):
+            seen.append(task['type'])
+            worker._Worker__shuttingDown = True
+        worker._Worker__taskHandlers = {'record': record}
+        worker._Worker__processLoop()
+        self.assertEqual(seen, ['record'])
+        self.assertEqual(wake.signaledWaits, [True])
+
+    def test_periodic_error_waits_until_next_deadline(self):
+        worker = self.loop_worker()
+        waits = []
+        class WakeEvent:
+            def clear(self):
+                pass
+            def wait(self, timeout):
+                waits.append(timeout)
+                if timeout > 0:
+                    worker._Worker__shuttingDown = True
+        worker._Worker__taskWakeEvent = WakeEvent()
+        worker._Worker__taskHandlers = {}
+        def failed():
+            raise RuntimeError('Expected periodic failure')
+        worker._Worker__periodicProcesses = {'failed': failed}
+        worker._Worker__processLoop()
+        self.assertEqual(len(waits), 2)
+        self.assertEqual(waits[0], 0)
+        self.assertGreater(waits[1], 0)
+        self.assertLessEqual(waits[1], .1)
+
+    def test_fetch_classification_preserves_mixed_sources_and_import_filter(self):
+        from edge_dispatch import _worker, _row
+        from edge_inputs import T, S
+        from live.core.market_data import market
+        sources = (market.FORMATTEDDATATYPE_FETCHED, market.FORMATTEDDATATYPE_DUMMY,
+                   market.FORMATTEDDATATYPE_INCOMPLETE, market.FORMATTEDDATATYPE_EMPTY,
+                   market.FORMATTEDDATATYPE_INCOMPLETE, market.FORMATTEDDATATYPE_STREAMED)
+        for target in ('kline', 'depth', 'aggTrade', 'metric'):
+            for kind in ('FILL', 'REFETCH'):
+                worker, state = _worker()
+                base = _row(target)
+                rows = [(T+60*index, T+60*index+59, *base[2:-2], True, source)
+                        for index, source in enumerate(sources)]
+                if target == 'metric':
+                    rows[2] = (T+120, T+179, 1.0, None, None, True, market.FORMATTEDDATATYPE_INCOMPLETE)
+                rows[4] = (T+240, T+299, *([None]*len(base[2:-2])), True, market.FORMATTEDDATATYPE_INCOMPLETE)
+                if kind == 'REFETCH':
+                    state[f'_fetch_{target}s_import']['availableRanges'] = [[T+180, T+239]]
+                requests = worker._Worker__fetchRequests
+                requests['active'][target][7] = {'symbol': S, 'type': kind, 'fetchedRanges': [], 'fetchTargetRanges': [[T, T+359]]}
+                worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', 7,
+                    {'target': target, 'fetchedRange': [T, T+359], 'status': 'complete', 'data': rows, 'dispatchID': 42})
+                worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+                buffer = state[f'_fetch_{target}s_{kind.lower()}']
+                expectedIndexes = ([0, 2, 5] if target == 'metric' else [0, 5]) if kind == 'REFETCH' else list(range(6))
+                self.assertEqual(buffer['data'], [rows[index] for index in expectedIndexes])
+                self.assertEqual(requests['validBufferLength'], (4 if target == 'metric' else 3) if kind == 'FILL' else len(expectedIndexes))
+                self.assertEqual(requests['queuedRows'], 0)
+                self.assertEqual(requests['bufferedRows'], len(expectedIndexes))
+                self.assertFalse(requests['active'][target])
+                if kind == 'FILL':
+                    self.assertEqual(buffer['dummyRanges'], [[T+60, T+119], [T+240, T+299]] if target == 'metric'
+                                     else [[T+60, T+179], [T+240, T+299]])
+                acknowledgements = [kwargs for method, args, kwargs in worker._Worker__ipcA.calls
+                                    if method == 'sendFAR' and kwargs.get('functionID') == 'acknowledgeMarketDataFetch']
+                self.assertEqual(len(acknowledgements), 1)
 
     def test_empty_completion_and_partial_metric_refetch(self):
         from edge_dispatch import _worker

@@ -446,6 +446,55 @@ def run(bench):
 
         bench('Worker.__pp_saveFetchedData', '저장 상한 + 1행, 일시정지 상태', prepare_bulk, repeats=5)
 
+        def prepare_late_bulk_conflict(existing=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            count = market._STORAGEINSERT_PLAIN_MINROWS
+            candles = [kline(T+60*index) for index in range(count)]
+            if existing:
+                conflict_ts = T+60*count
+                seed_row(worker, schema, conflict_ts)
+                worker._Worker__marketData[S]['klines_availableRanges'] = [[conflict_ts,conflict_ts+59]]
+                duplicate = list(kline(conflict_ts))
+            else:
+                duplicate = list(candles[0])
+            duplicate[market.KLINDEX_CLOSEPRICE] = 999.0
+            candles.append(tuple(duplicate))
+            fetched(worker, candles)
+
+            def check(result):
+                actual = rows(settings)
+                expected_count = count+int(existing)
+                assert actual == [(T+60*index,T+60*index+59,101.0,market.FORMATTEDDATATYPE_FETCHED)
+                                  for index in range(expected_count)]
+                state = worker._Worker__marketData[S]
+                assert not state['_fetch_klines_fill']['data']
+                assert state['klines_availableRanges'] == [[T,T+60*expected_count-1]]
+                assert worker._Worker__fetchRequests['validBufferLength'] == 0
+                assert 'Conflicting Stored Rows' in output.getvalue() if existing else 'Conflicting Duplicate Rows' in output.getvalue()
+                if not existing:
+                    assert 'Conflicting Stored Rows' not in output.getvalue(), 'savepoint 이전 페이지가 rollback되지 않았습니다'
+                return '일반 INSERT 첫 페이지 이후 PK 충돌·전체 batch savepoint rollback·기존 안전 경로로 무손실 복구'
+            return worker._Worker__pp_saveFetchedData, check, cleanup
+
+        bench('Worker.__pp_saveFetchedData', '일반 INSERT 두 번째 페이지의 배치 내부 PK 충돌', prepare_late_bulk_conflict, repeats=3)
+        bench('Worker.__pp_saveFetchedData', '일반 INSERT 두 번째 페이지의 기존 DB PK 충돌', lambda: prepare_late_bulk_conflict(True), repeats=3)
+
+        def prepare_idle_save(streamed=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            cursor = worker._Worker__pgCursor_write
+            cursor.execute('SELECT 42')
+            previous_query = cursor.query
+            save = worker._Worker__pp_saveStreamedData if streamed else worker._Worker__pp_saveFetchedData
+
+            def check(result):
+                assert result is None and cursor.query == previous_query
+                worker._Worker__pgConn_write.rollback()
+                return '빈 버퍼 주기 호출에서 DB busy 검사와 SQL 없이 반환'
+            return save, check, cleanup
+
+        bench('Worker.__pp_saveStreamedData', '빈 stream 버퍼의 DB 질의 생략', lambda: prepare_idle_save(True), repeats=3)
+        bench('Worker.__pp_saveFetchedData', '빈 fetched 버퍼의 DB 질의 생략', prepare_idle_save, repeats=3)
+
         def prepare_initial(edge=False):
             extra = ExitStack()
             try:

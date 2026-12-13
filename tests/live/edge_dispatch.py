@@ -26,7 +26,6 @@ def _worker():
                                               'dummyRanges': None}
     worker._Worker__ipcA = IPC()
     worker._Worker__marketData = {S: state}
-    worker._Worker__taskQueue = queue.Queue()
     worker._Worker__fetchRequests = {
         'pending': {target: set() for target in TARGETS},
         'active': {target: {} for target in TARGETS},

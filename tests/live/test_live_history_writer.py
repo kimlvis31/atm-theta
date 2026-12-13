@@ -28,7 +28,6 @@ import linecache
 import multiprocessing
 import os
 from pathlib import Path
-import queue
 import re
 import sys
 import textwrap
@@ -418,7 +417,6 @@ def prepare_worker(assistant, pool, chunks, symbolNames=None):
         status[f'fetchSpeed_{target}'] = None
     fields = {'ipcA': assistant, 'dmConfig': {'print_Error': True, 'print_Warning': True, 'print_Update': False},
               'marketData': {'BTCUSDT': state}, 'fetchRequests': requests, 'fetchStatus': status,
-              'taskQueue': queue.Queue(), 'taskQueue_priority': queue.Queue(),
               'taskPool': ThreadPoolExecutor(max_workers=1), 'pgPool': pool,
               'periodicProcess_lastRun_ns': 0, 'periodicProcess_lastStreamDataSaved_s': 0}
     for name, value in fields.items():
@@ -480,6 +478,7 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
         stop = None
         traceLock = threading.Lock()
         timings, markersTrace, busy = {}, {}, [0, 0]
+        writeStages = {}
         active = {}
         saveStarts, commitMeta = {}, {}
         savedRows, commitRows = {}, {}
@@ -598,6 +597,25 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                             values[0] += 1
                             values[1] += elapsed
                             values[2] = max(values[2], elapsed)
+                            if phase.endswith('_upsert_execute'):
+                                # Keep the original aggregate and split its time by SQL operation.
+                                # Discard SQL text and parameter values; only the operation is reported.
+                                query = owner.query or b''
+                                prefix = query[:48].split(None, 1)
+                                op = prefix[0].upper() if prefix else b''
+                                if op == b'INSERT':
+                                    suffix = query[-2048:].upper()
+                                    kind = ('repair' if b'DO UPDATE' in suffix else
+                                            'insert_ignore' if b'DO NOTHING' in suffix else 'insert')
+                                elif op in (b'SAVEPOINT', b'RELEASE', b'ROLLBACK'):
+                                    kind = 'savepoint'
+                                else:
+                                    kind = 'diagnostic' if op == b'SELECT' else 'other'
+                                stageKey = (phase, kind)
+                                stageStats = writeStages.setdefault(stageKey, [0, 0., 0])
+                                stageStats[0] += 1
+                                stageStats[1] += elapsed
+                                stageStats[2] += event == 'c_exception'
                             metadata = commitMeta.pop(key, None)
                             if metadata is not None and event == 'c_return':
                                 now = time.perf_counter_ns()
@@ -779,6 +797,8 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                           'final COUNT/visibility time is excluded from commit completion', flush=True)
                 for name, (calls, total, maximum) in sorted(timings.items()):
                     print(f'WRITER phase={name} calls={calls} total_s={total:.6f} max_s={maximum:.6f}')
+                for (phase, kind), (calls, total, errors) in sorted(writeStages.items()):
+                    print(f'WRITER sql_parent={phase} operation={kind} calls={calls} total_s={total:.6f} errors={errors}')
                 print(f'WRITER DB_busy_checks={busy[0]} DB_busy_true={busy[1]}')
                 print(f'WRITER original_gate_ns={market._PERIODICPROCESSINTERVAL_NS} '
                       f'actual_successful_saved_rows_histogram={savedRows} '

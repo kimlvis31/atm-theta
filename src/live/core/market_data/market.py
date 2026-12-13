@@ -153,6 +153,9 @@ PGQUERY_FETCHSAVE_DRANGES = {'kline':    "UPDATE descriptors SET klines_dummyran
                              'depth':    "UPDATE descriptors SET depths_dummyranges = %s::jsonb WHERE symbol = %s",
                              'aggTrade': "UPDATE descriptors SET aggTrades_dummyranges = %s::jsonb WHERE symbol = %s",
                              'metric':   "UPDATE descriptors SET metrics_dummyranges = %s::jsonb WHERE symbol = %s"}
+_STORAGEINSERT_PLAIN_MINROWS = 1000
+_STORAGE_CONFLICT_QUERIES = {}
+_STORAGE_INSERT_IGNORE = {target: query+' ON CONFLICT (time, symbol) DO NOTHING' for target, query in PGQUERY_FETCHSAVE_DATA.items()}
 
 def mergeRangeToRanges(ranges, range_new):
     if ranges is None: 
@@ -244,6 +247,16 @@ def checkNewRangeOverlap(ranges, range_new):
     grc = getRangesClassification
     return any(grc(bRange, range_new) not in (0b0000, 0b1111) for bRange in ranges)
 
+class _WorkerTaskQueue(queue.Queue):
+    def __init__(self, wakeEvent):
+        super().__init__()
+        self.__wakeEvent = wakeEvent
+
+    def put(self, item, block = True, timeout = None):
+        super().put(item, block = block, timeout = timeout)
+        self.__wakeEvent.set()
+
+
 class Worker:
     def __init__(self, path_project, dmConfig, ipcA, portNumber, recipientProcesses = None):
         #[1]: Base Parameters & Instances
@@ -315,8 +328,6 @@ class Worker:
 
         #[6]: Task Handling Setup
         #---[6-1]: Tasks Queue, Worker Thread, Task Pool, and PostgreSQL Pool
-        self.__taskQueue_priority = queue.Queue()
-        self.__taskQueue          = queue.Queue()
         self.__wThread            = threading.Thread(target = self.__processLoop, args = (), daemon = False)
         self.__taskPool           = ThreadPoolExecutor(max_workers=10, thread_name_prefix="apw_dm_market_tpool")
         self.__pgPool             = self.__getPGThreadedConnectionPool(minConn = 1, maxConn = 12)
@@ -432,9 +443,12 @@ class Worker:
         logger               = self.__logger
         dataQueues           = (self.__taskQueue_stream, self.__taskQueue_fetch)
         nextDataQueue        = 0
+        wakeEvent            = self.__taskWakeEvent
+        periodicDeadline_ns  = self.__periodicProcess_lastRun_ns+_PERIODICPROCESSINTERVAL_NS
         
         #[2]: Task Handling Loop
         while True:
+            wakeEvent.clear()
             #[2-1]: Handling Attempt
             task = None
             try:
@@ -462,7 +476,8 @@ class Worker:
             except queue.Empty:
                 if self.__shuttingDown:
                     break
-                time.sleep(0.01)
+                wait_s = max(0, (periodicDeadline_ns-time.perf_counter_ns())/1e9)
+                wakeEvent.wait(wait_s)
                 continue
             #[2-3]: Exception Handling
             except Exception as e: 
@@ -475,9 +490,14 @@ class Worker:
                        color   = 'light_red')
             #[2-4]: Periodic Process
             finally:
-                runPeriodicProcesses()
+                now_ns = time.perf_counter_ns()
+                if periodicDeadline_ns <= now_ns:
+                    runPeriodicProcesses()
+                    periodicDeadline_ns = max(now_ns, self.__periodicProcess_lastRun_ns)+_PERIODICPROCESSINTERVAL_NS
         
         #[3]: Finish Producers Before Draining Their Final Save Tasks
+        self.__fetchRequests.get('recovery', {}).clear()
+        self.__fetchRequests.get('recoveryQueue', []).clear()
         self.__taskPool.shutdown(wait=True)
         for pendingQueue in (tQueue_priority, tQueue, *dataQueues):
             while not pendingQueue.empty():
@@ -490,12 +510,14 @@ class Worker:
                         logger(message = f'Market Shutdown Task Failed: {e}\n{traceback.format_exc()}', logType = 'Error', color = 'light_red')
         self.__periodicProcess_lastStreamDataSaved_s = 0
         runPeriodicProcesses(ignoreTimer = True)
-        while self.__pendingFetchRows():
-            before = self.__pendingFetchRows()
+        before = self.__pendingFetchRows()
+        while before:
             self.__pp_saveFetchedData()
-            if self.__pendingFetchRows() >= before:
+            after = self.__pendingFetchRows()
+            if after >= before:
                 self.__shutdownError = RuntimeError(f'Market shutdown retained {before} unsaved fetched rows')
                 break
+            before = after
         if any(state[f'_stream_{target}s']['ranges'] for state in self.__marketData.values()
                for target in ('kline', 'depth', 'aggTrade', 'metric')):
             self.__shutdownError = RuntimeError('Market shutdown retained unsaved streamed ranges')
@@ -510,8 +532,11 @@ class Worker:
         self.__pgPool.closeall()
 
     def __initializeFetchDispatchState(self):
-        self.__taskQueue_fetch  = queue.Queue()
-        self.__taskQueue_stream = queue.Queue()
+        self.__taskWakeEvent = threading.Event()
+        self.__taskQueue_priority = _WorkerTaskQueue(self.__taskWakeEvent)
+        self.__taskQueue          = _WorkerTaskQueue(self.__taskWakeEvent)
+        self.__taskQueue_fetch    = _WorkerTaskQueue(self.__taskWakeEvent)
+        self.__taskQueue_stream   = _WorkerTaskQueue(self.__taskWakeEvent)
         self.__fetchFlowLock    = threading.RLock()
         self.__fetchRequests['queuedRows'] = 0
         self.__fetchRequests['bufferedRows'] = self.__fetchRequests['validBufferLength']
@@ -529,19 +554,22 @@ class Worker:
 
     def __updateFetchFlowControl(self, allowResume = True):
         with self.__fetchFlowLock:
-            fReqs = self.__fetchRequests
-            nRows = fReqs['queuedRows']+fReqs['bufferedRows']
-            pause = self.__shuttingDown or _FETCHPAUSETHRESHOLD <= nRows
-            if fReqs['pauseRequested'] and _FETCHPAUSETHRESHOLD//2 < nRows:
-                pause = True
-            if pause == fReqs['pauseRequested'] or (not pause and not allowResume):
-                return
-            self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI',
-                                functionID = 'pauseMarketDataFetch' if pause else 'continueMarketDataFetch',
-                                functionParams = None, farrHandler = None)
-            fReqs['pauseRequested'] = pause
-            self.__logger(message = f'History Fetch {"Paused" if pause else "Resumed"}: queued={fReqs["queuedRows"]}, buffered={fReqs["bufferedRows"]}',
-                          logType = 'Update', color = 'light_green')
+            self.__updateFetchFlowControl_locked(allowResume)
+
+    def __updateFetchFlowControl_locked(self, allowResume = True):
+        fReqs = self.__fetchRequests
+        nRows = fReqs['queuedRows']+fReqs['bufferedRows']
+        pause = self.__shuttingDown or _FETCHPAUSETHRESHOLD <= nRows
+        if fReqs['pauseRequested'] and _FETCHPAUSETHRESHOLD//2 < nRows:
+            pause = True
+        if pause == fReqs['pauseRequested'] or (not pause and not allowResume):
+            return
+        self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI',
+                            functionID = 'pauseMarketDataFetch' if pause else 'continueMarketDataFetch',
+                            functionParams = None, farrHandler = None)
+        fReqs['pauseRequested'] = pause
+        self.__logger(message = f'History Fetch {"Paused" if pause else "Resumed"}: queued={fReqs["queuedRows"]}, buffered={fReqs["bufferedRows"]}',
+                      logType = 'Update', color = 'light_green')
 
     def __far_probeMarketDataFetchDispatches(self, requester, dispatchIDs):
         if requester != 'BINANCEAPI':
@@ -585,6 +613,7 @@ class Worker:
         self.__shuttingDown = True
         self.__fetchRequests.get('recovery', {}).clear()
         self.__fetchRequests.get('recoveryQueue', []).clear()
+        self.__taskWakeEvent.set()
         self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI', functionID = 'pauseMarketDataFetch',
                             functionParams = None, farrHandler = None)
         if self.__wThread.is_alive():
@@ -654,13 +683,15 @@ class Worker:
                           logType='Warning', color='light_yellow')
         return list(unique.values())
 
-    def __writeStorageRows(self, pgCursor, target, rows):
-        # New rows use one INSERT, without diagnostic SELECTs or returned payloads.
+    def __storageConflictQueries(self, target):
+        cached = _STORAGE_CONFLICT_QUERIES.get(target)
+        if cached is not None:
+            return cached
         columns = PGQUERY_FETCHSAVE_DATA[target].split('(', 1)[1].split(')', 1)[0].strip()
         names = [name.strip() for name in columns.split(',')]
         table = f'{target}s'.lower()
         source = names[-1]
-        insert = PGQUERY_FETCHSAVE_DATA[target] + ' ON CONFLICT (time, symbol) DO NOTHING'
+        insert = _STORAGE_INSERT_IGNORE[target]
         assignments = ', '.join(f'{name}=COALESCE({table}.{name}, EXCLUDED.{name})' for name in names[2:-1])
         changed = ' OR '.join(f'({table}.{name} IS NULL AND EXCLUDED.{name} IS NOT NULL)' for name in names[2:-1])
         if target == 'metric':
@@ -688,12 +719,34 @@ class Worker:
                             'ntrades': 'integer', 'ntrades_buy': 'integer', 'ntrades_sell': 'integer', source: 'integer'}
         diagnostic_template = '('+', '.join('to_timestamp(%s)' if name == 'time' else
                                               '%s::'+diagnostic_types.get(name, 'double precision') for name in names)+')'
+        cached = (insert, repair, diagnostic, diagnostic_template)
+        _STORAGE_CONFLICT_QUERIES[target] = cached
+        return cached
+
+    def __writeStorageRows(self, pgCursor, target, rows):
+        # One savepoint protects every page: a late duplicate must also roll back
+        # earlier pages before applying the deterministic conflict handling.
+        if _STORAGEINSERT_PLAIN_MINROWS <= len(rows):
+            pgCursor.execute('SAVEPOINT market_data_insert')
+            try:
+                execute_values(cur=pgCursor, sql=PGQUERY_FETCHSAVE_DATA[target], argslist=rows,
+                               template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
+            except psycopg2.errors.UniqueViolation:
+                pgCursor.execute('ROLLBACK TO SAVEPOINT market_data_insert')
+                pgCursor.execute('RELEASE SAVEPOINT market_data_insert')
+            else:
+                pgCursor.execute('RELEASE SAVEPOINT market_data_insert')
+                return rows
+        if 1 < len(rows):
+            rows = self.__prepareStorageRows(target, rows)
+        insert = _STORAGE_INSERT_IGNORE[target]
         for offset in range(0, len(rows), 1000):
             page = rows[offset:offset+1000]
             execute_values(cur=pgCursor, sql=insert, argslist=page,
                            template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
             if pgCursor.rowcount == len(page):
                 continue
+            insert, repair, diagnostic, diagnostic_template = self.__storageConflictQueries(target)
             execute_values(cur=pgCursor, sql=diagnostic, argslist=page,
                            template=diagnostic_template, page_size=1000)
             conflicts = pgCursor.fetchone()[0]
@@ -702,32 +755,39 @@ class Worker:
                               logType='Warning', color='light_yellow')
             execute_values(cur=pgCursor, sql=repair, argslist=page,
                            template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
+        return rows
 
     def __decompressStorageChunks(self, pgCursor, data, checkRecent = False):
         from bisect import bisect_left
         # Both configured compression paths target data older than seven days.
         # A failed write checks recent chunks as well on its next retry.
         cutoff = time.time()-7*86400
-        timestamps = {f'{target}s'.lower(): sorted({row[0] for row in rows if checkRecent or row[0] < cutoff})
+        timestamps = {f'{target}s'.lower(): [row[0] for row in rows if checkRecent or row[0] < cutoff]
                       for target, rows in data.items() if rows}
         timestamps = {table: times for table, times in timestamps.items() if times}
         if not timestamps:
             return []
         # At most four bounds; resolve the actual relation's schema through regclass.
-        bounds = [(table, times[0], times[-1]+1) for table, times in timestamps.items()]
+        bounds = [(table, min(times), max(times)+1) for table, times in timestamps.items()]
         batch_decompress_query = """WITH target_chunks AS (
-            SELECT DISTINCT c.chunk_schema, c.chunk_name, c.hypertable_name,
+            SELECT c.chunk_schema, c.chunk_name, c.hypertable_name,
                    EXTRACT(EPOCH FROM c.range_start), EXTRACT(EPOCH FROM c.range_end)
             FROM (VALUES %s) AS bounds(table_name, first_ts, after_ts)
             JOIN pg_class h ON h.oid=to_regclass(bounds.table_name)
             JOIN pg_namespace n ON n.oid=h.relnamespace
-            JOIN timescaledb_information.chunks c
-              ON c.hypertable_schema=n.nspname AND c.hypertable_name=h.relname
-            WHERE c.is_compressed AND c.range_start < to_timestamp(bounds.after_ts)
-              AND c.range_end > to_timestamp(bounds.first_ts)
+            JOIN LATERAL (
+                SELECT c.chunk_schema, c.chunk_name, c.hypertable_name, c.range_start, c.range_end
+                FROM timescaledb_information.chunks c
+                WHERE c.hypertable_schema=n.nspname AND c.hypertable_name=h.relname AND c.is_compressed
+                OFFSET 0
+            ) c ON c.range_start < to_timestamp(bounds.after_ts)
+               AND c.range_end > to_timestamp(bounds.first_ts)
         ) SELECT * FROM target_chunks"""
         execute_values(cur=pgCursor, sql=batch_decompress_query, argslist=bounds, page_size=4)
         candidates = pgCursor.fetchall()
+        if not candidates:
+            return []
+        timestamps = {table: sorted(set(times)) for table, times in timestamps.items()}
         chunks = []
         for schema, name, table, start, end in candidates:
             times = timestamps[table]
@@ -787,8 +847,6 @@ class Worker:
         #[1]: Timer & DB Condition Check
         t_current_s = time.perf_counter()
         if t_current_s-self.__periodicProcess_lastStreamDataSaved_s < _STREAMDATASAVEINTERVAL_S: return
-        if self.__checkDBBusy(): return
-        self.__periodicProcess_lastStreamDataSaved_s = t_current_s
 
         #[2]: Instances
         pgConn   = self.__pgConn_write
@@ -946,36 +1004,36 @@ class Worker:
         #[4]: DB Update
         #---[4-2]: Queries Execution
         dbUpdated = False
+        if stream_slices and self.__checkDBBusy(): return
+        self.__periodicProcess_lastStreamDataSaved_s = t_current_s
         if stream_slices:
             #[4-2-1]: Expeceted Behavior
             try:
-                for target in sqlParams_data_total:
-                    sqlParams_data_total[target] = self.__prepareStorageRows(target, sqlParams_data_total[target])
                 decompressed_chunks = self.__decompressStorageChunks(pgCursor, sqlParams_data_total, getattr(self, '_Worker__streamStorageRetry', False))
                 #[4-2-1-1]: Klines
                 if sqlParams_data_total['kline']:
-                    self.__writeStorageRows(pgCursor, 'kline', sqlParams_data_total['kline'])
+                    sqlParams_data_total['kline'] = self.__writeStorageRows(pgCursor, 'kline', sqlParams_data_total['kline'])
                 if sqlParams_aRanges_total['kline']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES['kline'], sqlParams_aRanges_total['kline'])
                 if sqlParams_dRanges_total['kline']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_DRANGES['kline'], sqlParams_dRanges_total['kline'])
                 #[4-2-1-2]: Depths
                 if sqlParams_data_total['depth']:
-                    self.__writeStorageRows(pgCursor, 'depth', sqlParams_data_total['depth'])
+                    sqlParams_data_total['depth'] = self.__writeStorageRows(pgCursor, 'depth', sqlParams_data_total['depth'])
                 if sqlParams_aRanges_total['depth']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES['depth'], sqlParams_aRanges_total['depth'])
                 if sqlParams_dRanges_total['depth']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_DRANGES['depth'], sqlParams_dRanges_total['depth'])
                 #[4-2-1-3]: AggTrades
                 if sqlParams_data_total['aggTrade']:
-                    self.__writeStorageRows(pgCursor, 'aggTrade', sqlParams_data_total['aggTrade'])
+                    sqlParams_data_total['aggTrade'] = self.__writeStorageRows(pgCursor, 'aggTrade', sqlParams_data_total['aggTrade'])
                 if sqlParams_aRanges_total['aggTrade']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES['aggTrade'], sqlParams_aRanges_total['aggTrade'])
                 if sqlParams_dRanges_total['aggTrade']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_DRANGES['aggTrade'], sqlParams_dRanges_total['aggTrade'])
                 #[4-2-1-4]: Metrics
                 if sqlParams_data_total['metric']:
-                    self.__writeStorageRows(pgCursor, 'metric', sqlParams_data_total['metric'])
+                    sqlParams_data_total['metric'] = self.__writeStorageRows(pgCursor, 'metric', sqlParams_data_total['metric'])
                 if sqlParams_aRanges_total['metric']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES['metric'], sqlParams_aRanges_total['metric'])
                 metric_dummy_updates = {symbol: updates['metric'] for symbol, updates in dRanges_new_updated.items() if 'metric' in updates}
@@ -1088,9 +1146,6 @@ class Worker:
                           color   = 'light_green')
     
     def __pp_saveFetchedData(self):
-        #[1]: DB Condition Check
-        if self.__checkDBBusy(): return
-
         #[2]: Instances
         md               = self.__marketData
         fReqs            = self.__fetchRequests
@@ -1121,10 +1176,13 @@ class Worker:
                     #[3-2]: Data Selection
                     nSliced     = 0
                     nBufferData = len(fBuffer_data)
+                    data_selected_valid = []
                     while nSliced < nBufferData and 0 < nRemaining:
+                        row = fBuffer_data[nSliced]
                         nSliced += 1
-                        if self.__isSavableMarketRow(target, fBuffer_data[nSliced-1]):
+                        if row[dIdx_source] not in _FORMATTEDDATATYPE_NOSAVE or (target == 'metric' and self.__isSavableMarketRow(target, row)):
                             nRemaining -= 1
+                            data_selected_valid.append(row)
                     data_selected = fBuffer['data'][:nSliced]
                     data_slice_counts[target][(symbol, fType)] = nSliced
 
@@ -1181,7 +1239,7 @@ class Worker:
                                            kl[KLINDEX_VOLBASETAKERBUY],  # base asset volume (taker-buy)
                                            kl[KLINDEX_VOLQUOTETAKERBUY], # quote asset volume (taker-buy)
                                            kl[KLINDEX_SOURCE]            # kline type
-                                          ) for kl in data_selected if kl[KLINDEX_SOURCE] not in _FORMATTEDDATATYPE_NOSAVE]
+                                          ) for kl in data_selected_valid]
                     elif target == 'depth':
                         data_formatted = [(depth[DEPTHINDEX_OPENTIME],  # openTS (for to_timestamp(%s))
                                            symbol,                      # symbol
@@ -1200,7 +1258,7 @@ class Worker:
                                            depth[DEPTHINDEX_ASKS4],     # asks4 ( 3.0% ~  4.0%)
                                            depth[DEPTHINDEX_ASKS5],     # asks5 ( 4.0% ~  5.0%)
                                            depth[DEPTHINDEX_SOURCE]     # depth type
-                                          ) for depth in data_selected if depth[DEPTHINDEX_SOURCE] not in _FORMATTEDDATATYPE_NOSAVE]
+                                          ) for depth in data_selected_valid]
                     elif target == 'aggTrade':
                         data_formatted = [(at[ATINDEX_OPENTIME],     # openTS (for to_timestamp(%s))
                                            symbol,                   # symbol
@@ -1213,7 +1271,7 @@ class Worker:
                                            at[ATINDEX_NOTIONALBUY],  # notional_buy
                                            at[ATINDEX_NOTIONALSELL], # notional_sell
                                            at[ATINDEX_SOURCE]        # aggTrade type
-                                          ) for at in data_selected if at[ATINDEX_SOURCE] not in _FORMATTEDDATATYPE_NOSAVE]
+                                          ) for at in data_selected_valid]
                     elif target == 'metric':
                         data_formatted = [(metric[METRICINDEX_OPENTIME],          # openTS (for to_timestamp(%s))
                                            symbol,                                # symbol
@@ -1223,13 +1281,14 @@ class Worker:
                                            metric[METRICINDEX_OPENINTERESTVALUE], # open_interest_value
                                            metric[METRICINDEX_LONGSHORTRATIO],    # long_short_ratio
                                            metric[METRICINDEX_SOURCE]             # metric type
-                                          ) for metric in data_selected if self.__isSavableMarketRow('metric', metric)]
+                                          ) for metric in data_selected_valid]
                     data_collected[target].extend(data_formatted)
                     if nRemaining <= 0: break
                 if nRemaining <= 0: break
             if nRemaining <= 0: break
         if not any(data_slice_counts[target] for target in ('kline', 'depth', 'aggTrade', 'metric')):
             return
+        if self.__checkDBBusy(): return
         
         #[4]: SQL Parameters
         pgParams_data = {'kline':    data_collected['kline'],
@@ -1250,14 +1309,12 @@ class Worker:
         #---[5-1]: Expected Behavior
         try:
             #[5-1-1]: Decompression (If Needed)
-            for target in pgParams_data:
-                pgParams_data[target] = self.__prepareStorageRows(target, pgParams_data[target])
             decompressed_chunks = self.__decompressStorageChunks(pgCursor, pgParams_data, getattr(self, '_Worker__fetchedStorageRetry', False))
 
             #[5-1-2]: Data Insertion & Update
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 if pgParams_data[target]:
-                    self.__writeStorageRows(pgCursor, target, pgParams_data[target])
+                    pgParams_data[target] = self.__writeStorageRows(pgCursor, target, pgParams_data[target])
                 if target == 'metric':
                     self.__refreshMetricDummyRanges(pgCursor, pgParams_data[target], dRanges_db_updates[target])
                     pgParams_dRanges[target] = [(json.dumps(ranges), symbol) for symbol, ranges in dRanges_db_updates[target].items()]
@@ -1420,7 +1477,7 @@ class Worker:
         serial = requests.get('recoverySerial', 0)+1
         requests['recoverySerial'] = serial
         deadline = time.time()+(0 if immediate else 60)
-        recoveries[key] = {'ranges': self.__mergeRecoveryRanges(ranges), 'attempts': 0, 'deadline': deadline, 'serial': serial}
+        recoveries[key] = {'ranges': ranges, 'attempts': 0, 'deadline': deadline, 'serial': serial}
         heapq.heappush(requests.setdefault('recoveryQueue', []), (deadline, serial, symbol, target))
 
     def __cancelMarketRecovery(self, symbols):
@@ -2324,7 +2381,7 @@ class Worker:
             return
         frType = request['type']
         md           = self.__marketData
-        func_sendFAR = self.__ipcA.sendFAR
+        flowUpdated = False
 
         #[2]: Result Interpretation
         if status in ('fetching', 'complete') and fetchedRange is not None:
@@ -2338,6 +2395,7 @@ class Worker:
             dIdx_openTS  = COMMONDATAINDEXES['openTime'][target]
             dIdx_closeTS = COMMONDATAINDEXES['closeTime'][target]
             dIdx_source  = COMMONDATAINDEXES['source'][target]
+            isMetric = target == 'metric'
 
             #[2-2]: Overlap Check
             if frType == 'FILL':
@@ -2369,9 +2427,12 @@ class Worker:
             if frType == 'FILL':
                 #[2-3-1-1]: Dummy Range
                 fRanges_dummy = None
+                nValidRows = len(data)
                 for dl in data:
                     dl_source = dl[dIdx_source]
-                    if not self.__isSavableMarketRow(target, dl):
+                    if dl_source in _FORMATTEDDATATYPE_NOSAVE and not (isMetric and dl_source == FORMATTEDDATATYPE_INCOMPLETE and
+                                                                                     (dl[2] is not None or dl[3] is not None or dl[4] is not None)):
+                        nValidRows -= 1
                         dl_openTS  = dl[dIdx_openTS]
                         dl_closeTS = dl[dIdx_closeTS]
                         if fRanges_dummy is None: fRanges_dummy = [[dl_openTS, dl_closeTS],]
@@ -2384,33 +2445,40 @@ class Worker:
             #---[2-3-2]: REFETCH Case, Filter Out Dummy Data
             elif frType == 'REFETCH':
                 #[2-3-2-1]: Dummy Filtering
-                data = [dl for dl in data if self.__isSavableMarketRow(target, dl)]
-                #[2-3-2-2]: Import Buffer Overlap Filtering
                 import_aRanges = md_symbol[f'_fetch_{target}s_import']['availableRanges']
-                if data and import_aRanges:
-                    data = [dl for dl in data
-                            if not any(r[0] <= dl[dIdx_openTS] and dl[dIdx_closeTS] <= r[1] for r in import_aRanges)]
-                #[2-3-2-3]: Effective Ranges Computation & Update
+                data_filtered = []
+                fRange_effective = []
+                for dl in data:
+                    dl_source = dl[dIdx_source]
+                    if dl_source in _FORMATTEDDATATYPE_NOSAVE and not (isMetric and dl_source == FORMATTEDDATATYPE_INCOMPLETE and
+                                                                                     (dl[2] is not None or dl[3] is not None or dl[4] is not None)):
+                        continue
+                    #[2-3-2-2]: Import Buffer Overlap Filtering
+                    dl_tOpen  = dl[dIdx_openTS]
+                    dl_tClose = dl[dIdx_closeTS]
+                    if import_aRanges and any(r[0] <= dl_tOpen and dl_tClose <= r[1] for r in import_aRanges):
+                        continue
+                    data_filtered.append(dl)
+                    #[2-3-2-3]: Effective Ranges Computation
+                    if fRange_effective and fRange_effective[-1][1]+1 == dl_tOpen:
+                        fRange_effective[-1][1] = dl_tClose
+                    else:
+                        fRange_effective.append([dl_tOpen, dl_tClose])
+                data = data_filtered
+                nValidRows = len(data)
                 if data:
-                    fRange_effective = []
-                    for dl in data:
-                        dl_tOpen  = dl[dIdx_openTS]
-                        dl_tClose = dl[dIdx_closeTS]
-                        if fRange_effective and fRange_effective[-1][1]+1 == dl_tOpen:
-                            fRange_effective[-1][1] = dl_tClose
-                        else:
-                            fRange_effective.append([dl_tOpen, dl_tClose])
                     fBuffer['availableRanges'] = mergeRangesToRanges(ranges1 = fBuffer['availableRanges'], ranges2 = fRange_effective)
 
             #[2-5]: Buffer Update & Threshold Check
+            if data:
+                fBuffer['data'].extend(data)
+                fReqs['validBufferLength'] += nValidRows
             with self.__fetchFlowLock:
                 fReqs['queuedRows'] = max(0, fReqs['queuedRows']-receivedRows)
                 fReqs['bufferedRows'] += len(data)
+                self.__updateFetchFlowControl_locked()
             receivedRows = 0
-            if data:
-                fBuffer['data'].extend(data)
-                fReqs['validBufferLength'] += sum(1 for dl in data if self.__isSavableMarketRow(target, dl))
-                self.__updateFetchFlowControl(allowResume = False)
+            flowUpdated = True
 
             #[2-6]: Ranges Update & Announcement
             request['fetchedRanges'] = mergeRangeToRanges(ranges = request['fetchedRanges'], range_new = fRange)
@@ -2425,9 +2493,11 @@ class Worker:
             #[3-2]: On-Termination Fetch Status Update
             if status == 'terminate':
                 self.__updateFetchStatus(lastFetched = None)
-        with self.__fetchFlowLock:
-            fReqs['queuedRows'] = max(0, fReqs['queuedRows']-receivedRows)
-        self.__updateFetchFlowControl()
+        if receivedRows:
+            with self.__fetchFlowLock:
+                fReqs['queuedRows'] = max(0, fReqs['queuedRows']-receivedRows)
+        if not flowUpdated:
+            self.__updateFetchFlowControl()
 
     def __th_onDataStreamReceival(self, task):
         #[1]: Stream & Closed Check
@@ -3242,7 +3312,7 @@ class Worker:
             dispatchID = functionResult.get('dispatchID')
             if dispatchID is not None:
                 self.__lastFetchDispatchID = max(self.__lastFetchDispatchID, dispatchID)
-            self.__updateFetchFlowControl(allowResume = False)
+            self.__updateFetchFlowControl_locked(allowResume = False)
         if dispatchID is not None:
             self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI', functionID = 'acknowledgeMarketDataFetch',
                                 functionParams = {'dispatchIDs': [dispatchID]}, farrHandler = None)
@@ -3492,9 +3562,9 @@ class Worker:
         pgConn   = self.__pgConn_write
         pgCursor = self.__pgCursor_write
         try:
-            pgCursor.execute("""SELECT COUNT(*)
+            pgCursor.execute("""SELECT EXISTS (SELECT 1
                                 FROM pg_stat_activity
-                                WHERE wait_event_type = 'IO';
+                                WHERE wait_event_type = 'IO');
                              """)
             io_waiting = pgCursor.fetchone()[0]
             pgConn.rollback()
