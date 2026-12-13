@@ -6,6 +6,7 @@ ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
 chunk_eof checks the catalog and saved minutes after the 04:26 ZIL backfill incident.
+metric_order replays synthetic minute boundaries in memory without a DB or client.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
 """
 import ast
@@ -391,6 +392,66 @@ def chunk_eof(conn):
 
 
 class LiveMultisymbolRecheck(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_MULTI_RECHECK') == 'metric_order', 'explicit metric_order required')
+    def test_metric_order(self):
+        """Compare an in-minute retry with one delivered in the next minute."""
+        from edge_inputs import S, exchange, close_exchange
+        bucket = 1797192300
+        for late in (False, True):
+            api = exchange()
+            self.addCleanup(close_exchange, api)
+            state = api._BinanceAPIManager__binance_TWM_StreamingData[S]['metrics']
+            process = api._BinanceAPIManager__processInternalStreamMessages_Metric
+            requests = api._BinanceAPIManager__binance_fetchRequests
+
+            def event(tick, closed):
+                return dict(e='metric', s=S, E=tick, a=tick+59, o=None, v=None, r=1.8409, x=closed)
+
+            def snapshot(phase):
+                emit('metric_order', epoch=time.time(), late=late, phase=phase, synthetic=True,
+                     last_interval=state['lastInterval'][0], last_stream=state['lastStream'],
+                     buffered=[row[0] for row in state['buffer']], waiting=state['waitingFetch'],
+                     closed=[tick for tick, row in state['metrics'].items() if row[5]])
+
+            def deliver(cause, tick):
+                # Supply only completed response input; the live dispatcher drains the request.
+                req = requests[S][('metric', cause)][0]
+                self.assertEqual(req['fetchTargetRanges'], [(tick, tick+59)])
+                ratio = [{'timestamp': bucket*1000, 'longShortRatio': '1.8409'}]
+                task = dict(source='REST', status='fetched', fetchTarget=None,
+                            data=((tick, tick+59), (bucket, bucket+299), [], ratio))
+                req.update(_status='handleTasks', _tasks=[task])
+                api._BinanceAPIManager__processSymbolFetchRequests(S)
+                self.assertEqual(task['status'], 'complete')
+
+            process(event(bucket, False))
+            tick = bucket+60 if late else bucket
+            api._BinanceAPIManager__addFetchRequest(S, 'metric', 'poll', {
+                'requestID': None, 'fetchTargetRangeType': 'timestamp', 'fetchTargetRanges': [(tick, tick+59)]})
+            state['waitingFetch'] = True
+            deliver('poll', tick)
+            snapshot('poll')
+            if late:
+                deliver('stream', bucket)
+                snapshot('backfill')
+                self.assertEqual([row[0] for row in state['buffer']], [bucket])
+            else:
+                process(event(bucket, True))
+                process(event(bucket+60, False))
+            for attempt in range(3):
+                process(event(bucket+60, True))
+                process(event(bucket+120, False))
+                if ('metric', 'stream') in requests[S]:
+                    deliver('stream', bucket+60)
+                snapshot('next_minute_'+str(attempt))
+                self.assertFalse(state['waitingFetch'])
+                self.assertEqual(state['lastStream'], (bucket+120, False))
+                self.assertEqual(state['lastInterval'][0], bucket+(60 if late else 120))
+                self.assertEqual([row[0] for row in state['buffer']],
+                                 [bucket, bucket+60, bucket+120] if late else [])
+                self.assertEqual([tick for tick, row in state['metrics'].items() if row[5]],
+                                 [] if late else [bucket, bucket+60])
+
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
         if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'chunk_eof'):
