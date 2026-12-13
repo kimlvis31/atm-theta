@@ -1,0 +1,321 @@
+"""Opt-in bounded read-only recheck; stdout JSONL, no collector or API calls.
+
+ATM_MULTI_RECHECK=confirm requires ATM_MULTI_SYMBOLS (50), ATM_MULTI_START and
+ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
+ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
+boundaries uses the same inputs as confirm and emits every comparable mismatch.
+Run only through tests/run_tests.py test_live_multisymbol_recheck.
+"""
+import ast
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+FIELDS = ('open_interest', 'open_interest_value', 'long_short_ratio')
+RTOL, ATOL = 1e-9, 1e-8
+EXAMPLES = 5
+
+
+def emit(event, **values):
+    print(json.dumps(dict(event=event, **values), ensure_ascii=True, allow_nan=False), flush=True)
+
+
+def finite(value):
+    return value is not None and math.isfinite(float(value))
+
+
+def equal(left, right):
+    return finite(left) and finite(right) and math.isclose(float(left), float(right), rel_tol=RTOL, abs_tol=ATOL)
+
+
+def connect():
+    import psycopg2
+    config = json.loads((ROOT / 'sys/configs/live/core/dmConfig.config').read_text(encoding='utf-8'))
+    port = int(os.environ.get('ATM_COLLECTION_PORT', '10000'))
+    if not 1 <= port <= 65535:
+        raise ValueError('invalid local port')
+    conn = psycopg2.connect(host='127.0.0.1', port=port, dbname=config['pg_dbName'],
+                            user=config.get('pg_readUser', config['pg_user']),
+                            password=config.get('pg_readPassword', config['pg_password']),
+                            connect_timeout=5, options='-c default_transaction_read_only=on '
+                            '-c statement_timeout=5000 -c lock_timeout=1000')
+    try:
+        conn.set_session(readonly=True, autocommit=True)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def boundary_comparison(saved, symbols, lower, upper):
+    """Differences are aggregate trade minus Kline; adjacent pairs never overlap."""
+    for symbol in symbols:
+        comparable = {'volume': [], 'ntrades': []}
+        mismatches = {'volume': {}, 'ntrades': {}}
+        for minute in range(lower, upper, 60):
+            kline = saved['klines'].get((symbol, minute))
+            agg = saved['aggtrades'].get((symbol, minute))
+            kvals = {'volume': None if kline is None else kline[3],
+                     'ntrades': None if kline is None else kline[2]}
+            avals = {'volume': None, 'ntrades': None}
+            if agg is not None:
+                for metric, parts in (('volume', agg[2:4]), ('ntrades', agg[4:6])):
+                    if all(map(finite, parts)):
+                        avals[metric] = math.fsum(parts)
+            differences = {}
+            for metric in comparable:
+                if finite(kvals[metric]) and finite(avals[metric]):
+                    entry = (minute, float(kvals[metric]), float(avals[metric]))
+                    comparable[metric].append(entry)
+                    differences[metric] = avals[metric]-kvals[metric]
+                    if not equal(kvals[metric], avals[metric]):
+                        mismatches[metric][minute] = entry
+            if any(minute in entries for entries in mismatches.values()):
+                emit('boundary_difference', symbol=symbol, minute=minute,
+                     kline_volume=kvals['volume'], agg_volume=avals['volume'],
+                     kline_ntrades=kvals['ntrades'], agg_ntrades=avals['ntrades'],
+                     agg_minus_kline=differences,
+                     volume_mismatch=minute in mismatches['volume'],
+                     ntrades_mismatch=minute in mismatches['ntrades'])
+        for metric, entries in comparable.items():
+            used, pairs = set(), []
+            for minute in sorted(mismatches[metric]):
+                following = minute+60
+                if minute in used or following in used or following not in mismatches[metric]:
+                    continue
+                left, right = mismatches[metric][minute], mismatches[metric][following]
+                if equal(math.fsum((left[1], right[1])), math.fsum((left[2], right[2]))):
+                    pairs.append([minute, following])
+                    used.update((minute, following))
+            ksum = math.fsum(entry[1] for entry in entries)
+            asum = math.fsum(entry[2] for entry in entries)
+            emit('boundary_symbol_summary', symbol=symbol, metric=metric,
+                 comparable_minutes=len(entries), expected_minutes=(upper-lower)//60,
+                 mismatch_minutes=len(mismatches[metric]), kline_sum=ksum, agg_sum=asum,
+                 agg_minus_kline_sum=asum-ksum,
+                 comparable_sum_match=equal(ksum, asum) if entries else None,
+                 full_window_comparable=len(entries) == (upper-lower)//60,
+                 adjacent_cancelling_pairs=len(pairs), paired_minutes=pairs,
+                 pairing='chronological greedy; consecutive mismatching minutes; no reuse within metric',
+                 relative_tolerance=RTOL, absolute_tolerance=ATOL)
+
+
+def confirm(conn, symbols, lower, upper, boundaries=False):
+    columns = {'klines': ('ntrades', 'v'), 'depths': (),
+               'aggtrades': ('quantity_buy', 'quantity_sell', 'ntrades_buy', 'ntrades_sell'),
+               'metrics': FIELDS}
+    saved = {}
+    for table, values in columns.items():
+        with conn.cursor() as cur:
+            cur.execute('SELECT symbol, EXTRACT(EPOCH FROM time)::bigint, t_open, t_close'
+                        + (', ' + ', '.join(values) if values else '')
+                        + f' FROM public.{table} WHERE symbol = ANY(%s) '
+                        'AND time >= to_timestamp(%s) AND time < to_timestamp(%s)',
+                        (symbols, lower, upper))
+            rows = cur.fetchall()
+        saved[table] = {(row[0], int(row[1])): row[2:] for row in rows}
+        invalid = sum(row[1] % 60 != 0 or row[2] != row[1] or row[3] != row[1]+59 for row in rows)
+        emit('table_count', table=table, rows=len(rows), expected=len(symbols)*(upper-lower)//60,
+             invalid_time_rows=invalid)
+    if boundaries:
+        boundary_comparison(saved, symbols, lower, upper)
+    counts = defaultdict(Counter)
+    examples = defaultdict(lambda: defaultdict(list))
+    metric_buckets = defaultdict(Counter)
+    metric_nulls = Counter()
+    missing_total = Counter()
+    for minute in range(lower, upper, 60):
+        missing = {table: [symbol for symbol in symbols if (symbol, minute) not in rows]
+                   for table, rows in saved.items()}
+        for table, absent in missing.items():
+            missing_total[table] += len(absent)
+        metric_absent_fields = {field: [] for field in FIELDS}
+        for symbol in symbols:
+            key = symbol, minute
+            kline, agg = saved['klines'].get(key), saved['aggtrades'].get(key)
+            if agg is None:
+                state = ('no_agg_zero' if kline and kline[2] == 0 and kline[3] == 0 else
+                         'no_agg_positive' if kline and finite(kline[2]) and finite(kline[3])
+                         and kline[2] > 0 and kline[3] > 0 else 'no_agg_unknown')
+                counts[symbol][state] += 1
+                if len(examples[symbol][state]) < EXAMPLES:
+                    examples[symbol][state].append(minute)
+            else:
+                for name, kval, parts in (('volume', None if kline is None else kline[3], agg[2:4]),
+                                          ('n_buy_plus_n_sell', None if kline is None else kline[2], agg[4:6])):
+                    state = name + ('_unknown' if not finite(kval) or not all(map(finite, parts))
+                                    else '_match' if equal(kval, sum(parts)) else '_mismatch')
+                    counts[symbol][state] += 1
+                    if not state.endswith('_match') and len(examples[symbol][state]) < EXAMPLES:
+                        examples[symbol][state].append(minute)
+            metric = saved['metrics'].get(key)
+            state = 'missing' if metric is None else 'complete' if all(value is not None for value in metric[2:]) else 'all_null' if all(value is None for value in metric[2:]) else 'partial'
+            metric_buckets[minute//300*300][state] += 1
+            if metric is not None:
+                for field, value in zip(FIELDS, metric[2:]):
+                    if value is None:
+                        metric_nulls[field] += 1
+                        metric_absent_fields[field].append(symbol)
+        emit('minute_missing', minute=minute, missing=missing, metric_null_symbols=metric_absent_fields)
+    for symbol in symbols:
+        emit('agg_kline_comparison', symbol=symbol, counts=dict(counts[symbol]),
+             example_minutes=dict(examples[symbol]), max_examples_per_category=EXAMPLES)
+    for bucket, states in sorted(metric_buckets.items()):
+        start, end = max(lower, bucket), min(upper, bucket+300)
+        emit('metric_bucket', bucket=bucket, observed_lower=start, observed_upper_exclusive=end,
+             partial_boundary=(start != bucket or end != bucket+300), states=dict(states))
+    emit('confirm_summary', missing_symbol_minutes=dict(missing_total), metric_null_fields=dict(metric_nulls),
+         first_depth_minute=lower, first_depth_missing_symbols=[s for s in symbols if (s, lower) not in saved['depths']],
+         relative_tolerance=RTOL, absolute_tolerance=ATOL,
+         limitation='Four separate autocommit reads; no atomic snapshot or proof of permanent loss. '
+                    'Metric values are stored per minute; five-minute buckets describe observed coverage only.')
+
+
+def warnings(path):
+    if path.name != '2026-12-13.log':
+        raise ValueError('expected existing 2026-12-13.log')
+    current = None
+    with path.open(encoding='utf-8', errors='replace') as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            message = record.get('message')
+            if not isinstance(message, str):
+                continue
+            for message_line in message.splitlines():
+                if 'Unexpected Metric Detected' in message_line:
+                    current = {}
+                elif current is not None:
+                    match = re.search(r'\*\s*(Symbol|Cause|Timestamp|Metric):\s*(.*)', message_line)
+                    if not match:
+                        continue
+                    name, value = match.groups()
+                    current[name] = value.strip()
+                    if name == 'Metric':
+                        yield current
+                        current = None
+
+
+def archived(conn, path):
+    symbols = ('KSMUSDT', 'EGLDUSDT', 'BNBUSDT', 'NEARUSDT')
+    lower = int(datetime(2021, 12, 4, tzinfo=timezone.utc).timestamp())
+    upper = int(datetime(2022, 1, 7, tzinfo=timezone.utc).timestamp())
+    selected, skipped, malformed = [], 0, 0
+    for item in warnings(path):
+        if item.get('Symbol') not in symbols or item.get('Cause') != 'dm':
+            skipped += 1
+            continue
+        try:
+            ts = int(item['Timestamp'])
+            values = ast.literal_eval(item['Metric'])
+            if not isinstance(values, (tuple, list)) or len(values) != 3:
+                raise ValueError()
+            if any(value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value)) for value in values):
+                raise ValueError()
+        except (ValueError, SyntaxError, KeyError):
+            malformed += 1
+            continue
+        if lower <= ts < upper and ts % 300 == 0:
+            selected.append((item['Symbol'], ts, values))
+        else:
+            skipped += 1
+    if len(selected) > 20000:
+        raise ValueError('warning limit exceeded; no DB query executed')
+    if not selected:
+        emit('archived_summary', matched_warnings=0, skipped=skipped, malformed=malformed,
+             reason='No target JSONL warning parsed; comparison unavailable')
+        raise ValueError('at least one target warning is required')
+    descriptors = {}
+    with conn.cursor() as cur:
+        cur.execute('SELECT symbol, metrics_availableranges, metrics_dummyranges '
+                    'FROM public.descriptors WHERE symbol = ANY(%s)', (list(symbols),))
+        descriptors = {row[0]: row[1:] for row in cur.fetchall()}
+    def membership(symbol, index, ts):
+        if symbol not in descriptors:
+            return 'descriptor_missing'
+        ranges = descriptors[symbol][index]
+        if ranges is None:
+            return 'null'
+        if not isinstance(ranges, list) or len(ranges) > 4096 or any(
+                not isinstance(r, list) or len(r) != 2 or any(type(v) is not int for v in r) or r[0] > r[1] for r in ranges):
+            return 'invalid_or_limit'
+        return 'included' if any(a <= ts <= b for a, b in ranges) else 'excluded'
+    rows = {}
+    query_count = fetched_rows = 0
+    wanted = {(symbol, ts) for symbol, ts, _ in selected}
+    # At most 20 indexed symbol/time-range reads; each window is <=7 days.
+    for symbol in symbols:
+        for start in range(lower, upper, 7*86400):
+            end = min(upper, start+7*86400)
+            with conn.cursor() as cur:
+                cur.execute('SELECT EXTRACT(EPOCH FROM time)::bigint, '
+                            'open_interest, open_interest_value, long_short_ratio '
+                            'FROM public.metrics WHERE symbol=%s '
+                            'AND time >= to_timestamp(%s) AND time < to_timestamp(%s) '
+                            'AND mod(EXTRACT(EPOCH FROM time)::bigint,300)=0',
+                            (symbol, start, end))
+                chunk = cur.fetchall()
+            query_count += 1
+            fetched_rows += len(chunk)
+            for ts, *values in chunk:
+                if (symbol, int(ts)) in wanted:
+                    rows[symbol, int(ts)] = values
+    states = Counter()
+    for symbol, ts, values in selected:
+        row = rows.get((symbol, ts))
+        fields = {field: ('row_missing' if row is None else 'both_null' if logged is None and stored is None
+                         else 'field_missing' if logged is None or stored is None
+                         else 'match' if equal(logged, stored) else 'different')
+                  for field, logged, stored in zip(FIELDS, values, row or (None, None, None))}
+        state = ('row_missing' if row is None else 'some_fields_missing' if 'field_missing' in fields.values()
+                 else 'different' if 'different' in fields.values() else 'both_null' if all(
+                     state == 'both_null' for state in fields.values()) else 'partial_both_null' if 'both_null' in fields.values()
+                 else 'complete_match')
+        states[state] += 1
+        emit('archived_comparison', symbol=symbol, timestamp=ts, state=state, fields=fields,
+             warning_values=values, stored_values=row, available=membership(symbol, 0, ts), dummy=membership(symbol, 1, ts))
+    emit('archived_summary', matched_warnings=len(selected), matched_db_rows=len(rows),
+         bounded_queries=query_count, fetched_five_minute_rows=fetched_rows, skipped=skipped,
+         malformed=malformed, states=dict(states), lower=lower, upper_exclusive=upper,
+         relative_tolerance=RTOL, absolute_tolerance=ATOL)
+
+
+class LiveMultisymbolRecheck(unittest.TestCase):
+    def test_read_only_recheck(self):
+        mode = os.environ.get('ATM_MULTI_RECHECK')
+        if mode not in ('confirm', 'boundaries', 'archived'):
+            self.skipTest('explicit ATM_MULTI_RECHECK required')
+        try:
+            if mode in ('confirm', 'boundaries'):
+                from test_live_multisymbol import valid_symbol
+                symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
+                if len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols)):
+                    raise ValueError('exactly 50 explicit symbols required')
+                lower, upper = int(os.environ['ATM_MULTI_START']), int(os.environ['ATM_MULTI_UNTIL'])
+                if not (0 < lower < upper <= int(time.time())//60*60 and lower % 60 == upper % 60 == 0 and upper-lower <= 21600):
+                    raise ValueError('closed aligned window <=6h required')
+                emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols)
+            else:
+                path = Path(os.environ['ATM_MULTI_CORELOG'])
+                if not path.is_file() or path.name != '2026-12-13.log':
+                    raise ValueError('existing expected core log required')
+            conn = connect()
+            try:
+                if mode in ('confirm', 'boundaries'):
+                    confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
+                else:
+                    archived(conn, path)
+            finally:
+                conn.close()
+        except Exception as error:
+            emit('recheck_error', error_type=type(error).__name__, reason='bounded read/input failed; sensitive text omitted; incomplete output is not zero')
+            self.fail(f'recheck failed: {type(error).__name__}')
