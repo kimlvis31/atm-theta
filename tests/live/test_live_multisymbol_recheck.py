@@ -4,6 +4,7 @@ ATM_MULTI_RECHECK=confirm requires ATM_MULTI_SYMBOLS (50), ATM_MULTI_START and
 ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
 ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
+metric_ranges uses those inputs for one bounded descriptors-only range read.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
 """
 import ast
@@ -179,6 +180,70 @@ def confirm(conn, symbols, lower, upper, boundaries=False):
                     'Metric values are stored per minute; five-minute buckets describe observed coverage only.')
 
 
+def metric_ranges(conn, symbols, lower, upper):
+    """Observe descriptor markings only; no data-table or API reads."""
+    with conn.cursor() as cur:
+        cur.execute('SELECT d.symbol, r.field, jsonb_typeof(r.ranges), '
+                    "CASE WHEN jsonb_typeof(r.ranges) = 'array' "
+                    'THEN jsonb_array_length(r.ranges) END, '
+                    "CASE WHEN jsonb_typeof(r.ranges) = 'array' THEN "
+                    'CASE WHEN jsonb_array_length(r.ranges) <= 4096 THEN r.ranges END END '
+                    'FROM public.descriptors AS d CROSS JOIN LATERAL (VALUES '
+                    "('metrics_availableranges', d.metrics_availableranges), "
+                    "('metrics_dummyranges', d.metrics_dummyranges)) AS r(field, ranges) "
+                    'WHERE d.symbol = ANY(%s)', (symbols,))
+        rows = cur.fetchall()
+    observed = {}
+    for symbol, field, kind, count, ranges in rows:
+        key = symbol, field
+        if key in observed:
+            raise ValueError('duplicate descriptor field')
+        observed[key] = kind, count, ranges
+    states = Counter()
+    for symbol in symbols:
+        for field in ('metrics_availableranges', 'metrics_dummyranges'):
+            item = observed.get((symbol, field))
+            count, intersections = None, None
+            if item is None:
+                state = 'absent'
+            else:
+                kind, count, ranges = item
+                if kind is None or kind == 'null':
+                    state = 'null'
+                elif kind != 'array':
+                    state = 'malformed'
+                elif count > 4096:
+                    state = 'skipped_limit'
+                elif not isinstance(ranges, list) or len(ranges) != count or any(
+                        not isinstance(pair, list) or len(pair) != 2
+                        or any(type(value) is not int for value in pair)
+                        or pair[0] > pair[1] for pair in ranges):
+                    state = 'malformed'
+                else:
+                    state = 'valid'
+                    intersections = []
+                    for start, end in ranges:
+                        start, end = max(lower, start), min(upper-1, end)
+                        if start <= end:
+                            intersections.append(dict(
+                                lower=start, upper_inclusive=end,
+                                lower_utc=datetime.fromtimestamp(start, timezone.utc).isoformat(),
+                                upper_inclusive_utc=datetime.fromtimestamp(end, timezone.utc).isoformat()))
+            states[state] += 1
+            emit('metric_range_field', symbol=symbol, field=field, state=state,
+                 interval_count=count,
+                 intersecting_interval_count=None if intersections is None else len(intersections),
+                 intersecting_intervals=intersections)
+    emit('metric_ranges_summary', states=dict(states), descriptor_queries=1,
+         lower=lower, upper_exclusive=upper,
+         lower_utc=datetime.fromtimestamp(lower, timezone.utc).isoformat(),
+         upper_exclusive_utc=datetime.fromtimestamp(upper, timezone.utc).isoformat(),
+         max_intervals_per_field=4096,
+         limitation='Descriptor markings only; inclusive intervals clipped to [lower, upper-1]. '
+                    'No data-table or API reads; cannot establish recovery dispatch or completion. '
+                    'Absent, null, malformed and skipped fields are unknown, not zero.')
+
+
 def warnings(path):
     if path.name != '2026-12-13.log':
         raise ValueError('expected existing 2026-12-13.log')
@@ -292,10 +357,10 @@ def archived(conn, path):
 class LiveMultisymbolRecheck(unittest.TestCase):
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
-            if mode in ('confirm', 'boundaries'):
+            if mode in ('confirm', 'boundaries', 'metric_ranges'):
                 from test_live_multisymbol import valid_symbol
                 symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
                 if len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols)):
@@ -310,7 +375,9 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     raise ValueError('existing expected core log required')
             conn = connect()
             try:
-                if mode in ('confirm', 'boundaries'):
+                if mode == 'metric_ranges':
+                    metric_ranges(conn, symbols, lower, upper)
+                elif mode in ('confirm', 'boundaries'):
                     confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
                 else:
                     archived(conn, path)
