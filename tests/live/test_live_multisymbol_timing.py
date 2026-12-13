@@ -4,18 +4,33 @@ Run through tests/run_tests.py test_live_multisymbol_timing with
 ATM_MULTI_TIMING=observe, ATM_MULTI_SYMBOLS (50 comma-separated symbols),
 ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
 (absolute UTC epoch, at most 24 hours ahead). No collector/API calls or retries.
+ATM_MULTI_TIMING=stages samples sanitized query categories only, without table reads.
 """
 import math
 import os
 import time
 import unittest
 
-from test_live_multisymbol_load import ACTIVITY
+from test_live_multisymbol_load import ACTIVITY, CLASSIFY
 from test_live_multisymbol_recheck import FIELDS, connect, emit
 
 
 INTERVAL = 5.0
 COLUMNS = {'klines': ('ntrades',), 'depths': (), 'metrics': FIELDS, 'aggtrades': ()}
+
+# Classify query prefixes on the server. Never return SQL, arguments or client details.
+STAGES = r"""SELECT pid, CASE
+ WHEN lower(query) ~ '^\s*with\s+incoming\s*\(time,\s*symbol\)' THEN 'metric_partial_readback'
+ WHEN lower(query) ~ '^\s*select count\(\*\) from metrics stored join' THEN 'metric_conflict_check'
+ WHEN lower(query) ~ '^\s*select count\(\*\) from (aggtrades|depths|klines) stored join' THEN 'market_conflict_check'
+ WHEN lower(query) ~ '^\s*insert into metrics' THEN 'metric_insert'
+ WHEN lower(query) ~ '^\s*with\s+(bounds|target_chunks)' THEN 'storage_bounds'
+ ELSE """ + CLASSIFY + """ END, wait_event_type, wait_event,
+ EXTRACT(EPOCH FROM clock_timestamp()-query_start)::float8,
+ EXTRACT(EPOCH FROM clock_timestamp()-xact_start)::float8
+ FROM pg_stat_activity
+ WHERE datname=current_database() AND pid<>pg_backend_pid() AND state='active'
+ ORDER BY pid LIMIT 32"""
 
 
 class ObservationStopped(Exception):
@@ -81,8 +96,9 @@ def snapshot(conn, symbols, minute, phase, check_deadline, observer):
 
 class LiveMultisymbolTiming(unittest.TestCase):
     def test_observe_database_timing(self):
-        if os.environ.get('ATM_MULTI_TIMING') != 'observe':
-            self.skipTest('Explicit ATM_MULTI_TIMING=observe required')
+        mode = os.environ.get('ATM_MULTI_TIMING')
+        if mode not in ('observe', 'stages'):
+            self.skipTest('Explicit ATM_MULTI_TIMING required')
         conn = None
         reason = 'failed'
         cycles = snapshots = 0
@@ -121,6 +137,21 @@ class LiveMultisymbolTiming(unittest.TestCase):
             with conn.cursor() as cursor:
                 cursor.execute("SET statement_timeout = '350ms'")
                 cursor.execute("SET lock_timeout = '100ms'")
+            if mode == 'stages':
+                reason = 'deadline'
+                emit('stage_start', epoch=time.time(), until_epoch=until, pid=pid, process_created_epoch=created,
+                     interval_seconds=INTERVAL, limitation='Sampled active sessions, not execution counts or commit times')
+                while True:
+                    verify()
+                    tick = time.monotonic()
+                    rows, report = query(conn, STAGES, None, deadline)
+                    emit('stage_sample', epoch=report['started_epoch'], query=report,
+                         observer_rss_bytes=observer.memory_info().rss,
+                         activity=[dict(backend=backend, kind=kind, wait_type=wait_type, wait=wait,
+                                        statement_seconds=age, transaction_seconds=transaction)
+                                   for backend, kind, wait_type, wait, age, transaction in rows])
+                    cycles += 1
+                    time.sleep(max(0, min(tick+INTERVAL, monotonic_until)-time.monotonic()))
             emit('timing_start', epoch=time.time(), until_epoch=until, pid=pid,
                  process_created_epoch=created, symbols=symbols, interval_seconds=INTERVAL,
                  statement_timeout_ms=350, lock_timeout_ms=100,
