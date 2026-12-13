@@ -1,9 +1,13 @@
-"""Offline rolling 20-minute review, with no collector or DB access.
+"""Offline rolling review, with no collector or DB access.
 
 ATM_MULTI_REVIEW=recent and ATM_MULTI_MONITOR=<original monitor.jsonl> required.
-Run via tests/run_tests.py test_live_multisymbol_review. Reads at most 128 MiB
-backwards in 1 MiB blocks; incomplete final lines are deferred. Old unresolved
-candidates are never called recovered merely because they leave the DB window.
+ATM_MULTI_REVIEW_SINCE=<absolute epoch seconds> optionally sets the lower
+time boundary to a prior check; it must be positive and no later than the
+latest timestamp in the log. If absent, the review uses the existing 20-minute
+window. Run via tests/run_tests.py test_live_multisymbol_review. Reads at most
+128 MiB backwards in 1 MiB blocks; incomplete final lines are deferred. Old
+unresolved candidates are never called recovered merely because they leave the
+DB window.
 """
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
@@ -81,6 +85,15 @@ class LiveMultisymbolReview(unittest.TestCase):
             self.skipTest('ATM_MULTI_REVIEW=recent required')
         diagnostics = {}
         latest = earliest = anchor = lower = None
+        since_value = os.environ.get('ATM_MULTI_REVIEW_SINCE')
+        since = None
+        if since_value is not None:
+            try:
+                since = float(since_value)
+            except ValueError:
+                raise ValueError('ATM_MULTI_REVIEW_SINCE must be positive epoch seconds')
+            if not (since > 0 and since < float('inf')):
+                raise ValueError('ATM_MULTI_REVIEW_SINCE must be positive epoch seconds')
         states, observations, resources = {}, [], []
         counts, warnings, components = Counter(), Counter(), Counter()
         newest_history = oldest_history = None
@@ -96,7 +109,12 @@ class LiveMultisymbolReview(unittest.TestCase):
                     if at is not None:
                         latest = at if latest is None else latest
                         anchor = at if anchor is None else max(anchor, at)
-                        lower = anchor-1200
+                        if since is not None:
+                            if since > anchor:
+                                raise ValueError('ATM_MULTI_REVIEW_SINCE is later than the latest log timestamp')
+                            lower = since
+                        else:
+                            lower = anchor-1200
                         if at < lower:
                             diagnostics['time_boundary_reached'] = True
                             break

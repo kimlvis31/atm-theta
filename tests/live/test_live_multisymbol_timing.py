@@ -1,0 +1,181 @@
+"""Explicit, bounded external DB observer; stdout JSONL only.
+
+Run through tests/run_tests.py test_live_multisymbol_timing with
+ATM_MULTI_TIMING=observe, ATM_MULTI_SYMBOLS (50 comma-separated symbols),
+ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
+(absolute UTC epoch, at most 24 hours ahead). No collector/API calls or retries.
+"""
+import math
+import os
+import time
+import unittest
+
+from test_live_multisymbol_load import ACTIVITY
+from test_live_multisymbol_recheck import FIELDS, connect, emit
+
+
+INTERVAL = 5.0
+COLUMNS = {'klines': ('ntrades',), 'depths': (), 'metrics': FIELDS, 'aggtrades': ()}
+
+
+class ObservationStopped(Exception):
+    pass
+
+
+def query(conn, sql, params, check_deadline):
+    check_deadline()
+    started = time.time()
+    tick = time.monotonic()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+        return rows, {'status': 'ok', 'started_epoch': started,
+                      'ended_epoch': time.time(), 'duration_ms': round((time.monotonic()-tick)*1000, 3),
+                      'rows': len(rows)}
+    except Exception as error:
+        emit('timing_query_error', started_epoch=started, ended_epoch=time.time(),
+             duration_ms=round((time.monotonic()-tick)*1000, 3), status='failed',
+             error_type=type(error).__name__, sqlstate=getattr(error, 'pgcode', None),
+             reason='Sensitive database error text omitted; observer stops without retry')
+        raise
+
+
+def snapshot(conn, symbols, minute, phase, check_deadline, observer):
+    started, tick = time.time(), time.monotonic()
+    results, reports = {}, {}
+    try:
+        for table, columns in COLUMNS.items():
+            sql = ('SELECT symbol' + (', ' + ', '.join(columns) if columns else '')
+                   + f' FROM public.{table} WHERE symbol = ANY(%s) '
+                   'AND time = to_timestamp(%s) LIMIT 51')
+            rows, report = query(conn, sql, (symbols, minute), check_deadline)
+            results[table] = {row[0]: row[1:] for row in rows}
+            reports[table] = dict(report, missing_symbols=[s for s in symbols if s not in results[table]],
+                                  distinct_symbols=len(results[table]))
+            if len(rows) > 50 or len(rows) != len(results[table]):
+                reports[table]['status'] = 'unexpected_duplicate_or_excess_rows'
+                raise ValueError('Unexpected row cardinality')
+    except BaseException:
+        emit('timing_snapshot_incomplete', started_epoch=started, ended_epoch=time.time(),
+             minute=minute, phase=phase, queries=reports,
+             unfinished_tables=[table for table in COLUMNS if table not in reports],
+             duration_ms=round((time.monotonic()-tick)*1000, 3),
+             observer_rss_bytes=observer.memory_info().rss)
+        raise
+    positive = [s for s in symbols if s in results['klines']
+                and results['klines'][s][0] is not None and results['klines'][s][0] > 0]
+    agg_missing = [s for s in positive if s not in results['aggtrades']]
+    complete = (all(not reports[t]['missing_symbols'] for t in ('klines', 'depths', 'metrics'))
+                and not agg_missing)
+    emit('timing_snapshot', started_epoch=started, ended_epoch=time.time(), minute=minute,
+         closed_epoch=minute+60, phase=phase, age_after_close_seconds=round(started-minute-60, 3),
+         duration_ms=round((time.monotonic()-tick)*1000, 3), queries=reports,
+         metric_null_symbols={field: [s for s in symbols if s in results['metrics']
+                                     and results['metrics'][s][index] is None]
+                              for index, field in enumerate(FIELDS)},
+         agg_required_symbols=positive, agg_required_missing_symbols=agg_missing,
+         complete=complete, observer_rss_bytes=observer.memory_info().rss)
+    return complete
+
+
+class LiveMultisymbolTiming(unittest.TestCase):
+    def test_observe_database_timing(self):
+        if os.environ.get('ATM_MULTI_TIMING') != 'observe':
+            self.skipTest('Explicit ATM_MULTI_TIMING=observe required')
+        conn = None
+        reason = 'failed'
+        cycles = snapshots = 0
+        try:
+            import psutil
+            from test_live_multisymbol import valid_symbol
+            symbols = os.environ['ATM_MULTI_SYMBOLS'].split(',')
+            pid = int(os.environ['ATM_MULTI_PID'])
+            created = float(os.environ['ATM_MULTI_CREATED'])
+            port = int(os.environ['ATM_COLLECTION_PORT'])
+            until = float(os.environ['ATM_MULTI_UNTIL'])
+            now = time.time()
+            if (len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols))
+                    or pid <= 0 or not math.isfinite(created) or created <= 0
+                    or not 1 <= port <= 65535 or not math.isfinite(until)
+                    or not now < until <= now+86400):
+                raise ValueError('Invalid explicit observation bounds')
+            process, observer = psutil.Process(pid), psutil.Process()
+            monotonic_until = time.monotonic() + (until-now)
+
+            def deadline():
+                if time.time() >= until or time.monotonic() >= monotonic_until:
+                    raise ObservationStopped('deadline')
+
+            def verify():
+                deadline()
+                try:
+                    if not process.is_running() or abs(process.create_time()-created) > 0.01:
+                        raise ObservationStopped('process_identity_changed')
+                except psutil.NoSuchProcess:
+                    raise ObservationStopped('process_exited') from None
+
+            verify()
+            conn = connect()
+            deadline()
+            with conn.cursor() as cursor:
+                cursor.execute("SET statement_timeout = '350ms'")
+                cursor.execute("SET lock_timeout = '100ms'")
+            emit('timing_start', epoch=time.time(), until_epoch=until, pid=pid,
+                 process_created_epoch=created, symbols=symbols, interval_seconds=INTERVAL,
+                 statement_timeout_ms=350, lock_timeout_ms=100,
+                 observer_rss_bytes=observer.memory_info().rss,
+                 limitation='Database-wide activity samples can miss short queries; four separate '
+                            'autocommit table reads are not an atomic snapshot. NULL metrics do not '
+                            'prevent row-visibility completion; missing data is not proof of loss.')
+            minute, complete, previous_cycle = None, False, None
+            target = time.monotonic()
+            while True:
+                verify()
+                cycle_epoch, cycle_tick = time.time(), time.monotonic()
+                gap = None if previous_cycle is None else cycle_tick-previous_cycle
+                previous_cycle = cycle_tick
+                rows, report = query(conn, ACTIVITY, None, deadline)
+                emit('timing_activity', epoch=cycle_epoch, query=report,
+                     cycle_gap_seconds=None if gap is None else round(gap, 3),
+                     gap_over_interval_seconds=None if gap is None else round(max(0, gap-INTERVAL), 3),
+                     activity=[{'kind': kind, 'wait_event_type': wait_type, 'wait_event': wait,
+                                'size_query_overlap': bool(overlap), 'sessions': int(count),
+                                'blockers': int(blockers)}
+                               for kind, wait_type, wait, overlap, count, blockers in rows],
+                     observer_rss_bytes=observer.memory_info().rss)
+                current = int(time.time())//60*60-60
+                if minute != current:
+                    if minute is not None:
+                        if not complete:
+                            snapshot(conn, symbols, minute, 'rollover_final', deadline, observer)
+                            snapshots += 1
+                        if current > minute+60:
+                            emit('timing_minute_gap', epoch=time.time(),
+                                 first_unsampled_minute=minute+60,
+                                 last_unsampled_minute=current-60,
+                                 count=(current-minute)//60-1)
+                        elif current < minute:
+                            raise ObservationStopped('wall_clock_moved_backwards')
+                    minute, complete = current, False
+                if not complete:
+                    complete = snapshot(conn, symbols, minute, 'poll', deadline, observer)
+                    snapshots += 1
+                cycles += 1
+                target += INTERVAL
+                # Never catch up by issuing a burst after a scheduling gap.
+                if target < time.monotonic():
+                    target = time.monotonic()+INTERVAL
+                time.sleep(max(0, min(target-time.monotonic(), until-time.time(),
+                                      monotonic_until-time.monotonic())))
+        except ObservationStopped as stop:
+            reason = str(stop)
+        except Exception as error:
+            emit('timing_error', epoch=time.time(), error_type=type(error).__name__,
+                 sqlstate=getattr(error, 'pgcode', None),
+                 reason='Input or read-only observation failed; sensitive text omitted; no retry')
+            self.fail('Timing observation failed; see sanitized JSONL status')
+        finally:
+            if conn is not None:
+                conn.close()
+            emit('timing_stop', epoch=time.time(), reason=reason, cycles=cycles, snapshots=snapshots)
