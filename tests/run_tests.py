@@ -34,7 +34,8 @@ OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory
                          'test_live_history_rate': Path('live/test_live_history_rate.py'),
                          'test_live_history_control': Path('live/test_live_history_control.py'),
                          'test_live_history_pipeline': Path('live/test_live_history_pipeline.py'),
-                         'test_live_history_writer': Path('live/test_live_history_writer.py')}
+                         'test_live_history_writer': Path('live/test_live_history_writer.py'),
+                         'test_live_collection_speed': Path('live/test_live_collection_speed.py')}
 
 
 def main():
