@@ -21,6 +21,7 @@ CONFIG = 'dmConfig_cSymbols.config'
 def run(bench):
     from live.core.market_data import market
     import os
+    import time
     import psycopg2
     from psycopg2 import sql
 
@@ -68,13 +69,13 @@ def run(bench):
         state.update(data=list(candles), availableRanges=[[candles[0][0], candles[-1][1]]], dummyRanges=None)
         worker._Worker__fetchRequests['validBufferLength'] = len(candles)
 
-    def seed_row(worker, schema):
-        row = kline()
+    def seed_row(worker, schema, timestamp=T):
+        row = kline(timestamp)
         with worker._Worker__pgConn_write.cursor() as cur:
             cur.execute(sql.SQL('INSERT INTO {}.klines '
                         '(time,symbol,t_open,t_close,p_open,p_high,p_low,p_close,ntrades,v,q,v_tb,q_tb,ktype) '
                         'VALUES(to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)').format(sql.Identifier(schema)),
-                        (T, S, *row[:11], row[-1]))
+                        (timestamp, S, *row[:11], row[-1]))
         worker._Worker__pgConn_write.commit()
 
     def fixture(settings, schema, clear=True):
@@ -175,9 +176,9 @@ def run(bench):
 
             def check(result):
                 assert result is None and worker._Worker__pgPool.closed
-                assert rows(settings) == ([] if edge else [(T, T+59, 101.0, market.FORMATTEDDATATYPE_STREAMED)])
-                assert worker._Worker__taskQueue.qsize() == (1 if edge else 0)
-                return '우선 종료로 일반 작업 1개 미처리·DB 0행·pool 종료' if edge else 'closed 1분봉 처리·실제 DB 1행·pool 종료'
+                assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
+                assert worker._Worker__taskQueue.qsize() == 0
+                return '우선 종료 전 접수한 일반 작업도 DB 저장·queue drain·pool 종료' if edge else 'closed 1분봉 처리·실제 DB 1행·pool 종료'
             return worker._Worker__processLoop, check, cleanup
 
         bench('Worker.__processLoop', 'closed 1분봉 작업 뒤 일반 종료 sentinel', prepare_loop, repeats=5)
@@ -210,10 +211,10 @@ def run(bench):
                 state = worker._Worker__marketData[S]
                 assert not state['_stream_klines']['klines'] and not state['_stream_klines']['ranges']
                 if edge:
-                    assert rows(settings) == []
-                    assert 'UniqueViolation' in output.getvalue(), '원본 중복 PK 실패 로그가 없습니다'
-                    assert state['klines_availableRanges'] is None
-                    return '중복 PK rollback·DB 0행, 원본 stream 버퍼도 0행으로 소진됨'
+                    assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
+                    assert 'UniqueViolation' not in output.getvalue()
+                    assert state['klines_availableRanges'] == [[T, T+59]]
+                    return '동일 stream 2행을 DB 1행으로 멱등 저장·commit 후 버퍼 소진'
                 assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
                 assert state['klines_availableRanges'] == [[T, T+59]]
                 return 'closed 1분봉 DB 1행·가용범위 60초·버퍼 0행'
@@ -232,10 +233,11 @@ def run(bench):
                 state = worker._Worker__marketData[S]
                 buffer = state['_fetch_klines_fill']['data']
                 if edge:
-                    assert rows(settings) == [] and len(buffer) == 2
-                    assert worker._Worker__fetchRequests['validBufferLength'] == 2
-                    assert 'UniqueViolation' in output.getvalue(), '원본 중복 PK 실패 로그가 없습니다'
-                    return '중복 PK rollback·DB 0행·fetched 버퍼/유효 개수 2행 유지'
+                    assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED)]
+                    assert not buffer and worker._Worker__fetchRequests['validBufferLength'] == 0
+                    assert state['klines_availableRanges'] == [[T, T+59]]
+                    assert 'UniqueViolation' not in output.getvalue()
+                    return '동일 fetched 2행을 DB 1행으로 멱등 저장·버퍼/유효 개수 정상 차감'
                 assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED)]
                 assert not buffer and worker._Worker__fetchRequests['validBufferLength'] == 0
                 assert state['klines_availableRanges'] == [[T, T+59]]
@@ -244,6 +246,185 @@ def run(bench):
 
         bench('Worker.__pp_saveFetchedData', '중복 없는 fetched 1행', prepare_fetch_save, repeats=5)
         bench('Worker.__pp_saveFetchedData', '같은 open timestamp인 fetched 2행', lambda: prepare_fetch_save(True), repeats=5)
+
+        def prepare_recent_save(streamed=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            recent = int(time.time()//60)*60-600
+            source = market.FORMATTEDDATATYPE_STREAMED if streamed else market.FORMATTEDDATATYPE_FETCHED
+            candle = kline(recent, source=source)
+            if streamed:
+                stream(worker, [candle])
+                save = worker._Worker__pp_saveStreamedData
+            else:
+                fetched(worker, [candle])
+                save = worker._Worker__pp_saveFetchedData
+
+            def check(result):
+                assert rows(settings) == [(recent,recent+59,101.0,source)]
+                state = worker._Worker__marketData[S]
+                assert state['klines_availableRanges'] == [[recent,recent+59]]
+                assert not (state['_stream_klines']['klines'] if streamed else state['_fetch_klines_fill']['data'])
+                return '현재 시각 10분 전 closed 1행 저장·7일 이내 압축 카탈로그 조회 생략 경로'
+            return save, check, cleanup
+
+        bench('Worker.__pp_saveStreamedData', '현재 분 기준 10분 전 정상 closed stream 1행', lambda: prepare_recent_save(True), repeats=5)
+        bench('Worker.__pp_saveFetchedData', '현재 분 기준 10분 전 정상 closed fetched 1행', prepare_recent_save, repeats=5)
+
+        def prepare_storage_retry(streamed=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            state = worker._Worker__marketData[S]
+            source = market.FORMATTEDDATATYPE_STREAMED if streamed else market.FORMATTEDDATATYPE_FETCHED
+            good = kline(source=source)
+            invalid = list(good)
+            invalid[market.KLINDEX_NTRADES] = 2**40  # PostgreSQL INTEGER rejects this input.
+            if streamed:
+                stream(worker, [tuple(invalid)])
+                save = worker._Worker__pp_saveStreamedData
+                buffer = state['_stream_klines']['klines']
+            else:
+                fetched(worker, [tuple(invalid)])
+                save = worker._Worker__pp_saveFetchedData
+                buffer = state['_fetch_klines_fill']['data']
+
+            def call():
+                save()
+                assert rows(settings) == [] and buffer == [tuple(invalid)]
+                assert state['klines_availableRanges'] is None
+                if not streamed:
+                    assert worker._Worker__fetchRequests['validBufferLength'] == 1
+                buffer[0] = good
+                worker._Worker__periodicProcess_lastStreamDataSaved_s = 0
+                save()
+
+            def check(result):
+                assert rows(settings) == [(T, T+59, 101.0, source)]
+                assert not (state['_stream_klines']['klines'] if streamed else state['_fetch_klines_fill']['data'])
+                assert state['klines_availableRanges'] == [[T, T+59]]
+                assert 'NumericValueOutOfRange' in output.getvalue()
+                return '실제 INTEGER 범위 오류 rollback·버퍼/범위 유지·입력 복구 후 같은 버퍼 재저장'
+            return call, check, cleanup
+
+        bench('Worker.__pp_saveStreamedData', 'DB 저장 실패 후 stream 버퍼 재시도', lambda: prepare_storage_retry(True), repeats=3)
+        bench('Worker.__pp_saveFetchedData', 'DB 저장 실패 후 fetched 버퍼 재시도', prepare_storage_retry, repeats=3)
+
+        def prepare_storage_overlap(compressed=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            seed_row(worker, schema)
+            state = worker._Worker__marketData[S]
+            state['klines_availableRanges'] = [[T, T+59]]
+            if compressed:
+                # Keep a distinct recent chunk in this fixture even when this
+                # case is selected alone; its compression state must not change.
+                recent = int(time.time()//60)*60-600
+                seed_row(worker, schema, recent)
+                chunk_state_query = (
+                    'SELECT c.chunk_schema,c.chunk_name,c.range_start,c.range_end,c.is_compressed '
+                    'FROM timescaledb_information.chunks c '
+                    'WHERE c.hypertable_schema=%s AND c.hypertable_name=%s '
+                    'AND c.range_start <= to_timestamp(%s) AND to_timestamp(%s) < c.range_end')
+                with worker._Worker__pgConn_write.cursor() as cur:
+                    cur.execute('DELETE FROM klines WHERE symbol=%s AND time=to_timestamp(%s)', (S, recent))
+                    cur.execute('SELECT tableoid::regclass::text FROM klines WHERE symbol=%s AND time=to_timestamp(%s)', (S, T))
+                    chunk = cur.fetchone()[0]
+                    cur.execute('SELECT compress_chunk(%s::regclass)', (chunk,))
+                    cur.execute(chunk_state_query, (schema, 'klines', T, T))
+                    compressed_before = cur.fetchall()
+                    assert len(compressed_before) == 1 and compressed_before[0][-1] is True
+                    cur.execute(chunk_state_query, (schema, 'klines', recent, recent))
+                    recent_before = cur.fetchall()
+                    assert len(recent_before) == 1 and recent_before[0][:2] != compressed_before[0][:2]
+                worker._Worker__pgConn_write.commit()
+            conflict = list(kline(source=market.FORMATTEDDATATYPE_STREAMED))
+            conflict[market.KLINDEX_CLOSEPRICE] = 999.0
+            second = kline(T+60, source=market.FORMATTEDDATATYPE_STREAMED)
+            stream(worker, [tuple(conflict), second, second])
+
+            def check(result):
+                assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED),
+                                          (T+60, T+119, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
+                assert state['klines_availableRanges'] == [[T, T+119]]
+                assert not state['_stream_klines']['klines']
+                assert 'Conflicting Stored Rows' in output.getvalue()
+                if compressed:
+                    with worker._Worker__pgConn_write.cursor() as cur:
+                        cur.execute(chunk_state_query, (schema, 'klines', T, T))
+                        assert cur.fetchall() == compressed_before, '대상 과거 청크의 식별자·범위·압축 상태가 달라졌습니다'
+                        cur.execute(chunk_state_query, (schema, 'klines', recent, recent))
+                        assert cur.fetchall() == recent_before, '별도 최근 청크의 식별자·범위·압축 상태가 달라졌습니다'
+                    worker._Worker__pgConn_write.rollback()
+                return '기존 값 보존·새 분봉 저장·중복 제거·겹친 범위 병합'+('·압축 해제/재압축 확인' if compressed else '')
+            return worker._Worker__pp_saveStreamedData, check, cleanup
+
+        bench('Worker.__pp_saveStreamedData', '기존 DB 값 충돌과 새 분봉·배치 중복 혼합', prepare_storage_overlap, repeats=3)
+        bench('Worker.__pp_saveStreamedData', '격리 schema 압축 청크의 기존 값 충돌과 새 분봉', lambda: prepare_storage_overlap(True), repeats=3)
+
+        def prepare_metric_recovery():
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            state = worker._Worker__marketData[S]
+            request = worker._Worker__fetchRequests
+            first = (T, T+59, 10.0, None, 2.0, True, market.FORMATTEDDATATYPE_INCOMPLETE)
+            refill = (T, T+59, 999.0, 100.0, None, True, market.FORMATTEDDATATYPE_INCOMPLETE)
+            empty = (T, T+59, None, None, None, True, market.FORMATTEDDATATYPE_EMPTY)
+
+            def put(row, kind):
+                state[f'_fetch_metrics_{kind}'].update(data=[row], availableRanges=[[T,T+59]])
+                if kind == 'fill':
+                    state[f'_fetch_metrics_{kind}']['dummyRanges'] = [[T,T+59]]
+                request['bufferedRows'] = 1
+                request['validBufferLength'] = 1
+
+            def metric_row():
+                with worker._Worker__pgConn_write.cursor() as cur:
+                    cur.execute('SELECT open_interest,open_interest_value,long_short_ratio,mtype FROM metrics WHERE symbol=%s', (S,))
+                    result = cur.fetchone()
+                worker._Worker__pgConn_write.rollback()
+                return result
+
+            def call():
+                put(empty, 'fill')
+                worker._Worker__pp_saveFetchedData()
+                assert metric_row() == (None, None, None, market.FORMATTEDDATATYPE_EMPTY)
+                assert state['metrics_dummyRanges'] == [[T,T+59]]
+                put(first, 'fill')
+                worker._Worker__pp_saveFetchedData()
+                actual = metric_row()
+                assert actual == (10.0, None, 2.0, market.FORMATTEDDATATYPE_INCOMPLETE), (actual, output.getvalue())
+                assert state['metrics_dummyRanges'] == [[T,T+59]], repr(state['metrics_dummyRanges'])
+                put(refill, 'refetch')
+                worker._Worker__pp_saveFetchedData()
+
+            def check(result):
+                assert metric_row() == (10.0, 100.0, 2.0, market.FORMATTEDDATATYPE_FETCHED)
+                assert state['metrics_dummyRanges'] is None
+                assert not state['_fetch_metrics_refetch']['data'] and request['bufferedRows'] == 0
+                assert 'Conflicting Stored Rows' in output.getvalue()
+                return 'EMPTY/partial Metric dummy 유지·유효 필드 저장·refetch NULL만 보충·실제 완성 후 dummy 해제'
+            return call, check, cleanup
+
+        bench('Worker.__pp_saveFetchedData', 'Metric partial 저장 후 상충 refetch의 NULL 필드 복구', prepare_metric_recovery, repeats=3)
+
+        def prepare_empty_recovery(in_batch=False):
+            worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
+            empty = list(kline(source=market.FORMATTEDDATATYPE_EMPTY))
+            empty[2:11] = [None]*9
+            good = kline()
+            fetched(worker, [tuple(empty), good] if in_batch else [tuple(empty)])
+
+            def call():
+                worker._Worker__pp_saveFetchedData()
+                if not in_batch:
+                    assert rows(settings) == [(T,T+59,None,market.FORMATTEDDATATYPE_EMPTY)]
+                    fetched(worker, [good])
+                    worker._Worker__pp_saveFetchedData()
+
+            def check(result):
+                assert rows(settings) == [(T,T+59,101.0,market.FORMATTEDDATATYPE_FETCHED)]
+                assert worker._Worker__fetchRequests['validBufferLength'] == 0
+                return ('배치 내' if in_batch else '기존 DB')+' EMPTY placeholder의 NULL 필드와 source를 정상행으로 보완'
+            return call, check, cleanup
+
+        bench('Worker.__pp_saveFetchedData', '배치 내 EMPTY와 정상 kline의 동일 PK', lambda: prepare_empty_recovery(True), repeats=3)
+        bench('Worker.__pp_saveFetchedData', '기존 DB EMPTY와 정상 kline의 동일 PK', prepare_empty_recovery, repeats=3)
 
         def prepare_bulk():
             worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
@@ -271,18 +452,25 @@ def run(bench):
                 dbSettings, dbSchema = (settings, schema) if edge else extra.enter_context(lab(initialize=False))
                 worker, ipcA, mapping, output, closeWorker = fixture(dbSettings, dbSchema, clear=edge)
                 extra.callback(closeWorker)
+                if edge:
+                    seed_row(worker, dbSchema)
+                    with worker._Worker__pgConn_write.cursor() as cursor:
+                        cursor.execute('UPDATE descriptors SET metrics_dummyranges=%s::jsonb WHERE symbol=%s',
+                                       ('[[%d,%d]]' % (T, T+59), S))
+                    worker._Worker__pgConn_write.commit()
             except Exception:
                 extra.close()
                 raise
 
             def check(result):
                 if edge:
-                    assert isinstance(result, psycopg2.errors.DuplicateTable)
-                    worker._Worker__pgConn_write.rollback()
-                    assert not worker.initialTaskComplete()
+                    assert result is None and worker.initialTaskComplete()
                     assert S in worker._Worker__marketData
+                    assert worker._Worker__marketData[S]['kline_firstOpenTS'] == T
+                    assert (S, 'metric') in worker._Worker__fetchRequests['recovery']
+                    assert rows(dbSettings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED)]
                     verify_connection(worker._Worker__pgConn_write, dbSchema)
-                    return '격리 schema 재초기화의 DuplicateTable 확인·rollback·원본 상태 보존(격리 환경 특성)'
+                    return '현재 schema의 기존 테이블 재사용·기존 행 보존·지표 누락 복구 예약'
                 assert result is None and worker.initialTaskComplete()
                 verify_connection(worker._Worker__pgConn_write, dbSchema)
                 assert worker._Worker__marketData == {}
@@ -296,8 +484,8 @@ def run(bench):
             return lambda: worker._Worker__th_initialDBRead(request), check, extra.close
 
         bench('Worker.__th_initialDBRead', '빈 격리 schema·빈 public 시장 카탈로그', prepare_initial, repeats=3)
-        bench('Worker.__th_initialDBRead', '기존 격리 테이블·빈 public 카탈로그(격리 환경 중복 생성)',
-              lambda: prepare_initial(True), repeats=5, raises=psycopg2.errors.DuplicateTable)
+        bench('Worker.__th_initialDBRead', '기존 격리 테이블 재시작·지표 누락 복구',
+              lambda: prepare_initial(True), repeats=5)
 
         def prepare_collection(edge=False):
             worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
@@ -336,6 +524,7 @@ def run(bench):
             worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
             seed_row(worker, schema)
             fetched(worker, [kline(t=T+60)])
+            worker._Worker__fetchRequests['bufferedRows'] = 1
             stream(worker, [kline(t=T+120, source=market.FORMATTEDDATATYPE_STREAMED)])
             request = worker._Worker__fetchRequests
             request['pending']['kline'].add(S)
@@ -344,19 +533,21 @@ def run(bench):
             target = 'MISSING' if edge else S
 
             def check(result):
-                assert result is None and response(ipcA)['result'] is True
+                assert result is None and response(ipcA)['result'] is (not edge)
                 state = worker._Worker__marketData[S]
-                assert mapping[CONFIG][target] == dict(collectingStream=False, collectingHistorical=False)
                 if edge:
+                    assert target not in mapping[CONFIG]
                     assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED)]
                     assert state['kline_firstOpenTS'] == T and state['collecting'] == (True, True)
                     assert len(state['_fetch_klines_fill']['data']) == 1 and 7 in request['active']['kline']
                     assert not far(ipcA, 'getFirstOpenTS')
-                    return '미등록 종목도 성공 응답·설정 추가, 기존 BTC DB/버퍼/요청 보존'
+                    return '미등록 종목 실패 응답, 기존 DB/설정/버퍼/요청 보존'
+                assert mapping[CONFIG][target] == dict(collectingStream=False, collectingHistorical=False)
                 assert rows(settings) == [] and state['kline_firstOpenTS'] is None
                 assert state['collecting'] == (False, False)
                 assert not state['_fetch_klines_fill']['data'] and not state['_stream_klines']['klines']
                 assert request['validBufferLength'] == 0 and not request['pauseRequested']
+                assert request['bufferedRows'] == 0 and request['queuedRows'] == 0
                 assert not request['active']['kline'] and not request['pending']['kline']
                 assert len(far(ipcA, 'continueMarketDataFetch')) == 1 and len(far(ipcA, 'getFirstOpenTS')) == 4
                 with worker._Worker__pgConn_write.cursor() as cur:
@@ -379,10 +570,10 @@ def run(bench):
             def check(result):
                 request = worker._Worker__fetchRequests
                 if edge:
-                    assert isinstance(result, KeyError) and result.args == ('MISSING',)
+                    assert result is None and response(ipcA)['result'] is False
                     assert not far(ipcA, 'fetchData') and not request['active']['kline']
-                    assert not [entry for entry in ipcA.calls if entry[0] == 'sendFARR']
-                    return '미등록 종목 KeyError·fetch/응답/활성 요청 생성 없음'
+                    assert target not in mapping[CONFIG] and state['klines_dummyRanges'] == [[T, T+59]]
+                    return '미등록 종목 실패 응답·기존 설정/누락범위 보존·fetch 생성 없음'
                 assert result is None and response(ipcA)['result'] is True
                 calls = far(ipcA, 'fetchData')
                 assert len(calls) == 1 and calls[0]['functionParams']['fetchTargetRanges'] == [[T, T+59]]
@@ -396,4 +587,4 @@ def run(bench):
             return lambda: worker._Worker__th_refetchDummyMarketData(request), check, cleanup
 
         bench('Worker.__th_refetchDummyMarketData', 'BTC kline dummy 범위 60초 1개', prepare_refetch, repeats=5)
-        bench('Worker.__th_refetchDummyMarketData', '미등록 종목 dummy refetch 요청', lambda: prepare_refetch(True), repeats=5, raises=KeyError)
+        bench('Worker.__th_refetchDummyMarketData', '미등록 종목 dummy refetch 요청', lambda: prepare_refetch(True), repeats=5)

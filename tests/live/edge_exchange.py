@@ -116,7 +116,7 @@ def _vision_prepare(target, variant):
                 expected = module.FORMATTEDDATATYPE_EMPTY if target == 'kline' else module.FORMATTEDDATATYPE_DUMMY
                 assert all(row[-1] == expected and row[2] is None for row in rows)
             elif variant == 'incomplete':
-                assert all(row[-1] == module.FORMATTEDDATATYPE_EMPTY and row[2] is None for row in rows)
+                assert all(row[-1] == module.FORMATTEDDATATYPE_INCOMPLETE and row[2:5] == (None, 1000., 1.2) for row in rows)
             else:
                 if variant == 'gap':
                     assert rows[1][-1] == module.FORMATTEDDATATYPE_EMPTY and rows[1][2] is None
@@ -171,22 +171,33 @@ def _rest_prepare(target, variant):
                 state['buffer'] = [(200, 100., 1., False, 1, float(T))]
             elif variant == 'reversed_ids':
                 task['data'][0].update(f=204, l=202)
+            elif variant == 'negative_ids':
+                task['data'][0]['f'] = -1
+            elif variant == 'string_ids':
+                task['data'][0]['a'] = '101'
+            elif variant == 'float_ids':
+                task['data'][0]['l'] = 203.0
+            elif variant == 'bool_ids':
+                task['data'][0]['f'] = True
         else:
             oi = [{'timestamp': T*1000, 'sumOpenInterest': '10', 'sumOpenInterestValue': '1000'}]
             ls = [{'timestamp': T*1000, 'longShortRatio': '1.2'}]
+            if variant == 'oi_value_missing':
+                oi[0].pop('sumOpenInterestValue')
+            elif variant == 'oi_invalid':
+                oi[0]['sumOpenInterest'] = 'NaN'
+            elif variant == 'complementary':
+                oi = [dict(oi[0], sumOpenInterestValue=None), dict(oi[0], sumOpenInterest=None)]
             task['data'] = ((T, T+179), (T, T+299), [] if variant in ('oi_missing', 'empty') else oi,
                             [] if variant in ('gap', 'empty') else ls)
         handler = _method(api, '__handleFetchTask_REST_' + target)
         call = lambda: handler(S, cause, task, True, 7)
 
         def check(result):
-            if variant == 'missing':
-                assert isinstance(result, KeyError)
-                return f'{target}: 필수 필드 누락 KeyError'
             assert result is None
             if target == 'depth':
-                if variant in ('empty', 'skip'):
-                    assert task['status'] == 'fetched'
+                if variant in ('empty', 'skip', 'missing'):
+                    assert task['status'] == ('fetched' if variant == 'empty' else 'pending')
                     assert state['dMap_bids'] == {} and state['dMap_asks'] == {}
                 elif variant == 'discontinuity':
                     assert task['status'] == 'pending' and task['data'] is None and not state['buffer']
@@ -199,12 +210,13 @@ def _rest_prepare(target, variant):
                         return '스냅샷보다 오래된 이전 분 폐기, 현재 분 버퍼 1건, 이전 분 출력 없음'
                 return f'depth: 상태={task["status"]}, 보존 버퍼={len(state["buffer"])}'
             if target == 'aggTrade':
+                if variant in ('missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids'):
+                    assert task['status'] == 'pending' and not state['buffer']
+                    assert task['data'] == [] and task['retryAttempts'] == 1 and task['retryAfter'] > time.time()
+                    return '잘못된 필드·ID 범위 합산 거부, backoff 후 재조회'
                 assert task['status'] == 'complete'
                 expected = 0 if variant == 'empty' else 10000 if variant == 'bulk' else 3
                 assert len(state['buffer']) == expected + (variant == 'buffer')
-                if variant == 'reversed_ids':
-                    assert state['buffer'][0][4] == -1
-                    return '역전된 ID 범위 204~202를 체결 수 -1로 기록'
                 if expected:
                     assert state['buffer'][0] == (101, 100., 0.5, False, 2, float(T))
                 if variant == 'buffer':
@@ -220,12 +232,18 @@ def _rest_prepare(target, variant):
                 assert task['status'] == 'complete' and len(_results(api)) == 1
                 rows = _results(api)[0]['data']
             assert len(rows) == 3 and [row[0] for row in rows] == [T, T+60, T+120]
-            if variant in ('gap', 'oi_missing', 'empty'):
+            if target == 'metric' and variant in ('gap', 'oi_missing', 'oi_value_missing', 'oi_invalid'):
+                expected = {'gap': (10., 1000., None), 'oi_missing': (None, None, 1.2),
+                            'oi_value_missing': (10., None, 1.2), 'oi_invalid': (None, 1000., 1.2)}[variant]
+                assert all(row[2:5] == expected and row[-1] == module.FORMATTEDDATATYPE_INCOMPLETE for row in rows)
+                return '누락된 지표만 NULL, 정상 지표 보존·INCOMPLETE 유형'
+            if variant in ('gap', 'empty'):
                 missing = rows[1:2] if target == 'kline' else rows
-                assert all(row[-1] == module.FORMATTEDDATATYPE_EMPTY and row[2] is None for row in missing)
+                missingType = module.FORMATTEDDATATYPE_INCOMPLETE if target == 'metric' else module.FORMATTEDDATATYPE_EMPTY
+                assert all(row[-1] == missingType and row[2] is None for row in missing)
                 if target == 'metric':
                     assert all(row[2:5] == (None, None, None) for row in rows)
-                    return '3분 전부 미결제약정·가치·롱숏 비율 NULL, EMPTY 유형'
+                    return '3분 전부 미결제약정·가치·롱숏 비율 NULL, INCOMPLETE 유형'
             else:
                 assert all(row[-1] == module.FORMATTEDDATATYPE_FETCHED for row in rows)
             return f'{target}: 3개 분봉, 상태={task["status"]}, IPC={len(_results(api))}'
@@ -275,7 +293,7 @@ def _stream_prepare(target, variant):
         elif variant == 'price_text':
             data['b'], data['a'] = [['99.00', '2']], [['101.00', '3']]
         elif variant == 'bulk':
-            state.update(dMap_bids={'99.00': 1.}, dMap_asks={'101.00': 1.})
+            state.update(dMap_bids={'99': 1.}, dMap_asks={'101': 1.})
             data['b'] = [[f'{99-index/100:.2f}', '2'] for index in range(1000)]
             data['a'] = [[f'{101+index/100:.2f}', '3'] for index in range(1000)]
         handler = _method(api, method)
@@ -283,7 +301,7 @@ def _stream_prepare(target, variant):
 
         def check(result):
             if variant == 'missing':
-                assert result[0] is None and result[2] is False
+                assert result[0] == (None if target == 'metric' else S) and result[2] is False
                 assert state['lastInterval'] is None and not state['buffer']
                 return f'{target}: 필수 필드 누락 → 원본 오류 반환 {result}'
             deferred = variant in ('gap', 'waiting') or variant == 'first' and target != 'metric'
@@ -304,10 +322,10 @@ def _stream_prepare(target, variant):
             elif target == 'aggTrade':
                 assert row[2:8] == (0.5, 0, 2, 0, 50., 0) and row[closed_index] is False
             elif variant == 'price_text':
-                assert state['dMap_bids'] == {'99': 1., '99.00': 2.}
-                assert state['dMap_asks'] == {'101': 1., '101.00': 3.}
-                assert sum(row[2:8]) == 297. and sum(row[8:14]) == 404.
-                return '가격 문자열이 달라 양쪽 2개씩 유지, 매수 합 297·매도 합 404'
+                assert state['dMap_bids'] == {'99': 2.}
+                assert state['dMap_asks'] == {'101': 3.}
+                assert sum(row[2:8]) == 198. and sum(row[8:14]) == 303.
+                return '동일 가격 문자열 통합, 매수 합 198·매도 합 303'
             elif variant != 'bulk':
                 assert sum(row[2:8]) == 198. and sum(row[8:14]) == 303.
             else:
@@ -366,7 +384,95 @@ def _generate_prepare(variant):
     return prepare
 
 
+def _recovery_prepare(variant):
+    def prepare():
+        api = exchange()
+
+        def call():
+            if variant.startswith('metric'):
+                state = _state(api, 'metric')
+                process = _method(api, '__processInternalStreamMessages_Metric')
+                if variant == 'metric_boundary':
+                    current = int(time.time())//300*300
+                    previous = current-60
+                    state['lastInterval'] = [previous, previous+59, 10., 1000., 1.2, False, module.FORMATTEDDATATYPE_STREAMED]
+                    state['lastStream'] = (previous, False)
+                    _method(api, '__generateInternalStreamMessages')()
+                    assert state['metrics'][previous][2:5] == (10., 1000., 1.2)
+                    assert state['metrics'][current][2:5] == (None, None, None)
+                    assert state['metrics'][current][-1] == module.FORMATTEDDATATYPE_INCOMPLETE
+                    assert state['pollingStandBy'] == (current, current+59)
+                else:
+                    timestamp = int(time.time())//60*60
+                    data = {'e': 'metric', 's': S, 'E': timestamp, 'a': timestamp+59,
+                            'o': 10., 'v': None, 'r': 1.2, 'x': False}
+                    process(data, ignoreFetchWaitCheck=True)
+                    assert state['lastInterval'][2:5] == [10., None, 1.2]
+                    assert state['pollingRetry'][1] == 1
+                    if variant == 'metric_recovery':
+                        process(dict(data, o=999., v=1000., r=None), ignoreFetchWaitCheck=True)
+                        assert state['lastInterval'][2:5] == [10., 1000., 1.2]
+                        assert state['pollingRetry'] is None
+                        process(dict(data, x=True), ignoreFetchWaitCheck=True)
+                        assert state['lastInterval'][2:6] == [10., 1000., 1.2, True]
+                    else:
+                        for unused in range(3):
+                            process(data, ignoreFetchWaitCheck=True)
+                        assert state['pollingRetry'][1] == 4
+                        bucket, attempts, deadline = state['pollingRetry']
+                        state['pollingRetry'] = (bucket, attempts, 0)
+                        _method(api, '__generateInternalStreamMessages')()
+                        assert not api._BinanceAPIManager__binance_fetchRequests
+                return '지표 필드 보존·복구, 5분 경계 초기화·재시도 상한 확인'
+
+            state = _state(api, 'depth')
+            process = _method(api, '__processTWMStreamMessages_DepthUpdate')
+            if variant == 'depth_delete':
+                state.update(lastStream=100, dMap_bids={'99': 1.}, dMap_asks={'101': 1.},
+                             dMap_bids_plMax=99., dMap_asks_plMin=101.)
+                result = process({'s': S, 'T': T*1000, 'U': 101, 'u': 102, 'pu': 100,
+                                  'b': [['99.000', '0']], 'a': [['101.00', '0']]})
+                assert result == (S, 'depth', True)
+                assert not state['dMap_bids'] and not state['dMap_asks']
+                assert state['dMap_bids_plMax'] is None and state['dMap_asks_plMin'] is None
+                return '동일 가격 표기 삭제·빈 호가 지도 처리'
+            if variant == 'depth_restart':
+                state['lastInterval'] = [T-60, T-1]+[1.]*12+[False, module.FORMATTEDDATATYPE_STREAMED]
+                state['lastStream'] = 90
+            first = {'s': S, 'T': (T+5)*1000, 'U': 99, 'u': 101, 'pu': 98,
+                     'b': [['99.00', '2']], 'a': [['101.00', '3']]}
+            assert process(first) == (S, 'depth', False)
+            task = {'status': 'fetched', 'fetchTarget': None,
+                    'data': {'lastUpdateId': 100, 'bids': [['99.000', '1']], 'asks': [['101.000', '1']]}}
+            _method(api, '__handleFetchTask_REST_depth')(S, 'stream', task, True, 7)
+            assert task['status'] == 'complete'
+            state['waitingFetch'] = False
+            assert process(dict(first, T=(T+10)*1000, U=102, u=103, pu=101)) == (S, 'depth', True)
+            assert state['depths'][T][-1] == module.FORMATTEDDATATYPE_INCOMPLETE
+            process(dict(first, T=(T+60)*1000, U=104, u=105, pu=103))
+            assert state['depths'][T][-2:] == (True, module.FORMATTEDDATATYPE_INCOMPLETE)
+            assert state['depths'][T+60][-1] == module.FORMATTEDDATATYPE_STREAMED
+            assert state['dMap_bids'] == {'99': 2.} and state['dMap_asks'] == {'101': 3.}
+            if variant == 'depth_restart':
+                assert state['depths'][T-60][-1] == module.FORMATTEDDATATYPE_INCOMPLETE
+            return '스냅샷 경계·UID 단절 분은 INCOMPLETE, 다음 연속 분 정상 복구'
+
+        def check(result):
+            assert isinstance(result, str)
+            return result
+
+        return call, check, lambda: close_exchange(api)
+    return prepare
+
+
 def run(bench):
+    for variant in ('metric_recovery', 'metric_retry_limit', 'metric_boundary', 'depth_initial', 'depth_restart', 'depth_delete'):
+        # These scenarios exercise multiple methods. Keep them out of single-call timings.
+        call, check, cleanup = _recovery_prepare(variant)()
+        try:
+            print('EDGE_RECOVERY', variant, check(call()), flush=True)
+        finally:
+            cleanup()
     for target in ('kline', 'depth', 'aggTrade', 'metric'):
         variants = [('normal', '헤더 포함 정상 ZIP 3분'), ('bulk', '대량 유효 ZIP 집계'),
                     ('pause', 'DM pause 중 포맷 완료·전송 보류'), ('dummy', '원본 누락 데이터 채움'),
@@ -380,16 +486,18 @@ def run(bench):
                   _vision_prepare(target, variant), repeats=11, **options)
     rest = {'kline': ('normal', 'gap', 'pause', 'buffer'),
             'depth': ('normal', 'empty', 'skip', 'discontinuity', 'missing', 'cross_minute'),
-            'aggTrade': ('normal', 'bulk', 'empty', 'buffer', 'missing', 'reversed_ids'),
-            'metric': ('normal', 'gap', 'oi_missing', 'empty', 'pause', 'buffer')}
+            'aggTrade': ('normal', 'bulk', 'empty', 'buffer', 'missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids'),
+            'metric': ('normal', 'gap', 'oi_missing', 'oi_value_missing', 'oi_invalid', 'complementary', 'empty', 'pause', 'buffer')}
     labels = {'normal': '정상 fetched 입력', 'gap': '누락 구간', 'pause': 'DM pause 중단점',
               'buffer': '기존 버퍼 순서 보존', 'empty': '빈 입력·버퍼', 'skip': '첫 depth UID 건너뜀',
               'discontinuity': '후속 depth UID 불연속', 'missing': '필수 필드 누락', 'bulk': '대량 10000거래',
               'cross_minute': '분 경계를 넘은 호가 스냅샷, 이전 UID 98·스냅샷 100',
-              'reversed_ids': '첫 체결 ID 204, 마지막 202', 'oi_missing': '미결제약정 누락·롱숏 비율 정상'}
+              'reversed_ids': '첫 체결 ID 204, 마지막 202', 'oi_missing': '미결제약정 누락·롱숏 비율 정상',
+              'negative_ids': '음수 체결 ID', 'string_ids': '문자열 집계 ID', 'float_ids': '실수 체결 ID', 'bool_ids': '불리언 체결 ID',
+              'oi_value_missing': '미결제약정 가치만 누락', 'oi_invalid': '미결제약정 NaN', 'complementary': '지표 중복행의 정상 필드 병합'}
     for target, variants in rest.items():
         for variant in variants:
-            options = {'raises': KeyError} if variant == 'missing' else {}
+            options = {}
             label = '미결제약정 정상·롱숏 비율 누락' if target == 'metric' and variant == 'gap' else labels[variant]
             bench('BinanceAPIManager.__handleFetchTask_REST_' + target, label,
                   _rest_prepare(target, variant), repeats=11, **options)

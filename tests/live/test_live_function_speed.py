@@ -53,6 +53,9 @@ class LiveFunctionSpeed(unittest.TestCase):
 
         selection = os.environ.get('ATM_EDGE_GROUP')
         self.assertIn(selection, (None, *TARGETS))
+        caseFilter = os.environ.get('ATM_EDGE_CASE')
+        if caseFilter:
+            self.assertIn(selection, TARGETS, 'Select an edge group for a single-case diagnostic')
         classes = {cls.__name__: cls for cls in (Worker, BinanceAPIManager)}
         counts, cases = Counter(), set()
         functions = {}
@@ -70,6 +73,8 @@ class LiveFunctionSpeed(unittest.TestCase):
 
         def bench(name, label, prepare, repeats=11, raises=None):
             self.assertIn(name, functions)
+            if caseFilter and label != caseFilter:
+                return
             self.assertNotIn((name, label), cases)
             self.assertTrue(3 <= repeats <= 1001)
             original = functions[name]
@@ -130,6 +135,9 @@ class LiveFunctionSpeed(unittest.TestCase):
             if not selection or group == selection:
                 module = 'edge_worker_storage' if group == 'storage' else 'edge_'+group
                 importlib.import_module(module).run(bench)
-        self.assertEqual(set(counts), set(functions))
-        self.assertTrue(min(counts.values()) >= 2, str(counts))
+        if caseFilter:
+            self.assertEqual(len(cases), 1, 'Expected one matching case in the selected group')
+        else:
+            self.assertEqual(set(counts), set(functions))
+            self.assertTrue(min(counts.values()) >= 2, str(counts))
         print(f'EDGE_COMPLETE functions={len(counts)} cases={len(cases)}', flush=True)

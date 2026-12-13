@@ -41,6 +41,16 @@ import uuid
 from test_live_history_pipeline import daily_chunks
 
 
+def prepare_fetch_dispatch(api):
+    """Use the same history flow-control callbacks as the live sender."""
+    from common.comm import ipc
+    api._BinanceAPIManager__initializeFetchDispatchState()
+    for functionID in ('pauseMarketDataFetch', 'continueMarketDataFetch', 'acknowledgeMarketDataFetch'):
+        handler = getattr(api, '_BinanceAPIManager__far_'+functionID)
+        api.ipcA.addFARHandler(functionID, handler, executionThread=ipc._THREADTYPE_MT,
+                              immediateResponse=False)
+
+
 def writer_producer(channels, chunks, markers, ready, stop, complete, counts,
                     markerSent, interval, timeout):
     """Real local IPC peer; original formatted handler and pause/continue roles."""
@@ -75,14 +85,11 @@ def writer_producer(channels, chunks, markers, ready, stop, complete, counts,
 
     try:
         assistant.addFARHandler('fetchData', fetch, executionThread=ipc._THREADTYPE_MT, immediateResponse=False)
-        for functionID, handler in (
-                ('pauseMarketDataFetch', api._BinanceAPIManager__far_pauseMarketDataFetch),
-                ('continueMarketDataFetch', api._BinanceAPIManager__far_continueMarketDataFetch)):
-            assistant.addFARHandler(functionID, handler, executionThread=ipc._THREADTYPE_MT,
-                                    immediateResponse=False)
+        prepare_fetch_dispatch(api)
         ready.set()
         marker(0)  # Original Worker discovers its stream boundary and dispatches history.
         nextMarker, nextSend = 1, 0.0
+        task = None
         deadline = time.monotonic() + timeout
         sys.setprofile(observe_pause)
         while not stop.is_set() and time.monotonic() < deadline:
@@ -90,10 +97,13 @@ def writer_producer(channels, chunks, markers, ready, stop, complete, counts,
             paused = api._BinanceAPIManager__binance_fetchRequests_dmCausePause
             if requests and not paused and time.monotonic() >= nextSend:
                 requestID, index = requests[0]
-                task = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunks[index]]}
+                # Retain the real dispatch cursor while waiting for IPC capacity.
+                if task is None:
+                    task = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunks[index]]}
                 api._BinanceAPIManager__handleFetchTask_VISION_kline(
                     'BTCUSDT', 'dm', task, index == len(chunks)-1, requestID)
                 if task['status'] == 'complete':
+                    task = None
                     with counts.get_lock():
                         counts[0] += len(chunks[index])
                         counts[1] += 1
@@ -184,7 +194,7 @@ def guard(conn, probeID):
 def original_target_chunks_select():
     """Keep the original first CTE byte-for-byte; discard every later CTE/call."""
     from live.core.market_data import market
-    tree = ast.parse(textwrap.dedent(inspect.getsource(market.Worker._Worker__pp_saveFetchedData)))
+    tree = ast.parse(textwrap.dedent(inspect.getsource(market.Worker._Worker__decompressStorageChunks)))
     values = [node.value.value for node in ast.walk(tree) if isinstance(node, ast.Assign)
               and any(isinstance(target, ast.Name) and target.id == 'batch_decompress_query'
                       for target in node.targets)
@@ -217,11 +227,12 @@ def original_target_chunks_select():
         index += 1
     if closing is None:
         raise ValueError('Original CTE boundary not found')
-    query = original[:closing+1]+' SELECT c_name FROM target_chunks'
-    if (query.count('%s') != 2 or 'show_chunks' not in query
+    query = original[:closing+1]+' SELECT * FROM target_chunks'
+    if (query.count('%s') != 1 or 'VALUES %s' not in query or ';' in query
+            or 'timescaledb_information.chunks' not in query
             or re.search(r'\b(decompress_chunk|compress_chunk|insert|update|delete|create|alter|drop)\b', query, re.IGNORECASE)):
         raise ValueError('Read-only target_chunks extraction safety check failed')
-    return query
+    return query.replace('VALUES %s', 'VALUES (%s,%s,%s)')
 
 
 class OriginalTargetChunksExplainTests(unittest.TestCase):
@@ -265,7 +276,7 @@ class OriginalTargetChunksExplainTests(unittest.TestCase):
                     # Analyze executes only the extracted SELECT. No write,
                     # compression, SET, additional lookup, or retry is included.
                     cur.execute('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) '+query,
-                                (['klines']*len(sample), sample))
+                                ('klines', min(sample), max(sample)+1))
                     result = cur.fetchone()[0]
                     if isinstance(result, str):
                         result = json.loads(result)
@@ -294,6 +305,7 @@ class OriginalTargetChunksExplainTests(unittest.TestCase):
                                 ('klines', 'public', datetime.fromtimestamp(max(sample), timezone.utc),
                                  datetime.fromtimestamp(min(sample), timezone.utc)))
                     catalog = cur.fetchall()
+                    self.assertEqual(plan['Actual Rows'], sum(row[4] for row in catalog))
                     print(f'EXPLAIN sample={label} overlapping_catalog_chunks={len(catalog)}')
                     for chunkSchema, chunkName, start, end, compressed in catalog:
                         print(f'EXPLAIN catalog_chunk schema={chunkSchema} name={chunkName} '
@@ -411,6 +423,10 @@ def prepare_worker(assistant, pool, chunks, symbolNames=None):
               'periodicProcess_lastRun_ns': 0, 'periodicProcess_lastStreamDataSaved_s': 0}
     for name, value in fields.items():
         setattr(worker, '_Worker__'+name, value)
+    worker._Worker__initializeFetchDispatchState()
+    from common.comm import ipc
+    assistant.addFARHandler('probeMarketDataFetchDispatches', worker._Worker__far_probeMarketDataFetchDispatches,
+                            executionThread=ipc._THREADTYPE_AT, immediateResponse=False)
     if symbolNames is not None:
         worker._Worker__marketData = {symbol: state if symbol == 'BTCUSDT' else inactive_market_state()
                                      for symbol in symbolNames}
@@ -537,18 +553,18 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                         phase = caller.f_code.co_name if caller is not None else 'other'
                         if caller is not None:
                             line = linecache.getline(caller.f_code.co_filename, caller.f_lineno)
-                            if 'batch_decompress_query' in line:
+                            if '__decompressStorageChunks' in line:
                                 phase += '_decompress_batch'
-                            elif 'compress_chunk' in line:
+                            elif '__recompressStorageChunks' in line:
                                 phase += '_recompress'
-                            elif 'execute_values' in line:
+                            elif '__writeStorageRows' in line:
                                 phase += '_upsert'
                             elif 'executemany' in line:
                                 phase += '_descriptor_ranges'
                             if arg.__name__ == 'commit' and caller.f_code.co_name in ('__pp_saveFetchedData', '__pp_saveStreamedData'):
                                 original = caller.f_locals['self']
-                                with original._Worker__taskQueue.mutex:
-                                    queued = original._Worker__taskQueue.queue
+                                with original._Worker__taskQueue_fetch.mutex:
+                                    queued = original._Worker__taskQueue_fetch.queue
                                     queuedRows = sum(len(task['params']['data']) for task in queued
                                                      if task and task['type'] == 'saveDataFetchResult')
                                 pending = original._Worker__fetchRequests
@@ -674,8 +690,8 @@ class IsolatedHistoryWriterTests(unittest.TestCase):
                 self.assertTrue(producer.is_alive(), 'Producer exited unexpectedly')
                 self.assertTrue(worker._Worker__wThread.is_alive(), 'Original worker loop exited unexpectedly')
                 dataIPC.processFARRs()  # Original MT affinity; no held callback mode.
-                with worker._Worker__taskQueue.mutex:
-                    queued = tuple(worker._Worker__taskQueue.queue)
+                with worker._Worker__taskQueue_fetch.mutex:
+                    queued = tuple(worker._Worker__taskQueue_fetch.queue)
                 peakTaskRows = max(peakTaskRows, sum(len(task['params']['data']) for task in queued
                                                    if task and task['type'] == 'saveDataFetchResult'))
                 peakBufferRows = max(peakBufferRows, worker._Worker__fetchRequests['validBufferLength'])

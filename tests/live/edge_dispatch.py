@@ -31,6 +31,7 @@ def _worker():
         'pending': {target: set() for target in TARGETS},
         'active': {target: {} for target in TARGETS},
         'pauseRequested': False, 'validBufferLength': 0, 'lastProcessTime_ns': None}
+    worker._Worker__initializeFetchDispatchState()
     worker._Worker__fetchStatus = {'lastFetched': None, 'estimatedTimeOfCompletion': None}
     for target in TARGETS:
         worker._Worker__fetchStatus[f'remainingRanges_{target}'] = None
@@ -65,7 +66,7 @@ def _stream_callback(target, requester):
 
     def check(ret):
         _returned(ret)
-        tasks = list(worker._Worker__taskQueue.queue)
+        tasks = list(worker._Worker__taskQueue_stream.queue)
         if requester == 'BINANCEAPI':
             assert tasks == [{'type': 'onDataStreamReceival', 'requester': requester,
                               'requestID': None, 'params': {'symbol': S, 'streamType': target,
@@ -84,8 +85,8 @@ def _fetch_callback(status):
 
     def check(ret):
         _returned(ret)
-        task = worker._Worker__taskQueue.get_nowait()
-        assert worker._Worker__taskQueue.empty()
+        task = worker._Worker__taskQueue_fetch.get_nowait()
+        assert worker._Worker__taskQueue_fetch.empty()
         assert task == {'type': 'saveDataFetchResult', 'requester': None, 'requestID': None,
                         'params': {'requestID': 7, **result}}
         assert task['params']['data'] is data
@@ -108,6 +109,7 @@ def _save_fetch(case):
         state['klines_availableRanges'] = [[T, T+59]]
     elif case == 'unknown':
         requests['active']['kline'].clear()
+    requests['bufferedRows'] = requests['validBufferLength']
     data = [kline(source=2 if case == 'dummy' else 0)]
     task = {'params': {'requestID': 7, 'target': 'kline', 'fetchedRange': [T, T+59],
                        'status': 'complete', 'data': data}}
@@ -174,7 +176,30 @@ def _send_fetch(case):
     state['kline_firstOpenTS'] = T
     state['_stream_klines']['firstOpenTS'] = T+300
     requests['pending']['kline'].add(S)
-    if case == 'gaps':
+    if case in ('active', 'missing_ts'):
+        if case == 'active':
+            requests['active']['kline'][7] = dict(symbol=S, type='REFETCH', fetchedRanges=[], fetchTargetRanges=[[T,T+59]])
+        else:
+            state['kline_firstOpenTS'] = None
+        expected = []
+    elif case in ('recovery', 'recovery_roundrobin', 'stopped', 'shutdown'):
+        requests['pending']['kline'].clear()
+        state['klines_availableRanges'] = [[T,T+5*86400-1]]
+        state['klines_dummyRanges'] = ([[T,T+2*86400-1], [T+4*86400,T+4*86400+59]]
+                                      if case == 'recovery_roundrobin' else [[T+60,T+119]])
+        worker._Worker__scheduleMarketRecovery(S, 'kline', immediate=True)
+        if case == 'recovery_roundrobin':
+            requests['recovery'][(S,'kline')]['nextTS'] = T+86400
+            expected = [[T+86400,T+2*86400-1]]
+        elif case in ('stopped', 'shutdown'):
+            if case == 'stopped':
+                state['collecting'] = (False,False)
+            else:
+                worker._Worker__shuttingDown = True
+            expected = []
+        else:
+            expected = [[T+60,T+119]]
+    elif case == 'gaps':
         state['klines_availableRanges'] = [[T+60, T+119], [T+180, T+239]]
         expected = [(T, T+59), (T+120, T+179), (T+240, T+299)]
     elif case == 'covered':
@@ -186,6 +211,9 @@ def _send_fetch(case):
     def check(ret):
         _returned(ret)
         fetches = _calls(worker, 'fetchData')
+        if case in ('active', 'missing_ts'):
+            assert requests['pending']['kline'] == {S} and not fetches
+            return '활성 요청·첫 시각 대기 중 pending 보존·중복 전송 없음'
         assert not requests['pending']['kline']
         if expected:
             assert len(fetches) == 1
@@ -193,10 +221,23 @@ def _send_fetch(case):
                 'symbol': S, 'target': 'kline', 'fetchTargetRanges': expected}
             active = list(requests['active']['kline'].values())
             assert len(active) == 1 and active[0] == {
-                'symbol': S, 'type': 'FILL', 'fetchedRanges': [], 'fetchTargetRanges': expected}
+                'symbol': S, 'type': 'REFETCH' if case.startswith('recovery') else 'FILL',
+                'fetchedRanges': [], 'fetchTargetRanges': expected}
             assert worker._Worker__fetchStatus['remainingRanges_kline'] == sum(b-a+1 for a, b in expected)
         else:
             assert fetches == [] and requests['active']['kline'] == {}
+        if case in ('stopped', 'shutdown'):
+            assert not requests['recovery']
+        if case.startswith('recovery'):
+            recovery = requests['recovery'][(S,'kline')]
+            assert recovery['attempts'] == 1 and recovery['nextTS'] == expected[-1][1]+1
+            worker._Worker__pp_sendFetchRequests()
+            assert len(_calls(worker, 'fetchData')) == 1
+            if case == 'recovery_roundrobin':
+                requests['active']['kline'].clear()
+                requests['recoveryQueue'][0] = (0, recovery['serial'], S, 'kline')
+                worker._Worker__pp_sendFetchRequests()
+                assert _calls(worker, 'fetchData')[-1]['functionParams']['fetchTargetRanges'] == [[T+4*86400,T+4*86400+59]]
         return f'누락 범위={expected}, fetchData 전송={len(fetches)}'
     return lambda: worker._Worker__pp_sendFetchRequests(), check, lambda: None
 
@@ -219,7 +260,7 @@ def _constructor(invalid):
         assert api.config_BinanceAPI == expected
         assert mapping['binanceAPIConfig.config'] == expected
         handlers = [args[0] for method, args, kwargs in assistant.calls if method == 'addFARHandler']
-        assert len(handlers) == 15 and len(set(handlers)) == 15
+        assert len(handlers) == 16 and len(set(handlers)) == 16
         assert {'fetchData', 'pauseMarketDataFetch', 'continueMarketDataFetch'} <= set(handlers)
         assert api._BinanceAPIManager__binance_fetchRequests == {}
         assert api._BinanceAPIManager__binance_TWM is None
@@ -367,10 +408,13 @@ def run(bench):
                         ('reverse', '역방향 중복 봉 폐기'), ('open', '미완료 봉 폐기')):
         bench('Worker.__th_onDataStreamReceival', label, lambda case=case: _stream_handler(case), repeats=11)
     for case, label in (('initial', '가용 이력 없음: 전체 범위 요청'), ('gaps', '선두·내부·후미 누락 3개'),
-                        ('covered', '완전 수집된 범위: 전송 없음')):
+                        ('covered', '완전 수집된 범위: 전송 없음'), ('active', '활성 refetch 중 pending 유지'),
+                        ('missing_ts', '첫 시각 조회 중 pending 유지'), ('recovery', '미게시 원본 후속 재시도·즉시 중복 금지'),
+                        ('recovery_roundrobin', '하루 상한·복구 cursor 순환'), ('stopped', '수집 비활성 복구 취소'),
+                        ('shutdown', '종료 중 복구 취소')):
         bench('Worker.__pp_sendFetchRequests', label, lambda case=case: _send_fetch(case), repeats=11)
     for invalid in (False, True):
-        bench('BinanceAPIManager.__init__', '잘못된 설정 기본값 복원' if invalid else '정상 설정 및 FAR 15개 등록',
+        bench('BinanceAPIManager.__init__', '잘못된 설정 기본값 복원' if invalid else '정상 설정 및 FAR 16개 등록',
               lambda invalid=invalid: _constructor(invalid), repeats=3)
     for pause in (True, False):
         name = 'BinanceAPIManager.__far_'+('pause' if pause else 'continue')+'MarketDataFetch'

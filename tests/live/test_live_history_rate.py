@@ -433,6 +433,8 @@ class LiveHistoryRate(unittest.TestCase):
                 if targetProcess != 'DATAMANAGER':
                     raise AssertionError('예상 밖 IPC 대상')
                 self.results.append(copy.deepcopy(functionResult))
+                if 'dispatchID' in functionResult:
+                    api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', [functionResult['dispatchID']])
 
             def sendFAR(self, **kwargs):
                 if kwargs.get('targetProcess') not in ('GUI', 'BINANCEAPI'):
@@ -448,6 +450,7 @@ class LiveHistoryRate(unittest.TestCase):
         api.config_BinanceAPI = {'print_Error': True, 'print_Warning': False, 'print_Update': False}
         api._BinanceAPIManager__binance_visionExecutor = None
         api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__initializeFetchDispatchState()
         api._BinanceAPIManager__binance_TWM_StreamingData = {
             'BTCUSDT': {'quotePrecision': 2, 'quantityPrecision': 3,
                         'metrics': {'buffer': deque(), 'metrics': {}, 'lastInterval': None,
@@ -470,6 +473,8 @@ class LiveHistoryRate(unittest.TestCase):
                               'pauseRequested': False, 'validBufferLength': 0}
             requests_state['active'][target][7] = request
             worker._Worker__fetchRequests = requests_state
+            worker._Worker__initializeFetchDispatchState()
+            worker._Worker__dmConfig = {'print_Update': False, 'print_Warning': False, 'print_Error': True}
             worker._Worker__fetchStatus = {f'fetchSpeed_{name}': None for name in targets}
             worker._Worker__th_saveDataFetchResult({'params': {
                 'requestID': 7, 'target': target, 'fetchedRange': result['fetchedRange'],
@@ -502,7 +507,11 @@ class LiveHistoryRate(unittest.TestCase):
                     continue  # No REST client or Vision executor may be invoked.
                 boundary.results.clear()
                 handler = getattr(api, '_BinanceAPIManager__handleFetchTask_VISION_' + target)
-                handler('BTCUSDT', 'dm', task, True, 7)
+                for _ in range(len(ticks)+1):
+                    handler('BTCUSDT', 'dm', task, True, 7)
+                    if task['status'] == 'complete':
+                        break
+                self.assertEqual(task['status'], 'complete', 'bounded dispatch 완료 실패')
                 self.assertTrue(boundary.results, '원본 dummy formatting/dispatch 결과 없음')
                 for result in boundary.results[:]:
                     print(f'원본dummy formatter {target} '
@@ -537,11 +546,13 @@ class LiveHistoryRate(unittest.TestCase):
                 api._BinanceAPIManager__handleFetchTask_REST_metric('BTCUSDT', 'poll', task, True, 7)
                 produced = metrics['metrics'].get(tick)
                 self.assertIsNotNone(produced, '원본REST poll→stream 결과 없음')
-                self.assertEqual(produced[-1], market.FORMATTEDDATATYPE_STREAMED)
+                expected = {'both_present': (1.0, 2.0, 3.0), 'open_interest_only': (1.0, 2.0, None),
+                            'long_short_only': (None, None, 3.0)}[case]
+                self.assertEqual(produced[2:5], expected)
+                self.assertEqual(produced[-1], market.FORMATTEDDATATYPE_STREAMED if case == 'both_present'
+                                 else market.FORMATTEDDATATYPE_INCOMPLETE)
                 if case != 'both_present':
-                    self.assertEqual(produced[2:5], (None, None, None))
-                else:
-                    self.assertEqual(produced[2:5], (1.0, 2.0, 3.0))
+                    self.assertEqual(metrics['pollingRetry'][1], 1)
                 print(f'명시적합성응답 원본REST_handler→poll→stream '
                       f'실제NULL기준분={utc(tick)} 5분버킷={utc(bucket)} case={case} '
                       f'결과수치={produced[2:5]} source={produced[-1]}', flush=True)

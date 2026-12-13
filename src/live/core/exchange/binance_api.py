@@ -230,6 +230,7 @@ class BinanceAPIManager:
         self.__binance_fetchRequests_SymbolsByPriority       = {0: set(), 1: set(), 2: set()}
         self.__binance_fetchRequests_currentTarget           = None
         self.__binance_fetchRequests_dmCausePause            = False
+        self.__initializeFetchDispatchState()
         self.__binance_fetchTaskHandlers = {('REST',   'kline'):    self.__handleFetchTask_REST_kline,
                                             ('REST',   'depth'):    self.__handleFetchTask_REST_depth,
                                             ('REST',   'aggTrade'): self.__handleFetchTask_REST_aggTrade,
@@ -259,6 +260,7 @@ class BinanceAPIManager:
         self.ipcA.addFARHandler('fetchData',                self.__far_addFetchRequestQueue,        executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
         self.ipcA.addFARHandler('pauseMarketDataFetch',     self.__far_pauseMarketDataFetch,        executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
         self.ipcA.addFARHandler('continueMarketDataFetch',  self.__far_continueMarketDataFetch,     executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
+        self.ipcA.addFARHandler('acknowledgeMarketDataFetch', self.__far_acknowledgeMarketDataFetch, executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
         #---TRADEMANAGER
         self.ipcA.addFARHandler('generateAccountInstance', self.__far_generateAccountInstance, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('removeAccountInstance',   self.__far_removeAccountInstance,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
@@ -736,9 +738,9 @@ class BinanceAPIManager:
               'quantityPrecision':    mei_symbol['quantityPrecision'],
               'quotePrecision':       mei_symbol['quotePrecision'],
               'klines':               {'klines':    dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None},
-              'depths':               {'depths':    dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None, 'lastIntervalSnap': 0, 'dMap_bids': dict(), 'dMap_asks': dict(), 'dMap_bids_plMax': None, 'dMap_asks_plMin': None},
+              'depths':               {'depths':    dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None, 'lastIntervalSnap': 0, 'recoveryUntilTS': None, 'dMap_bids': dict(), 'dMap_asks': dict(), 'dMap_bids_plMax': None, 'dMap_asks_plMin': None},
               'aggTrades':            {'aggTrades': dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None},
-              'metrics':              {'metrics':   dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None, 'pollingStandBy': None},
+              'metrics':              {'metrics':   dict(), 'waitingFetch': False, 'buffer': [], 'lastStream': None, 'lastInterval': None, 'pollingStandBy': None, 'pollingRetry': None},
               'updatedTypes':         0b0000, 
               'lastAnnounced_ns':     0,
               'fetchPriority':        2,
@@ -1796,6 +1798,7 @@ class BinanceAPIManager:
                                             )
         """
     def __processSymbolFetchRequests(self, symbol):
+        self.__probeFetchDispatches()
         #[1]: Instances
         frs       = self.__binance_fetchRequests
         vExecutor = self.__binance_visionExecutor
@@ -1805,6 +1808,8 @@ class BinanceAPIManager:
         frs_symbol = frs[symbol]
         fr         = None
         for cause in ('stream', 'poll', 'dm'):
+            if cause == 'dm' and self.__binance_fetchRequests_dmCausePause:
+                continue
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 rID = (target, cause)
                 if rID in frs_symbol:
@@ -1876,11 +1881,15 @@ class BinanceAPIManager:
             nTasks         = len(tasks)
             nCompleteTasks = nTasks-len(tasks_incomplete)
             nHandlingTasks = sum(1 for task in tasks_incomplete if task['status'] != 'pending')
-            for task in tasks_incomplete:
+            dispatchBlocked = False
+            for taskIndex, task in enumerate(tasks_incomplete):
                 #[7-1-1]: Handling Limit Check
                 task_status_prev = task['status']
-                if (task_status_prev == 'pending') and (19 <= nHandlingTasks):
+                headRetry = cause == 'dm' and taskIndex == 0 and nHandlingTasks == 19
+                if (task_status_prev == 'pending') and (19 <= nHandlingTasks) and not headRetry:
+                    dispatchBlocked = cause == 'dm'
                     continue
+                task['_dispatchBlocked'] = dispatchBlocked
                 #[7-1-2]: Task Handling
                 self.__binance_fetchTaskHandlers[(task['source'], target)](symbol           = symbol,
                                                                            cause            = cause,
@@ -1889,6 +1898,9 @@ class BinanceAPIManager:
                                                                            requestID        = fr['requestID'])
                 #[7-1-3]: Task Status Update Handling
                 task_status = task['status']
+                task.pop('_dispatchBlocked', None)
+                if cause == 'dm' and task_status != 'complete':
+                    dispatchBlocked = True
                 if task_status_prev == 'pending' and task_status != 'pending':
                     nHandlingTasks += 1
                 elif task_status_prev != 'pending' and task_status == 'pending':
@@ -1899,6 +1911,10 @@ class BinanceAPIManager:
 
             #[7-2]: Request Completion Check & Handling
             if nTasks == nCompleteTasks:
+                if cause == 'dm' and not tasks:
+                    self.ipcA.sendFARR(targetProcess = 'DATAMANAGER',
+                                       functionResult = {'target': target, 'fetchedRange': None, 'status': 'complete', 'data': []},
+                                       requestID = fr['requestID'], complete = True)
                 #[7-2-1]: Request Clearing
                 frs_symbol[rID].popleft()
                 #[7-2-2]: Stream Flag Update
@@ -2322,23 +2338,35 @@ class BinanceAPIManager:
 
             #[4-3]: DM Cause
             elif cause == 'dm':
-                #[4-3-1]: DM Cause Dispatch Block Check
-                if self.__binance_fetchRequests_dmCausePause: 
+                if not self.__dispatchHistoryData(fetchTask, 'kline', requestID,
+                                                  fetchTask['fetchTarget'] is None and isLastCompletion, False):
                     return
-                #[4-3-2]: Dispatch
-                isComplete     = (fetchTask['fetchTarget'] is None and isLastCompletion)
-                fResult_status = 'complete' if isComplete else 'fetching'
-                self.ipcA.sendFARR(targetProcess  = 'DATAMANAGER', 
-                                   functionResult = {'target':       'kline',
-                                                     'fetchedRange': [fetchedKlines_formatted[0][0], fetchedKlines_formatted[-1][1]], 
-                                                     'status':       fResult_status, 
-                                                     'data':         fetchedKlines_formatted}, 
-                                   requestID      = requestID, 
-                                   complete       = isComplete)
 
             #[4-4]: Fetch Continuation | Fetch Task Completion Check
             if fetchTask['fetchTarget'] is not None: fetchTask['status'] = 'pending'
             else:                                    fetchTask['status'] = 'complete'
+
+    @staticmethod
+    def __normalizeDepthPrice(price):
+        if price[0] != '0' and (price[-1] != '0' or '.' not in price):
+            return price
+        whole, point, fraction = price.partition('.')
+        whole = whole.lstrip('0') or '0'
+        fraction = fraction.rstrip('0')
+        return whole + '.' + fraction if point and fraction else whole
+
+    @staticmethod
+    def __isValidTradeIDRange(aggregateID, firstID, lastID):
+        return (type(aggregateID) is int and type(firstID) is int and type(lastID) is int
+                and 0 <= aggregateID and 0 <= firstID <= lastID)
+
+    @staticmethod
+    def __metricValue(value):
+        try:
+            value = float(value)
+            return value if 0 <= value < float('inf') else None
+        except (TypeError, ValueError, OverflowError):
+            return None
 
     def __handleFetchTask_REST_depth(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Instances
@@ -2390,7 +2418,12 @@ class BinanceAPIManager:
                 return
 
             #[3-3]: Buffer Filtering
-            ob_fetched_lastUID           = ob_fetched['lastUpdateId']
+            ob_fetched_lastUID           = ob_fetched.get('lastUpdateId')
+            if (type(ob_fetched_lastUID) is not int or ob_fetched_lastUID < 0
+                    or 'bids' not in ob_fetched or 'asks' not in ob_fetched):
+                fetchTask['status'], fetchTask['data'] = 'pending', None
+                self.__logger(message = f"Invalid Depth Snapshot. Fetch Will Be Retried. Symbol: {symbol}", logType = 'Warning', color = 'light_magenta')
+                return
             sd_depths_buffer_valid       = deque()
             sd_depths_buffer_lastUID     = None
             sd_depths_buffer_abnormality = None
@@ -2424,7 +2457,7 @@ class BinanceAPIManager:
                 sd_depths_buffer_lastUID = db_finalUID
 
             #---[3-3-2]: Empty Valid Buffer Handling
-            if not sd_depths_buffer_valid:
+            if not sd_depths_buffer_valid and sd_depths_buffer_abnormality is None:
                 return
 
             #---[3-3-3]: Buffer Abnormality Handling
@@ -2445,14 +2478,16 @@ class BinanceAPIManager:
             
             #[3-4]: Handle Previous Interval & Gap Filling
             intervalTS   = sd_depths_buffer_valid[0][0]
+            sd_depths['recoveryUntilTS'] = func_gnitt(intervalID = KLINTERVAL, timestamp = intervalTS, mrktReg = None, nTicks = 1)
             lastInterval = sd_depths['lastInterval']
             if lastInterval is not None:
                 li_openTS = lastInterval[DEPTHINDEX_OPENTIME]
-                if li_openTS < intervalTS:
+                if li_openTS <= intervalTS:
                     #[3-4-1]: Record The Last Interval As Closed And Save To The Announcement Buffer
-                    lastInterval[DEPTHINDEX_CLOSED] = True
-                    lastInterval[DEPTHINDEX_SOURCE] = FORMATTEDDATATYPE_INCOMPLETE
-                    sd_depths_depths[li_openTS] = tuple(lastInterval)
+                    if not lastInterval[DEPTHINDEX_CLOSED]:
+                        lastInterval[DEPTHINDEX_CLOSED] = True
+                        lastInterval[DEPTHINDEX_SOURCE] = FORMATTEDDATATYPE_INCOMPLETE
+                        sd_depths_depths[li_openTS] = tuple(lastInterval)
 
                     #[3-4-2]: Fill In Any Gaps With Dummy Depths Interval Data
                     di_openTS = func_gnitt(intervalID = KLINTERVAL, timestamp = li_openTS, mrktReg = None, nTicks = 1)
@@ -2477,6 +2512,7 @@ class BinanceAPIManager:
                                         )
                         sd_depths_depths[di_openTS] = dummyInterval
                         di_openTS = di_openTS_next
+            sd_depths['lastInterval'] = None
 
             #[3-5]: Depth Map Update
             dMap_bids = sd_depths['dMap_bids']
@@ -2484,11 +2520,11 @@ class BinanceAPIManager:
             dMap_bids.clear()
             dMap_asks.clear()
             for pl_str, qt_str in ob_fetched['bids']:
-                dMap_bids[pl_str] = float(qt_str)
+                dMap_bids[self.__normalizeDepthPrice(pl_str)] = float(qt_str)
             for pl_str, qt_str in ob_fetched['asks']:
-                dMap_asks[pl_str] = float(qt_str)
-            dMap_bids_plMax = max(float(pl_str) for pl_str in dMap_bids)
-            dMap_asks_plMin = min(float(pl_str) for pl_str in dMap_asks)
+                dMap_asks[self.__normalizeDepthPrice(pl_str)] = float(qt_str)
+            dMap_bids_plMax = max((float(pl_str) for pl_str in dMap_bids), default = None)
+            dMap_asks_plMin = min((float(pl_str) for pl_str in dMap_asks), default = None)
             sd_depths['dMap_bids_plMax'] = dMap_bids_plMax
             sd_depths['dMap_asks_plMin'] = dMap_asks_plMin
 
@@ -2505,6 +2541,11 @@ class BinanceAPIManager:
 
         #[2]: pending -> Fetch AggTrades From REST
         if task_status == 'pending':
+            if time.time() < fetchTask.get('retryAfter', 0):
+                return
+            if 'fetchTargetOriginal' not in fetchTask and fetchTask['fetchTarget'] is not None:
+                original_type, original_range = fetchTask['fetchTarget']
+                fetchTask['fetchTargetOriginal'] = (original_type, list(original_range))
             #[2-1]: Fetch Block Check
             if self.__binance_fetchBlock:
                 return
@@ -2582,13 +2623,28 @@ class BinanceAPIManager:
             aggTrades_fetched   = fetchTask['data']
 
             #[3-2]: Formatt The Fetched AggTrades For Buffer Insertion
-            ats_f_formatted = [(at_f['a'],
-                                float(at_f['p']),
-                                float(at_f['q']),
-                                at_f['m'],
-                                at_f['l']-at_f['f']+1,
-                                float(at_f['T']/1000)) 
-                               for at_f in aggTrades_fetched]
+            invalidTrade = False
+            try:
+                ats_f_formatted = [(at_f['a'], float(at_f['p']), float(at_f['q']), at_f['m'],
+                                   at_f['l']-at_f['f']+1, float(at_f['T']/1000))
+                                  if type(at_f['a']) is type(at_f['f']) is type(at_f['l']) is int
+                                  and 0 <= at_f['a'] and 0 <= at_f['f'] <= at_f['l'] else None
+                                  for at_f in aggTrades_fetched]
+                invalidTrade = None in ats_f_formatted
+            except (KeyError, TypeError, ValueError, OverflowError):
+                invalidTrade = True
+            if invalidTrade:
+                ids = [at_f['a'] for at_f in aggTrades_fetched if type(at_f.get('a')) is int and 0 <= at_f['a']]
+                original = fetchTask.get('fetchTargetOriginal')
+                if original is not None:
+                    fetchTask['fetchTarget'] = (original[0], list(original[1]))
+                elif fetchTask['fetchTarget'] is None and ids:
+                    fetchTask['fetchTarget'] = ('aggTID', [min(ids), max(ids)])
+                fetchTask['status'], fetchTask['data'] = 'pending', []
+                attempts = min(fetchTask.get('retryAttempts', 0)+1, 5)
+                fetchTask['retryAttempts'], fetchTask['retryAfter'] = attempts, time.time()+min(5*2**(attempts-1), 60)
+                self.__logger(message = f"Invalid AggTrade Fields Or ID Range. Fetch Will Be Retried. Symbol: {symbol}", logType = 'Warning', color = 'light_magenta')
+                return
 
             #[3-3]: Insert The Fetched AggTrades Into The Buffer
             if ats_f_formatted:
@@ -2631,17 +2687,21 @@ class BinanceAPIManager:
 
             #[2-4]: Fetch Attempt & Save Data
             try:
-                oi_fetched = self.__binance_client_default.futures_open_interest_hist(symbol    = symbol,
-                                                                                      period    = KLINTERVAL_METRICS_CLIENT,
-                                                                                      startTime = ftr_eff[0]*1000,
-                                                                                      endTime   = ftr_eff[1]*1000,
-                                                                                      limit     = 500)
+                oi_fetched = fetchTask.get('metricOI')
+                if oi_fetched is None:
+                    oi_fetched = self.__binance_client_default.futures_open_interest_hist(symbol    = symbol,
+                                                                                          period    = KLINTERVAL_METRICS_CLIENT,
+                                                                                          startTime = ftr_eff[0]*1000,
+                                                                                          endTime   = ftr_eff[1]*1000,
+                                                                                          limit     = 500)
+                    fetchTask['metricOI'] = oi_fetched
                 ls_fetched = self.__binance_client_default.futures_global_longshort_ratio(symbol    = symbol,
                                                                                           period    = KLINTERVAL_METRICS_CLIENT,
                                                                                           startTime = ftr_eff[0]*1000,
                                                                                           endTime   = ftr_eff[1]*1000,
                                                                                           limit     = 500)
                 fetchTask['data'] = (ftr_processed, ftr_eff, oi_fetched, ls_fetched)
+                fetchTask.pop('metricOI', None)
             except Exception as e:
                 self.__binance_fetchBlock = True
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch Metric Data.\n"
@@ -2675,8 +2735,17 @@ class BinanceAPIManager:
                                                                  lastTickInclusive = True)
 
             #[3-3]: Merge The Two REST Responses By Timestamp
-            oi_5m_dict = {int(oi['timestamp']/1000): oi for oi in oi_fetched}
-            ls_5m_dict = {int(ls['timestamp']/1000): ls for ls in ls_fetched}
+            oi_5m_dict, ls_5m_dict = {}, {}
+            for rows, result, fields in ((oi_fetched, oi_5m_dict, ('sumOpenInterest', 'sumOpenInterestValue')),
+                                         (ls_fetched, ls_5m_dict, ('longShortRatio',))):
+                for row in rows:
+                    timestamp = row.get('timestamp')
+                    if type(timestamp) is not int or timestamp < 0:
+                        continue
+                    values = result.setdefault(timestamp//1000, {})
+                    for field in fields:
+                        if values.get(field) is None:
+                            values[field] = self.__metricValue(row.get(field))
 
             #[3-4]: Format Metrics
             emts_5m_filled    = set()
@@ -2687,39 +2756,32 @@ class BinanceAPIManager:
                 emts_5m_filled.add(emt_5m)
                 oi_5m_raw = oi_5m_dict.get(emt_5m, None)
                 ls_5m_raw = ls_5m_dict.get(emt_5m, None)
-                #[3-4-1]: Expected Not Fetched (Both Missing) - Fill With Empty Metric
-                if oi_5m_raw is None or ls_5m_raw is None:
-                    m_dummy = (emt, 
-                               func_gnitt(intervalID = KLINTERVAL, 
-                                          timestamp  = emt, 
-                                          mrktReg    = None, 
-                                          nTicks     = 1)-1,
-                               None,
-                               None,
-                               None,
-                               isNotPoll,
-                               FORMATTEDDATATYPE_EMPTY)
-                    metrics_formatted.append(m_dummy)
+                #[3-4-1]: Preserve Each Independently Available Metric Field
+                oi_5m_raw = oi_5m_raw or {}
+                ls_5m_raw = ls_5m_raw or {}
+                values = (self.__metricValue(oi_5m_raw.get('sumOpenInterest')),
+                          self.__metricValue(oi_5m_raw.get('sumOpenInterestValue')),
+                          self.__metricValue(ls_5m_raw.get('longShortRatio')))
+                complete = all(value is not None for value in values)
+                source = FORMATTEDDATATYPE_FETCHED if complete else FORMATTEDDATATYPE_INCOMPLETE
+                if not complete:
                     if cause in ('stream', 'dm'):
-                        self.__logger(message = (f"An Expected Metric Was Not Fetched. The Corresponding Data Will Be Filled With A Dummy Metric, But An User Attention Is Advised.\n"
+                        self.__logger(message = (f"An Expected Metric Was Partially Or Not Fetched. Available Fields Will Be Preserved For Recovery.\n"
                                                  f" * Symbol:    {symbol}\n"
                                                  f" * Cause:     {cause}\n"
                                                  f" * Timestamp: {emt}"
                                                 ),
                                       logType = 'Warning',
                                       color   = 'light_magenta')
-                    continue
-                #[3-4-2]: Expected Fetched (Both Present) - Reformat And Save
+                #[3-4-2]: Reformat And Save
                 m_formatted = (emt,
                                func_gnitt(intervalID = KLINTERVAL, 
                                           timestamp  = emt, 
                                           mrktReg    = None, 
                                           nTicks     = 1)-1,
-                               float(oi_5m_raw['sumOpenInterest']),
-                               float(oi_5m_raw['sumOpenInterestValue']),
-                               float(ls_5m_raw['longShortRatio']),
+                               *values,
                                isNotPoll,
-                               FORMATTEDDATATYPE_FETCHED)
+                               source)
                 metrics_formatted.append(m_formatted)
 
             #[3-5]: Unexpected Metrics
@@ -2779,19 +2841,9 @@ class BinanceAPIManager:
 
             #[4-4]: DM Cause
             elif cause == 'dm':
-                #[4-4-1]: DM Cause Dispatch Block Check
-                if self.__binance_fetchRequests_dmCausePause: 
+                if not self.__dispatchHistoryData(fetchTask, 'metric', requestID,
+                                                  fetchTask['fetchTarget'] is None and isLastCompletion, False):
                     return
-                #[4-4-2]: Dispatch
-                isComplete     = (fetchTask['fetchTarget'] is None and isLastCompletion)
-                fResult_status = 'complete' if isComplete else 'fetching'
-                self.ipcA.sendFARR(targetProcess  = 'DATAMANAGER', 
-                                   functionResult = {'target':       'metric',
-                                                     'fetchedRange': [metrics_formatted[0][METRICINDEX_OPENTIME], metrics_formatted[-1][METRICINDEX_CLOSETIME]], 
-                                                     'status':       fResult_status, 
-                                                     'data':         metrics_formatted}, 
-                                   requestID      = requestID, 
-                                   complete       = isComplete)
 
             #[4-5]: Fetch Continuation | Fetch Task Completion Check
             if fetchTask['fetchTarget'] is not None: fetchTask['status'] = 'pending'
@@ -2922,6 +2974,11 @@ class BinanceAPIManager:
 
         #[3]: formatted -> Dispatch Data
         if fetchTask['status'] == 'formatted':
+            if cause == 'dm':
+                if self.__dispatchHistoryData(fetchTask, 'kline', requestID, isLastCompletion, True):
+                    fetchTask['data'] = None
+                    fetchTask['status'] = 'complete'
+                return
             #[3-1]: DM Cause Dispatch Block Check
             if cause == 'dm' and self.__binance_fetchRequests_dmCausePause:
                 return
@@ -3124,28 +3181,9 @@ class BinanceAPIManager:
                 
         #[3]: formatted -> Dispatch Data (VISION Fetch Is Only Used For DM Request, So Only DM Cause Is Considered)
         if fetchTask['status'] == 'formatted':
-            #[3-1]: DM Cause Dispatch Block Check
-            if self.__binance_fetchRequests_dmCausePause: 
-                return
-            
-            #[3-2]: Dispatch Loop
-            nChunks = len(fetchTask['data'])
-            for chunkIdx, fetchedDepths_formatted in enumerate(fetchTask['data']):
-                isComplete = isLastCompletion and chunkIdx == nChunks-1
-                fResult_status = 'complete' if isComplete else 'fetching'
-                self.ipcA.sendFARR(targetProcess  = 'DATAMANAGER',
-                                   functionResult = {'target':       'depth',
-                                                     'fetchedRange': [fetchedDepths_formatted[0][DEPTHINDEX_OPENTIME], fetchedDepths_formatted[-1][DEPTHINDEX_CLOSETIME]], 
-                                                     'status':       fResult_status, 
-                                                     'data':         fetchedDepths_formatted}, 
-                                   requestID      = requestID,
-                                   complete       = isComplete)
-
-            #[3-3]: Explicit Memory Release
-            fetchTask['data'] = None
-            
-            #[3-4]: Update Status
-            fetchTask['status'] = 'complete'
+            if self.__dispatchHistoryData(fetchTask, 'depth', requestID, isLastCompletion, True):
+                fetchTask['data'] = None
+                fetchTask['status'] = 'complete'
 
     def __handleFetchTask_VISION_aggTrade(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Process 'pending' & 'waitingResult' cases. If not in these cases, True will be returned
@@ -3187,27 +3225,39 @@ class BinanceAPIManager:
                 fetchedAggTrades = (fetchedAggTrades.lazy()
                                     .with_columns([polars.col("column_2").cast(polars.Float64).alias("price"),
                                                    polars.col("column_3").cast(polars.Float64).alias("qty"),
-                                                   (polars.col("column_5").cast(polars.Int64) - polars.col("column_4").cast(polars.Int64) + 1).alias("nTrades"),
+                                                   polars.col("column_1").cast(polars.Int64, strict=False).alias("aggregateID"),
+                                                   polars.col("column_4").cast(polars.Int64, strict=False).alias("firstID"),
+                                                   polars.col("column_5").cast(polars.Int64, strict=False).alias("lastID"),
                                                    (polars.col("column_6").cast(polars.Int64) // 1000).alias("ts"),
                                                    polars.col("column_7").str.strip_chars().str.to_lowercase().is_in(['true', '1', 't']).alias("is_buyer")
                                                   ])
                                     .with_columns([(polars.col("price") * polars.col("qty")).alias("notional"),
+                                                    (polars.col("lastID")-polars.col("firstID")+1).alias("nTrades"),
+                                                    ((polars.col("aggregateID") >= 0) & (polars.col("firstID") >= 0)
+                                                     & (polars.col("firstID") <= polars.col("lastID"))).fill_null(False).alias("validIDs"),
                                                     interval_expr.alias("intervalTS")
                                                   ])
-                                    .select(["intervalTS", "is_buyer", "qty", "nTrades", "notional"])
+                                    .select(["intervalTS", "is_buyer", "qty", "nTrades", "notional", "validIDs"])
                                     .group_by("intervalTS")
                                     .agg([polars.when(~polars.col("is_buyer")).then(polars.col("qty")).otherwise(0).sum().alias("qty_buy"),
                                           polars.when(polars.col("is_buyer")).then(polars.col("qty")).otherwise(0).sum().alias("qty_sell"),
                                           polars.when(~polars.col("is_buyer")).then(polars.col("nTrades")).otherwise(0).sum().alias("n_buy"),
                                           polars.when(polars.col("is_buyer")).then(polars.col("nTrades")).otherwise(0).sum().alias("n_sell"),
                                           polars.when(~polars.col("is_buyer")).then(polars.col("notional")).otherwise(0).sum().alias("not_buy"),
-                                          polars.when(polars.col("is_buyer")).then(polars.col("notional")).otherwise(0).sum().alias("not_sell")
+                                          polars.when(polars.col("is_buyer")).then(polars.col("notional")).otherwise(0).sum().alias("not_sell"),
+                                          polars.col("validIDs").all().alias("validIDs")
                                          ])
                                     .sort("intervalTS")
                                     .collect(streaming=True))
-                aggTrades_dict = {row[0]: list(row[1:]) for row in fetchedAggTrades.iter_rows()}
+                aggTrades_dict = {row[0]: list(row[1:7]) for row in fetchedAggTrades.iter_rows() if row[7]}
+                invalidIntervals = set()
+                if len(aggTrades_dict) != fetchedAggTrades.height:
+                    invalidIntervals = {row[0] for row in fetchedAggTrades.iter_rows() if not row[7]}
+                    self.__logger(message = f"Invalid AggTrade ID Range In Vision Archive. Affected Intervals Will Remain Empty. Symbol: {symbol}", logType = 'Warning', color = 'light_magenta')
             #---[2-2-2]: Dummy Filling Task
-            else: aggTrades_dict = dict()
+            else:
+                aggTrades_dict = dict()
+                invalidIntervals = set()
             #---[2-2-3]: Explicit Memory Release
             del fetchedAggTrades
 
@@ -3237,7 +3287,7 @@ class BinanceAPIManager:
                                     None,
                                     None,
                                     True,
-                                    enfType)
+                                    FORMATTEDDATATYPE_INCOMPLETE if efatt in invalidIntervals else enfType)
                         aggTrades_formatted.append(at_dummy)
                     #[2-3-2]: Expected Fetched - Tuplize And Save
                     else:
@@ -3263,28 +3313,9 @@ class BinanceAPIManager:
 
         #[3]: formatted -> Dispatch Data (VISION Fetch Is Only Used For DM Request, So Only DM Cause Is Considered)
         if fetchTask['status'] == 'formatted':
-            #[3-1]: DM Cause Dispatch Block Check
-            if self.__binance_fetchRequests_dmCausePause: 
-                return
-            
-            #[3-2]: Dispatch Loop
-            nChunks = len(fetchTask['data'])
-            for chunkIdx, aggTrades_formatted in enumerate(fetchTask['data']):
-                isComplete = isLastCompletion and chunkIdx == nChunks-1
-                fResult_status = 'complete' if isComplete else 'fetching'
-                self.ipcA.sendFARR(targetProcess  = 'DATAMANAGER',
-                                   functionResult = {'target':       'aggTrade',
-                                                     'fetchedRange': [aggTrades_formatted[0][ATINDEX_OPENTIME], aggTrades_formatted[-1][ATINDEX_CLOSETIME]],
-                                                     'status':       fResult_status,
-                                                     'data':         aggTrades_formatted},
-                                   requestID      = requestID,
-                                   complete       = isComplete)
-            
-            #[3-3]: Explicit Memory Release
-            fetchTask['data'] = None
-            
-            #[3-4]: Update Status
-            fetchTask['status'] = 'complete'
+            if self.__dispatchHistoryData(fetchTask, 'aggTrade', requestID, isLastCompletion, True):
+                fetchTask['data'] = None
+                fetchTask['status'] = 'complete'
 
     def __handleFetchTask_VISION_metric(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Process 'pending' & 'waitingResult' cases. If not in these cases, True will be returned
@@ -3327,8 +3358,12 @@ class BinanceAPIManager:
                                                               polars.col("column_4").cast(polars.Float64, strict=False).alias("open_interest_value"),
                                                               polars.col("column_7").cast(polars.Float64, strict=False).alias("long_short_ratio")
                                                              ]).with_columns([interval_expr.alias("intervalTS")])
-                fetchedMetrics = fetchedMetrics.unique(subset = ["intervalTS"], keep = "first")
-                fetchedMetrics_dict = {row["intervalTS"]: [row["open_interest"], row["open_interest_value"], row["long_short_ratio"]] for row in fetchedMetrics.iter_rows(named=True)}
+                fetchedMetrics_dict = {}
+                for row in fetchedMetrics.select(["intervalTS", "open_interest", "open_interest_value", "long_short_ratio"]).iter_rows():
+                    values = fetchedMetrics_dict.setdefault(row[0], [None, None, None])
+                    for index, value in enumerate(row[1:]):
+                        if values[index] is None:
+                            values[index] = self.__metricValue(value)
             #---[2-2-2]: Dummy Filling Task
             else: fetchedMetrics_dict = dict()
             #---[2-2-3]: Explicit Memory Release
@@ -3343,14 +3378,14 @@ class BinanceAPIManager:
                                                                      timestamp_beg     = fetchedRange[0], 
                                                                      timestamp_end     = fetchedRange[1], 
                                                                      lastTickInclusive = True)
-                enfType = FORMATTEDDATATYPE_DUMMY if fetchTask['dummyFill'] else FORMATTEDDATATYPE_EMPTY
+                enfType = FORMATTEDDATATYPE_DUMMY if fetchTask['dummyFill'] else FORMATTEDDATATYPE_INCOMPLETE
                 metrics_formatted = []
                 for emt in emts_expected:
                     emt_5m = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = emt, mrktReg = None, nTicks = 0)
                     emts_5m_filled.add(emt_5m)
                     metric_5m_raw = fetchedMetrics_dict.get(emt_5m, None)
-                    #[2-3-1]: Expected Not Fetched, Or Fetched But Incomplete - Fill With Dummy Metric
-                    if metric_5m_raw is None or any(v is None for v in metric_5m_raw):
+                    #[2-3-1]: Missing Metric
+                    if metric_5m_raw is None:
                         m_dummy = (emt, 
                                    func_gnitt(intervalID = KLINTERVAL, timestamp = emt, mrktReg = None, nTicks = 1)-1,
                                    None,
@@ -3367,7 +3402,8 @@ class BinanceAPIManager:
                                        metric_5m_raw[1],
                                        metric_5m_raw[2],
                                        True,
-                                       FORMATTEDDATATYPE_FETCHED)
+                                       FORMATTEDDATATYPE_FETCHED if all(value is not None for value in metric_5m_raw)
+                                       else FORMATTEDDATATYPE_INCOMPLETE if any(value is not None for value in metric_5m_raw) else enfType)
                         metrics_formatted.append(m_formatted)
                 fetchTask['data'].append(metrics_formatted)
 
@@ -3389,8 +3425,10 @@ class BinanceAPIManager:
 
         #[3]: formatted -> Dispatch Data
         if fetchTask['status'] == 'formatted':
-            #[3-1]: DM Cause Dispatch Block Check
-            if cause == 'dm' and self.__binance_fetchRequests_dmCausePause:
+            if cause == 'dm':
+                if self.__dispatchHistoryData(fetchTask, 'metric', requestID, isLastCompletion, True):
+                    fetchTask['data'] = None
+                    fetchTask['status'] = 'complete'
                 return
 
             #[3-2]: Dispatch Loop
@@ -3830,6 +3868,17 @@ class BinanceAPIManager:
             if sd_metrics['waitingFetch']:
                 continue
 
+            retry = sd_metrics.get('pollingRetry')
+            if retry is not None and retry[1] <= 3 and retry[2] <= t_current:
+                bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = interval_1min_current, mrktReg = None, nTicks = 0)
+                if bucket == retry[0]:
+                    self.__addFetchRequest(symbol = symbol, target = 'metric', cause = 'poll',
+                                           requestParams = {'requestID': None, 'fetchTargetRangeType': 'timestamp',
+                                                            'fetchTargetRanges': [(interval_1min_current, interval_1min_current+59)]})
+                    sd_metrics['waitingFetch'] = True
+                    continue
+                sd_metrics['pollingRetry'] = None
+
             #[2-3]: Initial Polling
             if li is None:
                 fr_beg = interval_1min_current
@@ -3868,9 +3917,9 @@ class BinanceAPIManager:
                               'E': metric_t_open,                     # Open Time
                               'a': metric_t_close,                    # Close Time
                               's': symbol,                            # Symbol
-                              'o': li[METRICINDEX_OPENINTEREST],      # Open Interest
-                              'v': li[METRICINDEX_OPENINTERESTVALUE], # Open Interest Value
-                              'r': li[METRICINDEX_LONGSHORTRATIO],    # Long Short Ratio
+                              'o': li[METRICINDEX_OPENINTEREST] if metric_t_open <= li_closeTS_5min else None,
+                              'v': li[METRICINDEX_OPENINTERESTVALUE] if metric_t_open <= li_closeTS_5min else None,
+                              'r': li[METRICINDEX_LONGSHORTRATIO] if metric_t_open <= li_closeTS_5min else None,
                               'x': (mIdx == 0)}                       # Is This Metric Closed?
                         _symbol, _dType, _raiseUFlag = self.__processInternalStreamMessages_Metric(streamData = sd)
                         if _raiseUFlag:
@@ -4240,6 +4289,9 @@ class BinanceAPIManager:
     def __processTWMStreamMessages_DepthUpdate(self, streamData):
         #[1]: Process Attempt
         try:
+            if any(key not in streamData for key in ('T', 's', 'U', 'u', 'pu', 'b', 'a')):
+                self.__logger(message = f"Missing Depth Stream Field. Stream Ignored For Recovery. Data: {streamData}", logType = 'Warning', color = 'light_magenta')
+                return (streamData.get('s'), 'depth', False)
             #[1-1]: Data Read
             sData_transactionTime     = float(streamData['T']/1000) #Transaction Time
             sData_transactionTime_int = int(sData_transactionTime)
@@ -4321,6 +4373,7 @@ class BinanceAPIManager:
                     dMap_bids_plMax_recompute = False
                     dMap_asks_plMin_recompute = False
                     for pl_str, qt_str in db_bids:
+                        pl_str = self.__normalizeDepthPrice(pl_str)
                         pl, qt = float(pl_str), float(qt_str)
                         if qt == 0.0:
                             if pl_str in dMap_bids:
@@ -4328,10 +4381,11 @@ class BinanceAPIManager:
                                 dMap_bids_plMax_recompute = dMap_bids_plMax_recompute or (pl == dMap_bids_plMax)
                         else:
                             dMap_bids[pl_str] = qt
-                            if dMap_bids_plMax < pl:
+                            if dMap_bids_plMax is None or dMap_bids_plMax < pl:
                                 dMap_bids_plMax           = pl
                                 dMap_bids_plMax_recompute = False
                     for pl_str, qt_str in db_asks:
+                        pl_str = self.__normalizeDepthPrice(pl_str)
                         pl, qt = float(pl_str), float(qt_str)
                         if qt == 0.0: 
                             if pl_str in dMap_asks:
@@ -4339,7 +4393,7 @@ class BinanceAPIManager:
                                 dMap_asks_plMin_recompute = dMap_asks_plMin_recompute or (pl == dMap_asks_plMin)
                         else:
                             dMap_asks[pl_str] = qt
-                            if pl < dMap_asks_plMin:
+                            if dMap_asks_plMin is None or pl < dMap_asks_plMin:
                                 dMap_asks_plMin           = pl
                                 dMap_asks_plMin_recompute = False
                     if dMap_bids_plMax_recompute:
@@ -4423,6 +4477,8 @@ class BinanceAPIManager:
                                             FORMATTEDDATATYPE_STREAMED #[15]: depthType
                                            ]
                             sd_depths['lastInterval'] = lastInterval
+                            if db_intervalTS < (sd_depths.get('recoveryUntilTS') or 0):
+                                lastInterval[DEPTHINDEX_SOURCE] = FORMATTEDDATATYPE_INCOMPLETE
                         else:
                             lastInterval[DEPTHINDEX_BIDS0] = 0
                             lastInterval[DEPTHINDEX_BIDS1] = 0
@@ -4509,6 +4565,19 @@ class BinanceAPIManager:
     def __processTWMStreamMessages_AggTrade(self, streamData):
         #[1]: Process Attempt
         try:
+            symbol = streamData.get('s')
+            state = self.__binance_TWM_StreamingData.get(symbol, {}).get('aggTrades')
+            if (not self.__isValidTradeIDRange(streamData.get('a'), streamData.get('f'), streamData.get('l'))
+                    or any(key not in streamData for key in ('p', 'q', 'm', 'T'))):
+                if state is not None and type(streamData.get('a')) is int and 0 <= streamData['a'] and not state['waitingFetch']:
+                    firstID = state['lastStream']+1 if state['lastStream'] is not None else streamData['a']
+                    if firstID <= streamData['a']:
+                        self.__addFetchRequest(symbol = symbol, target = 'aggTrade', cause = 'stream',
+                                               requestParams = {'requestID': None, 'fetchTargetRangeType': 'aggTID',
+                                                                'fetchTargetRanges': [(firstID, streamData['a'])]})
+                        state['waitingFetch'] = True
+                self.__logger(message = f"Invalid AggTrade Fields Or ID Range. Stream Ignored For Recovery. Data: {streamData}", logType = 'Warning', color = 'light_magenta')
+                return (symbol, 'aggTrade', False)
             #[1-1]: Data Read
             sData_aggTID        = streamData['a']             #Aggregate Trade ID
             sData_symbol        = streamData['s']             #Symbol
@@ -4534,6 +4603,8 @@ class BinanceAPIManager:
                 fetchRequest = ('timestampBeg_aggTIDEnd',
                                 (func_gnitt(intervalID = KLINTERVAL, timestamp = sData_tradeTime_int, mrktReg = None, nTicks = 0),
                                  sData_aggTID-1))
+                if sData_aggTID == 0:
+                    fetchRequest = None
             #---[1-2-2]: Previous Stream Exists
             else:
                 sData_aggTID_prev = sd_ls
@@ -4698,9 +4769,9 @@ class BinanceAPIManager:
             sData_symbol   = streamData['s']
             sData_openTS   = streamData['E']
             sData_closeTS  = streamData['a']
-            sData_oi       = streamData['o']
-            sData_oiValue  = streamData['v']
-            sData_lsRatio  = streamData['r']
+            sData_oi       = self.__metricValue(streamData['o'])
+            sData_oiValue  = self.__metricValue(streamData['v'])
+            sData_lsRatio  = self.__metricValue(streamData['r'])
             sData_closed   = streamData['x']
 
             #[1-2]: Instances & Continuity Check
@@ -4720,7 +4791,9 @@ class BinanceAPIManager:
                 #[1-2-2]: OpenTS_prev == OpenTS_new -> Check Closed
                 elif m_openTS_prev == sData_openTS:
                     #[1-2-2-2]: Same Timestamp, But Already Closed -> Ignore
-                    if m_closed_prev:
+                    existing = sd_metrics['lastInterval']
+                    if m_closed_prev and (existing is None or existing[METRICINDEX_OPENTIME] != sData_openTS
+                                          or all(value is not None for value in existing[2:5])):
                         return (sData_symbol, 'metric', False)
 
                 #[1-2-3]: OpenTS_prev < OpenTS_new -> Check Closed & Next Expected Interval
@@ -4756,7 +4829,8 @@ class BinanceAPIManager:
                       sData_oiValue,
                       sData_lsRatio,
                       sData_closed,
-                      FORMATTEDDATATYPE_STREAMED)
+                      FORMATTEDDATATYPE_STREAMED if all(value is not None for value in (sData_oi, sData_oiValue, sData_lsRatio))
+                      else FORMATTEDDATATYPE_INCOMPLETE)
 
             #[1-5]: Data Formatting & Data Update
             #---[1-5-1]: If Waiting Fetch, Add Base Data To Buffer
@@ -4815,6 +4889,13 @@ class BinanceAPIManager:
                                 di_openTS = di_openTS_next
 
                     #[1-5-2-2-4]: This Interval Save
+                    if lastInterval is not None and lastInterval[METRICINDEX_OPENTIME] == m_openTS:
+                        m_oi, m_oiValue, m_lsRatio = tuple(previous if previous is not None else incoming
+                                                        for previous, incoming in zip(lastInterval[2:5], (m_oi, m_oiValue, m_lsRatio)))
+                        m_closed = lastInterval[METRICINDEX_CLOSED] or m_closed
+                    m_source = ((m_source if m_source in (FORMATTEDDATATYPE_FETCHED, FORMATTEDDATATYPE_STREAMED) else FORMATTEDDATATYPE_STREAMED)
+                                if all(value is not None for value in (m_oi, m_oiValue, m_lsRatio))
+                                else FORMATTEDDATATYPE_INCOMPLETE)
                     lastInterval = [m_openTS,     #[0]: openTS
                                     m_closeTS,    #[1]: closeTS
                                     m_oi,         #[2]: open_interest
@@ -4829,6 +4910,15 @@ class BinanceAPIManager:
 
                 #[1-5-2-3]: Clear Buffer
                 sd_metrics['buffer'].clear()
+
+                if ignoreFetchWaitCheck:
+                    bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = sData_openTS, mrktReg = None, nTicks = 0)
+                    if all(value is not None for value in lastInterval[2:5]):
+                        sd_metrics['pollingRetry'] = None
+                    else:
+                        retry = sd_metrics.get('pollingRetry')
+                        attempts = retry[1]+1 if retry is not None and retry[0] == bucket else 1
+                        sd_metrics['pollingRetry'] = (bucket, attempts, time.time()+min(5*2**min(attempts-1, 3), 40))
 
             #[1-6]: Save The Last Stream
             sd_metrics['lastStream'] = (sData_openTS, sData_closed)
@@ -5016,6 +5106,79 @@ class BinanceAPIManager:
                          'fetchTargetRangeType': 'timestamp',
                          'fetchTargetRanges':    fetchTargetRanges}
         self.__addFetchRequest(symbol = symbol, target = target, cause = 'dm', requestParams = requestParams)
+
+    def __initializeFetchDispatchState(self):
+        self.__fetchDispatches = dict()
+        self.__fetchDispatchRows = 0
+        self.__fetchDispatchID = time.time_ns()
+        self.__fetchDispatchLastProbe = 0
+
+    def __probeFetchDispatches(self):
+        now = time.monotonic()
+        if not self.__fetchDispatches or now-self.__fetchDispatchLastProbe < 1:
+            return
+        expired = [dispatchID for dispatchID, (_, sent) in self.__fetchDispatches.items() if now-sent >= 1]
+        if expired:
+            self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'probeMarketDataFetchDispatches',
+                              functionParams = {'dispatchIDs': expired}, farrHandler = None)
+            self.__fetchDispatchLastProbe = now
+
+    def __dispatchHistoryData(self, fetchTask, target, requestID, isComplete, chunked):
+        if self.__binance_fetchRequests_dmCausePause or fetchTask.get('_dispatchBlocked', False):
+            return False
+        self.__probeFetchDispatches()
+        chunks = fetchTask['data'] if chunked else (fetchTask['data'],)
+        chunkIndex = fetchTask.get('_dispatchChunk', 0)
+        rowIndex = fetchTask.get('_dispatchRow', 0)
+        while chunkIndex < len(chunks) and rowIndex >= len(chunks[chunkIndex]):
+            chunkIndex += 1
+            rowIndex = 0
+        if chunkIndex >= len(chunks):
+            if isComplete:
+                self.ipcA.sendFARR(targetProcess = 'DATAMANAGER',
+                                   functionResult = {'target': target, 'fetchedRange': None, 'status': 'complete', 'data': []},
+                                   requestID = requestID, complete = True)
+            return True
+        nRows = min(1440, len(chunks[chunkIndex])-rowIndex)
+        if 14400 < self.__fetchDispatchRows+nRows:
+            return False
+        rows = chunks[chunkIndex][rowIndex:rowIndex+nRows]
+        rowEnd = rowIndex+len(rows)
+        finalChunk = rowEnd == len(chunks[chunkIndex]) and not any(chunks[chunkIndex+1:])
+        complete = isComplete and finalChunk
+        self.__fetchDispatchID += 1
+        dispatchID = self.__fetchDispatchID
+        self.__fetchDispatches[dispatchID] = (len(rows), time.monotonic())
+        self.__fetchDispatchRows += len(rows)
+        try:
+            self.ipcA.sendFARR(targetProcess = 'DATAMANAGER',
+                               functionResult = {'target': target, 'fetchedRange': [rows[0][0], rows[-1][1]],
+                                                 'status': 'complete' if complete else 'fetching',
+                                                 'data': rows, 'dispatchID': dispatchID},
+                               requestID = requestID, complete = complete)
+        except Exception:
+            self.__fetchDispatches.pop(dispatchID)
+            self.__fetchDispatchRows -= len(rows)
+            raise
+        if finalChunk:
+            fetchTask.pop('_dispatchChunk', None)
+            fetchTask.pop('_dispatchRow', None)
+            return True
+        if chunked and rowEnd == len(chunks[chunkIndex]):
+            chunks[chunkIndex] = []
+            chunkIndex += 1
+            rowEnd = 0
+        fetchTask['_dispatchChunk'] = chunkIndex
+        fetchTask['_dispatchRow'] = rowEnd
+        return False
+
+    def __far_acknowledgeMarketDataFetch(self, requester, dispatchIDs):
+        if requester != 'DATAMANAGER':
+            return
+        for dispatchID in dispatchIDs:
+            pending = self.__fetchDispatches.pop(dispatchID, None)
+            if pending is not None:
+                self.__fetchDispatchRows -= pending[0]
 
     def __far_pauseMarketDataFetch(self, requester):
         #[1]: Source Check

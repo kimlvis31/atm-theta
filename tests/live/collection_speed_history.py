@@ -22,7 +22,7 @@ import uuid
 import zipfile
 
 from collection_speed_source import DAY, VISION_BASE, _get
-from test_live_history_writer import guard, initialize_schema, prepare_worker
+from test_live_history_writer import guard, initialize_schema, prepare_fetch_dispatch, prepare_worker
 
 
 class _BoundedVisionSession:
@@ -104,7 +104,12 @@ class HistorySpeedTests(unittest.TestCase):
         def mark(rows, label, stamp):
             with lock:
                 for row in rows:
-                    traces.setdefault((row[-1], row[0]), {}).setdefault(label, stamp)
+                    trace = traces.setdefault((row[-1], row[0]), {})
+                    trace.setdefault(label, stamp)
+                    if label == 'ipc_send_ns':
+                        trace['expected_write'] = (row[-1] not in market._FORMATTEDDATATYPE_NOSAVE
+                            or (target == 'metric' and row[-1] == market.FORMATTEDDATATYPE_INCOMPLETE
+                                and any(value is not None for value in row[2:5])))
 
         formatHandlerName = '__handleFetchTask_VISION_'+target
         callNames = frozenset(('__pp_sendFetchRequests', '__farr_getDataFetchRequestResult',
@@ -220,6 +225,7 @@ class HistorySpeedTests(unittest.TestCase):
             api.ipcA = sourceIPC
             api.config_BinanceAPI = {'print_Error': True, 'print_Warning': True, 'print_Update': False}
             api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+            prepare_fetch_dispatch(api)
             api._BinanceAPIManager__binance_TWM_StreamingData = {
                 'BTCUSDT': {'quantityPrecision': 3, 'quotePrecision': 8}}
             executor = ThreadPoolExecutor(max_workers=1)
@@ -255,8 +261,7 @@ class HistorySpeedTests(unittest.TestCase):
                     handler('BTCUSDT', 'dm', task, True, requestID)
                 if task is not None and task['status'] == 'complete':
                     with lock:
-                        stored = [trace for (source, _), trace in traces.items()
-                                  if source not in market._FORMATTEDDATATYPE_NOSAVE]
+                        stored = [trace for trace in traces.values() if trace.get('expected_write')]
                         done = bool(stored) and all('commit_end_ns' in trace for trace in stored)
                     if done:
                         break
@@ -280,7 +285,7 @@ class HistorySpeedTests(unittest.TestCase):
             with lock:
                 expected = {}
                 for (source, tick), trace in traces.items():
-                    if source in market._FORMATTEDDATATYPE_NOSAVE:
+                    if not trace['expected_write']:
                         continue
                     self.assertTrue(lower <= tick < upper)
                     self.assertTrue(all(label in trace for label in
@@ -288,8 +293,7 @@ class HistorySpeedTests(unittest.TestCase):
                     expected.setdefault(source, []).append(tick)
                 self.assertEqual(sorted(actual), sorted((source, len(ticks), min(ticks), max(ticks))
                                  for source, ticks in expected.items()))
-                allTraces = [trace for (source, _), trace in traces.items()
-                             if source not in market._FORMATTEDDATATYPE_NOSAVE]
+                allTraces = [trace for trace in traces.values() if trace['expected_write']]
                 end = max(trace['commit_end_ns'] for trace in allTraces)
                 durations = {}
                 for label, begin, finish in (
@@ -314,8 +318,12 @@ class HistorySpeedTests(unittest.TestCase):
         except self.failureException:
             raise
         except Exception as error:
+            origin = error.__traceback__
+            while origin.tb_next is not None:
+                origin = origin.tb_next
             raise self.failureException(f'History speed stopped target={target} stage={stage} '
-                                        f'class={type(error).__name__}; no public retry') from None
+                                        f'class={type(error).__name__} at {origin.tb_frame.f_code.co_name}:'
+                                        f'{origin.tb_lineno}; no public retry') from None
         finally:
             stop.set()
             if executor is not None:

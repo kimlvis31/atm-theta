@@ -40,6 +40,7 @@ def daily_chunks(formatted):
 def minimal_worker(ipcA):
     """Initialize data-only state; constructor, worker loop and flush never run."""
     from live.core.market_data import market
+    from common.comm import ipc
     worker = market.Worker.__new__(market.Worker)
     worker._Worker__ipcA = ipcA
     worker._Worker__taskQueue = queue.Queue()
@@ -47,6 +48,11 @@ def minimal_worker(ipcA):
     requests = {'active': {target: {} for target in targets},
                 'pauseRequested': False, 'validBufferLength': 0}
     worker._Worker__fetchRequests = requests
+    worker._Worker__initializeFetchDispatchState()
+    worker._Worker__dmConfig = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
+    if hasattr(ipcA, 'addFARHandler'):
+        ipcA.addFARHandler('probeMarketDataFetchDispatches', worker._Worker__far_probeMarketDataFetchDispatches,
+                           executionThread=ipc._THREADTYPE_AT, immediateResponse=False)
     worker._Worker__fetchStatus = {f'fetchSpeed_{target}': None for target in targets}
     buffer = {'data': [], 'availableRanges': None, 'dummyRanges': None}
     worker._Worker__marketData = {'BTCUSDT': {'klines_availableRanges': None,
@@ -64,41 +70,49 @@ def pressure_producer(queues, chunks, ready, finished, stop, paused, counters):
     api.ipcA = assistant
     api._BinanceAPIManager__binance_visionExecutor = None
     api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+    api._BinanceAPIManager__initializeFetchDispatchState()
+    pendingRequests = deque()
 
     def send(requester, requestID, symbol, target, fetchTargetRanges):
         if requester != 'DATAMANAGER' or symbol != 'BTCUSDT' or target != 'kline':
             raise ValueError('Unexpected diagnostic request')
-        try:
-            for index, chunk in enumerate(chunks):
-                if stop.is_set():
-                    break
-                task = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunk]}
-                api._BinanceAPIManager__handleFetchTask_VISION_kline('BTCUSDT', 'dm', task, False, requestID)
-                if task['status'] != 'complete':
-                    break
-                with counters.get_lock():
-                    counters[0] += len(chunk)
-                    counters[1] += 1
-                if index + 1 == max(1, len(chunks) // 2):
-                    marker = chunks[-1][-1][:-1] + (market.FORMATTEDDATATYPE_STREAMED,)
-                    with counters.get_lock():
-                        counters[2] = time.perf_counter_ns()
-                    assistant.sendFAR('DATAMANAGER', 'onKlineStreamReceival',
-                                      {'symbol': 'BTCUSDT', 'kline': marker})
-        finally:
-            finished.set()
+        pendingRequests.append([requestID, 0])
 
     try:
         assistant.addFARHandler('fetchData', send, executionThread=ipc._THREADTYPE_MT,
                                 immediateResponse=False)
-        assistant.addFARHandler('pauseMarketDataFetch', api._BinanceAPIManager__far_pauseMarketDataFetch,
-                                executionThread=ipc._THREADTYPE_MT, immediateResponse=False)
+        for functionID in ('pauseMarketDataFetch', 'continueMarketDataFetch', 'acknowledgeMarketDataFetch'):
+            assistant.addFARHandler(functionID, getattr(api, '_BinanceAPIManager__far_'+functionID),
+                                    executionThread=ipc._THREADTYPE_MT, immediateResponse=False)
         ready.set()
         deadline = time.monotonic() + 60
         while not stop.is_set() and time.monotonic() < deadline:
             assistant.processFARs()
             if api._BinanceAPIManager__binance_fetchRequests_dmCausePause:
                 paused.set()
+                finished.set()
+            if pendingRequests and not finished.is_set():
+                requestID, index = pendingRequests[0]
+                task = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunks[index]]}
+                api._BinanceAPIManager__handleFetchTask_VISION_kline('BTCUSDT', 'dm', task, False, requestID)
+                if task['status'] == 'complete':
+                    with counters.get_lock():
+                        counters[0] += len(chunks[index])
+                        counters[1] += 1
+                    pendingRequests[0][1] += 1
+                    if index == 0:
+                        marker = chunks[-1][-1][:-1] + (market.FORMATTEDDATATYPE_STREAMED,)
+                        with counters.get_lock():
+                            counters[2] = time.perf_counter_ns()
+                        assistant.sendFAR('DATAMANAGER', 'onKlineStreamReceival',
+                                          {'symbol': 'BTCUSDT', 'kline': marker})
+                    if index+1 == len(chunks):
+                        pendingRequests.popleft()
+                        finished.set()
+                if api._BinanceAPIManager__fetchDispatchRows >= 14400:
+                    finished.set()
+                elif task['status'] != 'complete' and api._BinanceAPIManager__fetchDispatchRows:
+                    finished.set()
             stop.wait(0.01)
     finally:
         assistant.terminate()
@@ -140,6 +154,7 @@ def backlog_producer(queues, limits, ready, finished, stop, slots, counters, res
     api.ipcA = assistant
     api._BinanceAPIManager__binance_visionExecutor = None
     api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+    api._BinanceAPIManager__initializeFetchDispatchState()
     layouts = (
         ('kline', 'klines', '2019-09-08', 'ktype',
          't_open,t_close,p_open,p_high,p_low,p_close,ntrades,v,q,v_tb,q_tb'),
@@ -216,9 +231,17 @@ def backlog_producer(queues, limits, ready, finished, stop, slots, counters, res
                                   f'producer_RSS={process.memory_info().rss}', flush=True)
                             del envelope
                             sampled = True
-                        handler('BTCUSDT', 'dm', task, False, requestID)
+                        while permitted():
+                            assistant.processFARs()
+                            handler('BTCUSDT', 'dm', task, False, requestID)
+                            if task['status'] == 'complete':
+                                break
+                            if api._BinanceAPIManager__binance_fetchRequests_dmCausePause:
+                                reason = 'history_paused_at_receiver_threshold'
+                                return
+                            stop.wait(0.01)
                         if task['status'] != 'complete':
-                            raise RuntimeError('Original formatted handler did not complete')
+                            return
                         with counters.get_lock():
                             counters[index] += len(chunk)
                             counters[3] += 1
@@ -238,6 +261,9 @@ def backlog_producer(queues, limits, ready, finished, stop, slots, counters, res
     try:
         assistant.addFARHandler('backlogFetch', send, executionThread=ipc._THREADTYPE_MT,
                                 immediateResponse=False)
+        for functionID in ('pauseMarketDataFetch', 'continueMarketDataFetch', 'acknowledgeMarketDataFetch'):
+            assistant.addFARHandler(functionID, getattr(api, '_BinanceAPIManager__far_'+functionID),
+                                    executionThread=ipc._THREADTYPE_MT, immediateResponse=False)
         ready.set()
         while not stop.is_set() and time.monotonic() < deadline:
             assistant.processFARs()
@@ -254,6 +280,11 @@ class RecordingIPC:
     def __init__(self):
         self.results = deque()
         self.pause = deque()
+        self.commands = deque()
+        self.probes = deque()
+
+    def addFARHandler(self, *args, **kwargs):
+        pass
 
     def sendFARR(self, targetProcess, functionResult, requestID, complete):
         if targetProcess != 'DATAMANAGER':
@@ -264,14 +295,252 @@ class RecordingIPC:
         self.results.append((requestID, result))
 
     def sendFAR(self, targetProcess, functionID, functionParams, farrHandler):
-        if (targetProcess, functionID) == ('BINANCEAPI', 'pauseMarketDataFetch'):
-            self.pause.append('DATAMANAGER')
+        if targetProcess == 'BINANCEAPI':
+            if functionID == 'pauseMarketDataFetch':
+                self.pause.append('DATAMANAGER')
+            self.commands.append((functionID, functionParams or {}))
+        elif (targetProcess, functionID) == ('DATAMANAGER', 'probeMarketDataFetchDispatches'):
+            self.probes.append(functionParams)
         elif (targetProcess, functionID) != ('GUI', 'onFetchStatusUpdate'):
             raise AssertionError('Unexpected IPC command')
 
     def sendPRDEDIT(self, targetProcess, prdAddress, prdContent):
         if (targetProcess, prdAddress) != ('GUI', 'FETCHSTATUS'):
             raise AssertionError('Unexpected IPC state update')
+
+
+class LiveHistoryFlowControlTests(unittest.TestCase):
+    def api(self):
+        from live.core.exchange.binance_api import BinanceAPIManager
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        api.ipcA = RecordingIPC()
+        api._BinanceAPIManager__binance_visionExecutor = None
+        api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__initializeFetchDispatchState()
+        return api
+
+    def test_bounded_lossless_dispatch_pause_resume(self):
+        from edge_inputs import kline, T
+        api = self.api()
+        rows = [kline(T+60*index) for index in range(30001)]
+        task = {'status': 'formatted', 'data': [rows], 'fetchTarget': (None, [])}
+        dispatch = api._BinanceAPIManager__handleFetchTask_VISION_kline
+        for _ in range(11):
+            dispatch('BTCUSDT', 'dm', task, True, 7)
+        self.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 14400)
+        self.assertEqual(len(api.ipcA.results), 10)
+        self.assertEqual(task['_dispatchRow'], 14400)
+        api._BinanceAPIManager__far_pauseMarketDataFetch('DATAMANAGER')
+        dispatch('BTCUSDT', 'dm', task, True, 7)
+        self.assertEqual(task['_dispatchRow'], 14400)
+        observed = []
+        while api.ipcA.results:
+            _, result = api.ipcA.results.popleft()
+            observed.extend(result['data'])
+            api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', [result['dispatchID']])
+        api._BinanceAPIManager__far_continueMarketDataFetch('DATAMANAGER')
+        completions = []
+        for _ in range(30):
+            if task['status'] == 'complete':
+                break
+            dispatch('BTCUSDT', 'dm', task, True, 7)
+            while api.ipcA.results:
+                _, result = api.ipcA.results.popleft()
+                self.assertLessEqual(len(result['data']), 1440)
+                observed.extend(result['data'])
+                completions.append(result['status'])
+                api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', [result['dispatchID']])
+        self.assertEqual(task['status'], 'complete')
+        self.assertEqual(observed, rows)
+        self.assertEqual(completions.count('complete'), 1)
+
+    def test_queued_rows_pause_before_save_and_ack_probe(self):
+        from edge_inputs import kline, T
+        api = self.api()
+        worker, requests, buffer = minimal_worker(api.ipcA)
+        task = {'status': 'formatted', 'data': [[kline(T+60*i) for i in range(14400)]], 'fetchTarget': (None, [])}
+        for _ in range(10):
+            api._BinanceAPIManager__handleFetchTask_VISION_kline('BTCUSDT', 'dm', task, True, 7)
+        for requestID, result in api.ipcA.results:
+            worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', requestID, result)
+        self.assertEqual(requests['queuedRows'], 14400)
+        self.assertEqual(requests['validBufferLength'], 0)
+        self.assertEqual(buffer['data'], [])
+        self.assertTrue(requests['pauseRequested'])
+        api.ipcA.commands.clear()  # Model lost ACKs at the recording transport boundary.
+        api._BinanceAPIManager__fetchDispatches = {
+            key: (count, time.monotonic()-2) for key, (count, _) in api._BinanceAPIManager__fetchDispatches.items()}
+        api._BinanceAPIManager__probeFetchDispatches()
+        worker._Worker__far_probeMarketDataFetchDispatches('BINANCEAPI', **api.ipcA.probes.popleft())
+        functionID, params = api.ipcA.commands.popleft()
+        api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', **params)
+        self.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+
+    def test_stream_history_fifo_and_control_priority(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from edge_dispatch import _worker
+        worker, _ = _worker()
+        worker._Worker__marketData = {}
+        worker._Worker__taskQueue_priority = queue.Queue()
+        seen = []
+        worker._Worker__taskHandlers = {'record': lambda task: seen.append(task['label'])}
+        for target, labels in ((worker._Worker__taskQueue_priority, ('control1', 'control2')),
+                               (worker._Worker__taskQueue, ('normal',)),
+                               (worker._Worker__taskQueue_stream, ('stream1', 'stream2')),
+                               (worker._Worker__taskQueue_fetch, ('history1', 'history2'))):
+            for label in labels:
+                target.put({'type': 'record', 'label': label})
+        worker._Worker__periodicProcesses = {}
+        worker._Worker__periodicProcess_lastRun_ns = 0
+        worker._Worker__taskPool = ThreadPoolExecutor(max_workers=1)
+        worker._Worker__pgCursor_write = None
+        worker._Worker__pgConn_write = None
+        class Pool:
+            def closeall(self):
+                pass
+        worker._Worker__pgPool = Pool()
+        worker._Worker__shuttingDown = True
+        worker._Worker__processLoop()
+        self.assertEqual(seen, ['control1', 'control2', 'normal', 'stream1', 'history1', 'stream2', 'history2'])
+
+    def test_empty_completion_and_partial_metric_refetch(self):
+        from edge_dispatch import _worker
+        from edge_inputs import T, S
+        from live.core.market_data import market
+        api = self.api()
+        empty = {'status': 'formatted', 'data': [[], []], 'fetchTarget': (None, [])}
+        api._BinanceAPIManager__handleFetchTask_VISION_kline(S, 'dm', empty, True, 7)
+        self.assertEqual(api.ipcA.results[0][1]['status'], 'complete')
+        worker, state = _worker()
+        requests = worker._Worker__fetchRequests
+        requests['active']['metric'][7] = {'symbol': S, 'type': 'REFETCH', 'fetchedRanges': [], 'fetchTargetRanges': [[T, T+59]]}
+        partial = (T, T+59, 1.0, None, None, True, market.FORMATTEDDATATYPE_INCOMPLETE)
+        worker._Worker__th_saveDataFetchResult({'params': {'requestID': 7, 'target': 'metric', 'fetchedRange': [T, T+59], 'status': 'complete', 'data': [partial]}})
+        self.assertEqual(state['_fetch_metrics_refetch']['data'], [partial])
+        self.assertEqual(requests['validBufferLength'], 1)
+
+    def test_failed_ipc_response_releases_active_and_retries_missing_only(self):
+        from edge_dispatch import _worker
+        from edge_inputs import kline, T, S
+        for failure in ('#TIMEOUT#', '#INVALIDFUNCTIONID#', '#DELIVERYUNKNOWN#', {'result': False}):
+            worker, state = _worker()
+            state['klines_availableRanges'] = [[T, T+59]]
+            state['kline_firstOpenTS'] = T
+            state['_stream_klines']['firstOpenTS'] = T+180
+            state['_fetch_klines_fill'].update(data=[kline(T+60)], availableRanges=[[T+60, T+119]])
+            requests = worker._Worker__fetchRequests
+            requests['bufferedRows'] = requests['validBufferLength'] = 1
+            requests['pending']['kline'].add(S)
+            requests['active']['kline'][7] = {'symbol': S, 'type': 'FILL', 'fetchedRanges': [[T, T+119]],
+                                             'fetchTargetRanges': [[T, T+179]]}
+            worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', 7, failure)
+            worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+            self.assertFalse(requests['active']['kline'])
+            self.assertEqual(requests['recovery'][(S, 'kline')]['ranges'], [[T+120, T+179]])
+            self.assertGreater(requests['recovery'][(S, 'kline')]['deadline'], time.time())
+            self.assertEqual(state['klines_availableRanges'], [[T, T+59]])
+            self.assertEqual(requests['queuedRows'], 0)
+            self.assertEqual(requests['bufferedRows'], 1)
+            self.assertNotIn(S, requests['pending']['kline'])
+
+    def test_failed_dispatch_has_no_none_active_and_uses_backoff(self):
+        from edge_dispatch import _worker, _calls
+        from edge_inputs import IPC, T, S
+        class UnavailableIPC(IPC):
+            def sendFAR(self, *args, **kwargs):
+                result = super().sendFAR(*args, **kwargs)
+                return None if kwargs.get('functionID') == 'fetchData' else result
+        for recovery in (False, True):
+            worker, state = _worker()
+            worker._Worker__ipcA = UnavailableIPC()
+            requests = worker._Worker__fetchRequests
+            state['kline_firstOpenTS'] = T
+            state['_stream_klines']['firstOpenTS'] = T+120
+            if recovery:
+                state['klines_availableRanges'] = [[T, T+119]]
+                state['klines_dummyRanges'] = [[T, T+119]]
+                worker._Worker__scheduleMarketRecovery(S, 'kline', immediate=True)
+            else:
+                requests['pending']['kline'].add(S)
+            worker._Worker__pp_sendFetchRequests()
+            self.assertFalse(requests['active']['kline'])
+            self.assertGreater(requests['recovery'][(S, 'kline')]['deadline'], time.time())
+            self.assertEqual(len(_calls(worker, 'fetchData')), 1)
+            worker._Worker__pp_sendFetchRequests()
+            self.assertEqual(len(_calls(worker, 'fetchData')), 1)
+
+    def test_empty_available_ranges_dispatches_initial_fill(self):
+        from edge_dispatch import _worker, _calls
+        from edge_inputs import T, S
+        worker, state = _worker()
+        state['klines_availableRanges'] = []
+        state['kline_firstOpenTS'] = T
+        state['_stream_klines']['firstOpenTS'] = T+120
+        worker._Worker__fetchRequests['pending']['kline'].add(S)
+        worker._Worker__pp_sendFetchRequests()
+        self.assertEqual(_calls(worker, 'fetchData')[0]['functionParams']['fetchTargetRanges'], [(T, T+119)])
+
+    def test_gap_and_manual_refetch_dispatch_failure_do_not_register_none(self):
+        from edge_dispatch import _worker
+        from edge_inputs import IPC, kline, T, S
+        class UnavailableIPC(IPC):
+            def sendFAR(self, *args, **kwargs):
+                result = super().sendFAR(*args, **kwargs)
+                return None if kwargs.get('functionID') == 'fetchData' else result
+        worker, state = _worker()
+        worker._Worker__ipcA = UnavailableIPC()
+        state['_stream_klines'].update(firstOpenTS=T-180, lastOpenTS=T-180,
+                                       klines=[kline(T-180, source=3)], ranges=[[T-180, T-121]])
+        worker._Worker__th_onDataStreamReceival({'params': {'symbol': S, 'streamType': 'kline', 'streamedData': kline(T, source=3)}})
+        self.assertFalse(worker._Worker__fetchRequests['active']['kline'])
+        self.assertIn((S, 'kline'), worker._Worker__fetchRequests['recovery'])
+        state['klines_dummyRanges'] = [[T-120, T-61]]
+        worker._Worker__th_refetchDummyMarketData({'requester': 'GUI', 'requestID': 91, 'params': {'symbols': [S]}})
+        self.assertFalse(worker._Worker__fetchRequests['active']['kline'])
+        responses = [kwargs['functionResult'] for method, args, kwargs in worker._Worker__ipcA.calls if method == 'sendFARR']
+        self.assertFalse(responses[-1]['result'])
+
+    def test_head_retry_can_start_with_nineteen_formatted_tasks(self):
+        from concurrent.futures import Future
+        from edge_inputs import kline, T, S
+        api = self.api()
+        class Executor:
+            def __init__(self):
+                self.submissions = []
+            def submit(self, function, **kwargs):
+                self.submissions.append(kwargs)
+                return Future()
+        executor = Executor()
+        api._BinanceAPIManager__binance_visionExecutor = executor
+        head = {'source': 'VISION', 'status': 'pending', 'fetchTarget': ('first.zip', [[T, T+59]]), 'data': None}
+        tasks = [head]+[{'source': 'VISION', 'status': 'formatted', 'fetchTarget': (None, []),
+                        'data': [[kline(T+60*(index+1))]]} for index in range(19)]
+        api._BinanceAPIManager__binance_fetchRequests = {S: {('kline', 'dm'): deque([
+            {'requestID': 7, '_status': 'handleTasks', '_tasks': tasks}])}}
+        api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
+        api._BinanceAPIManager__binance_fetchTaskHandlers = {('VISION', 'kline'): api._BinanceAPIManager__handleFetchTask_VISION_kline}
+        api._BinanceAPIManager__processSymbolFetchRequests(S)
+        self.assertEqual(len(executor.submissions), 1)
+        self.assertEqual(head['status'], 'waitingResult')
+        self.assertFalse(api.ipcA.results)
+        self.assertLessEqual(sum(task['status'] != 'pending' for task in tasks), 20)
+
+    def test_empty_dm_task_list_completes_worker_request(self):
+        from edge_dispatch import _worker
+        from edge_inputs import T, S
+        api = self.api()
+        api._BinanceAPIManager__binance_fetchRequests = {S: {('kline', 'dm'): deque([
+            {'requestID': 7, '_status': 'handleTasks', '_tasks': []}])}}
+        api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
+        api._BinanceAPIManager__processSymbolFetchRequests(S)
+        self.assertFalse(api._BinanceAPIManager__binance_fetchRequests[S])
+        worker, _ = _worker()
+        worker._Worker__fetchRequests['active']['kline'][7] = {'symbol': S, 'type': 'FILL', 'fetchedRanges': [],
+                                                              'fetchTargetRanges': [[T, T+59]]}
+        requestID, result = api.ipcA.results.popleft()
+        worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', requestID, result)
+        worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+        self.assertFalse(worker._Worker__fetchRequests['active']['kline'])
 
 
 class LiveHistoryPipelineTests(unittest.TestCase):
@@ -334,7 +603,7 @@ class LiveHistoryPipelineTests(unittest.TestCase):
                                   f'target={targetProcess} open={row[0]} closed={row[14]} source={row[15]}', flush=True)
                         if targetProcess == 'DATAMANAGER':
                             worker._Worker__far_onDepthStreamReceival('BINANCEAPI', 'BTCUSDT', row)
-                            task = worker._Worker__taskQueue.get_nowait()
+                            task = worker._Worker__taskQueue_stream.get_nowait()
                             before = len(worker._Worker__marketData['BTCUSDT']['_stream_depths']['depths'])
                             worker._Worker__th_onDataStreamReceival(task)
                             accepted = len(worker._Worker__marketData['BTCUSDT']['_stream_depths']['depths']) > before
@@ -365,6 +634,8 @@ class LiveHistoryPipelineTests(unittest.TestCase):
             api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {0: set(), 1: set(), 2: set()}
             api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
             api._BinanceAPIManager__binance_visionExecutor = None
+            api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+            api._BinanceAPIManager__initializeFetchDispatchState()
             api._BinanceAPIManager__binance_fetchTaskHandlers = {
                 ('REST', 'depth'): api._BinanceAPIManager__handleFetchTask_REST_depth}
             api._BinanceAPIManager__binance_TWM_StreamHandlers = {
@@ -573,7 +844,7 @@ class LiveHistoryPipelineTests(unittest.TestCase):
         try:
             assistant = ipc.IPCAssistant('DATAMANAGER', queues)
             worker, _, _ = minimal_worker(assistant)
-            tasks = worker._Worker__taskQueue
+            tasks = worker._Worker__taskQueue_fetch
             consumer = psutil.Process()
             baseline = consumer.memory_info().rss
             producer.start()
@@ -756,6 +1027,7 @@ class LiveHistoryPipelineTests(unittest.TestCase):
         api.ipcA = boundary
         api._BinanceAPIManager__binance_visionExecutor = None
         api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__initializeFetchDispatchState()
         # Explicit formatting metadata matches the BTCUSDT example embedded in
         # binance_api.py; this is not a current exchangeInfo validation.
         api._BinanceAPIManager__binance_TWM_StreamingData = {
@@ -933,13 +1205,14 @@ class LiveHistoryPipelineTests(unittest.TestCase):
         api = BinanceAPIManager.__new__(BinanceAPIManager)
         api.ipcA = boundary
         api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__initializeFetchDispatchState()
         # DBVF reads this field even for formatted status; no executor is created.
         api._BinanceAPIManager__binance_visionExecutor = None
         worker, requests, buffer = minimal_worker(boundary)
         request = {'type': 'FILL', 'symbol': 'BTCUSDT', 'fetchedRanges': [],
                    'fetchTargetRanges': [[formatted[0][0], formatted[-1][1]]]}
         requests['active']['kline'][7] = request
-        taskQueue = worker._Worker__taskQueue
+        taskQueue = worker._Worker__taskQueue_fetch
 
         def report(stage):
             queued = list(taskQueue.queue)  # Single-threaded diagnostic, no concurrent mutation.
@@ -953,57 +1226,47 @@ class LiveHistoryPipelineTests(unittest.TestCase):
                   f'IPC_task_buffer_unique_python_bytes='
                   f'{unique_bytes((boundary.results, queued, buffer))}')
 
-        for chunk in chunks:
-            fetchTask = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunk]}
+        index, fetchTask, acceptedRows = 0, None, 0
+        for _ in range(len(chunks)+30):
+            if fetchTask is None:
+                fetchTask = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunks[index]]}
+            before = len(boundary.results)
             api._BinanceAPIManager__handleFetchTask_VISION_kline('BTCUSDT', 'dm', fetchTask, False, 7)
-            self.assertEqual(fetchTask['status'], 'complete')
-        self.assertEqual(len(boundary.results), len(chunks))
-        self.assertEqual(requests['validBufferLength'], 0)
-        self.assertFalse(requests['pauseRequested'])
-        report('after_original_dispatch_before_callbacks')
-        streamAfter = len(chunks) // 2
-        for index in range(len(chunks)):
-            requestID, result = boundary.results.popleft()
-            worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', requestID, result)
-            if index + 1 == streamAfter:
-                streamMarker = formatted[-1][:-1] + (market.FORMATTEDDATATYPE_STREAMED,)
-                worker._Worker__far_onKlineStreamReceival('BINANCEAPI', 'BTCUSDT', streamMarker)
-        self.assertEqual(requests['validBufferLength'], 0)
-        self.assertFalse(requests['pauseRequested'])
-        report('after_callbacks_before_save_handlers')
-
-        pauseAt = None
-        streamPosition = None
-        position = 0
+            if fetchTask['status'] == 'complete':
+                index += 1
+                fetchTask = None
+            if len(boundary.results) == before or index == len(chunks):
+                report('bounded_dispatch_before_callbacks')
+                self.assertLessEqual(api._BinanceAPIManager__fetchDispatchRows, 14400)
+                while boundary.results:
+                    requestID, result = boundary.results.popleft()
+                    acceptedRows += len(result['data'])
+                    worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', requestID, result)
+                while boundary.commands:
+                    functionID, params = boundary.commands.popleft()
+                    getattr(api, '_BinanceAPIManager__far_'+functionID)('DATAMANAGER', **params)
+                if requests['pauseRequested'] or index == len(chunks):
+                    break
+        self.assertTrue(requests['pauseRequested'])
+        self.assertTrue(api._BinanceAPIManager__binance_fetchRequests_dmCausePause)
+        self.assertLessEqual(acceptedRows, market._FETCHPAUSETHRESHOLD+14400)
+        self.assertEqual(requests['queuedRows'], acceptedRows)
+        streamMarker = formatted[-1][:-1] + (market.FORMATTEDDATATYPE_STREAMED,)
+        worker._Worker__far_onKlineStreamReceival('BINANCEAPI', 'BTCUSDT', streamMarker)
+        streamTask = worker._Worker__taskQueue_stream.get_nowait()
+        self.assertEqual(streamTask['params']['streamedData'], streamMarker)
+        report('queued_history_paused_stream_ready')
         while not taskQueue.empty():
-            task = taskQueue.get_nowait()
-            position += 1
-            if task['type'] == 'onDataStreamReceival':
-                streamPosition = position
-                # Observe actual FIFO dequeue; do not execute downstream stream
-                # handling, periodic DB flushes, or any DB-writing method.
-                continue
-            worker._Worker__th_saveDataFetchResult(task)
-            if requests['pauseRequested'] and pauseAt is None:
-                pauseAt = position
-                report('pause_requested_before_pause_callback')
-                self.assertEqual(len(boundary.pause), 1)
-                api._BinanceAPIManager__far_pauseMarketDataFetch(boundary.pause.popleft())
-                report('after_original_pause_callback')
-                blocked = {'status': 'formatted', 'fetchTarget': (None, []), 'data': [chunks[-1]]}
-                api._BinanceAPIManager__handleFetchTask_VISION_kline('BTCUSDT', 'dm', blocked, False, 7)
-                self.assertEqual(blocked['status'], 'formatted')
-                self.assertFalse(boundary.results)
-        self.assertEqual(streamPosition, streamAfter + 1)
-        self.assertIsNotNone(pauseAt)
-        self.assertEqual(requests['validBufferLength'], len(formatted))
-        self.assertEqual(len(buffer['data']), len(formatted))
-        report('after_all_save_handlers')
-        print(f'FIFO: history_tasks={len(chunks)} stream_dequeue_position={streamPosition} '
-              f'history_tasks_ahead_of_stream={streamAfter} pause_requested_at_position={pauseAt}')
-        print('Scope: deterministic delayed IPC delivery; original methods/threshold unchanged. '
-              'Memory is unique Python object size, excluding allocator/RSS, wire buffers and other processes. '
-              'No real-time latency, throughput, full manager loop, or DB-write performance claim.')
+            worker._Worker__th_saveDataFetchResult(taskQueue.get_nowait())
+        self.assertEqual(requests['queuedRows'], 0)
+        self.assertEqual(requests['bufferedRows'], acceptedRows)
+        self.assertEqual(requests['validBufferLength'], acceptedRows)
+        self.assertEqual(len(buffer['data']), acceptedRows)
+        report('accepted_history_reached_save_buffer')
+        print(f'Bounded logical pipeline: accepted_rows={acceptedRows} source_rows={len(formatted)} '
+              f'unsent_source_rows={len(formatted)-acceptedRows}; stream queue immediately readable. '
+              'Original sender/callback/save-buffer methods only, with delayed recording transport. '
+              'No DB flush, real-time latency, throughput, or full manager performance claim.')
 
 
 class LiveHistoryPressureTests(unittest.TestCase):
@@ -1080,7 +1343,7 @@ class LiveHistoryPressureTests(unittest.TestCase):
             guiIPC.addFARHandler('onFetchStatusUpdate', lambda requester: None,
                                  executionThread=ipc._THREADTYPE_AT, immediateResponse=True)
             worker, requests, buffer = minimal_worker(dataIPC)
-            tasks = worker._Worker__taskQueue
+            tasks = worker._Worker__taskQueue_fetch
             dataIPC.addFARHandler('onKlineStreamReceival', worker._Worker__far_onKlineStreamReceival,
                                   executionThread=ipc._THREADTYPE_AT, immediateResponse=False)
             producer.start()
@@ -1095,7 +1358,9 @@ class LiveHistoryPressureTests(unittest.TestCase):
 
             def queued_tasks():
                 with tasks.mutex:
-                    return list(tasks.queue)
+                    history = list(tasks.queue)
+                with worker._Worker__taskQueue_stream.mutex:
+                    return list(worker._Worker__taskQueue_stream.queue)+history
 
             def report(stage):
                 callbacks = pending()
@@ -1164,7 +1429,28 @@ class LiveHistoryPressureTests(unittest.TestCase):
             self.assertEqual(requests['validBufferLength'], 0)
             dataIPC.processFARRs()
             report('after_original_MT_callbacks')
-            streamPosition, pausePosition, position, afterPauseRows = None, None, 0, 0
+            if not requests['pauseRequested']:
+                finished.clear()
+                while time.monotonic() < deadline:
+                    dataIPC.processFARRs()
+                    if requests['pauseRequested'] and paused.is_set():
+                        break
+                    time.sleep(0.01)
+                else:
+                    self.fail('Receiver pause threshold not reached after releasing dispatch credit')
+            self.assertTrue(paused.wait(max(0, deadline-time.monotonic())))
+            while time.monotonic() < deadline:
+                dataIPC.processFARRs()
+                with counters.get_lock():
+                    sentRows = counters[0]
+                if requests['queuedRows'] == sentRows:
+                    break
+                time.sleep(0.01)
+            else:
+                self.fail('Final in-transit history did not reach the paused receiver')
+            streamTask = worker._Worker__taskQueue_stream.get_nowait()
+            self.assertEqual(streamTask['type'], 'onDataStreamReceival')
+            streamPosition, pausePosition, position, afterPauseRows = 1, 0, 0, 0
             while not tasks.empty():
                 self.assertLess(time.monotonic(), deadline, 'Save-handler observation timeout')
                 task = tasks.get_nowait()
@@ -1188,7 +1474,10 @@ class LiveHistoryPressureTests(unittest.TestCase):
             self.assertIsNotNone(streamPosition)
             self.assertIsNotNone(pausePosition)
             self.assertGreater(afterPauseRows, 0, 'Need queued rows remaining after the pause threshold')
-            self.assertEqual(requests['validBufferLength'], len(formatted))
+            with counters.get_lock():
+                sentRows = counters[0]
+            self.assertEqual(requests['validBufferLength'], sentRows)
+            self.assertLessEqual(sentRows, 28800)
             report('all_queued_history_reached_save_buffer')
             print(f'PRESSURE FIFO: actual_stream_task_position={streamPosition} '
                   f'pause_threshold_task_position={pausePosition} prequeued_rows_processed_after_pause={afterPauseRows}')

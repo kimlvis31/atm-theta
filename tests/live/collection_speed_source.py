@@ -124,6 +124,8 @@ def producer(channels, reports, ready, start, stop, complete,
         api.config_BinanceAPI = {'print_Update': True, 'print_Warning': True, 'print_Error': True}
         api._BinanceAPIManager__binance_visionExecutor = None
         api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        from test_live_history_writer import prepare_fetch_dispatch
+        prepare_fetch_dispatch(api)
         api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols = {
             'BTCUSDT': {'pricePrecision': 2, 'quantityPrecision': 3, 'quotePrecision': 8}}
         api._BinanceAPIManager__binance_TWM_StreamingData = {}
