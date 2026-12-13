@@ -2715,9 +2715,23 @@ class BinanceAPIManager:
                 fetchTask.pop('metricOI', None)
             except Exception as e:
                 self.__binance_fetchBlock = True
+                failedEndpoint = 'openInterestHist' if fetchTask.get('metricOI') is None else 'globalLongShortAccountRatio'
+                errorResponse  = getattr(e, 'response', None)
+                responseHeaders = getattr(errorResponse, 'headers', None) if errorResponse is not None else None
+                responseHeaders = responseHeaders if responseHeaders is not None else {}
+                statusCode = getattr(e, 'status_code', None)
+                if statusCode is None and errorResponse is not None:
+                    statusCode = getattr(errorResponse, 'status_code', None)
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch Metric Data.\n"
                                          f" * Symbol:         {symbol}\n"
                                          f" * Cause:          {cause}\n"
+                                         f" * Endpoint:       {failedEndpoint}\n"
+                                         f" * Start Time Ms:  {ftr_eff[0]*1000}\n"
+                                         f" * End Time Ms:    {ftr_eff[1]*1000}\n"
+                                         f" * HTTP Status:    {statusCode}\n"
+                                         f" * Retry-After:    {responseHeaders.get('Retry-After')}\n"
+                                         f" * Used Weight 1m: {responseHeaders.get('X-MBX-USED-WEIGHT-1M')}\n"
+                                         f" * Server Date:    {responseHeaders.get('Date')}\n"
                                          f" * Error:          {e}\n"
                                          f" * Detailed Trace: {traceback.format_exc()}"
                                         ), 
