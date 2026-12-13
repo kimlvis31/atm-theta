@@ -94,8 +94,30 @@ def checkpoint(report):
 class LiveMultisymbol(unittest.TestCase):
     def test_read_only_multisymbol(self):
         mode = os.environ.get('ATM_MULTI_MODE')
-        if mode not in ('select', 'monitor', 'snapshot', 'volume_before', 'volume_after', 'summary'):
+        if mode not in ('select', 'monitor', 'snapshot', 'volume_before', 'volume_after', 'summary', 'preflight'):
             self.skipTest('explicit ATM_MULTI_MODE required')
+        if mode == 'preflight':
+            import sqlite3
+            try:
+                path = ROOT / 'sys/data/live/core/tm/atmTheta_accounts.db'
+                conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)
+                try:
+                    count = conn.execute('SELECT count(*) FROM accountDescriptions').fetchone()[0]
+                finally:
+                    conn.close()
+                if type(count) is not int or count != 0:
+                    emit('preflight', safe_to_proceed=False,
+                         reason='accountDescriptions must contain exactly zero accounts')
+                    self.fail('preflight blocked: accountDescriptions is not empty')
+                emit('preflight', safe_to_proceed=True, account_count=0,
+                     limitation='Read-only account-count gate only; no collector or trading started.')
+            except self.failureException:
+                raise
+            except Exception as error:
+                emit('preflight', safe_to_proceed=False, error_type=type(error).__name__,
+                     reason='account count unavailable; fail closed')
+                self.fail(f'preflight blocked: {type(error).__name__}')
+            return
         if mode == 'summary':
             from multisymbol_summary import summarize
             try:
