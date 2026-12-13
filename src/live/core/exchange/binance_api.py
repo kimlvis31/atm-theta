@@ -24,6 +24,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from datetime import datetime, timezone, tzinfo, timedelta
 from collections import deque
+from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
 
 #External Constants
@@ -95,6 +96,7 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #Internal Constants
+_METRIC_VALUE_LIMIT = float('inf')
 _CONNECTIONSCHECKINTERVAL_NS = 1e9
 _CONNECTIONSTATUS_BINANCE_DISCONNECTED = -1
 _CONNECTIONSTATUS_BINANCE_CONNECTED    = 0
@@ -2347,9 +2349,12 @@ class BinanceAPIManager:
             else:                                    fetchTask['status'] = 'complete'
 
     @staticmethod
+    @lru_cache(maxsize = 8192)
     def __normalizeDepthPrice(price):
         if price[0] != '0' and (price[-1] != '0' or '.' not in price):
             return price
+        if price[0] != '0':
+            return price.rstrip('0').rstrip('.')
         whole, point, fraction = price.partition('.')
         whole = whole.lstrip('0') or '0'
         fraction = fraction.rstrip('0')
@@ -2361,10 +2366,16 @@ class BinanceAPIManager:
                 and 0 <= aggregateID and 0 <= firstID <= lastID)
 
     @staticmethod
+    def __rejectInvalidTradeIDRange():
+        raise ValueError('Invalid Aggregate Or Constituent Trade ID Range')
+
+    @staticmethod
     def __metricValue(value):
+        if value is None:
+            return None
         try:
             value = float(value)
-            return value if 0 <= value < float('inf') else None
+            return value if 0 <= value < _METRIC_VALUE_LIMIT else None
         except (TypeError, ValueError, OverflowError):
             return None
 
@@ -2519,10 +2530,11 @@ class BinanceAPIManager:
             dMap_asks = sd_depths['dMap_asks']
             dMap_bids.clear()
             dMap_asks.clear()
+            func_normalizePrice = self.__normalizeDepthPrice
             for pl_str, qt_str in ob_fetched['bids']:
-                dMap_bids[self.__normalizeDepthPrice(pl_str)] = float(qt_str)
+                dMap_bids[func_normalizePrice(pl_str)] = float(qt_str)
             for pl_str, qt_str in ob_fetched['asks']:
-                dMap_asks[self.__normalizeDepthPrice(pl_str)] = float(qt_str)
+                dMap_asks[func_normalizePrice(pl_str)] = float(qt_str)
             dMap_bids_plMax = max((float(pl_str) for pl_str in dMap_bids), default = None)
             dMap_asks_plMin = min((float(pl_str) for pl_str in dMap_asks), default = None)
             sd_depths['dMap_bids_plMax'] = dMap_bids_plMax
@@ -2625,12 +2637,11 @@ class BinanceAPIManager:
             #[3-2]: Formatt The Fetched AggTrades For Buffer Insertion
             invalidTrade = False
             try:
-                ats_f_formatted = [(at_f['a'], float(at_f['p']), float(at_f['q']), at_f['m'],
-                                   at_f['l']-at_f['f']+1, float(at_f['T']/1000))
-                                  if type(at_f['a']) is type(at_f['f']) is type(at_f['l']) is int
-                                  and 0 <= at_f['a'] and 0 <= at_f['f'] <= at_f['l'] else None
+                ats_f_formatted = [(aggregateID, float(at_f['p']), float(at_f['q']), at_f['m'],
+                                   lastID-firstID+1, float(at_f['T']/1000))
+                                  if type(aggregateID := at_f['a']) is type(firstID := at_f['f']) is type(lastID := at_f['l']) is int
+                                  and 0 <= aggregateID and 0 <= firstID <= lastID else self.__rejectInvalidTradeIDRange()
                                   for at_f in aggTrades_fetched]
-                invalidTrade = None in ats_f_formatted
             except (KeyError, TypeError, ValueError, OverflowError):
                 invalidTrade = True
             if invalidTrade:
@@ -2736,6 +2747,7 @@ class BinanceAPIManager:
 
             #[3-3]: Merge The Two REST Responses By Timestamp
             oi_5m_dict, ls_5m_dict = {}, {}
+            func_metricValue = self.__metricValue
             for rows, result, fields in ((oi_fetched, oi_5m_dict, ('sumOpenInterest', 'sumOpenInterestValue')),
                                          (ls_fetched, ls_5m_dict, ('longShortRatio',))):
                 for row in rows:
@@ -2745,25 +2757,24 @@ class BinanceAPIManager:
                     values = result.setdefault(timestamp//1000, {})
                     for field in fields:
                         if values.get(field) is None:
-                            values[field] = self.__metricValue(row.get(field))
+                            values[field] = func_metricValue(row.get(field))
 
             #[3-4]: Format Metrics
             emts_5m_filled    = set()
             metrics_formatted = []
             isNotPoll = (cause != 'poll')
+            emt_5m_previous = None
             for emt in emts_expected:
                 emt_5m = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = emt, mrktReg = None, nTicks = 0)
                 emts_5m_filled.add(emt_5m)
-                oi_5m_raw = oi_5m_dict.get(emt_5m, None)
-                ls_5m_raw = ls_5m_dict.get(emt_5m, None)
                 #[3-4-1]: Preserve Each Independently Available Metric Field
-                oi_5m_raw = oi_5m_raw or {}
-                ls_5m_raw = ls_5m_raw or {}
-                values = (self.__metricValue(oi_5m_raw.get('sumOpenInterest')),
-                          self.__metricValue(oi_5m_raw.get('sumOpenInterestValue')),
-                          self.__metricValue(ls_5m_raw.get('longShortRatio')))
-                complete = all(value is not None for value in values)
-                source = FORMATTEDDATATYPE_FETCHED if complete else FORMATTEDDATATYPE_INCOMPLETE
+                if emt_5m != emt_5m_previous:
+                    oi_5m_raw = oi_5m_dict.get(emt_5m) or {}
+                    ls_5m_raw = ls_5m_dict.get(emt_5m) or {}
+                    values = (oi_5m_raw.get('sumOpenInterest'), oi_5m_raw.get('sumOpenInterestValue'), ls_5m_raw.get('longShortRatio'))
+                    complete = values[0] is not None and values[1] is not None and values[2] is not None
+                    source = FORMATTEDDATATYPE_FETCHED if complete else FORMATTEDDATATYPE_INCOMPLETE
+                    emt_5m_previous = emt_5m
                 if not complete:
                     if cause in ('stream', 'dm'):
                         self.__logger(message = (f"An Expected Metric Was Partially Or Not Fetched. Available Fields Will Be Preserved For Recovery.\n"
@@ -3215,20 +3226,20 @@ class BinanceAPIManager:
                     fetchedAggTrades = fetchedAggTrades[1:]
 
                 #[2-2-1-3]: Aggregation
+                timestamp_expr = polars.col("column_6").cast(polars.Int64)
                 if KLINTERVAL == '1M':
-                    interval_expr = (polars.from_epoch(polars.col("ts"), time_unit="s").dt.truncate("1mo").dt.timestamp("ms") // 1000)
+                    interval_expr = (polars.from_epoch(timestamp_expr // 1000, time_unit="s").dt.truncate("1mo").dt.timestamp("ms") // 1000)
                 elif KLINTERVAL == '1W':
-                    interval_expr = (polars.from_epoch(polars.col("ts"), time_unit="s").dt.truncate("1w").dt.timestamp("ms") // 1000)
+                    interval_expr = (polars.from_epoch(timestamp_expr // 1000, time_unit="s").dt.truncate("1w").dt.timestamp("ms") // 1000)
                 else:
                     interval_sec = auxiliaries.KLINE_INTERVAL_SECs[KLINTERVAL]
-                    interval_expr = (polars.col("ts") // interval_sec) * interval_sec
+                    interval_expr = (timestamp_expr // (1000*interval_sec)) * interval_sec
                 fetchedAggTrades = (fetchedAggTrades.lazy()
                                     .with_columns([polars.col("column_2").cast(polars.Float64).alias("price"),
                                                    polars.col("column_3").cast(polars.Float64).alias("qty"),
                                                    polars.col("column_1").cast(polars.Int64, strict=False).alias("aggregateID"),
                                                    polars.col("column_4").cast(polars.Int64, strict=False).alias("firstID"),
                                                    polars.col("column_5").cast(polars.Int64, strict=False).alias("lastID"),
-                                                   (polars.col("column_6").cast(polars.Int64) // 1000).alias("ts"),
                                                    polars.col("column_7").str.strip_chars().str.to_lowercase().is_in(['true', '1', 't']).alias("is_buyer")
                                                   ])
                                     .with_columns([(polars.col("price") * polars.col("qty")).alias("notional"),
@@ -3237,7 +3248,6 @@ class BinanceAPIManager:
                                                      & (polars.col("firstID") <= polars.col("lastID"))).fill_null(False).alias("validIDs"),
                                                     interval_expr.alias("intervalTS")
                                                   ])
-                                    .select(["intervalTS", "is_buyer", "qty", "nTrades", "notional", "validIDs"])
                                     .group_by("intervalTS")
                                     .agg([polars.when(~polars.col("is_buyer")).then(polars.col("qty")).otherwise(0).sum().alias("qty_buy"),
                                           polars.when(polars.col("is_buyer")).then(polars.col("qty")).otherwise(0).sum().alias("qty_sell"),
@@ -3247,7 +3257,6 @@ class BinanceAPIManager:
                                           polars.when(polars.col("is_buyer")).then(polars.col("notional")).otherwise(0).sum().alias("not_sell"),
                                           polars.col("validIDs").all().alias("validIDs")
                                          ])
-                                    .sort("intervalTS")
                                     .collect(streaming=True))
                 aggTrades_dict = {row[0]: list(row[1:7]) for row in fetchedAggTrades.iter_rows() if row[7]}
                 invalidIntervals = set()
@@ -3359,11 +3368,16 @@ class BinanceAPIManager:
                                                               polars.col("column_7").cast(polars.Float64, strict=False).alias("long_short_ratio")
                                                              ]).with_columns([interval_expr.alias("intervalTS")])
                 fetchedMetrics_dict = {}
+                func_metricValue = self.__metricValue
                 for row in fetchedMetrics.select(["intervalTS", "open_interest", "open_interest_value", "long_short_ratio"]).iter_rows():
-                    values = fetchedMetrics_dict.setdefault(row[0], [None, None, None])
-                    for index, value in enumerate(row[1:]):
-                        if values[index] is None:
-                            values[index] = self.__metricValue(value)
+                    timestamp, open_interest, open_interest_value, long_short_ratio = row
+                    values = fetchedMetrics_dict.get(timestamp)
+                    if values is None:
+                        fetchedMetrics_dict[timestamp] = [func_metricValue(open_interest), func_metricValue(open_interest_value), func_metricValue(long_short_ratio)]
+                    else:
+                        if values[0] is None: values[0] = func_metricValue(open_interest)
+                        if values[1] is None: values[1] = func_metricValue(open_interest_value)
+                        if values[2] is None: values[2] = func_metricValue(long_short_ratio)
             #---[2-2-2]: Dummy Filling Task
             else: fetchedMetrics_dict = dict()
             #---[2-2-3]: Explicit Memory Release
@@ -3402,8 +3416,8 @@ class BinanceAPIManager:
                                        metric_5m_raw[1],
                                        metric_5m_raw[2],
                                        True,
-                                       FORMATTEDDATATYPE_FETCHED if all(value is not None for value in metric_5m_raw)
-                                       else FORMATTEDDATATYPE_INCOMPLETE if any(value is not None for value in metric_5m_raw) else enfType)
+                                       FORMATTEDDATATYPE_FETCHED if metric_5m_raw[0] is not None and metric_5m_raw[1] is not None and metric_5m_raw[2] is not None
+                                       else FORMATTEDDATATYPE_INCOMPLETE if metric_5m_raw[0] is not None or metric_5m_raw[1] is not None or metric_5m_raw[2] is not None else enfType)
                         metrics_formatted.append(m_formatted)
                 fetchTask['data'].append(metrics_formatted)
 
@@ -4351,13 +4365,14 @@ class BinanceAPIManager:
             #---[1-4-2]: Continuous Case, Update Intervalized Depths
             else:
                 #[1-4-2-1]: Collect Base Data
-                depths_base = list(sd_depths['buffer'])+[depth_base,]
+                depths_base = list(sd_depths['buffer'])+[depth_base,] if sd_depths['buffer'] else (depth_base,)
 
                 #[1-4-2-2]: Process Base Data
                 sd_depths_depths = sd_depths['depths']
                 lastInterval     = sd_depths['lastInterval']
                 dMap_bids        = sd_depths['dMap_bids']
                 dMap_asks        = sd_depths['dMap_asks']
+                func_normalizePrice = self.__normalizeDepthPrice
                 for depth_base in depths_base:
                     #[1-4-2-2-1]: Unpack Base Data
                     (db_intervalTS, 
@@ -4373,7 +4388,7 @@ class BinanceAPIManager:
                     dMap_bids_plMax_recompute = False
                     dMap_asks_plMin_recompute = False
                     for pl_str, qt_str in db_bids:
-                        pl_str = self.__normalizeDepthPrice(pl_str)
+                        pl_str = func_normalizePrice(pl_str)
                         pl, qt = float(pl_str), float(qt_str)
                         if qt == 0.0:
                             if pl_str in dMap_bids:
@@ -4385,7 +4400,7 @@ class BinanceAPIManager:
                                 dMap_bids_plMax           = pl
                                 dMap_bids_plMax_recompute = False
                     for pl_str, qt_str in db_asks:
-                        pl_str = self.__normalizeDepthPrice(pl_str)
+                        pl_str = func_normalizePrice(pl_str)
                         pl, qt = float(pl_str), float(qt_str)
                         if qt == 0.0: 
                             if pl_str in dMap_asks:
@@ -4646,7 +4661,7 @@ class BinanceAPIManager:
             #---[1-5-2]: Continuous Case, Update Intervalized AggTrades
             else:
                 #[1-5-2-1]: Collect Base Data
-                aggTrades_base = list(sd_aggTrades['buffer'])+[at_base,]
+                aggTrades_base = list(sd_aggTrades['buffer'])+[at_base,] if sd_aggTrades['buffer'] else (at_base,)
 
                 #[1-5-2-2]: Process Base Data
                 sd_aggTrades_aggTrades = sd_aggTrades['aggTrades']
@@ -4793,7 +4808,7 @@ class BinanceAPIManager:
                     #[1-2-2-2]: Same Timestamp, But Already Closed -> Ignore
                     existing = sd_metrics['lastInterval']
                     if m_closed_prev and (existing is None or existing[METRICINDEX_OPENTIME] != sData_openTS
-                                          or all(value is not None for value in existing[2:5])):
+                                          or (existing[2] is not None and existing[3] is not None and existing[4] is not None)):
                         return (sData_symbol, 'metric', False)
 
                 #[1-2-3]: OpenTS_prev < OpenTS_new -> Check Closed & Next Expected Interval
@@ -4829,7 +4844,7 @@ class BinanceAPIManager:
                       sData_oiValue,
                       sData_lsRatio,
                       sData_closed,
-                      FORMATTEDDATATYPE_STREAMED if all(value is not None for value in (sData_oi, sData_oiValue, sData_lsRatio))
+                      FORMATTEDDATATYPE_STREAMED if sData_oi is not None and sData_oiValue is not None and sData_lsRatio is not None
                       else FORMATTEDDATATYPE_INCOMPLETE)
 
             #[1-5]: Data Formatting & Data Update
@@ -4840,7 +4855,7 @@ class BinanceAPIManager:
             #---[1-5-2]: Continuous Case, Update Metrics
             else:
                 #[1-5-2-1]: Collect Base Data
-                ms_base = list(sd_metrics['buffer'])+[m_base,]
+                ms_base = list(sd_metrics['buffer'])+[m_base,] if sd_metrics['buffer'] else (m_base,)
 
                 #[1-5-2-2]: Process Base Data
                 sd_metrics_metrics = sd_metrics['metrics']
@@ -4890,11 +4905,12 @@ class BinanceAPIManager:
 
                     #[1-5-2-2-4]: This Interval Save
                     if lastInterval is not None and lastInterval[METRICINDEX_OPENTIME] == m_openTS:
-                        m_oi, m_oiValue, m_lsRatio = tuple(previous if previous is not None else incoming
-                                                        for previous, incoming in zip(lastInterval[2:5], (m_oi, m_oiValue, m_lsRatio)))
+                        if lastInterval[2] is not None: m_oi      = lastInterval[2]
+                        if lastInterval[3] is not None: m_oiValue = lastInterval[3]
+                        if lastInterval[4] is not None: m_lsRatio = lastInterval[4]
                         m_closed = lastInterval[METRICINDEX_CLOSED] or m_closed
                     m_source = ((m_source if m_source in (FORMATTEDDATATYPE_FETCHED, FORMATTEDDATATYPE_STREAMED) else FORMATTEDDATATYPE_STREAMED)
-                                if all(value is not None for value in (m_oi, m_oiValue, m_lsRatio))
+                                if m_oi is not None and m_oiValue is not None and m_lsRatio is not None
                                 else FORMATTEDDATATYPE_INCOMPLETE)
                     lastInterval = [m_openTS,     #[0]: openTS
                                     m_closeTS,    #[1]: closeTS
@@ -4913,7 +4929,7 @@ class BinanceAPIManager:
 
                 if ignoreFetchWaitCheck:
                     bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = sData_openTS, mrktReg = None, nTicks = 0)
-                    if all(value is not None for value in lastInterval[2:5]):
+                    if lastInterval[2] is not None and lastInterval[3] is not None and lastInterval[4] is not None:
                         sd_metrics['pollingRetry'] = None
                     else:
                         retry = sd_metrics.get('pollingRetry')

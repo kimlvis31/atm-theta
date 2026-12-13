@@ -67,7 +67,10 @@ def _vision_bytes(target, minutes, variant):
                 continue
             for trade in range(trades_per_minute):
                 identifier = index * trades_per_minute + trade
-                lines.append(f'{identifier},100,0.5,{identifier*2},{identifier*2+1},'
+                first_id, last_id = identifier*2, identifier*2+1
+                if variant == 'invalid_ids' and index == 0 and trade == 1:
+                    first_id, last_id = 5, 4
+                lines.append(f'{identifier},100,0.5,{first_id},{last_id},'
                              f'{(T + index*60)*1000 + trade},{str(bool(trade % 2)).lower()}')
     else:
         lines = ['create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,'
@@ -76,6 +79,9 @@ def _vision_bytes(target, minutes, variant):
                 for index in range((minutes + 4) // 5)]
         if variant == 'incomplete':
             rows[0] = rows[0].replace(',10,', ',invalid,')
+        elif variant == 'all_null_dummy':
+            rows = [f'{_date(T + index*300)},{S},invalid,invalid,1.1,1.1,invalid,1.1'
+                    for index in range((minutes + 4) // 5)]
         if variant == 'duplicates':
             rows = list(reversed(rows)) + rows
         lines += rows
@@ -90,7 +96,7 @@ def _vision_prepare(target, variant):
             minutes = 15
         payload = _vision_bytes(target, minutes, variant)
         task = {'status': 'fetched', 'fetchTarget': ('synthetic.zip', [(T, T + minutes*60-1)]),
-                'data': payload, 'dummyFill': variant == 'dummy'}
+                'data': payload, 'dummyFill': variant in ('dummy', 'all_null_dummy')}
         api._BinanceAPIManager__binance_fetchRequests_dmCausePause = variant == 'pause'
         handler = _method(api, '__handleFetchTask_VISION_' + target)
         call = lambda: handler(S, 'dm', task, True, 7)
@@ -112,11 +118,17 @@ def _vision_prepare(target, variant):
             assert len(rows) == minutes
             assert [row[0] for row in rows] == list(range(T, T + minutes*60, 60))
             assert all(row[1] == row[0] + 59 and row[-2] is True for row in rows)
-            if variant == 'dummy':
+            if variant in ('dummy', 'all_null_dummy'):
                 expected = module.FORMATTEDDATATYPE_EMPTY if target == 'kline' else module.FORMATTEDDATATYPE_DUMMY
                 assert all(row[-1] == expected and row[2] is None for row in rows)
+                if variant == 'all_null_dummy':
+                    assert all(row[2:5] == (None, None, None) for row in rows)
             elif variant == 'incomplete':
                 assert all(row[-1] == module.FORMATTEDDATATYPE_INCOMPLETE and row[2:5] == (None, 1000., 1.2) for row in rows)
+            elif variant == 'invalid_ids':
+                assert rows[0][-1] == module.FORMATTEDDATATYPE_INCOMPLETE and rows[0][2:8] == (None,)*6
+                assert all(row[-1] == module.FORMATTEDDATATYPE_FETCHED for row in rows[1:])
+                assert all(row[2:8] == (0.5, 0.5, 2, 2, 50., 50.) for row in rows[1:])
             else:
                 if variant == 'gap':
                     assert rows[1][-1] == module.FORMATTEDDATATYPE_EMPTY and rows[1][2] is None
@@ -162,7 +174,7 @@ def _rest_prepare(target, variant):
             elif variant == 'missing':
                 task['data'].pop('lastUpdateId')
         elif target == 'aggTrade':
-            task['data'] = [_raw_trade(101 + index) for index in range(10000 if variant == 'bulk' else 3)]
+            task['data'] = [_raw_trade(101 + index) for index in range(10000 if variant in ('bulk', 'tail_invalid') else 3)]
             if variant == 'empty':
                 task['data'] = []
             elif variant == 'missing':
@@ -179,6 +191,8 @@ def _rest_prepare(target, variant):
                 task['data'][0]['l'] = 203.0
             elif variant == 'bool_ids':
                 task['data'][0]['f'] = True
+            elif variant == 'tail_invalid':
+                task['data'][-1]['f'] = -1
         else:
             oi = [{'timestamp': T*1000, 'sumOpenInterest': '10', 'sumOpenInterestValue': '1000'}]
             ls = [{'timestamp': T*1000, 'longShortRatio': '1.2'}]
@@ -210,7 +224,7 @@ def _rest_prepare(target, variant):
                         return '스냅샷보다 오래된 이전 분 폐기, 현재 분 버퍼 1건, 이전 분 출력 없음'
                 return f'depth: 상태={task["status"]}, 보존 버퍼={len(state["buffer"])}'
             if target == 'aggTrade':
-                if variant in ('missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids'):
+                if variant in ('missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids', 'tail_invalid'):
                     assert task['status'] == 'pending' and not state['buffer']
                     assert task['data'] == [] and task['retryAttempts'] == 1 and task['retryAfter'] > time.time()
                     return '잘못된 필드·ID 범위 합산 거부, backoff 후 재조회'
@@ -253,7 +267,10 @@ def _rest_prepare(target, variant):
 
 
 def _stream_prepare(target, variant):
+    cold_sequence = 0
+
     def prepare():
+        nonlocal cold_sequence
         api = exchange()
         state = _state(api, target)
         if target == 'metric':
@@ -292,10 +309,20 @@ def _stream_prepare(target, variant):
             state['waitingFetch'] = True
         elif variant == 'price_text':
             data['b'], data['a'] = [['99.00', '2']], [['101.00', '3']]
-        elif variant == 'bulk':
+        elif variant in ('bulk', 'bulk_cold'):
             state.update(dMap_bids={'99': 1.}, dMap_asks={'101': 1.})
             data['b'] = [[f'{99-index/100:.2f}', '2'] for index in range(1000)]
             data['a'] = [[f'{101+index/100:.2f}', '3'] for index in range(1000)]
+            if variant == 'bulk_cold':
+                cold_sequence += 1
+                offset = cold_sequence/1000000
+                api._BinanceAPIManager__binance_TWM_StreamingData[S]['pricePrecision'] = 8
+                data['b'] = [[f'{99-index/100+offset:.8f}', '2'] for index in range(1000)]
+                data['a'] = [[f'{101+index/100+offset:.8f}', '3'] for index in range(1000)]
+                state.update(dMap_bids={data['b'][0][0].rstrip('0').rstrip('.'): 1.},
+                             dMap_asks={data['a'][0][0].rstrip('0').rstrip('.'): 1.},
+                             dMap_bids_plMax=99+offset, dMap_asks_plMin=101+offset)
+                cold_misses = _method(api, '__normalizeDepthPrice').cache_info().misses
         handler = _method(api, method)
         call = lambda: handler(data)
 
@@ -326,11 +353,15 @@ def _stream_prepare(target, variant):
                 assert state['dMap_asks'] == {'101': 3.}
                 assert sum(row[2:8]) == 198. and sum(row[8:14]) == 303.
                 return '동일 가격 문자열 통합, 매수 합 198·매도 합 303'
-            elif variant != 'bulk':
+            elif variant not in ('bulk', 'bulk_cold'):
                 assert sum(row[2:8]) == 198. and sum(row[8:14]) == 303.
             else:
                 assert len(state['dMap_bids']) == 1000 and len(state['dMap_asks']) == 1000
                 assert sum(row[2:8]) > 0 and sum(row[8:14]) > 0
+                if variant == 'bulk_cold':
+                    cache_info = _method(api, '__normalizeDepthPrice').cache_info()
+                    assert cache_info.misses-cold_misses == 2000
+                    assert cache_info.maxsize == 8192 and cache_info.currsize <= 8192
             if variant == 'gapfill':
                 assert state[target+'s'][T-60][source_index] == module.FORMATTEDDATATYPE_DUMMY
                 if target != 'metric':
@@ -389,6 +420,21 @@ def _recovery_prepare(variant):
         api = exchange()
 
         def call():
+            if variant == 'metric_bucket_cache':
+                oi = [{'timestamp': T*1000, 'sumOpenInterest': '10', 'sumOpenInterestValue': '1000'},
+                      {'timestamp': (T+300)*1000, 'sumOpenInterest': '20', 'sumOpenInterestValue': None}]
+                ls = [{'timestamp': T*1000, 'longShortRatio': '1.2'},
+                      {'timestamp': (T+300)*1000, 'longShortRatio': '2.4'}]
+                original_oi, original_ls = [row.copy() for row in oi], [row.copy() for row in ls]
+                task = {'status': 'fetched', 'fetchTarget': None, 'data': ((T,T+599), (T,T+599), oi, ls)}
+                api._BinanceAPIManager__binance_fetchRequests_dmCausePause = True
+                _method(api, '__handleFetchTask_REST_metric')(S, 'dm', task, True, 7)
+                rows = task['data']
+                assert task['status'] == 'formatted' and len(rows) == 10
+                assert all(row[2:5] == (10.,1000.,1.2) and row[-1] == module.FORMATTEDDATATYPE_FETCHED for row in rows[:5])
+                assert all(row[2:5] == (20.,None,2.4) and row[-1] == module.FORMATTEDDATATYPE_INCOMPLETE for row in rows[5:])
+                assert oi == original_oi and ls == original_ls
+                return '5분 버킷 내 값 재사용·다음 버킷 독립 필드·원본 응답 보존'
             if variant.startswith('metric'):
                 state = _state(api, 'metric')
                 process = _method(api, '__processInternalStreamMessages_Metric')
@@ -466,7 +512,7 @@ def _recovery_prepare(variant):
 
 
 def run(bench):
-    for variant in ('metric_recovery', 'metric_retry_limit', 'metric_boundary', 'depth_initial', 'depth_restart', 'depth_delete'):
+    for variant in ('metric_recovery', 'metric_retry_limit', 'metric_boundary', 'metric_bucket_cache', 'depth_initial', 'depth_restart', 'depth_delete'):
         # These scenarios exercise multiple methods. Keep them out of single-call timings.
         call, check, cleanup = _recovery_prepare(variant)()
         try:
@@ -479,14 +525,16 @@ def run(bench):
                     ('badzip', '손상 ZIP 경계')]
         variants += [('incomplete', '지표 숫자 필드 불완전')] if target == 'metric' else [('gap', '가운데 1분 누락')]
         if target == 'metric':
-            variants += [('duplicates', '역순·동일 지표 중복 ZIP')]
+            variants += [('duplicates', '역순·동일 지표 중복 ZIP'), ('all_null_dummy', '실제 NULL 지표 행·dummyFill source 보존')]
+        elif target == 'aggTrade':
+            variants += [('invalid_ids', '일부 역전 ID 분은 불완전·나머지 분 집계 보존')]
         for variant, label in variants:
             options = {'raises': zipfile.BadZipFile} if variant == 'badzip' else {}
             bench('BinanceAPIManager.__handleFetchTask_VISION_' + target, label,
                   _vision_prepare(target, variant), repeats=11, **options)
     rest = {'kline': ('normal', 'gap', 'pause', 'buffer'),
             'depth': ('normal', 'empty', 'skip', 'discontinuity', 'missing', 'cross_minute'),
-            'aggTrade': ('normal', 'bulk', 'empty', 'buffer', 'missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids'),
+            'aggTrade': ('normal', 'bulk', 'empty', 'buffer', 'missing', 'reversed_ids', 'negative_ids', 'string_ids', 'float_ids', 'bool_ids', 'tail_invalid'),
             'metric': ('normal', 'gap', 'oi_missing', 'oi_value_missing', 'oi_invalid', 'complementary', 'empty', 'pause', 'buffer')}
     labels = {'normal': '정상 fetched 입력', 'gap': '누락 구간', 'pause': 'DM pause 중단점',
               'buffer': '기존 버퍼 순서 보존', 'empty': '빈 입력·버퍼', 'skip': '첫 depth UID 건너뜀',
@@ -494,6 +542,7 @@ def run(bench):
               'cross_minute': '분 경계를 넘은 호가 스냅샷, 이전 UID 98·스냅샷 100',
               'reversed_ids': '첫 체결 ID 204, 마지막 202', 'oi_missing': '미결제약정 누락·롱숏 비율 정상',
               'negative_ids': '음수 체결 ID', 'string_ids': '문자열 집계 ID', 'float_ids': '실수 체결 ID', 'bool_ids': '불리언 체결 ID',
+              'tail_invalid': '10000번째 불량 ID·앞선 정상 거래 부분 삽입 금지',
               'oi_value_missing': '미결제약정 가치만 누락', 'oi_invalid': '미결제약정 NaN', 'complementary': '지표 중복행의 정상 필드 병합'}
     for target, variants in rest.items():
         for variant in variants:
@@ -514,6 +563,8 @@ def run(bench):
                   _stream_prepare(target, 'price_text'), repeats=11)
             bench('BinanceAPIManager.' + method, '매수·매도 각 1000개 호가',
                   _stream_prepare(target, 'bulk'), repeats=11)
+            bench('BinanceAPIManager.' + method, '매회 다른 가격·캐시 미적중 각 1000개 호가',
+                  _stream_prepare(target, 'bulk_cold'), repeats=11)
     for variant, label in [('initial', '지표 최초 polling'), ('waiting', '기존 수집 대기'),
                            ('throttle', '실제 1초 점검 제한'), ('standby', '경과한 5분 polling 대기'),
                            ('rollover', '지난 실제 시각 상태의 분 전환')]:
