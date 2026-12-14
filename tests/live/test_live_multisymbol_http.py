@@ -4,12 +4,14 @@ Run through tests/run_tests.py test_live_multisymbol_http. Network access is
 disabled unless ATM_MULTI_HTTP=ont or pair. Probes are independent of collectors.
 """
 import json
+import io
 import math
 import os
 import time
 import unittest
+import zipfile
 from datetime import datetime, timezone
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 START = 1797173700  # 2026-12-13 23:55 KST / 14:55 UTC.
@@ -111,6 +113,173 @@ class MetricHTTPCheckpoint(unittest.TestCase):
             endTime=(START + 299) * 1000, limit=500)
 
 
+class MetricRetryAfterAndEvidence(MetricHTTPCheckpoint):
+    def test_retry_after_survives_short_and_minute_windows(self):
+        now = [START+58.0]
+        self.api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+            'REQUEST_WEIGHT': [dict(interval_sec=60, tracker_intervalN=START//60, tracker_usedLimit=10)],
+            'ORDERS': [dict(interval_sec=10, tracker_intervalN=int(now[0]//10), tracker_usedLimit=10)]}
+        error = RuntimeError('controlled 503')
+        error.status_code = 503
+        error.response = Mock(headers={'Retry-After': '120'})
+        self.client.futures_open_interest_hist.side_effect = error
+        with patch('live.core.exchange.binance_api.time.time', side_effect=lambda: now[0]):
+            self.invoke()
+            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+178)
+            for timestamp in (START+60, START+120, START+177):
+                now[0] = timestamp
+                self.api._BinanceAPIManager__updateAPIRateLimiter()
+                self.invoke()
+                self.assertTrue(self.api._BinanceAPIManager__binance_fetchBlock)
+                self.assertEqual(self.client.futures_open_interest_hist.call_count, 1)
+            now[0] = START+180
+            self.api._BinanceAPIManager__updateAPIRateLimiter()
+            self.assertFalse(self.api._BinanceAPIManager__binance_fetchBlock)
+            self.invoke()
+            self.assertEqual(self.client.futures_open_interest_hist.call_count, 2)
+
+    def test_http_date_and_shorter_deadlines_never_shorten_hold(self):
+        apply = self.api._BinanceAPIManager__applyMetricRetryAfter
+        from email.utils import format_datetime
+        with patch('live.core.exchange.binance_api.time.time', return_value=START):
+            apply({'Retry-After': format_datetime(datetime.fromtimestamp(START+120, timezone.utc), usegmt=True)}, 429)
+            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+120)
+            for value in ('2', '0', '-1', 'nan', 'inf', 'invalid', None):
+                apply({'Retry-After': value}, 503)
+                self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+120)
+            apply({'Retry-After': '240'}, 418)
+            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+240)
+            apply({'Retry-After': '9999'}, 400)
+            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+240)
+
+    def test_invalid_retry_after_preserves_original_reset(self):
+        self.api._BinanceAPIManager__binance_fetchBlock = True
+        self.api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+            'REQUEST_WEIGHT': [dict(interval_sec=60, tracker_intervalN=START//60, tracker_usedLimit=5)]}
+        with patch('live.core.exchange.binance_api.time.time', return_value=START+60):
+            self.api._BinanceAPIManager__applyMetricRetryAfter({'Retry-After': 'invalid'}, 503)
+            self.api._BinanceAPIManager__updateAPIRateLimiter()
+        self.assertFalse(self.api._BinanceAPIManager__binance_fetchBlock)
+
+    def test_all_50_symbols_and_first_last_receipts_are_retained(self):
+        record = self.api._BinanceAPIManager__recordMetricRESTEvidence
+        with patch('live.core.exchange.binance_api.time.time', return_value=START):
+            for index in range(50):
+                symbol = f'SYMBOL{index:02d}'
+                record(symbol, 'poll', START, 'partial', 'OI_fields=11 LS_field=0', oiReceivedAt=START+1)
+                record(symbol, 'poll', START, 'complete', 'OI_fields=11 LS_field=1', oiReceivedAt=START+2, lsReceivedAt=START+3)
+                record(symbol, 'poll', START, 'retry_scheduled', 'poll_attempt=1 next_delay=5')
+        self.logger.assert_not_called()
+        self.api._BinanceAPIManager__flushMetricRESTEvidence(START+30)
+        self.logger.assert_called_once()
+        message = self.logger.call_args.kwargs['message']
+        for index in range(50):
+            self.assertIn(f'SYMBOL{index:02d}/poll/{START}', message)
+        self.assertIn(f'OI_received={START+1}..{START+2}', message)
+        self.assertIn('last_data=[OI_fields=11 LS_field=1]', message)
+        self.assertIn("'partial': 1", message)
+        self.api._BinanceAPIManager__flushMetricRESTEvidence(START+60)
+        self.logger.assert_called_once()
+        for index in range(300):
+            record(f'EXTRA{index}', 'poll', START, 'empty', 'OI_fields=00 LS_field=0')
+        evidence = self.api._BinanceAPIManager__metricRESTEvidence
+        self.assertEqual(len(evidence['entries']), 256)
+        self.assertLessEqual(len(evidence['dirty']), 256)
+        self.assertGreater(evidence['evicted'], 0)
+
+    def test_real_rest_responses_distinguish_empty_partial_and_complete(self):
+        self.api._BinanceAPIManager__processInternalStreamMessages_Metric = Mock(return_value=('ONTUSDT', 'metric', False))
+        cases = (([], [], 'empty'),
+                 ([{'timestamp': START*1000, 'sumOpenInterest': '1'}], [], 'partial'),
+                 ([{'timestamp': START*1000, 'sumOpenInterest': '1', 'sumOpenInterestValue': '2'}],
+                  [{'timestamp': START*1000, 'longShortRatio': '3'}], 'complete'))
+        with patch('live.core.exchange.binance_api.time.time', return_value=START+10):
+            for oi, ls, expected in cases:
+                self.task = {'status': 'pending', 'fetchTarget': (START+60, START+119)}
+                self.client.futures_open_interest_hist.return_value = oi
+                self.client.futures_global_longshort_ratio.return_value = ls
+                self.invoke()
+                entry = self.api._BinanceAPIManager__metricRESTEvidence['entries'][('ONTUSDT', 'poll', START)]
+                self.assertIn(expected, entry['results'])
+                self.assertEqual(entry['data']['OI_rows'], len(oi))
+                self.assertEqual(entry['data']['LS_rows'], len(ls))
+                self.assertEqual(self.task['status'], 'complete')
+
+    def test_rest_historical_extras_need_both_endpoints_and_all_fields(self):
+        self.api._BinanceAPIManager__processInternalStreamMessages_Metric = Mock(return_value=('ONTUSDT', 'metric', False))
+        timestamp = (START-300)*1000
+        extra_oi = {'timestamp': timestamp, 'sumOpenInterest': '4', 'sumOpenInterestValue': '5'}
+        extra_ls = {'timestamp': timestamp, 'longShortRatio': '6'}
+        cases = (([extra_oi], [], False), ([], [extra_ls], False),
+                 ([{'timestamp': timestamp, 'sumOpenInterest': '4'}], [extra_ls], False),
+                 ([extra_oi], [{'timestamp': timestamp}], False),
+                 ([extra_oi], [extra_ls], True))
+        with patch('live.core.exchange.binance_api.time.time', return_value=START+10):
+            for oi, ls, summarized in cases:
+                with self.subTest(oi=oi, ls=ls):
+                    self.logger.reset_mock()
+                    self.task = {'status': 'pending', 'fetchTarget': (START+60, START+119)}
+                    self.client.futures_open_interest_hist.return_value = [
+                        {'timestamp': START*1000, 'sumOpenInterest': '1', 'sumOpenInterestValue': '2'}, *oi]
+                    self.client.futures_global_longshort_ratio.return_value = [
+                        {'timestamp': START*1000, 'longShortRatio': '3'}, *ls]
+                    self.invoke()
+                    self.logger.assert_called_once()
+                    log = self.logger.call_args.kwargs
+                    self.assertEqual(log['logType'], 'Diagnostic' if summarized else 'Warning')
+                    self.assertIn('Historical Metric Extras' if summarized else 'Unexpected Metric Detected', log['message'])
+                    self.assertEqual(self.task['data'][0][2:5], (1., 2., 3.))
+                    self.assertEqual(self.task['status'], 'complete')
+
+    def test_vision_extras_summarize_before_after_but_preserve_invalid_warning(self):
+        rows = []
+        for timestamp, value in ((START-300, '1'), (START, '2'), (START+300, '3'), (START+600, 'invalid'), (START+3000, '4')):
+            date = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+            rows.append(f'{date},ONTUSDT,{value},10,0,0,1,0')
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as zipped:
+            zipped.writestr('metrics.csv', '\n'.join(rows))
+        task = {'status': 'fetched', 'dummyFill': False,
+                'fetchTarget': (None, [(START, START+59)]), 'data': archive.getvalue()}
+        self.api._BinanceAPIManager__handleFetchTask_VISION_DBVF = Mock(return_value=True)
+        dispatch = Mock(return_value=False)
+        self.api._BinanceAPIManager__dispatchHistoryData = dispatch
+        with patch('live.core.exchange.binance_api.time.time', return_value=START+2000):
+            self.api._BinanceAPIManager__handleFetchTask_VISION_metric('ONTUSDT', 'dm', task, True, 7)
+        updates = [call.kwargs['message'] for call in self.logger.call_args_list if call.kwargs['logType'] == 'Diagnostic']
+        warnings = [call.kwargs['message'] for call in self.logger.call_args_list if call.kwargs['logType'] == 'Warning']
+        self.assertEqual(len(updates), 1)
+        self.assertIn('Count: 2 (before=1, between=0, after=1)', updates[0])
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any(str(START+600) in message for message in warnings))
+        self.assertTrue(any(str(START+3000) in message for message in warnings))
+        self.assertEqual(task['data'][0][0][2:5], (2., 10., 1.))
+        dispatch.assert_called_once()
+
+    def test_requested_bucket_and_misaligned_timestamp_are_not_summarized(self):
+        with patch('live.core.exchange.binance_api.time.time', return_value=START+1000):
+            result = self.api._BinanceAPIManager__summarizeHistoricalMetricExtras(
+                'ONTUSDT', 'dm', {START, START+1, START+300}, [(START+60, START+119)])
+        self.assertEqual(result, {START+300})
+
+    def test_diagnostics_reach_stdout_with_update_output_disabled(self):
+        from live.core.exchange.binance_api import BinanceAPIManager
+        self.api.config_BinanceAPI = {'print_Update': False, 'print_Warning': True, 'print_Error': True}
+        self.api._BinanceAPIManager__logger = BinanceAPIManager._BinanceAPIManager__logger.__get__(self.api)
+        with patch('live.core.exchange.binance_api.time.time', return_value=START), patch('builtins.print') as printed:
+            self.api._BinanceAPIManager__recordMetricRESTEvidence('ONTUSDT', 'poll', START, 'empty', 'OI_fields=00 LS_field=0')
+            self.api._BinanceAPIManager__flushMetricRESTEvidence(START+30)
+            self.api._BinanceAPIManager__summarizeHistoricalMetricExtras('ONTUSDT', 'dm', {START-300}, [(START, START+59)])
+            self.api._BinanceAPIManager__logger('hidden-update-marker', 'Update', 'light_yellow')
+        self.assertEqual(printed.call_count, 2)
+        output = '\n'.join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn('[BINANCEAPI-', output)
+        self.assertIn('Metric REST Evidence Summary', output)
+        self.assertIn('ONTUSDT/poll', output)
+        self.assertIn('Historical Metric Extras Outside Requested Ranges Were Disposed.', output)
+        self.assertNotIn('hidden-update-marker', output)
+
+
 class OfflineRetryWindow(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_MULTI_HTTP') == 'retry_window',
                          'Explicit offline minute-boundary diagnostic required')
@@ -156,7 +325,8 @@ class OfflineRetryWindow(unittest.TestCase):
                               limitation='Synthetic response, real limiter and handler; not a live request trace.')),
               flush=True)
         self.assertGreaterEqual(int(time.time() // 60), window+1)
-        self.assertIn(attempts, (1, 2))
+        self.assertTrue(blocked)
+        self.assertEqual(attempts, 1)
         client.futures_global_longshort_ratio.assert_not_called()
 
 

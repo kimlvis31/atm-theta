@@ -23,6 +23,7 @@ import calendar
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from datetime import datetime, timezone, tzinfo, timedelta
+from email.utils import parsedate_to_datetime
 from collections import deque
 from functools import lru_cache
 from concurrent.futures import ThreadPoolExecutor
@@ -224,6 +225,7 @@ class BinanceAPIManager:
         
         #---Fetch Control
         self.__binance_fetchBlock                            = False
+        self.__binance_fetchRetryAfter                       = 0
         self.__binance_firstOpenTSSearchRequests             = dict()
         self.__binance_firstOpenTSSearchQueue                = dict()
         self.__binance_firstOpenTSSearchQueue_lastUpdated_ns = 0
@@ -294,6 +296,7 @@ class BinanceAPIManager:
 
             #Check network and server connection every certain interval
             if _CONNECTIONSCHECKINTERVAL_NS <= t_current_ns-self.__connection_lastConnectionsCheck_ns:
+                self.__flushMetricRESTEvidence(time.time())
                 self.__checkConnections()
                 self.__connection_lastConnectionsCheck_ns = t_current_ns
 
@@ -483,7 +486,7 @@ class BinanceAPIManager:
                 if not (rateLimit['tracker_intervalN'] < t_current_intervalN): continue
                 if (rateLimit['tracker_intervalN'] != -1):
                     rateLimit['tracker_usedLimit'] = 0
-                    self.__binance_fetchBlock = False
+                    self.__binance_fetchBlock = time.time() < getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0)
                 rateLimit['tracker_intervalN'] = t_current_intervalN
     
     def __getMarketExchangeInfo(self):
@@ -2379,6 +2382,108 @@ class BinanceAPIManager:
         except (TypeError, ValueError, OverflowError):
             return None
 
+    def __recordMetricRESTEvidence(self, symbol, cause, bucket, result, details,
+                                  oiReceivedAt = None, lsReceivedAt = None):
+        if cause not in ('poll', 'stream'):
+            return
+        # Recording and flushing are serialized by the manager's main process loop.
+        evidence = getattr(self, '_BinanceAPIManager__metricRESTEvidence', None)
+        if evidence is None:
+            evidence = {'entries': {}, 'dirty': set(), 'lastFlush': time.time(), 'evicted': 0}
+            self.__metricRESTEvidence = evidence
+        key = (symbol, cause, bucket)
+        entries = evidence['entries']
+        if key not in entries:
+            if len(entries) >= 256:
+                oldest = next(iter(entries))
+                entries.pop(oldest)
+                evidence['dirty'].discard(oldest)
+                evidence['evicted'] += 1
+            entries[key] = {'count': 0, 'results': {}, 'data': '', 'retry': '',
+                            'oiFirst': None, 'oiLast': None, 'lsFirst': None, 'lsLast': None}
+        entry = entries[key]
+        entry['count'] += 1
+        entry['results'][result] = entry['results'].get(result, 0)+1
+        entry['data' if result in ('complete', 'partial', 'empty', 'request_error') else 'retry'] = details
+        for prefix, receivedAt in (('oi', oiReceivedAt), ('ls', lsReceivedAt)):
+            if receivedAt is not None:
+                first, last = prefix+'First', prefix+'Last'
+                entry[first] = receivedAt if entry[first] is None else min(entry[first], receivedAt)
+                entry[last] = receivedAt if entry[last] is None else max(entry[last], receivedAt)
+        evidence['dirty'].add(key)
+
+    def __flushMetricRESTEvidence(self, t_current):
+        evidence = getattr(self, '_BinanceAPIManager__metricRESTEvidence', None)
+        if evidence is None or t_current-evidence['lastFlush'] < 30:
+            return
+        evidence['lastFlush'] = t_current
+        dirty = evidence['dirty']
+        if not dirty:
+            return
+        lines = []
+        for symbol, cause, bucket in sorted(dirty):
+            entry = evidence['entries'][(symbol, cause, bucket)]
+            details = entry['data']
+            if isinstance(details, dict):
+                details = ' '.join(f'{field}={value}' for field, value in details.items())
+            lines.append(f" * {symbol}/{cause}/{bucket}: results={entry['results']} events={entry['count']} "
+                         f"OI_received={entry['oiFirst']}..{entry['oiLast']} LS_received={entry['lsFirst']}..{entry['lsLast']} "
+                         f"last_data=[{details}] last_retry=[{entry['retry']}]")
+            entry['count'] = 0
+            entry['results'].clear()
+        message = (f"Metric REST Evidence Summary (30s; changed keys={len(dirty)}; capacity=256; evicted={evidence['evicted']}; receipt times=Unix seconds)\n"
+                   + '\n'.join(lines))
+        dirty.clear()
+        evidence['evicted'] = 0
+        self.__logger(message = message, logType = 'Diagnostic', color = 'light_yellow')
+
+    def __applyMetricRetryAfter(self, responseHeaders, statusCode):
+        if statusCode not in (418, 429, 503):
+            return
+        retryAfter = responseHeaders.get('Retry-After')
+        if retryAfter is None:
+            return
+        now = time.time()
+        try:
+            delay = float(retryAfter)
+            if not 0 <= delay < _METRIC_VALUE_LIMIT:
+                return
+            deadline = now+delay
+            if not deadline < _METRIC_VALUE_LIMIT:
+                return
+        except (TypeError, ValueError, OverflowError):
+            try:
+                retryDate = parsedate_to_datetime(retryAfter)
+                if retryDate.tzinfo is None:
+                    retryDate = retryDate.replace(tzinfo = timezone.utc)
+                deadline = retryDate.timestamp()
+            except (TypeError, ValueError, OverflowError, AttributeError):
+                return
+        self.__binance_fetchRetryAfter = max(getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0), now, deadline)
+
+    def __summarizeHistoricalMetricExtras(self, symbol, cause, timestamps, requestedRanges):
+        func_gnitt = auxiliaries.getNextIntervalTickTimestamp
+        ranges = [(func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = beg, mrktReg = None, nTicks = 0), end)
+                  for beg, end in requestedRanges]
+        if not ranges:
+            return set()
+        range_beg = min(beg for beg, end in ranges)
+        range_end = max(end for beg, end in ranges)
+        now = time.time()
+        extras = {timestamp for timestamp in timestamps
+                  if type(timestamp) is int and 0 <= timestamp <= now
+                  and timestamp % KLINTERVAL_METRICS_S == 0
+                  and not any(beg <= timestamp <= end for beg, end in ranges)}
+        if extras:
+            before = sum(timestamp < range_beg for timestamp in extras)
+            after = sum(timestamp > range_end for timestamp in extras)
+            self.__logger(message = (f"Historical Metric Extras Outside Requested Ranges Were Disposed.\n"
+                                     f" * Symbol: {symbol}\n * Cause: {cause}\n"
+                                     f" * Count: {len(extras)} (before={before}, between={len(extras)-before-after}, after={after})\n"
+                                     f" * Timestamp Range: {min(extras)}..{max(extras)}"),
+                          logType = 'Diagnostic', color = 'light_yellow')
+        return extras
+
     def __handleFetchTask_REST_depth(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Instances
         task_status = fetchTask['status']
@@ -2673,6 +2778,7 @@ class BinanceAPIManager:
     def __handleFetchTask_REST_metric(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Instances
         func_gnitt = auxiliaries.getNextIntervalTickTimestamp
+        recordEvidence = cause in ('poll', 'stream')
 
         #[2]: pending -> Fetch Metric Data From REST
         if fetchTask['status'] == 'pending':
@@ -2697,6 +2803,13 @@ class BinanceAPIManager:
                 return
 
             #[2-4]: Fetch Attempt & Save Data
+            if recordEvidence:
+                attemptedAt = time.time()
+                previousAttemptAt = fetchTask.get('metricAttemptAt')
+                fetchTask['metricAttemptAt'] = attemptedAt
+                fetchTask['metricAttempts'] = fetchTask.get('metricAttempts', 0)+1
+                fetchTask['metricAttemptDelay'] = None if previousAttemptAt is None else round(attemptedAt-previousAttemptAt, 3)
+                fetchTask['metricOICached'] = fetchTask.get('metricOI') is not None
             try:
                 oi_fetched = fetchTask.get('metricOI')
                 if oi_fetched is None:
@@ -2706,11 +2819,15 @@ class BinanceAPIManager:
                                                                                           endTime   = ftr_eff[1]*1000,
                                                                                           limit     = 500)
                     fetchTask['metricOI'] = oi_fetched
+                    if recordEvidence:
+                        fetchTask['metricOIReceivedAt'] = time.time()
                 ls_fetched = self.__binance_client_default.futures_global_longshort_ratio(symbol    = symbol,
                                                                                           period    = KLINTERVAL_METRICS_CLIENT,
                                                                                           startTime = ftr_eff[0]*1000,
                                                                                           endTime   = ftr_eff[1]*1000,
                                                                                           limit     = 500)
+                if recordEvidence:
+                    fetchTask['metricLSReceivedAt'] = time.time()
                 fetchTask['data'] = (ftr_processed, ftr_eff, oi_fetched, ls_fetched)
                 fetchTask.pop('metricOI', None)
             except Exception as e:
@@ -2722,6 +2839,19 @@ class BinanceAPIManager:
                 statusCode = getattr(e, 'status_code', None)
                 if statusCode is None and errorResponse is not None:
                     statusCode = getattr(errorResponse, 'status_code', None)
+                self.__applyMetricRetryAfter(responseHeaders, statusCode)
+                if recordEvidence:
+                    oiRows = fetchTask.get('metricOI') or []
+                    oiBucketReceived = any(type(row.get('timestamp')) is int and row['timestamp']//1000 == ftr_eff[0]
+                                           and (self.__metricValue(row.get('sumOpenInterest')) is not None
+                                                or self.__metricValue(row.get('sumOpenInterestValue')) is not None) for row in oiRows)
+                    self.__recordMetricRESTEvidence(symbol, cause, ftr_eff[0], 'request_error',
+                                                    {'endpoint': failedEndpoint, 'status': statusCode, 'range': ftr_eff,
+                                                     'request_attempt': fetchTask['metricAttempts'], 'actual_delay': fetchTask['metricAttemptDelay'],
+                                                     'retry_deadline': getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0),
+                                                     'OI_rows': len(oiRows), 'OI_cached': fetchTask.get('metricOICached', False), 'LS_received': False,
+                                                     'OI_response_at': fetchTask.get('metricOIReceivedAt')},
+                                                    oiReceivedAt = fetchTask.get('metricOIReceivedAt') if oiBucketReceived else None)
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch Metric Data.\n"
                                          f" * Symbol:         {symbol}\n"
                                          f" * Cause:          {cause}\n"
@@ -2730,6 +2860,7 @@ class BinanceAPIManager:
                                          f" * End Time Ms:    {ftr_eff[1]*1000}\n"
                                          f" * HTTP Status:    {statusCode}\n"
                                          f" * Retry-After:    {responseHeaders.get('Retry-After')}\n"
+                                         f" * Retry Deadline: {getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0)}\n"
                                          f" * Used Weight 1m: {responseHeaders.get('X-MBX-USED-WEIGHT-1M')}\n"
                                          f" * Server Date:    {responseHeaders.get('Date')}\n"
                                          f" * Error:          {e}\n"
@@ -2778,16 +2909,34 @@ class BinanceAPIManager:
             metrics_formatted = []
             isNotPoll = (cause != 'poll')
             emt_5m_previous = None
+            emt_5m_next = None
             for emt in emts_expected:
-                emt_5m = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = emt, mrktReg = None, nTicks = 0)
-                emts_5m_filled.add(emt_5m)
+                if emt_5m_previous is None or not emt_5m_previous <= emt < emt_5m_next:
+                    emt_5m = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = emt, mrktReg = None, nTicks = 0)
+                else:
+                    emt_5m = emt_5m_previous
                 #[3-4-1]: Preserve Each Independently Available Metric Field
                 if emt_5m != emt_5m_previous:
+                    emts_5m_filled.add(emt_5m)
+                    emt_5m_next = emt_5m+KLINTERVAL_METRICS_S
                     oi_5m_raw = oi_5m_dict.get(emt_5m) or {}
                     ls_5m_raw = ls_5m_dict.get(emt_5m) or {}
                     values = (oi_5m_raw.get('sumOpenInterest'), oi_5m_raw.get('sumOpenInterestValue'), ls_5m_raw.get('longShortRatio'))
                     complete = values[0] is not None and values[1] is not None and values[2] is not None
                     source = FORMATTEDDATATYPE_FETCHED if complete else FORMATTEDDATATYPE_INCOMPLETE
+                    if recordEvidence:
+                        pollingRetry = getattr(self, '_BinanceAPIManager__binance_TWM_StreamingData', {}).get(symbol, {}).get('metrics', {}).get('pollingRetry')
+                        pollAttempt = pollingRetry[1]+1 if pollingRetry is not None and pollingRetry[0] == emt_5m else 1
+                        result = 'complete' if complete else 'partial' if any(value is not None for value in values) else 'empty'
+                        self.__recordMetricRESTEvidence(symbol, cause, emt_5m, result,
+                                                        {'OI_fields': (values[0] is not None, values[1] is not None), 'LS_field': values[2] is not None,
+                                                         'OI_row': emt_5m in oi_5m_dict, 'LS_row': emt_5m in ls_5m_dict,
+                                                         'OI_rows': len(oi_fetched), 'LS_rows': len(ls_fetched), 'OI_cached': fetchTask.get('metricOICached', False),
+                                                         'OI_response_at': fetchTask.get('metricOIReceivedAt'), 'LS_response_at': fetchTask.get('metricLSReceivedAt'),
+                                                         'request_attempt': fetchTask.get('metricAttempts', 1), 'poll_attempt': pollAttempt,
+                                                         'actual_delay': fetchTask.get('metricAttemptDelay')},
+                                                        oiReceivedAt = fetchTask.get('metricOIReceivedAt') if values[0] is not None or values[1] is not None else None,
+                                                        lsReceivedAt = fetchTask.get('metricLSReceivedAt') if values[2] is not None else None)
                     emt_5m_previous = emt_5m
                 if not complete:
                     if cause in ('stream', 'dm'):
@@ -2811,6 +2960,13 @@ class BinanceAPIManager:
 
             #[3-5]: Unexpected Metrics
             tss_ue = (set(oi_5m_dict) | set(ls_5m_dict))-emts_5m_filled
+            if tss_ue:
+                normalExtras = {timestamp for timestamp in tss_ue
+                                if timestamp in oi_5m_dict and timestamp in ls_5m_dict
+                                and oi_5m_dict[timestamp].get('sumOpenInterest') is not None
+                                and oi_5m_dict[timestamp].get('sumOpenInterestValue') is not None
+                                and ls_5m_dict[timestamp].get('longShortRatio') is not None}
+                tss_ue -= self.__summarizeHistoricalMetricExtras(symbol, cause, normalExtras, (fetchedRange_5m,))
             for ts_ue in tss_ue:
                 oi_ue = oi_5m_dict.get(ts_ue, None)
                 ls_ue = ls_5m_dict.get(ts_ue, None)
@@ -2827,6 +2983,9 @@ class BinanceAPIManager:
             #[3-6]: Formatted Data Save
             fetchTask['data']   = metrics_formatted
             fetchTask['status'] = 'formatted'
+            if recordEvidence:
+                for key in ('metricAttempts', 'metricAttemptAt', 'metricAttemptDelay', 'metricOIReceivedAt', 'metricLSReceivedAt', 'metricOICached'):
+                    fetchTask.pop(key, None)
 
         #[4]: formatted -> Dispatch Data
         if fetchTask['status'] == 'formatted':
@@ -3437,6 +3596,9 @@ class BinanceAPIManager:
 
             #[2-4]: Unexpected Metrics
             tss_ue = set(fetchedMetrics_dict)-emts_5m_filled
+            if tss_ue:
+                normalExtras = {timestamp for timestamp in tss_ue if all(value is not None for value in fetchedMetrics_dict[timestamp])}
+                tss_ue -= self.__summarizeHistoricalMetricExtras(symbol, cause, normalExtras, fetchedRanges)
             for ts_ue in tss_ue:
                 metric_ue = fetchedMetrics_dict[ts_ue]
                 self.__logger(message = (f"Unexpected Metric Detected. It Will Be Disposed, But An User Attention Is Advised\n"
@@ -3862,7 +4024,7 @@ class BinanceAPIManager:
 
     #---System
     def __logger(self, message, logType, color):
-        if not self.config_BinanceAPI[f'print_{logType}']: return
+        if logType != 'Diagnostic' and not self.config_BinanceAPI[f'print_{logType}']: return
         time_str = datetime.fromtimestamp(time.time()).strftime("%Y/%m/%d %H:%M:%S")
         print(termcolor.colored(f"[BINANCEAPI-{time_str}] {message}", color))
     #Manager Internal Functions END -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -3904,6 +4066,8 @@ class BinanceAPIManager:
                                            requestParams = {'requestID': None, 'fetchTargetRangeType': 'timestamp',
                                                             'fetchTargetRanges': [(interval_1min_current, interval_1min_current+59)]})
                     sd_metrics['waitingFetch'] = True
+                    self.__recordMetricRESTEvidence(symbol, 'poll', bucket, 'retry_started',
+                                                    f"poll_attempt={retry[1]+1} scheduled_at={round(retry[2], 3)} overdue={round(t_current-retry[2], 3)}")
                     continue
                 sd_metrics['pollingRetry'] = None
 
