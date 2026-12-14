@@ -2,6 +2,10 @@
 
 Run through tests/run_tests.py test_live_multisymbol_http. Network access is
 disabled unless ATM_MULTI_HTTP=ont or pair. Probes are independent of collectors.
+ATM_STAGE_SOURCE selects the checkout before any live-module imports. Optional
+ATM_FIRST_OPEN_SPEED=1 benchmarks received first-open ZIPs (one warmup and five
+samples per scope). Add ATM_FIRST_OPEN_MEMORY=1 in a separate invocation for
+one tracemalloc measurement per scope instead of timings. No network/DB used.
 """
 import json
 import io
@@ -15,11 +19,198 @@ from datetime import datetime, timezone
 from unittest.mock import Mock, patch
 
 
+FIRST_OPEN_SOURCE = None
+if os.environ.get('ATM_FIRST_OPEN_SPEED') == '1' and os.environ.get('ATM_MULTI_HTTP') is not None:
+    raise ValueError('First-open benchmark must run without ATM_MULTI_HTTP')
+if os.environ.get('ATM_STAGE_SOURCE'):
+    from test_live_stage_speed import select_source
+    FIRST_OPEN_SOURCE = str(select_source())
+
+
 START = 1797173700  # 2026-12-13 23:55 KST / 14:55 UTC.
 
 
 def utc(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat()
+
+
+class FirstOpenZIPCheckpoint(unittest.TestCase):
+    """Original DBVF-completion method, deterministic ZIPs and no network or DB."""
+    def archive(self, target, count, header=True, large=False):
+        order = list(range(count))
+        order = list(reversed(order[count//3:]+order[:count//3]))
+        boundary_ms = ((2**53)//60000+1)*60000
+        base_ms = boundary_ms-1 if large and target == 'aggTrade' else START*1000+17000
+        first = base_ms//1000
+        interval = 300 if target == 'metric' else 60
+        expected = first//interval*interval
+        headers = {'depth': 'timestamp,percentage,depth,notional',
+                   'metric': 'create_time,symbol,sum_open_interest,sum_open_interest_value',
+                   'aggTrade': 'agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker'}
+        lines = ['', headers[target], ''] if header else ['', '']
+        for index in order:
+            stamp_ms = base_ms+index*60000
+            if target == 'aggTrade':
+                row = f'9007199254740993,1e25,1e20,9007199254740994,9007199254740995,{stamp_ms},true'
+            else:
+                date = datetime.fromtimestamp(stamp_ms//1000, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                row = (f'{date},1,9007199254740993,1e25' if target == 'depth' else
+                       f'{date},BTCUSDT,9007199254740993,1e25')
+            lines.append(row)
+            if index % 127 == 0:
+                lines.append('')
+        lines.append('')
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w') as archive:
+            info = zipfile.ZipInfo('deterministic.csv', date_time=(2020, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, '\n'.join(lines)+'\n')
+        return output.getvalue(), expected
+
+    def api(self, assistant):
+        from live.core.exchange.binance_api import BinanceAPIManager
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        api.ipcA = assistant
+        api._BinanceAPIManager__binance_firstOpenTSSearchRequests = {}
+        api._BinanceAPIManager__binance_firstOpenTSSearchQueue = {}
+        api._BinanceAPIManager__binance_firstOpenTSSearchQueue_lastUpdated_ns = 0
+        api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols = {}
+        api._BinanceAPIManager__binance_visionExecutor = None
+        api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
+        return api
+
+    def completed(self, api, symbol, target, request_id, payload):
+        from concurrent.futures import Future
+        api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols[symbol] = {'status': 'TRADING'}
+        api._BinanceAPIManager__far_addFirstOpenTSSearchRequest('DATAMANAGER', request_id, symbol, target)
+        request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests[symbol][target]
+        future = Future()
+        future.set_result(payload)
+        request.update(_status='DBVF_waiting', _DBVFFuture=future)
+
+    def assert_clean(self, api):
+        self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchRequests)
+        self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchQueue)
+
+    def test_first_open_zip_boundaries(self):
+        class Boundary:
+            def __init__(self):
+                self.messages = []
+            def sendFARR(self, **message):
+                self.messages.append(message)
+        for target in ('depth', 'metric', 'aggTrade'):
+            for header in (False, True):
+                with self.subTest(target=target, header=header):
+                    payload, expected = self.archive(target, 19, header, large=True)
+                    boundary = Boundary()
+                    api = self.api(boundary)
+                    self.completed(api, 'BTCUSDT', target, 7, payload)
+                    api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+                    api._BinanceAPIManager__processFirstOpenTSSearchRequests()
+                    self.assertEqual(boundary.messages, [dict(targetProcess='DATAMANAGER', requestID=7,
+                        functionResult=dict(symbol='BTCUSDT', target=target, firstOpenTS=expected))])
+                    self.assert_clean(api)
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_SPEED') == '1', 'Explicit first-open benchmark required')
+    def test_first_open_speed(self):
+        import queue
+        from pathlib import Path
+        from common.comm import ipc
+        from live.core.exchange import binance_api
+        if FIRST_OPEN_SOURCE is None:
+            self.fail('ATM_STAGE_SOURCE must select an explicit checkout')
+        self.assertTrue(Path(binance_api.__file__).resolve().is_relative_to(Path(FIRST_OPEN_SOURCE)))
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Do not combine with public network probes')
+        payloads = {target: self.archive(target, 6000, large=True)
+                    for target in ('depth', 'metric', 'aggTrade')}
+        memory = os.environ.get('ATM_FIRST_OPEN_MEMORY') == '1'
+        channels = {name: queue.Queue() for name in ('BINANCEAPI', 'DATAMANAGER')}
+        sender = ipc.IPCAssistant('DATAMANAGER', channels)
+        receiver = ipc.IPCAssistant('BINANCEAPI', channels)
+        api = self.api(receiver)
+        receiver.addFARHandler('getFirstOpenTS', api._BinanceAPIManager__far_addFirstOpenTSSearchRequest,
+                               executionThread=ipc._THREADTYPE_MT, immediateResponse=False)
+        samples, peaks = {}, {}
+        try:
+            for scope in ('depth', 'metric', 'aggTrade', 'full_queue'):
+                seconds = []
+                for iteration in range(1 if memory else 6):
+                    results, expected = [], {}
+                    cases = [(f'SYMBOL{index}', target) for index in range(3)
+                             for target in payloads] if scope == 'full_queue' else [('SYMBOL0', scope)]
+                    # Registration, done futures and ZIP generation are outside every measurement.
+                    for symbol, target in cases:
+                        api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols[symbol] = {'status': 'TRADING'}
+                        rid = sender.sendFAR('BINANCEAPI', 'getFirstOpenTS', dict(symbol=symbol, target=target),
+                                             farrHandler=lambda responder, requestID, value: results.append((requestID, responder, value)))
+                        expected[rid] = dict(symbol=symbol, target=target, firstOpenTS=payloads[target][1])
+                    deadline = time.monotonic()+2
+                    while sum(request is not None for requests in api._BinanceAPIManager__binance_firstOpenTSSearchRequests.values()
+                              for request in requests.values()) < len(cases):
+                        receiver.processFARs()
+                        if time.monotonic() >= deadline:
+                            self.fail('Offline FAR registration timed out')
+                        time.sleep(0)
+                    from concurrent.futures import Future
+                    for symbol, target in cases:
+                        request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests[symbol][target]
+                        future = Future()
+                        future.set_result(payloads[target][0])
+                        request.update(_status='DBVF_waiting', _DBVFFuture=future)
+                    api._BinanceAPIManager__binance_firstOpenTSSearchQueue_lastUpdated_ns = 0
+                    if scope != 'full_queue':
+                        api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+                    if memory:
+                        import tracemalloc
+                        tracemalloc.start()
+                    started = time.perf_counter()
+                    try:
+                        if scope == 'full_queue':
+                            api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+                        api._BinanceAPIManager__processFirstOpenTSSearchRequests()
+                        processed = time.perf_counter()
+                        if scope == 'full_queue':
+                            deadline = time.monotonic()+2
+                            while len(results) < len(expected):
+                                sender.processFARRs()
+                                if time.monotonic() >= deadline:
+                                    self.fail('Offline FARR delivery timed out')
+                                time.sleep(0)
+                        ended = time.perf_counter()
+                    finally:
+                        if memory:
+                            current, peak = tracemalloc.get_traced_memory()
+                            tracemalloc.stop()
+                    if memory:
+                        peaks[scope] = dict(current_bytes=current, peak_bytes=peak, iterations=1)
+                    elif iteration:
+                        seconds.append((ended if scope == 'full_queue' else processed)-started)
+                    # Single-ZIP FARR delivery is validated outside the method-only timing.
+                    deadline = time.monotonic()+2
+                    while len(results) < len(expected):
+                        sender.processFARRs()
+                        if time.monotonic() >= deadline:
+                            self.fail('Offline FARR validation timed out')
+                        time.sleep(0)
+                    self.assertEqual({rid: value for rid, responder, value in results}, expected)
+                    self.assertTrue(all(responder == 'BINANCEAPI' for rid, responder, value in results))
+                    self.assertEqual(len(results), len(expected))
+                    self.assert_clean(api)
+                samples[scope] = seconds
+            print(('FIRST_OPEN_MEMORY_JSON ' if memory else 'FIRST_OPEN_SPEED_JSON ')+json.dumps(dict(
+                source=FIRST_OPEN_SOURCE, module=str(Path(binance_api.__file__).resolve()),
+                method='BinanceAPIManager.__processFirstOpenTSSearchRequests',
+                rows_per_zip=6000, full_queue_symbols=3, full_queue_requests=9,
+                inputs={target: dict(zip_bytes=len(payload), first_open_epoch=expected_epoch)
+                        for target, (payload, expected_epoch) in payloads.items()},
+                warmups_per_scope=0 if memory else 1, samples_seconds=None if memory else samples,
+                memory=peaks if memory else None, external_requests=0, database_access=False,
+                scope='Single ZIP: original method through sendFARR enqueue; full_queue: actual search queue update '
+                      'through original method and real local IPC FARR callback. Inputs/registration/setup/validation excluded. '
+                      'tracemalloc runs separately once per scope; excludes ZIP input allocation and native/RSS memory.')), flush=True)
+        finally:
+            receiver.terminate()
+            sender.terminate()
 
 
 class MetricHTTPCheckpoint(unittest.TestCase):

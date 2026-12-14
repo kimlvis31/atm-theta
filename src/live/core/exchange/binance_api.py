@@ -26,6 +26,7 @@ from datetime import datetime, timezone, tzinfo, timedelta
 from email.utils import parsedate_to_datetime
 from collections import deque
 from functools import lru_cache
+from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
 
 #External Constants
@@ -1334,27 +1335,31 @@ class BinanceAPIManager:
                         with z.open(z.namelist()[0]) as f:
                             text_f = io.TextIOWrapper(f, encoding='utf-8')
                             reader = csv.reader(text_f)
-                            data = [row for row in reader if row]
-                    #---[2-5-2-3]: Header Removal
-                    if target == 'depth':
-                        try:               float(data[0][1])
-                        except ValueError: data.pop(0)
-                    elif target == 'aggTrade':
-                        try:               int(data[0][5])
-                        except ValueError: data.pop(0)
-                    elif target == 'metric':
-                        try:               datetime.strptime(data[0][0], "%Y-%m-%d %H:%M:%S")
-                        except ValueError: data.pop(0)
-                    #---[2-5-2-4]: First Open TS Extraction
-                    if target == 'depth':
-                        firstTime_s   = min(int(datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()) for row in data)
-                        firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = firstTime_s, nTicks = 0)
-                    elif target == 'aggTrade':
-                        firstTime_s   = min(int(row[5]) for row in data) // 1000
-                        firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = firstTime_s, nTicks = 0)
-                    elif target == 'metric':
-                        firstTime_s   = min(int(datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()) for row in data)
-                        firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_5m, timestamp = firstTime_s, nTicks = 0)
+                            rows = (row for row in reader if row)
+                            firstRow = next(rows, None)
+                            if firstRow is None:
+                                raise IndexError('list index out of range')
+                            #---[2-5-2-3]: Header Removal (First Nonempty Row Only)
+                            if target == 'depth':
+                                try:               float(firstRow[1])
+                                except ValueError: firstRow = None
+                            elif target == 'aggTrade':
+                                try:               int(firstRow[5])
+                                except ValueError: firstRow = None
+                            elif target == 'metric':
+                                try:               datetime.strptime(firstRow[0], "%Y-%m-%d %H:%M:%S")
+                                except ValueError: firstRow = None
+                            data = rows if firstRow is None else chain((firstRow,), rows)
+                            #---[2-5-2-4]: First Open TS Extraction (Do Not Retain CSV Rows)
+                            if target == 'depth':
+                                firstTime_s   = min(int(datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()) for row in data)
+                                firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = firstTime_s, nTicks = 0)
+                            elif target == 'aggTrade':
+                                firstTime_s   = min(int(row[5]) for row in data) // 1000
+                                firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = firstTime_s, nTicks = 0)
+                            elif target == 'metric':
+                                firstTime_s   = min(int(datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()) for row in data)
+                                firstMinute_s = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_5m, timestamp = firstTime_s, nTicks = 0)
 
                 #[2-6]: Finally
                 func_sendFARR(targetProcess  = request['requester'], 
