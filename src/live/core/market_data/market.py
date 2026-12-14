@@ -1879,7 +1879,7 @@ class Worker:
             requested = request['fetchTargetRanges']
             pending = self.__fetchRequests['pending'][target]
             state = self.__marketData.get(symbol)
-            if symbol in pending and state is not None:
+            if symbol in pending and state is not None and not request.get('parallelFill', False):
                 first = state[f'{target}_firstOpenTS']
                 streamFirst = state[f'_stream_{target}s']['firstOpenTS']
                 if first is not None and streamFirst is not None:
@@ -1942,6 +1942,18 @@ class Worker:
             active = [request for request in requests['active'][target].values() if request['symbol'] == symbol] if target == 'metric' else []
             blocked = bool(active) if target == 'metric' else any(request['symbol'] == symbol for request in requests['active'][target].values())
             blocked = blocked or any(state[f'_fetch_{target}s_{kind}']['data'] for kind in ('fill', 'refetch', 'import'))
+            parallelRanges = None
+            if target == 'metric' and not requests['pauseRequested'] and active and all(request['type'] == 'FILL' and request.get('automatic', False) for request in active):
+                cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                            timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
+                recentRanges = [[max(begin, cutoff), end] for begin, end in ranges if end >= cutoff]
+                occupied = [item for request in active for item in request['fetchTargetRanges']]
+                fillBuffer = state['_fetch_metrics_fill']
+                occupied.extend(fillBuffer['availableRanges'] or [[row[0], row[1]] for row in fillBuffer['data']])
+                occupied.extend([row[0], row[1]] for row in state['_stream_metrics']['metrics']
+                                if row[METRICINDEX_SOURCE] not in _FORMATTEDDATATYPE_NOSAVE and all(value is not None for value in row[2:5]))
+                parallelRanges = subtractRangesFromRanges(recentRanges, self.__mergeRecoveryRanges(occupied))
+                blocked = not parallelRanges or any(state[f'_fetch_metrics_{kind}']['data'] for kind in ('refetch', 'import'))
             if target == 'metric' and (blocked or requests['pauseRequested']):
                 self.__logMetricRecoveryWait(symbol, recovery,
                     'active' if active else 'buffer' if blocked else 'pause', active)
@@ -1958,6 +1970,9 @@ class Worker:
                     recentRanges = [[max(begin, cutoff), end] for begin, end in ranges if end >= cutoff]
                     historical = [[begin, min(end, cutoff-1)] for begin, end in ranges if begin < cutoff]
                     recent = bool(recentRanges) and (not recovery.get('lastRecent', False) or not historical)
+                    if parallelRanges is not None:
+                        recentRanges = parallelRanges
+                        recent = True
                     if recent:
                         recentCursor = recovery.get('recentNextTS', recentRanges[0][0])
                         candidates = [[max(begin, recentCursor), end] for begin, end in recentRanges if recentCursor <= end] or recentRanges
@@ -1981,9 +1996,11 @@ class Worker:
                     if target == 'metric':
                         requests['active'][target][requestID]['recoverySerial'] = recovery['serial']
                         requests['active'][target][requestID]['queuedAt'] = now
+                        requests['active'][target][requestID]['parallelFill'] = parallelRanges is not None
                         recovery['lastRecent'] = recent
                         self.__logMetricRecovery(symbol, 'dispatch' if recovery['attempts'] == 1 else 'still_missing_dispatch',
-                                                 recovery, selected, requestID, recovery.get('metricFields'))
+                                                 recovery, selected, requestID,
+                                                 {'fields': recovery.get('metricFields'), 'parallelFill': parallelRanges is not None})
                     if not recent:
                         recovery['nextTS'] = selected[-1][1]+1
                     else:
@@ -1993,7 +2010,7 @@ class Worker:
                     self.__logger(message = f'History Recovery Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',
                                   logType = 'Warning', color = 'light_yellow')
             recovery['ranges'] = ranges
-            recovery['deadline'] = now+min(60*2**recovery['attempts'], 3600)
+            recovery['deadline'] = now+(1 if target == 'metric' and (blocked or requests['pauseRequested']) else min(60*2**recovery['attempts'], 3600))
             heapq.heappush(pending, (recovery['deadline'], serial, symbol, target))
         return updated
 
@@ -2065,6 +2082,7 @@ class Worker:
                     fReqs_active[dispatchRID] = {'symbol': symbol, 'type': 'FILL', 'fetchedRanges': [], 'fetchTargetRanges': ftRanges}
                     if target == 'metric':
                         fReqs_active[dispatchRID]['queuedAt'] = time.time()
+                        fReqs_active[dispatchRID]['automatic'] = True
                     fStatus_updated = True
                 else:
                     self.__logger(message = f'History Fetch Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',

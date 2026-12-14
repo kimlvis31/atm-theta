@@ -43,6 +43,170 @@ TARGETS = {
 
 
 class LiveFunctionSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_interleave',
+                         'Opt-in isolated Metric interleave validation')
+    def test_metric_interleave(self):
+        """Recent recovery crosses an automatic same-symbol historical FILL head."""
+        from pathlib import Path
+        from test_live_stage_speed import select_source, save_until_drained
+        root = select_source()
+        from edge_inputs import S, IPC, kline, exchange, close_exchange, lab
+        from test_live_history_writer import prepare_worker, guard
+        from live.core.market_data import market
+        from live.core.exchange import binance_api
+        from psycopg2.pool import ThreadedConnectionPool
+        self.assertTrue(Path(market.__file__).resolve().is_relative_to(root))
+        self.assertTrue(Path(binance_api.__file__).resolve().is_relative_to(root))
+        today = int(time.time()) // 86400 * 86400
+        recent = [today-2*86400, today-86400-1]
+        historical = [today-93*86400, today-90*86400-1]
+        self.assertLess(historical[1], recent[0])
+        self.assertGreaterEqual(recent[0], int(time.time())-28*86400)
+        self.assertLess(recent[1], time.time())
+
+        def received(extent):
+            oi = [dict(timestamp=stamp*1000, sumOpenInterest='10', sumOpenInterestValue='1000')
+                  for stamp in range(extent[0], extent[1]+1, 300)]
+            ls = [dict(timestamp=row['timestamp'], longShortRatio='1.2') for row in oi]
+            return dict(source='REST', status='fetched', fetchTarget=None,
+                        data=(tuple(extent), tuple(extent), oi, ls))
+
+        with lab() as (settings, schema):
+            pool = ThreadedConnectionPool(1, 3, **settings)
+            api = worker = None
+            try:
+                api = exchange()
+                worker = prepare_worker(IPC(), pool, [[kline()]])
+                conn = worker._Worker__pgConn_write
+                guard(conn, os.environ['ATM_WRITER_ID'])
+                with conn.cursor() as cur:
+                    cur.execute('SELECT current_schema()')
+                    self.assertEqual(cur.fetchone(), (schema,))
+                    cur.execute('INSERT INTO descriptors(symbol,kline_firstopents) VALUES(%s,%s)',
+                                (S, historical[0]))
+                conn.commit()
+                md = worker._Worker__marketData[S]
+                requests = worker._Worker__fetchRequests
+                md['metric_firstOpenTS'] = historical[0]
+                md['_stream_metrics']['firstOpenTS'] = historical[1]+1
+                requests['pending']['metric'].add(S)
+                worker._Worker__pp_sendFetchRequests()
+                fill_id, = requests['active']['metric']
+                fill = requests['active']['metric'][fill_id]
+                self.assertEqual(fill['type'], 'FILL')
+                self.assertTrue(fill['automatic'])
+                self.assertEqual(fill['fetchTargetRanges'], [tuple(historical)])
+                fetches = [kwargs for name, args, kwargs in worker._Worker__ipcA.calls
+                           if name == 'sendFAR' and kwargs['functionID'] == 'fetchData']
+                self.assertEqual(len(fetches), 1)
+                api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+                api._BinanceAPIManager__far_addFetchRequestQueue(
+                    'DATAMANAGER', fill_id, **fetches[0]['functionParams'])
+                queue = api._BinanceAPIManager__binance_fetchRequests[S][('metric', 'dm')]
+                head = queue[0]
+                self.assertEqual(head['requestID'], fill_id)
+                # Received responses only: every task is past the network stage.
+                fill_tasks = [received([begin, begin+86400-1])
+                              for begin in range(historical[0], historical[1]+1, 86400)]
+                head.update(_status='handleTasks', _tasks=fill_tasks)
+                worker._Worker__scheduleMarketRecovery(S, 'metric', [recent.copy()], immediate=True)
+                self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                recovery_id, = set(requests['active']['metric'])-{fill_id}
+                recovery = requests['active']['metric'][recovery_id]
+                self.assertNotEqual(fill_id, recovery_id)
+                self.assertEqual(recovery['type'], 'REFETCH')
+                self.assertTrue(recovery['parallelFill'])
+                self.assertEqual(recovery['fetchTargetRanges'], [recent])
+                fetches = [kwargs for name, args, kwargs in worker._Worker__ipcA.calls
+                           if name == 'sendFAR' and kwargs['functionID'] == 'fetchData']
+                self.assertEqual(len(fetches), 2)
+                self.assertTrue(fetches[-1]['functionParams']['recentRecovery'])
+                api._BinanceAPIManager__far_addFetchRequestQueue(
+                    'DATAMANAGER', recovery_id, **fetches[-1]['functionParams'])
+                self.assertEqual([request['requestID'] for request in queue], [fill_id, recovery_id])
+                queue[-1].update(_status='handleTasks', _tasks=[received(recent)])
+                dispatched = []
+
+                def deliver():
+                    messages = [kwargs for name, args, kwargs in api.ipcA.calls if name == 'sendFARR']
+                    api.ipcA.calls.clear()
+                    boundary_start = len(worker._Worker__ipcA.calls)
+                    for message in messages:
+                        request_id, result = message['requestID'], message['functionResult']
+                        dispatched.append(request_id)
+                        self.assertEqual(result['target'], 'metric')
+                        self.assertEqual(len(result['data']), 1440)
+                        self.assertTrue(all(tuple(row[2:5]) == (10., 1000., 1.2) for row in result['data']))
+                        worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', request_id, result)
+                        worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+                    for name, args, kwargs in worker._Worker__ipcA.calls[boundary_start:]:
+                        if name == 'sendFAR' and kwargs['functionID'] == 'acknowledgeMarketDataFetch':
+                            api._BinanceAPIManager__far_acknowledgeMarketDataFetch(
+                                'DATAMANAGER', **kwargs['functionParams'])
+                    save_until_drained(self, worker, market, 'fetch', 'metric_interleave')
+                    return messages
+
+                def readback(extent):
+                    observer = pool.getconn()
+                    try:
+                        guard(observer, os.environ['ATM_WRITER_ID'])
+                        with observer.cursor() as cur:
+                            cur.execute('SELECT count(*),min(t_open),max(t_open),min(open_interest),'
+                                        'max(open_interest_value),min(long_short_ratio) FROM metrics '
+                                        'WHERE symbol=%s AND t_open BETWEEN %s AND %s', (S, *extent))
+                            values = cur.fetchone()
+                        observer.rollback()
+                        return values
+                    finally:
+                        pool.putconn(observer)
+
+                begin = time.perf_counter()
+                api._BinanceAPIManager__processFetchRequests()
+                self.assertIs(queue[0], head)
+                self.assertEqual([task['status'] for task in fill_tasks], ['fetched']*3)
+                recent_messages = deliver()
+                self.assertEqual([item['requestID'] for item in recent_messages], [recovery_id])
+                self.assertEqual(recent_messages[0]['functionResult']['fetchedRange'], recent)
+                self.assertEqual(readback(recent), (1440, recent[0], recent[1]-59, 10., 1000., 1.2))
+                self.assertEqual(readback(historical)[0], 0)
+                self.assertIn(fill_id, requests['active']['metric'])
+                self.assertNotIn(recovery_id, requests['active']['metric'])
+                api._BinanceAPIManager__processFetchRequests()
+                fill_messages = deliver()
+                self.assertEqual([item['requestID'] for item in fill_messages], [fill_id]*3)
+                self.assertEqual([item['functionResult']['fetchedRange'] for item in fill_messages],
+                                 [[begin, begin+86400-1] for begin in range(historical[0], historical[1]+1, 86400)])
+                self.assertEqual(fill_messages[-1]['functionResult']['status'], 'complete')
+                self.assertEqual(readback(historical),
+                                 (4320, historical[0], historical[1]-59, 10., 1000., 1.2))
+                self.assertEqual(md['metrics_availableRanges'], [historical, recent])
+                self.assertFalse(md['metrics_dummyRanges'])
+                self.assertFalse(requests['active']['metric'])
+                self.assertFalse(worker._Worker__taskQueue_fetch.qsize())
+                self.assertEqual(requests['queuedRows'], 0)
+                self.assertEqual(requests['bufferedRows'], 0)
+                self.assertEqual(requests['validBufferLength'], 0)
+                self.assertTrue(all(not md[f'_fetch_metrics_{kind}']['data']
+                                    for kind in ('fill', 'refetch', 'import')))
+                self.assertNotIn(S, api._BinanceAPIManager__binance_fetchRequests)
+                self.assertEqual(getattr(api, '_BinanceAPIManager__recentRecoveryPending', 0), 0)
+                self.assertFalse(api._BinanceAPIManager__fetchDispatches)
+                self.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+                print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='metric_interleave',
+                      schema=schema, request_order=dispatched, fill_request_id=fill_id,
+                      recovery_request_id=recovery_id, historical_range=historical, recent_range=recent,
+                      committed_rows=5760, elapsed_seconds=time.perf_counter()-begin,
+                      scope='received synthetic REST responses; original dispatch, IPC boundary, worker and isolated DB readback; no network')))
+            finally:
+                if api is not None:
+                    close_exchange(api)
+                if worker is not None:
+                    worker._Worker__taskPool.shutdown(wait=True)
+                    worker._Worker__pgCursor_write.close()
+                    worker._Worker__pgConn_write.rollback()
+                    pool.putconn(worker._Worker__pgConn_write)
+                pool.closeall()
+
     @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'chunk_paths', 'Opt-in isolated chunk comparison')
     def test_chunk_paths(self):
         """Same old compressed chunk, same streamed overlap, independent DB readback."""

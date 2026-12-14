@@ -321,6 +321,128 @@ class RecentMetricRecoveryCheckpoint(unittest.TestCase):
             request = self.register('GENERAL', target=target, recentRecovery=True)
             self.assertFalse(request.get('recentRecovery', False), target)
 
+    def test_same_queue_recovery_bypasses_fill_without_reordering_manual_requests(self):
+        fill = self.register('RECOVERY', requestID=1)
+        manual = self.register('RECOVERY', requestID=2)
+        recovery = self.register('RECOVERY', requestID=3, recentRecovery=True)
+        queue = self.api._BinanceAPIManager__binance_fetchRequests['RECOVERY'][('metric', 'dm')]
+        fillTask = {'source': 'REST', 'status': 'formatted', 'fetchTarget': (START, START+599),
+                    '_dispatchChunk': 2, '_dispatchRow': 17}
+        for request, task in ((fill, fillTask), (manual, {'source': 'REST', 'status': 'formatted'}),
+                              (recovery, {'source': 'REST', 'status': 'formatted'})):
+            request['_status'] = 'handleTasks'
+            request['_tasks'] = [task]
+        self.api._BinanceAPIManager__binance_visionExecutor = Mock()
+        selected = []
+        finishFill = [False]
+
+        def handle(**kwargs):
+            selected.append(kwargs['requestID'])
+            if kwargs['requestID'] != 1 or finishFill[0]:
+                kwargs['fetchTask']['status'] = 'complete'
+
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {('REST', 'metric'): handle}
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(selected, [3])
+        self.assertEqual(len(queue), 2)
+        self.assertIs(queue[0], fill)
+        self.assertIs(queue[1], manual)
+        self.assertIs(fill['_tasks'][0], fillTask)
+        self.assertEqual((fillTask['fetchTarget'], fillTask['_dispatchChunk'], fillTask['_dispatchRow']),
+                         ((START, START+599), 2, 17))
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(selected, [3, 1])
+        finishFill[0] = True
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertIs(queue[0], manual)
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(selected, [3, 1, 1, 2])
+
+    def test_same_queue_discoveries_alternate_without_cancel_or_resubmit(self):
+        fill = self.register('RECOVERY', requestID=1)
+        recovery = self.register('RECOVERY', requestID=2, recentRecovery=True)
+        futures = [Mock(), Mock()]
+        for request, future in zip((fill, recovery), futures):
+            future.done.return_value = False
+            request['_status'] = 'GBVF_waiting'
+            request['_GBVFFuture'] = future
+        executor = Mock()
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        for _ in range(4):
+            self.api._BinanceAPIManager__processFetchRequests()
+        self.assertGreaterEqual(fill.get('_selections', 0), 2)
+        self.assertGreaterEqual(recovery.get('_selections', 0), 2)
+        for request, future in zip((fill, recovery), futures):
+            future.cancel.assert_not_called()
+            self.assertIs(request['_GBVFFuture'], future)
+        executor.submit.assert_not_called()
+
+    def test_same_queue_pause_cancels_selected_recovery_discovery_only(self):
+        fill = self.register('RECOVERY', requestID=1)
+        recovery = self.register('RECOVERY', requestID=2, recentRecovery=True)
+        fillFuture, recoveryFuture = Mock(), Mock()
+        for request, future in ((fill, fillFuture), (recovery, recoveryFuture)):
+            future.done.return_value = False
+            request['_status'] = 'GBVF_waiting'
+            request['_GBVFFuture'] = future
+        self.api._BinanceAPIManager__binance_visionExecutor = Mock()
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.api._BinanceAPIManager__pauseFetchRequestCurrentTarget()
+        recoveryFuture.cancel.assert_called_once()
+        fillFuture.cancel.assert_not_called()
+        self.assertIs(fill['_GBVFFuture'], fillFuture)
+        self.assertEqual(fill['_status'], 'GBVF_waiting')
+        self.assertEqual(recovery['_status'], 'pending')
+        queue = self.api._BinanceAPIManager__binance_fetchRequests['RECOVERY'][('metric', 'dm')]
+        self.assertIs(queue[0], fill)
+        self.assertIs(queue[1], recovery)
+
+    def test_same_queue_nineteen_fill_futures_drain_and_recovery_is_preserved(self):
+        fill = self.register('RECOVERY', requestID=1)
+        futures = [Mock() for _ in range(19)]
+        fill['_status'] = 'handleTasks'
+        fill['_tasks'] = [{'source': 'VISION', 'status': 'waitingResult', 'future': future}
+                          for future in futures]
+        recovery = self.register('RECOVERY', requestID=2, recentRecovery=True)
+        queue = self.api._BinanceAPIManager__binance_fetchRequests['RECOVERY'][('metric', 'dm')]
+        recoveryFuture = Mock()
+        recoveryFuture.done.return_value = False
+        executor = Mock()
+        executor.submit.return_value = recoveryFuture
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+
+        def finish(**kwargs):
+            kwargs['fetchTask']['future'] = None
+            kwargs['fetchTask']['status'] = 'complete'
+
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {('VISION', 'metric'): finish}
+        self.api._BinanceAPIManager__processFetchRequests()
+        executor.submit.assert_not_called()
+        self.assertIs(queue[0], fill)
+        self.assertIs(queue[1], recovery)
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(len(queue), 1)
+        self.assertIs(queue[0], recovery)
+        self.api._BinanceAPIManager__processFetchRequests()
+        executor.submit.assert_called_once()
+        self.assertIs(recovery['_GBVFFuture'], recoveryFuture)
+        for future in futures:
+            future.cancel.assert_not_called()
+
+    def test_same_queue_dm_pause_preserves_fill_and_recovery(self):
+        fill = self.register('RECOVERY', requestID=1)
+        recovery = self.register('RECOVERY', requestID=2, recentRecovery=True)
+        executor = Mock()
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        self.api._BinanceAPIManager__binance_fetchRequests_dmCausePause = True
+        for _ in range(2):
+            self.api._BinanceAPIManager__processFetchRequests()
+        executor.submit.assert_not_called()
+        queue = self.api._BinanceAPIManager__binance_fetchRequests['RECOVERY'][('metric', 'dm')]
+        self.assertIs(queue[0], fill)
+        self.assertIs(queue[1], recovery)
+        self.assertEqual((fill['_status'], recovery['_status']), ('pending', 'pending'))
+
     def test_recovery_and_general_requests_both_get_processing_opportunities(self):
         self.register('GENERAL', target='kline')
         self.register('RECOVERY', recentRecovery=True)
