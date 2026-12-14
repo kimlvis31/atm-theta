@@ -396,6 +396,70 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertGreater(second[0][0], first[-1][1])
         self.assertIs(calls[1]['functionParams'].get('recentRecovery'), True)
 
+    def test_growing_recent_tail_revisits_unresolved_ranges_within_one_rotation(self):
+        from unittest.mock import patch
+        for parallel, initialCount in ((parallel, count) for parallel in (False, True) for count in (2, 17, 18)):
+            with self.subTest(parallel=parallel, initialCount=initialCount):
+                first = self.T-86400
+                initial = [[first+index*120, first+index*120+59] for index in range(initialCount)]
+                market, worker, requests, state, calls, logs = self.fixture(
+                    [[first, initial[-1][1]]], initial)
+                occupied = [[first-100*86400, first-1]]
+                if parallel:
+                    requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'FILL', 'automatic': True,
+                        'fetchedRanges': [], 'fetchTargetRanges': occupied}
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', initial, immediate=True)
+                now, revisited, newSelected = self.T+600, False, False
+                firstAdded = first+initialCount*120
+                for turn in range(4):
+                    with patch('live.core.market_data.market.time.time', return_value=now):
+                        self.assertTrue(self.dispatch(worker))
+                        requestID = next(key for key in requests['active']['metric'] if key != 91)
+                        selected = calls[-1]['functionParams']['fetchTargetRanges']
+                        self.assertIs(calls[-1]['functionParams'].get('recentRecovery'), True)
+                        self.assertLessEqual(len(selected), 16)
+                        self.assertLessEqual(sum(end-begin+1 for begin, end in selected), 86400)
+                        self.assertTrue(all(end < occupied[0][0] or begin > occupied[0][1]
+                                            for begin, end in selected))
+                        if turn and any(begin <= first <= end for begin, end in selected):
+                            revisited = True
+                        if any(begin <= firstAdded <= end for begin, end in selected):
+                            newSelected = True
+                        if turn == 2:
+                            self.assertTrue(revisited, 'New gaps must not indefinitely postpone an older unresolved minute')
+                        worker._Worker__th_saveDataFetchResult({'params': {'requestID': requestID,
+                            'target': 'metric', 'fetchedRange': None, 'status': 'complete', 'data': []}})
+                        newBegin = first+(initialCount+turn)*120
+                        added = [[newBegin, newBegin+59]]
+                        state['metrics_dummyRanges'] = state['metrics_dummyRanges']+added
+                        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+                        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+                        self.assertGreater(deadline, now)
+                    with patch('live.core.market_data.market.time.time', return_value=deadline-1):
+                        count = len(calls)
+                        self.assertFalse(self.dispatch(worker))
+                        self.assertEqual(len(calls), count)
+                    now = deadline
+                self.assertTrue(newSelected, 'New gaps must enter a subsequent rotation')
+
+    def test_recent_rotation_cursor_stays_unchanged_when_ipc_dispatch_fails(self):
+        from unittest.mock import patch
+        begin = self.T-3*86400
+        market, worker, requests, state, calls, logs = self.fixture(
+            [[begin, self.T-1]], [[begin, self.T-1]])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+        self.assertTrue(self.dispatch(worker))
+        recovery = requests['recovery'][('BTCUSDT', 'metric')]
+        cursor, ceiling = recovery['recentNextTS'], recovery['recentCycleEndTS']
+        deadline = recovery['deadline']
+        requests['active']['metric'].clear()
+        worker._Worker__ipcA.sendFAR = lambda **unused: None
+        with patch('live.core.market_data.market.time.time', return_value=deadline):
+            self.assertFalse(self.dispatch(worker))
+        self.assertEqual(recovery['recentNextTS'], cursor)
+        self.assertEqual(recovery['recentCycleEndTS'], ceiling)
+        self.assertGreater(recovery['deadline'], deadline)
+
     def test_active_buffer_pause_and_shutdown_preserve_dispatch_guards(self):
         for blocked in ('active', 'buffer', 'pause', 'shutdown'):
             with self.subTest(blocked=blocked):

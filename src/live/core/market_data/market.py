@@ -2065,7 +2065,12 @@ class Worker:
                         recent = True
                     if recent:
                         recentCursor = recovery.get('recentNextTS', recentRanges[0][0])
-                        candidates = [[max(begin, recentCursor), end] for begin, end in recentRanges if recentCursor <= end] or recentRanges
+                        recentCycleEndTS = recovery.get('recentCycleEndTS', recentRanges[-1][1])
+                        candidates = [[max(begin, recentCursor), min(end, recentCycleEndTS)]
+                                      for begin, end in recentRanges if max(begin, recentCursor) <= min(end, recentCycleEndTS)]
+                        if not candidates:
+                            recentCycleEndTS = recentRanges[-1][1]
+                            candidates = recentRanges
                     elif historical:
                         candidates = [[max(begin, cursor), end] for begin, end in historical if cursor <= end] or historical
                 for begin, end in candidates:
@@ -2094,7 +2099,12 @@ class Worker:
                     if not recent:
                         recovery['nextTS'] = selected[-1][1]+1
                     else:
-                        recovery['recentNextTS'] = selected[-1][1]+1
+                        if selected[-1][1] >= recentCycleEndTS:
+                            recovery.pop('recentNextTS', None)
+                            recovery.pop('recentCycleEndTS', None)
+                        else:
+                            recovery['recentNextTS'] = selected[-1][1]+1
+                            recovery['recentCycleEndTS'] = recentCycleEndTS
                     updated = True
                 else:
                     self.__logger(message = f'History Recovery Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',
