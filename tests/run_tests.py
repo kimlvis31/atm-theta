@@ -33,6 +33,7 @@ OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory
                          'test_live_multisymbol_recheck': Path('live/test_live_multisymbol_recheck.py'),
                          'test_live_multisymbol_load': Path('live/test_live_multisymbol_load.py'),
                          'test_live_multisymbol_timing': Path('live/test_live_multisymbol_timing.py'),
+                         'test_live_multisymbol_eof': Path('live/test_live_multisymbol_eof.py'),
                          'test_live_multisymbol_diagnostic': Path('live/test_live_multisymbol_diagnostic.py'),
                          'test_live_multisymbol': Path('live/test_live_multisymbol.py'),
                          'test_live_multisymbol_end': Path('live/test_live_multisymbol_end.py'),
