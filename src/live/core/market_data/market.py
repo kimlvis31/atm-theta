@@ -526,6 +526,7 @@ class Worker:
                     except Exception as e:
                         self.__shutdownError = e
                         logger(message = f'Market Shutdown Task Failed: {e}\n{traceback.format_exc()}', logType = 'Error', color = 'light_red')
+        self.__finalStorageDrain = True
         self.__periodicProcess_lastStreamDataSaved_s = 0
         runPeriodicProcesses(ignoreTimer = True)
         before = self.__pendingFetchRows()
@@ -536,6 +537,7 @@ class Worker:
                 self.__shutdownError = RuntimeError(f'Market shutdown retained {before} unsaved fetched rows')
                 break
             before = after
+        self.__finalStorageDrain = False
         if any(state[f'_stream_{target}s']['ranges'] for state in self.__marketData.values()
                for target in ('kline', 'depth', 'aggTrade', 'metric')):
             self.__shutdownError = RuntimeError('Market shutdown retained unsaved streamed ranges')
@@ -1341,7 +1343,7 @@ class Worker:
         if not stream_slices:
             self.__recordShutdownStorage('stream', 'emptySelection')
         if stream_slices and self.__checkDBBusy():
-            self.__recordShutdownStorage('stream', 'busySkip')
+            self.__recordShutdownStorage('stream', 'busyCheckError' if getattr(self, '_Worker__dbBusyCheckError', False) else 'busySkip')
             return
         self.__periodicProcess_lastStreamDataSaved_s = t_current_s
         if stream_slices:
@@ -1635,7 +1637,7 @@ class Worker:
             self.__recordShutdownStorage('fetch', 'emptySelection')
             return
         if self.__checkDBBusy():
-            self.__recordShutdownStorage('fetch', 'busySkip')
+            self.__recordShutdownStorage('fetch', 'busyCheckError' if getattr(self, '_Worker__dbBusyCheckError', False) else 'busySkip')
             return
         
         #[4]: SQL Parameters
@@ -4144,6 +4146,7 @@ class Worker:
     def __checkDBBusy(self):
         pgConn   = self.__pgConn_write
         pgCursor = self.__pgCursor_write
+        self.__dbBusyCheckError = False
         try:
             pgCursor.execute("""SELECT EXISTS (SELECT 1
                                 FROM pg_stat_activity
@@ -4151,8 +4154,9 @@ class Worker:
                              """)
             io_waiting = pgCursor.fetchone()[0]
             pgConn.rollback()
-            return 0 < io_waiting
+            return 0 < io_waiting and not getattr(self, '_Worker__finalStorageDrain', False)
         except Exception as e:
+            self.__dbBusyCheckError = True
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Check DB IO Pending Activity. Possible Server Disconnection Or DB Corruption Suspected. User Attention Advised.\n"
                                      f" * Error:          {e}\n"
                                      f" * Detailed Trace: {traceback.format_exc()}"), 

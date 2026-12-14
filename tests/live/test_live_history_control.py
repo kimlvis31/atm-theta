@@ -730,3 +730,78 @@ class ShutdownStorageDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(logs), 2)
         self.assertIn('diagnosticUnavailable=ValueError', logs[0])
         self.assertIn('kind=stream', logs[1])
+
+
+class FinalStorageBusyHintTests(unittest.TestCase):
+    def fixture(self, final=False, queryError=False, writeError=False):
+        from types import SimpleNamespace
+        import psycopg2
+        market, worker, state, logs = ShutdownStorageDiagnosticsTests.fixture(self)
+        state.update(collecting=(True, False), _subscribers=set())
+        for target in ('kline', 'depth', 'aggTrade', 'metric'):
+            state[f'{target}s_availableRanges'] = None
+            state[f'{target}s_dummyRanges'] = None
+        state['_stream_metrics'] = {'metrics': [(0, 59, 1, 2, 3, True, market.FORMATTEDDATATYPE_STREAMED)],
+                                     'ranges': [[0, 59]]}
+        state['_fetch_metrics_fill'] = {'data': [(60, 119, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)],
+                                       'availableRanges': [[60, 119]], 'dummyRanges': None}
+        class Connection:
+            commits = 0
+            rollbacks = 0
+            def commit(self):
+                self.commits += 1
+            def rollback(self):
+                self.rollbacks += 1
+        class Cursor:
+            def execute(self, *unused):
+                if queryError:
+                    raise psycopg2.DatabaseError('Read failure')
+            def fetchone(self):
+                return (True,)
+            def executemany(self, *unused):
+                if writeError:
+                    raise psycopg2.DatabaseError('Write failure')
+        connection = Connection()
+        worker._Worker__pgConn_write = connection
+        worker._Worker__pgCursor_write = Cursor()
+        worker._Worker__fetchRequests = {'validBufferLength': 1, 'pauseRequested': False, 'lastProcessTime_ns': None}
+        worker._Worker__initializeFetchDispatchState()
+        worker._Worker__shuttingDown = final
+        worker._Worker__finalStorageDrain = final
+        worker._Worker__periodicProcess_lastStreamDataSaved_s = 0
+        worker._Worker__ipcA = SimpleNamespace(sendPRDEDIT=lambda **unused: None, sendFAR=lambda **unused: None)
+        worker._Worker__decompressStorageChunks = lambda *unused: []
+        worker._Worker__recompressStorageChunks = lambda *unused: None
+        worker._Worker__writeStorageRows = lambda cursor, target, rows, *unused: rows
+        worker._Worker__refreshMetricDummyRanges = lambda *unused: None
+        worker._Worker__updateFetchStatus = lambda **unused: None
+        return worker, state, connection
+
+    def test_normal_collection_keeps_existing_global_io_skip(self):
+        worker, state, connection = self.fixture()
+        worker._Worker__pp_saveStreamedData()
+        worker._Worker__pp_saveFetchedData()
+        self.assertEqual(connection.commits, 0)
+        self.assertEqual(len(state['_stream_metrics']['metrics']), 1)
+        self.assertEqual(len(state['_fetch_metrics_fill']['data']), 1)
+
+    def test_final_drain_commits_both_buffers_despite_other_session_io(self):
+        worker, state, connection = self.fixture(final=True)
+        worker._Worker__pp_saveStreamedData()
+        worker._Worker__pp_saveFetchedData()
+        self.assertEqual(connection.commits, 2)
+        self.assertFalse(state['_stream_metrics']['metrics'])
+        self.assertFalse(state['_fetch_metrics_fill']['data'])
+
+    def test_final_drain_preserves_buffers_on_query_or_write_error(self):
+        for queryError in (False, True):
+            with self.subTest(queryError=queryError):
+                worker, state, connection = self.fixture(final=True, queryError=queryError, writeError=not queryError)
+                worker._Worker__pp_saveStreamedData()
+                worker._Worker__pp_saveFetchedData()
+                self.assertEqual(connection.commits, 0)
+                self.assertEqual(len(state['_stream_metrics']['metrics']), 1)
+                self.assertEqual(len(state['_fetch_metrics_fill']['data']), 1)
+                events = worker._Worker__shutdownStorageDiagnostics
+                for kind in ('fetch', 'stream'):
+                    self.assertEqual(events[kind].get('busyCheckError' if queryError else 'sqlException'), 1)
