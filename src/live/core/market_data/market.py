@@ -539,6 +539,7 @@ class Worker:
         if any(state[f'_stream_{target}s']['ranges'] for state in self.__marketData.values()
                for target in ('kline', 'depth', 'aggTrade', 'metric')):
             self.__shutdownError = RuntimeError('Market shutdown retained unsaved streamed ranges')
+        self.__logShutdownStorage()
         if self.__shutdownError is not None:
             logger(message = f'Market Shutdown Incomplete: {self.__shutdownError}', logType = 'Error', color = 'light_red')
 
@@ -687,6 +688,73 @@ class Worker:
 
 
     #Periodic Processes -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __recordShutdownStorage(self, kind, event, error = None):
+        if not getattr(self, '_Worker__shuttingDown', False):
+            return
+        try:
+            diagnostics = getattr(self, '_Worker__shutdownStorageDiagnostics', None)
+            if diagnostics is None:
+                diagnostics = {}
+                self.__shutdownStorageDiagnostics = diagnostics
+            state = diagnostics.setdefault(kind, {})
+            if not state:
+                state['rowsBefore'] = self.__pendingFetchRows() if kind == 'fetch' else sum(
+                    len(item[f'_stream_{target}s'][f'{target}s']) for item in self.__marketData.values()
+                    for target in ('kline', 'depth', 'aggTrade', 'metric'))
+            state[event] = state.get(event, 0)+1
+            if error is not None:
+                state['lastError'] = type(error).__name__
+                state['sqlstate'] = getattr(error, 'pgcode', None)
+        except Exception:
+            pass
+
+    def __logShutdownStorage(self, kind = None):
+        if not getattr(self, '_Worker__shuttingDown', False):
+            return
+        if kind is None:
+            for selected in ('fetch', 'stream'):
+                self.__logShutdownStorage(selected)
+            return
+        try:
+            for kind in (kind,):
+                total, buffers, sample = 0, 0, []
+                for symbol, state in self.__marketData.items():
+                    for target in ('kline', 'depth', 'aggTrade', 'metric'):
+                        for subtype in (('fill', 'refetch', 'import') if kind == 'fetch' else ('stream',)):
+                            buffer = state[f'_fetch_{target}s_{subtype}'] if kind == 'fetch' else state[f'_stream_{target}s']
+                            rows = buffer['data'] if kind == 'fetch' else buffer[f'{target}s']
+                            ranges = buffer['availableRanges'] if kind == 'fetch' else buffer['ranges']
+                            if not rows and not ranges:
+                                continue
+                            total += len(rows)
+                            buffers += 1
+                            if len(sample) >= 16:
+                                continue
+                            sources, valid, checked, low, high = {}, 0, 0, None, None
+                            for begin, end in ((0, min(16, len(rows))), (max(16, len(rows)-16), len(rows))):
+                                for index in range(begin, end):
+                                    row = rows[index]
+                                    source = row[COMMONDATAINDEXES['source'][target]]
+                                    sources[source] = sources.get(source, 0)+1
+                                    valid += self.__isSavableMarketRow(target, row)
+                                    checked += 1
+                                    low = row[0] if low is None else min(low, row[0])
+                                    high = row[1] if high is None else max(high, row[1])
+                            sample.append({'symbol': symbol, 'target': target, 'buffer': subtype, 'rows': len(rows),
+                                'sampleRows': checked, 'sampleMinTS': low, 'sampleMaxTS': high,
+                                'sampleValid': valid, 'sampleSources': sources, 'rangeCount': len(ranges or ()),
+                                'firstRange': ranges[0] if ranges else None, 'lastRange': ranges[-1] if ranges else None})
+                self.__logger(message=f'Market Shutdown Storage: pid={os.getpid()}, kind={kind}, '
+                    f'events={getattr(self, "_Worker__shutdownStorageDiagnostics", {}).get(kind, {})}, '
+                    f'remainingRows={total}, remainingBuffers={buffers}, sampleLimit=16x32, sample={sample}',
+                    logType='Diagnostic', color='light_cyan')
+        except Exception as error:
+            try:
+                self.__logger(message=f'Market Shutdown Storage: pid={os.getpid()}, kind={kind}, diagnosticUnavailable={type(error).__name__}',
+                              logType='Diagnostic', color='light_cyan')
+            except Exception:
+                pass
+
     def __pp_memoryDiagnostic(self):
         now = time.perf_counter()
         if now-getattr(self, '_Worker__lastMemoryDiagnostic', float('-inf')) < 30:
@@ -722,6 +790,7 @@ class Worker:
                 f'pending={tuple(len(requests.get("pending", {}).get(target, ())) for target in targets)}, '
                 f'recoveries={len(requests.get("recovery", ()))}, recoveryHeap={len(requests.get("recoveryQueue", ()))}, '
                 f'taskQueues={sizes}, lastDispatchID={getattr(self, "_Worker__lastFetchDispatchID", None)}, '
+                f'fetchSpeeds={tuple(getattr(self, "_Worker__fetchStatus", {}).get("fetchSpeed_"+target) for target in targets)}, '
                 f'fetchAge_s={round(time.time()-lastFetched[2], 1) if lastFetched else None}, '
                 f'saveAge_s={round((time.perf_counter_ns()-lastSaved)/1e9, 1) if lastSaved is not None else None}'),
                 logType='Diagnostic', color='light_cyan')
@@ -1106,9 +1175,12 @@ class Worker:
             updates[symbol] = self.__mergeStorageRanges(remaining, incomplete.get(symbol))
 
     def __pp_saveStreamedData(self):
+        self.__recordShutdownStorage('stream', 'called')
         #[1]: Timer & DB Condition Check
         t_current_s = time.perf_counter()
-        if t_current_s-self.__periodicProcess_lastStreamDataSaved_s < _STREAMDATASAVEINTERVAL_S: return
+        if t_current_s-self.__periodicProcess_lastStreamDataSaved_s < _STREAMDATASAVEINTERVAL_S:
+            self.__recordShutdownStorage('stream', 'timerSkip')
+            return
 
         #[2]: Instances
         pgConn   = self.__pgConn_write
@@ -1266,9 +1338,14 @@ class Worker:
         #[4]: DB Update
         #---[4-2]: Queries Execution
         dbUpdated = False
-        if stream_slices and self.__checkDBBusy(): return
+        if not stream_slices:
+            self.__recordShutdownStorage('stream', 'emptySelection')
+        if stream_slices and self.__checkDBBusy():
+            self.__recordShutdownStorage('stream', 'busySkip')
+            return
         self.__periodicProcess_lastStreamDataSaved_s = t_current_s
         if stream_slices:
+            self.__recordShutdownStorage('stream', 'sqlAttempt')
             #[4-2-1]: Expeceted Behavior
             try:
                 decompressed_chunks = self.__decompressStorageChunks(pgCursor, sqlParams_data_total, getattr(self, '_Worker__streamStorageRetry', False))
@@ -1309,9 +1386,11 @@ class Worker:
                 self.__recompressStorageChunks(pgCursor, decompressed_chunks)
                 pgConn.commit()
                 dbUpdated = True
+                self.__recordShutdownStorage('stream', 'committed')
                 self.__streamStorageRetry = False
             #[4-2-2]: Index Corruption Handling (Auto REINDEX)
             except psycopg2.errors.IndexCorrupted as e:
+                self.__recordShutdownStorage('stream', 'sqlException', e)
                 self.__streamStorageRetry = True
                 pgConn.rollback()
                 try:
@@ -1341,6 +1420,7 @@ class Worker:
                                   color   = 'light_red')
             #[4-2-3]: General Exception Handling
             except Exception as e:
+                self.__recordShutdownStorage('stream', 'sqlException', e)
                 self.__streamStorageRetry = True
                 self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Update DB With The Streamed Data. User Attention Advised.\n"
                                          f" * Error:          {e}\n"
@@ -1355,6 +1435,7 @@ class Worker:
             for data, data_count, ranges, range_count in stream_slices:
                 del data[:data_count]
                 del ranges[:range_count]
+            self.__recordShutdownStorage('stream', 'buffersUpdated')
             for symbol, updates in aRanges_new_updated.items():
                 for target, ranges in updates.items():
                     md[symbol][f'{target}s_availableRanges'] = ranges
@@ -1409,6 +1490,7 @@ class Worker:
                           color   = 'light_green')
     
     def __pp_saveFetchedData(self):
+        self.__recordShutdownStorage('fetch', 'called')
         #[2]: Instances
         md               = self.__marketData
         fReqs            = self.__fetchRequests
@@ -1550,8 +1632,11 @@ class Worker:
                 if nRemaining <= 0: break
             if nRemaining <= 0: break
         if not any(data_slice_counts[target] for target in ('kline', 'depth', 'aggTrade', 'metric')):
+            self.__recordShutdownStorage('fetch', 'emptySelection')
             return
-        if self.__checkDBBusy(): return
+        if self.__checkDBBusy():
+            self.__recordShutdownStorage('fetch', 'busySkip')
+            return
         
         #[4]: SQL Parameters
         pgParams_data = {'kline':    data_collected['kline'],
@@ -1572,6 +1657,7 @@ class Worker:
         #---[5-1]: Expected Behavior
         try:
             #[5-1-1]: Decompression (If Needed)
+            self.__recordShutdownStorage('fetch', 'sqlAttempt')
             decompressed_chunks = self.__decompressStorageChunks(pgCursor, pgParams_data, getattr(self, '_Worker__fetchedStorageRetry', False))
 
             #[5-1-2]: Data Insertion & Update
@@ -1593,9 +1679,11 @@ class Worker:
             #[5-1-4]: Commit
             pgConn.commit()
             dbUpdated = True
+            self.__recordShutdownStorage('fetch', 'committed')
             self.__fetchedStorageRetry = False
         #---[5-2]: Index Corruption Handling (Auto REINDEX)
         except psycopg2.errors.IndexCorrupted as e:
+            self.__recordShutdownStorage('fetch', 'sqlException', e)
             self.__fetchedStorageRetry = True
             pgConn.rollback()
             try:
@@ -1625,6 +1713,7 @@ class Worker:
                               color   = 'light_red')
         #---[5-3]: General Exception Handling
         except Exception as e:
+            self.__recordShutdownStorage('fetch', 'sqlException', e)
             self.__fetchedStorageRetry = True
             pgConn.rollback()
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Update DB With The Fetched Data. User Attention Advised.\n"
@@ -1661,6 +1750,7 @@ class Worker:
 
         #[6-2]: Buffer Length Counter Update
         saved_rows = sum(sum(counts.values()) for counts in data_slice_counts.values())
+        self.__recordShutdownStorage('fetch', 'buffersUpdated')
         with self.__fetchFlowLock:
             fReqs['validBufferLength'] -= (_FETCHSAVECHUNKSIZE - nRemaining)
             fReqs['bufferedRows'] = max(0, fReqs.get('bufferedRows', saved_rows)-saved_rows)

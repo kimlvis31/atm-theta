@@ -537,6 +537,8 @@ class MarketWorkerMemoryDiagnosticsTests(unittest.TestCase):
                     'recovery': {('BTCUSDT', 'metric'): object()}, 'recoveryQueue': [object()]}
         worker._Worker__fetchRequests = requests
         worker._Worker__fetchStatus = {'lastFetched': ('BTCUSDT', 'metric', 195)}
+        worker._Worker__fetchStatus.update(fetchSpeed_kline=1.25, fetchSpeed_depth=None,
+                                          fetchSpeed_aggTrade=2.5, fetchSpeed_metric=3.75)
         worker._Worker__lastFetchDispatchID = 9
         worker._Worker__diagnosticProcess = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1000, vms=2000))
         for suffix in ('', '_priority', '_stream', '_fetch'):
@@ -565,6 +567,7 @@ class MarketWorkerMemoryDiagnosticsTests(unittest.TestCase):
                          'pause=True', 'active=(0, 0, 0, 1)', 'pending=(0, 0, 0, 1)',
                          "'fetch': 1", 'lastDispatchID=9', 'fetchAge_s=5', 'saveAge_s=2'):
             self.assertIn(fragment, logs[0])
+        self.assertIn('fetchSpeeds=(1.25, None, 2.5, 3.75)', logs[0])
         self.assertEqual(requests['queuedRows'], 11)
         self.assertEqual(requests['bufferedRows'], 22)
         self.assertEqual(worker._Worker__taskQueue_fetch.qsize(), 1)
@@ -588,3 +591,78 @@ class MarketWorkerMemoryDiagnosticsTests(unittest.TestCase):
         worker._Worker__logger = unavailable
         with patch('live.core.market_data.market.time.perf_counter', return_value=130):
             worker._Worker__pp_memoryDiagnostic()
+
+
+class ShutdownStorageDiagnosticsTests(unittest.TestCase):
+    def fixture(self):
+        from live.core.market_data import market
+        worker = market.Worker.__new__(market.Worker)
+        worker._Worker__shuttingDown = True
+        state = {}
+        for target in ('kline', 'depth', 'aggTrade', 'metric'):
+            state[f'_stream_{target}s'] = {f'{target}s': [], 'ranges': []}
+            for kind in ('fill', 'refetch', 'import'):
+                state[f'_fetch_{target}s_{kind}'] = {'data': [], 'availableRanges': None}
+        worker._Worker__marketData = {'BTCUSDT': state}
+        logs = []
+        worker._Worker__logger = lambda **params: logs.append(params['message'])
+        return market, worker, state, logs
+
+    def test_shutdown_reports_fetch_and_stream_separately_with_bounded_samples(self):
+        market, worker, state, logs = self.fixture()
+        class LargeRows:
+            reads = 0
+            def __len__(self):
+                return 1_000_000
+            def __getitem__(self, index):
+                self.reads += 1
+                if self.reads > 32:
+                    raise AssertionError('Unbounded shutdown row scan')
+                return (index*60, index*60+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)
+        rows = LargeRows()
+        state['_fetch_metrics_fill'] = {'data': rows, 'availableRanges': [[0, 59_999_999]]}
+        state['_stream_metrics'] = {'metrics': [(60, 119, 1, None, 3, True, market.FORMATTEDDATATYPE_INCOMPLETE)],
+                                     'ranges': [[60, 119]]}
+        worker._Worker__recordShutdownStorage('fetch', 'called')
+        worker._Worker__recordShutdownStorage('fetch', 'busySkip')
+        worker._Worker__recordShutdownStorage('stream', 'called')
+        worker._Worker__recordShutdownStorage('stream', 'sqlAttempt')
+        worker._Worker__recordShutdownStorage('stream', 'committed')
+        worker._Worker__logShutdownStorage()
+        self.assertEqual(len(logs), 2)
+        self.assertIn('kind=fetch', logs[0])
+        self.assertIn('remainingRows=1000000', logs[0])
+        self.assertIn("'busySkip': 1", logs[0])
+        self.assertIn("'sampleRows': 32", logs[0])
+        self.assertIn('kind=stream', logs[1])
+        self.assertIn("'committed': 1", logs[1])
+        self.assertIn('remainingRows=1', logs[1])
+        self.assertEqual(rows.reads, 32)
+
+    def test_shutdown_events_are_inert_during_normal_work_and_hide_error_contents(self):
+        market, worker, state, logs = self.fixture()
+        worker._Worker__shuttingDown = False
+        worker._Worker__recordShutdownStorage('fetch', 'called')
+        worker._Worker__logShutdownStorage()
+        self.assertFalse(hasattr(worker, '_Worker__shutdownStorageDiagnostics'))
+        self.assertFalse(logs)
+        worker._Worker__shuttingDown = True
+        error = ValueError('sensitive SQL payload')
+        worker._Worker__recordShutdownStorage('fetch', 'sqlException', error)
+        worker._Worker__logShutdownStorage()
+        self.assertIn('ValueError', logs[0])
+        self.assertNotIn('sensitive SQL payload', ''.join(logs))
+        self.assertEqual(len(logs), 2)
+
+    def test_shutdown_diagnostic_failure_does_not_suppress_other_kind(self):
+        market, worker, state, logs = self.fixture()
+        class UnreadableRows:
+            def __len__(self):
+                return 1
+            def __getitem__(self, index):
+                raise ValueError('Diagnostic sampling unavailable')
+        state['_fetch_metrics_fill']['data'] = UnreadableRows()
+        worker._Worker__logShutdownStorage()
+        self.assertEqual(len(logs), 2)
+        self.assertIn('diagnosticUnavailable=ValueError', logs[0])
+        self.assertIn('kind=stream', logs[1])
