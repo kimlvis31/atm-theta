@@ -432,6 +432,7 @@ class LiveMultisymbolRecheck(unittest.TestCase):
             deliver('poll', tick)
             snapshot('poll')
             if late:
+                state['metrics'].clear()  # Simulate the regular announcement between poll and backfill.
                 deliver('stream', bucket)
                 snapshot('backfill')
                 self.assertEqual([row[0] for row in state['buffer']], [bucket])
@@ -446,11 +447,39 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                 snapshot('next_minute_'+str(attempt))
                 self.assertFalse(state['waitingFetch'])
                 self.assertEqual(state['lastStream'], (bucket+120, False))
-                self.assertEqual(state['lastInterval'][0], bucket+(60 if late else 120))
-                self.assertEqual([row[0] for row in state['buffer']],
-                                 [bucket, bucket+60, bucket+120] if late else [])
+                self.assertEqual(state['lastInterval'][0], bucket+120)
+                self.assertEqual(state['buffer'], [])
                 self.assertEqual([tick for tick, row in state['metrics'].items() if row[5]],
-                                 [] if late else [bucket, bucket+60])
+                                 [bucket, bucket+60])
+
+
+        # A late partial backfill must retain the older pending fields and leave
+        # the current interval and stream cursor unchanged, even out of order.
+        api = exchange()
+        self.addCleanup(close_exchange, api)
+        state = api._BinanceAPIManager__binance_TWM_StreamingData[S]['metrics']
+        process = api._BinanceAPIManager__processInternalStreamMessages_Metric
+        first = dict(e='metric', s=S, E=bucket, a=bucket+59, o=12.0, v=None, r=1.8409, x=False)
+        process(first)
+        process(dict(first, E=bucket+60, a=bucket+119), ignoreFetchWaitCheck=True)
+        state['metrics'].clear()
+        state['buffer'].extend([(bucket, bucket+59, None, 24.0, None, True, 0),
+                                (bucket, bucket+59, None, None, None, False, 0)])
+        process(dict(first, E=bucket+60, a=bucket+119, o=None, x=True), ignoreFetchWaitCheck=True)
+        self.assertEqual(state['metrics'][bucket][2:6], (12.0, 24.0, 1.8409, True))
+        self.assertEqual(state['lastInterval'][0], bucket+60)
+        self.assertEqual(state['lastStream'], (bucket+60, True))
+        self.assertEqual(state['buffer'], [])
+        self.assertNotIn('pendingIntervals', state)
+        before = dict(state['metrics'])
+        self.assertEqual(process(dict(first, x=True)), (S, 'metric', False))
+        self.assertEqual(state['metrics'], before)
+        retry = state['pollingRetry']
+        self.assertEqual(process(first, ignoreFetchWaitCheck=True), (S, 'metric', False))
+        self.assertEqual(state['metrics'], before)
+        self.assertEqual(state['pollingRetry'], retry)
+        process(dict(first, E=bucket+60, a=bucket+119, o=None, x=False), ignoreFetchWaitCheck=True)
+        self.assertEqual(state['lastStream'], (bucket+60, True))
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')

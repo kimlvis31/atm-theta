@@ -4808,6 +4808,16 @@ class BinanceAPIManager:
             if sd_symbol is None: return (None, None, False)
             sd_metrics = sd_symbol['metrics']
             sd_ls      = sd_metrics['lastStream']
+            active = sd_metrics['lastInterval']
+            if active is not None and sData_openTS < active[METRICINDEX_OPENTIME]:
+                self.__logger(message = (f"A Past Interval Timestamp Detected During Internal Metric Stream Handling. This Means A System Logic Failure. Developer Attention Advised.\n"
+                                         f" * Stream Data:                 {streamData}\n"
+                                         f" * Current  Interval Timestamp: {sData_openTS}\n"
+                                         f" * Previous Interval Timestamp: {active[METRICINDEX_OPENTIME]}"
+                                        ),
+                              logType = 'Warning',
+                              color   = 'light_red')
+                return (sData_symbol, 'metric', False)
             ftr        = None
             func_gnitt = auxiliaries.getNextIntervalTickTimestamp
             if sd_ls is not None:
@@ -4886,21 +4896,32 @@ class BinanceAPIManager:
                     db_intervalTS = m_openTS
 
                     #[1-5-2-2-2]: Interval Conditions Check
-                    #---[1-5-2-2-2-1]: Interval Reversal Check (Should Not Happen, Placed For Possible Debugging)
-                    if (lastInterval is not None) and (db_intervalTS < lastInterval[METRICINDEX_OPENTIME]):
-                        self.__logger(message = (f"A Past Interval Timestamp Detected During Internal Metric Stream Handling. This Means A System Logic Failure. Developer Attention Advised.\n"
-                                                 f" * Stream Data:                 {streamData}\n"
-                                                 f" * Current  Interval Timestamp: {db_intervalTS}\n"
-                                                 f" * Previous Interval Timestamp: {lastInterval[METRICINDEX_OPENTIME]}"
-                                                ),
-                                    logType = 'Warning', 
-                                    color   = 'light_red')
-                        return (sData_symbol, 'metric', False)
-                    #---[1-5-2-2-2-2]: Expected Cases
+                    #---[1-5-2-2-2-1]: Late Backfills May Precede The Active Interval
+                    isLate = lastInterval is not None and db_intervalTS < lastInterval[METRICINDEX_OPENTIME]
                     ic_newInterval = (lastInterval is None) or (lastInterval[METRICINDEX_OPENTIME] < db_intervalTS)
 
                     #[1-5-2-2-3]: On New Interval
                     if ic_newInterval:
+                        if (ignoreFetchWaitCheck and sd_metrics['waitingFetch'] and lastInterval is not None
+                                and not lastInterval[METRICINDEX_CLOSED]
+                                and ('metric', 'stream') in self.__binance_fetchRequests.get(sData_symbol, {})):
+                            pending = sd_metrics.setdefault('pendingIntervals', {})
+                            bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = m_openTS, mrktReg = None, nTicks = 0)
+                            expired = [ts for ts in pending if ts < bucket]
+                            for ts in expired:
+                                sd_metrics_metrics.setdefault(ts, pending.pop(ts))
+                            if expired:
+                                self.__logger(message = (f"Pending Metric Backfill Did Not Arrive Before The Next Metric Bucket. Available Fields Are Released Without Completing The Interval.\n"
+                                                         f" * Symbol: {sData_symbol}\n"
+                                                         f" * Timestamps: {expired}"),
+                                              logType = 'Warning',
+                                              color = 'light_magenta')
+                            if bucket <= lastInterval[METRICINDEX_OPENTIME]:
+                                pending[lastInterval[METRICINDEX_OPENTIME]] = tuple(lastInterval)
+                            else:
+                                sd_metrics_metrics.setdefault(lastInterval[METRICINDEX_OPENTIME], tuple(lastInterval))
+                            if not pending:
+                                sd_metrics.pop('pendingIntervals', None)
                         #[1-5-2-2-3-1]: Gap Filling (Dummy Metrics For Any Skipped Intervals)
                         if lastInterval is not None:
                             li_openTS = lastInterval[METRICINDEX_OPENTIME]
@@ -4919,24 +4940,37 @@ class BinanceAPIManager:
 
                     #[1-5-2-2-4]: This Interval Save
                     if lastInterval is not None and lastInterval[METRICINDEX_OPENTIME] == m_openTS:
-                        if lastInterval[2] is not None: m_oi      = lastInterval[2]
-                        if lastInterval[3] is not None: m_oiValue = lastInterval[3]
-                        if lastInterval[4] is not None: m_lsRatio = lastInterval[4]
-                        m_closed = lastInterval[METRICINDEX_CLOSED] or m_closed
+                        existing = lastInterval
+                    elif isLate:
+                        pending = sd_metrics.get('pendingIntervals')
+                        existing = pending.pop(m_openTS, None) if pending else None
+                        if pending is not None and not pending:
+                            sd_metrics.pop('pendingIntervals', None)
+                        if existing is None:
+                            existing = sd_metrics_metrics.get(m_openTS)
+                    else:
+                        existing = None
+                    if existing is not None:
+                        if existing[2] is not None: m_oi      = existing[2]
+                        if existing[3] is not None: m_oiValue = existing[3]
+                        if existing[4] is not None: m_lsRatio = existing[4]
+                        m_closed = existing[METRICINDEX_CLOSED] or m_closed
                     m_source = ((m_source if m_source in (FORMATTEDDATATYPE_FETCHED, FORMATTEDDATATYPE_STREAMED) else FORMATTEDDATATYPE_STREAMED)
                                 if m_oi is not None and m_oiValue is not None and m_lsRatio is not None
                                 else FORMATTEDDATATYPE_INCOMPLETE)
-                    lastInterval = [m_openTS,     #[0]: openTS
+                    interval     = [m_openTS,     #[0]: openTS
                                     m_closeTS,    #[1]: closeTS
                                     m_oi,         #[2]: open_interest
                                     m_oiValue,    #[3]: open_interest_value
                                     m_lsRatio,    #[4]: long_short_ratio
                                     m_closed,     #[5]: closed
                                     m_source]     #[6]: mType
-                    sd_metrics['lastInterval'] = lastInterval
+                    if lastInterval is None or lastInterval[METRICINDEX_OPENTIME] <= m_openTS:
+                        lastInterval = interval
+                        sd_metrics['lastInterval'] = lastInterval
 
                     #[1-5-2-2-5]: Interval Tuplization & Announcement Buffer Update
-                    sd_metrics_metrics[m_openTS] = tuple(lastInterval)
+                    sd_metrics_metrics[m_openTS] = tuple(interval)
 
                 #[1-5-2-3]: Clear Buffer
                 sd_metrics['buffer'].clear()
@@ -4951,7 +4985,7 @@ class BinanceAPIManager:
                         sd_metrics['pollingRetry'] = (bucket, attempts, time.time()+min(5*2**min(attempts-1, 3), 40))
 
             #[1-6]: Save The Last Stream
-            sd_metrics['lastStream'] = (sData_openTS, sData_closed)
+            sd_metrics['lastStream'] = (sData_openTS, sData_closed or (sd_ls is not None and sd_ls[0] == sData_openTS and sd_ls[1]))
 
             #[1-7]: Identifier Return
             if not ignoreFetchWaitCheck and sd_metrics['waitingFetch']: return (sData_symbol, 'metric', False)
