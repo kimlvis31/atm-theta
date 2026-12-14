@@ -602,12 +602,23 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                                        WHERE proc_schema='public' AND proc_name='market_compress_complete_chunks'
                                          AND config->>'schema'='public' ORDER BY job_id""")
                         replacements = cur.fetchall()
+                        current_jobs = {(row[0], str(row[1])) for row in jobs}
+                        job_ids = sorted({row[1] for row in jobs} |
+                                         {row[2] for row in replacements
+                                          if (row[0], row[1]) in current_jobs})
+                        cur.execute("""SELECT job_id, last_run_started_at::text, last_successful_finish::text,
+                                              last_run_status, job_status, total_runs, total_successes,
+                                              total_failures
+                                       FROM timescaledb_information.job_stats
+                                       WHERE job_id = ANY(%s) ORDER BY job_id""", (job_ids,))
+                        job_stats = cur.fetchall()
                         cur.execute("""SELECT count(*) FILTER (WHERE pg_get_userbyid(d.relowner)=pg_get_userbyid(j.owner::oid))
                                        FROM pg_class d CROSS JOIN timescaledb_information.jobs j
                                        WHERE d.oid='public.descriptors'::regclass AND j.hypertable_schema='public'
                                          AND j.proc_name='policy_compression'
                                          AND j.hypertable_name IN ('klines','depths','metrics','aggtrades')""")
                         emit('compression_jobs', jobs=jobs, chunks=chunks, replacements=replacements,
+                             job_stats=job_stats,
                              descriptor_owner_matches=cur.fetchone()[0])
                 elif mode == 'chunk_eof':
                     chunk_eof(conn)
