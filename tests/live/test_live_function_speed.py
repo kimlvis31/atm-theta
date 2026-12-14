@@ -43,6 +43,184 @@ TARGETS = {
 
 
 class LiveFunctionSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'final_drain',
+                         'Opt-in isolated original final-drain comparison')
+    def test_final_drain(self):
+        from pathlib import Path
+        import psycopg2
+        from psycopg2.pool import ThreadedConnectionPool
+        from test_live_stage_speed import select_source
+        root = select_source()
+        from edge_inputs import S, T, IPC, kline, lab
+        from test_live_history_writer import prepare_worker, guard
+        from live.core.market_data import market
+        self.assertTrue(Path(market.__file__).resolve().is_relative_to(root))
+        count = 1440
+        after_tick = os.environ.get('ATM_DRAIN_AFTER_TICK') == '1'
+        fetched = [(T+i*60, T+i*60+59, 10., 1000., 1.2, True, market.FORMATTEDDATATYPE_FETCHED)
+                   for i in range(count)]
+        streamed = [(T+(count+i)*60, T+(count+i)*60+59, 10., 1000., 1.2, True,
+                     market.FORMATTEDDATATYPE_STREAMED) for i in range(count)]
+        observations = {}
+        with lab() as (settings, schema):
+            for scenario in ('stream', 'fetch', 'mixed'):
+                samples = []
+                for iteration in range(8):
+                    prepare_started = time.perf_counter()
+                    pool = ThreadedConnectionPool(1, 3, **settings)
+                    worker = prepare_worker(IPC(), pool, [[kline()]])
+                    conn = worker._Worker__pgConn_write
+                    observer = None
+                    try:
+                        guard(conn, os.environ['ATM_WRITER_ID'])
+                        with conn.cursor() as cur:
+                            cur.execute('SELECT current_schema()')
+                            self.assertEqual(cur.fetchone(), (schema,))
+                            cur.execute('DELETE FROM metrics WHERE symbol=%s', (S,))
+                            cur.execute('DELETE FROM descriptors WHERE symbol=%s', (S,))
+                            cur.execute('INSERT INTO descriptors(symbol,kline_firstopents) VALUES(%s,%s)', (S, T))
+                        conn.commit()
+                        observer = psycopg2.connect(**settings)
+                        guard(observer, os.environ['ATM_WRITER_ID'])
+                        with observer.cursor() as cur:
+                            cur.execute("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type='IO'")
+                            self.assertEqual(cur.fetchone()[0], 0, 'Real IO wait present; equal no-IO comparison unavailable')
+                        observer.rollback()
+                        state = worker._Worker__marketData[S]
+                        empty_tick_seconds = None
+                        empty_tick_finished = None
+                        if after_tick:
+                            self.assertEqual(worker._Worker__pendingFetchRows(), 0)
+                            self.assertTrue(all(not state[f'_stream_{target}s'][target+'s'] and
+                                                not state[f'_stream_{target}s']['ranges']
+                                                for target in ('kline', 'depth', 'aggTrade', 'metric')))
+                            tick_started = time.perf_counter()
+                            with redirect_stdout(io.StringIO()):
+                                worker.runPeriodicProcesses()
+                            empty_tick_finished = time.perf_counter()
+                            empty_tick_seconds = empty_tick_finished-tick_started
+                        with redirect_stdout(io.StringIO()):
+                            if scenario in ('fetch', 'mixed'):
+                                worker._Worker__fetchRequests['active']['metric'][77] = dict(
+                                    symbol=S, type='FILL', fetchedRanges=[], fetchTargetRanges=[[T, T+count*60-1]])
+                                worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', 77,
+                                    dict(target='metric', fetchedRange=[T, T+count*60-1],
+                                         status='complete', data=fetched.copy()))
+                                worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+                            if scenario in ('stream', 'mixed'):
+                                for row in streamed:
+                                    worker._Worker__far_onMetricStreamReceival('BINANCEAPI', S, row)
+                                    worker._Worker__th_onDataStreamReceival(worker._Worker__taskQueue_stream.get_nowait())
+                        state = worker._Worker__marketData[S]
+                        expected_stream = count if scenario in ('stream', 'mixed') else 0
+                        expected_fetch = count if scenario in ('fetch', 'mixed') else 0
+                        self.assertEqual(len(state['_stream_metrics']['metrics']), expected_stream)
+                        self.assertEqual(len(state['_fetch_metrics_fill']['data']), expected_fetch)
+                        # Use the real stop sentinel and unchanged producer/final-save/close sequence.
+                        worker._Worker__taskQueue_priority.put(None)
+                        prepare_seconds = time.perf_counter()-prepare_started
+                        calls, busy_checks, entered = [], [], {}
+                        methods = {
+                            market.Worker._Worker__pp_saveStreamedData.__code__: 'stream',
+                            market.Worker._Worker__pp_saveFetchedData.__code__: 'fetch'}
+                        busy_code = market.Worker._Worker__checkDBBusy.__code__
+
+                        def profile(frame, event, arg):
+                            kind = methods.get(frame.f_code)
+                            if kind is not None and frame.f_locals.get('self') is worker:
+                                if event == 'call':
+                                    parent = frame.f_back
+                                    phase = 'final_fetch_tail'
+                                    while parent is not None:
+                                        if parent.f_code is market.Worker.runPeriodicProcesses.__code__:
+                                            phase = 'forced_periodic' if parent.f_locals.get('ignoreTimer', False) else 'ordinary_periodic'
+                                            break
+                                        parent = parent.f_back
+                                    entered[id(frame)] = (time.perf_counter(),
+                                        bool(getattr(worker, '_Worker__finalStorageDrain', False)),
+                                        len(state['_stream_metrics']['metrics']) if kind == 'stream' else worker._Worker__pendingFetchRows(), phase)
+                                elif event == 'return':
+                                    start, final, rows, phase = entered.pop(id(frame))
+                                    calls.append(dict(kind=kind, seconds=time.perf_counter()-start,
+                                        phase=phase, final_storage_drain=final, rows_before=rows,
+                                        rows_after=len(state['_stream_metrics']['metrics']) if kind == 'stream' else worker._Worker__pendingFetchRows()))
+                            elif frame.f_code is busy_code and event == 'return' and frame.f_locals.get('self') is worker:
+                                busy_checks.append(dict(returned_busy=bool(arg),
+                                    final_storage_drain=bool(getattr(worker, '_Worker__finalStorageDrain', False)),
+                                    check_error=bool(getattr(worker, '_Worker__dbBusyCheckError', False))))
+
+                        previous_profile = sys.getprofile()
+                        with redirect_stdout(io.StringIO()):
+                            sys.setprofile(profile)
+                            start = time.perf_counter()
+                            tick_to_shutdown_seconds = None if empty_tick_finished is None else start-empty_tick_finished
+                            try:
+                                worker._Worker__processLoop()
+                            finally:
+                                ended = time.perf_counter()
+                                sys.setprofile(previous_profile)
+                        self.assertIsNone(worker._Worker__shutdownError)
+                        self.assertFalse(state['_stream_metrics']['ranges'])
+                        self.assertEqual(worker._Worker__pendingFetchRows(), 0)
+                        self.assertEqual(worker._Worker__fetchRequests['queuedRows'], 0)
+                        self.assertEqual(worker._Worker__fetchRequests['bufferedRows'], 0)
+                        self.assertEqual(worker._Worker__fetchRequests['validBufferLength'], 0)
+                        self.assertTrue(all(not item['returned_busy'] and not item['check_error'] for item in busy_checks),
+                                        'Observed busy/check-error path is outside the equal no-IO benchmark')
+                        read_started = time.perf_counter()
+                        with observer.cursor() as cur:
+                            cur.execute('SELECT mtype,count(*),min(t_open),max(t_open),'
+                                        'bool_and(COALESCE(t_close=t_open+59 AND open_interest=10 AND '
+                                        'open_interest_value=1000 AND long_short_ratio=1.2,false)) '
+                                        'FROM metrics WHERE symbol=%s GROUP BY mtype ORDER BY mtype', (S,))
+                            rows = cur.fetchall()
+                        observer.rollback()
+                        read_seconds = time.perf_counter()-read_started
+                        expected = []
+                        if expected_fetch:
+                            expected.append((market.FORMATTEDDATATYPE_FETCHED, count, T, T+(count-1)*60, True))
+                        if expected_stream:
+                            expected.append((market.FORMATTEDDATATYPE_STREAMED, count, T+count*60, T+(2*count-1)*60, True))
+                        self.assertEqual(rows, sorted(expected))
+                        self.assertTrue(any(call['kind'] == 'stream' for call in calls))
+                        self.assertTrue(any(call['kind'] == 'fetch' for call in calls))
+                        if iteration:
+                            samples.append(dict(shutdown_seconds=ended-start,
+                                stream_save_seconds=sum(call['seconds'] for call in calls if call['kind'] == 'stream'),
+                                fetch_save_seconds=sum(call['seconds'] for call in calls if call['kind'] == 'fetch'),
+                                prepare_seconds=prepare_seconds, readback_seconds=read_seconds,
+                                empty_tick_seconds=empty_tick_seconds,
+                                tick_to_shutdown_seconds=tick_to_shutdown_seconds,
+                                ordinary_periodic_save_calls=sum(call['phase'] == 'ordinary_periodic' for call in calls),
+                                forced_stream_save_seconds=sum(call['seconds'] for call in calls
+                                    if call['kind'] == 'stream' and call['phase'] == 'forced_periodic'),
+                                forced_fetch_save_seconds=sum(call['seconds'] for call in calls
+                                    if call['kind'] == 'fetch' and call['phase'] in ('forced_periodic', 'final_fetch_tail')),
+                                save_calls=calls, busy_checks=busy_checks,
+                                committed_rows=expected_stream+expected_fetch))
+                    finally:
+                        if observer is not None:
+                            observer.close()
+                        worker._Worker__taskPool.shutdown(wait=True)
+                        if not conn.closed:
+                            worker._Worker__pgCursor_write.close()
+                            conn.rollback()
+                        if not pool.closed:
+                            pool.closeall()
+                observations[scenario] = samples
+        print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='final_drain',
+            after_empty_periodic_tick=after_tick,
+            rows_per_buffer=count, warmups_per_scenario=1, samples_per_scenario=7,
+            observations=observations, external_requests=0,
+            scope='Unchanged original processLoop stop-sentinel path: producer shutdown, forced saves and pool close. '
+                  'Real buffers populated through original handlers; no fake busy, timer patch or sleeps. '
+                  'Profiling observes save calls without substituting methods; preparation and independent DB readback '
+                  'are outside shutdown timing. An ordinary shutdown periodic save may precede the final forced save; '
+                  'per-call phase, rows and finalStorageDrain flag disclose this. ATM_DRAIN_AFTER_TICK=1 '
+                  'runs one real empty-buffer periodic tick before inputs arrive; preparation tick is outside timing. '
+                  'All seven measured samples remain included even if a normal periodic tick becomes due. '
+                  'No IO-wait scenario is claimed.')))
+
     @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_cursor',
                          'Opt-in isolated Metric cursor comparison')
     def test_metric_cursor(self):
