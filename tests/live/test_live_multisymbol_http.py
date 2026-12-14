@@ -597,6 +597,144 @@ class MetricRollingThrottleCheckpoint(MetricHTTPCheckpoint):
         self.assertEqual(len(self.api._BinanceAPIManager__metricRESTThrottle['requests']), 1)
 
 
+class APIMemoryOwnershipCheckpoint(unittest.TestCase):
+    def setUp(self):
+        from live.core.exchange.binance_api import BinanceAPIManager
+        self.api = BinanceAPIManager.__new__(BinanceAPIManager)
+        self.logger = Mock()
+        self.api._BinanceAPIManager__logger = self.logger
+        self.api._BinanceAPIManager__binance_fetchRequests = {}
+        self.psutil = Mock()
+        self.psutil.Process.return_value.memory_info.return_value.rss = 123456
+
+    def test_metadata_counts_do_not_traverse_payloads_or_consume_futures(self):
+        from concurrent.futures import Future
+
+        class RowsWithoutTraversal(list):
+            def __iter__(self):
+                raise AssertionError('Payload traversal is forbidden')
+
+            def __getitem__(self, index):
+                raise AssertionError('Payload indexing is forbidden')
+
+        completed, running, pending = Future(), Future(), Future()
+        completed.set_result(b'12345678')
+        running.set_running_or_notify_cancel()
+        for future in (completed, running, pending):
+            future.result = Mock(side_effect=AssertionError('Future consumption is forbidden'))
+            future.done = Mock(side_effect=AssertionError('Use stored metadata only'))
+        rows = RowsWithoutTraversal([('private-row',), ('private-row',)])
+        self.api._BinanceAPIManager__binance_fetchRequests = {'private-symbol': {
+            ('metric', 'dm'): deque([{'_status': 'handleTasks', '_GBVFFuture': pending,
+                                     '_tasks': [
+                                         {'source': 'VISION', 'status': 'waitingResult', 'future': completed},
+                                         {'source': 'REST', 'status': 'formatted', 'future': running,
+                                          'data': rows, 'metricOI': rows}]}])}}
+        self.api._BinanceAPIManager__binance_TWM_StreamingData = {'private-symbol': {
+            'metrics': {'metrics': {1: None}, 'buffer': [None, None]}}}
+        self.api._BinanceAPIManager__fetchDispatches = {9: (3, 100)}
+        self.api._BinanceAPIManager__fetchDispatchRows = 3
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', return_value=100), patch(
+                'live.core.exchange.binance_api.time.perf_counter', return_value=1):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+        message = self.logger.call_args.kwargs['message']
+        counts = json.loads(message.split('counts=', 1)[1])
+        self.assertEqual(counts['requests'], {'metric/dm/handleTasks': 1})
+        self.assertEqual(counts['futures'], {'metric/dm/discovery/PENDING': 1,
+                                          'metric/dm/VISION/FINISHED': 1,
+                                          'metric/dm/REST/RUNNING': 1})
+        self.assertEqual(counts['payload']['metric/dm/VISION/completed_future_bytes'], 8)
+        self.assertEqual(counts['payload']['metric/dm/REST/formatted_rows'], 2)
+        self.assertEqual(counts['metric_oi_cache_rows'], 2)
+        self.assertEqual(counts['dispatch_wait_tasks'], 1)
+        self.assertEqual((counts['ack_pending'], counts['ack_rows']), (1, 3))
+        self.assertEqual(counts['stream_items']['metrics'], 1)
+        self.assertEqual(counts['buffer_items']['metrics'], 2)
+        self.assertEqual(counts['total_task_count'], 2)
+        self.assertEqual(counts['inspected_task_count'], 2)
+        self.assertFalse(counts['truncated'])
+        self.assertGreaterEqual(counts['scan_ms'], 0)
+        for future in (completed, running, pending):
+            future.result.assert_not_called()
+            future.done.assert_not_called()
+        self.assertNotIn('private-symbol', message)
+        self.assertNotIn('private-row', message)
+        self.assertIn('rss_bytes=123456', message)
+        self.assertIn('pid=', message)
+        self.assertNotIn('\n', message)
+
+    def test_task_count_cap_preserves_full_totals_and_rotates_sample(self):
+        task = {'source': 'REST', 'status': 'pending'}
+        requests = deque([{'_status': 'handleTasks', '_tasks': [task]*8193},
+                          {'_status': 'handleTasks', '_tasks': [{'source': 'VISION', 'status': 'formatted'}]},
+                          {'_status': 'pending', '_tasks': None}])
+        self.api._BinanceAPIManager__binance_fetchRequests = {'private-symbol': {('metric', 'dm'): requests}}
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', side_effect=[100, 130]), patch(
+                'live.core.exchange.binance_api.time.perf_counter', return_value=1):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START+30)
+        first, second = [json.loads(call.kwargs['message'].split('counts=', 1)[1])
+                         for call in self.logger.call_args_list]
+        for counts in (first, second):
+            self.assertEqual(counts['total_task_count'], 8194)
+            self.assertEqual(counts['inspected_task_count'], 8192)
+            self.assertTrue(counts['truncated'])
+            self.assertEqual(sum(counts['requests'].values()), 3)
+            self.assertEqual(counts['scan_ms'], 0)
+        self.assertNotIn('metric/dm/VISION/formatted', first['tasks'])
+        self.assertEqual(second['tasks']['metric/dm/VISION/formatted'], 1)
+
+    def test_task_time_budget_stops_sample_and_next_scan_continues(self):
+        tasks = [{'source': 'REST', 'status': stage} for stage in ('pending', 'formatted', 'complete')]
+        self.api._BinanceAPIManager__binance_fetchRequests = {'private-symbol': {
+            ('metric', 'dm'): deque([{'_status': 'handleTasks', '_tasks': tasks}])}}
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', side_effect=[100, 130]), patch(
+                'live.core.exchange.binance_api.time.perf_counter',
+                side_effect=[1, 1, 1.011, 1.012, 2, 2, 2.011, 2.012]):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START+30)
+        first, second = [json.loads(call.kwargs['message'].split('counts=', 1)[1])
+                         for call in self.logger.call_args_list]
+        for counts in (first, second):
+            self.assertEqual(counts['total_task_count'], 3)
+            self.assertEqual(counts['inspected_task_count'], 1)
+            self.assertTrue(counts['truncated'])
+            self.assertEqual(counts['scan_ms'], 12)
+        self.assertEqual(first['tasks'], {'metric/dm/REST/pending': 1})
+        self.assertEqual(second['tasks'], {'metric/dm/REST/formatted': 1})
+
+    def test_memory_summary_reaches_stdout_without_metric_recovery_and_is_periodic(self):
+        from live.core.exchange.binance_api import BinanceAPIManager
+        self.api.config_BinanceAPI = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
+        self.api._BinanceAPIManager__logger = BinanceAPIManager._BinanceAPIManager__logger.__get__(self.api)
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', side_effect=[100, 129.999, 130]), patch('builtins.print') as printed:
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START+29.999)
+            self.assertEqual(printed.call_count, 1)
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START+30)
+        self.assertEqual(printed.call_count, 2)
+        self.assertIn('API Memory Ownership Summary', printed.call_args.args[0])
+        self.assertEqual(self.psutil.Process.call_count, 2)
+
+    def test_observation_failure_is_isolated_and_reports_only_exception_type(self):
+        requests = Mock()
+        requests.values.side_effect = RuntimeError('private-exception-marker')
+        self.api._BinanceAPIManager__binance_fetchRequests = requests
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=100):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+        message = self.logger.call_args.kwargs['message']
+        self.assertIn('unavailable', message)
+        self.assertIn('error=RuntimeError', message)
+        self.assertNotIn('private-exception-marker', message)
+        self.logger.side_effect = RuntimeError('logger failure')
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=130):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START+30)
+
+
 class OfflineRetryWindow(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_MULTI_HTTP') == 'retry_window',
                          'Explicit offline minute-boundary diagnostic required')

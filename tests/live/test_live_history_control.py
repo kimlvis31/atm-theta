@@ -414,3 +414,67 @@ class MetricRecentRecoveryTests(unittest.TestCase):
                 self.assertFalse(calls)
                 if blocked != 'shutdown':
                     self.assertIn(('BTCUSDT', 'metric'), requests['recovery'])
+
+
+class MarketWorkerMemoryDiagnosticsTests(unittest.TestCase):
+    def fixture(self):
+        from live.core.market_data.market import Worker
+        from types import SimpleNamespace
+        worker = Worker.__new__(Worker)
+        requests = {'queuedRows': 11, 'bufferedRows': 22, 'validBufferLength': 20,
+                    'pauseRequested': True, 'lastProcessTime_ns': 98_000_000_000,
+                    'active': {'metric': {7: object()}}, 'pending': {'metric': {'BTCUSDT'}},
+                    'recovery': {('BTCUSDT', 'metric'): object()}, 'recoveryQueue': [object()]}
+        worker._Worker__fetchRequests = requests
+        worker._Worker__fetchStatus = {'lastFetched': ('BTCUSDT', 'metric', 195)}
+        worker._Worker__lastFetchDispatchID = 9
+        worker._Worker__diagnosticProcess = SimpleNamespace(memory_info=lambda: SimpleNamespace(rss=1000, vms=2000))
+        for suffix in ('', '_priority', '_stream', '_fetch'):
+            setattr(worker, '_Worker__taskQueue'+suffix, queue.Queue())
+        worker._Worker__taskQueue_fetch.put(object())
+        class UnreadableRows:
+            def __iter__(self):
+                raise AssertionError('Diagnostic must not traverse market rows')
+            def values(self):
+                raise AssertionError('Diagnostic must not traverse market states')
+        worker._Worker__marketData = UnreadableRows()
+        logs = []
+        worker._Worker__logger = lambda **params: logs.append(params['message'])
+        return worker, requests, logs
+
+    def test_periodic_snapshot_is_bounded_and_preserves_fetch_state(self):
+        from unittest.mock import patch
+        worker, requests, logs = self.fixture()
+        with patch('live.core.market_data.market.time.perf_counter', return_value=100), \
+             patch('live.core.market_data.market.time.perf_counter_ns', return_value=100_000_000_000), \
+             patch('live.core.market_data.market.time.time', return_value=200):
+            worker._Worker__pp_memoryDiagnostic()
+            worker._Worker__pp_memoryDiagnostic()
+        self.assertEqual(len(logs), 1)
+        for fragment in ('rssBytes=1000', 'vmsBytes=2000', 'queuedRows=11', 'bufferedRows=22',
+                         'pause=True', 'active=(0, 0, 0, 1)', 'pending=(0, 0, 0, 1)',
+                         "'fetch': 1", 'lastDispatchID=9', 'fetchAge_s=5', 'saveAge_s=2'):
+            self.assertIn(fragment, logs[0])
+        self.assertEqual(requests['queuedRows'], 11)
+        self.assertEqual(requests['bufferedRows'], 22)
+        self.assertEqual(worker._Worker__taskQueue_fetch.qsize(), 1)
+        with patch('live.core.market_data.market.time.perf_counter', return_value=130):
+            worker._Worker__pp_memoryDiagnostic()
+        self.assertEqual(len(logs), 2)
+
+    def test_unavailable_os_and_queue_metrics_do_not_interrupt_worker(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        worker, requests, logs = self.fixture()
+        def unavailable(**unused):
+            raise OSError('Unavailable diagnostic metric')
+        worker._Worker__diagnosticProcess = SimpleNamespace(memory_info=unavailable)
+        worker._Worker__taskQueue_fetch = SimpleNamespace(qsize=unavailable)
+        with patch('live.core.market_data.market.time.perf_counter', return_value=100):
+            worker._Worker__pp_memoryDiagnostic()
+        self.assertEqual(len(logs), 1)
+        self.assertIn('rssBytes=None', logs[0])
+        self.assertIn("'fetch': None", logs[0])
+        worker._Worker__logger = unavailable
+        with patch('live.core.market_data.market.time.perf_counter', return_value=130):
+            worker._Worker__pp_memoryDiagnostic()

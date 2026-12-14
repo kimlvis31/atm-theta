@@ -296,6 +296,7 @@ class BinanceAPIManager:
 
             #Check network and server connection every certain interval
             if _CONNECTIONSCHECKINTERVAL_NS <= t_current_ns-self.__connection_lastConnectionsCheck_ns:
+                self.__flushMemoryDiagnostics(time.time())
                 self.__flushMetricRESTEvidence(time.time())
                 self.__flushRecentRecoveryDiagnostics(time.time())
                 self.__checkConnections()
@@ -2006,6 +2007,130 @@ class BinanceAPIManager:
                 if not frs_symbol[rID]: del frs_symbol[rID]
                 #[7-2-4]: Current Target Update
                 self.__binance_fetchRequests_currentTarget = None
+
+    def __flushMemoryDiagnostics(self, t_current):
+        # Metadata only: never traverse row payloads or consume/wait for a future.
+        try:
+            now = time.monotonic()
+            last = getattr(self, '_BinanceAPIManager__memoryDiagnosticLast', None)
+            if last is not None and now-last < 30:
+                return
+            self.__memoryDiagnosticLast = now
+            scanStarted = time.perf_counter()
+            counts = {'requests': {}, 'tasks': {}, 'futures': {}, 'payload': {},
+                      'stream_items': {}, 'buffer_items': {}, 'metric_oi_cache_rows': 0,
+                      'dispatch_wait_tasks': 0, 'total_task_count': 0,
+                      'inspected_task_count': 0, 'truncated': False}
+
+            def increment(group, key, amount = 1):
+                group[key] = group.get(key, 0)+amount
+
+            def payload(value, owner, knownRows = False):
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    increment(counts['payload'], owner+'_bytes', value.nbytes if isinstance(value, memoryview) else len(value))
+                elif isinstance(value, (list, tuple, dict, deque)):
+                    increment(counts['payload'], owner+('_rows' if knownRows else '_items'), len(value))
+                elif isinstance(value, polars.DataFrame):
+                    increment(counts['payload'], owner+'_rows', value.height)
+
+            seenFutures = set()
+
+            def future(value, owner):
+                if value is None or id(value) in seenFutures:
+                    return
+                seenFutures.add(id(value))
+                # concurrent.futures.Future's already stored fields; result() is forbidden here.
+                metadata = getattr(value, '__dict__', {})
+                state = metadata.get('_state', 'unknown')
+                increment(counts['futures'], owner+'/'+state)
+                if state == 'FINISHED':
+                    payload(metadata.get('_result'), owner+'/completed_future')
+
+            taskGroups = []
+            for requests in getattr(self, '_BinanceAPIManager__binance_fetchRequests', {}).values():
+                for (target, cause), queue in requests.items():
+                    for request in queue:
+                        owner = target+'/'+cause
+                        increment(counts['requests'], owner+'/'+request['_status'])
+                        future(request.get('_GBVFFuture'), owner+'/discovery')
+                        payload(request.get('_GBVFResult'), owner+'/discovery')
+                        tasks = request.get('_tasks')
+                        if tasks:
+                            counts['total_task_count'] += len(tasks)
+                            taskGroups.append((owner, cause, tasks))
+            totalTasks = counts['total_task_count']
+            if totalTasks:
+                sampleStart = getattr(self, '_BinanceAPIManager__memoryDiagnosticTaskCursor', 0) % totalTasks
+                groupIndex, taskIndex = 0, sampleStart
+                while taskIndex >= len(taskGroups[groupIndex][2]):
+                    taskIndex -= len(taskGroups[groupIndex][2])
+                    groupIndex += 1
+                taskScanStarted = time.perf_counter()
+                for _ in range(min(totalTasks, 8192)):
+                    if counts['inspected_task_count'] and time.perf_counter()-taskScanStarted >= 0.010:
+                        break
+                    owner, cause, tasks = taskGroups[groupIndex]
+                    task = tasks[taskIndex]
+                    source, stage = task['source'], task['status']
+                    taskOwner = owner+'/'+source
+                    increment(counts['tasks'], taskOwner+'/'+stage)
+                    future(task.get('future'), taskOwner)
+                    payload(task.get('data'), taskOwner+'/'+stage,
+                            knownRows = source == 'REST' and stage == 'formatted')
+                    cachedOI = task.get('metricOI')
+                    if isinstance(cachedOI, list): counts['metric_oi_cache_rows'] += len(cachedOI)
+                    if cause == 'dm' and stage == 'formatted': counts['dispatch_wait_tasks'] += 1
+                    counts['inspected_task_count'] += 1
+                    taskIndex += 1
+                    if taskIndex == len(tasks):
+                        taskIndex = 0
+                        groupIndex = (groupIndex+1) % len(taskGroups)
+                self.__memoryDiagnosticTaskCursor = (sampleStart+counts['inspected_task_count']) % totalTasks
+                # Task-derived counts are a rotating partial sample when truncated is true.
+                counts['truncated'] = counts['inspected_task_count'] < totalTasks
+            for requests in getattr(self, '_BinanceAPIManager__binance_firstOpenTSSearchRequests', {}).values():
+                for target, request in requests.items():
+                    if request is None:
+                        continue
+                    increment(counts['requests'], target+'/first_open/'+request['_status'])
+                    future(request.get('_GBVFFuture'), target+'/first_open/discovery')
+                    future(request.get('_DBVFFuture'), target+'/first_open/download')
+            for symbol in getattr(self, '_BinanceAPIManager__binance_TWM_StreamingData', {}).values():
+                for container in ('klines', 'depths', 'aggTrades', 'metrics'):
+                    data = symbol.get(container, {})
+                    increment(counts['stream_items'], container, len(data.get(container, ())))
+                    increment(counts['buffer_items'], container, len(data.get('buffer', ())))
+                    if container == 'metrics':
+                        increment(counts['stream_items'], 'metric_pending_intervals', len(data.get('pendingIntervals', ())))
+                    if container == 'depths':
+                        increment(counts['stream_items'], 'depth_bid_levels', len(data.get('dMap_bids', ())))
+                        increment(counts['stream_items'], 'depth_ask_levels', len(data.get('dMap_asks', ())))
+            streamQueue = getattr(self, '_BinanceAPIManager__binance_TWM_StreamQueue', ())
+            counts['stream_queue_items'] = len(streamQueue)
+            counts['connection_buffer_items'] = sum(len(connection.get('buffer', ())) for connection in
+                getattr(self, '_BinanceAPIManager__binance_TWM_Connections', {}).values())
+            counts['ack_pending'] = len(getattr(self, '_BinanceAPIManager__fetchDispatches', {}))
+            counts['ack_rows'] = getattr(self, '_BinanceAPIManager__fetchDispatchRows', 0)
+            evidence = getattr(self, '_BinanceAPIManager__metricRESTEvidence', {})
+            counts['cache_items'] = {'metric_evidence': len(evidence.get('entries', {})),
+                                     'metric_evidence_dirty': len(evidence.get('dirty', ())),
+                                     'depth_price_normalization': self.__normalizeDepthPrice.cache_info().currsize}
+            rss, rssError = None, None
+            try:
+                import psutil
+                rss = psutil.Process(os.getpid()).memory_info().rss
+            except Exception as error:
+                rssError = type(error).__name__
+            counts['scan_ms'] = round((time.perf_counter()-scanStarted)*1000, 3)
+            self.__logger(message = (f"API Memory Ownership Summary pid={os.getpid()} unix_s={t_current} "
+                                     f"rss_bytes={rss} rss_error={rssError} counts={json.dumps(counts, sort_keys=True)}"),
+                          logType = 'Diagnostic', color = 'light_yellow')
+        except Exception as error:
+            try:
+                self.__logger(message = f"API Memory Ownership Summary unavailable pid={os.getpid()} unix_s={t_current} error={type(error).__name__}",
+                              logType = 'Diagnostic', color = 'light_yellow')
+            except Exception:
+                pass
 
     def __countRecoveryOutstandingFutures(self):
         count = 0

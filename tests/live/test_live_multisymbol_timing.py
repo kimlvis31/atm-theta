@@ -96,6 +96,82 @@ def snapshot(conn, symbols, minute, phase, check_deadline, observer):
     return complete
 
 
+def process_sample(process, created):
+    """Best-effort process counters only; failures never escape into DB sampling."""
+    started, tick = time.time(), time.monotonic()
+    result = {'started_epoch': started, 'root_pid': process.pid,
+              'root_created_epoch': created, 'members': [], 'errors': []}
+    fields = ('rss_bytes', 'private_bytes', 'peak_wset_bytes', 'threads',
+              'cpu_user_seconds', 'cpu_system_seconds', 'cpu_total_seconds')
+    totals = dict.fromkeys(fields, 0)
+    samples = dict.fromkeys(fields, 0)
+
+    def error(pid, operation, exc):
+        result['errors'].append({'pid': pid, 'operation': operation,
+                                 'error_type': type(exc).__name__})
+
+    try:
+        # Never enumerate descendants of a reused MAIN PID.
+        if abs(process.create_time()-created) > 0.01:
+            result['errors'].append({'pid': process.pid, 'operation': 'identity',
+                                     'error_type': 'ProcessIdentityChanged'})
+            members = []
+        else:
+            members = [process]
+            try:
+                members.extend(process.children(recursive=True))
+            except Exception as exc:
+                error(process.pid, 'children', exc)
+        seen = set()
+        for member in members:
+            if member.pid in seen:
+                continue
+            seen.add(member.pid)
+            item = {'pid': member.pid, 'created_epoch': None, 'ppid': None,
+                    **dict.fromkeys(fields)}
+            result['members'].append(item)
+            try:
+                with member.oneshot():
+                    for name, read in (('created_epoch', member.create_time),
+                                       ('ppid', member.ppid), ('threads', member.num_threads)):
+                        try:
+                            item[name] = read()
+                        except Exception as exc:
+                            error(member.pid, name, exc)
+                    try:
+                        memory = member.memory_info()
+                        item['rss_bytes'] = memory.rss
+                        item['private_bytes'] = getattr(memory, 'private', None)
+                        item['peak_wset_bytes'] = getattr(memory, 'peak_wset', None)
+                    except Exception as exc:
+                        error(member.pid, 'memory_info', exc)
+                    try:
+                        cpu = member.cpu_times()
+                        item['cpu_user_seconds'] = cpu.user
+                        item['cpu_system_seconds'] = cpu.system
+                        item['cpu_total_seconds'] = cpu.user+cpu.system
+                    except Exception as exc:
+                        error(member.pid, 'cpu_times', exc)
+            except Exception as exc:
+                error(member.pid, 'oneshot', exc)
+            for name in fields:
+                if item[name] is not None:
+                    totals[name] += item[name]
+                    samples[name] += 1
+    except Exception as exc:
+        error(process.pid, 'process_sample', exc)
+    result.update(ended_epoch=time.time(), duration_ms=round((time.monotonic()-tick)*1000, 3),
+                  process_count=len(result['members']),
+                  totals={name: totals[name] if samples[name] else None for name in fields},
+                  contributing_processes=samples,
+                  limitation='Sequential MAIN/descendant snapshot; exits or access errors may omit counters '
+                             'or descendants. CPU is cumulative user+system seconds, not CPU percent. '
+                             'Memory totals sum available process counters, including shared RSS pages; '
+                             'sum of peak working sets is not a simultaneous tree peak. '
+                             'Unsupported optional counters are null; totals may be partial.')
+    return result
+
+
 class LiveMultisymbolTiming(unittest.TestCase):
     def test_observe_database_timing(self):
         mode = os.environ.get('ATM_MULTI_TIMING')
@@ -152,6 +228,7 @@ class LiveMultisymbolTiming(unittest.TestCase):
                     rows, report = query(conn, STAGES, None, deadline)
                     emit('stage_sample', epoch=report['started_epoch'], query=report,
                          observer_rss_bytes=observer.memory_info().rss,
+                         process_tree=process_sample(process, created),
                          activity=[dict(backend=backend, kind=kind, wait_type=wait_type, wait=wait,
                                         statement_seconds=age, transaction_seconds=transaction)
                                    for backend, kind, wait_type, wait, age, transaction in rows])

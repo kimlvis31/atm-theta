@@ -355,7 +355,8 @@ class Worker:
         #---[6-3]: Periodic Processes (Regularly Processed Functions Whenever Queue Empty Timeout Occurs)
         self.__periodicProcesses = {'saveStreamedData':  self.__pp_saveStreamedData,
                                     'saveFetchedData':   self.__pp_saveFetchedData,
-                                    'sendFetchRequests': self.__pp_sendFetchRequests}
+                                    'sendFetchRequests': self.__pp_sendFetchRequests,
+                                    'memoryDiagnostic': self.__pp_memoryDiagnostic}
         self.__periodicProcess_lastRun_ns            = 0
         self.__periodicProcess_lastStreamDataSaved_s = 0
         
@@ -686,6 +687,47 @@ class Worker:
 
 
     #Periodic Processes -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __pp_memoryDiagnostic(self):
+        now = time.perf_counter()
+        if now-getattr(self, '_Worker__lastMemoryDiagnostic', float('-inf')) < 30:
+            return
+        self.__lastMemoryDiagnostic = now
+        try:
+            rss, vms = None, None
+            try:
+                process = getattr(self, '_Worker__diagnosticProcess', None)
+                if process is None:
+                    import psutil
+                    process = psutil.Process(os.getpid())
+                    self.__diagnosticProcess = process
+                memory = process.memory_info()
+                rss, vms = memory.rss, memory.vms
+            except Exception:
+                pass
+            sizes = {}
+            for name in ('priority', 'normal', 'stream', 'fetch'):
+                try:
+                    attribute = '_Worker__taskQueue'+('' if name == 'normal' else '_'+name)
+                    sizes[name] = getattr(self, attribute).qsize()
+                except Exception:
+                    sizes[name] = None
+            requests = self.__fetchRequests
+            targets = ('kline', 'depth', 'aggTrade', 'metric')
+            lastFetched = getattr(self, '_Worker__fetchStatus', {}).get('lastFetched')
+            lastSaved = requests.get('lastProcessTime_ns')
+            self.__logger(message=(f'Market Worker Memory: pid={os.getpid()}, rssBytes={rss}, vmsBytes={vms}, '
+                f'queuedRows={requests.get("queuedRows")}, bufferedRows={requests.get("bufferedRows")}, '
+                f'validRows={requests.get("validBufferLength")}, pause={requests.get("pauseRequested")}, '
+                f'active={tuple(len(requests.get("active", {}).get(target, ())) for target in targets)}, '
+                f'pending={tuple(len(requests.get("pending", {}).get(target, ())) for target in targets)}, '
+                f'recoveries={len(requests.get("recovery", ()))}, recoveryHeap={len(requests.get("recoveryQueue", ()))}, '
+                f'taskQueues={sizes}, lastDispatchID={getattr(self, "_Worker__lastFetchDispatchID", None)}, '
+                f'fetchAge_s={round(time.time()-lastFetched[2], 1) if lastFetched else None}, '
+                f'saveAge_s={round((time.perf_counter_ns()-lastSaved)/1e9, 1) if lastSaved is not None else None}'),
+                logType='Diagnostic', color='light_cyan')
+        except Exception:
+            pass
+
     def __mergeStorageRanges(self, ranges1, ranges2):
         ranges = sorted((list(r) for r in (ranges1 or [])+(ranges2 or [])), key=lambda r: r[0])
         merged = []
