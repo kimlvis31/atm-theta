@@ -273,6 +273,50 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertIsNone(state['metric_firstOpenTS'])
         self.assertEqual(state['metrics_availableRanges'], [[self.T-60, self.T-1]])
 
+    def test_exchange_not_ready_preserves_recovery_heap_and_pending(self):
+        from copy import deepcopy
+        market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+        worker._Worker__binanceFetchReady = False
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T, self.T+59]], immediate=True)
+        requests['pending']['metric'].add('BTCUSDT')
+        before = deepcopy(requests)
+        self.assertFalse(self.dispatch(worker))
+        worker._Worker__pp_sendFetchRequests()
+        self.assertEqual(requests, before)
+        self.assertFalse(calls)
+
+    def test_authenticated_exchange_signals_release_first_dispatch(self):
+        for signal in ('register', 'info', 'kline', 'depth', 'aggTrade', 'metric'):
+            with self.subTest(signal=signal):
+                market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+                worker._Worker__binanceFetchReady = False
+                worker._Worker__taskQueue = queue.Queue()
+                worker._Worker__taskQueue_stream = queue.Queue()
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T, self.T+59]], immediate=True)
+                if signal == 'register':
+                    handler = worker._Worker__far_registerCurrency
+                elif signal == 'info':
+                    handler = worker._Worker__far_onCurrencyInfoUpdate
+                else:
+                    handler = getattr(worker, '_Worker__far_on'+{'kline': 'Kline', 'depth': 'Depth',
+                                      'aggTrade': 'AggTrade', 'metric': 'Metric'}[signal]+'StreamReceival')
+                handler('GUI', 'BTCUSDT', {})
+                self.assertFalse(worker._Worker__binanceFetchReady)
+                self.assertFalse(self.dispatch(worker))
+                self.assertTrue(worker._Worker__taskQueue.empty())
+                self.assertTrue(worker._Worker__taskQueue_stream.empty())
+                handler('BINANCEAPI', 'BTCUSDT', {})
+                self.assertTrue(worker._Worker__binanceFetchReady)
+                self.assertTrue(self.dispatch(worker))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(len(requests['active']['metric']), 1)
+
+    def test_uninitialized_offline_worker_keeps_dispatch_compatibility(self):
+        market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+        self.assertFalse(hasattr(worker, '_Worker__binanceFetchReady'))
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T, self.T+59]], immediate=True)
+        self.assertTrue(self.dispatch(worker))
+
     def test_persisted_recent_interior_gap_dispatches_before_first_live(self):
         market, worker, requests, state, calls, logs = self.fixture(
             [[self.T-180, self.T-121], [self.T-60, self.T-1]])

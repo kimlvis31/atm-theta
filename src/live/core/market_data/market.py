@@ -296,6 +296,7 @@ class Worker:
                               'fetchSpeed_metric':         None,
                               'estimatedTimeOfCompletion': None}
         self.__initializeFetchDispatchState()
+        self.__binanceFetchReady = False
         
         #[3]: Initial PRD Announcement
         for processName in self.__recipients:
@@ -1870,6 +1871,8 @@ class Worker:
             recoveries.clear()
             pending.clear()
             return False
+        if not getattr(self, '_Worker__binanceFetchReady', True):
+            return False
         now = time.time()
         updated = False
         # Bound Each Tick By Due Entries, Without Scanning The Market Symbol Set.
@@ -1961,6 +1964,8 @@ class Worker:
         #[2]: Dispatch Fetch Requests To BINANCEAPI
         if getattr(self, '_Worker__shuttingDown', False):
             self.__dispatchMarketRecoveries()
+            return
+        if not getattr(self, '_Worker__binanceFetchReady', True):
             return
         for symbol in fReqs['pending']['metric']:
             state = md.get(symbol)
@@ -3649,6 +3654,7 @@ class Worker:
         #[1]: Requester Check
         if requester != 'BINANCEAPI':
             return
+        self.__binanceFetchReady = True
         
         #[2]: Task Generation & Add
         task = {'type':      'registerCurrency',
@@ -3663,6 +3669,7 @@ class Worker:
         #[1]: Requester Check
         if requester != 'BINANCEAPI':
             return
+        self.__binanceFetchReady = True
         
         #[2]: Task Generation & Add
         task = {'type':      'onCurrencyInfoUpdate',
@@ -3733,6 +3740,7 @@ class Worker:
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
+        self.__binanceFetchReady = True
         
         #[2]: Task Generation & Add
         task = {'type':      'onDataStreamReceival',
@@ -3748,6 +3756,7 @@ class Worker:
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
+        self.__binanceFetchReady = True
         
         #[2]: Task Generation & Add
         task = {'type':      'onDataStreamReceival',
@@ -3763,6 +3772,7 @@ class Worker:
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
+        self.__binanceFetchReady = True
         
         #[2]: Task Generation & Add
         task = {'type':      'onDataStreamReceival',
@@ -3778,6 +3788,7 @@ class Worker:
             #[1]: Source Check
             if requester != 'BINANCEAPI':
                 return
+            self.__binanceFetchReady = True
             
             #[2]: Task Generation & Add
             task = {'type':      'onDataStreamReceival',
