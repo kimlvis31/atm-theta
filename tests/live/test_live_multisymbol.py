@@ -7,6 +7,10 @@ JSON lines go to stdout; no configuration or report files are written.
 snapshot also requires ATM_MULTI_STARTED_AT (original test UTC epoch seconds).
 Optional ATM_MULTI_RECENT_LOWER/UPPER select a bounded recent UTC minute window;
 snapshot logs/process/disk always describe the current sampling time.
+monitor ATM_MULTI_FOLLOW=1 requires ATM_MULTI_PID/ATM_MULTI_CREATED and follows
+that identity without a time limit. Optional ATM_MULTI_STARTED_AT preserves the
+original observation epoch; ATM_MULTI_RESOURCES_UNTIL emits only PID resources
+until that epoch, then resumes normal one-minute DB/log/resource observation.
 volume_before/volume_after require ATM_MULTI_CUTOFF (same UTC minute epoch),
 and an externally quiesced database. summary is offline: ATM_MULTI_BEFORE,
 ATM_MULTI_AFTER, ATM_MULTI_MONITOR paths; optional ATM_MULTI_ELAPSED seconds.
@@ -220,14 +224,33 @@ class LiveMultisymbol(unittest.TestCase):
                 self.fail(f'volume measurement failed: {type(error).__name__}')
             return
         from multisymbol_observation import observe
+        follow = mode == 'monitor' and os.environ.get('ATM_MULTI_FOLLOW') == '1'
+        resources_until = 0
         process = None
         if os.environ.get('ATM_MULTI_PID'):
             try:
                 import psutil
                 process = psutil.Process(int(os.environ['ATM_MULTI_PID']))
                 identity = process.create_time()
+                if follow:
+                    expected = float(os.environ['ATM_MULTI_CREATED'])
+                    if not math.isfinite(expected) or abs(identity-expected) > .01:
+                        raise ValueError('explicit process creation time mismatch')
             except Exception as error:
                 self.fail(f'explicit process input failed: {type(error).__name__}')
+        if follow:
+            self.assertIsNotNone(process, 'follow requires ATM_MULTI_PID and ATM_MULTI_CREATED')
+            resources_until = float(os.environ.get('ATM_MULTI_RESOURCES_UNTIL', '0'))
+            self.assertTrue(math.isfinite(resources_until) and resources_until >= 0)
+
+        def followed_process_stopped():
+            if not follow:
+                return False
+            try:
+                return (not process.is_running() or process.create_time() != identity
+                        or process.status() == psutil.STATUS_ZOMBIE)
+            except psutil.NoSuchProcess:
+                return True
 
         def resources():
             result = {}
@@ -300,7 +323,7 @@ class LiveMultisymbol(unittest.TestCase):
 
         started = int(time.time())
         recent = {}
-        if mode == 'snapshot':
+        if mode == 'snapshot' or (follow and 'ATM_MULTI_STARTED_AT' in os.environ):
             try:
                 started = int(os.environ['ATM_MULTI_STARTED_AT'])
                 self.assertTrue(0 < started <= int(time.time()))
@@ -313,23 +336,45 @@ class LiveMultisymbol(unittest.TestCase):
             except Exception as error:
                 self.fail(f'snapshot time input error: {type(error).__name__}')
         from multisymbol_logs import LiveLogObserver
-        log_observer = LiveLogObserver(ROOT, started)
+        log_observer = None if follow and time.time() < resources_until else LiveLogObserver(ROOT, started)
         beginning = time.monotonic()
-        deadline = beginning + (0 if mode == 'snapshot' else DURATION)
+        deadline = math.inf if follow else beginning + (0 if mode == 'snapshot' else DURATION)
+        stop_reason = 'deadline'
         successes = failures = component_errors = configuration_errors = consecutive = missed = delayed = 0
         due = beginning
         emit('monitor_start', mode=mode, started_at=started, symbols=symbols,
-             duration_seconds=0 if mode == 'snapshot' else DURATION,
+             duration_seconds=None if follow else (0 if mode == 'snapshot' else DURATION),
+             follow_process=follow, process_created_epoch=identity if process is not None else None,
+             resources_only_until=resources_until if follow else None,
              limitation='Fixed input; read-only DB snapshots and disk/process samples only. '
                         'File flags do not prove running-core settings or end-to-end delivery. '
                         'No collection, trading, configuration changes or automatic recovery.')
         try:
             while True:
+                if followed_process_stopped():
+                    stop_reason = 'process_exited_or_identity_changed'
+                    break
                 remaining = due - time.monotonic()
                 if remaining > 0:
                     time.sleep(min(1, remaining))
                     continue
                 entered = time.monotonic()
+                if follow and time.time() < resources_until:
+                    try:
+                        emit('resources', sampled_at=int(time.time()), resources_only=True,
+                             report=resources())
+                    except Exception as error:
+                        if followed_process_stopped():
+                            stop_reason = 'process_exited_or_identity_changed'
+                            break
+                        component_errors += 1
+                        emit('component_error', component='resources', error_type=type(error).__name__,
+                             reason='process sample unavailable; sensitive text omitted')
+                    due = entered + PERIOD
+                    continue
+                if log_observer is None:
+                    log_observer = LiveLogObserver(ROOT, started)
+                    emit('monitor_full_observation_started', sampled_at=int(time.time()))
                 final = entered >= deadline
                 lag = max(0, entered - due)
                 delayed += int(lag >= 1)
@@ -372,12 +417,18 @@ class LiveMultisymbol(unittest.TestCase):
                     try:
                         emit(component, sampled_at=int(time.time()), report=sample())
                     except Exception as error:
+                        if follow and component == 'resources' and followed_process_stopped():
+                            stop_reason = 'process_exited_or_identity_changed'
+                            break
                         component_errors += 1
                         emit('component_error', component=component,
                              error_type=type(error).__name__,
                              reason=('explicit PID exited or identity changed'
                                      if component == 'resources' and isinstance(error, RuntimeError)
                                      else 'sample unavailable; sensitive exception text omitted'))
+                if followed_process_stopped():
+                    stop_reason = 'process_exited_or_identity_changed'
+                    break
                 if consecutive >= 3:
                     emit('consecutive_observation_failures', count=consecutive,
                          action='continue at most once per minute; collector unchanged')
@@ -393,6 +444,7 @@ class LiveMultisymbol(unittest.TestCase):
         finally:
             elapsed = time.monotonic() - beginning
             emit('monitor_summary', elapsed_seconds=elapsed, completed_at=time.time(),
+                 follow_process=follow, stop_reason=stop_reason,
                  completed_24h=elapsed >= DURATION,
                  successful_rounds=successes, failed_rounds=failures,
                  component_errors=component_errors, configuration_errors=configuration_errors,
@@ -402,5 +454,5 @@ class LiveMultisymbol(unittest.TestCase):
         self.assertEqual(failures, 0, 'observation failures reported above')
         self.assertEqual(component_errors, 0, 'resource/log sample failures reported above')
         self.assertEqual(configuration_errors, 0, 'collection flag mismatches reported above')
-        if mode == 'monitor':
+        if mode == 'monitor' and not follow:
             self.assertGreaterEqual(elapsed, DURATION, '24h observation incomplete')

@@ -1,5 +1,7 @@
 """Opt-in bounded EOF observer. Run only through tests/run_tests.py.
 ATM_MULTI_EOF=watch requires ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_MULTI_UNTIL.
+ATM_MULTI_FOLLOW=1 follows the verified PID/creation time without a time limit
+or ATM_MULTI_UNTIL, and stops when that identity exits.
 verify is offline; replay reads only the fixed historical Docker log window.
 No raw log or SQL text is retained or emitted.
 """
@@ -140,8 +142,10 @@ class LiveMultisymbolEOF(unittest.TestCase):
             if mode == 'watch':
                 import psutil
                 pid, created = int(os.environ['ATM_MULTI_PID']), float(os.environ['ATM_MULTI_CREATED'])
-                until = float(os.environ['ATM_MULTI_UNTIL'])
-                if pid <= 0 or not math.isfinite(created) or created <= 0 or not math.isfinite(until) or not now < until <= now+86400:
+                follow = os.environ.get('ATM_MULTI_FOLLOW') == '1'
+                until = math.inf if follow else float(os.environ['ATM_MULTI_UNTIL'])
+                if (pid <= 0 or not math.isfinite(created) or created <= 0 or
+                        (not follow and (not math.isfinite(until) or not now < until <= now+86400))):
                     raise ValueError('bounds')
                 process = psutil.Process(pid)
                 stop_tick = time.monotonic()+until-now
@@ -152,7 +156,8 @@ class LiveMultisymbolEOF(unittest.TestCase):
                     return 'deadline'
                 if mode == 'watch':
                     try:
-                        if not process.is_running() or abs(process.create_time()-created) > .01:
+                        if (not process.is_running() or abs(process.create_time()-created) > .01
+                                or (follow and process.status() == psutil.STATUS_ZOMBIE)):
                             return 'process_identity_lost'
                     except psutil.NoSuchProcess:
                         return 'process_exited'
@@ -170,7 +175,9 @@ class LiveMultisymbolEOF(unittest.TestCase):
             if not preflight.get('identity', {}).get('ok'):
                 raise RuntimeError('capture_connection_unavailable')
             stream = LogStream(since, mode == 'replay')
-            emit(prefix+'_start', until_epoch=until, historical=mode == 'replay', capture_enabled=cap is not None,
+            emit(prefix+'_start', until_epoch=None if mode == 'watch' and follow else until,
+                 follow_process=mode == 'watch' and follow,
+                 historical=mode == 'replay', capture_enabled=cap is not None,
                  pid=pid if mode == 'watch' else None, process_created_epoch=created if mode == 'watch' else None,
                  observer_pid=os.getpid())
             bursts, seen, generation = Bursts(), OrderedDict(), {}

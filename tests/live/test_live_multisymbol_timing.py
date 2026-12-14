@@ -5,6 +5,8 @@ ATM_MULTI_TIMING=observe, ATM_MULTI_SYMBOLS (50 comma-separated symbols),
 ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
 (absolute UTC epoch, at most 24 hours ahead). No collector/API calls or retries.
 ATM_MULTI_TIMING=stages samples sanitized query categories only, without table reads.
+ATM_MULTI_FOLLOW=1 removes the time limit and ATM_MULTI_UNTIL requirement,
+while retaining PID/creation-time checks and stopping when that identity exits.
 """
 import math
 import os
@@ -109,12 +111,13 @@ class LiveMultisymbolTiming(unittest.TestCase):
             pid = int(os.environ['ATM_MULTI_PID'])
             created = float(os.environ['ATM_MULTI_CREATED'])
             port = int(os.environ['ATM_COLLECTION_PORT'])
-            until = float(os.environ['ATM_MULTI_UNTIL'])
+            follow = os.environ.get('ATM_MULTI_FOLLOW') == '1'
+            until = math.inf if follow else float(os.environ['ATM_MULTI_UNTIL'])
             now = time.time()
             if (len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols))
                     or pid <= 0 or not math.isfinite(created) or created <= 0
-                    or not 1 <= port <= 65535 or not math.isfinite(until)
-                    or not now < until <= now+86400):
+                    or not 1 <= port <= 65535 or (not follow and
+                        (not math.isfinite(until) or not now < until <= now+86400))):
                 raise ValueError('Invalid explicit observation bounds')
             process, observer = psutil.Process(pid), psutil.Process()
             monotonic_until = time.monotonic() + (until-now)
@@ -126,7 +129,8 @@ class LiveMultisymbolTiming(unittest.TestCase):
             def verify():
                 deadline()
                 try:
-                    if not process.is_running() or abs(process.create_time()-created) > 0.01:
+                    if (not process.is_running() or abs(process.create_time()-created) > 0.01
+                            or (follow and process.status() == psutil.STATUS_ZOMBIE)):
                         raise ObservationStopped('process_identity_changed')
                 except psutil.NoSuchProcess:
                     raise ObservationStopped('process_exited') from None
@@ -139,7 +143,8 @@ class LiveMultisymbolTiming(unittest.TestCase):
                 cursor.execute("SET lock_timeout = '100ms'")
             if mode == 'stages':
                 reason = 'deadline'
-                emit('stage_start', epoch=time.time(), until_epoch=until, pid=pid, process_created_epoch=created,
+                emit('stage_start', epoch=time.time(), until_epoch=None if follow else until,
+                     follow_process=follow, pid=pid, process_created_epoch=created,
                      interval_seconds=INTERVAL, limitation='Sampled active sessions, not execution counts or commit times')
                 while True:
                     verify()
@@ -152,7 +157,8 @@ class LiveMultisymbolTiming(unittest.TestCase):
                                    for backend, kind, wait_type, wait, age, transaction in rows])
                     cycles += 1
                     time.sleep(max(0, min(tick+INTERVAL, monotonic_until)-time.monotonic()))
-            emit('timing_start', epoch=time.time(), until_epoch=until, pid=pid,
+            emit('timing_start', epoch=time.time(), until_epoch=None if follow else until,
+                 follow_process=follow, pid=pid,
                  process_created_epoch=created, symbols=symbols, interval_seconds=INTERVAL,
                  statement_timeout_ms=350, lock_timeout_ms=100,
                  observer_rss_bytes=observer.memory_info().rss,
