@@ -9,6 +9,7 @@ checks the public catalog while its CREATE TABLE follows the search path.
 
 from contextlib import ExitStack, closing, redirect_stdout
 import io
+import json
 
 from edge_inputs import IPC, config_io, lab, kline, T, S
 from test_live_history_writer import guard, inactive_market_state
@@ -307,7 +308,7 @@ def run(bench):
         bench('Worker.__pp_saveStreamedData', 'DB 저장 실패 후 stream 버퍼 재시도', lambda: prepare_storage_retry(True), repeats=3)
         bench('Worker.__pp_saveFetchedData', 'DB 저장 실패 후 fetched 버퍼 재시도', prepare_storage_retry, repeats=3)
 
-        def prepare_storage_overlap(compressed=False):
+        def prepare_storage_overlap(compressed=False, complete=False):
             worker, ipcA, mapping, output, cleanup = fixture(settings, schema)
             seed_row(worker, schema)
             state = worker._Worker__marketData[S]
@@ -323,9 +324,25 @@ def run(bench):
                     'WHERE c.hypertable_schema=%s AND c.hypertable_name=%s '
                     'AND c.range_start <= to_timestamp(%s) AND to_timestamp(%s) < c.range_end')
                 with worker._Worker__pgConn_write.cursor() as cur:
+                    gated = hasattr(worker, '_Worker__installStorageCompressionGate')
+                    if gated:
+                        worker._Worker__installStorageCompressionGate(cur)
+                    elif os.environ.get('ATM_STAGE_SPEED') != 'chunk_paths':
+                        raise AssertionError('Missing chunk coverage gate')
                     cur.execute('DELETE FROM klines WHERE symbol=%s AND time=to_timestamp(%s)', (S, recent))
                     cur.execute('SELECT tableoid::regclass::text FROM klines WHERE symbol=%s AND time=to_timestamp(%s)', (S, T))
                     chunk = cur.fetchone()[0]
+                    if complete:
+                        cur.execute(chunk_state_query, (schema, 'klines', T, T))
+                        after = int(cur.fetchone()[3].timestamp())
+                        # Genuine synthetic no-trade rows cover the rest of this
+                        # chunk; no production behavior or clock is substituted.
+                        cur.execute('INSERT INTO klines(time,symbol,t_open,t_close,ktype) '
+                                    'SELECT to_timestamp(t),%s,t,t+59,%s FROM generate_series(%s::bigint,%s::bigint,60) t',
+                                    (S, market.FORMATTEDDATATYPE_EMPTY, T+60, after-60))
+                        state['klines_availableRanges'] = [[T, after-1]]
+                        cur.execute('UPDATE descriptors SET klines_availableranges=%s::jsonb WHERE symbol=%s',
+                                    (json.dumps(state['klines_availableRanges']), S))
                     cur.execute('SELECT compress_chunk(%s::regclass)', (chunk,))
                     cur.execute(chunk_state_query, (schema, 'klines', T, T))
                     compressed_before = cur.fetchall()
@@ -340,23 +357,34 @@ def run(bench):
             stream(worker, [tuple(conflict), second, second])
 
             def check(result):
-                assert rows(settings) == [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED),
-                                          (T+60, T+119, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
-                assert state['klines_availableRanges'] == [[T, T+119]]
+                saved = rows(settings)
+                expected = [(T, T+59, 101.0, market.FORMATTEDDATATYPE_FETCHED),
+                            (T+60, T+119, 101.0, market.FORMATTEDDATATYPE_STREAMED)]
+                if complete:
+                    assert saved[:2] == expected and len(saved) == (after-T)//60
+                    assert all(row[2] is None and row[3] == market.FORMATTEDDATATYPE_EMPTY for row in saved[2:])
+                else:
+                    assert saved == expected
+                assert state['klines_availableRanges'] == [[T, after-1] if complete else [T, T+119]]
                 assert not state['_stream_klines']['klines']
                 assert 'Conflicting Stored Rows' in output.getvalue()
                 if compressed:
                     with worker._Worker__pgConn_write.cursor() as cur:
                         cur.execute(chunk_state_query, (schema, 'klines', T, T))
-                        assert cur.fetchall() == compressed_before, '대상 과거 청크의 식별자·범위·압축 상태가 달라졌습니다'
+                        changed = cur.fetchall()
+                        assert [row[:-1] for row in changed] == [row[:-1] for row in compressed_before], '대상 과거 청크의 식별자·범위가 달라졌습니다'
+                        assert changed[0][-1] is (complete or not gated), '재압축 결과가 대상 버전의 조건과 일치하지 않습니다'
                         cur.execute(chunk_state_query, (schema, 'klines', recent, recent))
                         assert cur.fetchall() == recent_before, '별도 최근 청크의 식별자·범위·압축 상태가 달라졌습니다'
                     worker._Worker__pgConn_write.rollback()
-                return '기존 값 보존·새 분봉 저장·중복 제거·겹친 범위 병합'+('·압축 해제/재압축 확인' if compressed else '')
+                return '기존 값 보존·새 분봉 저장·중복 제거·겹친 범위 병합'+(
+                    '·전체 범위 청크 재압축 확인' if complete else
+                    '·부분 청크 재압축 보류 확인' if compressed and gated else '·기존 재압축 확인' if compressed else '')
             return worker._Worker__pp_saveStreamedData, check, cleanup
 
         bench('Worker.__pp_saveStreamedData', '기존 DB 값 충돌과 새 분봉·배치 중복 혼합', prepare_storage_overlap, repeats=3)
         bench('Worker.__pp_saveStreamedData', '격리 schema 압축 청크의 기존 값 충돌과 새 분봉', lambda: prepare_storage_overlap(True), repeats=3)
+        bench('Worker.__pp_saveStreamedData', '격리 schema 전체 범위·확정 무거래 청크 재압축', lambda: prepare_storage_overlap(True, True), repeats=3)
 
         def prepare_metric_recovery():
             worker, ipcA, mapping, output, cleanup = fixture(settings, schema)

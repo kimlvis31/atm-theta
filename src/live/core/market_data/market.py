@@ -20,6 +20,7 @@ import re
 from collections        import deque
 from datetime           import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from psycopg2           import sql
 from psycopg2.pool      import ThreadedConnectionPool
 from psycopg2.extras    import execute_values, execute_batch
 
@@ -255,6 +256,12 @@ class _WorkerTaskQueue(queue.Queue):
     def put(self, item, block = True, timeout = None):
         super().put(item, block = block, timeout = timeout)
         self.__wakeEvent.set()
+
+
+class _StorageChunks(list):
+    def __init__(self):
+        super().__init__()
+        self.details = {}
 
 
 class Worker:
@@ -589,6 +596,31 @@ class Worker:
             self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI', functionID = 'acknowledgeMarketDataFetch',
                                 functionParams = {'dispatchIDs': received}, farrHandler = None)
 
+    def __yieldStreamTask(self):
+        # Between committed save units only; control/shutdown work keeps priority.
+        if self.__shuttingDown or not self.__taskQueue_priority.empty() or not self.__taskQueue.empty():
+            return
+        pending = self.__taskQueue_stream
+        try:
+            task = pending.get_nowait()
+        except queue.Empty:
+            return
+        try:
+            if task is not None:
+                self.__taskHandlers[task['type']](task=task)
+                return
+        except Exception:
+            # Restore the head on failure, rather than losing or reordering work.
+            with pending.mutex:
+                pending.queue.appendleft(task)
+                pending.not_empty.notify()
+            self.__taskWakeEvent.set()
+            raise
+        with pending.mutex:
+            pending.queue.appendleft(task)
+            pending.not_empty.notify()
+        self.__taskWakeEvent.set()
+
     def runPeriodicProcesses(self, ignoreTimer = False):
         t_current_ns = time.perf_counter_ns()
         if not ignoreTimer:
@@ -598,6 +630,8 @@ class Worker:
             for name, pProcess in self.__periodicProcesses.items():
                 if self.__shuttingDown and name == 'sendFetchRequests':
                     continue
+                if name == 'saveFetchedData':
+                    self.__yieldStreamTask()
                 pProcess()
             self.__periodicProcess_lastRun_ns = t_current_ns
         except Exception as e: 
@@ -636,7 +670,7 @@ class Worker:
             raise RuntimeError(f'Live market shutdown incomplete: {self.__shutdownError}') from self.__shutdownError
 
     def __logger(self, message, logType, color):
-        if not self.__dmConfig[f'print_{logType}']:
+        if logType != 'Diagnostic' and not self.__dmConfig[f'print_{logType}']:
             return
         time_str = datetime.fromtimestamp(time.time()).strftime("%Y/%m/%d %H:%M:%S")
         msg      = f"[DATAMANAGER-MARKETDATAWORKER-{time_str}] {message}"
@@ -807,20 +841,185 @@ class Worker:
             index = bisect_left(times, start)
             if index < len(times) and times[index] < end:
                 # Preserve both identifier components, including embedded quotes.
-                chunks.append('"'+schema.replace('"', '""')+'"."'+name.replace('"', '""')+'"')
+                chunk = '"'+schema.replace('"', '""')+'"."'+name.replace('"', '""')+'"'
+                if not chunks:
+                    chunks = _StorageChunks()
+                chunks.append(chunk)
+                chunks.details[chunk] = (table, start, end)
         if chunks:
             pgCursor.execute('SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0')
             pgCursor.execute('SELECT decompress_chunk(c_name::regclass, if_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
             self.__logger(message=f"Decompressed {len(chunks)} HyperTable Chunks Prior To Update", logType='Update', color='light_cyan')
         return chunks
 
-    def __recompressStorageChunks(self, pgCursor, chunks):
+    def __installStorageCompressionGate(self, pgCursor):
+        pgCursor.execute("""SELECT n.nspname, pg_get_userbyid(c.relowner), current_user,
+                                  en.nspname
+                           FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                           CROSS JOIN pg_extension e JOIN pg_namespace en ON en.oid=e.extnamespace
+                           WHERE c.oid=to_regclass('descriptors') AND e.extname='timescaledb'""")
+        schema, owner, user, extension_schema = pgCursor.fetchone()
+        if owner != user:
+            raise RuntimeError('Compression gate requires the existing descriptor owner')
+        pgCursor.execute("""SELECT pg_get_userbyid(p.proowner) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+                           WHERE n.nspname=%s AND p.proname=ANY(%s)""",
+                         (schema, ['market_chunk_complete', 'market_compress_complete_chunks']))
+        if any(row[0] != user for row in pgCursor.fetchall()):
+            raise RuntimeError('Compression gate functions have a different existing owner')
+        pgCursor.execute(sql.SQL("""CREATE OR REPLACE FUNCTION {schema}.market_chunk_complete(
+                p_table text, p_start bigint, p_end bigint) RETURNS boolean
+            LANGUAGE plpgsql STABLE SECURITY INVOKER SET search_path TO pg_catalog AS $gate$
+            DECLARE
+                available jsonb;
+                dummy jsonb;
+                item jsonb;
+                first_ts bigint;
+                first_observed bigint;
+                last_observed bigint;
+                covered_until bigint;
+                required_start bigint;
+                applicable boolean := false;
+            BEGIN
+                IF p_table NOT IN ('klines','depths','aggtrades','metrics') OR p_start >= p_end THEN
+                    RETURN false;
+                END IF;
+                FOR first_ts,available,dummy IN
+                    SELECT CASE p_table WHEN 'klines' THEN d.kline_firstopents WHEN 'depths' THEN d.depth_firstopents
+                                        WHEN 'aggtrades' THEN d.aggtrade_firstopents ELSE d.metric_firstopents END,
+                           CASE p_table WHEN 'klines' THEN d.klines_availableranges WHEN 'depths' THEN d.depths_availableranges
+                                        WHEN 'aggtrades' THEN d.aggtrades_availableranges ELSE d.metrics_availableranges END,
+                           CASE p_table WHEN 'klines' THEN d.klines_dummyranges WHEN 'depths' THEN d.depths_dummyranges
+                                        WHEN 'aggtrades' THEN d.aggtrades_dummyranges ELSE d.metrics_dummyranges END
+                    FROM {schema}.descriptors d LOOP
+                    available := COALESCE(NULLIF(available, 'null'::jsonb), '[]'::jsonb);
+                    dummy := COALESCE(NULLIF(dummy, 'null'::jsonb), '[]'::jsonb);
+                    IF available='[]'::jsonb AND dummy='[]'::jsonb THEN CONTINUE; END IF;
+                    SELECT min((r->>0)::bigint), max((r->>1)::bigint)
+                    INTO first_observed, last_observed FROM jsonb_array_elements(available||dummy) r;
+                    IF last_observed IS NULL OR last_observed < p_start THEN CONTINUE; END IF;
+                    IF first_ts IS NULL THEN
+                        IF first_observed < p_end THEN RETURN false; END IF;
+                        CONTINUE;
+                    END IF;
+                    IF p_end <= first_ts THEN CONTINUE; END IF;
+                    applicable := true;
+                    required_start := greatest(p_start, first_ts);
+                    FOR item IN SELECT value FROM jsonb_array_elements(dummy) LOOP
+                        IF (item->>0)::bigint < p_end AND required_start <= (item->>1)::bigint THEN
+                            RETURN false;
+                        END IF;
+                    END LOOP;
+                    covered_until := required_start;
+                    FOR item IN SELECT value FROM jsonb_array_elements(available) ORDER BY (value->>0)::bigint LOOP
+                        IF (item->>1)::bigint < covered_until THEN CONTINUE; END IF;
+                        IF covered_until < (item->>0)::bigint THEN RETURN false; END IF;
+                        covered_until := greatest(covered_until, (item->>1)::bigint+1);
+                        EXIT WHEN p_end <= covered_until;
+                    END LOOP;
+                    IF covered_until < p_end THEN RETURN false; END IF;
+                END LOOP;
+                RETURN applicable;
+            END $gate$""").format(schema=sql.Identifier(schema)))
+        pgCursor.execute(sql.SQL("""CREATE OR REPLACE PROCEDURE {schema}.market_compress_complete_chunks(
+                job_id integer, config jsonb)
+            LANGUAGE plpgsql SECURITY INVOKER SET search_path TO pg_catalog AS $job$
+            DECLARE
+                chunk record;
+            BEGIN
+                IF config->>'schema' IS DISTINCT FROM {schema_literal} OR
+                   config->>'table' NOT IN ('klines','depths','aggtrades','metrics') THEN
+                    RAISE EXCEPTION 'Unexpected market compression job scope';
+                END IF;
+                FOR chunk IN SELECT c.chunk_schema,c.chunk_name,c.hypertable_name,
+                                    EXTRACT(EPOCH FROM c.range_start)::bigint AS first_ts,
+                                    EXTRACT(EPOCH FROM c.range_end)::bigint AS after_ts
+                             FROM timescaledb_information.chunks c
+                             WHERE c.hypertable_schema={schema_literal} AND c.hypertable_name=config->>'table'
+                               AND NOT c.is_compressed AND c.range_end < now()-INTERVAL '7 days'
+                             ORDER BY c.range_start LOOP
+                    IF {schema}.market_chunk_complete(chunk.hypertable_name,chunk.first_ts,chunk.after_ts) THEN
+                        PERFORM {extension}.compress_chunk(format('%I.%I',chunk.chunk_schema,chunk.chunk_name)::regclass,
+                                                           if_not_compressed => true);
+                    END IF;
+                END LOOP;
+            END $job$""").format(schema=sql.Identifier(schema), schema_literal=sql.Literal(schema),
+                                  extension=sql.Identifier(extension_schema)))
+        # Only the original app's exact seven-day policies are replaced. Retain
+        # them paused for rollback; custom/unrelated policies are never changed.
+        pgCursor.execute("""SELECT job_id,hypertable_name,schedule_interval,scheduled,next_start
+                           FROM timescaledb_information.jobs
+                           WHERE hypertable_schema=%s AND hypertable_name=ANY(%s)
+                             AND proc_name='policy_compression' AND config->>'compress_after'='7 days'
+                             AND schedule_interval=INTERVAL '12 hours'
+                             AND NOT config ? 'compress_created_before'
+                             AND owner=current_user::regrole""", (schema, ['klines','depths','aggtrades','metrics']))
+        policies = pgCursor.fetchall()
+        for policy_id, table, interval, scheduled, next_start in policies:
+            config = {'schema': schema, 'table': table, 'original_policy_job_id': policy_id}
+            pgCursor.execute("""SELECT job_id FROM timescaledb_information.jobs
+                               WHERE proc_schema=%s AND proc_name='market_compress_complete_chunks'
+                                 AND config=%s::jsonb AND owner=current_user::regrole""", (schema, json.dumps(config)))
+            existing = pgCursor.fetchall()
+            if len(existing) > 1:
+                raise RuntimeError('Duplicate market compression replacement jobs')
+            if not existing:
+                # A preexisting manually paused policy must remain untouched.
+                if not scheduled:
+                    continue
+                procedure = '"'+schema.replace('"', '""')+'".market_compress_complete_chunks'
+                pgCursor.execute(sql.SQL('SELECT {extension}.add_job(%s::regproc,%s,config=>%s::jsonb,initial_start=>%s)').format(
+                    extension=sql.Identifier(extension_schema)), (procedure, interval, json.dumps(config), next_start))
+                pgCursor.fetchone()
+            if scheduled:
+                pgCursor.execute(sql.SQL('SELECT {extension}.alter_job(%s,scheduled=>false)').format(
+                    extension=sql.Identifier(extension_schema)), (policy_id,))
+        self.__compressionGateSchema = schema
+        self.__logger(message=f'Market Compression Gate Installed: schema={schema}, matchingDefaultPolicies={len(policies)}',
+                      logType='Diagnostic', color='light_cyan')
+
+    def __getCompressibleStorageChunks(self, pgCursor, chunks = None, table = None):
+        schema = getattr(self, '_Worker__compressionGateSchema', None)
+        if schema is None:
+            pgCursor.execute("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass('descriptors')")
+            schema = pgCursor.fetchone()[0]
+        pgCursor.execute(sql.SQL("""SELECT format('%%I.%%I',c.chunk_schema,c.chunk_name)
+                           FROM timescaledb_information.chunks c
+                           WHERE c.hypertable_schema=%s AND NOT c.is_compressed
+                             AND (%s::text IS NULL OR c.hypertable_name=%s)
+                             AND ((%s::text[] IS NOT NULL AND to_regclass(format('%%I.%%I',c.chunk_schema,c.chunk_name))=ANY(%s::regclass[]))
+                                  OR (%s::text[] IS NULL AND c.range_end < now()-INTERVAL '7 days'))
+                             AND {schema}.market_chunk_complete(c.hypertable_name,
+                                 EXTRACT(EPOCH FROM c.range_start)::bigint,EXTRACT(EPOCH FROM c.range_end)::bigint)
+                           ORDER BY c.range_start""").format(schema=sql.Identifier(schema)),
+                         (schema, table, table, chunks, chunks, chunks))
+        return [row[0] for row in pgCursor.fetchall()]
+
+    def __recompressStorageChunks(self, pgCursor, chunks, chunkDetails = None):
         if not chunks:
             return
         pgCursor.execute('SAVEPOINT market_data_recompression')
         try:
-            pgCursor.execute('SELECT compress_chunk(c_name::regclass, if_not_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
-            self.__logger(message=f"Successfully Recompressed {len(chunks)} HyperTable Chunks", logType='Update', color='light_cyan')
+            schema = getattr(self, '_Worker__compressionGateSchema', None)
+            if chunkDetails is None:
+                chunkDetails = getattr(chunks, 'details', None)
+            if chunkDetails is not None and schema is not None:
+                # These exact bounds came from this transaction's decompression
+                # lookup; only the descriptor contents may have changed since.
+                query = sql.SQL('SELECT compress_chunk(c_name::regclass, if_not_compressed => true) '
+                                'FROM (VALUES %s) AS c(c_name,table_name,first_ts,after_ts) '
+                                'WHERE {}.market_chunk_complete(c.table_name,c.first_ts,c.after_ts)').format(sql.Identifier(schema))
+                execute_values(cur=pgCursor, sql=query,
+                               argslist=[(chunk, *chunkDetails[chunk]) for chunk in chunks],
+                               template='(%s,%s,%s::bigint,%s::bigint)', page_size=len(chunks))
+                nCompressed = len(pgCursor.fetchall())
+            else:
+                chunks = self.__getCompressibleStorageChunks(pgCursor, chunks=chunks)
+                if not chunks:
+                    return
+                pgCursor.execute('SELECT compress_chunk(c_name::regclass, if_not_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
+                nCompressed = len(pgCursor.fetchall())
+            if nCompressed:
+                self.__logger(message=f"Successfully Recompressed {nCompressed} HyperTable Chunks", logType='Update', color='light_cyan')
         except Exception as error:
             pgCursor.execute('ROLLBACK TO SAVEPOINT market_data_recompression')
             self.__logger(message=f"HyperTable Recompression Failed; Saved Data Will Remain Available For Periodic Compression. Error: {error}",
@@ -1482,7 +1681,28 @@ class Worker:
                 merged.append([begin, end])
         return merged
 
-    def __scheduleMarketRecovery(self, symbol, target, ranges = None, immediate = False):
+    @staticmethod
+    def __summarizeMetricRecoveryRows(rows):
+        summary = {'rows': 0, 'complete': 0, 'allMissing': 0,
+                   'openInterestMissing': 0, 'openInterestValueMissing': 0, 'longShortRatioMissing': 0}
+        for row in rows:
+            missing = tuple(value is None for value in row[2:5])
+            summary['rows'] += 1
+            summary['complete'] += not any(missing)
+            summary['allMissing'] += all(missing)
+            for name, absent in zip(('openInterestMissing', 'openInterestValueMissing', 'longShortRatioMissing'), missing):
+                summary[name] += absent
+        return summary
+
+    def __logMetricRecovery(self, symbol, event, recovery, ranges, requestID = None, summary = None):
+        # Fixed-size summaries and a bounded range sample; no row payloads or DB reads.
+        self.__logger(message = (f'Metric Recovery: event={event}, symbol={symbol}, '
+                                 f'serial={recovery.get("serial")}, requestID={requestID}, '
+                                 f'attempts={recovery.get("attempts", 0)}, rangeCount={len(ranges)}, '
+                                 f'rangeSample={ranges[:3]}, observedFields={summary}'),
+                      logType = 'Diagnostic', color = 'light_cyan')
+
+    def __scheduleMarketRecovery(self, symbol, target, ranges = None, immediate = False, metricRows = None):
         state = self.__marketData.get(symbol)
         if state is None or not state['collecting'][1] or getattr(self, '_Worker__shuttingDown', False):
             return
@@ -1495,12 +1715,39 @@ class Worker:
         recovery = recoveries.get(key)
         if recovery is not None:
             recovery['ranges'] = self.__mergeRecoveryRanges(recovery['ranges'], ranges)
+            if target == 'metric' and metricRows is not None:
+                recovery['metricFields'] = self.__summarizeMetricRecoveryRows(metricRows)
             return
         serial = requests.get('recoverySerial', 0)+1
         requests['recoverySerial'] = serial
         deadline = time.time()+(0 if immediate else 60)
         recoveries[key] = {'ranges': ranges, 'attempts': 0, 'deadline': deadline, 'serial': serial}
         heapq.heappush(requests.setdefault('recoveryQueue', []), (deadline, serial, symbol, target))
+        if target == 'metric':
+            recovery = recoveries[key]
+            if metricRows is not None:
+                recovery['metricFields'] = self.__summarizeMetricRecoveryRows(metricRows)
+            self.__logMetricRecovery(symbol, 'registered', recovery, ranges, summary=recovery.get('metricFields'))
+
+    def __scheduleAggTradeRestartRecovery(self, symbol, firstLiveOpenTS):
+        state = self.__marketData[symbol]
+        available = state['aggTrades_availableRanges']
+        if not state['collecting'][1] or not available or getattr(self, '_Worker__shuttingDown', False):
+            return
+        # A fresh symbol has no persisted anchor. Its existing history discovery
+        # remains responsible for the initial range instead of guessing a start.
+        lastCoveredTS = max(end for begin, end in available)
+        if firstLiveOpenTS <= lastCoveredTS+1:
+            return
+        ranges = self.__uncoveredFetchRanges(symbol, 'aggTrade', [[lastCoveredTS+1, firstLiveOpenTS-1]])
+        if not ranges:
+            return
+        # Reuse the bounded recovery queue; do not dispatch beside an active
+        # history request or mark unknown/no-trade minutes as valid data here.
+        self.__scheduleMarketRecovery(symbol, 'aggTrade', ranges, immediate = True)
+        # Normal registration remains visible when Update logs are disabled.
+        print(f'[DATAMANAGER-MARKETDATAWORKER] AggTrade Restart Recovery: event=registered, symbol={symbol}, '
+              f'rangeCount={len(ranges)}, rangeSample={ranges[:3]}')
 
     def __cancelMarketRecovery(self, symbols):
         recoveries = self.__fetchRequests.get('recovery', {})
@@ -1541,6 +1788,9 @@ class Worker:
                     if first < streamFirst:
                         requested = self.__mergeRecoveryRanges(requested, [[first, streamFirst-1]])
             ranges = self.__uncoveredFetchRanges(symbol, target, requested)
+            if target == 'metric' and 'recoverySerial' in request:
+                recovery = self.__fetchRequests.get('recovery', {}).get((symbol, target), {'serial': request['recoverySerial']})
+                self.__logMetricRecovery(symbol, 'request_failed', recovery, ranges, requestID, request.get('metricFields'))
             if ranges:
                 self.__scheduleMarketRecovery(symbol, target, ranges)
                 requests = self.__fetchRequests
@@ -1584,6 +1834,8 @@ class Worker:
             good = subtractRangesFromRanges(ranges1 = state[f'{target}s_availableRanges'], ranges2 = dummy)
             ranges = subtractRangesFromRanges(ranges1 = ranges, ranges2 = good)
             if not ranges:
+                if target == 'metric':
+                    self.__logMetricRecovery(symbol, 'recovered', recovery, ranges, summary=recovery.get('metricFields'))
                 del recoveries[key]
                 continue
             blocked = any(request['symbol'] == symbol for request in requests['active'][target].values())
@@ -1606,6 +1858,10 @@ class Worker:
                 recovery['attempts'] = min(recovery['attempts']+1, 6)
                 if requestID is not None:
                     requests['active'][target][requestID] = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [], 'fetchTargetRanges': selected}
+                    if target == 'metric':
+                        requests['active'][target][requestID]['recoverySerial'] = recovery['serial']
+                        self.__logMetricRecovery(symbol, 'dispatch' if recovery['attempts'] == 1 else 'still_missing_dispatch',
+                                                 recovery, selected, requestID, recovery.get('metricFields'))
                     recovery['nextTS'] = selected[-1][1]+1
                     updated = True
                 else:
@@ -1854,6 +2110,17 @@ class Worker:
                 #Activate Compression
                 pgCursor.execute("ALTER TABLE metrics SET (timescaledb.compress, timescaledb.compress_segmentby = 'symbol', timescaledb.compress_orderby = 'time DESC');")
                 pgCursor.execute("SELECT add_compression_policy('metrics', INTERVAL '7 days');")
+
+        # Install/migrate atomically; a failure leaves the original policies active.
+        pgCursor.execute('SAVEPOINT market_compression_gate')
+        try:
+            self.__installStorageCompressionGate(pgCursor)
+        except Exception as error:
+            pgCursor.execute('ROLLBACK TO SAVEPOINT market_compression_gate')
+            self.__logger(message=f'Market Compression Gate Installation Failed; Original Policies Preserved: {error}',
+                          logType='Warning', color='light_red')
+        finally:
+            pgCursor.execute('RELEASE SAVEPOINT market_compression_gate')
 
         #---[3-4]: Commit Changes
         pgConn.commit()
@@ -2404,6 +2671,11 @@ class Worker:
         frType = request['type']
         md           = self.__marketData
         flowUpdated = False
+        if target == 'metric' and 'recoverySerial' in request and data:
+            summary = self.__summarizeMetricRecoveryRows(data)
+            previous = request.setdefault('metricFields', {name: 0 for name in summary})
+            for name, count in summary.items():
+                previous[name] += count
 
         #[2]: Result Interpretation
         if status in ('fetching', 'complete') and fetchedRange is not None:
@@ -2510,6 +2782,13 @@ class Worker:
 
         #[3]: Request Update
         if status in ('complete', 'terminate'):
+            if target == 'metric' and 'recoverySerial' in request:
+                recovery = fReqs.get('recovery', {}).get((request['symbol'], target), {'serial': request['recoverySerial']})
+                if request.get('metricFields') is not None:
+                    recovery['metricFields'] = request['metricFields']
+                self.__logMetricRecovery(request['symbol'], 'request_'+status, recovery,
+                                         self.__uncoveredFetchRanges(request['symbol'], target, request['fetchTargetRanges']),
+                                         requestID, request.get('metricFields'))
             #[3-1]: Remove 
             del fReqs['active'][target][requestID]
             #[3-2]: On-Termination Fetch Status Update
@@ -2549,7 +2828,8 @@ class Worker:
         sd_closeTS = streamedData[COMMONDATAINDEXES['closeTime'][streamType]]
         source = streamedData[COMMONDATAINDEXES['source'][streamType]]
         if source in _FORMATTEDDATATYPE_NOSAVE or (streamType == 'metric' and any(value is None for value in streamedData[2:5])):
-            self.__scheduleMarketRecovery(symbol, streamType, [[sd_openTS, sd_closeTS]])
+            self.__scheduleMarketRecovery(symbol, streamType, [[sd_openTS, sd_closeTS]],
+                                          metricRows=[streamedData] if streamType == 'metric' else None)
         if sData_lastOpenTS is not None:
             openTS_expected = auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL,
                                                                        timestamp  = sData_lastOpenTS,
@@ -2593,6 +2873,8 @@ class Worker:
 
         #[5]: First Stream Open TS Update & Fetch Request Pending Queue Append (If Collecting Historical And The First Open TS Is Found)
         if sData_firstOpenTS is None:
+            if streamType == 'aggTrade':
+                self.__scheduleAggTradeRestartRecovery(symbol, sd_openTS)
             sData['firstOpenTS'] = streamedData[COMMONDATAINDEXES['openTime'][streamType]]
             if md_symbol['collecting'][1] and md_symbol[f'{streamType}_firstOpenTS'] is not None: 
                 fReqs['pending'][streamType].add(symbol)
@@ -2621,10 +2903,11 @@ class Worker:
                 func_logger(message = f"Starting Compression For Table '{table}'", 
                             logType = 'Update', 
                             color   = 'light_cyan')
-                pgCursor.execute(f"""SELECT compress_chunk(i, if_not_compressed => true) 
-                                     FROM show_chunks('{table}', older_than => INTERVAL '7 days') i;
-                                  """)
-                nCompressed       =  len(pgCursor.fetchall())
+                chunks = self.__getCompressibleStorageChunks(pgCursor, table=table)
+                nCompressed = 0
+                if chunks:
+                    pgCursor.execute('SELECT compress_chunk(c_name::regclass, if_not_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
+                    nCompressed = len(pgCursor.fetchall())
                 nCompressed_total += nCompressed
                 func_logger(message = f"Successfully Compressed {nCompressed} Chunks In Table '{table}'.", 
                             logType = 'Update', 

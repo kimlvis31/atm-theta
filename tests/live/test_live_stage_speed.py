@@ -1,6 +1,6 @@
 """Opt-in real-path timings; run only this module in a fresh interpreter.
 
-ATM_STAGE_SPEED=stream|storage|contention ATM_STAGE_SOURCE=<absolute checkout>
+ATM_STAGE_SPEED=stream|storage|contention|restart ATM_STAGE_SOURCE=<absolute checkout>
 Requires existing ATM_WRITER_PORT/PASSWORD/ID isolated lab credentials.
 One schema per invocation is retained for the ephemeral lab owner's cleanup.
 No exchange requests, production DB access, algorithm replacement or clock patch.
@@ -35,8 +35,8 @@ def summary(samples, rows):
 class LiveStageSpeedTests(unittest.TestCase):
     def test_real_stage_speed(self):
         stage = os.environ.get('ATM_STAGE_SPEED')
-        if stage not in ('stream', 'storage', 'contention'):
-            self.skipTest('Set ATM_STAGE_SPEED=stream, storage or contention explicitly')
+        if stage not in ('stream', 'storage', 'contention', 'restart'):
+            self.skipTest('Set ATM_STAGE_SPEED=stream, storage, contention or restart explicitly')
         root = select_source()
         from edge_inputs import exchange, close_exchange, lab, IPC, T, S, kline
         from test_live_history_writer import prepare_worker, guard
@@ -47,6 +47,9 @@ class LiveStageSpeedTests(unittest.TestCase):
         self.assertTrue(Path(binance_api.__file__).resolve().is_relative_to(root))
         if stage == 'contention':
             run_contention(self, root)
+            return
+        if stage == 'restart':
+            run_restart(self, root)
             return
         observations = {}
         if stage == 'stream':
@@ -177,6 +180,180 @@ class LiveStageSpeedTests(unittest.TestCase):
                 pool.closeall()
         print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(stage=stage, source=str(root), warmup_samples=1,
               observations=observations, scope='synchronous real callbacks/queue ingest/save/commit; deferred saves retry at real periodic interval/stream gate with waits included; no IPC transport; one retained ephemeral lab schema'), sort_keys=True), flush=True)
+
+
+def run_restart(test, root):
+    """Same persisted anchor, two-minute gap and 1440 live rows for both sources.
+
+    The original Worker thread consumes the actual stream queue and commits with
+    its natural periodic gates. Read-only profiling times the first handler and
+    all 1440 handler calls; independent SELECTs establish persistence before stop.
+    A recording IPC boundary retains recovery dispatches without an exchange peer.
+    The baseline may lack A-02; common saved data must still match exactly.
+    """
+    import threading
+    import psycopg2
+    from psycopg2.pool import ThreadedConnectionPool
+    from edge_inputs import lab, IPC, T, S, kline
+    from test_live_history_writer import prepare_worker, guard
+    from live.core.market_data import market
+
+    count, gap_minutes = 1440, 2
+    anchor = (T-60, T-1, 2., 3., 4, 5, 6., 7., True, market.FORMATTEDDATATYPE_STREAMED)
+    live_begin = T+gap_minutes*60
+    live = [(live_begin+i*60, live_begin+i*60+59, 2., 3., 4, 5, 6., 7.,
+             True, market.FORMATTEDDATATYPE_STREAMED) for i in range(count)]
+    live_extent = [live_begin, live[-1][1]]
+    expected_available = [[anchor[0], anchor[1]], live_extent]
+    gap = [T, live_begin-1]
+    has_hook = hasattr(market.Worker, '_Worker__scheduleAggTradeRestartRecovery')
+    samples = []
+    with lab() as (settings, schema):
+        for repeat in range(8):
+            pool = ThreadedConnectionPool(1, 2, **settings)
+            assistant = IPC()
+            worker = prepare_worker(assistant, pool, [[kline()]])
+            conn = worker._Worker__pgConn_write
+            observer = None
+            started_thread = False
+            old_profile = threading.getprofile()
+            starts, handled, saves = {}, [], []
+
+            def profile(frame, event, arg):
+                if event not in ('call', 'return'):
+                    return
+                name = frame.f_code.co_name
+                if name not in ('__th_onDataStreamReceival', '__pp_saveStreamedData'):
+                    return
+                if frame.f_locals.get('self') is not worker:
+                    return
+                if event == 'call':
+                    starts[id(frame)] = time.perf_counter()
+                    return
+                beginning = starts.pop(id(frame), None)
+                if beginning is None:
+                    return
+                ended = time.perf_counter()
+                if name == '__pp_saveStreamedData':
+                    saves.append(ended-beginning)
+                else:
+                    params = frame.f_locals.get('tParams', {})
+                    row = params.get('streamedData')
+                    if row is not None and params.get('streamType') == 'aggTrade':
+                        handled.append((row[0], beginning, ended))
+
+            try:
+                guard(conn, os.environ['ATM_WRITER_ID'])
+                with conn.cursor() as cur:
+                    cur.execute('SELECT current_schema()')
+                    test.assertEqual(cur.fetchone(), (schema,))
+                    cur.execute('DELETE FROM aggtrades WHERE symbol=%s', (S,))
+                    cur.execute('DELETE FROM descriptors WHERE symbol=%s', (S,))
+                    cur.execute('INSERT INTO descriptors(symbol,aggtrades_availableranges) VALUES(%s,%s::jsonb)',
+                                (S, json.dumps([[anchor[0], anchor[1]]])))
+                    cur.execute('INSERT INTO aggtrades(time,symbol,t_open,t_close,quantity_buy,quantity_sell,'
+                                'ntrades_buy,ntrades_sell,notional_buy,notional_sell,attype) '
+                                'VALUES(to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)',
+                                (anchor[0], S, *anchor[:8], anchor[-1]))
+                conn.commit()
+                state = worker._Worker__marketData[S]
+                state['aggTrades_availableRanges'] = [[anchor[0], anchor[1]]]
+                # No get-first-open response or historical backlog is injected.
+                # This isolates recovery of the persisted restart tail itself.
+                test.assertIsNone(state['aggTrade_firstOpenTS'])
+                observer = psycopg2.connect(**settings)
+                guard(observer, os.environ['ATM_WRITER_ID'])
+                observer.set_session(readonly=True, autocommit=True)
+                assistant.calls.clear()
+                queued = time.perf_counter()
+                for row in live:
+                    worker._Worker__far_onAggTradeStreamReceival('BINANCEAPI', S, row)
+                test.assertEqual(worker._Worker__taskQueue_stream.qsize(), count)
+                threading.setprofile(profile)
+                worker._Worker__wThread.start()
+                started_thread = True
+                threading.setprofile(old_profile)
+                deadline = time.monotonic()+30
+                polls = 0
+                while time.monotonic() < deadline:
+                    test.assertTrue(worker._Worker__wThread.is_alive(), 'Original restart Worker exited')
+                    with observer.cursor() as cur:
+                        cur.execute('SELECT count(*) FROM aggtrades WHERE symbol=%s', (S,))
+                        visible = cur.fetchone()[0]
+                    polls += 1
+                    if (visible == count+1 and len(handled) == count
+                            and not state['_stream_aggTrades']['ranges']
+                            and state['aggTrades_availableRanges'] == expected_available):
+                        persisted = time.perf_counter()
+                        break
+                    time.sleep(.05)
+                else:
+                    test.fail('Restart rows not independently visible before deadline; shutdown flush excluded')
+                test.assertEqual([row[0] for row in handled], [row[0] for row in live])
+                test.assertTrue(worker._Worker__taskQueue_stream.empty())
+                test.assertFalse(state['_stream_aggTrades']['aggTrades'])
+                test.assertFalse(state['_stream_aggTrades']['ranges'])
+                test.assertEqual(state['aggTrades_availableRanges'], expected_available)
+                test.assertIsNone(state['aggTrades_dummyRanges'])
+                with observer.cursor() as cur:
+                    cur.execute('SELECT EXTRACT(EPOCH FROM time)::bigint,t_open,t_close,quantity_buy,quantity_sell,ntrades_buy,ntrades_sell,'
+                                'notional_buy,notional_sell,attype FROM aggtrades WHERE symbol=%s ORDER BY time', (S,))
+                    saved = cur.fetchall()
+                    test.assertEqual(saved, [(row[0],)+row[:8]+(row[-1],) for row in [anchor, *live]])
+                    cur.execute('SELECT aggtrades_availableranges,aggtrades_dummyranges '
+                                'FROM descriptors WHERE symbol=%s', (S,))
+                    test.assertEqual(cur.fetchone(), (expected_available, None))
+                    cur.execute('SELECT count(*) FROM aggtrades WHERE symbol=%s '
+                                'AND time>=to_timestamp(%s) AND time<=to_timestamp(%s)', (S, *gap))
+                    test.assertEqual(cur.fetchone(), (0,), 'Unknown restart gap must not be fabricated')
+                dispatches = [params['functionParams'] for method, args, params in list(assistant.calls)
+                              if method == 'sendFAR' and params.get('functionID') == 'fetchData']
+                if has_hook:
+                    test.assertEqual(dispatches, [dict(symbol=S, target='aggTrade', fetchTargetRanges=[gap])])
+                else:
+                    test.assertEqual(dispatches, [], 'Baseline without A-02 should not discover this tail')
+                durations = [ended-began for minute, began, ended in handled]
+                sample = dict(first_live_handler_seconds=durations[0],
+                    all_live_handlers_seconds=sum(durations),
+                    first_handler_to_all_handled_seconds=handled[-1][2]-handled[0][1],
+                    first_handler_to_committed_visible_seconds=persisted-handled[0][1],
+                    enqueue_to_committed_visible_seconds=persisted-queued,
+                    raw_save_call_seconds=list(saves), observer_polls=polls,
+                    gap_fetch_dispatches=dispatches, saved_rows=len(saved),
+                    available_ranges=expected_available, dummy_ranges=None)
+                if repeat:
+                    samples.append(sample)
+            finally:
+                threading.setprofile(old_profile)
+                if observer is not None:
+                    observer.close()
+                if started_thread:
+                    closer = threading.Thread(target=worker.terminate, daemon=True)
+                    closer.start()
+                    closer.join(10)
+                    if closer.is_alive():
+                        conn.cancel()
+                        closer.join(5)
+                    test.assertFalse(closer.is_alive(), 'Restart Worker cleanup stuck; stop isolated lab externally')
+                    test.assertIsNone(worker._Worker__shutdownError)
+                else:
+                    worker._Worker__taskPool.shutdown(wait=True)
+                    worker._Worker__pgCursor_write.close()
+                    conn.rollback()
+                    pool.putconn(conn)
+                    pool.closeall()
+    print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(stage='restart', source=str(root),
+        warmup_samples=1, measured_samples=7, has_restart_recovery_hook=has_hook,
+        live_rows=count, anchor_minutes=1, restart_gap_minutes=gap_minutes, restart_gap=gap,
+        observations=samples,
+        first_live_handler=summary([sample['first_live_handler_seconds'] for sample in samples], 1),
+        hot_path_1440_rows=summary([sample['all_live_handlers_seconds'] for sample in samples], count),
+        process_to_commit_visibility=summary([sample['first_handler_to_committed_visible_seconds'] for sample in samples], count),
+        checks='exact 1441 saved rows and values, chronological keys, committed descriptor ranges, no fabricated gap, baseline hook absence allowed',
+        scope='original Worker thread/actual queues/periodic gates/save/commit; 1 warmup + 7 samples; '
+              'read-only profiling and 50ms independent visibility polling add overhead; natural stream gate retained; '
+              'gap recovery dispatch recorded without an exchange peer or fabricated response; persistence observed before shutdown; '
+              'one retained ephemeral lab schema'), sort_keys=True), flush=True)
 
 
 def run_contention(test, root):

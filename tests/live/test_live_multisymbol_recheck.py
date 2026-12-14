@@ -517,7 +517,7 @@ class LiveMultisymbolRecheck(unittest.TestCase):
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'restart_ranges', 'chunk_eof'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
             if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges'):
@@ -535,7 +535,35 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     raise ValueError('existing expected core log required')
             conn = connect()
             try:
-                if mode == 'chunk_eof':
+                if mode == 'compression_jobs':
+                    with conn.cursor() as cur:
+                        cur.execute("""SELECT hypertable_name, job_id, scheduled, schedule_interval::text,
+                                              config->>'compress_after', next_start::text
+                                       FROM timescaledb_information.jobs
+                                       WHERE hypertable_schema='public' AND proc_name='policy_compression'
+                                         AND hypertable_name IN ('klines','depths','metrics','aggtrades')
+                                       ORDER BY hypertable_name, job_id""")
+                        jobs = cur.fetchall()
+                        cur.execute("""SELECT hypertable_name, count(*), count(*) FILTER(WHERE is_compressed)
+                                       FROM timescaledb_information.chunks
+                                       WHERE hypertable_schema='public'
+                                         AND hypertable_name IN ('klines','depths','metrics','aggtrades')
+                                       GROUP BY hypertable_name ORDER BY hypertable_name""")
+                        chunks = cur.fetchall()
+                        cur.execute("""SELECT config->>'table', config->>'original_policy_job_id', job_id,
+                                              scheduled, schedule_interval::text, next_start::text
+                                       FROM timescaledb_information.jobs
+                                       WHERE proc_schema='public' AND proc_name='market_compress_complete_chunks'
+                                         AND config->>'schema'='public' ORDER BY job_id""")
+                        replacements = cur.fetchall()
+                        cur.execute("""SELECT count(*) FILTER (WHERE pg_get_userbyid(d.relowner)=pg_get_userbyid(j.owner::oid))
+                                       FROM pg_class d CROSS JOIN timescaledb_information.jobs j
+                                       WHERE d.oid='public.descriptors'::regclass AND j.hypertable_schema='public'
+                                         AND j.proc_name='policy_compression'
+                                         AND j.hypertable_name IN ('klines','depths','metrics','aggtrades')""")
+                        emit('compression_jobs', jobs=jobs, chunks=chunks, replacements=replacements,
+                             descriptor_owner_matches=cur.fetchone()[0])
+                elif mode == 'chunk_eof':
                     chunk_eof(conn)
                 elif mode == 'metric_ranges':
                     metric_ranges(conn, symbols, lower, upper)

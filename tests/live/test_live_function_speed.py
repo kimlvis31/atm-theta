@@ -43,6 +43,135 @@ TARGETS = {
 
 
 class LiveFunctionSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'chunk_paths', 'Opt-in isolated chunk comparison')
+    def test_chunk_paths(self):
+        """Same old compressed chunk, same streamed overlap, independent DB readback."""
+        from test_live_stage_speed import select_source, summary
+        root = select_source()
+        from live.core.market_data.market import Worker
+        import edge_worker_storage
+        observed = {}
+
+        def measure(name, label, prepare, **kwargs):
+            if name != 'Worker.__pp_saveStreamedData' or not label.startswith('격리 schema'):
+                return
+            primary, full = [], []
+            for sample in range(10):
+                call, verify, cleanup = prepare()
+                try:
+                    self.assertIs(call.__func__, Worker._Worker__pp_saveStreamedData)
+                    start = time.perf_counter()
+                    result = call()
+                    commit = time.perf_counter()
+                    status = verify(result)
+                    end = time.perf_counter()
+                    if sample:
+                        primary.append(commit-start)
+                        full.append(end-start)
+                finally:
+                    cleanup()
+            observed[label] = dict(save_commit=summary(primary, 1), full_path=summary(full, 1), checks=status)
+
+        edge_worker_storage.run(measure)
+        self.assertEqual(len(observed), 2)
+        print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='chunk_paths',
+              observations=observed, scope='stream save through commit and independent verification of rows and chunk state')))
+
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_paths', 'Opt-in isolated Metric comparison')
+    def test_metric_paths(self):
+        """Time real rate-window checks, REST formatting, archive filtering and DB visibility."""
+        from test_live_stage_speed import select_source, summary, save_until_drained
+        root = select_source()
+        from edge_inputs import S, T, IPC, kline, exchange, close_exchange, lab
+        from edge_exchange import _vision_bytes, _results
+        from live.core.market_data import market
+        from test_live_history_writer import prepare_worker, guard
+        from psycopg2.pool import ThreadedConnectionPool
+        payload = _vision_bytes('metric', 1440, 'bulk')
+        oi = [dict(timestamp=(T+i*300)*1000, sumOpenInterest='10', sumOpenInterestValue='1000') for i in range(288)]
+        ls = [dict(timestamp=item['timestamp'], longShortRatio='1.2') for item in oi]
+        stats = {}
+        with lab() as (settings, schema):
+            pool = ThreadedConnectionPool(1, 3, **settings)
+            try:
+                for route in ('rest', 'vision'):
+                    size = 1440 if route == 'rest' else 720
+                    extent = [T, T+size*60-1]
+                    full, fast, limiter, lines = [], [], [], []
+                    for sample in range(12):
+                        api = exchange()
+                        worker = prepare_worker(IPC(), pool, [[kline()]])
+                        conn = worker._Worker__pgConn_write
+                        try:
+                            guard(conn, os.environ['ATM_WRITER_ID'])
+                            with conn.cursor() as cur:
+                                cur.execute('SELECT current_schema()')
+                                self.assertEqual(cur.fetchone(), (schema,))
+                                cur.execute('DELETE FROM metrics WHERE symbol=%s', (S,))
+                                cur.execute('DELETE FROM descriptors WHERE symbol=%s', (S,))
+                                cur.execute('INSERT INTO descriptors(symbol,kline_firstopents) VALUES(%s,%s)', (S,T))
+                            conn.commit()
+                            api.config_BinanceAPI.update(print_Warning=True, print_Error=True)
+                            api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+                            if route == 'rest':
+                                api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+                                    'REQUEST_WEIGHT': [dict(interval_sec=60, limit=2400, tracker_usedLimit=0,
+                                                            tracker_intervalN=int(time.time()/60))]}
+                                update = api._BinanceAPIManager__updateAPIRateLimiter
+                                begin = time.perf_counter()
+                                for _ in range(20000):
+                                    update()
+                                elapsed = time.perf_counter()-begin
+                                if sample:
+                                    limiter.append(elapsed)
+                                task = dict(status='fetched', fetchTarget=None, data=(tuple(extent), tuple(extent), oi, ls))
+                                handle = api._BinanceAPIManager__handleFetchTask_REST_metric
+                            else:
+                                task = dict(status='fetched', fetchTarget=('synthetic.zip', [tuple(extent)]),
+                                            data=payload, dummyFill=False)
+                                handle = api._BinanceAPIManager__handleFetchTask_VISION_metric
+                            worker._Worker__fetchRequests['active']['metric'][77] = dict(
+                                symbol=S, type='FILL', fetchedRanges=[], fetchTargetRanges=[extent.copy()])
+                            with redirect_stdout(io.StringIO()) as log:
+                                begin = time.perf_counter()
+                                handle(S, 'dm', task, True, 77)
+                                processed = time.perf_counter()
+                                result, = _results(api)
+                                worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', 77, result)
+                                worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+                                save_until_drained(self, worker, market, 'fetch', route)
+                                observer = pool.getconn()
+                                try:
+                                    with observer.cursor() as cur:
+                                        cur.execute('SELECT count(*),min(open_interest),max(open_interest_value),'
+                                                    'min(long_short_ratio) FROM metrics WHERE symbol=%s', (S,))
+                                        counts = cur.fetchone()
+                                    end = time.perf_counter()
+                                    observer.rollback()
+                                finally:
+                                    pool.putconn(observer)
+                            self.assertEqual(counts, (size, 10., 1000., 1.2))
+                            self.assertEqual(result['fetchedRange'], extent)
+                            self.assertEqual(len(result['data']), size)
+                            self.assertEqual(worker._Worker__marketData[S]['metrics_availableRanges'], [extent])
+                            if sample:
+                                full.append(end-begin)
+                                fast.append(processed-begin)
+                                lines.append(len(log.getvalue().splitlines()))
+                        finally:
+                            close_exchange(api)
+                            worker._Worker__taskPool.shutdown(wait=True)
+                            worker._Worker__pgCursor_write.close()
+                            conn.rollback()
+                            pool.putconn(conn)
+                    stats[route] = dict(handler=summary(fast, size), full_path=summary(full, size), lines=lines)
+                    if limiter:
+                        stats['rate_checks'] = summary(limiter, 20000)
+            finally:
+                pool.closeall()
+        print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='metric_paths',
+              observations=stats, scope='synthetic REST responses and Vision zip to isolated DB, no network')))
+
     def test_synthetic_edges(self):
         if os.environ.get('ATM_DIAG_FUNCTION_SPEED') != '1':
             self.skipTest('Requires explicit ATM_DIAG_FUNCTION_SPEED=1')

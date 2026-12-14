@@ -234,6 +234,217 @@ def original_target_chunks_select():
     return query.replace('VALUES %s', 'VALUES (%s,%s,%s)')
 
 
+class MetricRecoveryDiagnosticsTests(unittest.TestCase):
+    def testMetricMissingFieldsRemainDistinct(self):
+        from live.core.market_data.market import Worker
+        summary = Worker._Worker__summarizeMetricRecoveryRows([
+            (0, 59, 1, 2, None, True, 0),
+            (60, 119, None, None, 3, True, 0),
+            (120, 179, None, None, None, True, 0),
+            (180, 239, 1, 2, 3, True, 0)])
+        self.assertEqual(summary, {'rows': 4, 'complete': 1, 'allMissing': 1,
+                                   'openInterestMissing': 2, 'openInterestValueMissing': 2,
+                                   'longShortRatioMissing': 2})
+
+    def testMetricRecoveryLogsActualRegistrationDispatchAndRecovery(self):
+        from live.core.market_data.market import Worker
+        from types import SimpleNamespace
+        worker = Worker.__new__(Worker)
+        state = inactive_market_state()
+        state['collecting'] = (True, True)
+        state['metrics_dummyRanges'] = [[0, 59]]
+        worker._Worker__marketData = {'BTCUSDT': state}
+        worker._Worker__fetchRequests = {'active': {'metric': {}}, 'pauseRequested': False}
+        worker._Worker__ipcA = SimpleNamespace(sendFAR=lambda **unused: 7)
+        worker._Worker__farr_getDataFetchRequestResult = lambda *unused: None
+        logs = []
+        worker._Worker__logger = lambda **message: logs.append(message['message'])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[0, 59]], immediate=True,
+                                               metricRows=[(0, 59, 1, 2, None, True, 0)])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[0, 59]])
+        self.assertEqual(len(logs), 1, 'Repeated scheduling must not emit per-row logs')
+        self.assertIn('event=registered', logs[0])
+        self.assertIn("'longShortRatioMissing': 1", logs[0])
+        self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+        self.assertIn('event=dispatch', logs[1])
+        state['metrics_availableRanges'] = [[0, 59]]
+        state['metrics_dummyRanges'] = None
+        requests = worker._Worker__fetchRequests
+        deadline, serial, symbol, target = requests['recoveryQueue'][0]
+        requests['recoveryQueue'][0] = (0, serial, symbol, target)
+        worker._Worker__dispatchMarketRecoveries()
+        self.assertIn('event=recovered', logs[2])
+        self.assertFalse(requests['recovery'])
+
+
+class PeriodicStreamYieldTests(unittest.TestCase):
+    def worker(self, handler):
+        from live.core.market_data import market
+        worker = market.Worker.__new__(market.Worker)
+        worker._Worker__fetchRequests = {'validBufferLength': 0}
+        worker._Worker__initializeFetchDispatchState()
+        worker._Worker__taskHandlers = {'stream': handler}
+        worker._Worker__logger = lambda **unused: None
+        worker._Worker__periodicProcess_lastRun_ns = 0
+        worker._Worker__taskQueue_stream.put({'type': 'stream', 'value': 1})
+        worker._Worker__taskQueue_stream.put({'type': 'stream', 'value': 2})
+        return worker
+
+    def testBoundedStreamYieldBetweenSaveUnits(self):
+        events = []
+        worker = self.worker(lambda task: events.append(('stream', task['value'])))
+        worker._Worker__periodicProcesses = {
+            'saveStreamedData': lambda: events.append('stream_commit'),
+            'saveFetchedData': lambda: events.append('history')}
+        worker.runPeriodicProcesses(ignoreTimer=True)
+        self.assertEqual(events, ['stream_commit', ('stream', 1), 'history'])
+        self.assertEqual(worker._Worker__taskQueue_stream.get_nowait()['value'], 2)
+
+    def testControlAndShutdownPreventStreamYield(self):
+        events = []
+        worker = self.worker(lambda task: events.append(task['value']))
+        worker._Worker__taskQueue_priority.put(None)
+        worker._Worker__yieldStreamTask()
+        self.assertEqual(worker._Worker__taskQueue_stream.qsize(), 2)
+        self.assertIsNone(worker._Worker__taskQueue_priority.get_nowait())
+        worker._Worker__taskQueue.put({'type': 'control'})
+        worker._Worker__yieldStreamTask()
+        self.assertEqual(worker._Worker__taskQueue_stream.qsize(), 2)
+        worker._Worker__taskQueue.get_nowait()
+        worker._Worker__shuttingDown = True
+        worker._Worker__yieldStreamTask()
+        self.assertEqual(worker._Worker__taskQueue_stream.qsize(), 2)
+        self.assertFalse(events)
+
+    def testFailedYieldRestoresOriginalQueueOrder(self):
+        def fail(task):
+            raise RuntimeError('Expected stream handler failure')
+        worker = self.worker(fail)
+        with self.assertRaises(RuntimeError):
+            worker._Worker__yieldStreamTask()
+        pending = worker._Worker__taskQueue_stream
+        self.assertEqual([pending.get_nowait()['value'], pending.get_nowait()['value']], [1, 2])
+
+
+class StorageCompressionGateTests(unittest.TestCase):
+    def testIsolatedCompressionGateAndPolicyMigration(self):
+        if os.environ.get('ATM_DIAG_COMPRESSION_GATE') != '1':
+            self.skipTest('Requires ATM_DIAG_COMPRESSION_GATE=1 and the approved isolated lab')
+        import psycopg2
+        from psycopg2 import sql
+        from edge_inputs import lab, T
+        from live.core.market_data import market
+        with lab() as (settings, schema):
+            conn = psycopg2.connect(**settings)
+            try:
+                worker = market.Worker.__new__(market.Worker)
+                worker._Worker__logger = lambda **unused: None
+                with conn.cursor() as cur:
+                    cur.execute("SELECT job_id,scheduled,config,schedule_interval FROM timescaledb_information.jobs "
+                                "WHERE hypertable_schema=%s AND proc_name='policy_compression' ORDER BY job_id", (schema,))
+                    originals = cur.fetchall()
+                    self.assertEqual(len(originals), 4)
+                    cur.execute('SAVEPOINT customized_policy')
+                    cur.execute("SELECT alter_job(%s,schedule_interval=>INTERVAL '6 hours')", (originals[0][0],))
+                    worker._Worker__installStorageCompressionGate(cur)
+                    cur.execute('SELECT scheduled FROM timescaledb_information.jobs WHERE job_id=%s', (originals[0][0],))
+                    self.assertTrue(cur.fetchone()[0], 'An altered policy must remain untouched')
+                    cur.execute('ROLLBACK TO SAVEPOINT customized_policy')
+                    cur.execute('RELEASE SAVEPOINT customized_policy')
+                    cur.execute('SAVEPOINT gate_migration')
+                    worker._Worker__installStorageCompressionGate(cur)
+                    cur.execute('ROLLBACK TO SAVEPOINT gate_migration')
+                    cur.execute("SELECT job_id,scheduled,config,schedule_interval FROM timescaledb_information.jobs "
+                                "WHERE hypertable_schema=%s AND proc_name='policy_compression' ORDER BY job_id", (schema,))
+                    self.assertEqual(cur.fetchall(), originals, 'Rollback must preserve all original policies')
+                    cur.execute('RELEASE SAVEPOINT gate_migration')
+                    worker._Worker__installStorageCompressionGate(cur)
+                    worker._Worker__installStorageCompressionGate(cur)
+                    cur.execute("SELECT config,schedule_interval,scheduled,owner=current_user::regrole "
+                                "FROM timescaledb_information.jobs WHERE proc_schema=%s "
+                                "AND proc_name='market_compress_complete_chunks'", (schema,))
+                    replacements = cur.fetchall()
+                    self.assertEqual(len(replacements), 4, 'Repeated install must not duplicate jobs')
+                    self.assertEqual({item[0]['original_policy_job_id'] for item in replacements},
+                                     {item[0] for item in originals})
+                    self.assertTrue(all(item[1] == originals[0][3] and item[2] and item[3] for item in replacements))
+                    cur.execute("SELECT scheduled FROM timescaledb_information.jobs WHERE job_id=ANY(%s)",
+                                ([item[0] for item in originals],))
+                    self.assertTrue(all(not row[0] for row in cur.fetchall()))
+
+                    old = T-60*86400
+                    cur.execute('INSERT INTO descriptors(symbol) VALUES(%s)', ('GATE',))
+                    catalog = {}
+                    for table, source in (('klines','ktype'),('depths','dtype'),('aggtrades','attype'),('metrics','mtype')):
+                        cur.execute(sql.SQL('INSERT INTO {}(time,symbol,t_open,t_close,{}) '
+                                            'VALUES(to_timestamp(%s),%s,%s,%s,%s)').format(
+                                                sql.Identifier(table), sql.Identifier(source)),
+                                    (old, 'GATE', old, old+59, market.FORMATTEDDATATYPE_EMPTY))
+                        cur.execute("SELECT format('%%I.%%I',chunk_schema,chunk_name),"
+                                    "EXTRACT(EPOCH FROM range_start)::bigint,EXTRACT(EPOCH FROM range_end)::bigint "
+                                    "FROM timescaledb_information.chunks WHERE hypertable_schema=%s AND hypertable_name=%s",
+                                    (schema, table))
+                        chunk, begin, after = cur.fetchone()
+                        catalog[table] = (chunk, begin, after)
+                        cur.execute(sql.SQL('UPDATE descriptors SET {}=%s,{}=%s::jsonb WHERE symbol=%s').format(
+                            sql.Identifier(table[:-1]+'_firstopents'), sql.Identifier(table+'_availableranges')),
+                                    (begin, json.dumps([[begin, after-1]]), 'GATE'))
+
+                    def ready(table='klines'):
+                        chunk, begin, after = catalog[table]
+                        cur.execute(sql.SQL('SELECT {}.market_chunk_complete(%s,%s,%s)').format(sql.Identifier(schema)),
+                                    (table, begin, after))
+                        return cur.fetchone()[0]
+
+                    self.assertTrue(all(ready(table) for table in catalog), 'Known no-trade coverage must be accepted')
+                    chunk, begin, after = catalog['klines']
+                    cur.execute('INSERT INTO descriptors(symbol,kline_firstopents,klines_availableranges) '
+                                'VALUES(%s,%s,%s::jsonb)', ('PEER', begin, json.dumps([[begin, after-61]])))
+                    self.assertFalse(ready(), 'Any applicable symbol missing its tail blocks the whole chunk')
+                    cur.execute('UPDATE descriptors SET klines_availableranges=%s::jsonb WHERE symbol=%s',
+                                (json.dumps([[begin, begin+59], [begin+120, after-1]]), 'PEER'))
+                    self.assertFalse(ready(), 'An interior gap blocks compression')
+                    cur.execute('UPDATE descriptors SET klines_availableranges=%s::jsonb,klines_dummyranges=%s::jsonb WHERE symbol=%s',
+                                (json.dumps([[begin, after-1]]), json.dumps([[begin+60, begin+119]]), 'PEER'))
+                    self.assertFalse(ready(), 'Dummy data blocks compression despite available coverage')
+                    cur.execute('UPDATE descriptors SET klines_dummyranges=NULL,kline_firstopents=NULL WHERE symbol=%s', ('PEER',))
+                    self.assertFalse(ready(), 'Unknown listing start fails closed')
+                    cur.execute('UPDATE descriptors SET kline_firstopents=%s WHERE symbol=%s', (begin, 'PEER'))
+                    self.assertTrue(ready())
+                    eligible = worker._Worker__getCompressibleStorageChunks(cur, table='klines')
+                    self.assertIn(chunk, eligible)
+                    config = next(item[0] for item in replacements if item[0]['table'] == 'klines')
+                    cur.execute('UPDATE descriptors SET klines_dummyranges=%s::jsonb WHERE symbol=%s',
+                                (json.dumps([[begin, begin+59]]), 'PEER'))
+                    cur.execute(sql.SQL('CALL {}.market_compress_complete_chunks(%s,%s::jsonb)').format(sql.Identifier(schema)),
+                                (0, json.dumps(config)))
+                    cur.execute('SELECT is_compressed FROM timescaledb_information.chunks WHERE '
+                                'hypertable_schema=%s AND hypertable_name=%s', (schema, 'klines'))
+                    self.assertFalse(cur.fetchone()[0], 'Automatic job must honor the shared gate')
+                    cur.execute('UPDATE descriptors SET klines_dummyranges=NULL WHERE symbol=%s', ('PEER',))
+                    cur.execute(sql.SQL('CALL {}.market_compress_complete_chunks(%s,%s::jsonb)').format(sql.Identifier(schema)),
+                                (0, json.dumps(config)))
+                    cur.execute('SELECT is_compressed FROM timescaledb_information.chunks WHERE '
+                                'hypertable_schema=%s AND hypertable_name=%s', (schema, 'klines'))
+                    self.assertTrue(cur.fetchone()[0])
+                    cur.execute('SELECT decompress_chunk(%s::regclass)', (chunk,))
+                    cur.execute('UPDATE descriptors SET klines_dummyranges=%s::jsonb WHERE symbol=%s',
+                                (json.dumps([[begin, begin+59]]), 'PEER'))
+                    details = {chunk: ('klines', begin, after)}
+                    worker._Worker__recompressStorageChunks(cur, [chunk], details)
+                    cur.execute('SELECT is_compressed FROM timescaledb_information.chunks WHERE '
+                                'hypertable_schema=%s AND hypertable_name=%s', (schema, 'klines'))
+                    self.assertFalse(cur.fetchone()[0])
+                    cur.execute('UPDATE descriptors SET klines_dummyranges=NULL WHERE symbol=%s', ('PEER',))
+                    worker._Worker__recompressStorageChunks(cur, [chunk], details)
+                    cur.execute('SELECT is_compressed FROM timescaledb_information.chunks WHERE '
+                                'hypertable_schema=%s AND hypertable_name=%s', (schema, 'klines'))
+                    self.assertTrue(cur.fetchone()[0])
+                conn.rollback()  # No replacement jobs or test rows escape this isolated transaction.
+            finally:
+                conn.close()
+
+
 class OriginalTargetChunksExplainTests(unittest.TestCase):
     def test_readonly_original_target_chunks_explain(self):
         if os.environ.get('ATM_DIAG_WRITER_EXPLAIN') != '1':
