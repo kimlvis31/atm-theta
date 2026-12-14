@@ -77,7 +77,7 @@ class LiveFunctionSpeed(unittest.TestCase):
         print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='chunk_paths',
               observations=observed, scope='stream save through commit and independent verification of rows and chunk state')))
 
-    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_paths', 'Opt-in isolated Metric comparison')
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') in ('metric_paths', 'recovery_paths'), 'Opt-in isolated Metric comparison')
     def test_metric_paths(self):
         """Time real rate-window checks, REST formatting, archive filtering and DB visibility."""
         from test_live_stage_speed import select_source, summary, save_until_drained
@@ -87,6 +87,7 @@ class LiveFunctionSpeed(unittest.TestCase):
         from live.core.market_data import market
         from test_live_history_writer import prepare_worker, guard
         from psycopg2.pool import ThreadedConnectionPool
+        recovery = os.environ['ATM_STAGE_SPEED'] == 'recovery_paths'
         payload = _vision_bytes('metric', 1440, 'bulk')
         oi = [dict(timestamp=(T+i*300)*1000, sumOpenInterest='10', sumOpenInterestValue='1000') for i in range(288)]
         ls = [dict(timestamp=item['timestamp'], longShortRatio='1.2') for item in oi]
@@ -94,7 +95,7 @@ class LiveFunctionSpeed(unittest.TestCase):
         with lab() as (settings, schema):
             pool = ThreadedConnectionPool(1, 3, **settings)
             try:
-                for route in ('rest', 'vision'):
+                for route in (('rest',) if recovery else ('rest', 'vision')):
                     size = 1440 if route == 'rest' else 720
                     extent = [T, T+size*60-1]
                     full, fast, limiter, lines = [], [], [], []
@@ -130,14 +131,29 @@ class LiveFunctionSpeed(unittest.TestCase):
                                 task = dict(status='fetched', fetchTarget=('synthetic.zip', [tuple(extent)]),
                                             data=payload, dummyFill=False)
                                 handle = api._BinanceAPIManager__handleFetchTask_VISION_metric
-                            worker._Worker__fetchRequests['active']['metric'][77] = dict(
-                                symbol=S, type='FILL', fetchedRanges=[], fetchTargetRanges=[extent.copy()])
+                            if not recovery:
+                                worker._Worker__fetchRequests['active']['metric'][77] = dict(
+                                    symbol=S, type='FILL', fetchedRanges=[], fetchTargetRanges=[extent.copy()])
                             with redirect_stdout(io.StringIO()) as log:
                                 begin = time.perf_counter()
-                                handle(S, 'dm', task, True, 77)
+                                if recovery:
+                                    worker._Worker__scheduleMarketRecovery(S, 'metric', [extent.copy()], immediate=True)
+                                    self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                                    request_id, = worker._Worker__fetchRequests['active']['metric']
+                                    params, = [item['functionParams'] for name, args, item in worker._Worker__ipcA.calls
+                                               if name == 'sendFAR' and item['functionID'] == 'fetchData']
+                                    self.assertEqual(params['fetchTargetRanges'], [extent])
+                                    api._BinanceAPIManager__far_addFetchRequestQueue('DATAMANAGER', request_id, **params)
+                                    # Seed an already received response. No exchange connections or substituted handlers.
+                                    request = api._BinanceAPIManager__binance_fetchRequests[S][('metric', 'dm')][0]
+                                    request.update(_status='handleTasks', _tasks=[dict(task, source='REST')])
+                                    api._BinanceAPIManager__processFetchRequests()
+                                else:
+                                    request_id = 77
+                                    handle(S, 'dm', task, True, request_id)
                                 processed = time.perf_counter()
                                 result, = _results(api)
-                                worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', 77, result)
+                                worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', request_id, result)
                                 worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
                                 save_until_drained(self, worker, market, 'fetch', route)
                                 observer = pool.getconn()
@@ -169,7 +185,7 @@ class LiveFunctionSpeed(unittest.TestCase):
                         stats['rate_checks'] = summary(limiter, 20000)
             finally:
                 pool.closeall()
-        print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='metric_paths',
+        print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage=os.environ['ATM_STAGE_SPEED'],
               observations=stats, scope='synthetic REST responses and Vision zip to isolated DB, no network')))
 
     def test_synthetic_edges(self):

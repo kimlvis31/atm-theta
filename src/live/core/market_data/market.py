@@ -1593,6 +1593,13 @@ class Worker:
             pgConn.rollback()
         if not dbUpdated: return
 
+        for symbol in dRanges_db_updates['metric']:
+            recovery = self.__fetchRequests.get('recovery', {}).get((symbol, 'metric'))
+            if recovery is not None and time.time()-recovery.get('lastCommitLog', 0) >= 60:
+                recovery['lastCommitLog'] = time.time()
+                self.__logMetricRecovery(symbol, 'db_committed', recovery, dRanges_db_updates['metric'][symbol] or [],
+                    summary={'rows': sum(row[1] == symbol for row in data_collected['metric'])})
+
         #---[6-2]: Buffer Update
         for target in ('kline', 'depth', 'aggTrade', 'metric'):
             for (symbol, fType), slice_len in data_slice_counts[target].items():
@@ -1715,6 +1722,11 @@ class Worker:
         recovery = recoveries.get(key)
         if recovery is not None:
             recovery['ranges'] = self.__mergeRecoveryRanges(recovery['ranges'], ranges)
+            if target == 'metric' and immediate and recovery['attempts'] == 0 and recovery['deadline'] > time.time():
+                serial = requests.get('recoverySerial', 0)+1
+                requests['recoverySerial'] = serial
+                recovery.update(deadline=time.time(), serial=serial)
+                heapq.heappush(requests.setdefault('recoveryQueue', []), (recovery['deadline'], serial, symbol, target))
             if target == 'metric' and metricRows is not None:
                 recovery['metricFields'] = self.__summarizeMetricRecoveryRows(metricRows)
             return
@@ -1749,7 +1761,51 @@ class Worker:
         print(f'[DATAMANAGER-MARKETDATAWORKER] AggTrade Restart Recovery: event=registered, symbol={symbol}, '
               f'rangeCount={len(ranges)}, rangeSample={ranges[:3]}')
 
+    def __metricRecentRanges(self, symbol, firstLiveOpenTS = None):
+        state = self.__marketData[symbol]
+        available = state['metrics_availableRanges']
+        if not state['collecting'][1] or not available:
+            return []
+        cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                    timestamp=int(time.time())-28*86400, mrktReg=None, nTicks=0)
+        recentAvailable = [begin for begin, end in available if end >= cutoff]
+        start = max(cutoff, min(recentAvailable) if recentAvailable else max(end for begin, end in available)+1)
+        end = max(right for left, right in available)
+        if firstLiveOpenTS is not None:
+            end = max(end, firstLiveOpenTS-1)
+        if start > end:
+            return []
+        return subtractRangesFromRanges([[start, end]],
+                    subtractRangesFromRanges(available, state['metrics_dummyRanges']))
+
+    def __scheduleMetricRecentRecovery(self, symbol, firstLiveOpenTS = None):
+        state = self.__marketData[symbol]
+        if not state['collecting'][1] or ('_metricRecoveryFirstLive' in state and state['_metricRecoveryFirstLive'] == firstLiveOpenTS):
+            return
+        state['_metricRecoveryFirstLive'] = firstLiveOpenTS
+        ranges = self.__metricRecentRanges(symbol, firstLiveOpenTS)
+        if ranges:
+            self.__scheduleMarketRecovery(symbol, 'metric', ranges, immediate=True)
+
+    def __logMetricRecoveryWait(self, symbol, recovery, reason, active):
+        now = time.time()
+        if now-recovery.get('lastWaitLog', 0) < 60:
+            return
+        recovery['lastWaitLog'] = now
+        progress = [{name: request.get(name) for name in
+                     ('type', 'queuedAt', 'ipcReceivedAt', 'processedAt', 'ipcRows', 'processedRows')}
+                    for request in active]
+        for item, request in zip(progress, active):
+            item['queuedAge'] = now-request['queuedAt'] if 'queuedAt' in request else None
+            item['rangeSample'] = request.get('fetchTargetRanges', [])[:3]
+        self.__logMetricRecovery(symbol, 'waiting_'+reason, recovery, recovery['ranges'],
+                                 summary={'activeProgress': progress})
+
     def __cancelMarketRecovery(self, symbols):
+        for symbol in symbols:
+            state = self.__marketData.get(symbol)
+            if state is not None:
+                state.pop('_metricRecoveryFirstLive', None)
         recoveries = self.__fetchRequests.get('recovery', {})
         for key in [key for key in recoveries if key[0] in symbols]:
             del recoveries[key]
@@ -1838,31 +1894,55 @@ class Worker:
                     self.__logMetricRecovery(symbol, 'recovered', recovery, ranges, summary=recovery.get('metricFields'))
                 del recoveries[key]
                 continue
-            blocked = any(request['symbol'] == symbol for request in requests['active'][target].values())
+            active = [request for request in requests['active'][target].values() if request['symbol'] == symbol] if target == 'metric' else []
+            blocked = bool(active) if target == 'metric' else any(request['symbol'] == symbol for request in requests['active'][target].values())
             blocked = blocked or any(state[f'_fetch_{target}s_{kind}']['data'] for kind in ('fill', 'refetch', 'import'))
+            if target == 'metric' and (blocked or requests['pauseRequested']):
+                self.__logMetricRecoveryWait(symbol, recovery,
+                    'active' if active else 'buffer' if blocked else 'pause', active)
             if not blocked and not requests['pauseRequested']:
                 selected, remaining = [], 86400
                 cursor = recovery.get('nextTS', ranges[0][0])
                 candidates = [[max(begin, cursor), end] for begin, end in ranges if cursor <= end]
                 if not candidates:
                     candidates = ranges
+                recent = False
+                if target == 'metric':
+                    cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                                timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
+                    recentRanges = [[max(begin, cutoff), end] for begin, end in ranges if end >= cutoff]
+                    historical = [[begin, min(end, cutoff-1)] for begin, end in ranges if begin < cutoff]
+                    recent = bool(recentRanges) and (not recovery.get('lastRecent', False) or not historical)
+                    if recent:
+                        recentCursor = recovery.get('recentNextTS', recentRanges[0][0])
+                        candidates = [[max(begin, recentCursor), end] for begin, end in recentRanges if recentCursor <= end] or recentRanges
+                    elif historical:
+                        candidates = [[max(begin, cursor), end] for begin, end in historical if cursor <= end] or historical
                 for begin, end in candidates:
                     if not remaining or len(selected) == 16:
                         break
                     right = min(end, begin+remaining-1)
                     selected.append([begin, right])
                     remaining -= right-begin+1
+                params = {'symbol': symbol, 'target': target, 'fetchTargetRanges': selected}
+                if recent:
+                    params['recentRecovery'] = True
                 requestID = self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI', functionID = 'fetchData',
-                                               functionParams = {'symbol': symbol, 'target': target, 'fetchTargetRanges': selected},
+                                               functionParams = params,
                                                farrHandler = self.__farr_getDataFetchRequestResult)
                 recovery['attempts'] = min(recovery['attempts']+1, 6)
                 if requestID is not None:
                     requests['active'][target][requestID] = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [], 'fetchTargetRanges': selected}
                     if target == 'metric':
                         requests['active'][target][requestID]['recoverySerial'] = recovery['serial']
+                        requests['active'][target][requestID]['queuedAt'] = now
+                        recovery['lastRecent'] = recent
                         self.__logMetricRecovery(symbol, 'dispatch' if recovery['attempts'] == 1 else 'still_missing_dispatch',
                                                  recovery, selected, requestID, recovery.get('metricFields'))
-                    recovery['nextTS'] = selected[-1][1]+1
+                    if not recent:
+                        recovery['nextTS'] = selected[-1][1]+1
+                    else:
+                        recovery['recentNextTS'] = selected[-1][1]+1
                     updated = True
                 else:
                     self.__logger(message = f'History Recovery Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',
@@ -1882,6 +1962,10 @@ class Worker:
         if getattr(self, '_Worker__shuttingDown', False):
             self.__dispatchMarketRecoveries()
             return
+        for symbol in fReqs['pending']['metric']:
+            state = md.get(symbol)
+            if state is not None:
+                self.__scheduleMetricRecentRecovery(symbol, state['_stream_metrics']['firstOpenTS'])
         fStatus_updated = self.__dispatchMarketRecoveries()
         if fReqs['pauseRequested']:
             return
@@ -1932,6 +2016,8 @@ class Worker:
                                            farrHandler = self.__farr_getDataFetchRequestResult)
                 if dispatchRID is not None:
                     fReqs_active[dispatchRID] = {'symbol': symbol, 'type': 'FILL', 'fetchedRanges': [], 'fetchTargetRanges': ftRanges}
+                    if target == 'metric':
+                        fReqs_active[dispatchRID]['queuedAt'] = time.time()
                     fStatus_updated = True
                 else:
                     self.__logger(message = f'History Fetch Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',
@@ -2191,6 +2277,7 @@ class Worker:
                 for target in ('kline', 'depth', 'aggTrade', 'metric'):
                     if md[symbol][f'{target}s_dummyRanges']:
                         self.__scheduleMarketRecovery(symbol, target, md[symbol][f'{target}s_dummyRanges'])
+                self.__scheduleMetricRecentRecovery(symbol)
         print(f"     * {len(md)} Currencies Data Imported!")
 
         #[5]: Announce The Market (Currency) Info
@@ -2289,6 +2376,8 @@ class Worker:
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 if collHist:
                     self.__scheduleMarketRecovery(symbol, target, md_symbol[f'{target}s_dummyRanges'])
+                    if target == 'metric':
+                        self.__scheduleMetricRecentRecovery(symbol, md_symbol['_stream_metrics']['firstOpenTS'])
                     (collStrm_prev, collHist_prev) = modes_prev[symbol]
                     if collHist_prev:                                          continue
                     if md_symbol[f'_stream_{target}s']['firstOpenTS'] is None: continue
@@ -2676,6 +2765,14 @@ class Worker:
             previous = request.setdefault('metricFields', {name: 0 for name in summary})
             for name, count in summary.items():
                 previous[name] += count
+        if target == 'metric' and 'recoverySerial' in request:
+            request['processedRows'] = request.get('processedRows', 0)+receivedRows
+            request['processedAt'] = time.time()
+            if request['processedAt']-request.get('lastProcessedLog', 0) >= 60:
+                request['lastProcessedLog'] = request['processedAt']
+                recovery = fReqs.get('recovery', {}).get((request['symbol'], target), {'serial': request['recoverySerial']})
+                self.__logMetricRecovery(request['symbol'], 'response_processed', recovery, request['fetchTargetRanges'],
+                                         requestID, {'rows': request['processedRows'], 'status': status})
 
         #[2]: Result Interpretation
         if status in ('fetching', 'complete') and fetchedRange is not None:
@@ -2839,8 +2936,8 @@ class Worker:
             if openTS_expected < sd_openTS:
                 gap_beg = openTS_expected
                 gap_end = sd_openTS-1
-                self.__scheduleMarketRecovery(symbol, streamType, [[gap_beg, gap_end]])
-                if not any(request['symbol'] == symbol for request in fReqs['active'][streamType].values()):
+                self.__scheduleMarketRecovery(symbol, streamType, [[gap_beg, gap_end]], immediate=streamType == 'metric')
+                if streamType != 'metric' and not any(request['symbol'] == symbol for request in fReqs['active'][streamType].values()):
                     dispatchRID = func_sendFAR(targetProcess  = 'BINANCEAPI',
                                                functionID     = 'fetchData',
                                                functionParams = {'symbol':            symbol,
@@ -2875,6 +2972,8 @@ class Worker:
         if sData_firstOpenTS is None:
             if streamType == 'aggTrade':
                 self.__scheduleAggTradeRestartRecovery(symbol, sd_openTS)
+            elif streamType == 'metric':
+                self.__scheduleMetricRecentRecovery(symbol, sd_openTS)
             sData['firstOpenTS'] = streamedData[COMMONDATAINDEXES['openTime'][streamType]]
             if md_symbol['collecting'][1] and md_symbol[f'{streamType}_firstOpenTS'] is not None: 
                 fReqs['pending'][streamType].add(symbol)
@@ -3613,6 +3712,14 @@ class Worker:
                }
         with self.__fetchFlowLock:
             self.__fetchRequests['queuedRows'] += len(functionResult['data'] or ())
+            request = self.__fetchRequests['active'].get('metric', {}).get(requestID) if functionResult['target'] == 'metric' else None
+            if request is not None and 'recoverySerial' in request:
+                request['ipcReceivedAt'] = time.time()
+                request['ipcRows'] = request.get('ipcRows', 0)+len(functionResult['data'] or ())
+                if request['ipcReceivedAt']-request.get('lastIPCLog', 0) >= 60:
+                    request['lastIPCLog'] = request['ipcReceivedAt']
+                    self.__logMetricRecovery(request['symbol'], 'ipc_received', {'serial': request['recoverySerial']},
+                        request['fetchTargetRanges'], requestID, {'rows': request['ipcRows'], 'status': functionResult['status']})
             self.__taskQueue_fetch.put_nowait(task)
             dispatchID = functionResult.get('dispatchID')
             if dispatchID is not None:

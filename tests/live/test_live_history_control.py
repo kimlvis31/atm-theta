@@ -222,3 +222,151 @@ class AggTradeRestartRecoveryTests(unittest.TestCase):
         self.receive(worker, self.row(market, self.T+180))
         self.assertFalse(requests.get('recovery'))
         self.assertFalse(worker._Worker__ipcA.calls)
+
+
+class MetricRecentRecoveryTests(unittest.TestCase):
+    T = 1797227400
+
+    def setUp(self):
+        from unittest.mock import patch
+        clock = patch('live.core.market_data.market.time.time', return_value=self.T+600)
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def fixture(self, available=None, dummy=None, collecting=(True, True)):
+        from live.core.market_data import market
+        from types import SimpleNamespace
+        worker = market.Worker.__new__(market.Worker)
+        targets = ('kline', 'depth', 'aggTrade', 'metric')
+        requests = {'active': {target: {} for target in targets},
+                    'pending': {target: set() for target in targets},
+                    'validBufferLength': 0, 'pauseRequested': False}
+        worker._Worker__fetchRequests = requests
+        worker._Worker__initializeFetchDispatchState()
+        state = {'collecting': collecting, 'metric_firstOpenTS': None,
+                 'metrics_availableRanges': available, 'metrics_dummyRanges': dummy,
+                 '_stream_metrics': {'metrics': [], 'ranges': [], 'firstOpenTS': None, 'lastOpenTS': None}}
+        for kind in ('fill', 'refetch', 'import'):
+            state[f'_fetch_metrics_{kind}'] = {'data': [], 'availableRanges': None, 'dummyRanges': None}
+        worker._Worker__marketData = {'BTCUSDT': state}
+        calls, logs = [], []
+        def send(**params):
+            calls.append(params)
+            return len(calls)
+        worker._Worker__ipcA = SimpleNamespace(sendFAR=send)
+        worker._Worker__logger = lambda **params: logs.append(params['message'])
+        return market, worker, requests, state, calls, logs
+
+    def receive(self, market, worker, minute):
+        worker._Worker__th_onDataStreamReceival({'params': {'symbol': 'BTCUSDT', 'streamType': 'metric',
+            'streamedData': (minute, minute+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_STREAMED)}})
+
+    def dispatch(self, worker):
+        return worker._Worker__dispatchMarketRecoveries()
+
+    def test_restart_registers_recent_tail_without_first_open_discovery(self):
+        market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+        self.receive(market, worker, self.T+120)
+        self.assertTrue(self.dispatch(worker))
+        self.assertEqual(calls[0]['functionParams'], {'symbol': 'BTCUSDT', 'target': 'metric',
+                         'fetchTargetRanges': [[self.T, self.T+119]], 'recentRecovery': True})
+        self.assertIsNone(state['metric_firstOpenTS'])
+        self.assertEqual(state['metrics_availableRanges'], [[self.T-60, self.T-1]])
+
+    def test_persisted_recent_interior_gap_dispatches_before_first_live(self):
+        market, worker, requests, state, calls, logs = self.fixture(
+            [[self.T-180, self.T-121], [self.T-60, self.T-1]])
+        worker._Worker__scheduleMetricRecentRecovery('BTCUSDT')
+        worker._Worker__scheduleMetricRecentRecovery('BTCUSDT')
+        self.assertTrue(self.dispatch(worker))
+        self.assertEqual(calls[0]['functionParams']['fetchTargetRanges'], [[self.T-120, self.T-61]])
+        self.assertIs(calls[0]['functionParams'].get('recentRecovery'), True)
+        self.assertIsNone(state['_stream_metrics']['firstOpenTS'])
+        self.assertEqual(len(requests['active']['metric']), 1)
+
+    def test_recent_partial_and_interior_gap_precede_historical_dummy(self):
+        old = self.T-100*86400
+        market, worker, requests, state, calls, logs = self.fixture(
+            [[old, old+59], [self.T-180, self.T-121], [self.T-60, self.T-1]],
+            [[old, old+59], [self.T-60, self.T-1]])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+        self.receive(market, worker, self.T)
+        self.assertTrue(self.dispatch(worker))
+        params = calls[0]['functionParams']
+        self.assertIs(params.get('recentRecovery'), True)
+        self.assertEqual(params['fetchTargetRanges'], [[self.T-120, self.T-1]])
+        self.assertTrue(any(begin <= old <= end for begin, end in requests['recovery'][('BTCUSDT', 'metric')]['ranges']))
+
+    def test_fresh_and_history_disabled_symbols_do_not_invent_restart_gap(self):
+        for available, collecting in ((None, (True, True)), ([[self.T-60, self.T-1]], (True, False))):
+            with self.subTest(available=available, collecting=collecting):
+                market, worker, requests, state, calls, logs = self.fixture(available, collecting=collecting)
+                self.receive(market, worker, self.T+120)
+                self.assertFalse(self.dispatch(worker))
+                self.assertFalse(calls)
+
+    def test_recent_retry_allows_historical_rotation(self):
+        old = self.T-100*86400
+        market, worker, requests, state, calls, logs = self.fixture(
+            [[old, old+59], [self.T-60, self.T-1]], [[old, old+59], [self.T-60, self.T-1]])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+        self.receive(market, worker, self.T)
+        self.assertTrue(self.dispatch(worker))
+        self.assertIs(calls[0]['functionParams'].get('recentRecovery'), True)
+        # The first request finished without repairing either range.
+        requests['active']['metric'].clear()
+        deadline, serial, symbol, target = requests['recoveryQueue'][0]
+        requests['recoveryQueue'][0] = (0, serial, symbol, target)
+        self.assertTrue(self.dispatch(worker))
+        params = calls[1]['functionParams']
+        self.assertNotIn('recentRecovery', params)
+        self.assertTrue(any(begin <= old <= end for begin, end in params['fetchTargetRanges']))
+
+    def test_fifty_symbols_keep_existing_four_dispatch_tick_budget(self):
+        from copy import deepcopy
+        market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+        for index in range(50):
+            symbol = f'TEST{index}USDT'
+            worker._Worker__marketData[symbol] = deepcopy(state)
+            worker._Worker__scheduleMarketRecovery(symbol, 'metric', [[self.T, self.T+59]], immediate=True)
+        self.assertTrue(self.dispatch(worker))
+        self.assertLessEqual(len(calls), 4)
+        for call in calls:
+            ranges = call['functionParams']['fetchTargetRanges']
+            self.assertLessEqual(len(ranges), 16)
+            self.assertLessEqual(sum(end-begin+1 for begin, end in ranges), 86400)
+
+    def test_recent_cursor_advances_past_an_unrepaired_day(self):
+        begin = self.T-3*86400
+        market, worker, requests, state, calls, logs = self.fixture(
+            [[begin, self.T-1]], [[begin, self.T-1]])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+        self.receive(market, worker, self.T)
+        self.assertTrue(self.dispatch(worker))
+        first = calls[0]['functionParams']['fetchTargetRanges']
+        requests['active']['metric'].clear()
+        deadline, serial, symbol, target = requests['recoveryQueue'][0]
+        requests['recoveryQueue'][0] = (0, serial, symbol, target)
+        self.assertTrue(self.dispatch(worker))
+        second = calls[1]['functionParams']['fetchTargetRanges']
+        self.assertGreater(second[0][0], first[-1][1])
+        self.assertIs(calls[1]['functionParams'].get('recentRecovery'), True)
+
+    def test_active_buffer_pause_and_shutdown_preserve_dispatch_guards(self):
+        for blocked in ('active', 'buffer', 'pause', 'shutdown'):
+            with self.subTest(blocked=blocked):
+                market, worker, requests, state, calls, logs = self.fixture([[self.T-60, self.T-1]])
+                self.receive(market, worker, self.T+120)
+                if blocked == 'active':
+                    requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'REFETCH',
+                        'fetchedRanges': [], 'fetchTargetRanges': [[self.T, self.T+119]]}
+                elif blocked == 'buffer':
+                    state['_fetch_metrics_refetch']['data'] = [(self.T, self.T+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)]
+                elif blocked == 'pause':
+                    requests['pauseRequested'] = True
+                else:
+                    worker._Worker__shuttingDown = True
+                self.assertFalse(self.dispatch(worker))
+                self.assertFalse(calls)
+                if blocked != 'shutdown':
+                    self.assertIn(('BTCUSDT', 'metric'), requests['recovery'])

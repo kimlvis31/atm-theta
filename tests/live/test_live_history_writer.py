@@ -235,6 +235,36 @@ def original_target_chunks_select():
 
 
 class MetricRecoveryDiagnosticsTests(unittest.TestCase):
+    def testCompleteBufferedMetricDoesNotAnnounceRecoveryBeforeCommit(self):
+        from live.core.market_data.market import Worker
+        from types import SimpleNamespace
+        worker = Worker.__new__(Worker)
+        state = inactive_market_state()
+        state['collecting'] = (True, True)
+        state['metrics_availableRanges'] = [[0, 59]]
+        state['metrics_dummyRanges'] = [[0, 59]]
+        worker._Worker__marketData = {'BTCUSDT': state}
+        worker._Worker__fetchRequests = {'active': {'metric': {}}, 'pauseRequested': False}
+        calls, logs = [], []
+        worker._Worker__ipcA = SimpleNamespace(sendFAR=lambda **params: calls.append(params) or len(calls))
+        worker._Worker__logger = lambda **params: logs.append(params['message'])
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[0, 59]], immediate=True)
+        state['_fetch_metrics_refetch']['data'] = [(0, 59, 1, 2, 3, True, 0)]
+        state['_fetch_metrics_refetch']['availableRanges'] = [[0, 59]]
+        self.assertFalse(worker._Worker__dispatchMarketRecoveries())
+        self.assertFalse(calls)
+        self.assertIn(('BTCUSDT', 'metric'), worker._Worker__fetchRequests['recovery'])
+        self.assertFalse(any('event=recovered' in entry for entry in logs))
+        state['_fetch_metrics_refetch']['data'].clear()
+        state['_fetch_metrics_refetch']['availableRanges'] = None
+        state['metrics_dummyRanges'] = None
+        requests = worker._Worker__fetchRequests
+        deadline, serial, symbol, target = requests['recoveryQueue'][0]
+        requests['recoveryQueue'][0] = (0, serial, symbol, target)
+        worker._Worker__dispatchMarketRecoveries()
+        self.assertFalse(requests['recovery'])
+        self.assertEqual(sum('event=recovered' in entry for entry in logs), 1)
+
     def testMetricMissingFieldsRemainDistinct(self):
         from live.core.market_data.market import Worker
         summary = Worker._Worker__summarizeMetricRecoveryRows([
