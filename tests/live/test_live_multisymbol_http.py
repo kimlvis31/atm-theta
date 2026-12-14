@@ -111,6 +111,55 @@ class MetricHTTPCheckpoint(unittest.TestCase):
             endTime=(START + 299) * 1000, limit=500)
 
 
+class OfflineRetryWindow(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_MULTI_HTTP') == 'retry_window',
+                         'Explicit offline minute-boundary diagnostic required')
+    def test_metric_503_across_real_rate_window(self):
+        """Observe the actual limiter at a wall-clock boundary. No external calls."""
+        from live.core.exchange.binance_api import BinanceAPIManager
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        api.config_BinanceAPI = {'rateLimitIPSharingNumber': 1}
+        api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = []
+        api._BinanceAPIManager__binance_createdOrders = {}
+        api._BinanceAPIManager__binance_fetchBlock = False
+        api._BinanceAPIManager__logger = Mock()
+        client = Mock()
+        api._BinanceAPIManager__binance_client_default = client
+        error = RuntimeError('offline HTTP 503')
+        error.status_code = 503
+        error.response = Mock(headers={'Retry-After': '120'})
+        client.futures_open_interest_hist.side_effect = error
+        task = {'status': 'pending', 'fetchTarget': (1797228000, 1797228059)}
+        handler = api._BinanceAPIManager__handleFetchTask_REST_metric
+        update = api._BinanceAPIManager__updateAPIRateLimiter
+        started = time.time()
+        window = int(started // 60)
+        api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+            'REQUEST_WEIGHT': [dict(interval_sec=60, limit=2400,
+                                    tracker_intervalN=window, tracker_usedLimit=0)]}
+        handler('THETAUSDT', 'poll', task, False, 7)
+        self.assertEqual(client.futures_open_interest_hist.call_count, 1)
+        self.assertTrue(api._BinanceAPIManager__binance_fetchBlock)
+        self.assertEqual(task['status'], 'pending')
+        print(json.dumps(dict(event='offline_503', epoch=started, retry_after=120,
+                              symbol='THETAUSDT', external_requests=0)), flush=True)
+        time.sleep(max(0., (window+1)*60+0.1-time.time()))
+        update()
+        blocked = api._BinanceAPIManager__binance_fetchBlock
+        handler('THETAUSDT', 'poll', task, False, 7)
+        elapsed = time.time()-started
+        attempts = client.futures_open_interest_hist.call_count
+        print(json.dumps(dict(event='offline_503_after_rollover', epoch=time.time(),
+                              elapsed_seconds=elapsed, blocked_after_rollover=blocked,
+                              simulated_attempts=attempts, external_requests=0,
+                              early_retry=attempts > 1 and elapsed < 120,
+                              limitation='Synthetic response, real limiter and handler; not a live request trace.')),
+              flush=True)
+        self.assertGreaterEqual(int(time.time() // 60), window+1)
+        self.assertIn(attempts, (1, 2))
+        client.futures_global_longshort_ratio.assert_not_called()
+
+
 class IndependentONTProbe(unittest.TestCase):
     def test_opt_in_one_public_request(self):
         if os.environ.get('ATM_MULTI_HTTP') != 'ont':

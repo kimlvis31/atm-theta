@@ -5,6 +5,8 @@ ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
 ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
+restart_ranges uses the same inputs/window for six descriptor range fields:
+aggtrades, depths and metrics available/dummy ranges, in one bounded SELECT.
 chunk_eof checks the catalog and saved minutes after the 04:26 ZIL backfill incident.
 metric_order replays synthetic minute boundaries in memory without a DB or client.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
@@ -195,6 +197,38 @@ def metric_ranges(conn, symbols, lower, upper):
                     "('metrics_dummyranges', d.metrics_dummyranges)) AS r(field, ranges) "
                     'WHERE d.symbol = ANY(%s)', (symbols,))
         rows = cur.fetchall()
+    descriptor_ranges(rows, symbols, ('metrics_availableranges', 'metrics_dummyranges'),
+                      lower, upper, 'metric')
+
+
+def restart_ranges(conn, symbols, lower, upper):
+    """One bounded read of a fixed allowlist; current markings, not a before/after diff."""
+    fields = ('aggtrades_availableranges', 'aggtrades_dummyranges',
+              'depths_availableranges', 'depths_dummyranges',
+              'metrics_availableranges', 'metrics_dummyranges')
+    with conn.cursor() as cur:
+        cur.execute('SELECT d.symbol, r.field, jsonb_typeof(r.ranges), '
+                    "CASE WHEN jsonb_typeof(r.ranges) = 'array' "
+                    'THEN jsonb_array_length(r.ranges) END, '
+                    "CASE WHEN jsonb_typeof(r.ranges) = 'array' THEN "
+                    'CASE WHEN jsonb_array_length(r.ranges) <= 4096 THEN r.ranges END END '
+                    'FROM public.descriptors AS d CROSS JOIN LATERAL (VALUES '
+                    "('aggtrades_availableranges', d.aggtrades_availableranges), "
+                    "('aggtrades_dummyranges', d.aggtrades_dummyranges), "
+                    "('depths_availableranges', d.depths_availableranges), "
+                    "('depths_dummyranges', d.depths_dummyranges), "
+                    "('metrics_availableranges', d.metrics_availableranges), "
+                    "('metrics_dummyranges', d.metrics_dummyranges)) AS r(field, ranges) "
+                    'WHERE d.symbol = ANY(%s) LIMIT 301', (symbols,))
+        rows = cur.fetchall()
+    if len(rows) > 300 or any(symbol not in symbols or field not in fields
+                              for symbol, field, *_ in rows):
+        raise ValueError('unexpected restart descriptor rows')
+    descriptor_ranges(rows, symbols, fields, lower, upper, 'restart')
+
+
+def descriptor_ranges(rows, symbols, fields, lower, upper, prefix):
+    """Shared original 4096-range validation and inclusive-window intersections."""
     observed = {}
     for symbol, field, kind, count, ranges in rows:
         key = symbol, field
@@ -203,7 +237,7 @@ def metric_ranges(conn, symbols, lower, upper):
         observed[key] = kind, count, ranges
     states = Counter()
     for symbol in symbols:
-        for field in ('metrics_availableranges', 'metrics_dummyranges'):
+        for field in fields:
             item = observed.get((symbol, field))
             count, intersections = None, None
             if item is None:
@@ -232,11 +266,11 @@ def metric_ranges(conn, symbols, lower, upper):
                                 lower_utc=datetime.fromtimestamp(start, timezone.utc).isoformat(),
                                 upper_inclusive_utc=datetime.fromtimestamp(end, timezone.utc).isoformat()))
             states[state] += 1
-            emit('metric_range_field', symbol=symbol, field=field, state=state,
+            emit(prefix+'_range_field', symbol=symbol, field=field, state=state,
                  interval_count=count,
                  intersecting_interval_count=None if intersections is None else len(intersections),
                  intersecting_intervals=intersections)
-    emit('metric_ranges_summary', states=dict(states), descriptor_queries=1,
+    emit(prefix+'_ranges_summary', states=dict(states), descriptor_queries=1,
          lower=lower, upper_exclusive=upper,
          lower_utc=datetime.fromtimestamp(lower, timezone.utc).isoformat(),
          upper_exclusive_utc=datetime.fromtimestamp(upper, timezone.utc).isoformat(),
@@ -483,10 +517,10 @@ class LiveMultisymbolRecheck(unittest.TestCase):
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'chunk_eof'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'restart_ranges', 'chunk_eof'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
-            if mode in ('confirm', 'boundaries', 'metric_ranges'):
+            if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges'):
                 from test_live_multisymbol import valid_symbol
                 symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
                 if len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols)):
@@ -505,6 +539,8 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     chunk_eof(conn)
                 elif mode == 'metric_ranges':
                     metric_ranges(conn, symbols, lower, upper)
+                elif mode == 'restart_ranges':
+                    restart_ranges(conn, symbols, lower, upper)
                 elif mode in ('confirm', 'boundaries'):
                     confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
                 else:
