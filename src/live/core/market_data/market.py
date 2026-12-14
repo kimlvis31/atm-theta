@@ -1765,6 +1765,8 @@ class Worker:
         self.__updateFetchFlowControl()
 
         #[6]: Ranges Update & Announcement
+        for symbol in dRanges_db_updates['metric']:
+            self.__confirmParallelMetricCommit(symbol)
         #---[6-1]: Local DB Range Update & Announcement
         for rType, rUpdates in [('available', aRanges_db_updates), ('dummy', dRanges_db_updates)]:
             for target, symbol_dict in rUpdates.items():
@@ -1857,6 +1859,8 @@ class Worker:
         recovery = recoveries.get(key)
         if recovery is not None:
             recovery['ranges'] = self.__mergeRecoveryRanges(recovery['ranges'], ranges)
+            if target == 'metric':
+                self.__scheduleFreshMetricRecovery(symbol, recovery)
             if target == 'metric' and immediate and recovery['attempts'] == 0 and recovery['deadline'] > time.time():
                 serial = requests.get('recoverySerial', 0)+1
                 requests['recoverySerial'] = serial
@@ -1875,6 +1879,102 @@ class Worker:
             if metricRows is not None:
                 recovery['metricFields'] = self.__summarizeMetricRecoveryRows(metricRows)
             self.__logMetricRecovery(symbol, 'registered', recovery, ranges, summary=recovery.get('metricFields'))
+
+    def __scheduleFreshMetricRecovery(self, symbol, recovery):
+        boundary = recovery.get('freshAfterTS')
+        if boundary is None or recovery.get('freshDeadline') is not None or getattr(self, '_Worker__shuttingDown', False):
+            return
+        if not any(end > boundary for begin, end in recovery['ranges']):
+            return
+        state = self.__marketData[symbol]
+        if not state['collecting'][1]:
+            return
+        fresh = [[max(begin, boundary+1), end] for begin, end in recovery['ranges'] if end > boundary]
+        good = subtractRangesFromRanges(state['metrics_availableRanges'], state['metrics_dummyRanges'])
+        if not subtractRangesFromRanges(fresh, good):
+            return
+        active = [request for request in self.__fetchRequests['active']['metric'].values() if request['symbol'] == symbol]
+        if not active or not all(request['type'] == 'FILL' and request.get('automatic', False) for request in active):
+            return
+        recovery['freshDeadline'] = time.time()+60
+        recovery['freshWake'] = True
+        serial = self.__fetchRequests.get('recoverySerial', 0)+1
+        self.__fetchRequests['recoverySerial'] = serial
+        recovery['serial'] = serial
+        heapq.heappush(self.__fetchRequests['recoveryQueue'], (min(recovery['deadline'], recovery['freshDeadline']), serial, symbol, 'metric'))
+
+    def __dispatchFreshMetricRecovery(self, symbol, recovery, now):
+        state = self.__marketData[symbol]
+        requests = self.__fetchRequests
+        active = [request for request in requests['active']['metric'].values() if request['symbol'] == symbol]
+        recovery['freshDeadline'] = now+1
+        if requests['pauseRequested']:
+            return False
+        if (not active or
+                not all(request['type'] == 'FILL' and request.get('automatic', False) for request in active) or
+                any(state[f'_fetch_metrics_{kind}']['data'] for kind in ('refetch', 'import'))):
+            recovery.pop('freshDeadline', None)
+            recovery.pop('freshAfterTS', None)
+            return False
+        cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                    timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
+        ranges = [[max(begin, recovery['freshAfterTS']+1, cutoff), end]
+                  for begin, end in recovery['ranges'] if end > recovery['freshAfterTS'] and end >= cutoff]
+        occupied = [item for request in active for item in request['fetchTargetRanges']]
+        fill = state['_fetch_metrics_fill']
+        occupied.extend(fill['availableRanges'] or [[row[0], row[1]] for row in fill['data']])
+        occupied.extend([row[0], row[1]] for row in state['_stream_metrics']['metrics']
+                        if row[METRICINDEX_SOURCE] not in _FORMATTEDDATATYPE_NOSAVE and all(value is not None for value in row[2:5]))
+        good = subtractRangesFromRanges(state['metrics_availableRanges'], state['metrics_dummyRanges'])
+        ranges = subtractRangesFromRanges(subtractRangesFromRanges(ranges, good), self.__mergeRecoveryRanges(occupied))
+        selected, remaining = [], 86400
+        for begin, end in ranges:
+            if not remaining or len(selected) == 16:
+                break
+            right = min(end, begin+remaining-1)
+            selected.append([begin, right])
+            remaining -= right-begin+1
+        if not selected:
+            recovery.pop('freshDeadline', None)
+            return False
+        requestID = self.__ipcA.sendFAR(targetProcess='BINANCEAPI', functionID='fetchData',
+            functionParams={'symbol': symbol, 'target': 'metric', 'fetchTargetRanges': selected, 'recentRecovery': True},
+            farrHandler=self.__farr_getDataFetchRequestResult)
+        if requestID is None:
+            self.__logMetricRecovery(symbol, 'fresh_dispatch_failed', recovery, selected,
+                                     summary={'target': 'metric', 'parallelFill': True})
+            self.__retireFreshMetricRecovery(recovery, now)
+            return False
+        requests['active']['metric'][requestID] = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [],
+            'fetchTargetRanges': selected, 'recoverySerial': recovery['serial'], 'queuedAt': now,
+            'parallelFill': True, 'freshRecent': True, 'proofFloorTS': selected[-1][1]}
+        recovery.pop('freshDeadline', None)
+        recovery.pop('freshAfterTS', None)
+        self.__logMetricRecovery(symbol, 'fresh_dispatch', recovery, selected, requestID,
+                                 {'target': 'metric', 'parallelFill': True})
+        return True
+
+    def __retireFreshMetricRecovery(self, recovery, now):
+        recovery.pop('freshAfterTS', None)
+        recovery.pop('freshDeadline', None)
+        recovery.pop('parallelCommitProof', None)
+        recovery['attempts'] = min(recovery['attempts']+1, 6)
+        recovery['deadline'] = max(recovery['deadline'], now+min(60*2**recovery['attempts'], 3600))
+
+    def __confirmParallelMetricCommit(self, symbol):
+        recovery = self.__fetchRequests.get('recovery', {}).get((symbol, 'metric'))
+        if recovery is None or getattr(self, '_Worker__shuttingDown', False):
+            return
+        proof = recovery.get('parallelCommitProof')
+        if proof is None:
+            return
+        state = self.__marketData[symbol]
+        good = subtractRangesFromRanges(state['metrics_availableRanges'], state['metrics_dummyRanges'])
+        if subtractRangesFromRanges(proof['ranges'], good):
+            return
+        recovery.pop('parallelCommitProof', None)
+        recovery.setdefault('freshAfterTS', proof['floor'])
+        self.__scheduleFreshMetricRecovery(symbol, recovery)
 
     def __scheduleAggTradeRestartRecovery(self, symbol, firstLiveOpenTS):
         state = self.__marketData[symbol]
@@ -1968,6 +2068,14 @@ class Worker:
             if request is None:
                 continue
             symbol = request['symbol']
+            if target == 'metric':
+                recovery = self.__fetchRequests.get('recovery', {}).get((symbol, target))
+                if recovery is not None:
+                    if request.get('freshRecent', False):
+                        self.__retireFreshMetricRecovery(recovery, time.time())
+                    else:
+                        for name in ('freshAfterTS', 'freshDeadline', 'parallelCommitProof'):
+                            recovery.pop(name, None)
             requested = request['fetchTargetRanges']
             pending = self.__fetchRequests['pending'][target]
             state = self.__marketData.get(symbol)
@@ -2021,6 +2129,13 @@ class Worker:
             state = self.__marketData.get(symbol)
             if state is None or not state['collecting'][1]:
                 del recoveries[key]
+                continue
+            if target == 'metric' and recovery.get('freshWake', False) and now < recovery['deadline']:
+                freshDeadline = recovery.get('freshDeadline')
+                if freshDeadline is not None and now >= freshDeadline:
+                    updated = self.__dispatchFreshMetricRecovery(symbol, recovery, now) or updated
+                wake = min(recovery['deadline'], recovery.get('freshDeadline', recovery['deadline']))
+                heapq.heappush(pending, (wake, serial, symbol, target))
                 continue
             dummy = state[f'{target}s_dummyRanges']
             ranges = self.__mergeRecoveryRanges(recovery['ranges'], dummy)
@@ -2091,9 +2206,13 @@ class Worker:
                 if requestID is not None:
                     requests['active'][target][requestID] = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [], 'fetchTargetRanges': selected}
                     if target == 'metric':
+                        for name in ('freshAfterTS', 'freshDeadline', 'parallelCommitProof'):
+                            recovery.pop(name, None)
                         requests['active'][target][requestID]['recoverySerial'] = recovery['serial']
                         requests['active'][target][requestID]['queuedAt'] = now
                         requests['active'][target][requestID]['parallelFill'] = parallelRanges is not None
+                        if recent and parallelRanges is not None:
+                            requests['active'][target][requestID]['proofFloorTS'] = ranges[-1][1]
                         recovery['lastRecent'] = recent
                         self.__logMetricRecovery(symbol, 'dispatch' if recovery['attempts'] == 1 else 'still_missing_dispatch',
                                                  recovery, selected, requestID,
@@ -2109,6 +2228,9 @@ class Worker:
                             recovery['recentCycleEndTS'] = recentCycleEndTS
                     updated = True
                 else:
+                    if target == 'metric':
+                        for name in ('freshAfterTS', 'freshDeadline', 'parallelCommitProof'):
+                            recovery.pop(name, None)
                     self.__logger(message = f'History Recovery Dispatch Failed: symbol={symbol}, target={target}; retry scheduled',
                                   logType = 'Warning', color = 'light_yellow')
             recovery['ranges'] = ranges
@@ -3048,6 +3170,19 @@ class Worker:
         if status in ('complete', 'terminate'):
             if target == 'metric' and 'recoverySerial' in request:
                 recovery = fReqs.get('recovery', {}).get((request['symbol'], target), {'serial': request['recoverySerial']})
+                if request.get('parallelFill', False) and 'proofFloorTS' in request:
+                    fields = request.get('metricFields', {})
+                    complete = (status == 'complete' and fields.get('rows', 0) > 0 and
+                                fields.get('complete') == fields['rows'] and
+                                not subtractRangesFromRanges(request['fetchTargetRanges'], request['fetchedRanges']))
+                    if complete:
+                        recovery['parallelCommitProof'] = {'ranges': request['fetchTargetRanges'], 'floor': request['proofFloorTS']}
+                        self.__confirmParallelMetricCommit(request['symbol'])
+                    elif request.get('freshRecent', False):
+                        self.__retireFreshMetricRecovery(recovery, time.time())
+                    else:
+                        for name in ('freshAfterTS', 'freshDeadline', 'parallelCommitProof'):
+                            recovery.pop(name, None)
                 if request.get('metricFields') is not None:
                     recovery['metricFields'] = request['metricFields']
                 self.__logMetricRecovery(request['symbol'], 'request_'+status, recovery,
@@ -3055,6 +3190,10 @@ class Worker:
                                          requestID, request.get('metricFields'))
             #[3-1]: Remove 
             del fReqs['active'][target][requestID]
+            if target == 'metric':
+                recovery = fReqs.get('recovery', {}).get((request['symbol'], target))
+                if recovery is not None:
+                    self.__scheduleFreshMetricRecovery(request['symbol'], recovery)
             #[3-2]: On-Termination Fetch Status Update
             if status == 'terminate':
                 self.__updateFetchStatus(lastFetched = None)

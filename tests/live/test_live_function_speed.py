@@ -228,9 +228,49 @@ class LiveFunctionSpeed(unittest.TestCase):
         from pathlib import Path
         from test_live_stage_speed import select_source, save_until_drained
         root = select_source()
+        import hashlib
+        from live.core.market_data import market
+        baseline = os.environ.get('ATM_METRIC_BASELINE')
+        market_path = Path(market.__file__).resolve()
+        if baseline is not None:
+            if baseline != 'HEAD':
+                self.fail('ATM_METRIC_BASELINE only accepts HEAD')
+            import subprocess
+            import types
+            import linecache
+            import live.core.market_data as market_package
+            source_bytes = subprocess.run(
+                ['git', 'show', 'HEAD:src/live/core/market_data/market.py'], cwd=str(root),
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10).stdout
+            original_market = market
+            market = types.ModuleType(original_market.__name__)
+            market.__file__ = original_market.__file__
+            market.__package__ = original_market.__package__
+            market.__spec__ = original_market.__spec__
+            market.__loader__ = original_market.__loader__
+            baseline_filename = '<metric_cursor_git_HEAD_market_' + hashlib.sha256(source_bytes).hexdigest() + '>'
+            previous_cache = linecache.cache.get(baseline_filename)
+            baseline_text = source_bytes.decode('utf-8')
+            linecache.cache[baseline_filename] = (len(source_bytes), None,
+                                                  baseline_text.splitlines(keepends=True), baseline_filename)
+            def restore_market():
+                sys.modules[original_market.__name__] = original_market
+                market_package.market = original_market
+                if previous_cache is None:
+                    linecache.cache.pop(baseline_filename, None)
+                else:
+                    linecache.cache[baseline_filename] = previous_cache
+            self.addCleanup(restore_market)
+            sys.modules[market.__name__] = market
+            market_package.market = market
+            # Execute the complete Git blob unchanged; only the module binding is scoped to this test.
+            exec(compile(source_bytes, baseline_filename, 'exec'), market.__dict__)
+        else:
+            source_bytes = market_path.read_bytes()
+        normalized_source = source_bytes.replace(b'\r\n', b'\n').replace(b'\r', b'\n')
+        market_sha256 = hashlib.sha256(normalized_source).hexdigest()
         from edge_inputs import S, IPC, kline, exchange, close_exchange, lab
         from test_live_history_writer import prepare_worker, guard
-        from live.core.market_data import market
         from live.core.exchange import binance_api
         from psycopg2.pool import ThreadedConnectionPool
         self.assertTrue(Path(market.__file__).resolve().is_relative_to(root))
@@ -284,6 +324,8 @@ class LiveFunctionSpeed(unittest.TestCase):
         responses = [dict(source='REST', status='fetched', fetchTarget=None,
                           data=(tuple(extent), tuple(extent), oi, ls)) for extent in ranges]
         full_seconds, commit_seconds = [], []
+        response_seconds, rest_seconds, worker_seconds, save_commit_seconds = [], [], [], []
+        recovery_after_commit = []
         with lab() as (settings, schema):
             pool = ThreadedConnectionPool(1, 3, **settings)
             try:
@@ -332,11 +374,14 @@ class LiveFunctionSpeed(unittest.TestCase):
                                 request = api._BinanceAPIManager__binance_fetchRequests[S][('metric', 'dm')][0]
                                 # Existing recovery_paths received-response boundary, with original REST handlers.
                                 request.update(_status='handleTasks', _tasks=tasks)
+                                response_started = time.perf_counter()
                                 api._BinanceAPIManager__processFetchRequests()
+                                rest_ended = time.perf_counter()
                                 messages = [kwargs for name, args, kwargs in api.ipcA.calls if name == 'sendFARR']
                                 for message in messages:
                                     worker._Worker__farr_getDataFetchRequestResult('BINANCEAPI', message['requestID'], message['functionResult'])
                                     worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+                                response_ended = time.perf_counter()
                                 save_until_drained(self, worker, market, 'fetch', 'metric_cursor')
                                 committed = time.perf_counter()
                                 with observer.cursor() as cur:
@@ -356,6 +401,12 @@ class LiveFunctionSpeed(unittest.TestCase):
                         self.assertEqual(requests['queuedRows'], 0)
                         self.assertEqual(requests['bufferedRows'], 0)
                         self.assertEqual(requests['validBufferLength'], 0)
+                        recovery_state = requests.get('recovery', {}).get((S, 'metric'), {})
+                        fresh_after = recovery_state.get('freshAfterTS')
+                        committed_state = dict(
+                            freshAfterTS=fresh_after if type(fresh_after) in (int, float) else None,
+                            parallelCommitProof_present='parallelCommitProof' in recovery_state,
+                            deadline=recovery_state.get('deadline'), attempts=recovery_state.get('attempts'))
                         for name, args, kwargs in worker._Worker__ipcA.calls:
                             if name == 'sendFAR' and kwargs['functionID'] == 'acknowledgeMarketDataFetch':
                                 api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', **kwargs['functionParams'])
@@ -363,6 +414,11 @@ class LiveFunctionSpeed(unittest.TestCase):
                         if iteration:
                             full_seconds.append(ended-start)
                             commit_seconds.append(committed-start)
+                            response_seconds.append(response_ended-response_started)
+                            rest_seconds.append(rest_ended-response_started)
+                            worker_seconds.append(response_ended-rest_ended)
+                            save_commit_seconds.append(committed-response_ended)
+                            recovery_after_commit.append(committed_state)
                     finally:
                         close_exchange(api)
                         worker._Worker__taskPool.shutdown(wait=True)
@@ -372,16 +428,24 @@ class LiveFunctionSpeed(unittest.TestCase):
             finally:
                 pool.closeall()
         print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='metric_cursor',
+            market_source='git_HEAD' if baseline == 'HEAD' else 'checkout',
+            market_source_sha256=market_sha256, source_hash_newlines='LF',
             functional_cursor=ranges[1][0], functional_requested_ranges=ranges,
             functional_selected_ranges=feature_ranges, earlier_residual_selected=ranges[0] in feature_ranges,
             fair_cursor=base, fair_ranges=ranges, fair_rows_per_request=2,
             dispatch_batch_size=batch_size, dispatch_samples_seconds=dispatch_seconds,
             dispatch_seconds_per_call=[value/batch_size for value in dispatch_seconds],
             full_path_samples_seconds=full_seconds, through_commit_samples_seconds=commit_seconds,
+            success_response_samples_seconds=response_seconds, rest_response_samples_seconds=rest_seconds,
+            worker_response_samples_seconds=worker_seconds, save_commit_samples_seconds=save_commit_seconds,
+            recovery_after_commit=recovery_after_commit,
             warmups=1, samples=7, external_requests=0,
             scope='Coverage difference reported separately; timings always process identical two-minute ranges. '
                   'Dispatch fixtures/registration excluded from batch timings. Full path includes recovery registration, '
                   'dispatch, received synthetic REST formatting, IPC boundary, worker, commit and independent guarded lab read. '
+                  'Success-response timing starts at API processing and ends at worker buffering; save/commit starts there '
+                  'and ends when the existing drain helper returns. HEAD baseline, when explicitly selected, executes '
+                  'the unchanged in-memory Git market.py blob and restores the module binding after this test. '
                   'Historical automatic FILL remains active as input; no network or trading.')))
 
     @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_interleave',
