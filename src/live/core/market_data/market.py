@@ -445,6 +445,7 @@ class Worker:
         nextDataQueue        = 0
         wakeEvent            = self.__taskWakeEvent
         periodicDeadline_ns  = self.__periodicProcess_lastRun_ns+_PERIODICPROCESSINTERVAL_NS
+        streamGraceUntil_ns  = 0
         
         #[2]: Task Handling Loop
         while True:
@@ -491,9 +492,17 @@ class Worker:
             #[2-4]: Periodic Process
             finally:
                 now_ns = time.perf_counter_ns()
-                if periodicDeadline_ns <= now_ns:
+                if periodicDeadline_ns <= now_ns and not (now_ns < streamGraceUntil_ns and
+                        not self.__shuttingDown and not self.__taskQueue_stream.empty()):
                     runPeriodicProcesses()
                     periodicDeadline_ns = max(now_ns, self.__periodicProcess_lastRun_ns)+_PERIODICPROCESSINTERVAL_NS
+                    finished_ns = time.perf_counter_ns()
+                    # After a slow save, briefly service the normal queue order
+                    # before another overdue save while streams are waiting.
+                    if (_PERIODICPROCESSINTERVAL_NS <= finished_ns-now_ns and
+                            periodicDeadline_ns <= finished_ns and not self.__shuttingDown and
+                            not self.__taskQueue_stream.empty()):
+                        streamGraceUntil_ns = finished_ns+2000000
         
         #[3]: Finish Producers Before Draining Their Final Save Tasks
         self.__fetchRequests.get('recovery', {}).clear()
