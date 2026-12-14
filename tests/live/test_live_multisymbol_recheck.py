@@ -3,6 +3,10 @@
 ATM_MULTI_RECHECK=confirm requires ATM_MULTI_SYMBOLS (50), ATM_MULTI_START and
 ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
 ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
+archived_recent requires an existing logs/live/core/YYYY-MM-DD.log, explicit
+ATM_MULTI_SYMBOLS (1-4), ATM_MULTI_START/UNTIL (past five-minute aligned epochs,
+exclusive upper bound, <=7 days). Only matching dm warnings are compared; no
+fallback to a broader window. Log reads are capped at 128 MiB/8 MiB per line.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
 restart_ranges uses the same inputs/window for six descriptor range fields:
@@ -280,12 +284,19 @@ def descriptor_ranges(rows, symbols, fields, lower, upper, prefix):
                     'Absent, null, malformed and skipped fields are unknown, not zero.')
 
 
-def warnings(path):
-    if path.name != '2026-12-13.log':
+def warnings(path, recent=False):
+    if not recent and path.name != '2026-12-13.log':
         raise ValueError('expected existing 2026-12-13.log')
     current = None
     with path.open(encoding='utf-8', errors='replace') as stream:
-        for line in stream:
+        consumed = 0
+        lines = iter(lambda: stream.readline(8*1024*1024+1), '') if recent else stream
+        for line in lines:
+            if recent:
+                line_bytes = len(line.encode('utf-8'))
+                consumed += line_bytes
+                if line_bytes > 8*1024*1024 or consumed > 128*1024*1024:
+                    raise ValueError('core log read limit exceeded; comparison incomplete')
             if not line.strip():
                 continue
             record = json.loads(line)
@@ -306,12 +317,13 @@ def warnings(path):
                         current = None
 
 
-def archived(conn, path):
-    symbols = ('KSMUSDT', 'EGLDUSDT', 'BNBUSDT', 'NEARUSDT')
-    lower = int(datetime(2021, 12, 4, tzinfo=timezone.utc).timestamp())
-    upper = int(datetime(2022, 1, 7, tzinfo=timezone.utc).timestamp())
+def archived(conn, path, symbols=None, lower=None, upper=None, recent=False):
+    if not recent:
+        symbols = ('KSMUSDT', 'EGLDUSDT', 'BNBUSDT', 'NEARUSDT')
+        lower = int(datetime(2021, 12, 4, tzinfo=timezone.utc).timestamp())
+        upper = int(datetime(2022, 1, 7, tzinfo=timezone.utc).timestamp())
     selected, skipped, malformed = [], 0, 0
-    for item in warnings(path):
+    for item in warnings(path, recent=recent):
         if item.get('Symbol') not in symbols or item.get('Cause') != 'dm':
             skipped += 1
             continue
@@ -327,6 +339,8 @@ def archived(conn, path):
             continue
         if lower <= ts < upper and ts % 300 == 0:
             selected.append((item['Symbol'], ts, values))
+            if recent and len(selected) > 20000:
+                raise ValueError('warning limit exceeded; no DB query executed')
         else:
             skipped += 1
     if len(selected) > 20000:
@@ -362,11 +376,14 @@ def archived(conn, path):
                             'open_interest, open_interest_value, long_short_ratio '
                             'FROM public.metrics WHERE symbol=%s '
                             'AND time >= to_timestamp(%s) AND time < to_timestamp(%s) '
-                            'AND mod(EXTRACT(EPOCH FROM time)::bigint,300)=0',
+                            'AND mod(EXTRACT(EPOCH FROM time)::bigint,300)=0'
+                            + (' LIMIT 2017' if recent else ''),
                             (symbol, start, end))
                 chunk = cur.fetchall()
             query_count += 1
             fetched_rows += len(chunk)
+            if recent and len(chunk) > (end-start)//300:
+                raise ValueError('unexpected metric row cardinality; comparison incomplete')
             for ts, *values in chunk:
                 if (symbol, int(ts)) in wanted:
                     rows[symbol, int(ts)] = values
@@ -382,8 +399,19 @@ def archived(conn, path):
                      state == 'both_null' for state in fields.values()) else 'partial_both_null' if 'both_null' in fields.values()
                  else 'complete_match')
         states[state] += 1
+        detail = {}
+        if recent:
+            presence = {field: ('row_missing' if row is None else
+                               'both_null' if logged is None and stored is None else
+                               'warning_null_db_present' if logged is None else
+                               'warning_present_db_null' if stored is None else 'both_present')
+                        for field, logged, stored in zip(FIELDS, values, row or (None, None, None))}
+            detail = {'mode': 'archived_recent', 'field_presence': presence,
+                      'open_interest_pair_match': (None if row is None else
+                          all(equal(values[index], row[index]) for index in (0, 1)))}
         emit('archived_comparison', symbol=symbol, timestamp=ts, state=state, fields=fields,
-             warning_values=values, stored_values=row, available=membership(symbol, 0, ts), dummy=membership(symbol, 1, ts))
+             warning_values=values, stored_values=row, available=membership(symbol, 0, ts),
+             dummy=membership(symbol, 1, ts), **detail)
     emit('archived_summary', matched_warnings=len(selected), matched_db_rows=len(rows),
          bounded_queries=query_count, fetched_five_minute_rows=fetched_rows, skipped=skipped,
          malformed=malformed, states=dict(states), lower=lower, upper_exclusive=upper,
@@ -517,7 +545,7 @@ class LiveMultisymbolRecheck(unittest.TestCase):
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'archived_recent', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
             if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges'):
@@ -533,6 +561,24 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                 path = Path(os.environ['ATM_MULTI_CORELOG'])
                 if not path.is_file() or path.name != '2026-12-13.log':
                     raise ValueError('existing expected core log required')
+            elif mode == 'archived_recent':
+                from test_live_multisymbol import valid_symbol
+                symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
+                if not 1 <= len(symbols) <= 4 or len(set(symbols)) != len(symbols) or not all(map(valid_symbol, symbols)):
+                    raise ValueError('1-4 unique explicit symbols required')
+                lower, upper = int(os.environ['ATM_MULTI_START']), int(os.environ['ATM_MULTI_UNTIL'])
+                if not (0 < lower < upper <= int(time.time())//300*300 and
+                        lower % 300 == upper % 300 == 0 and upper-lower <= 7*86400):
+                    raise ValueError('past aligned five-minute window <=7 days required')
+                path = Path(os.environ['ATM_MULTI_CORELOG']).resolve()
+                if (path.parent != (ROOT / 'logs/live/core').resolve() or not path.is_file() or
+                        not re.fullmatch(r'\d{4}-\d{2}-\d{2}\.log', path.name)):
+                    raise ValueError('existing core YYYY-MM-DD.log required')
+                datetime.strptime(path.stem, '%Y-%m-%d')
+                emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols,
+                     core_log=path.name, warning_limit=20000, log_byte_limit=128*1024*1024,
+                     limitation='Original warning order retained; only matching dm five-minute keys. '
+                                'No match fails closed without widening the requested window.')
             conn = connect()
             try:
                 if mode == 'compression_jobs':
@@ -571,6 +617,8 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     restart_ranges(conn, symbols, lower, upper)
                 elif mode in ('confirm', 'boundaries'):
                     confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
+                elif mode == 'archived_recent':
+                    archived(conn, path, symbols, lower, upper, recent=True)
                 else:
                     archived(conn, path)
             finally:
