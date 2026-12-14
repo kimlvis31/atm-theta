@@ -2040,11 +2040,20 @@ class BinanceAPIManager:
                       'stream_items': {}, 'buffer_items': {}, 'metric_oi_cache_rows': 0,
                       'dispatch_wait_tasks': 0, 'total_task_count': 0,
                       'inspected_task_count': 0, 'truncated': False}
+            longWait = {'fields': ['symbol', 'requestID', 'queue_position', 'wait_s', '_status',
+                                   'recentRecovery', 'selections', 'last_selected_ago_s', 'is_current', 'task_total'],
+                        'threshold_s': 300, 'row_limit': 256, 'per_symbol_limit': 4,
+                        'total': 0, 'omitted': 0, 'unsupported_wait': 0, 'rows': []}
+            counts['long_wait_metric_dm'] = longWait
+            currentSupported = hasattr(self, '_BinanceAPIManager__currentFetchRequest')
+            currentRequest = getattr(self, '_BinanceAPIManager__currentFetchRequest', None)
 
             def increment(group, key, amount = 1):
                 group[key] = group.get(key, 0)+amount
 
             def payload(value, owner, knownRows = False):
+                if value is None:
+                    return
                 if isinstance(value, (bytes, bytearray, memoryview)):
                     increment(counts['payload'], owner+'_bytes', value.nbytes if isinstance(value, memoryview) else len(value))
                 elif isinstance(value, (list, tuple, dict, deque)):
@@ -2066,10 +2075,10 @@ class BinanceAPIManager:
                     payload(metadata.get('_result'), owner+'/completed_future')
 
             taskGroups = []
-            for requests in getattr(self, '_BinanceAPIManager__binance_fetchRequests', {}).values():
+            for symbol, requests in getattr(self, '_BinanceAPIManager__binance_fetchRequests', {}).items():
                 for (target, cause), queue in requests.items():
+                    owner = target+'/'+cause
                     for request in queue:
-                        owner = target+'/'+cause
                         increment(counts['requests'], owner+'/'+request['_status'])
                         future(request.get('_GBVFFuture'), owner+'/discovery')
                         payload(request.get('_GBVFResult'), owner+'/discovery')
@@ -2077,6 +2086,31 @@ class BinanceAPIManager:
                         if tasks:
                             counts['total_task_count'] += len(tasks)
                             taskGroups.append((owner, cause, tasks))
+                    if target == 'metric' and cause == 'dm':
+                        symbolRows = 0
+                        for position, request in enumerate(queue):
+                            queuedAt = request.get('_queuedAt')
+                            if type(queuedAt) not in (int, float) or not 0 <= queuedAt <= now:
+                                longWait['unsupported_wait'] += 1
+                                continue
+                            if now-queuedAt < 300:
+                                continue
+                            longWait['total'] += 1
+                            if symbolRows >= 4 or len(longWait['rows']) >= 256:
+                                longWait['omitted'] += 1
+                                continue
+                            selectedAt = request.get('_lastSelectedAt')
+                            selectionAge = (int(now-selectedAt) if type(selectedAt) in (int, float)
+                                            and 0 <= selectedAt <= now else None)
+                            selections = request.get('_selections')
+                            requestID = request.get('requestID')
+                            longWait['rows'].append([
+                                str(symbol)[:64], requestID if type(requestID) is int else requestID[:128] if type(requestID) is str else None,
+                                position, int(now-queuedAt), request.get('_status'),
+                                int(request.get('recentRecovery', False) is True), selections if type(selections) is int else None,
+                                selectionAge, int(request is currentRequest) if currentSupported else None,
+                                len(request.get('_tasks') or ())])
+                            symbolRows += 1
             totalTasks = counts['total_task_count']
             if totalTasks:
                 sampleStart = getattr(self, '_BinanceAPIManager__memoryDiagnosticTaskCursor', 0) % totalTasks

@@ -6,6 +6,8 @@ ATM_STAGE_SOURCE selects the checkout before any live-module imports. Optional
 ATM_FIRST_OPEN_SPEED=1 benchmarks received first-open ZIPs (one warmup and five
 samples per scope). Add ATM_FIRST_OPEN_MEMORY=1 in a separate invocation for
 one tracemalloc measurement per scope instead of timings. No network/DB used.
+ATM_MEMORY_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate diagnostic
+methods with fixed offline 50-symbol inputs; raw scan/full-format samples print.
 """
 import json
 import io
@@ -920,6 +922,76 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
         self.psutil = Mock()
         self.psutil.Process.return_value.memory_info.return_value.rss = 123456
 
+    def test_long_metric_waits_cover_fifty_symbols_and_report_row_omissions(self):
+        from concurrent.futures import Future
+        completed = Future()
+        completed.set_result(b'payload-not-logged')
+        requests = {}
+        for index in range(50):
+            queue = deque()
+            for position in range(6):
+                queue.append({'requestID': index*10+position, '_queuedAt': 100,
+                              '_status': 'handleTasks', 'recentRecovery': position == 1,
+                              '_selections': 3, '_lastSelectedAt': 950,
+                              '_tasks': [{'source': 'VISION', 'status': 'waitingResult', 'future': completed}]})
+            requests[f'SYMBOL{index:02d}'] = {('metric', 'dm'): queue}
+        self.api._BinanceAPIManager__binance_fetchRequests = requests
+        current = requests['SYMBOL00'][('metric', 'dm')][0]
+        self.api._BinanceAPIManager__currentFetchRequest = current
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', return_value=1000), patch(
+                'live.core.exchange.binance_api.time.perf_counter', return_value=1):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+        counts = json.loads(self.logger.call_args.kwargs['message'].split('counts=', 1)[1])
+        detail = counts['long_wait_metric_dm']
+        self.assertEqual((detail['total'], len(detail['rows']), detail['omitted']), (300, 200, 100))
+        rows = [dict(zip(detail['fields'], row)) for row in detail['rows']]
+        self.assertEqual(len({row['symbol'] for row in rows}), 50)
+        first = rows[0]
+        self.assertEqual((first['requestID'], first['queue_position'], first['wait_s']), (0, 0, 900))
+        self.assertTrue(first['is_current'])
+        self.assertFalse(first['recentRecovery'])
+        self.assertTrue(rows[1]['recentRecovery'])
+        self.assertEqual((first['selections'], first['last_selected_ago_s']), (3, 50))
+        self.assertEqual(first['task_total'], 1)
+        self.assertNotIn('task_states', detail['fields'])
+        self.assertNotIn('future_states', detail['fields'])
+        self.assertEqual(counts['tasks'], {'metric/dm/VISION/waitingResult': 300})
+        self.assertNotIn('payload-not-logged', self.logger.call_args.kwargs['message'])
+
+    def test_long_wait_missing_metadata_and_partial_tasks_are_explicit(self):
+        self.api._BinanceAPIManager__binance_fetchRequests = {'SYMBOL00': {('metric', 'dm'): deque([
+            {'_status': 'pending', '_tasks': None},
+            {'_status': 'pending', '_queuedAt': float('nan'), '_tasks': None},
+            {'_status': 'pending', '_queuedAt': 701, '_tasks': None},
+            {'_status': 'handleTasks', '_queuedAt': 700, 'requestID': 9,
+             '_tasks': [{'source': 'REST', 'status': 'pending'}]*3}])}}
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', return_value=1000), patch(
+                'live.core.exchange.binance_api.time.perf_counter', side_effect=[1, 1, 1.011, 1.012]):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+        counts = json.loads(self.logger.call_args.kwargs['message'].split('counts=', 1)[1])
+        detail = counts['long_wait_metric_dm']
+        self.assertEqual((detail['total'], detail['unsupported_wait']), (1, 2))
+        row = dict(zip(detail['fields'], detail['rows'][0]))
+        self.assertIsNone(row['is_current'])
+        self.assertIsNone(row['last_selected_ago_s'])
+        self.assertIsNone(row['selections'])
+        self.assertEqual(row['task_total'], 3)
+        self.assertEqual(counts['inspected_task_count'], 1)
+        self.assertTrue(counts['truncated'])
+
+    def test_long_wait_global_row_cap_is_explicit(self):
+        self.api._BinanceAPIManager__binance_fetchRequests = {
+            f'SYMBOL{index:02d}': {('metric', 'dm'): deque([
+                {'_queuedAt': 0, '_status': 'pending', 'requestID': position, '_tasks': None}
+                for position in range(4)])} for index in range(70)}
+        with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
+                'live.core.exchange.binance_api.time.monotonic', return_value=1000):
+            self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
+        detail = json.loads(self.logger.call_args.kwargs['message'].split('counts=', 1)[1])['long_wait_metric_dm']
+        self.assertEqual((detail['total'], len(detail['rows']), detail['omitted']), (280, 256, 24))
+
     def test_metadata_counts_do_not_traverse_payloads_or_consume_futures(self):
         from concurrent.futures import Future
 
@@ -1035,7 +1107,7 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
 
     def test_observation_failure_is_isolated_and_reports_only_exception_type(self):
         requests = Mock()
-        requests.values.side_effect = RuntimeError('private-exception-marker')
+        requests.items.side_effect = RuntimeError('private-exception-marker')
         self.api._BinanceAPIManager__binance_fetchRequests = requests
         with patch('live.core.exchange.binance_api.time.monotonic', return_value=100):
             self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
@@ -1046,6 +1118,102 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
         self.logger.side_effect = RuntimeError('logger failure')
         with patch('live.core.exchange.binance_api.time.monotonic', return_value=130):
             self.api._BinanceAPIManager__flushMemoryDiagnostics(START+30)
+
+
+class APIMemoryDiagnosticSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_MEMORY_DIAGNOSTIC_SPEED') == '1',
+                         'Explicit unchanged-HEAD memory diagnostic benchmark required')
+    def test_memory_diagnostic_head_and_candidate_speed(self):
+        import hashlib
+        import subprocess
+        import types
+        from pathlib import Path
+        from concurrent.futures import Future
+        from live.core.exchange import binance_api
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Benchmark must not enable network probes')
+        sourcePath = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(['git', '-C', str(sourcePath.parent), 'rev-parse', '--show-toplevel'],
+                                           text=True).strip())
+        relative = sourcePath.relative_to(root).as_posix()
+        head = subprocess.check_output(['git', '-C', str(root), 'show', 'HEAD:'+relative])
+        candidate = sourcePath.read_bytes()
+        variants = {}
+        for name, source in (('head', head), ('candidate', candidate)):
+            module = types.ModuleType('_memory_diagnostic_'+name)
+            module.__file__ = str(sourcePath)
+            # Execute each complete, unchanged source; no AST rewriting or method substitutions.
+            exec(compile(source, str(sourcePath)+'@'+name, 'exec'), module.__dict__)
+            apiType = module.BinanceAPIManager
+            self.assertTrue(hasattr(apiType, '_BinanceAPIManager__flushMemoryDiagnostics'),
+                            name+' does not contain the diagnostic; cannot compare this HEAD')
+            variants[name] = apiType
+        metadata = {'event': 'memory_diagnostic_benchmark_sources',
+                    'head_sha256': hashlib.sha256(head).hexdigest(),
+                    'candidate_sha256': hashlib.sha256(candidate).hexdigest(),
+                    'symbols': 50, 'types': 4, 'tasks': 2500,
+                    'limitation': 'scan_ms is the method-reported rounded collection cost; full_ns includes JSON, logger formatting and an in-memory print sink, excluding terminal IO.'}
+        print(json.dumps(metadata), flush=True)
+        for longCount in (7, 50):
+            now = time.monotonic()
+            requests = {}
+            stream = {}
+            for index in range(50):
+                symbol = f'SYMBOL{index:02d}'
+                requests[symbol] = {}
+                stream[symbol] = {}
+                for targetIndex, target in enumerate(('kline', 'depth', 'aggTrade', 'metric')):
+                    tasks = []
+                    for taskIndex in range(12+(index*4+targetIndex) % 2):
+                        future = Future()
+                        if taskIndex % 3 == 0:
+                            future.set_result(b'x'*64)
+                        elif taskIndex % 3 == 1:
+                            future.set_running_or_notify_cancel()
+                        tasks.append({'source': 'VISION', 'status': 'waitingResult', 'future': future})
+                    request = {'requestID': index*4+targetIndex, '_status': 'handleTasks',
+                               '_queuedAt': now-600 if target == 'metric' and index < longCount else now-1,
+                               '_selections': 4, '_lastSelectedAt': now-5,
+                               'recentRecovery': target == 'metric' and index % 2 == 0,
+                               '_tasks': tasks}
+                    requests[symbol][(target, 'dm')] = deque([request])
+            self.assertEqual(sum(len(queue[0]['_tasks']) for values in requests.values()
+                                 for queue in values.values()), 2500)
+            current = requests['SYMBOL00'][('metric', 'dm')][0]
+            records = []
+            for iteration in range(41):
+                order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
+                for name in order:
+                    apiType = variants[name]
+                    api = apiType.__new__(apiType)
+                    api.config_BinanceAPI = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
+                    api._BinanceAPIManager__binance_fetchRequests = requests
+                    api._BinanceAPIManager__binance_TWM_StreamingData = stream
+                    api._BinanceAPIManager__currentFetchRequest = current
+                    output = []
+
+                    def sink(*args, **kwargs):
+                        output.append(args[0])
+
+                    with patch('builtins.print', new=sink):
+                        started = time.perf_counter_ns()
+                        api._BinanceAPIManager__flushMemoryDiagnostics(START)
+                        elapsed = time.perf_counter_ns()-started
+                    self.assertEqual(len(output), 1)
+                    self.assertIn('counts=', output[0], output[0])
+                    counts = json.JSONDecoder().raw_decode(output[0].split('counts=', 1)[1])[0]
+                    self.assertEqual(counts['total_task_count'], 2500)
+                    if name == 'candidate':
+                        detail = counts['long_wait_metric_dm']
+                        self.assertEqual((detail['total'], len(detail['rows']), detail['omitted']),
+                                         (longCount, longCount, 0))
+                    if iteration:
+                        records.append({'variant': name, 'iteration': iteration,
+                                        'scan_ms': counts['scan_ms'], 'full_ns': elapsed,
+                                        'inspected_tasks': counts['inspected_task_count'],
+                                        'truncated': counts['truncated']})
+            print(json.dumps({'event': 'memory_diagnostic_benchmark_raw', 'long_metric_requests': longCount,
+                              'warmups_per_variant': 1, 'samples_per_variant': 40,
+                              'samples': records}), flush=True)
 
 
 class OfflineRetryWindow(unittest.TestCase):
