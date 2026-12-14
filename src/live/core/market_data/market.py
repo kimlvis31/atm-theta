@@ -723,7 +723,9 @@ class Worker:
         _STORAGE_CONFLICT_QUERIES[target] = cached
         return cached
 
-    def __writeStorageRows(self, pgCursor, target, rows):
+    def __writeStorageRows(self, pgCursor, target, rows, insertStatus = None):
+        if insertStatus is not None:
+            insertStatus['fresh'] = True
         # One savepoint protects every page: a late duplicate must also roll back
         # earlier pages before applying the deterministic conflict handling.
         if _STORAGEINSERT_PLAIN_MINROWS <= len(rows):
@@ -746,6 +748,8 @@ class Worker:
                            template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
             if pgCursor.rowcount == len(page):
                 continue
+            if insertStatus is not None:
+                insertStatus['fresh'] = False
             insert, repair, diagnostic, diagnostic_template = self.__storageConflictQueries(target)
             execute_values(cur=pgCursor, sql=diagnostic, argslist=page,
                            template=diagnostic_template, page_size=1000)
@@ -815,7 +819,7 @@ class Worker:
         finally:
             pgCursor.execute('RELEASE SAVEPOINT market_data_recompression')
 
-    def __refreshMetricDummyRanges(self, pgCursor, rows, updates):
+    def __refreshMetricDummyRanges(self, pgCursor, rows, updates, fresh = False):
         if not rows:
             return
         recovered = {}
@@ -825,9 +829,16 @@ class Worker:
             recovered.setdefault(row[1], []).append([row[2], row[3]])
         incomplete = {}
         # A complete input guarantees complete COALESCE output; only partial rows
-        # need to read back the combined stored values.
+        # need to read back the combined stored values after a conflict.
         partial_rows = [row for row in rows if row[-1] == FORMATTEDDATATYPE_INCOMPLETE or
                         (row[-1] != FORMATTEDDATATYPE_EMPTY and any(value is None for value in row[4:7]))]
+        if fresh:
+            # Successful no-conflict inserts store these exact fields and mtype.
+            for row in partial_rows:
+                if row[-1] == FORMATTEDDATATYPE_INCOMPLETE or (any(value is None for value in row[4:7]) and
+                                                              any(value is not None for value in row[4:7])):
+                    incomplete.setdefault(row[1], []).append([row[2], row[3]])
+            partial_rows = []
         query = ("WITH incoming(time,symbol) AS (VALUES %s) "
                  "SELECT m.symbol,m.t_open,m.t_close FROM metrics m JOIN incoming i ON m.time=i.time AND m.symbol=i.symbol "
                  f"WHERE m.mtype={FORMATTEDDATATYPE_INCOMPLETE} OR "
@@ -1032,12 +1043,13 @@ class Worker:
                 if sqlParams_dRanges_total['aggTrade']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_DRANGES['aggTrade'], sqlParams_dRanges_total['aggTrade'])
                 #[4-2-1-4]: Metrics
+                metric_insert_status = {}
                 if sqlParams_data_total['metric']:
-                    sqlParams_data_total['metric'] = self.__writeStorageRows(pgCursor, 'metric', sqlParams_data_total['metric'])
+                    sqlParams_data_total['metric'] = self.__writeStorageRows(pgCursor, 'metric', sqlParams_data_total['metric'], metric_insert_status)
                 if sqlParams_aRanges_total['metric']:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES['metric'], sqlParams_aRanges_total['metric'])
                 metric_dummy_updates = {symbol: updates['metric'] for symbol, updates in dRanges_new_updated.items() if 'metric' in updates}
-                self.__refreshMetricDummyRanges(pgCursor, sqlParams_data_total['metric'], metric_dummy_updates)
+                self.__refreshMetricDummyRanges(pgCursor, sqlParams_data_total['metric'], metric_dummy_updates, metric_insert_status.get('fresh', False))
                 for symbol, ranges in metric_dummy_updates.items():
                     dRanges_new_updated.setdefault(symbol, {})['metric'] = ranges
                 if metric_dummy_updates:
@@ -1312,11 +1324,12 @@ class Worker:
             decompressed_chunks = self.__decompressStorageChunks(pgCursor, pgParams_data, getattr(self, '_Worker__fetchedStorageRetry', False))
 
             #[5-1-2]: Data Insertion & Update
+            metric_insert_status = {}
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 if pgParams_data[target]:
-                    pgParams_data[target] = self.__writeStorageRows(pgCursor, target, pgParams_data[target])
+                    pgParams_data[target] = self.__writeStorageRows(pgCursor, target, pgParams_data[target], metric_insert_status if target == 'metric' else None)
                 if target == 'metric':
-                    self.__refreshMetricDummyRanges(pgCursor, pgParams_data[target], dRanges_db_updates[target])
+                    self.__refreshMetricDummyRanges(pgCursor, pgParams_data[target], dRanges_db_updates[target], metric_insert_status.get('fresh', False))
                     pgParams_dRanges[target] = [(json.dumps(ranges), symbol) for symbol, ranges in dRanges_db_updates[target].items()]
                 if pgParams_aRanges[target]:
                     pgCursor.executemany(PGQUERY_FETCHSAVE_ARANGES[target], pgParams_aRanges[target])
