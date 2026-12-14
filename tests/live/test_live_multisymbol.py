@@ -95,6 +95,57 @@ def checkpoint(report):
             'limitation': 'Rolling candidates may overlap snapshots; descriptor seconds are not row counts.'}
 
 
+class PhysicalVolumeSchedule:
+    def __init__(self):
+        self.failures = 0
+        self.next_attempt = 0
+        self.last_failure = None
+
+    def poll(self, sample, clock=time.monotonic, epoch=time.time):
+        beginning = clock()
+        if beginning < self.next_attempt:
+            return 'physical_volume_skipped', {
+                'reason': 'failure_backoff; physical volume unavailable for this round',
+                'query_attempted': False, 'query_elapsed_seconds': 0,
+                'last_failure': self.last_failure,
+                'next_attempt_at': epoch() + self.next_attempt - beginning}
+        try:
+            report = sample()
+        except Exception as error:
+            finished = clock()
+            self.failures += 1
+            delay = min(1800, 300 * 2 ** min(self.failures - 1, 3))
+            self.next_attempt = finished + delay
+            self.last_failure = {
+                'error_type': type(error).__name__,
+                'sqlstate': getattr(error, 'pgcode', None),
+                'query_elapsed_seconds': finished - beginning}
+            return 'component_error', {
+                'component': 'physical_volume', **self.last_failure,
+                'reason': 'physical volume sample unavailable; sensitive text omitted',
+                'query_attempted': True, 'statement_timeout_ms': 10000,
+                'consecutive_failures': self.failures, 'retry_after_seconds': delay,
+                'next_attempt_at': epoch() + delay}
+        self.failures = 0
+        self.next_attempt = 0
+        self.last_failure = None
+        return 'physical_volume', {'report': report,
+                                   'query_elapsed_seconds': clock() - beginning}
+
+
+def log_sample(observer, now, initial):
+    report = observer.poll(now)
+    report['read_scope'] = ('initial_catch_up_since_test_start' if initial
+                            else 'incremental_file_offsets')
+    report['test_started_at'] = observer.started_at
+    report['replay_possible'] = initial
+    report['interval_semantics'] = (
+        'Newly read file bytes since observer cursor; event timestamps may precede since. '
+        'Initial catch-up may repeat an earlier observer; do not sum across restarts. '
+        'Reported gaps remain unverified.')
+    return report
+
+
 class LiveMultisymbol(unittest.TestCase):
     def test_read_only_multisymbol(self):
         mode = os.environ.get('ATM_MULTI_MODE')
@@ -337,6 +388,8 @@ class LiveMultisymbol(unittest.TestCase):
                 self.fail(f'snapshot time input error: {type(error).__name__}')
         from multisymbol_logs import LiveLogObserver
         log_observer = None if follow and time.time() < resources_until else LiveLogObserver(ROOT, started)
+        initial_logs = True
+        physical_schedule = PhysicalVolumeSchedule()
         beginning = time.monotonic()
         deadline = math.inf if follow else beginning + (0 if mode == 'snapshot' else DURATION)
         stop_reason = 'deadline'
@@ -411,11 +464,16 @@ class LiveMultisymbol(unittest.TestCase):
                                  if isinstance(error, ValueError) else
                                  'DB/helper/resource failure; sensitive exception text omitted'),
                          consecutive_failures=consecutive, elapsed_seconds=time.monotonic()-beginning)
+                physical_event, physical_values = physical_schedule.poll(physical_volume)
+                if physical_event == 'component_error':
+                    component_errors += 1
+                emit(physical_event, sampled_at=int(time.time()), **physical_values)
                 for component, sample in (('resources', resources),
-                                          ('physical_volume', physical_volume),
-                                          ('logs', lambda: log_observer.poll(time.time()))):
+                                          ('logs', lambda: log_sample(log_observer, time.time(), initial_logs))):
                     try:
                         emit(component, sampled_at=int(time.time()), report=sample())
+                        if component == 'logs':
+                            initial_logs = False
                     except Exception as error:
                         if follow and component == 'resources' and followed_process_stopped():
                             stop_reason = 'process_exited_or_identity_changed'
@@ -456,3 +514,58 @@ class LiveMultisymbol(unittest.TestCase):
         self.assertEqual(configuration_errors, 0, 'collection flag mismatches reported above')
         if mode == 'monitor' and not follow:
             self.assertGreaterEqual(elapsed, DURATION, '24h observation incomplete')
+
+
+@unittest.skipIf(bool(os.environ.get('ATM_MULTI_MODE')),
+                 'mock checks excluded from explicit live operation')
+class ObservationDiagnostics(unittest.TestCase):
+    def test_physical_failure_backoff_and_recovery(self):
+        from unittest.mock import Mock
+        schedule = PhysicalVolumeSchedule()
+        class QueryCanceled(Exception):
+            pgcode = '57014'
+        sample = Mock(side_effect=QueryCanceled())
+        clock = Mock(side_effect=[100, 110])
+        event, values = schedule.poll(sample, clock, lambda: 1000)
+        self.assertEqual(event, 'component_error')
+        self.assertEqual(values['sqlstate'], '57014')
+        self.assertEqual(values['query_elapsed_seconds'], 10)
+        self.assertEqual(values['retry_after_seconds'], 300)
+        self.assertEqual(values['next_attempt_at'], 1300)
+        event, values = schedule.poll(sample, lambda: 170, lambda: 1060)
+        self.assertEqual(event, 'physical_volume_skipped')
+        self.assertFalse(values['query_attempted'])
+        self.assertEqual(values['query_elapsed_seconds'], 0)
+        self.assertEqual(values['next_attempt_at'], 1300)
+        self.assertEqual(sample.call_count, 1)
+        for delay in (600, 1200, 1800, 1800):
+            due = schedule.next_attempt
+            _, values = schedule.poll(sample, lambda: due, lambda: 2000)
+            self.assertEqual(values['retry_after_seconds'], delay)
+        # The scheduler passes measured intervals and negative storage deltas unchanged.
+        report = {'interval_seconds': 3910, 'decimal_MB_per_second': {'klines': -1}}
+        due = schedule.next_attempt
+        event, values = schedule.poll(lambda: report, lambda: due, lambda: 3000)
+        self.assertEqual(event, 'physical_volume')
+        self.assertIs(values['report'], report)
+        self.assertEqual(schedule.failures, 0)
+        self.assertEqual(schedule.next_attempt, 0)
+
+    def test_initial_log_scope_preserves_test_epoch(self):
+        from unittest.mock import Mock
+        observer = Mock()
+        observer.started_at = 100
+        observer.poll.side_effect = [
+            {'since': 100, 'events': [{'timestamp': 120}], 'gaps': ['unverified']},
+            {'since': 300, 'events': [], 'gaps': []}]
+        first = log_sample(observer, 300, True)
+        self.assertEqual(first['test_started_at'], 100)
+        self.assertEqual(first['read_scope'], 'initial_catch_up_since_test_start')
+        self.assertTrue(first['replay_possible'])
+        self.assertEqual(first['events'][0]['timestamp'], 120)
+        self.assertEqual(first['gaps'], ['unverified'])
+        subsequent = log_sample(observer, 360, False)
+        self.assertEqual(subsequent['read_scope'], 'incremental_file_offsets')
+        self.assertFalse(subsequent['replay_possible'])
+        self.assertEqual(observer.started_at, 100)
+        self.assertEqual(observer.poll.call_args_list[0].args, (300,))
