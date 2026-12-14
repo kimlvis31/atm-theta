@@ -1947,7 +1947,7 @@ class Worker:
             return False
         requests['active']['metric'][requestID] = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [],
             'fetchTargetRanges': selected, 'recoverySerial': recovery['serial'], 'queuedAt': now,
-            'parallelFill': True, 'freshRecent': True, 'proofFloorTS': selected[-1][1]}
+            'parallelFill': True, 'freshRecent': True, 'proofFloorTS': selected[-1][1], 'recoveryMode': 'recent'}
         recovery.pop('freshDeadline', None)
         recovery.pop('freshAfterTS', None)
         self.__logMetricRecovery(symbol, 'fresh_dispatch', recovery, selected, requestID,
@@ -2079,7 +2079,9 @@ class Worker:
             requested = request['fetchTargetRanges']
             pending = self.__fetchRequests['pending'][target]
             state = self.__marketData.get(symbol)
-            if symbol in pending and state is not None and not request.get('parallelFill', False):
+            parallelHistory = request.get('parallelHistory', False) or (target == 'metric' and any(
+                other['symbol'] == symbol and other.get('parallelHistory', False) for other in active.values()))
+            if symbol in pending and state is not None and not (request.get('parallelFill', False) or parallelHistory):
                 first = state[f'{target}_firstOpenTS']
                 streamFirst = state[f'_stream_{target}s']['firstOpenTS']
                 if first is not None and streamFirst is not None:
@@ -2150,9 +2152,19 @@ class Worker:
             blocked = bool(active) if target == 'metric' else any(request['symbol'] == symbol for request in requests['active'][target].values())
             blocked = blocked or any(state[f'_fetch_{target}s_{kind}']['data'] for kind in ('fill', 'refetch', 'import'))
             parallelRanges = None
-            if target == 'metric' and not requests['pauseRequested'] and active and all(request['type'] == 'FILL' and request.get('automatic', False) for request in active):
+            parallelHistory = False
+            cutoff = None
+            if target == 'metric' and len(active) == 1 and active[0]['type'] == 'REFETCH' and active[0].get('recoverySerial') == recovery['serial'] and active[0].get('recoveryMode') == 'historical':
                 cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
                             timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
+                parallelHistory = bool(active[0]['fetchTargetRanges']) and all(end < cutoff for begin, end in active[0]['fetchTargetRanges'])
+                if parallelHistory and now < recovery['deadline']:
+                    heapq.heappush(pending, (recovery['deadline'], serial, symbol, target))
+                    continue
+            if target == 'metric' and not requests['pauseRequested'] and active and (parallelHistory or all(request['type'] == 'FILL' and request.get('automatic', False) for request in active)):
+                if cutoff is None:
+                    cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                                timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
                 recentRanges = [[max(begin, cutoff), end] for begin, end in ranges if end >= cutoff]
                 occupied = [item for request in active for item in request['fetchTargetRanges']]
                 fillBuffer = state['_fetch_metrics_fill']
@@ -2172,8 +2184,9 @@ class Worker:
                     candidates = ranges
                 recent = False
                 if target == 'metric':
-                    cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
-                                timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
+                    if cutoff is None:
+                        cutoff = auxiliaries.getNextIntervalTickTimestamp(intervalID=constants.KLINTERVAL_METRICS,
+                                    timestamp=int(now)-28*86400, mrktReg=None, nTicks=0)
                     recentRanges = [[max(begin, cutoff), end] for begin, end in ranges if end >= cutoff]
                     historical = [[begin, min(end, cutoff-1)] for begin, end in ranges if begin < cutoff]
                     recent = bool(recentRanges) and (not recovery.get('lastRecent', False) or not historical)
@@ -2210,13 +2223,16 @@ class Worker:
                             recovery.pop(name, None)
                         requests['active'][target][requestID]['recoverySerial'] = recovery['serial']
                         requests['active'][target][requestID]['queuedAt'] = now
-                        requests['active'][target][requestID]['parallelFill'] = parallelRanges is not None
-                        if recent and parallelRanges is not None:
+                        requests['active'][target][requestID]['parallelFill'] = parallelRanges is not None and not parallelHistory
+                        requests['active'][target][requestID]['parallelHistory'] = parallelHistory
+                        requests['active'][target][requestID]['recoveryMode'] = 'recent' if recent else 'historical'
+                        if recent and parallelRanges is not None and not parallelHistory:
                             requests['active'][target][requestID]['proofFloorTS'] = ranges[-1][1]
                         recovery['lastRecent'] = recent
                         self.__logMetricRecovery(symbol, 'dispatch' if recovery['attempts'] == 1 else 'still_missing_dispatch',
                                                  recovery, selected, requestID,
-                                                 {'fields': recovery.get('metricFields'), 'parallelFill': parallelRanges is not None})
+                                                 {'fields': recovery.get('metricFields'), 'parallelFill': parallelRanges is not None and not parallelHistory,
+                                                  'parallelHistory': parallelHistory})
                     if not recent:
                         recovery['nextTS'] = selected[-1][1]+1
                     else:

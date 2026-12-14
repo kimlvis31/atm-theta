@@ -279,7 +279,7 @@ class LiveFunctionSpeed(unittest.TestCase):
         ranges = [[base, base+59], [base+300, base+359]]
         old = [base-90*86400, base-89*86400-1]
 
-        def dispatch_fixture(cursor):
+        def dispatch_fixture(cursor, historical_refetch=False):
             worker = market.Worker.__new__(market.Worker)
             state = {'collecting': (True, True), 'metrics_availableRanges': None,
                      'metrics_dummyRanges': None, '_stream_metrics': {'metrics': []}}
@@ -291,8 +291,17 @@ class LiveFunctionSpeed(unittest.TestCase):
             worker._Worker__fetchRequests = dict(active={'metric': {-1: dict(
                 symbol=S, type='FILL', automatic=True, fetchedRanges=[], fetchTargetRanges=[old.copy()])}},
                 pauseRequested=False)
+            if historical_refetch:
+                worker._Worker__fetchRequests['active']['metric'].clear()
+                worker._Worker__scheduleMarketRecovery(S, 'metric', [old.copy()], immediate=True)
+                self.assertTrue(worker._Worker__dispatchMarketRecoveries())
             worker._Worker__scheduleMarketRecovery(S, 'metric', [item.copy() for item in ranges], immediate=True)
             worker._Worker__fetchRequests['recovery'][S, 'metric']['recentNextTS'] = cursor
+            if historical_refetch:
+                recovery = worker._Worker__fetchRequests['recovery'][S, 'metric']
+                recovery['deadline'] = 0
+                worker._Worker__fetchRequests['recoveryQueue'] = [(0, recovery['serial'], S, 'metric')]
+                worker._Worker__ipcA.calls.clear()
             return worker
 
         def selected(worker):
@@ -306,6 +315,19 @@ class LiveFunctionSpeed(unittest.TestCase):
             self.assertTrue(feature._Worker__dispatchMarketRecoveries())
             feature_ranges = selected(feature)
             self.assertTrue(feature_ranges in ([ranges[1]], ranges), 'Unexpected cursor selection')
+            history_feature = dispatch_fixture(base, historical_refetch=True)
+            history_active = history_feature._Worker__fetchRequests['active']['metric']
+            history_ids = list(history_active)
+            history_marker = history_active[history_ids[0]].get('recoveryMode')
+            history_dispatched = history_feature._Worker__dispatchMarketRecoveries()
+            history_messages = [kwargs['functionParams'] for name, args, kwargs in history_feature._Worker__ipcA.calls
+                                if name == 'sendFAR' and kwargs['functionID'] == 'fetchData']
+            history_feature_state = dict(dispatched=bool(history_dispatched),
+                historical_request_ids=history_ids, active_request_ids=list(history_active),
+                historical_recovery_mode=history_marker,
+                selected_ranges=[params['fetchTargetRanges'] for params in history_messages],
+                fixture='Original automatic historical dispatch remains active; ordinary recovery deadline is due. '
+                        'Deadline/heap represent the elapsed-wait input; no clock or method replacement, not timed.')
             dispatch_seconds = []
             batch_size = 256
             for iteration in range(8):
@@ -432,6 +454,7 @@ class LiveFunctionSpeed(unittest.TestCase):
             market_source_sha256=market_sha256, source_hash_newlines='LF',
             functional_cursor=ranges[1][0], functional_requested_ranges=ranges,
             functional_selected_ranges=feature_ranges, earlier_residual_selected=ranges[0] in feature_ranges,
+            historical_refetch_feature=history_feature_state,
             fair_cursor=base, fair_ranges=ranges, fair_rows_per_request=2,
             dispatch_batch_size=batch_size, dispatch_samples_seconds=dispatch_seconds,
             dispatch_seconds_per_call=[value/batch_size for value in dispatch_seconds],
@@ -448,7 +471,7 @@ class LiveFunctionSpeed(unittest.TestCase):
                   'the unchanged in-memory Git market.py blob and restores the module binding after this test. '
                   'Historical automatic FILL remains active as input; no network or trading.')))
 
-    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') == 'metric_interleave',
+    @unittest.skipUnless(os.environ.get('ATM_STAGE_SPEED') in ('metric_interleave', 'metric_refetch_interleave'),
                          'Opt-in isolated Metric interleave validation')
     def test_metric_interleave(self):
         """Recent recovery crosses an automatic same-symbol historical FILL head."""
@@ -462,9 +485,12 @@ class LiveFunctionSpeed(unittest.TestCase):
         from psycopg2.pool import ThreadedConnectionPool
         self.assertTrue(Path(market.__file__).resolve().is_relative_to(root))
         self.assertTrue(Path(binance_api.__file__).resolve().is_relative_to(root))
+        historical_refetch = os.environ['ATM_STAGE_SPEED'] == 'metric_refetch_interleave'
         today = int(time.time()) // 86400 * 86400
         recent = [today-2*86400, today-86400-1]
         historical = [today-93*86400, today-90*86400-1]
+        if historical_refetch:
+            historical = [historical[0], historical[0]+86400-1]
         self.assertLess(historical[1], recent[0])
         self.assertGreaterEqual(recent[0], int(time.time())-28*86400)
         self.assertLess(recent[1], time.time())
@@ -492,15 +518,24 @@ class LiveFunctionSpeed(unittest.TestCase):
                 conn.commit()
                 md = worker._Worker__marketData[S]
                 requests = worker._Worker__fetchRequests
-                md['metric_firstOpenTS'] = historical[0]
-                md['_stream_metrics']['firstOpenTS'] = historical[1]+1
-                requests['pending']['metric'].add(S)
-                worker._Worker__pp_sendFetchRequests()
+                if historical_refetch:
+                    worker._Worker__scheduleMarketRecovery(S, 'metric', [historical.copy()], immediate=True)
+                    self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                else:
+                    md['metric_firstOpenTS'] = historical[0]
+                    md['_stream_metrics']['firstOpenTS'] = historical[1]+1
+                    requests['pending']['metric'].add(S)
+                    worker._Worker__pp_sendFetchRequests()
                 fill_id, = requests['active']['metric']
                 fill = requests['active']['metric'][fill_id]
-                self.assertEqual(fill['type'], 'FILL')
-                self.assertTrue(fill['automatic'])
-                self.assertEqual(fill['fetchTargetRanges'], [tuple(historical)])
+                self.assertEqual(fill['type'], 'REFETCH' if historical_refetch else 'FILL')
+                if historical_refetch:
+                    self.assertIn('recoverySerial', fill)
+                    self.assertEqual(fill['recoveryMode'], 'historical')
+                    self.assertEqual(fill['fetchTargetRanges'], [historical])
+                else:
+                    self.assertTrue(fill['automatic'])
+                    self.assertEqual(fill['fetchTargetRanges'], [tuple(historical)])
                 fetches = [kwargs for name, args, kwargs in worker._Worker__ipcA.calls
                            if name == 'sendFAR' and kwargs['functionID'] == 'fetchData']
                 self.assertEqual(len(fetches), 1)
@@ -515,12 +550,22 @@ class LiveFunctionSpeed(unittest.TestCase):
                               for begin in range(historical[0], historical[1]+1, 86400)]
                 head.update(_status='handleTasks', _tasks=fill_tasks)
                 worker._Worker__scheduleMarketRecovery(S, 'metric', [recent.copy()], immediate=True)
+                if historical_refetch:
+                    # Fixture represents a long-active historical request after its normal retry deadline.
+                    waiting = requests['recovery'][S, 'metric']
+                    waiting['deadline'] = 0
+                    requests['recoveryQueue'] = [(0, waiting['serial'], S, 'metric')]
                 self.assertTrue(worker._Worker__dispatchMarketRecoveries())
                 recovery_id, = set(requests['active']['metric'])-{fill_id}
                 recovery = requests['active']['metric'][recovery_id]
                 self.assertNotEqual(fill_id, recovery_id)
                 self.assertEqual(recovery['type'], 'REFETCH')
-                self.assertTrue(recovery['parallelFill'])
+                if historical_refetch:
+                    self.assertTrue(recovery['parallelHistory'])
+                    self.assertFalse(recovery['parallelFill'])
+                    self.assertEqual(recovery['recoveryMode'], 'recent')
+                else:
+                    self.assertTrue(recovery['parallelFill'])
                 self.assertEqual(recovery['fetchTargetRanges'], [recent])
                 fetches = [kwargs for name, args, kwargs in worker._Worker__ipcA.calls
                            if name == 'sendFAR' and kwargs['functionID'] == 'fetchData']
@@ -568,7 +613,14 @@ class LiveFunctionSpeed(unittest.TestCase):
                 begin = time.perf_counter()
                 api._BinanceAPIManager__processFetchRequests()
                 self.assertIs(queue[0], head)
-                self.assertEqual([task['status'] for task in fill_tasks], ['fetched']*3)
+                self.assertEqual([task['status'] for task in fill_tasks], ['fetched']*len(fill_tasks))
+                if historical_refetch:
+                    self.assertIs(requests['active']['metric'][fill_id], fill)
+                    self.assertIs(head['_tasks'], fill_tasks)
+                    self.assertEqual(head['requestID'], fill_id)
+                    self.assertEqual(head['fetchTargetRanges'], [historical])
+                    self.assertEqual(fill['fetchTargetRanges'], [historical])
+                    self.assertEqual(fill['recoveryMode'], 'historical')
                 recent_messages = deliver()
                 self.assertEqual([item['requestID'] for item in recent_messages], [recovery_id])
                 self.assertEqual(recent_messages[0]['functionResult']['fetchedRange'], recent)
@@ -578,12 +630,30 @@ class LiveFunctionSpeed(unittest.TestCase):
                 self.assertNotIn(recovery_id, requests['active']['metric'])
                 api._BinanceAPIManager__processFetchRequests()
                 fill_messages = deliver()
-                self.assertEqual([item['requestID'] for item in fill_messages], [fill_id]*3)
+                self.assertEqual([item['requestID'] for item in fill_messages], [fill_id]*len(fill_tasks))
                 self.assertEqual([item['functionResult']['fetchedRange'] for item in fill_messages],
                                  [[begin, begin+86400-1] for begin in range(historical[0], historical[1]+1, 86400)])
                 self.assertEqual(fill_messages[-1]['functionResult']['status'], 'complete')
+                historical_count = (historical[1]-historical[0]+1)//60
                 self.assertEqual(readback(historical),
-                                 (4320, historical[0], historical[1]-59, 10., 1000., 1.2))
+                                 (historical_count, historical[0], historical[1]-59, 10., 1000., 1.2))
+                if historical_refetch:
+                    observer = pool.getconn()
+                    try:
+                        guard(observer, os.environ['ATM_WRITER_ID'])
+                        with observer.cursor() as cur:
+                            cur.execute('SELECT t_open,open_interest,open_interest_value,long_short_ratio '
+                                        'FROM metrics WHERE symbol=%s ORDER BY t_open', (S,))
+                            saved = cur.fetchall()
+                            cur.execute('SELECT count(*),count(DISTINCT t_open) FROM metrics WHERE symbol=%s', (S,))
+                            key_counts = cur.fetchone()
+                        observer.rollback()
+                    finally:
+                        pool.putconn(observer)
+                    wanted = [(stamp, 10., 1000., 1.2) for extent in (historical, recent)
+                              for stamp in range(extent[0], extent[1]+1, 60)]
+                    self.assertEqual(saved, wanted)
+                    self.assertEqual(key_counts, (len(wanted), len(wanted)))
                 self.assertEqual(md['metrics_availableRanges'], [historical, recent])
                 self.assertFalse(md['metrics_dummyRanges'])
                 self.assertFalse(requests['active']['metric'])
@@ -597,10 +667,11 @@ class LiveFunctionSpeed(unittest.TestCase):
                 self.assertEqual(getattr(api, '_BinanceAPIManager__recentRecoveryPending', 0), 0)
                 self.assertFalse(api._BinanceAPIManager__fetchDispatches)
                 self.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
-                print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage='metric_interleave',
+                print('ATM_STAGE_SPEED_JSON '+json.dumps(dict(source=str(root), stage=os.environ['ATM_STAGE_SPEED'],
                       schema=schema, request_order=dispatched, fill_request_id=fill_id,
                       recovery_request_id=recovery_id, historical_range=historical, recent_range=recent,
-                      committed_rows=5760, elapsed_seconds=time.perf_counter()-begin,
+                      historical_request_type=fill['type'],
+                      committed_rows=historical_count+1440, elapsed_seconds=time.perf_counter()-begin,
                       scope='received synthetic REST responses; original dispatch, IPC boundary, worker and isolated DB readback; no network')))
             finally:
                 if api is not None:

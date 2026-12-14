@@ -590,6 +590,110 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+class HistoricalMetricParallelTests(unittest.TestCase):
+    T = MetricRecentRecoveryTests.T
+    setUp = MetricRecentRecoveryTests.setUp
+
+    def prepared(self):
+        old = self.T-60*86400
+        market, worker, requests, state, calls, logs = MetricRecentRecoveryTests.fixture(
+            self, [[old, old+59]], [[old, old+59]])
+        worker._Worker__updateFetchStatus = lambda **unused: None
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+        self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+        self.assertEqual(requests['active']['metric'][1]['recoveryMode'], 'historical')
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T, self.T+59]])
+        return market, worker, requests, state, calls
+
+    def dispatch_due(self, worker, requests):
+        from unittest.mock import patch
+        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+        with patch('live.core.market_data.market.time.time', return_value=deadline):
+            return worker._Worker__dispatchMarketRecoveries()
+
+    def test_due_recent_runs_once_beside_identified_historical_recovery(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        market, worker, requests, state, calls = self.prepared()
+        history = deepcopy(requests['active']['metric'][1])
+        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+        with patch('live.core.market_data.market.time.time', return_value=deadline-1):
+            self.assertFalse(worker._Worker__dispatchMarketRecoveries())
+        self.assertTrue(self.dispatch_due(worker, requests))
+        self.assertEqual(requests['active']['metric'][1], history)
+        recent = requests['active']['metric'][2]
+        self.assertTrue(recent['parallelHistory'])
+        self.assertFalse(recent['parallelFill'])
+        self.assertEqual(recent['recoveryMode'], 'recent')
+        self.assertNotIn('proofFloorTS', recent)
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T, self.T+59]])
+        self.assertIs(calls[-1]['functionParams']['recentRecovery'], True)
+        self.assertFalse(self.dispatch_due(worker, requests))
+        self.assertEqual(len(calls), 2)
+
+    def test_manual_aged_recent_mixed_ranges_and_multiple_requests_stay_blocked(self):
+        from live.core.market_data import market as module
+        cutoff = module.auxiliaries.getNextIntervalTickTimestamp(intervalID=module.constants.KLINTERVAL_METRICS,
+                    timestamp=self.T+600-28*86400, mrktReg=None, nTicks=0)
+        for invalid in ('manual', 'legacy', 'stale', 'aged_recent', 'mixed', 'boundary', 'empty', 'multiple', 'pause', 'buffer', 'import', 'fill', 'shutdown', 'inactive'):
+            with self.subTest(invalid=invalid):
+                market, worker, requests, state, calls = self.prepared()
+                history = requests['active']['metric'][1]
+                if invalid == 'manual':
+                    history.pop('recoverySerial')
+                elif invalid == 'legacy':
+                    history.pop('recoveryMode')
+                elif invalid == 'stale':
+                    history['recoverySerial'] += 1
+                elif invalid == 'aged_recent':
+                    history['recoveryMode'] = 'recent'
+                elif invalid in ('mixed', 'boundary'):
+                    history['fetchTargetRanges'].append([cutoff, cutoff+59 if invalid == 'mixed' else cutoff])
+                elif invalid == 'empty':
+                    history['fetchTargetRanges'] = []
+                elif invalid == 'multiple':
+                    requests['active']['metric'][91] = dict(history)
+                elif invalid == 'pause':
+                    requests['pauseRequested'] = True
+                elif invalid == 'shutdown':
+                    worker._Worker__shuttingDown = True
+                elif invalid == 'inactive':
+                    state['collecting'] = (True, False)
+                else:
+                    kind = invalid if invalid in ('fill', 'import') else 'refetch'
+                    state[f'_fetch_metrics_{kind}']['data'] = [(self.T, self.T+59, 1, 2, None, True, market.FORMATTEDDATATYPE_INCOMPLETE)]
+                self.assertFalse(self.dispatch_due(worker, requests))
+                self.assertEqual(len(calls), 1)
+
+    def test_shared_buffer_accepts_either_response_order_without_fresh_fill_privilege(self):
+        for order in ((1, 2), (2, 1)):
+            with self.subTest(order=order):
+                market, worker, requests, state, calls = self.prepared()
+                self.assertTrue(self.dispatch_due(worker, requests))
+                for requestID in order:
+                    selected = requests['active']['metric'][requestID]['fetchTargetRanges'][0]
+                    worker._Worker__th_saveDataFetchResult({'params': {'requestID': requestID, 'target': 'metric',
+                        'fetchedRange': selected, 'status': 'complete',
+                        'data': [(selected[0], selected[1], 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)]}})
+                self.assertEqual(len(state['_fetch_metrics_refetch']['data']), 2)
+                self.assertFalse(requests['active']['metric'])
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                self.assertNotIn('parallelCommitProof', recovery)
+                self.assertNotIn('freshAfterTS', recovery)
+
+    def test_either_failure_preserves_other_request_and_shared_pending(self):
+        for failed in (1, 2):
+            with self.subTest(failed=failed):
+                market, worker, requests, state, calls = self.prepared()
+                self.assertTrue(self.dispatch_due(worker, requests))
+                requests['pending']['metric'].add('BTCUSDT')
+                state['metric_firstOpenTS'] = self.T-100*86400
+                state['_stream_metrics']['firstOpenTS'] = self.T
+                worker._Worker__handleDataFetchFailure(failed, 'test failure')
+                self.assertEqual(set(requests['active']['metric']), {3-failed})
+                self.assertEqual(requests['pending']['metric'], {'BTCUSDT'})
+
+
 class FreshMetricSuccessTests(unittest.TestCase):
     T = MetricRecentRecoveryTests.T
     setUp = MetricRecentRecoveryTests.setUp
