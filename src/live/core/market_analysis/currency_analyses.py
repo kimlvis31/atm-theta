@@ -140,8 +140,8 @@ class CurrencyAnalyses:
 
         #[4]: Expected Check
         la_openTime = linearizedAnalysis['OPENTIME']
-        if las_ca['lastReceived'] is not None:
-            lr_klineTS = las_ca['lastReceived']
+        lr_klineTS = las_ca['lastReceived']
+        if lr_klineTS is not None:
             #[4-1]: Timestamp Older
             if la_openTime < lr_klineTS: 
                 self.__logger(message = (f"An Analysis Result Older Than Expected Received From {caCode}."
@@ -167,8 +167,8 @@ class CurrencyAnalyses:
                               color   = 'light_red')
         las_ca['lastReceived'] = la_openTime
         if caCode.startswith('PAPER_'):
+            las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, las_ca.get('paperReceived_ns'))
             las_ca['paperReceived_ns'] = time.time_ns()
-            las_ca['paperTiming'] = (paperTiming, received_ns)
         
         #[5]: Analysis Result Save
         las_ca_data       = las_ca['data']
@@ -708,8 +708,10 @@ class CurrencyAnalyses:
             now_ns = time.time_ns()
             received_ns = state.get('paperReceived_ns') if timestamp is not None else None
             timing = state.get('paperTiming')
+            previousReceived_ns = (timing[3] if timestamp is not None and isinstance(timing, tuple)
+                                   and len(timing) == 4 and timing[2] == timestamp - 60 else None)
             timing = (self.__paperTiming(timing[0], timestamp, timing[1])
-                      if timestamp is not None and isinstance(timing, tuple) and len(timing) == 2 else None)
+                      if timestamp is not None and isinstance(timing, tuple) and len(timing) in (2, 4) else None)
             chronological = ('empty' if timestamp is None else
                              'future' if timestamp > now_ns / 1000000000 else
                              'stale' if now_ns / 1000000000 - timestamp > 180 else 'current')
@@ -761,6 +763,7 @@ class CurrencyAnalyses:
                           'status': ca.status._value_, 'analyzer': analyzer,
                           'appliedAccounts': sorted(ca.appliedAccounts), 'lastReceived': timestamp,
                           'paperReceived_ns': received_ns, 'chronologicalStatus': chronological,
+                          'paperPrevReceived_ns': previousReceived_ns,
                           'paperTiming': timing,
                           'paperTimingSampleIntervalMinutes': 5,
                           'barCloseToReceive_ms': closeToReceive,

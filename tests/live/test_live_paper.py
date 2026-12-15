@@ -380,7 +380,7 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
                      'lastReceived', 'nnaReady', 'generalIndicatorCount', 'generalIndicatorsReady',
                      'missingGeneralIndicators',
                      'strategyInputsReady',
-                     'paperReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
+                     'paperReceived_ns', 'paperPrevReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
                      'paperTimingSampleIntervalMinutes',
                      'latestOutputTimestamp', 'averageAnalysisGenerationTime_ns')}
                    for item in diagnostic.get('analysis', [])])

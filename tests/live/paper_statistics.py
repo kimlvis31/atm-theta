@@ -94,6 +94,32 @@ def _gaps(epochs, expected = None):
             'gapsOverTwiceInterval': sum(gap > 2 * expected for gap in gaps) if expected else None}
 
 
+def _previous_receipt(item):
+    """TM emits this stamp only for an accepted output exactly 60 seconds earlier."""
+    latest, received = item.get('latestOutputTimestamp'), item.get('paperPrevReceived_ns')
+    if (type(latest) in (int, float) and 60 <= latest <= 2 ** 53 and latest % 60 == 0
+            and type(received) is int and 0 < received <= 2 ** 63 - 1):
+        return {latest - 60: received}
+    return {}
+
+
+def _additional_receipt_latencies(item, seen, start = None, end = None):
+    """The preceding receipt uses acceptance-time windowing and shared latest dedup."""
+    symbol = item.get('symbol')
+    if not isinstance(symbol, str) or not symbol:
+        return []
+    values = []
+    for timestamp, received in _previous_receipt(item).items():
+        epoch = received / 1e9
+        if (start is not None and epoch < start) or (end is not None and epoch >= end):
+            continue
+        key = (symbol, timestamp)
+        if key not in seen:
+            seen.add(key)
+            values.append((received - (int(timestamp) + 60) * 1000000000) / 1e6)
+    return values
+
+
 def _output_observations(monitors, start = None, end = None):
     """Bounded examples of unseen minute outputs; never infer delivery failure."""
     previous, counts, examples = {}, Counter(), []
@@ -126,10 +152,18 @@ def _output_observations(monitors, start = None, end = None):
                 continue
             counts['forwardJumpObservations'] += 1
             counts['unseenMinuteTimes'] += count
+            receipts = _previous_receipt(item)
+            paired = {time: accepted for time, accepted in receipts.items() if first <= time <= last}
+            counts['unseenMinuteTimesWithReceiptEvidence'] += len(paired)
+            counts['unseenMinuteTimesWithoutReceiptEvidence'] += count - len(paired)
             received = item.get('paperReceived_ns')
             for offset in range(min(count, 10 - len(examples))):
+                unseen = first + offset * 60
+                accepted = paired.get(unseen)
                 examples.append({'code': identity[0], 'symbol': identity[1], 'analyzer': identity[2],
-                                 'unseenOutputTimestamp': first + offset * 60,
+                                 'unseenOutputTimestamp': unseen,
+                                 'paperReceived_ns': accepted,
+                                 'barCloseToReceive_ms': (accepted - (int(unseen) + 60) * 1000000000) / 1e6 if accepted is not None else None,
                                  'previousOutputTimestamp': prior[0], 'nextOutputTimestamp': timestamp,
                                  'previousSampleEpochSeconds': prior[1],
                                  'nextSampleEpochSeconds': monitor['epoch'],
@@ -137,9 +171,15 @@ def _output_observations(monitors, start = None, end = None):
                                  'outputGapSeconds': timestamp - prior[0]})
     return {'staleSymbolObservations': counts['staleSymbolObservations'],
             'forwardJumpObservations': counts['forwardJumpObservations'],
-            'unseenMinuteTimes': counts['unseenMinuteTimes'], 'examples': examples,
+            'unseenMinuteTimes': counts['unseenMinuteTimes'],
+            'unseenMinuteTimesWithReceiptEvidence': counts['unseenMinuteTimesWithReceiptEvidence'],
+            'unseenMinuteTimesWithoutReceiptEvidence': counts['unseenMinuteTimesWithoutReceiptEvidence'],
+            'examples': examples,
             'limitation': 'Unseen minute times between consecutive valid ANALYZING observations are missing '
-                          'observer samples, not proof of lost outputs or measured latency. Stale observations '
+                          'latest-output observer samples, not proof of lost outputs. paperPrevReceived_ns establishes '
+                          'TM acceptance and measured bar-close latency only for latestOutputTimestamp minus 60 seconds; '
+                          'TM supplies this stamp only when the actual preceding output is exactly 60 seconds earlier. '
+                          'Other unseen times remain unknown, not losses. Stale observations '
                           'are counted separately and may repeat an output. Only matching lastReceived and '
                           'latestOutputTimestamp minute boundaries qualify; invalid observations reset continuity. '
                           'Window edges and bounded log retention can censor gaps; examples are capped at 10.'}
@@ -532,6 +572,9 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                         invalid_receipts['before_bar_close'] += int(value < 0)
                     else:
                         invalid_receipts['missing_receipt_timestamp'] += 1
+            for receipt_value in _additional_receipt_latencies(item, seen_nna, start, end):
+                bucket['series']['bar_close_to_tm_receive_ms'].append(receipt_value)
+                invalid_receipts['before_bar_close'] += int(receipt_value < 0)
             status = item.get('chronologicalStatus')
             if status in ('stale', 'future', 'empty'):
                 invalid_receipts[status + '_symbol_observations'] += 1
@@ -594,7 +637,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                             'Analysis/NNA-ready counts describe each monitor sample, not new inference completions; absent or entirely unknown fields are not zero results.',
                             'Analyzer averages are sampler observations of averageAnalysisGenerationTime_ns, not individual inference timings.',
                             'Detailed paper latency samples one closed minute per five minutes, staggered by symbol; basic receipt remains every accepted minute. K/D/A/M missing stamps stay unknown. Generation includes raw replay, indicators, NNA, retention and linearization, not isolated inference. API stamps measure API dispatch to Analyzer handler, not exchange arrival. Monitor polling can miss outputs.',
-                            'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference.',
+                            'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference. Optional paperPrevReceived_ns identifies only latestOutputTimestamp minus 60 seconds, guaranteed by TM. This preceding receipt contributes only acceptance times inside the requested window, assigned to the observing monitor load; latest-field behavior is unchanged.',
                             'Reads seek to recent file tails when byte limits apply; first/last retained epochs and skipped bytes disclose range censoring.',
                             'Append tails, bounded reads, missing samples and requested time windows can censor observations.']}
 
@@ -611,6 +654,52 @@ def run_statistics(emit):
 
 
 class PaperStatisticsTests(unittest.TestCase):
+    def test_previous_receipt_dedup_and_acceptance_window(self):
+        item = {'symbol': 'BTCUSDT', 'latestOutputTimestamp': 240,
+                'paperPrevReceived_ns': 243000000000}
+        seen = {('BTCUSDT', 240)}  # Latest fields have already contributed this output.
+        self.assertEqual(_additional_receipt_latencies(item, seen, 180, 300), [3000])
+        self.assertEqual(_additional_receipt_latencies(item, seen, 180, 300), [])
+        self.assertEqual(_additional_receipt_latencies(item, set(), 244, 300), [])
+        self.assertEqual(_additional_receipt_latencies(item, {('BTCUSDT', 180)}), [])
+        self.assertEqual(_additional_receipt_latencies({'symbol': 'BTCUSDT'}, set()), [])
+        self.assertEqual(_additional_receipt_latencies(item, set(), 243, 244), [3000])
+        self.assertEqual(_additional_receipt_latencies(item, set(), 182, 243), [])
+        timestamp = 1797367320
+        precise = {'symbol': 'BTCUSDT', 'latestOutputTimestamp': timestamp + 60,
+                   'paperPrevReceived_ns': (timestamp + 60) * 1000000000 + 1}
+        self.assertEqual(_additional_receipt_latencies(precise, set()), [0.000001])
+
+    def test_previous_receipt_rejects_malformed_and_missing_stamps(self):
+        self.assertEqual(_previous_receipt({'latestOutputTimestamp': 120,
+                         'paperPrevReceived_ns': 121000000000}), {60: 121000000000})
+        for value in (None, {}, 'invalid', True, -1, 0, 1.5, 2 ** 10000):
+            self.assertEqual(_previous_receipt({'latestOutputTimestamp': 120,
+                             'paperPrevReceived_ns': value}), {})
+        for value in (None, {}, True, 61, -60, 0, 2 ** 10000, float('inf'), float('nan')):
+            self.assertEqual(_previous_receipt({'latestOutputTimestamp': value,
+                             'paperPrevReceived_ns': 121000000000}), {})
+        self.assertEqual(_previous_receipt({'latestOutputTimestamp': 120}), {})
+
+    def test_jump_receipts_distinguish_known_acceptance_from_unknown(self):
+        def monitor(epoch, timestamp, received = None):
+            return {'epoch': epoch, 'analysis': [{'code': 'PAPER_BTCUSDT', 'symbol': 'BTCUSDT',
+                    'analyzer': 'Analyzer1', 'status': 'ANALYZING', 'lastReceived': timestamp,
+                    'latestOutputTimestamp': timestamp, 'paperPrevReceived_ns': received}]}
+        rows = [monitor(121, 60), monitor(361, 300, 303000000000)]
+        result = _output_observations(rows)
+        self.assertEqual(result['unseenMinuteTimes'], 3)
+        self.assertEqual(result['unseenMinuteTimesWithReceiptEvidence'], 1)
+        self.assertEqual(result['unseenMinuteTimesWithoutReceiptEvidence'], 2)
+        self.assertEqual(result['examples'][2]['paperReceived_ns'], 303000000000)
+        self.assertEqual(result['examples'][2]['barCloseToReceive_ms'], 3000)
+        self.assertIsNone(result['examples'][1]['paperReceived_ns'])
+        self.assertIsNone(result['examples'][1]['barCloseToReceive_ms'])
+        self.assertEqual(_output_observations(rows, start = 181)['unseenMinuteTimesWithReceiptEvidence'], 1)
+        old = _output_observations([monitor(121, 60), monitor(361, 300)])
+        self.assertEqual(old['unseenMinuteTimesWithReceiptEvidence'], 0)
+        self.assertEqual(old['unseenMinuteTimesWithoutReceiptEvidence'], 3)
+
     def test_unseen_minutes_are_separate_from_stale_observations(self):
         def monitor(epoch, timestamp, **changes):
             item = {'code': 'PAPER_ZRXUSDT', 'symbol': 'ZRXUSDT', 'analyzer': 'Analyzer1',
