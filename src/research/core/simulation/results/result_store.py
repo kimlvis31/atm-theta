@@ -216,7 +216,7 @@ class ResultWorker:
         if requester != 'MAIN' or self.stopped:
             return
         if (not isinstance(simulationCode, str) or not 1 <= len(simulationCode) <= 1000
-                or dataName not in ('summary', 'trades', 'reports')
+                or dataName not in ('summary', 'trades', 'reports', 'analysis')
                 or type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 20):
             self.ipcA.sendFARR(targetProcess = requester, requestID = requestID,
                                functionResult = {'result': False}, complete = True)

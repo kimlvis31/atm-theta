@@ -10,23 +10,29 @@ from research.core.cli.launch import parseStart, readInput
 class ResearchCommands:
     help = ('simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
             'simulation list|queue | simulation status ID | simulation start [--file NAME.json]\n'
-            'simulation result ID [summary|trades|reports] [OFFSET]\n'
+            'simulation batch start [--file NAME.json] | simulation batch status\n'
+            'simulation result ID [summary|trades|reports|analysis] [OFFSET] | simulation compare ID ID [ID ...]\n'
             'model list | model info ID | training list | training status ID\n'
             'training queue | training result MODEL_ID [OFFSET] | training start [--file NAME.json]\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
-                   'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'start': {'--file': None}},
+                   'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'compare': None,
+                                  'batch': {'start': {'--file': None}, 'status': None}, 'start': {'--file': None}},
                    'model': {'list': None, 'info': None}, 'training': {'list': None, 'queue': None, 'status': None, 'result': None, 'start': {'--file': None}}}
 
     def __init__(self, console):
         self.console = console
         self._launches = {}
         self._launchLock = threading.Lock()
+        self._batch = None
 
     async def readCommand(self, line, ask):
         """Run exclusively in the existing input loop, never interrupting another prompt."""
         try:
-            start = parseStart(line)
+            batch = re.match(r'^\s*simulation\s+batch\s+start(?:\s+|$)', line)
+            start = parseStart('simulation start ' + line[batch.end():]) if batch else parseStart(line)
+            if batch and start is not None:
+                start = ('batch', start[1])
         except ValueError as error:
             self.console.notify('Research start input error: ' + str(error))
             return True
@@ -35,17 +41,27 @@ class ResearchCommands:
         kind, name = start
         secret = None
         try:
-            from research.core.cli import simulation_input, training_input
-            module = simulation_input if kind == 'simulation' else training_input
-            data = readInput(self.console.pathProject, kind, name) if name is not None else await module.prompt(ask)
+            from research.core.cli import simulation_input, strategy_batch, training_input
+            module = {'simulation': simulation_input, 'training': training_input, 'batch': strategy_batch}[kind]
+            if kind == 'batch':
+                with self._launchLock:
+                    if (self._batch and not self._batch['finished']) or any(item[0] == 'batch' for item in self._launches.values()):
+                        raise ValueError('A simulation batch is already being submitted; use simulation batch status.')
+                name = name if name is not None else (await ask('Batch JSON filename inside scripts/research/simulation/: ')).strip()
+                if not name:
+                    raise ValueError('Choose a batch JSON input file.')
+            data = readInput(self.console.pathProject, 'simulation' if kind == 'batch' else kind, name) if name is not None else await module.prompt(ask)
             if kind == 'training':
                 if isinstance(data, dict) and isinstance(data.get('controlKey'), str):
                     secret = data['controlKey']
                 data = training_input.validate(data, requireControlKey = False)
-                if 'controlKey' not in data:
+                if 'controlKey' not in data and 'outputNeuralNetworkCode' not in data:
                     data['controlKey'] = await ask('Control key (hidden): ', secret = True)
                 secret = data.get('controlKey') if isinstance(data.get('controlKey'), str) else None
             params = module.validate(data)
+            if kind == 'batch':
+                self.console.show({'batchCode': params['batchCode'], 'simulationCodes': [run['simulationCode'] for run in params['runs']],
+                                   'runCount': len(params['runs']), 'scope': 'Existing historical simulation queue; simulator activation is unchanged.'})
             # No configuration dump: the confirmation and all results exclude credentials.
             if (await ask(f'Start {kind}? [y/N]: ')).strip().lower() not in ('y', 'yes'):
                 self.console.notify(kind.title() + ' start canceled; no request was sent.')
@@ -83,6 +99,13 @@ class ResearchCommands:
         if prepared is None:
             raise ValueError('Unknown or already dispatched research input')
         kind, params = prepared
+        if kind == 'batch':
+            if self._batch and not self._batch['finished']:
+                raise ValueError('A simulation batch is already being submitted')
+            self._batch = {'batchCode': params['batchCode'], 'runs': params['runs'], 'next': 0,
+                           'accepted': [], 'waiting': False, 'finished': False, 'stoppedCode': None}
+            self.console.notify('Batch validated; variants will be submitted one at a time to the existing simulation manager.')
+            return
         response = 'ADDREQUEST' if kind == 'simulation' else 'RUNTRAININGREQUEST'
 
         def confirmed(result):
@@ -101,6 +124,10 @@ class ResearchCommands:
                     message += ' Queued while its simulator is disabled; use ' + enable + ' to start automatically.'
                 elif kind == 'simulation' and result.get('active') is True:
                     message += ' Its simulator is enabled; execution starts automatically when available.'
+                if kind == 'training':
+                    outputCode = result.get('outputNeuralNetworkCode')
+                    if isinstance(outputCode, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', outputCode):
+                        message += ' Output model code: ' + outputCode + '.'
                 self.console.notify(message)
             elif isinstance(result, dict) and result.get('responseOn') == response and result.get('result') is False:
                 if kind == 'simulation' and result.get('reason') == 'INVALID_ANALYSIS':
@@ -117,6 +144,15 @@ class ResearchCommands:
                              sensitive = True)
 
     def execute(self, command, args):
+        if command == 'simulation' and args[:1] == ['batch']:
+            if args == ['batch', 'status']:
+                self._showBatch()
+                return True
+            if args[:2] == ['batch', 'start']:
+                raise ValueError('Use batch start from the interactive research console; no request was sent.')
+            raise ValueError(self.help)
+        if command == 'simulation' and args[:1] == ['compare']:
+            return self._compare(args[1:])
         if command in ('simulation', 'training') and args[:1] == ['result']:
             return self._result(command, args)
         if command in ('simulation', 'training') and args[:1] == ['start']:
@@ -203,7 +239,7 @@ class ResearchCommands:
             raise ValueError(self.help)
         if command == 'simulation':
             view = args[2] if len(args) >= 3 else 'summary'
-            if view not in ('summary', 'trades', 'reports'):
+            if view not in ('summary', 'trades', 'reports', 'analysis'):
                 raise ValueError(self.help)
             offset = int(args[3]) if len(args) == 4 else 0
             params = {'simulationCode': args[1], 'dataName': view, 'offset': offset, 'limit': 20}
@@ -219,13 +255,97 @@ class ResearchCommands:
             if not isinstance(result, dict) or result.get('result') is not True:
                 self.console.notify('Result unavailable. Simulation results require a completed, saved .bin; training results use a model ID.')
                 return
-            self.console.show({key: result[key] for key in ('view', 'offset', 'total', 'nextOffset', 'items') if key in result})
+            self.console.show({key: result[key] for key in ('view', 'offset', 'total', 'nextOffset', 'basis', 'items') if key in result})
 
         self.console.request(command.title() + ' result', function, params, show, target = target)
         return True
 
     def process(self, now):
-        pass
+        batch = self._batch
+        if not batch or batch['finished'] or batch['waiting'] or self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+            return
+        if batch['next'] >= len(batch['runs']):
+            batch['finished'] = True
+            self.console.notify('Batch submission completed; simulations may still be queued/running. Use simulation list/status and result.')
+            self._showBatch()
+            return
+        params = batch['runs'][batch['next']]
+        batch['waiting'] = True
+
+        def confirmed(result):
+            batch['waiting'] = False
+            if (isinstance(result, dict) and result.get('responseOn') == 'ADDREQUEST' and result.get('result') is True
+                    and result.get('simulationCode') == params['simulationCode']):
+                batch['accepted'].append(params['simulationCode'])
+                batch['next'] += 1
+                simulator = result.get('simulator')
+                suffix = simulator.removeprefix('SIMULATOR') if isinstance(simulator, str) else ''
+                if result.get('active') is False:
+                    enable = 'simulator enable ' + suffix if re.fullmatch(r'[0-9]{1,6}', suffix) else 'simulator enable all'
+                    state = 'Queued while its simulator is disabled; use ' + enable + ' to start automatically.'
+                elif result.get('active') is True:
+                    state = 'Its simulator is enabled; execution starts automatically when available.'
+                else:
+                    state = 'Use simulator status to inspect activation.'
+                self.console.notify('Batch variant accepted: ' + params['simulationCode'] + '. ' + state)
+            else:
+                batch['finished'] = True
+                batch['stoppedCode'] = params['simulationCode']
+                batch['outcome'] = 'rejected' if isinstance(result, dict) and result.get('result') is False else 'unconfirmed'
+                self.console.notify('Batch submission stopped at ' + params['simulationCode'] + ' (' + batch['outcome'] + '). '
+                                    'Earlier accepted jobs remain queued/running; remaining variants were not sent. '
+                                    'Check simulation list/status for duplicates, invalid analysis settings or an unknown outcome. No retry was sent.')
+                self._showBatch()
+
+        self.console.request('Batch variant start', 'addSimulation', params, confirmed,
+                             target = 'SIMULATIONMANAGER', sensitive = True)
+
+    def _showBatch(self):
+        batch = self._batch
+        if not batch:
+            self.console.notify('No batch has been submitted in this console session.')
+            return
+        self.console.show({'batchCode': batch['batchCode'], 'total': len(batch['runs']), 'acceptedCodes': batch['accepted'],
+                           'submissionFinished': batch['finished'], 'awaitingReply': batch['waiting'],
+                           'stoppedCode': batch['stoppedCode'], 'outcome': batch.get('outcome'),
+                           'remainingUnsent': len(batch['runs']) - batch['next'] - (1 if batch['waiting'] or batch['stoppedCode'] else 0)})
+
+    def _compare(self, codes):
+        if not 2 <= len(codes) <= 20 or len(set(codes)) != len(codes):
+            raise ValueError('Compare 2-20 distinct completed simulation codes')
+        if any(not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', code) for code in codes):
+            raise ValueError('Comparison codes must use 1-100 ASCII letters, digits, underscores or hyphens')
+        # Read sequentially, keeping the console request budget available to status/stop commands.
+        pending, results = list(codes), {}
+
+        def fetch():
+            if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
+                return
+            code = pending.pop(0)
+
+            def show(result):
+                if not isinstance(result, dict) or result.get('result') is not True:
+                    self.console.notify('Comparison unavailable: ' + code + ' has no completed readable saved result. No ranking was produced.')
+                    return
+                results[code] = result
+                if pending:
+                    fetch()
+                    return
+                from research.core.cli.result_analysis import rank
+                try:
+                    items = rank(results)
+                except (ValueError, KeyError, TypeError, OverflowError) as error:
+                    self.console.notify('Comparison unavailable: ' + str(error))
+                    return
+                self.console.show({'ranking': 'Per asset: wallet return descending, then trade-event wallet drawdown ascending; equal scores share rank.',
+                                   'basis': result.get('basis'), 'items': items})
+
+            self.console.request('Simulation comparison', 'getSimulationResultPage',
+                                 {'simulationCode': code, 'dataName': 'analysis', 'offset': 0, 'limit': 20},
+                                 show, target = 'SIMULATIONMANAGER')
+
+        fetch()
+        return True
 
     def cancelInputs(self):
         with self._launchLock:

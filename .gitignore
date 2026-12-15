@@ -38,6 +38,7 @@ __pycache__/
 !scripts/live/analysis/example.json
 !scripts/live/analysis/sma20.json
 !scripts/research/simulation/example.json
+!/scripts/research/simulation/example_batch.json
 !scripts/research/training/example.json
 
 !/setup/setup-live-core.bat
@@ -108,6 +109,7 @@ sys/data/common/market-analysis/*.py
 !sys/data/common/trading_strategies
 sys/data/common/trading_strategies/**/*.py
 !sys/data/common/trading_strategies/tef/strategy.py
+!sys/data/common/trading_strategies/example_momentum/strategy.py
 !sys/data/common/trading_strategies/tef/functions/.gitkeep
 !sys/data/common/trading_strategies/tef/functions/teff_MMACDDEFAULT.py
 !sys/data/common/trading_strategies/tef/functions/teff_SPDDEFAULT.py

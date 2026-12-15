@@ -36,10 +36,18 @@ def numericTree(value, depth = 0):
 
 
 def resultPage(result, dataName, offset, limit):
-    if dataName not in ('summary', 'trades', 'reports'):
+    if dataName not in ('summary', 'trades', 'reports', 'analysis'):
         raise ValueError('Unknown result view')
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 20:
         raise ValueError('Invalid result page')
+    if dataName == 'analysis':
+        from research.core.cli.result_analysis import analyze, comparisonKey
+        rows = analyze(result)
+        return {'result': True, 'view': 'analysis', 'offset': offset, 'total': len(rows),
+                'nextOffset': offset + limit if offset + limit < len(rows) else None,
+                'comparisonKey': comparisonKey(result), 'items': rows[offset:offset + limit],
+                'basis': 'Wallet return excludes unrealized PnL; drawdowns use trade-event wallet and periodic-close margin samples. '
+                         'No full equity MDD is available. Fill statistics are not round-trip win rates.'}
     name = {'summary': 'simulationSummary', 'trades': 'tradeLogs', 'reports': 'periodicReports'}[dataName]
     data = result[name]
     if isinstance(data, dict):
