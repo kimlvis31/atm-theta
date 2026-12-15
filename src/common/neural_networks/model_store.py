@@ -80,6 +80,8 @@ def saveInferenceModel(path_project, neuralNetworkCode, metadata, model):
             raise ValueError('Model inputs conflict with metadata')
         if not callable(getattr(model, 'getAnalysisScope', None)) or model.getAnalysisScope() != metadata['analysisScope']:
             raise ValueError('Model analysisScope conflicts with metadata')
+        if not callable(getattr(model, 'getMinInterval', None)) or model.getMinInterval() != metadata.get('minInterval', 0 if metadata['analysisScope'] == 'combined' else None):
+            raise ValueError('Model minInterval conflicts with metadata')
     elif callable(getattr(model, 'getInputs', None)) and isinstance(model.getInputs(), list):
         raise ValueError('A version 2 model cannot be saved with version 1 metadata')
     # On case-insensitive filesystems, a differently cased code can name an

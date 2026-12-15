@@ -1,7 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.market_analysis import analyzers
-from common.market_analysis.analysis_order import validateAnalysisModel
+from common.market_analysis.analysis_order import validateAnalysisModel, CombinedAnalysis, getHistoryTimestamp
 from common.market_data import aggregators
 import auxiliaries
 from common.neural_networks.model_registry import getInferenceModel
@@ -189,7 +189,13 @@ class CurrencyAnalysis:
         self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
     def __initializeAnalysisControl(self, currencyAnalysisConfiguration):
-        cac_all = currencyAnalysisConfiguration
+        combined = deepcopy(currencyAnalysisConfiguration.get('combined', {}))
+        cac_all = {iID: deepcopy(config) for iID, config in currencyAnalysisConfiguration.items() if iID != 'combined'}
+        self.__combinedEngine = None
+        self.__combinedLinearized = {}
+        self.__engineClock = None
+        self.__causalAnalysis = bool(combined)
+        self.__causalProcessed = {target: None for target in ('kline', 'depth', 'aggTrade', 'metric')}
         
         #[1]: Analysis Parameters
         func_ccapfcac = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
@@ -203,7 +209,7 @@ class CurrencyAnalysis:
                 invalidFound = True
                 invalidLines_str = func_filrts(invalidLines = invalidLines)
                 print(termcolor.colored((f"[ANALYSIS {self.__currencyAnalysisCode}] Invalid Lines Detected In Interval '{iID}' While Attempting To Add Currency Analysis."+invalidLines_str), 'light_red'))
-            elif aParams_iID:
+            elif aParams_iID or combined:
                 aParams_all[iID] = aParams_iID
             else:
                 iIDs_empty.add(iID)
@@ -240,19 +246,11 @@ class CurrencyAnalysis:
                 dTSs_iID[aCode] = deque()
 
         #[4]: Neural Network Codes
-        nns      = dict()
-        for cac_iID in cac_all.values():
-            if not cac_iID['NNA_Master']:
-                continue
-            lIdx   = 0
-            laCode = f'NNA_{lIdx}_LineActive'
-            while laCode in cac_iID:
-                if cac_iID[laCode]:
-                    nnCode = cac_iID[f'NNA_{lIdx}_NeuralNetworkCode']
-                    nns[nnCode] = None
-                lIdx += 1
-                laCode = f'NNA_{lIdx}_LineActive'
-                
+        nns = {params['nnCode']: None for values in aParams_all.values()
+               for code, params in values.items() if code.startswith('NNA')}
+        for params in combined.values():
+            if params.get('analysisType') == 'NNA':
+                nns[params['nnCode']] = None
         self.__neuralNetworks = nns
 
         #[5]: Required Minimum Data Length Determination
@@ -272,6 +270,20 @@ class CurrencyAnalysis:
         #[6]: Load persisted inference models without another process.
         if nns and self.__status != STATUS_ERROR:
             self.__loadNeuralNetworks()
+        if self.__status != STATUS_ERROR and self.__causalAnalysis:
+            try:
+                self.__combinedEngine = CombinedAnalysis(combined, aParams_all, nns, analyzers.COMBINED_ANALYSES)
+                requirements = self.__combinedEngine.retention
+                for iID, memory in mc.items():
+                    required = max(memory['maxMarketDataReferenceLength'], requirements['base'].get(iID, 0))
+                    for code, length in requirements['analysis'].get(iID, {}).items():
+                        module = analyzers.ANALYSES.get(code.split('_')[0])
+                        warmup = module['FN_GET_MMDRL'](cac_iID = cac_all[iID]) if module else memory['maxMarketDataReferenceLength']
+                        required = max(required, warmup+length-1)
+                    memory['maxMarketDataReferenceLength'] = required
+            except Exception as error:
+                print(termcolor.colored(f'[ANALYZER] Unable to prepare combined analysis: {error}', 'light_red'))
+                self.__updateStatus(status = STATUS_ERROR)
 
     def isPreparationValid(self):
         return not self.__disposed and self.__status != STATUS_ERROR
@@ -319,6 +331,8 @@ class CurrencyAnalysis:
             state['lastStream'] = None
         self.__neuralNetworks.clear()
         self.__analysisKwargs = None
+        self.__combinedEngine = None
+        self.__combinedLinearized = {}
 
     def getCurrencySymbol(self):
         return self.__currencySymbol
@@ -344,12 +358,16 @@ class CurrencyAnalysis:
         #[1]: Use the same saved topology and connections as Research.
         nns = self.__neuralNetworks
         mc  = self.__memCtrl
+        versionTwoCodes = set()
         try:
             for neuralNetworkCode in nns:
                 modelData = loadInferenceData(self.path_project, neuralNetworkCode)
                 if modelData is None:
                     raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
                 validateAnalysisModel(modelData)
+                if modelData['formatVersion'] == 2:
+                    self.__causalAnalysis = True
+                    versionTwoCodes.add(neuralNetworkCode)
                 nn = getInferenceModel(self.path_project, neuralNetworkCode, modelData)
                 nns[neuralNetworkCode] = nn
         except Exception as error:
@@ -369,6 +387,8 @@ class CurrencyAnalysis:
 
         #[7]: Update Maximum Market Data Reference Length
         for nnCode, iIDs in iIDs_applied.items():
+            if nnCode in versionTwoCodes:
+                continue
             nn_refLen = nns[nnCode].getNKlines()
             for iID in iIDs:
                 mc_iID = mc[iID]
@@ -425,6 +445,12 @@ class CurrencyAnalysis:
         #---[3-1]: Analyzing
         if status == STATUS_ANALYZING:
             _, aGenTime_ns = self.__analyzeData()
+            engine = getattr(self, '_CurrencyAnalysis__combinedEngine', None)
+            if engine is not None and not self.__analysisQueue and engine.isDue(time.time()):
+                now = max(self.__engineClock or 0, time.time())
+                self.__combinedLinearized = engine.flush(now)
+                self.__engineClock = now
+                self.__dispatchCombinedUpdate()
 
         #---[3-2]: Queued - This Means Waiting For Other Currency Analysis To Complete Their Preparations, So This Can Start Fetching Market Data
         elif status == STATUS_QUEUED:
@@ -527,13 +553,22 @@ class CurrencyAnalysis:
                 mc  = self.__memCtrl
                 fsoTS_min      = min(sControl[t]['firstStreamOpenTS'] for t in ('kline', 'depth', 'aggTrade', 'metric'))
                 fetchBegTS_min = None
+                historyTimestamp = getHistoryTimestamp if self.__combinedEngine is not None else func_gnitt
                 for iID, mc_iID in mc.items():
                     mca   = mc_iID['minCompleteAnalysis']
                     mmdrl = mc_iID['maxMarketDataReferenceLength']
                     fsoTS_min_agg = func_gnitt(intervalID = iID, timestamp = fsoTS_min,     nTicks = 0)
-                    fetchBegTS    = func_gnitt(intervalID = iID, timestamp = fsoTS_min_agg, nTicks = -(mca+mmdrl-1))
+                    fetchBegTS    = historyTimestamp(intervalID = iID, timestamp = fsoTS_min_agg, nTicks = -(mca+mmdrl-1))
                     if fetchBegTS_min is None or fetchBegTS < fetchBegTS_min: 
                         fetchBegTS_min = fetchBegTS
+                engine = self.__combinedEngine
+                if engine is not None:
+                    rawLength = engine.retention['raw']
+                    if rawLength:
+                        rawBegin = func_gnitt(intervalID = KLINTERVAL, timestamp = fsoTS_min, nTicks = -(rawLength-1))
+                        fetchBegTS_min = rawBegin if fetchBegTS_min is None else min(fetchBegTS_min, rawBegin)
+                if fetchBegTS_min is None:
+                    fetchBegTS_min = fsoTS_min
                 for t in ('kline', 'depth', 'aggTrade', 'metric'):
                     fsoTS = sControl[t]['firstStreamOpenTS']
                     acs[t].append((fetchBegTS_min, fsoTS-1))
@@ -682,7 +717,8 @@ class CurrencyAnalysis:
         count       = 0
         aggTSs      = []
         while rawOpenTS in dRaw_target:
-            for iID in dAgg:
+            dl_raw = dRaw_target[rawOpenTS]
+            for iID in (() if getattr(self, '_CurrencyAnalysis__causalAnalysis', False) else dAgg):
                 #[3-1]: Instances
                 dAgg_iID_target = dAgg[iID][target]
                 dTSs_iID_target = dTSs[iID][target]
@@ -706,6 +742,9 @@ class CurrencyAnalysis:
 
                 #[3-3]: Count Update
                 count += 1
+
+            if getattr(self, '_CurrencyAnalysis__causalAnalysis', False):
+                count += max(1, len(dAgg))
 
             #[3-5]: Tracker Update
             aggTSs.append(rawOpenTS)
@@ -741,6 +780,37 @@ class CurrencyAnalysis:
         #[5]: Return Aggregation Completion
         return aggComplete
 
+    def __replayRaw(self, timestamp):
+        func_gnitt = auxiliaries.getNextIntervalTickTimestamp
+        for target in ('kline', 'depth', 'aggTrade', 'metric'):
+            previous = self.__causalProcessed[target]
+            if previous is not None and previous[0] == timestamp and previous[1]:
+                continue
+            row = self.__data_raw[target][timestamp]
+            for iID, data in self.__data_agg.items():
+                aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
+                timestamps = self.__data_timestamps[iID][target]
+                if aggTS not in data[target]:
+                    timestamps.append(aggTS)
+                self.__aggregators[target](dataRaw = self.__data_raw[target], dataAgg = data[target],
+                                           lastClosedAggs = self.__lastClosedAggregations[iID][target],
+                                           rawOpenTS = timestamp, aggOpenTS = aggTS, aggIntervalID = iID,
+                                           precisions = self.__currencyInfo['precisions'])
+                closed = self.__lastClosedAggregations_timestamps[iID][target]
+                if aggTS in self.__lastClosedAggregations[iID][target] and (not closed or closed[-1] != aggTS):
+                    closed.append(aggTS)
+            self.__causalProcessed[target] = (timestamp, row[COMMONDATAINDEXES['closed'][target]])
+
+    def __dispatchCombinedUpdate(self):
+        # A timer update refreshes subscribers only; it must not repeat account analysis events.
+        for (receiver, requestID) in self.__subscribers:
+            data = {iID: {target: {} for target in self.__data_agg[iID]} for iID in self.__data_agg}
+            data['combined'] = dict(self.__combinedLinearized)
+            self.ipcA.sendFAR(targetProcess = self.__subscriberTargets.get((receiver, requestID), 'GUI'),
+                              functionID = receiver,
+                              functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode,
+                                                'subRequestID': requestID, 'data_agg': data}, farrHandler = None)
+
     def __analyzeData(self):
         #[1]: Instances
         dRaw       = self.__data_raw
@@ -756,6 +826,9 @@ class CurrencyAnalysis:
         caCode     = self.__currencyAnalysisCode
         subs       = self.__subscribers
         mc         = self.__memCtrl
+        engine = getattr(self, '_CurrencyAnalysis__combinedEngine', None)
+        requirements = engine.retention if engine is not None else None
+        historyTimestamp = getHistoryTimestamp if engine is not None else auxiliaries.getNextIntervalTickTimestamp
         func_aGen      = analyzers.analysisGenerator
         func_gnitt     = auxiliaries.getNextIntervalTickTimestamp
         func_lAnalysis = analyzers.linearizeAnalysis
@@ -768,6 +841,8 @@ class CurrencyAnalysis:
         while aQueue:
             #[2-1]: Queue
             aTargetTS = aQueue.popleft()
+            if engine is not None:
+                self.__replayRaw(aTargetTS)
 
             #[2-2]: Analysis Generation
             bdRawTS_remove_min = None
@@ -822,7 +897,19 @@ class CurrencyAnalysis:
                 retention[iID][0][aCode] = max(mc[iID]['analysisDisplayLength'], nAR_keep)+1
                 retention[iID][1] = max(retention[iID][1], nBD_keep+1)
 
+            if engine is not None:
+                wallTime = time.time()
+                now = max(self.__engineClock or 0, min(wallTime, aTargetTS+60))
+                if aTargetTS+60 < wallTime:
+                    engine.advanceBefore(now)
+                self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg)
+                self.__engineClock = now
+
             for iID, (nAR_keeps, nBD_keep_max) in retention.items():
+                if requirements is not None:
+                    nBD_keep_max = max(nBD_keep_max, requirements['base'].get(iID, 0)+1)
+                    for code, length in requirements['analysis'].get(iID, {}).items():
+                        nAR_keeps[code] = max(nAR_keeps[code], length+1)
                 aggTS = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = 0)
                 dAgg_iID = dAgg[iID]
                 dTSs_iID = dTSs[iID]
@@ -831,7 +918,7 @@ class CurrencyAnalysis:
                 #[2-2-3]: Memory Optimization (Analysis & Aggregated Base Data)
                 #---[2-2-3-1]: Analysis
                 for aCode, nAr_keep in nAR_keeps.items():
-                    arTS_remove_min = func_gnitt(intervalID = iID, timestamp = aggTS, nTicks = -(nAr_keep-1))-1
+                    arTS_remove_min = historyTimestamp(intervalID = iID, timestamp = aggTS, nTicks = -(nAr_keep-1))-1
                     dAgg_iID_aCode  = dAgg_iID[aCode]
                     dTSs_iID_aCode  = dTSs_iID[aCode]
                     ts_remove       = dTSs_iID_aCode[0]
@@ -840,7 +927,7 @@ class CurrencyAnalysis:
                         del dAgg_iID_aCode[ts_remove]
                         ts_remove = dTSs_iID_aCode[0]
                 #---[2-2-3-2]: Base Data
-                bdTS_remove_min = func_gnitt(intervalID = iID, timestamp = aggTS, nTicks = -(nBD_keep_max-1))-1
+                bdTS_remove_min = historyTimestamp(intervalID = iID, timestamp = aggTS, nTicks = -(nBD_keep_max-1))-1
                 for target in ('kline', 'depth', 'aggTrade', 'metric'):
                     dAgg_iID_target = dAgg_iID[target]
                     dTSs_iID_target = dTSs_iID[target]
@@ -862,6 +949,11 @@ class CurrencyAnalysis:
                             break
                 if bdRawTS_remove_min is None or bdTS_remove_min < bdRawTS_remove_min: bdRawTS_remove_min = bdTS_remove_min
                 
+            if requirements is not None and requirements['raw']:
+                rawThreshold = func_gnitt(intervalID = KLINTERVAL, timestamp = aTargetTS, nTicks = -requirements['raw'])-1
+                bdRawTS_remove_min = rawThreshold if bdRawTS_remove_min is None else min(bdRawTS_remove_min, rawThreshold)
+            if bdRawTS_remove_min is None:
+                bdRawTS_remove_min = aTargetTS-1
             #[2-3]: Memory Optimization (Raw Base Data)
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 dRaw_target     = dRaw[target]
@@ -877,6 +969,8 @@ class CurrencyAnalysis:
                                          dataAggregated = dAgg, 
                                          analysisPairs  = atp_sorted, 
                                          timestamp      = aTargetTS)
+            if engine is not None:
+                aLinearized.update(self.__combinedLinearized)
             if aLinearized['CLOSED_0']:
                 func_sendFAR(targetProcess  = 'TRADEMANAGER', 
                              functionID     = 'onAnalysisGeneration', 
@@ -909,7 +1003,7 @@ class CurrencyAnalysis:
                     dTSs_iID      = dTSs[iID]
                     dAgg_copy_iID = dAgg_copy[iID]
                     mc_iID_adl    = mc[iID]['analysisDisplayLength']
-                    adlTS         = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = -(mc_iID_adl-1))
+                    adlTS         = historyTimestamp(intervalID = iID, timestamp = aTargetTS, nTicks = -(mc_iID_adl-1))
                     for target in ('kline', 'depth', 'aggTrade', 'metric') + tuple(aParams[iID]):
                         dAgg_iID_target      = dAgg_iID[target]
                         dTSs_iID_target      = dTSs_iID[target]
@@ -931,6 +1025,8 @@ class CurrencyAnalysis:
                                 dTS = func_gnitt(intervalID = iID, timestamp = dTS, nTicks = 1)
                 subs[(dRecv, subRequestID)] = aTargetTS
 
+                if engine is not None:
+                    dAgg_copy['combined'] = dict(self.__combinedLinearized)
                 #[3-3]: Data Dispatch
                 func_sendFAR(targetProcess  = self.__subscriberTargets.get((dRecv, subRequestID), 'GUI'),
                              functionID     = dRecv, 

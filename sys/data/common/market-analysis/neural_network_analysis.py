@@ -163,6 +163,13 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
     #[3]: NNA
     nn  = neuralNetworks.get(nnCode, None)
     nna = None
+    if nn is not None and getattr(nn, 'getInputs', lambda: None)() is not None:
+        from common.neural_networks.features import evaluateNNA
+        rawTimestamp = _.get('rawTimestamp')
+        if rawTimestamp is not None:
+            nna = evaluateNNA(nn, rawTimestamp, _.get('dataRaw', {}), _.get('dataAggregated', {}), {}, alpha, beta)
+        nnas[timestamp] = {'NNA': nna, 'analysisCount': analysisCount}
+        return (nn.getNKlines(), nn.getNKlines())
     if nn is not None:
         nSamples = nn.getNKlines()
         if analysisCount < nSamples-1:

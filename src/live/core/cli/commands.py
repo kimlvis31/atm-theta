@@ -41,7 +41,10 @@ class LiveCommands:
                     raise ValueError('Use config add analysis CODE --file NAME.json.')
                 code = identifier(words[3])
                 configuration = readInput(self.console.pathProject, words[5], configuration = True)
-                self.console.show({'code': code, 'intervalIDs': sorted(configuration)})
+                preview = {'code': code, 'intervalIDs': sorted(key for key in configuration if type(key) is int)}
+                if 'combined' in configuration:
+                    preview['combinedAnalyses'] = sorted(configuration['combined'])
+                self.console.show(preview)
                 requests = [('addCurrencyAnalysisConfiguration', {
                     'currencyAnalysisConfigurationCode': code, 'currencyAnalysisConfiguration': configuration})]
                 label = 'Register analysis configuration ' + code

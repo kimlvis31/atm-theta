@@ -462,12 +462,35 @@ class ResearchCoreSplitTests(unittest.TestCase):
         printError.assert_called_once()
 
     def testAllIntervalsFinishOrdinaryAnalysisBeforeNNAAndRetention(self):
+        import math
+        import torch
+        from common.market_analysis.analysis_order import CombinedAnalysis
+        from common.neural_networks.inference import createModel, createInferenceModel
         from common import constants
         with mock.patch.dict('sys.modules', {'constants': constants}):
             from common import auxiliaries
         targets = ('kline', 'depth', 'aggTrade', 'metric')
         now = 1080
         calls = []
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        def model(scope, inputs, length):
+            metadata = {'formatVersion': 2, 'analysisScope': scope, 'neuralNetworkType': 'MLP',
+                        'nKlines': length, 'hiddenSize': 2, 'device': 'cpu', 'inputs': inputs}
+            created = createModel(metadata)
+            with torch.no_grad():
+                for parameter in created.parameters():
+                    parameter.zero_()
+                created.output.bias.fill_(math.log(3.0))
+            return createInferenceModel(dict(metadata, stateDict = created.state_dict()))
+        models = {str(iID): model('interval', [{'source': 'analysis', 'target': 'SMA_0', 'field': 'value',
+                                               'intervalID': iID, 'normalization': 'none'}], 3) for iID in (0, 1)}
+        models['combined'] = model('combined', [{'source': 'combined', 'target': 'TREND_0', 'field': 'value',
+                                                 'normalization': 'none'}], 1)
+        combinedForward = models['combined'].forward
+        def forward(inputData):
+            calls.append(('combinedNNA', None))
+            return combinedForward(inputData)
+        models['combined'].forward = forward
         raw = {target: {ts: [ts] for ts in range(0, now+1, 60)} for target in targets}
         aggregated = {}
         timestamps = {'raw': {target: deque(raw[target]) for target in targets}}
@@ -481,11 +504,11 @@ class ResearchCoreSplitTests(unittest.TestCase):
             timestamps[intervalID] = {target: deque(aggregated[intervalID][target]) for target in targets}
             closed[intervalID] = {target: {} for target in targets}
             closedTS[intervalID] = {target: deque() for target in targets}
-            params[intervalID] = {'SMA_0': {}, 'NNA_0': {}}
+            params[intervalID] = {'SMA_0': {}, 'NNA_0': {'nnCode': str(intervalID), 'alpha': 0.5, 'beta': 2}}
             order[intervalID] = [('SMA', 'SMA_0'), ('NNA', 'NNA_0')]
             kwargs[intervalID] = {'intervalID': intervalID}
             for code in params[intervalID]:
-                aggregated[intervalID][code] = {ts: {'value': 1} for ts in range(0, now, step)}
+                aggregated[intervalID][code] = {ts: ({'NNA': 0, 'analysisCount': 1} if code == 'NNA_0' else {'value': 1}) for ts in range(0, now, step)}
                 timestamps[intervalID][code] = deque(aggregated[intervalID][code])
         def generate(analysisType, timestamp, analysisResults, intervalID, **extra):
             calls.append((analysisType, intervalID))
@@ -496,14 +519,27 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 for targetInterval in (0, 1):
                     self.assertEqual(aggregated[targetInterval]['SMA_0'][now], {'value': 99})
                     self.assertIn(900, aggregated[targetInterval]['SMA_0'])
-            else:
-                self.assertEqual(extra, {})
+                return nna.generate(intervalID = intervalID, timestamp = timestamp,
+                                    klines = aggregated[intervalID]['kline'], neuralNetworks = models,
+                                    analysisResults = analysisResults, **extra)
+            self.assertEqual(extra, {})
             analysisResults[timestamp] = {'value': 99}
-            return (3, 3) if analysisType == 'SMA' else (1, 1)
+            return (1, 1)
+        def combined(timestamp, dataRaw, dataAggregated, dataCombined):
+            calls.append(('combined', None))
+            self.assertAlmostEqual(dataAggregated[0]['NNA_0'][now]['NNA'], 0.5, places = 5)
+            return {'value': sum(dataAggregated[iID]['SMA_0'][now]['value'] for iID in (0, 1))}
+        configuration = {'TREND_0': {'analysisType': 'TREND', 'minInterval': 0,
+                          'dependencies': [{'source': 'analysis', 'target': 'SMA_0', 'intervalID': iID,
+                                            'referenceLength': 3} for iID in (0, 1)] +
+                                          [{'source': 'analysis', 'target': 'NNA_0', 'intervalID': 0, 'referenceLength': 1}]},
+                         'NNA_0': {'analysisType': 'NNA', 'nnCode': 'combined', 'alpha': 0.5, 'beta': 2}}
+        engine = CombinedAnalysis(configuration, params, models, {'TREND': {'FN_GENERATE': combined}})
         dependencies = types.SimpleNamespace(analysisGenerator = generate,
                                        linearizeAnalysis = lambda **values: {'CLOSED_0': False})
         Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
-                                   analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0)
+                                   analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0,
+                                   getHistoryTimestamp = importlib.import_module('common.market_analysis.analysis_order').getHistoryTimestamp)
         instance = Simulation.__new__(Simulation)
         fields = {'analysisExport': False, 'positions_def': {'BTCUSDT': {'precisions': {}, 'currencyAnalysisConfigurationCode': 'CONFIG'}},
                   'positions': {'BTCUSDT': {'GR': (0, now)}},
@@ -511,33 +547,123 @@ class ResearchCoreSplitTests(unittest.TestCase):
                   'analysisKwargs': {'BTCUSDT': kwargs}, 'data_raw': {'BTCUSDT': raw},
                   'data_agg': {'BTCUSDT': aggregated}, 'data_timestamps': {'BTCUSDT': timestamps},
                   'lastClosedAggregations': {'BTCUSDT': closed}, 'lastClosedAggregations_timestamps': {'BTCUSDT': closedTS},
-                  'aggregators': {target: lambda **values: None for target in targets}}
+                  'aggregators': {target: lambda **values: None for target in targets},
+                  'combinedEngines': {'BTCUSDT': engine}, 'combinedLinearized': {}}
         for name, value in fields.items():
             setattr(instance, '_Simulation__'+name, value)
         instance._Simulation__generateAnalysis(now)
-        self.assertEqual(calls, [('SMA', 0), ('SMA', 1), ('NNA', 0), ('NNA', 1)])
+        self.assertEqual(calls, [('SMA', 0), ('SMA', 1), ('NNA', 0), ('NNA', 1), ('combined', None), ('combinedNNA', None)])
+        self.assertEqual(instance._Simulation__combinedLinearized['BTCUSDT']['combined_TREND_0_value'], 198)
+        self.assertAlmostEqual(instance._Simulation__combinedLinearized['BTCUSDT']['combined_NNA_0_NNA'], 0.5, places = 5)
         for intervalID in (0, 1):
             self.assertIn(900, aggregated[intervalID]['SMA_0'])
             self.assertNotIn(0, aggregated[intervalID]['SMA_0'])
             self.assertIn(900, aggregated[intervalID]['kline'])
         self.assertIn(900, raw['kline'])
 
+    def testLateCombinedResultExtendsExportWithoutChangingExistingColumns(self):
+        from common import auxiliaries
+        from common.market_analysis.analysis_order import CombinedAnalysis, getHistoryTimestamp
+        def delayed(timestamp, **values):
+            return {} if timestamp == 0 else {'late': 7}
+        engine = CombinedAnalysis({'TREND_0': {'analysisType': 'TREND', 'minInterval': 0,
+                                   'dependencies': [{'source': 'raw', 'target': 'kline', 'referenceLength': 1}]}},
+                                  {}, {}, {'TREND': {'FN_GENERATE': delayed}})
+        dependencies = types.SimpleNamespace(linearizeAnalysis = lambda **values: {'BASE': 9}, analysisGenerator = mock.Mock())
+        Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
+                                   analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0,
+                                   getHistoryTimestamp = getHistoryTimestamp)
+        instance = Simulation.__new__(Simulation)
+        export = {'indexIdentifier': None, 'linearizedAnalysisKeys': None, 'data': []}
+        raw = {target: {0: [0], 60: [60]} for target in ('kline', 'depth', 'aggTrade', 'metric')}
+        fields = {'analysisExport': True, 'positions_def': {'BTCUSDT': {'precisions': {}, 'currencyAnalysisConfigurationCode': 'CONFIG'}},
+                  'positions': {'BTCUSDT': {'GR': (0, 60), 'AE': export}},
+                  'analyzers': {'CONFIG': {'analysisParams': {}, 'analysisToProcess_sorted': {}}},
+                  'analysisKwargs': {'BTCUSDT': {}}, 'data_raw': {'BTCUSDT': raw}, 'data_agg': {'BTCUSDT': {}},
+                  'data_timestamps': {'BTCUSDT': {'raw': {target: deque(rows) for target, rows in raw.items()}}},
+                  'lastClosedAggregations': {'BTCUSDT': {}}, 'lastClosedAggregations_timestamps': {'BTCUSDT': {}},
+                  'aggregators': {}, 'combinedEngines': {'BTCUSDT': engine}, 'combinedLinearized': {}}
+        for name, value in fields.items():
+            setattr(instance, '_Simulation__'+name, value)
+        instance._Simulation__generateAnalysis(0)
+        self.assertEqual(export['linearizedAnalysisKeys'], ['BASE'])
+        actual = instance._Simulation__generateAnalysis(60)
+        self.assertEqual(actual['BTCUSDT'], {'BASE': 9, 'combined_TREND_0_late': 7})
+        self.assertEqual(export['linearizedAnalysisKeys'], ['BASE', 'combined_TREND_0_late'])
+        self.assertEqual(export['data'], [(9, None), (9, 7)])
+        self.assertEqual(export['indexIdentifier'], {'BASE': 0, 'combined_TREND_0_late': 1})
+        dependencies.analysisGenerator.assert_not_called()
+
+    def testActualStartConnectsSparseVersionTwoAndIndependentCombinedEngines(self):
+        from copy import deepcopy
+        from common import auxiliaries
+        from common.market_analysis.analysis_order import CombinedAnalysis, validateAnalysisModel
+        from common.neural_networks.inference import createModel, createInferenceModel
+        metadata = {'formatVersion': 2, 'analysisScope': 'interval', 'neuralNetworkType': 'MLP',
+                    'nKlines': 3, 'hiddenSize': 2, 'device': 'cpu',
+                    'inputs': [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]}
+        metadata['stateDict'] = createModel(metadata).state_dict()
+        model = createInferenceModel(metadata)
+        config = {0: {'NNA_Master': True, 'NNA_1_LineActive': True, 'NNA_1_NeuralNetworkCode': 'MODEL'},
+                  1: {'NNA_Master': False},
+                  'combined': {'TREND_0': {'analysisType': 'TREND', 'minInterval': 5,
+                               'dependencies': [{'source': 'aggregated', 'target': 'kline', 'intervalID': 1, 'referenceLength': 2}]}}}
+        original = deepcopy(config)
+        def parameters(currencyAnalysisConfiguration):
+            settings = currencyAnalysisConfiguration
+            return ({'NNA_1': {'nnCode': 'MODEL', 'alpha': 0.5, 'beta': 2}} if settings['NNA_Master'] else {}, [])
+        dependencies = types.SimpleNamespace(constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = parameters,
+                       ANALYSIS_GENERATIONORDER = ('NNA',), COMBINED_ANALYSES = {'TREND': {'FN_GENERATE': lambda **values: {'value': 1}}})
+        loader = mock.Mock(return_value = metadata)
+        Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
+                                   analyzers = dependencies, auxiliaries = auxiliaries, deque = deque, KLINTERVAL = 0,
+                                   _FETCHCHUNKSIZE = 1440, loadInferenceData = loader,
+                                   getInferenceModel = lambda *values: model, validateAnalysisModel = validateAnalysisModel,
+                                   CombinedAnalysis = CombinedAnalysis,
+                                   trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
+                                   termcolor = types.SimpleNamespace(colored = lambda text, color: text))
+        instance = Simulation.__new__(Simulation)
+        instance.path_project = 'unused-project'
+        instance.simulatorIndex = 0
+        instance.ipcA = FakeIPC()
+        definitions = {symbol: {'currencyAnalysisConfigurationCode': 'CONFIG', 'precisions': {},
+                               'dataRanges': {'kline': [(0, 179)], 'depth': [], 'aggTrade': [], 'metric': []}}
+                       for symbol in ('BTCUSDT', 'ETHUSDT')}
+        fields = {'currencyAnalysisConfigurations': {'CONFIG': config}, 'positions_def': definitions,
+                  'assets_def': {'USDT': {'initialWalletBalance': 1000}}, 'simulationRange': (0, 179),
+                  'simulationCode': 'RUN', 'data_nextFetchPoint': None, 'status': 'QUEUED', 'completion': None}
+        for name in ('data_raw', 'data_agg', 'data_timestamps', 'lastClosedAggregations',
+                      'lastClosedAggregations_timestamps', 'neuralNetworks', 'data_fetchRIDs', 'data_fetchGroups'):
+            fields[name] = {}
+        for name, value in fields.items():
+            setattr(instance, '_Simulation__'+name, value)
+        instance.start()
+        self.assertEqual(instance.getStatus(), 'PROCESSING')
+        loader.assert_called_once_with('unused-project', 'MODEL')
+        self.assertEqual(config, original)
+        self.assertEqual(instance._Simulation__currencyAnalysisConfigurations['CONFIG'], original)
+        self.assertIn('NNA_1', instance._Simulation__analyzers['CONFIG']['analysisParams'][0])
+        engines = instance._Simulation__combinedEngines
+        self.assertEqual(set(engines), {'BTCUSDT', 'ETHUSDT'})
+        self.assertIsNot(engines['BTCUSDT'], engines['ETHUSDT'])
+        self.assertEqual(engines['BTCUSDT'].retention, {'raw': 3, 'base': {1: 2}, 'analysis': {}})
+        requests = [call for call in instance.ipcA.calls if call['functionID'] == 'fetchMarketData']
+        self.assertEqual([request['functionParams']['fetchRange'] for request in requests], [(0, 179), (0, 179)])
+
     def testSimulationStartReachesMarketFetchWithAndWithoutStoredModel(self):
-        for useModel in (False, True, 'missing', 'invalid', 'interval', 'combined'):
+        for useModel in (False, True, 'missing', 'invalid'):
             with self.subTest(useModel = useModel):
                 network = mock.Mock()
                 networkFactory = mock.Mock(return_value = network)
                 storedModel = {'neuralNetworkCode': 'MODEL', 'formatVersion': 1, 'revision': 'research-v1',
                                'neuralNetworkType': 'RNN', 'nKlines': 2, 'hiddenSize': 1,
                                'device': 'auto', 'stateDict': {}}
-                if useModel in ('interval', 'combined'):
-                    storedModel.update(formatVersion = 2, analysisScope = useModel)
                 loadModel = mock.Mock(return_value = None if useModel == 'missing' else storedModel)
                 if useModel == 'invalid':
                     networkFactory.side_effect = ValueError('invalid model')
                 analyzerDependencies = types.SimpleNamespace(
-                    constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda **kwargs: ({'BASE_0': {}}, []),
-                    ANALYSIS_GENERATIONORDER = ('BASE',))
+                    constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda currencyAnalysisConfiguration: ({'BASE_0': {}, **({'NNA_1': {'nnCode': 'MODEL'}} if currencyAnalysisConfiguration['NNA_Master'] else {})}, []),
+                    ANALYSIS_GENERATIONORDER = ('BASE', 'NNA'))
                 auxiliaryDependencies = types.SimpleNamespace(
                     formatInvalidLinesReportToString = mock.Mock(),
                     getNextIntervalTickTimestamp = lambda intervalID, timestamp, nTicks: timestamp + nTicks * 60)
@@ -569,7 +695,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                     setattr(simulation, '_Simulation__' + name, value)
                 simulation._Simulation__raiseSimulationError = mock.Mock()
                 simulation.start()
-                if useModel in ('missing', 'invalid', 'interval', 'combined'):
+                if useModel in ('missing', 'invalid'):
                     simulation._Simulation__raiseSimulationError.assert_called_once_with(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                     self.assertFalse(any(call['functionID'] == 'fetchMarketData' for call in simulation.ipcA.calls))
                     continue

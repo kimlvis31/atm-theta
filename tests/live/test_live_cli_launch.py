@@ -10,6 +10,23 @@ from live.core.cli.launch import validate, identifier
 
 
 class LiveCLILaunchTests(unittest.TestCase):
+    def testCombinedConfigurationRoundtripWithInactiveInterval(self):
+        import json
+        from pathlib import Path
+        from live.core.cli.launch import validateConfiguration, MASTERS
+        project = Path(__file__).resolve().parents[2]
+        settings = json.loads((project / 'scripts/live/analysis/sma20.json').read_text(encoding = 'utf-8'))['0']
+        settings.update({master + '_Master': False for master in MASTERS})
+        combined = {'TREND_0': {'analysisType': 'TREND', 'minInterval': 5,
+                                 'dependencies': [{'source': 'raw', 'target': 'kline', 'referenceLength': 2}]},
+                    'NNA_0': {'analysisType': 'NNA', 'nnCode': 'MODEL', 'alpha': .5, 'beta': 2}}
+        result = validateConfiguration({'0': settings, 'combined': combined})
+        self.assertEqual(result, {0: settings, 'combined': combined})
+        self.assertEqual(validateConfiguration(json.loads(json.dumps(result))), result)
+        for data in ({'combined': combined}, {'0': settings}, {'0': settings, 'combined': []}):
+            with self.assertRaises(ValueError):
+                validateConfiguration(data)
+
     def console(self):
         return SimpleNamespace(_commands=queue.Queue(), _closed=threading.Event(),
                                _shutdownRequested=threading.Event(), notify=mock.Mock(),
@@ -168,6 +185,20 @@ class LiveCLILaunchTests(unittest.TestCase):
         self.assertEqual(console.request.call_args.args[2]['currencyAnalysisConfigurationCode'], 'SMA20')
         console.request.call_args.args[3]({'result': True})
         self.assertIn('disk persistence is not confirmed', str(console.notify.call_args))
+
+    def testConfigAddPreviewAndRequestPreserveCombined(self):
+        console = self.console()
+        console.pathProject = '.'
+        role = LiveCommands(console)
+        configuration = {1: {}, 0: {}, 'combined': {'TREND_0': {'analysisType': 'TREND'}}}
+        async def yes(*args, **kwargs):
+            return 'yes'
+        with mock.patch('live.core.cli.commands.readInput', return_value = configuration):
+            self.assertTrue(asyncio.run(role.readCommand('config add analysis MIXED --file combined.json', yes)))
+        console.show.assert_called_with({'code': 'MIXED', 'intervalIDs': [0, 1], 'combinedAnalyses': ['TREND_0']})
+        _, token = console._commands.get_nowait()
+        role.dispatchLaunch(token)
+        self.assertEqual(console.request.call_args.args[2]['currencyAnalysisConfiguration'], configuration)
 
     def testConfigMainRouteRejectsCaseInsensitiveMemoryAndFileCollisions(self):
         import json

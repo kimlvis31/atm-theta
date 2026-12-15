@@ -19,6 +19,18 @@ from collections import defaultdict
 #Search & Import Analysis Function Files ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 path_PROJECT                = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 ANALYSES                    = dict()
+COMBINED_ANALYSES           = dict()
+
+
+def registerCombinedAnalysisModule(module):
+    """Register a combined plugin without requiring chart or page functions."""
+    code = getattr(module, 'ANALYSIS_CODE', None)
+    generate = getattr(module, 'generate', None)
+    if getattr(module, 'ANALYSIS_SCOPE', None) != 'combined' or not isinstance(code, str) or not code or not callable(generate):
+        raise ValueError('Combined analysis modules require ANALYSIS_SCOPE, ANALYSIS_CODE and generate')
+    if code in COMBINED_ANALYSES:
+        raise ValueError('Duplicate combined analysis code: ' + code)
+    COMBINED_ANALYSES[code] = {'CODE': code, 'FN_GENERATE': generate}
 
 analysis_modules_dir = os.listdir(os.path.join(path_PROJECT, 'sys', 'data', 'common', 'market-analysis'))
 for file in analysis_modules_dir:
@@ -33,6 +45,9 @@ for file in analysis_modules_dir:
     #File Read
     try:
         module        = importlib.import_module(f"data.common.market-analysis.{file_name}")
+        if getattr(module, 'ANALYSIS_SCOPE', None) == 'combined':
+            registerCombinedAnalysisModule(module)
+            continue
         analysis_code = getattr(module, 'ANALYSIS_CODE')
         ANALYSES[analysis_code] = {#DEFINING PARAMETERS
                                    'CODE':      analysis_code,

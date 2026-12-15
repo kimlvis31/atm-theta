@@ -1,7 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.market_analysis import analyzers
-from common.market_analysis.analysis_order import validateAnalysisModel
+from common.market_analysis.analysis_order import validateAnalysisModel, CombinedAnalysis, getHistoryTimestamp
 from common.market_data import aggregators
 import auxiliaries
 from common.trade_core import fees, margin, slippage, trade_control_tracker
@@ -177,7 +177,10 @@ class Simulation:
 
     def start(self):
         #[1]: Analysis Parameters & Analysis To Process Sorted
-        cacs          = self.__currencyAnalysisConfigurations
+        cacs = {code: dict(config) for code, config in self.__currencyAnalysisConfigurations.items()}
+        combinedConfigurations = {code: config.pop('combined', {}) for code, config in cacs.items()}
+        self.__combinedEngines = {}
+        self.__combinedLinearized = {}
         func_ccapfcac = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
         func_filrts   = auxiliaries.formatInvalidLinesReportToString
         aGenOrder     = analyzers.ANALYSIS_GENERATIONORDER
@@ -193,7 +196,7 @@ class Simulation:
                     invalidFound = True
                     invalidLines_str = func_filrts(invalidLines = invalidLines)
                     print(termcolor.colored((f"[SIMULATOR{self.simulatorIndex}] Invalid Lines Detected In Interval '{iID}' While Attempting To Add Currency Analysis '{cacCode}'."+invalidLines_str), 'light_red'))
-                elif aParams_iID:
+                elif aParams_iID or combinedConfigurations[cacCode]:
                     atp_sorted_iID = []
                     for aType in aGenOrder: 
                         atp_sorted_iID.extend([(aType, aCode) for aCode in aParams_iID if aCode.startswith(aType)])
@@ -201,7 +204,7 @@ class Simulation:
                     atp_sorted_all[iID] = atp_sorted_iID
                 else:
                     emptyConfigs.add((cacCode, iID))
-            if aParams_all:
+            if aParams_all or combinedConfigurations[cacCode]:
                 simAnalyzers[cacCode] = {'analysisParams':           aParams_all,
                                          'analysisToProcess_sorted': atp_sorted_all}
         if invalidFound:
@@ -361,29 +364,46 @@ class Simulation:
         
         #[7]: Neural Networks Connections Data Request
         nns = self.__neuralNetworks
-        for cac_all in cacs.values():
-            for iID, cac_iID in cac_all.items():
-                if not cac_iID['NNA_Master']:
-                    continue
-                lIdx   = 0
-                laCode = f'NNA_{lIdx}_LineActive'
-                while laCode in cac_iID:
-                    if cac_iID[laCode]:
-                        nnCode = cac_iID[f'NNA_{lIdx}_NeuralNetworkCode']
-                        nns[nnCode] = None
-                    lIdx += 1
-                    laCode = f'NNA_{lIdx}_LineActive'
+        for analyzer in simAnalyzers.values():
+            for parameters in analyzer['analysisParams'].values():
+                for code, params in parameters.items():
+                    if code.startswith('NNA'):
+                        nns[params['nnCode']] = None
+        for configuration in combinedConfigurations.values():
+            for params in configuration.values():
+                if params.get('analysisType') == 'NNA':
+                    nns[params['nnCode']] = None
+        versionTwoCodes = set()
         for nnCode in nns:
             try:
                 modelData = loadInferenceData(self.path_project, nnCode)
                 if modelData is None:
                     raise ValueError(f"Saved neural network '{nnCode}' was not found")
                 validateAnalysisModel(modelData)
+                if modelData['formatVersion'] == 2:
+                    versionTwoCodes.add(nnCode)
                 nns[nnCode] = getInferenceModel(self.path_project, nnCode, modelData)
             except Exception as error:
                 print(termcolor.colored(f'[SIMULATOR{self.simulatorIndex}] Unable to load neural-network analysis: {error}', 'light_red'))
                 self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                 return
+
+        try:
+            for symbol, definition in self.__positions_def.items():
+                code = definition['currencyAnalysisConfigurationCode']
+                analyzer = simAnalyzers[code]
+                configuration = combinedConfigurations[code]
+                applied = {params['nnCode'] for values in analyzer['analysisParams'].values()
+                           for name, params in values.items() if name.startswith('NNA')}
+                if not configuration and not applied.intersection(versionTwoCodes):
+                    continue
+                engine = CombinedAnalysis(configuration, analyzer['analysisParams'], nns, analyzers.COMBINED_ANALYSES)
+                self.__combinedEngines[symbol] = engine
+                self.__combinedLinearized[symbol] = {}
+        except Exception as error:
+            print(termcolor.colored(f'[SIMULATOR{self.simulatorIndex}] Unable to prepare combined analysis: {error}', 'light_red'))
+            self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
+            return
 
         #[8]: Fetch Requests Dispatch & Analysis Target Set
         self.__sendMarketDataFetchRequests()
@@ -1200,6 +1220,9 @@ class Simulation:
             aKwargs_symbol  = aKwargs[symbol]
             aParams         = analyzer['analysisParams']
             atp_sorted      = analyzer['analysisToProcess_sorted']
+            engine = getattr(self, '_Simulation__combinedEngines', {}).get(symbol)
+            requirements = engine.retention if engine is not None else None
+            historyTimestamp = getHistoryTimestamp if engine is not None else func_gnitt
 
             #[2-3]: Analysis Generation
             bdRawTS_remove_min = None
@@ -1274,7 +1297,17 @@ class Simulation:
                 retention[iID][0][aCode] = nAR_keep+1
                 retention[iID][1] = max(retention[iID][1], nBD_keep+1)
 
+            if engine is not None:
+                engine.advanceBefore(timestamp+60)
+            combinedResults = engine.update(timestamp, timestamp+60, dRaw_symbol, dAgg_symbol) if engine is not None else {}
+            if engine is not None:
+                self.__combinedLinearized[symbol] = combinedResults
+
             for iID, (nAR_keeps, nBD_keep_max) in retention.items():
+                if requirements is not None:
+                    nBD_keep_max = max(nBD_keep_max, requirements['base'].get(iID, 0)+1)
+                    for code, length in requirements['analysis'].get(iID, {}).items():
+                        nAR_keeps[code] = max(nAR_keeps[code], length+1)
                 aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
                 dAgg_symbol_iID = dAgg_symbol[iID]
                 dTSs_symbol_iID = dTSs_symbol[iID]
@@ -1283,14 +1316,14 @@ class Simulation:
                 #[2-3-4]: Memory Optimization (Analysis & Aggregated Base Data)
                 #---[2-3-4-1]: Analysis
                 for aCode, nAr_keep in nAR_keeps.items():
-                    arTS_remove_min = func_gnitt(intervalID = iID, timestamp = aggTS, nTicks = -(nAr_keep-1))-1
+                    arTS_remove_min = historyTimestamp(intervalID = iID, timestamp = aggTS, nTicks = -(nAr_keep-1))-1
                     dAgg_symbol_iID_aCode = dAgg_symbol_iID[aCode]
                     dTSs_symbol_iID_aCode = dTSs_symbol_iID[aCode]
                     while dTSs_symbol_iID_aCode and dTSs_symbol_iID_aCode[0] <= arTS_remove_min:
                         ts_remove = dTSs_symbol_iID_aCode.popleft()
                         del dAgg_symbol_iID_aCode[ts_remove]
                 #---[2-3-4-2]: Base Data
-                bdTS_remove_min = func_gnitt(intervalID = iID, timestamp = aggTS, nTicks = -(nBD_keep_max-1))-1
+                bdTS_remove_min = historyTimestamp(intervalID = iID, timestamp = aggTS, nTicks = -(nBD_keep_max-1))-1
                 for target in ('kline', 'depth', 'aggTrade', 'metric'):
                     dAgg_symbol_iID_target = dAgg_symbol_iID[target]
                     dTSs_symbol_iID_target = dTSs_symbol_iID[target]
@@ -1306,6 +1339,11 @@ class Simulation:
                         del lcas_symbol_iID_target[ts_remove]
                 if bdRawTS_remove_min is None or bdTS_remove_min < bdRawTS_remove_min: bdRawTS_remove_min = bdTS_remove_min
 
+            if requirements is not None and requirements['raw']:
+                rawThreshold = func_gnitt(intervalID = KLINTERVAL, timestamp = timestamp, nTicks = -requirements['raw'])-1
+                bdRawTS_remove_min = rawThreshold if bdRawTS_remove_min is None else min(bdRawTS_remove_min, rawThreshold)
+            if bdRawTS_remove_min is None:
+                bdRawTS_remove_min = timestamp-1
             #[2-4]: Memory Optimization (Raw Base Data)
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 dRaw_target     = dRaw_symbol[target]
@@ -1320,6 +1358,7 @@ class Simulation:
                                 analysisPairs  = atp_sorted, 
                                 timestamp      = timestamp)
             
+            la.update(combinedResults)
             #[2-6]: Linearized Analysis Export
             las[symbol] = la
             if aExport:
@@ -1330,8 +1369,14 @@ class Simulation:
                     ae_ii   = {k: i for i, k in enumerate(ae_keys)}
                     ae['indexIdentifier']        = ae_ii
                     ae['linearizedAnalysisKeys'] = ae_keys
+                elif engine is not None:
+                    added = sorted(key for key in combinedResults if key not in ae['linearizedAnalysisKeys'])
+                    if added:
+                        ae['linearizedAnalysisKeys'].extend(added)
+                        ae['indexIdentifier'].update({key: index for index, key in enumerate(ae['linearizedAnalysisKeys'])})
+                        ae['data'][:] = [tuple(row)+(None,)*len(added) for row in ae['data']]
                 #[4-9-2]: Tuplization & Appending
-                aLinearized_tuple = tuple(la[laKey] for laKey in ae['linearizedAnalysisKeys'])
+                aLinearized_tuple = tuple(la.get(laKey) for laKey in ae['linearizedAnalysisKeys'])
                 position['AE']['data'].append(aLinearized_tuple)
 
         #[3]: Linearized Analyses Return

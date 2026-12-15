@@ -1,5 +1,6 @@
 #ATM Modules
 from common.comm import ipc
+from common.market_analysis.configuration import decodeConfiguration
 
 #Python Modules
 import time
@@ -9,6 +10,7 @@ import traceback
 from pathlib     import Path
 from datetime    import datetime
 from collections import deque
+from copy        import deepcopy
 
 #Constants
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
@@ -87,7 +89,7 @@ class CurrencyAnalysisConfigurations:
             #[1]: File Read
             try:
                 with open(file_path, 'r', encoding = 'utf-8') as f:
-                    cac_iIDs_json = json.load(f)
+                    cac_iIDs_json = decodeConfiguration(json.load(f))
             except Exception as e:
                 self.__logger(message = (f"An Unexpected Error Occurred While Attempting to Read A Currency Analysis Configuration."
                                          f" * File:           {file_path}\n"
@@ -99,7 +101,7 @@ class CurrencyAnalysisConfigurations:
 
             #[2]: Local Instance Construction
             cacCode  = file_path.stem
-            cac_iIDs = {int(iID_str): cac_iID.copy() for iID_str, cac_iID in cac_iIDs_json.items()}
+            cac_iIDs = cac_iIDs_json
             self.__addConfiguration(code          = cacCode, 
                                     configuration = cac_iIDs,
                                     isImport      = True)
@@ -167,7 +169,7 @@ class CurrencyAnalysisConfigurations:
         #[3]: Configuration Add
         try:
             #[3-1]: Configuration Save
-            configs[code] = configuration
+            configs[code] = decodeConfiguration(configuration)
             aCAs[code]    = set()
             if not isImport:
                 self.__save(code = code)
@@ -260,7 +262,7 @@ class CurrencyAnalysisConfigurations:
             return None
         
         #[2]: Configuration Copy
-        cac = {iID: cac_iID.copy() for iID, cac_iID in configs[code].items()}
+        cac = {iID: deepcopy(cac_iID) if iID == 'combined' else cac_iID.copy() for iID, cac_iID in configs[code].items()}
 
         #[3]: Result Return
         return cac

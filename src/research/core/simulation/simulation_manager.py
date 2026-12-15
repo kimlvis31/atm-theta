@@ -201,11 +201,15 @@ class SimulationManager:
                 if not currencyAnalysisConfigurations:
                     raise ValueError('Empty analysis configurations')
                 for configuration in currencyAnalysisConfigurations.values():
+                    from common.market_analysis.configuration import decodeConfiguration
+                    configuration = decodeConfiguration(configuration)
                     if not configuration:
                         raise ValueError('Empty analysis intervals')
-                    for intervalConfiguration in configuration.values():
+                    for intervalID, intervalConfiguration in configuration.items():
+                        if intervalID == 'combined':
+                            continue
                         analysisParams, invalidLines = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(intervalConfiguration)
-                        if not analysisParams or invalidLines:
+                        if invalidLines or not analysisParams and not configuration.get('combined'):
                             raise ValueError('Invalid analysis configuration')
             except Exception:
                 return {'responseOn': 'ADDREQUEST',

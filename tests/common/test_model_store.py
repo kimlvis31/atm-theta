@@ -21,6 +21,26 @@ def populateModel(sqlConn, code = 'MODEL_A'):
 
 
 class ModelStoreTests(unittest.TestCase):
+    def testCombinedMinimumIntervalRoundTripAndLegacyVersionTwoDefault(self):
+        from safetensors.torch import save
+        from common.neural_networks.inference import createModel, createInferenceModel
+        metadata = {'formatVersion': 2, 'neuralNetworkType': 'MLP', 'nKlines': 1, 'hiddenSize': 3,
+                    'neuralNetworkCode': 'COMBINED', 'analysisScope': 'combined', 'minInterval': 2.5,
+                    'inputs': [{'source': 'combined', 'target': 'TREND_0', 'field': 'VALUE', 'normalization': 'none'}]}
+        model = createModel(metadata)
+        loaded = model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)}), 'COMBINED')
+        self.assertEqual(createInferenceModel(loaded, device = 'cpu').getMinInterval(), 2.5)
+        with mock.patch.object(Path, 'read_bytes') as read:
+            with self.assertRaisesRegex(ValueError, 'minInterval conflicts'):
+                model_store.saveInferenceModel('unused-project', 'COMBINED', {**metadata, 'minInterval': 3}, model)
+            read.assert_not_called()
+        oldMetadata = {key: value for key, value in metadata.items() if key != 'minInterval'}
+        old = model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(oldMetadata)}), 'COMBINED')
+        self.assertEqual(createInferenceModel(old, device = 'cpu').getMinInterval(), 0)
+        for value in (None, True, -1, float('inf'), float('nan'), '5'):
+            with self.subTest(minInterval = value), self.assertRaises(ValueError):
+                createModel({**metadata, 'minInterval': value})
+
     def testVersionTwoSixInputsCannotBeSavedAsVersionOne(self):
         from common.neural_networks.inference import createModel
         inputs = [{'source': 'raw', 'target': 'kline', 'field': field, 'normalization': 'none'}

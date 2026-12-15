@@ -20,6 +20,7 @@ def getInferenceModel(path_project, neuralNetworkCode, modelData):
            revision, modelData.get('neuralNetworkCode'), modelData['formatVersion'],
            modelData['neuralNetworkType'], modelData['device'],
            modelData['nKlines'], modelData['hiddenSize'], modelData.get('analysisScope') if modelData['formatVersion'] == 2 else None,
+           modelData.get('minInterval') if modelData['formatVersion'] == 2 else None,
            json.dumps(modelData.get('inputs'), sort_keys = True, separators = (',', ':')) if modelData['formatVersion'] == 2 else None)
     with _lock:
         model = _models.get(key)

@@ -1,6 +1,7 @@
 """Standard model construction and validated, evaluation-only inference."""
 from collections.abc import Mapping
 from copy import deepcopy
+import math
 
 from .features import validateInputs
 
@@ -20,9 +21,19 @@ def _validateMetadata(metadata):
     if type(metadata.get('formatVersion')) is not int or metadata['formatVersion'] not in (1, 2):
         raise ValueError('Unsupported model formatVersion')
     if metadata['formatVersion'] == 2:
-        validateInputs(metadata.get('inputs'))
         if metadata.get('analysisScope') not in ('interval', 'combined'):
             raise ValueError('analysisScope must be interval or combined for formatVersion 2')
+        validateInputs(metadata.get('inputs'), metadata['analysisScope'])
+        if 'minInterval' in metadata:
+            if metadata['analysisScope'] != 'combined':
+                raise ValueError('minInterval is only supported for combined models')
+            _value = metadata['minInterval']
+            try:
+                _valid = type(_value) in (int, float) and math.isfinite(_value) and _value >= 0
+            except OverflowError:
+                _valid = False
+            if not _valid:
+                raise ValueError('minInterval must be finite nonnegative seconds')
     if metadata.get('neuralNetworkType') not in ('MLP', 'CNN', 'RNN'):
         raise ValueError('neuralNetworkType must be MLP, CNN or RNN')
     _positiveInteger(metadata.get('nKlines'), 'nKlines')
@@ -49,6 +60,7 @@ class _Model(torch.nn.Module):
         self.inputs = deepcopy(metadata.get('inputs')) if metadata['formatVersion'] == 2 else None
         self.inputSize = len(self.inputs) if self.inputs is not None else 6
         self.analysisScope = metadata['analysisScope'] if metadata['formatVersion'] == 2 else 'interval'
+        self.minInterval = metadata.get('minInterval', 0 if self.analysisScope == 'combined' else None) if metadata['formatVersion'] == 2 else None
         _hiddenSize = metadata['hiddenSize']
         if self.neuralNetworkType == 'MLP':
             self.hidden = torch.nn.Linear(self.nKlines * self.inputSize, _hiddenSize, device = 'cpu', dtype = torch.float32)
@@ -63,6 +75,9 @@ class _Model(torch.nn.Module):
 
     def getAnalysisScope(self):
         return self.analysisScope
+
+    def getMinInterval(self):
+        return self.minInterval
 
     def forward(self, inputData):
         if inputData.ndim != 3 or tuple(inputData.shape[1:]) != (self.nKlines, self.inputSize):
@@ -116,6 +131,7 @@ class _InferenceModel:
         self.__model = model
         self.inputs = model.getInputs()
         self.__analysisScope = model.getAnalysisScope()
+        self.__minInterval = model.getMinInterval()
         self.__inputSize = len(self.inputs) if self.inputs is not None else 6
         self.__nKlines = nKlines
         self.__device = device
@@ -131,6 +147,9 @@ class _InferenceModel:
 
     def getAnalysisScope(self):
         return self.__analysisScope
+
+    def getMinInterval(self):
+        return self.__minInterval
 
     def forward(self, inputData):
         if isinstance(inputData, torch.Tensor):

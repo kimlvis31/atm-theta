@@ -129,10 +129,15 @@ def _validate(data):
         _error('assets/positions', 'at least one asset and one position are required')
 
     for cacCode, intervals in cacs.items():
+        from common.market_analysis.configuration import decodeConfiguration
+        intervals = decodeConfiguration(intervals)
         _name(cacCode, 'currencyAnalysisConfigurations code')
         _object(intervals, 'currencyAnalysisConfigurations intervals')
         normalized = {}
         for interval, settings in intervals.items():
+            if interval == 'combined':
+                normalized[interval] = settings
+                continue
             if type(interval) is int:
                 intervalID = interval
             elif type(interval) is str and interval in tuple(str(i) for i in range(15)):
@@ -148,7 +153,7 @@ def _validate(data):
             for key, value in settings.items():
                 if key.endswith('_LineActive'):
                     _boolean(value, 'currencyAnalysisConfigurations LineActive')
-            if not any(settings[master + '_Master'] for master in _MASTERS):
+            if not any(settings[master + '_Master'] for master in _MASTERS) and not intervals.get('combined'):
                 _error('currencyAnalysisConfigurations settings', 'enable at least one analysis master')
             normalized[intervalID] = settings
         if not normalized:

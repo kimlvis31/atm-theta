@@ -70,8 +70,8 @@ MASTERS = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI', 'MMACD',
 def validateConfiguration(data):
     import math
     from common.market_analysis import analyzers
-    if not isinstance(data, dict) or not 1 <= len(data) <= 15:
-        raise ValueError('Provide an interval map with 1..15 intervals.')
+    from common.market_analysis.configuration import decodeConfiguration
+    data = decodeConfiguration(data)
     defaults = {'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}
     for master in MASTERS:
         descriptor = analyzers.ANALYSES.get(master)
@@ -80,6 +80,9 @@ def validateConfiguration(data):
             defaults.update(descriptor['FN_PG_AUTOTRADE_GDAC']())
     result = {}
     for key, settings in data.items():
+        if key == 'combined':
+            result[key] = settings
+            continue
         if type(key) is int:
             interval = key
         elif type(key) is str and key in tuple(str(i) for i in range(15)):
@@ -114,7 +117,7 @@ def validateConfiguration(data):
             parameters, invalid = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(settings)
         except (KeyError, TypeError, ValueError, OverflowError, IndexError):
             raise ValueError('Incomplete or invalid enabled analysis settings.') from None
-        if invalid or not parameters:
+        if invalid or not parameters and not data.get('combined'):
             raise ValueError('At least one valid analysis line must be active.')
         result[interval] = dict(settings)
     return result

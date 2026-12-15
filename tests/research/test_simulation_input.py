@@ -26,6 +26,23 @@ def loadNode(relativePath, name, **dependencies):
 
 
 class SimulationInputTests(unittest.TestCase):
+    def testCombinedConfigurationRoundtripWithInactiveInterval(self):
+        from research.core.cli.simulation_input import _MASTERS
+        source = self.example()
+        cac = source['currencyAnalysisConfigurations']['SMA20']
+        cac['0'].update({master + '_Master': False for master in _MASTERS})
+        cac['combined'] = {'TREND_0': {'analysisType': 'TREND', 'minInterval': 5,
+                           'dependencies': [{'source': 'raw', 'target': 'kline', 'referenceLength': 2}]},
+                           'NNA_0': {'analysisType': 'NNA', 'nnCode': 'MODEL'}}
+        result = validate(source)
+        self.assertEqual(result['currencyAnalysisConfigurations']['SMA20'], {0: cac['0'], 'combined': cac['combined']})
+        reloaded = self.example()
+        reloaded['currencyAnalysisConfigurations'] = json.loads(json.dumps(result['currencyAnalysisConfigurations']))
+        self.assertEqual(validate(reloaded)['currencyAnalysisConfigurations'], result['currencyAnalysisConfigurations'])
+        del cac['0']
+        with self.assertRaises(ValueError):
+            validate(source)
+
     def example(self):
         return json.loads((_PROJECT / 'scripts/research/simulation/example.json').read_text(encoding = 'utf-8'))
 

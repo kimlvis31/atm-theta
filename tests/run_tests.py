@@ -16,6 +16,7 @@ TEST_MODULES = {
     'test_log_viewer': Path('common/test_log_viewer.py'),
     'test_model_store': Path('common/test_model_store.py'),
     'test_neural_inference': Path('common/test_neural_inference.py'),
+    'test_combined_analysis': Path('common/test_combined_analysis.py'),
     'test_live_core_split': Path('live/test_live_core_split.py'),
     'test_live_cli_launch': Path('live/test_live_cli_launch.py'),
     'test_analyzer_worker': Path('live/test_analyzer_worker.py'),
