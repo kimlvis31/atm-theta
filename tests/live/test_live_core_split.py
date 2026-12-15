@@ -131,36 +131,100 @@ class LiveCoreSplitTests(unittest.TestCase):
             from common import auxiliaries
         model = mock.Mock()
         model.getNKlines.return_value = 20
-        networkModule = SimpleNamespace(neuralNetwork_MLP = mock.Mock(return_value = model))
+        networkFactory = mock.Mock(return_value = model)
         analysisModule = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ['NNA'],
                                          constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda config: ({'NNA_0': {'nnCode': 'saved'}}, []))
         with mock.patch.dict('sys.modules', {'constants': constants, 'auxiliaries': auxiliaries}):
             module = importlib.import_module('live.core.market_analysis.currency_analysis')
 
-        saved = {'neuralNetworkCode': 'saved', 'nKlines': 20, 'hiddenLayers': [{'size': 2}],
-                 'outputLayer': {'type': 'SIGMOID', 'params': {}}, 'connections': [('weight', '0', [0, 0], 0.25)]}
+        saved = {'neuralNetworkCode': 'saved', 'formatVersion': 1, 'revision': 'live-v1', 'neuralNetworkType': 'RNN',
+                 'nKlines': 20, 'hiddenSize': 2, 'device': 'auto', 'stateDict': {}}
         config = {'1m': {'NNA_Master': True, 'NNA_0_LineActive': True,
                          'NNA_0_NeuralNetworkCode': 'saved', 'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}}
         assistant = mock.Mock()
         assistant.getPRD.return_value = {}
         with mock.patch.object(module, 'analyzers', analysisModule), \
-             mock.patch.object(module, 'neural_networks', networkModule), \
-             mock.patch.object(module, 'loadModelData', return_value = saved) as loader:
+             mock.patch.object(module, 'getInferenceModel', networkFactory), \
+             mock.patch.object(module, 'loadInferenceData', return_value = saved) as loader:
             analysis = module.CurrencyAnalysis(assistant, 'analysis', 'BTCUSDT', 'configuration', config,
                                                path_project = str(projectPath), generationID = 1)
         loader.assert_called_once_with(str(projectPath), 'saved')
-        model.importConnectionsData.assert_called_once_with(connections = saved['connections'])
-        model.setEvaluationMode.assert_called_once_with()
+        networkFactory.assert_called_once_with(str(projectPath), 'saved', saved)
         self.assertEqual(analysis._CurrencyAnalysis__memCtrl['1m']['maxMarketDataReferenceLength'], 20)
         self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_WAITINGSTREAM)
         self.assertTrue(all(call.kwargs['targetProcess'] == 'TRADEMANAGER' for call in assistant.sendFAR.call_args_list))
 
         with mock.patch.object(module, 'analyzers', analysisModule), \
-             mock.patch.object(module, 'neural_networks', networkModule), \
-             mock.patch.object(module, 'loadModelData', return_value = None), mock.patch('builtins.print'):
+             mock.patch.object(module, 'getInferenceModel', networkFactory), \
+             mock.patch.object(module, 'loadInferenceData', return_value = None), mock.patch('builtins.print'):
             analysis = module.CurrencyAnalysis(assistant, 'missing', 'BTCUSDT', 'configuration', config,
                                                path_project = str(projectPath), generationID = 2)
         self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
+        for dependency in ('loadInferenceData', 'getInferenceModel'):
+            with self.subTest(dependency = dependency), \
+                 mock.patch.object(module, 'analyzers', analysisModule), \
+                 mock.patch.object(module, 'loadInferenceData', return_value = saved), \
+                 mock.patch.object(module, dependency, side_effect = ValueError('invalid model')), \
+                 mock.patch('builtins.print'):
+                analysis = module.CurrencyAnalysis(assistant, 'invalid', 'BTCUSDT', 'configuration', config,
+                                                   path_project = str(projectPath), generationID = 3)
+            self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
+
+
+    def testNNAProcessesDummyKlinesWithAllInferenceModelTypes(self):
+        import math
+        import torch
+        from common.neural_networks.inference import createModel, createInferenceModel
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        constants = nna.constants
+        self.assertEqual(nna.get_maximum_market_data_reference_length({'NNA_Master': True}), 2)
+        self.assertEqual(nna.get_maximum_market_data_reference_length({'NNA_Master': False}), 0)
+        klines = {}
+        for index in range(4):
+            timestamp = index * 60
+            klines[timestamp] = [timestamp, timestamp + 59, 100.0 + index, 102.0 + index,
+                                 99.0 + index, 101.0 + index, 10, 20.0 + index, 2000.0,
+                                 8.0 + index, 800.0, True, constants.FORMATTEDDATATYPE_DUMMY]
+        devices = ('cpu', 'cuda:0') if torch.cuda.is_available() else ('cpu',)
+        for networkType, device in ((kind, target) for kind in ('MLP', 'CNN', 'RNN') for target in devices):
+            with self.subTest(networkType = networkType, device = device):
+                metadata = {'formatVersion': 1, 'neuralNetworkType': networkType,
+                            'nKlines': 3, 'hiddenSize': 4, 'device': device}
+                model = createModel(metadata)
+                with torch.no_grad():
+                    for parameter in model.parameters():
+                        parameter.zero_()
+                    model.output.bias.fill_(math.log(3.0))
+                inference = createInferenceModel(dict(metadata, stateDict = model.state_dict()))
+                results = {}
+                for timestamp in klines:
+                    references = nna.generate(intervalID = constants.KLINE_INTERVAL_ID_1m,
+                                                       timestamp = timestamp, klines = klines,
+                                                       neuralNetworks = {'saved': inference}, nnCode = 'saved',
+                                                       alpha = 0.5, beta = 2, analysisResults = results)
+                    self.assertEqual(references, (3, 3))
+                self.assertIsNone(results[0]['NNA'])
+                self.assertIsNone(results[60]['NNA'])
+                for timestamp in (120, 180):
+                    self.assertEqual(results[timestamp]['analysisCount'], timestamp // 60)
+                    self.assertAlmostEqual(results[timestamp]['NNA'], 0.5, places = 5)
+                    self.assertEqual(nna.linearize(constants.KLINE_INTERVAL_ID_1m, 'NNA_0', results[timestamp]),
+                                     {f'{constants.KLINE_INTERVAL_ID_1m}_NNA_0_NNA': results[timestamp]['NNA']})
+                self.assertEqual(inference.getDevice(), device)
+
+    def testInferenceRegistrySharesOnlyMatchingRevisionAndDevice(self):
+        from common.neural_networks import model_registry
+        saved = {'neuralNetworkCode': 'saved', 'formatVersion': 1, 'revision': 'revision-a',
+                 'neuralNetworkType': 'RNN', 'device': 'cpu', 'nKlines': 20, 'hiddenSize': 2}
+        with mock.patch.object(model_registry, 'createInferenceModel', side_effect = lambda data: mock.Mock()) as factory:
+            first = model_registry.getInferenceModel('registry-test-project', 'saved', saved)
+            self.assertIs(first, model_registry.getInferenceModel('registry-test-project', 'saved', dict(saved)))
+            for changes in ({'revision': 'revision-b'}, {'device': 'cuda:0'}, {'neuralNetworkCode': 'other'}):
+                self.assertIsNot(first, model_registry.getInferenceModel('registry-test-project', 'saved', dict(saved, **changes)))
+            self.assertEqual(factory.call_count, 4)
+        with mock.patch.object(model_registry, 'createInferenceModel', side_effect = ValueError('invalid model')):
+            with self.assertRaisesRegex(ValueError, 'invalid model'):
+                model_registry.getInferenceModel('registry-test-project', 'saved', dict(saved, revision = 'broken'))
 
 
 if __name__ == '__main__':

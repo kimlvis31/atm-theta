@@ -1,8 +1,114 @@
-"""Read-only access to persisted neural networks, independent of either core."""
+"""Read legacy SQLite models and atomically persist standard inference models."""
 import json
+import hashlib
+import os
+import re
 import sqlite3
+import struct
+import tempfile
 from contextlib import closing
 from pathlib import Path
+
+
+def inferenceModelPath(path_project, neuralNetworkCode):
+    if not isinstance(neuralNetworkCode, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', neuralNetworkCode):
+        raise ValueError('neuralNetworkCode must contain only ASCII letters, digits, underscores or hyphens')
+    if neuralNetworkCode.upper() in {'CON', 'PRN', 'AUX', 'NUL', *('COM' + str(i) for i in range(1, 10)), *('LPT' + str(i) for i in range(1, 10))}:
+        raise ValueError('neuralNetworkCode is a reserved filename')
+    directory = Path(path_project) / 'sys' / 'data' / 'common' / 'neural-networks'
+    path = directory / (neuralNetworkCode + '.safetensors')
+    if not directory.resolve().is_relative_to(Path(path_project).resolve()) or path.resolve().parent != directory.resolve() or path.is_symlink():
+        raise ValueError('Inference model path escapes its storage directory')
+    return path
+
+
+def _inferenceMetadata(metadata, neuralNetworkCode):
+    from common.neural_networks.inference import _validateMetadata
+    if not isinstance(metadata, dict):
+        raise ValueError('Model metadata must be a dictionary')
+    metadata = dict(metadata)
+    if metadata.get('neuralNetworkCode', neuralNetworkCode) != neuralNetworkCode:
+        raise ValueError('neuralNetworkCode conflicts with model metadata')
+    metadata['neuralNetworkCode'] = neuralNetworkCode
+    metadata.setdefault('device', 'auto')
+    _validateMetadata(metadata)
+    try:
+        json.dumps(metadata, allow_nan = False)
+    except (TypeError, ValueError) as error:
+        raise ValueError('Model metadata must be finite JSON data') from error
+    return metadata
+
+
+def _validatedState(metadata, stateDict):
+    from common.neural_networks.inference import validateModelState
+    validateModelState(metadata, stateDict)
+    return stateDict
+
+
+def _decodeInferenceData(data, neuralNetworkCode):
+    from safetensors.torch import load
+    try:
+        if len(data) < 8:
+            raise ValueError('Missing safetensors header')
+        headerSize = struct.unpack('<Q', data[:8])[0]
+        if headerSize > len(data) - 8:
+            raise ValueError('Truncated safetensors header')
+        header = json.loads(data[8:8 + headerSize])
+        fileMetadata = header.get('__metadata__')
+        if not isinstance(fileMetadata, dict) or set(fileMetadata) != {'metadata'}:
+            raise ValueError('Expected a single metadata JSON string')
+        metadata = json.loads(fileMetadata['metadata'])
+        if not isinstance(metadata, dict) or metadata.get('neuralNetworkCode') != neuralNetworkCode:
+            raise ValueError('Stored neuralNetworkCode does not match the requested model')
+        metadata = _inferenceMetadata(metadata, neuralNetworkCode)
+        stateDict = _validatedState(metadata, load(data))
+        return {**metadata, 'stateDict': stateDict, 'revision': hashlib.sha256(data).hexdigest()}
+    except Exception as error:
+        raise ValueError('Invalid inference model ' + neuralNetworkCode + ': ' + str(error)) from error
+
+
+def saveInferenceModel(path_project, neuralNetworkCode, metadata, model):
+    """Validate and atomically publish one standard safetensors inference file."""
+    from safetensors.torch import save
+    path = inferenceModelPath(path_project, neuralNetworkCode)
+    metadata = _inferenceMetadata(metadata, neuralNetworkCode)
+    for attribute in ('nKlines', 'neuralNetworkType'):
+        if hasattr(model, attribute) and getattr(model, attribute) != metadata[attribute]:
+            raise ValueError('Model ' + attribute + ' conflicts with metadata')
+    # On case-insensitive filesystems, a differently cased code can name an
+    # existing file. Never silently replace a different model's identity.
+    try:
+        existingData = path.read_bytes()
+    except FileNotFoundError:
+        existingData = None
+    if existingData is not None:
+        _decodeInferenceData(existingData, neuralNetworkCode)
+    stateDict = {name: tensor.detach().cpu().contiguous().clone() for name, tensor in model.state_dict().items()}
+    _validatedState(metadata, stateDict)
+    data = save(stateDict, metadata = {'metadata': json.dumps(metadata, sort_keys = True, separators = (',', ':'), allow_nan = False)})
+    path.parent.mkdir(parents = True, exist_ok = True)
+    temporaryPath = None
+    try:
+        with tempfile.NamedTemporaryFile(mode = 'wb', dir = path.parent, prefix = '.inference-', suffix = '.tmp', delete = False) as output:
+            temporaryPath = Path(output.name)
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporaryPath, path)
+    finally:
+        if temporaryPath is not None and temporaryPath.exists():
+            temporaryPath.unlink()
+    return {**metadata, 'stateDict': stateDict, 'revision': hashlib.sha256(data).hexdigest()}
+
+
+def loadInferenceData(path_project, neuralNetworkCode):
+    """Load a complete CPU snapshot; absence is the only None result."""
+    path = inferenceModelPath(path_project, neuralNetworkCode)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    return _decodeInferenceData(data, neuralNetworkCode)
 
 
 def modelDatabasePath(path_project):

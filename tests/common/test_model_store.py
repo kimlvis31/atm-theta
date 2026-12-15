@@ -21,6 +21,69 @@ def populateModel(sqlConn, code = 'MODEL_A'):
 
 
 class ModelStoreTests(unittest.TestCase):
+    def testSaveRejectsModelMetadataMismatchBeforeWriting(self):
+        from common.neural_networks.inference import createModel
+        for networkType in ('MLP', 'CNN', 'RNN'):
+            metadata = {'formatVersion': 1, 'neuralNetworkType': networkType,
+                        'nKlines': 2, 'hiddenSize': 3}
+            model = createModel(metadata)
+            for field, value in (('nKlines', 3), ('neuralNetworkType', 'RNN' if networkType != 'RNN' else 'CNN')):
+                with self.subTest(networkType = networkType, field = field):
+                    with mock.patch.object(Path, 'read_bytes') as read, mock.patch.object(Path, 'mkdir') as mkdir:
+                        with self.assertRaisesRegex(ValueError, field + ' conflicts'):
+                            model_store.saveInferenceModel('unused-project', 'MODEL_A', {**metadata, field: value}, model)
+                        read.assert_not_called()
+                        mkdir.assert_not_called()
+
+    def testInferencePathRejectsInvalidCodes(self):
+        for code in ('', '../MODEL', 'a/b', 'a\\b', 'a:b', 'CON', 'NUL', 'model.safetensors'):
+            with self.subTest(code = code), self.assertRaises(ValueError):
+                model_store.inferenceModelPath('unused-project', code)
+
+    def testMissingInferenceFileDoesNotCreateAnything(self):
+        with mock.patch.object(Path, 'read_bytes', side_effect = FileNotFoundError), mock.patch.object(Path, 'mkdir') as mkdir:
+            self.assertIsNone(model_store.loadInferenceData('unused-project', 'MISSING'))
+            mkdir.assert_not_called()
+
+    def testInferenceBytesRoundTripAndRevision(self):
+        import torch
+        from safetensors.torch import save
+        from common.neural_networks.inference import createModel
+        metadata = {'formatVersion': 1, 'neuralNetworkType': 'MLP', 'nKlines': 2,
+                    'hiddenSize': 3, 'neuralNetworkCode': 'MODEL_A'}
+        model = createModel(metadata)
+        def encode():
+            return save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)})
+        encoded = encode()
+        data = model_store._decodeInferenceData(encoded, 'MODEL_A')
+        self.assertEqual(data['device'], 'auto')
+        self.assertEqual(data['revision'], model_store._decodeInferenceData(encoded, 'MODEL_A')['revision'])
+        for name, tensor in model.state_dict().items():
+            self.assertEqual(data['stateDict'][name].device.type, 'cpu')
+            self.assertTrue(torch.equal(tensor, data['stateDict'][name]))
+        with torch.no_grad():
+            model.output.bias.add_(1)
+        self.assertNotEqual(data['revision'], model_store._decodeInferenceData(encode(), 'MODEL_A')['revision'])
+        with self.assertRaisesRegex(ValueError, 'neuralNetworkCode'):
+            model_store._decodeInferenceData(encoded, 'MODEL_B')
+
+    def testInferenceRejectsBrokenBytesAndInvalidMetadata(self):
+        from safetensors.torch import save
+        from common.neural_networks.inference import createModel
+        metadata = {'formatVersion': 1, 'neuralNetworkType': 'MLP', 'nKlines': 2,
+                    'hiddenSize': 3, 'neuralNetworkCode': 'MODEL_A'}
+        state = createModel(metadata).state_dict()
+        for data in (b'', b'broken', save(state)):
+            with self.subTest(dataLength = len(data)), self.assertRaises(ValueError):
+                model_store._decodeInferenceData(data, 'MODEL_A')
+        for field, value in (('formatVersion', 2), ('nKlines', True), ('hiddenSize', 0), ('device', 'other')):
+            invalid = {**metadata, field: value}
+            with self.subTest(field = field), self.assertRaises(ValueError):
+                model_store._decodeInferenceData(save(state, metadata = {'metadata': json.dumps(invalid)}), 'MODEL_A')
+        state.pop('output.bias')
+        with self.assertRaisesRegex(ValueError, 'stateDict'):
+            model_store._decodeInferenceData(save(state, metadata = {'metadata': json.dumps(metadata)}), 'MODEL_A')
+
     def testEstablishedSchemaAndConnectionTupleShape(self):
         with sqlite3.connect(':memory:') as sqlConn:
             populateModel(sqlConn)

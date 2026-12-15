@@ -4,10 +4,10 @@ from common.market_analysis import analyzers
 from common.market_data import aggregators
 import auxiliaries
 from common.trade_core import fees, margin, slippage, trade_control_tracker
-from common.neural_networks import neural_networks
+from common.neural_networks.model_registry import getInferenceModel
 import constants
 from common.trade_strat import teffunctions
-from common.neural_networks.model_store import loadModelData
+from common.neural_networks.model_store import loadInferenceData
 
 #Python Modules
 import time
@@ -373,16 +373,14 @@ class Simulation:
                     lIdx += 1
                     laCode = f'NNA_{lIdx}_LineActive'
         for nnCode in nns:
-            modelData = loadModelData(self.path_project, nnCode)
-            if modelData is None:
+            try:
+                modelData = loadInferenceData(self.path_project, nnCode)
+                if modelData is None:
+                    raise ValueError(f"Saved neural network '{nnCode}' was not found")
+                nns[nnCode] = getInferenceModel(self.path_project, nnCode, modelData)
+            except Exception:
                 self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                 return
-            nn = neural_networks.neuralNetwork_MLP(nKlines = modelData['nKlines'],
-                                                   hiddenLayers = modelData['hiddenLayers'],
-                                                   outputLayer = modelData['outputLayer'], device = 'cpu')
-            nn.importConnectionsData(connections = modelData['connections'])
-            nn.setEvaluationMode()
-            nns[nnCode] = nn
 
         #[8]: Fetch Requests Dispatch & Analysis Target Set
         self.__sendMarketDataFetchRequests()

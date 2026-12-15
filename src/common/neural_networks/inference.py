@@ -1,0 +1,140 @@
+"""Standard model construction and validated, evaluation-only inference."""
+from collections.abc import Mapping
+
+import torch
+
+
+
+def _positiveInteger(value, name):
+    if type(value) is not int or value < 1:
+        raise ValueError(name + ' must be a positive integer')
+    return value
+
+
+def _validateMetadata(metadata):
+    if not isinstance(metadata, Mapping):
+        raise ValueError('Model metadata must be a mapping')
+    if type(metadata.get('formatVersion')) is not int or metadata['formatVersion'] != 1:
+        raise ValueError('Unsupported model formatVersion')
+    if metadata.get('neuralNetworkType') not in ('MLP', 'CNN', 'RNN'):
+        raise ValueError('neuralNetworkType must be MLP, CNN or RNN')
+    _positiveInteger(metadata.get('nKlines'), 'nKlines')
+    _positiveInteger(metadata.get('hiddenSize'), 'hiddenSize')
+    if metadata.get('device', 'auto') not in ('cpu', 'cuda', 'cuda:0', 'auto'):
+        raise ValueError('device must be cpu, cuda, cuda:0 or auto')
+
+
+def _resolveDevice(device):
+    if device not in ('cpu', 'cuda', 'cuda:0', 'auto'):
+        raise ValueError('device must be cpu, cuda, cuda:0 or auto')
+    if device == 'auto':
+        return 'cuda' if torch.cuda.is_available() else 'cpu'
+    if device.startswith('cuda') and not torch.cuda.is_available():
+        raise RuntimeError('CUDA was explicitly requested, but CUDA is unavailable')
+    return device
+
+
+class _Model(torch.nn.Module):
+    def __init__(self, metadata):
+        super().__init__()
+        self.neuralNetworkType = metadata['neuralNetworkType']
+        self.nKlines = metadata['nKlines']
+        _hiddenSize = metadata['hiddenSize']
+        if self.neuralNetworkType == 'MLP':
+            self.hidden = torch.nn.Linear(self.nKlines * 6, _hiddenSize, device = 'cpu', dtype = torch.float32)
+        elif self.neuralNetworkType == 'CNN':
+            self.hidden = torch.nn.Conv1d(6, _hiddenSize, kernel_size = 3, padding = 1, device = 'cpu', dtype = torch.float32)
+        else:
+            self.hidden = torch.nn.RNN(6, _hiddenSize, batch_first = True, device = 'cpu', dtype = torch.float32)
+        self.output = torch.nn.Linear(_hiddenSize, 1, device = 'cpu', dtype = torch.float32)
+
+    def forward(self, inputData):
+        if inputData.ndim != 3 or tuple(inputData.shape[1:]) != (self.nKlines, 6):
+            raise ValueError('Model input must have shape [batch, nKlines, 6]')
+        if self.neuralNetworkType == 'MLP':
+            _hidden = torch.relu(self.hidden(inputData.flatten(start_dim = 1)))
+        elif self.neuralNetworkType == 'CNN':
+            _hidden = torch.relu(self.hidden(inputData.transpose(1, 2))).mean(dim = 2)
+        else:
+            _sequence, _state = self.hidden(inputData)
+            _hidden = _sequence[:, -1, :]
+        return torch.sigmoid(self.output(_hidden))
+
+
+def createModel(metadata):
+    """Create a fresh CPU float32 model for initialization or training."""
+    _validateMetadata(metadata)
+    return _Model(metadata)
+
+
+def validateModelState(metadata, stateDict):
+    """Validate metadata and complete CPU weights without allocating a model."""
+    _validateMetadata(metadata)
+    if not isinstance(stateDict, Mapping):
+        raise ValueError('A complete trained stateDict is required for inference')
+    _hiddenSize = metadata['hiddenSize']
+    _expected = {'output.weight': (1, _hiddenSize), 'output.bias': (1,)}
+    if metadata['neuralNetworkType'] == 'MLP':
+        _expected.update({'hidden.weight': (_hiddenSize, metadata['nKlines'] * 6), 'hidden.bias': (_hiddenSize,)})
+    elif metadata['neuralNetworkType'] == 'CNN':
+        _expected.update({'hidden.weight': (_hiddenSize, 6, 3), 'hidden.bias': (_hiddenSize,)})
+    else:
+        _expected.update({'hidden.weight_ih_l0': (_hiddenSize, 6), 'hidden.weight_hh_l0': (_hiddenSize, _hiddenSize),
+                          'hidden.bias_ih_l0': (_hiddenSize,), 'hidden.bias_hh_l0': (_hiddenSize,)})
+    if set(stateDict) != set(_expected):
+        raise ValueError('stateDict keys do not match the model architecture')
+    for _name, _tensor in stateDict.items():
+        if not isinstance(_tensor, torch.Tensor) or _tensor.device.type != 'cpu':
+            raise ValueError('stateDict tensors must be CPU tensors: ' + _name)
+        if _tensor.dtype != torch.float32 or _tensor.layout != torch.strided:
+            raise ValueError('stateDict tensors must be dense float32: ' + _name)
+        if tuple(_tensor.shape) != _expected[_name]:
+            raise ValueError('stateDict tensor shape mismatch: ' + _name)
+        if not torch.isfinite(_tensor).all().item():
+            raise ValueError('stateDict contains non-finite values: ' + _name)
+
+
+class _InferenceModel:
+    def __init__(self, model, nKlines, device):
+        self.__model = model
+        self.__nKlines = nKlines
+        self.__device = device
+
+    def getNKlines(self):
+        return self.__nKlines
+
+    def getDevice(self):
+        return self.__device
+
+    def forward(self, inputData):
+        if isinstance(inputData, torch.Tensor):
+            _input = inputData.detach().to(dtype = torch.float32)
+        else:
+            _input = torch.as_tensor(inputData, device = 'cpu', dtype = torch.float32)
+        _single = _input.ndim in (1, 2)
+        if _input.ndim == 1 and _input.numel() == self.__nKlines * 6:
+            _input = _input.reshape(1, self.__nKlines, 6)
+        elif _input.ndim == 2 and tuple(_input.shape) == (self.__nKlines, 6):
+            _input = _input.unsqueeze(0)
+        elif _input.ndim != 3 or tuple(_input.shape[1:]) != (self.__nKlines, 6):
+            raise ValueError('Input must have shape [6*nKlines], [nKlines, 6] or [batch, nKlines, 6]')
+        if _input.shape[0] < 1 or not torch.isfinite(_input).all().item():
+            raise ValueError('Input must contain a nonempty batch of finite values')
+        _input = _input.to(device = self.__device)
+        with torch.inference_mode():
+            _output = self.__model(_input)
+        return _output[0] if _single else _output
+
+
+def createInferenceModel(modelData, device = None):
+    """Load complete persisted parameters; never substitute a fresh model."""
+    if not isinstance(modelData, Mapping):
+        raise ValueError('Model data must be a mapping')
+    _validateMetadata(modelData)
+    _device = _resolveDevice(device if device is not None else modelData.get('device', 'auto'))
+    validateModelState(modelData, modelData.get('stateDict'))
+    _model = createModel(modelData)
+    _model.load_state_dict(modelData['stateDict'], strict = True)
+    _model.to(device = _device)
+    _model.eval()
+    return _InferenceModel(_model, modelData['nKlines'], _device)

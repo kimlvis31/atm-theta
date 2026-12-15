@@ -3,8 +3,8 @@ from common.comm import ipc
 from common.market_analysis import analyzers
 from common.market_data import aggregators
 import auxiliaries
-from common.neural_networks import neural_networks
-from common.neural_networks.model_store import loadModelData
+from common.neural_networks.model_registry import getInferenceModel
+from common.neural_networks.model_store import loadInferenceData
 import constants
 
 #Python Modules
@@ -345,15 +345,10 @@ class CurrencyAnalysis:
         mc  = self.__memCtrl
         try:
             for neuralNetworkCode in nns:
-                modelData = loadModelData(self.path_project, neuralNetworkCode)
+                modelData = loadInferenceData(self.path_project, neuralNetworkCode)
                 if modelData is None:
                     raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
-                nn = neural_networks.neuralNetwork_MLP(nKlines      = modelData['nKlines'],
-                                                       hiddenLayers = modelData['hiddenLayers'],
-                                                       outputLayer  = modelData['outputLayer'],
-                                                       device       = 'cpu')
-                nn.importConnectionsData(connections = modelData['connections'])
-                nn.setEvaluationMode()
+                nn = getInferenceModel(self.path_project, neuralNetworkCode, modelData)
                 nns[neuralNetworkCode] = nn
         except Exception as error:
             print(termcolor.colored(f"[ANALYZER] Unable to load saved neural network '{neuralNetworkCode}': {error}", 'light_red'))

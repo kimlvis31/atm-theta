@@ -462,14 +462,16 @@ class ResearchCoreSplitTests(unittest.TestCase):
         printError.assert_called_once()
 
     def testSimulationStartReachesMarketFetchWithAndWithoutStoredModel(self):
-        for useModel in (False, True):
+        for useModel in (False, True, 'missing', 'invalid'):
             with self.subTest(useModel = useModel):
                 network = mock.Mock()
                 networkFactory = mock.Mock(return_value = network)
-                storedModel = {'neuralNetworkCode': 'MODEL', 'nKlines': 2,
-                               'hiddenLayers': [{'size': 1}], 'outputLayer': {'size': 1},
-                               'connections': [('weight', 'i-0', [0, 1], '0.125')]}
-                loadModel = mock.Mock(return_value = storedModel)
+                storedModel = {'neuralNetworkCode': 'MODEL', 'formatVersion': 1, 'revision': 'research-v1',
+                               'neuralNetworkType': 'RNN', 'nKlines': 2, 'hiddenSize': 1,
+                               'device': 'auto', 'stateDict': {}}
+                loadModel = mock.Mock(return_value = None if useModel == 'missing' else storedModel)
+                if useModel == 'invalid':
+                    networkFactory.side_effect = ValueError('invalid model')
                 analyzerDependencies = types.SimpleNamespace(
                     constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda **kwargs: ({'BASE_0': {}}, []),
                     ANALYSIS_GENERATIONORDER = ('BASE',))
@@ -480,8 +482,8 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                              analyzers = analyzerDependencies, auxiliaries = auxiliaryDependencies,
                                              deque = deque, KLINTERVAL = 0, _FETCHCHUNKSIZE = 1440,
                                              trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
-                                             loadModelData = loadModel,
-                                             neural_networks = types.SimpleNamespace(neuralNetwork_MLP = networkFactory))
+                                             loadInferenceData = loadModel,
+                                             getInferenceModel = networkFactory)
                 simulation = Simulation.__new__(Simulation)
                 simulation.path_project = 'unused-project'
                 simulation.simulatorIndex = 0
@@ -500,7 +502,12 @@ class ResearchCoreSplitTests(unittest.TestCase):
                     fields[name] = {}
                 for name, value in fields.items():
                     setattr(simulation, '_Simulation__' + name, value)
+                simulation._Simulation__raiseSimulationError = mock.Mock()
                 simulation.start()
+                if useModel in ('missing', 'invalid'):
+                    simulation._Simulation__raiseSimulationError.assert_called_once_with(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
+                    self.assertFalse(any(call['functionID'] == 'fetchMarketData' for call in simulation.ipcA.calls))
+                    continue
                 marketRequests = [call for call in simulation.ipcA.calls if call['functionID'] == 'fetchMarketData']
                 self.assertEqual(len(marketRequests), 1)
                 self.assertEqual(marketRequests[0]['targetProcess'], 'DATAMANAGER')
@@ -509,9 +516,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 self.assertEqual(simulation._Simulation__nextAnalysisTarget, 100)
                 if useModel:
                     loadModel.assert_called_once_with('unused-project', 'MODEL')
-                    networkFactory.assert_called_once_with(nKlines = 2, hiddenLayers = storedModel['hiddenLayers'], outputLayer = storedModel['outputLayer'], device = 'cpu')
-                    network.importConnectionsData.assert_called_once_with(connections = storedModel['connections'])
-                    network.setEvaluationMode.assert_called_once()
+                    networkFactory.assert_called_once_with('unused-project', 'MODEL', storedModel)
                     self.assertIs(simulation._Simulation__neuralNetworks['MODEL'], network)
                 else:
                     loadModel.assert_not_called()

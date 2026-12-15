@@ -261,7 +261,7 @@ def linearize(intervalID, analysisCode, analysisResult):
 #ANALYZER FUNCTIONS -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 def get_maximum_market_data_reference_length(cac_iID):
     #[1]: Master Check
-    if not cac_iID['PSAR_Master']:
+    if not cac_iID['NNA_Master']:
         return 0
     
     #[2]: MMDRL
