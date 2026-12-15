@@ -11,6 +11,8 @@ boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
 restart_ranges uses the same inputs/window for six descriptor range fields:
 aggtrades, depths and metrics available/dummy ranges, in one bounded SELECT.
+compressed_coverage checks every compressed public market chunk against the
+50 explicitly named symbols' descriptor ranges; catalog and descriptors only.
 chunk_eof checks the catalog and saved minutes after the 04:26 ZIL backfill incident.
 metric_order replays synthetic minute boundaries in memory without a DB or client.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
@@ -453,6 +455,163 @@ def chunk_eof(conn):
                      invalid_time_rows=invalid, elapsed_ms=round((time.time()-before)*1000, 2))
 
 
+def compressed_coverage(conn, symbols):
+    """Re-evaluate the market chunk gate for target symbols from metadata only."""
+    started = time.time()
+    tables = ('klines', 'depths', 'aggtrades', 'metrics')
+    fields = {
+        'klines': ('kline_firstopents', 'klines_availableranges', 'klines_dummyranges'),
+        'depths': ('depth_firstopents', 'depths_availableranges', 'depths_dummyranges'),
+        'aggtrades': ('aggtrade_firstopents', 'aggtrades_availableranges', 'aggtrades_dummyranges'),
+        'metrics': ('metric_firstopents', 'metrics_availableranges', 'metrics_dummyranges'),
+    }
+    before = time.time()
+    with conn.cursor() as cur:
+        cur.execute("""SELECT hypertable_name, chunk_name,
+                             EXTRACT(EPOCH FROM range_start)::bigint,
+                             EXTRACT(EPOCH FROM range_end)::bigint
+                      FROM timescaledb_information.chunks
+                      WHERE hypertable_schema='public' AND hypertable_name=ANY(%s)
+                        AND is_compressed
+                      ORDER BY hypertable_name, range_start, chunk_name""", (list(tables),))
+        chunks = cur.fetchall()
+    chunk_query_ms = round((time.time()-before)*1000, 2)
+
+    values = []
+    for table in tables:
+        first, available, dummy = fields[table]
+        values.append("('"+table+"', d."+first+", d."+available+", d."+dummy+")")
+    before = time.time()
+    with conn.cursor() as cur:
+        cur.execute("SELECT d.symbol, r.table_name, r.first_ts, "
+                    "jsonb_typeof(r.available), "
+                    "CASE WHEN jsonb_typeof(r.available)='array' THEN jsonb_array_length(r.available) END, "
+                    "CASE WHEN jsonb_typeof(r.available)='array' AND jsonb_array_length(r.available)<=4096 "
+                    "THEN r.available END, jsonb_typeof(r.dummy), "
+                    "CASE WHEN jsonb_typeof(r.dummy)='array' THEN jsonb_array_length(r.dummy) END, "
+                    "CASE WHEN jsonb_typeof(r.dummy)='array' AND jsonb_array_length(r.dummy)<=4096 "
+                    "THEN r.dummy END "
+                    "FROM public.descriptors d CROSS JOIN LATERAL (VALUES " + ','.join(values) +
+                    ") AS r(table_name, first_ts, available, dummy) "
+                    "WHERE d.symbol=ANY(%s)", (list(symbols),))
+        descriptor_rows = cur.fetchall()
+    descriptor_query_ms = round((time.time()-before)*1000, 2)
+    descriptors = {}
+    for row in descriptor_rows:
+        symbol, table, first_ts, av_kind, av_count, av_ranges, du_kind, du_count, du_ranges = row
+        key = symbol, table
+        if key in descriptors:
+            raise ValueError('duplicate target descriptor table')
+        descriptors[key] = (first_ts, (av_kind, av_count, av_ranges),
+                            (du_kind, du_count, du_ranges))
+
+    def decode(item):
+        kind, count, ranges = item
+        if kind in (None, 'null'):
+            return []
+        if kind != 'array':
+            return None, 'malformed_ranges'
+        if count is None or count > 4096:
+            return None, 'range_limit'
+        if not isinstance(ranges, list) or len(ranges) != count or any(
+                not isinstance(pair, list) or len(pair) != 2
+                or any(type(value) is not int for value in pair) or pair[0] > pair[1]
+                for pair in ranges):
+            return None, 'malformed_ranges'
+        return ranges
+
+    def check(symbol, table, lower, upper):
+        item = descriptors.get((symbol, table))
+        if item is None:
+            return 'indeterminate', 'descriptor_missing'
+        first_ts, av_item, du_item = item
+        available, error = decode(av_item), None
+        if isinstance(available, tuple):
+            available, error = available
+        dummy, dummy_error = decode(du_item), None
+        if isinstance(dummy, tuple):
+            dummy, dummy_error = dummy
+        if error or dummy_error:
+            return 'indeterminate', error or dummy_error
+        if first_ts is not None and type(first_ts) is not int:
+            return 'indeterminate', 'invalid_first_open'
+        observed = available + dummy
+        if not observed:
+            return 'unobserved', 'empty_ranges'
+        first_observed = min(pair[0] for pair in observed)
+        last_observed = max(pair[1] for pair in observed)
+        if last_observed < lower:
+            return 'unobserved', 'ranges_before_chunk'
+        if first_ts is None:
+            return ('active', 'missing_first_open_before_chunk_end') if first_observed < upper else ('unobserved', 'ranges_after_chunk')
+        if upper <= first_ts:
+            return 'unobserved', 'chunk_before_first_open'
+        required_start = max(lower, first_ts)
+        for start, end in dummy:
+            if start < upper and required_start <= end:
+                return 'applicable', 'dummy_overlap'
+        covered_until = required_start
+        for start, end in sorted(available, key=lambda pair: pair[0]):
+            if end < covered_until:
+                continue
+            if covered_until < start:
+                return 'applicable', 'available_gap'
+            covered_until = max(covered_until, end+1)
+            if upper <= covered_until:
+                break
+        if covered_until < upper:
+            return 'applicable', 'available_gap'
+        return 'applicable', 'covered'
+
+    table_counts = Counter(row[0] for row in chunks)
+    emit('compressed_coverage_catalog', compressed_chunks=dict(table_counts), total_chunks=len(chunks),
+         chunk_query_ms=chunk_query_ms, descriptor_query_ms=descriptor_query_ms,
+         descriptor_rows=len(descriptor_rows), symbols=len(symbols),
+         max_ranges_per_field=4096, max_symbols=50, max_chunks_output=100000,
+         limitation='Metadata only; target-symbol verdicts omit other descriptors read by the global gate.')
+    if len(chunks) > 100000:
+        emit('compressed_coverage_incomplete', reason='compressed chunk output limit exceeded',
+             observed_chunks=len(chunks), limit=100000, elapsed_ms=round((time.time()-started)*1000, 2))
+        raise ValueError('compressed chunk limit exceeded; coverage incomplete')
+
+    overall = Counter()
+    by_table = defaultdict(Counter)
+    for table, name, lower, upper in chunks:
+        if lower is None or upper is None or lower >= upper:
+            emit('compressed_chunk', table=table, chunk=name, lower=lower, upper_exclusive=upper,
+                 state='indeterminate', reason='invalid_chunk_bounds')
+            overall['indeterminate'] += len(symbols)
+            by_table[table]['indeterminate'] += len(symbols)
+            continue
+        states, causes, examples, classifications = Counter(), Counter(), defaultdict(list), {}
+        for symbol in symbols:
+            state, cause = check(symbol, table, lower, upper)
+            states[state] += 1
+            causes[cause] += 1
+            classifications[symbol] = dict(state=state, cause=cause)
+            if len(examples[cause]) < EXAMPLES:
+                examples[cause].append(symbol)
+        overall.update(states)
+        by_table[table].update(states)
+        gate = ('blocked' if causes['dummy_overlap'] or causes['available_gap'] or
+                causes['missing_first_open_before_chunk_end'] else
+                'indeterminate_for_targets' if states['indeterminate'] else
+                'passes_for_targets' if states['applicable'] else 'not_applicable_for_targets')
+        emit('compressed_chunk', table=table, chunk=name, lower=lower, upper_exclusive=upper,
+             lower_utc=datetime.fromtimestamp(lower, timezone.utc).isoformat(),
+             upper_exclusive_utc=datetime.fromtimestamp(upper, timezone.utc).isoformat(),
+             symbol_states=dict(states), causes=dict(causes), examples=dict(examples),
+             symbol_classifications=classifications,
+             target_gate=gate, global_gate='indeterminate_out_of_target_descriptors_not_read')
+    emit('compressed_coverage_summary', symbol_states=dict(overall), table_states={key: dict(value) for key, value in by_table.items()},
+         elapsed_ms=round((time.time()-started)*1000, 2), chunk_query_ms=chunk_query_ms,
+         descriptor_query_ms=descriptor_query_ms, metadata_queries=2,
+         descriptor_range_limit=4096, examples_per_cause=EXAMPLES,
+         limitation='No market data rows read. A target pass cannot prove the global function passes '
+                    'because it iterates descriptors outside the supplied 50-symbol set.')
+
+
+
 class LiveMultisymbolRecheck(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_MULTI_RECHECK') == 'metric_order', 'explicit metric_order required')
     def test_metric_order(self):
@@ -545,18 +704,23 @@ class LiveMultisymbolRecheck(unittest.TestCase):
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'archived_recent', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'archived_recent', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs', 'compressed_coverage'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
-            if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges'):
+            if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges', 'compressed_coverage'):
                 from test_live_multisymbol import valid_symbol
                 symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
                 if len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols)):
                     raise ValueError('exactly 50 explicit symbols required')
-                lower, upper = int(os.environ['ATM_MULTI_START']), int(os.environ['ATM_MULTI_UNTIL'])
-                if not (0 < lower < upper <= int(time.time())//60*60 and lower % 60 == upper % 60 == 0 and upper-lower <= 21600):
-                    raise ValueError('closed aligned window <=6h required')
-                emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols)
+                if mode == 'compressed_coverage':
+                    emit('recheck_start', mode=mode, symbols=symbols, chunk_limit=100000,
+                         range_limit_per_field=4096, database_queries=2,
+                         limitation='Compressed chunk catalog and target descriptors only; no market data rows.')
+                else:
+                    lower, upper = int(os.environ['ATM_MULTI_START']), int(os.environ['ATM_MULTI_UNTIL'])
+                    if not (0 < lower < upper <= int(time.time())//60*60 and lower % 60 == upper % 60 == 0 and upper-lower <= 21600):
+                        raise ValueError('closed aligned window <=6h required')
+                    emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols)
             elif mode == 'archived':
                 path = Path(os.environ['ATM_MULTI_CORELOG'])
                 if not path.is_file() or path.name != '2026-12-13.log':
@@ -626,6 +790,8 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     metric_ranges(conn, symbols, lower, upper)
                 elif mode == 'restart_ranges':
                     restart_ranges(conn, symbols, lower, upper)
+                elif mode == 'compressed_coverage':
+                    compressed_coverage(conn, symbols)
                 elif mode in ('confirm', 'boundaries'):
                     confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
                 elif mode == 'archived_recent':
