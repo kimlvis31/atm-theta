@@ -9,6 +9,10 @@ Lock waits add one bounded catalog-only evidence query; errors do not stop sampl
 ATM_MULTI_TIMING=locks takes one such snapshot and exits (no process/symbol inputs).
 ATM_MULTI_TIMING=metric_scope takes one catalog-only writer/chunk-lock snapshot.
 It requires no process/symbol inputs and never reads market rows or returns SQL.
+ATM_MULTI_TIMING=metric_catalog maps sampled lock OIDs from an existing exact
+ATM_MULTI_STAGE_LOG JSONL path under this repository's logs/live directory.
+It reads at most the last 16 MiB/256 snapshots, requires no live writer/process,
+and uses the same read-only connection/timeouts as metric_scope.
 ATM_MULTI_TIMING=metric_follow tails an existing ATM_MULTI_STAGE_LOG JSONL file.
 It requires ATM_MULTI_PID, ATM_MULTI_CREATED and ATM_COLLECTION_PORT, plus
 ATM_MULTI_UNTIL unless ATM_MULTI_FOLLOW=1 follows the identity without a time limit.
@@ -111,7 +115,7 @@ METRIC_SCOPE = r"""WITH activity AS MATERIALIZED (
 ), members AS MATERIALIZED (
  SELECT a.* FROM activity a JOIN leaders w ON COALESCE(a.leader_pid,a.pid)=w.pid
 ), public_chunks AS MATERIALIZED (
- SELECT c.oid AS original_oid, n.nspname AS original_namespace
+ SELECT c.oid AS original_oid, n.nspname AS original_namespace, c.relname AS original_name
  FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid
  JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE i.inhparent='public.metrics'::regclass
@@ -124,6 +128,23 @@ METRIC_SCOPE = r"""WITH activity AS MATERIALIZED (
  SELECT COALESCE(a.leader_pid,a.pid) AS leader, l.mode, l.granted, l.namespace,
         count(*) AS lock_count, count(DISTINCT l.relation_oid) AS relation_count
  FROM locks l JOIN members a ON a.pid=l.pid GROUP BY 1,2,3,4
+), write_oids AS MATERIALIZED (
+ SELECT DISTINCT COALESCE(a.leader_pid,a.pid) AS leader, l.relation_oid
+ FROM locks l JOIN members a ON a.pid=l.pid
+ WHERE l.mode='RowExclusiveLock' AND l.granted
+), write_sample AS MATERIALIZED (
+ SELECT leader, relation_oid FROM (
+   SELECT *, row_number() OVER (PARTITION BY leader ORDER BY relation_oid) AS position
+   FROM write_oids) s WHERE position<=64
+), write_ranges AS MATERIALIZED (
+ SELECT s.leader, s.relation_oid,
+        EXTRACT(EPOCH FROM ch.range_start)::float8 AS range_start_epoch,
+        EXTRACT(EPOCH FROM ch.range_end)::float8 AS range_end_epoch
+ FROM write_sample s JOIN public_chunks c ON c.original_oid=s.relation_oid
+ LEFT JOIN timescaledb_information.chunks ch
+   ON ch.chunk_schema=c.original_namespace AND ch.chunk_name=c.original_name
+  AND ch.hypertable_schema='public' AND ch.hypertable_name='metrics'
+ WHERE EXISTS (SELECT 1 FROM write_sample)
 )
 SELECT jsonb_build_object(
  'leaders_limit',16,
@@ -133,6 +154,10 @@ SELECT jsonb_build_object(
  'query_buffer_bytes',pg_size_bytes(current_setting('track_activity_query_size')),
  'writers',COALESCE((SELECT jsonb_agg(jsonb_build_object(
    'backend',w.pid, 'kind',w.kind,
+   'statement_seconds',EXTRACT(EPOCH FROM clock_timestamp()-w.query_start)::float8,
+   'write_chunk_count',(SELECT count(*) FROM write_oids s WHERE s.leader=w.pid),
+   'write_chunks',COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM write_ranges s
+                           WHERE s.leader=w.pid),'[]'::jsonb),
    'parallel_workers',(SELECT count(*) FROM members m WHERE m.leader_pid=w.pid),
    'query_visibility',CASE WHEN w.query IS NULL OR w.query='<insufficient privilege>' THEN 'unavailable'
      WHEN octet_length(w.query)>=pg_size_bytes(current_setting('track_activity_query_size'))-4
@@ -159,6 +184,154 @@ SELECT jsonb_build_object(
    SELECT * FROM locks ORDER BY pid,relation_oid,mode,granted LIMIT 64) d), '[]'::jsonb),
  'chunk_relation_locks_total',(SELECT count(*) FROM locks),
  'chunk_relation_locks_truncated',(SELECT count(*)>64 FROM locks))"""
+
+
+# Match only original, still-present direct metrics children; no market rows.
+METRIC_CATALOG = """SELECT c.oid::bigint,
+ EXTRACT(EPOCH FROM ch.range_start)::float8,
+ EXTRACT(EPOCH FROM ch.range_end)::float8
+ FROM unnest(%s::oid[]) requested(oid)
+ JOIN pg_class c ON c.oid=requested.oid
+ JOIN pg_namespace n ON n.oid=c.relnamespace
+ JOIN pg_inherits i ON i.inhrelid=c.oid AND i.inhparent='public.metrics'::regclass
+ LEFT JOIN timescaledb_information.chunks ch
+   ON ch.chunk_schema=n.nspname AND ch.chunk_name=c.relname
+  AND ch.hypertable_schema='public' AND ch.hypertable_name='metrics'"""
+
+
+def write_chunk_summary(chunks, total):
+    """Summarize distinct sampled original chunk intervals, never batch bounds."""
+    ranges = sorted((c['range_start_epoch'], c['range_end_epoch']) for c in chunks
+                    if c.get('range_start_epoch') is not None
+                    and c.get('range_end_epoch') is not None)
+    gaps, right = [], None
+    for start, end in ranges:
+        if right is not None and start > right:
+            gaps.append(start-right)
+        right = end if right is None else max(right, end)
+    return dict(sample_count=len(chunks), relation_count=total,
+                sample_truncated=total > len(chunks), mapped_range_count=len(ranges),
+                min_separation_gap_seconds=min(gaps) if gaps else None,
+                disjoint_write_chunk_evidence=bool(gaps), separated_gap_count=len(gaps),
+                chunks=chunks,
+                limitation='Distinct granted RowExclusiveLock original chunks, cumulative for the '
+                           'transaction; sample count is distinct chunks, not executions. Ranges '
+                           'are catalog partition bounds, not exact batch or actual written-time '
+                           'bounds. No positive gap does not prove contiguous writes. '
+                           'Compressed/other relations are unattributed; catalog may have changed.')
+
+
+def metric_scope_evidence(evidence):
+    for writer in evidence.get('writers', []):
+        writer['write_chunk_scope'] = write_chunk_summary(
+            writer.pop('write_chunks', []), writer.pop('write_chunk_count', 0))
+    return evidence
+
+
+def metric_catalog(emit):
+    """Attribute bounded historical lock samples using current catalogs only."""
+    from collections import deque
+
+    path = Path(os.environ['ATM_MULTI_STAGE_LOG']).resolve(strict=True)
+    recording = Path(__file__).resolve().parents[2] / 'logs' / 'live'
+    if (not path.is_file() or path.suffix.lower() != '.jsonl'
+            or not path.is_relative_to(recording.resolve())):
+        raise ValueError('Metric catalog source must be an existing logs/live file')
+    samples, oids = deque(maxlen=256), set()
+    limit = 16*1024*1024
+    with path.open('rb') as source:
+        size = source.seek(0, os.SEEK_END)
+        offset = max(0, size-limit)
+        source.seek(offset)
+        content = source.read(limit)
+    lines = content.splitlines()
+    if offset:
+        lines = lines[1:]  # May start mid-record; never interpret a fragment.
+    for line in lines:
+        if len(line) > 256*1024:
+            continue
+        try:
+            event = json.loads(line)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(event, dict) or event.get('event') != 'metric_scope_snapshot':
+            continue
+        evidence = event.get('evidence')
+        if not isinstance(evidence, dict):
+            continue
+        samples.append((event.get('epoch'), evidence))
+    # Only sampled numeric relation identities reach SQL; no incoming SQL/data.
+    for _, evidence in samples:
+        for lock in (evidence.get('chunk_relation_locks') or [])[:64]:
+            oid = lock.get('relation_oid') if isinstance(lock, dict) else None
+            if type(oid) is int and 0 < oid < 2**32 and len(oids) < 1024:
+                oids.add(oid)
+    conn = None
+    catalog, report = {}, None
+    try:
+        if oids:
+            conn = connect()
+            with conn.cursor() as cursor:
+                cursor.execute('SET jit = off')
+                cursor.execute("SET statement_timeout = '350ms'")
+                cursor.execute("SET lock_timeout = '100ms'")
+            end = time.monotonic()+2.0
+
+            def deadline():
+                if time.monotonic() >= end:
+                    raise ObservationStopped('deadline')
+
+            rows, report = query(conn, METRIC_CATALOG, (sorted(oids),), deadline)
+            catalog = {oid: dict(relation_oid=oid, range_start_epoch=start,
+                                 range_end_epoch=finish) for oid, start, finish in rows}
+        for stamped, evidence in samples:
+            activity = {a['backend']: a for a in (evidence.get('activity') or [])
+                        if isinstance(a, dict) and type(a.get('backend')) is int}
+            grouped, sampled = {}, set()
+            for lock in (evidence.get('chunk_relation_locks') or [])[:64]:
+                if not isinstance(lock, dict) or type(lock.get('relation_oid')) is not int:
+                    continue
+                oid, backend = lock['relation_oid'], lock.get('pid')
+                if oid in oids:
+                    sampled.add(oid)
+                if (type(backend) is not int or lock.get('mode') != 'RowExclusiveLock'
+                        or lock.get('granted') is not True):
+                    continue
+                leader = activity.get(backend, {}).get('leader', backend)
+                if type(leader) is int:
+                    grouped.setdefault(leader, set()).add(oid)
+            writers = []
+            for leader, captured in sorted(grouped.items()):
+                chunks = [catalog.get(oid, dict(relation_oid=oid, range_start_epoch=None,
+                                                range_end_epoch=None)) for oid in sorted(captured)]
+                age = activity.get(leader, {}).get('statement_seconds')
+                totals = [s.get('relation_count') for s in (evidence.get('lock_summary') or [])
+                          if isinstance(s, dict) and s.get('leader') == leader
+                          and s.get('mode') == 'RowExclusiveLock' and s.get('granted') is True
+                          and type(s.get('relation_count')) is int]
+                total = max([len(captured)] + totals)
+                writers.append(dict(leader=leader,
+                                    statement_seconds=age if isinstance(age, (int, float)) else None,
+                                    count_source='lock_summary' if totals else 'captured_only',
+                                    write_chunk_scope=write_chunk_summary(chunks, total)))
+            emit('metric_catalog_snapshot', epoch=time.time(),
+                 source_epoch=stamped if isinstance(stamped, (int, float)) else None,
+                 writers=writers, captured_write_locks=bool(grouped),
+                 sampled_locks=[catalog.get(oid, dict(relation_oid=oid, range_start_epoch=None,
+                                                      range_end_epoch=None)) for oid in sorted(sampled)],
+                 source_locks_truncated=evidence.get('chunk_relation_locks_truncated') is True,
+                 limitation='Current catalog attribution of recorded sampled OIDs only; OIDs may '
+                            'have been dropped/reused. Ranges cover captured locks only; counts '
+                            'use source lock_summary when available. Source '
+                            'truncation may omit write locks. Missing RowExclusiveLock entries '
+                            'permit catalog-only sampled-lock mapping, no write-scope inference.')
+        emit('metric_catalog_complete', epoch=time.time(), source_log=str(path),
+             bytes_read=len(content), initial_offset=offset, source_bytes_at_open=size,
+             snapshot_limit=256, snapshots=len(samples), oid_limit=1024, requested_oids=len(oids),
+             query=report, statement_timeout_ms=350, lock_timeout_ms=100)
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 class ObservationStopped(Exception):
@@ -270,7 +443,7 @@ def metric_follow(emit):
 
             rows, report = query(conn, METRIC_SCOPE, None, scope_deadline)
             emit('metric_scope_snapshot', epoch=report['started_epoch'], query=report,
-                 source_stage_epoch=stamped, evidence=rows[0][0], statement_timeout_ms=350,
+                 source_stage_epoch=stamped, evidence=metric_scope_evidence(rows[0][0]), statement_timeout_ms=350,
                  lock_timeout_ms=100,
                  limitation='Triggered by a fresh matching stage_sample; catalog-only snapshot. '
                             'Same limits and attribution caveats as metric_scope mode.')
@@ -487,12 +660,17 @@ class LiveMultisymbolTiming(unittest.TestCase):
         if mode == 'metric_follow':
             metric_follow(emit)
             return
-        if mode not in ('observe', 'stages', 'locks', 'metric_scope'):
+        if mode not in ('observe', 'stages', 'locks', 'metric_scope', 'metric_catalog'):
             self.skipTest('Explicit ATM_MULTI_TIMING required')
         conn = None
         reason = 'failed'
         cycles = snapshots = 0
         try:
+            if mode == 'metric_catalog':
+                metric_catalog(emit)
+                cycles = 1
+                reason = 'snapshot_complete'
+                return
             if mode == 'metric_scope':
                 conn = connect()
                 end = time.monotonic()+2.0
@@ -507,18 +685,20 @@ class LiveMultisymbolTiming(unittest.TestCase):
                     cursor.execute("SET lock_timeout = '100ms'")
                 rows, report = query(conn, METRIC_SCOPE, None, scope_deadline)
                 emit('metric_scope_snapshot', epoch=report['started_epoch'], query=report,
-                     evidence=rows[0][0], statement_timeout_ms=350, lock_timeout_ms=100,
+                     evidence=metric_scope_evidence(rows[0][0]), statement_timeout_ms=350, lock_timeout_ms=100,
                      limitation='Single catalog snapshot; at most 16 active metric leaders and 64 '
                                 'detailed chunk relation locks. Lock summaries include all matched '
                                 'relation locks for selected leaders and workers. Locks accumulate '
                                 'through the transaction, not necessarily current-query scans or IO. '
                                 'Chunk identities come from direct pg_inherits children of public.metrics; '
-                                'chunk time ranges are not queried. Workers may exit during sampling. '
+                                'At most 64 distinct granted write chunk ranges per leader are mapped '
+                                'from catalogs. These are cumulative transaction locks, not exact '
+                                'batch or actual written-time bounds. Workers may exit during sampling. '
                                 'Below-buffer query capture plus a complete terminal time BETWEEN '
                                 'permits epoch extraction; near-limit text is never parsed. '
                                 'Permissions may hide writers; absent rows do not prove no writer. '
                                 'Compressed and other relation access cannot be attributed; '
-                                'no Timescale catalogs or market rows are read.')
+                                'Timescale chunk catalogs only; no market rows are read.')
                 cycles = 1
                 reason = 'snapshot_complete'
                 return
