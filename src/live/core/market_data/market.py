@@ -20,6 +20,7 @@ import re
 from collections        import deque
 from datetime           import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from operator           import itemgetter
 from psycopg2           import sql
 from psycopg2.pool      import ThreadedConnectionPool
 from psycopg2.extras    import execute_values, execute_batch
@@ -157,6 +158,8 @@ PGQUERY_FETCHSAVE_DRANGES = {'kline':    "UPDATE descriptors SET klines_dummyran
 _STORAGEINSERT_PLAIN_MINROWS = 1000
 _STORAGE_CONFLICT_QUERIES = {}
 _STORAGE_INSERT_IGNORE = {target: query+' ON CONFLICT (time, symbol) DO NOTHING' for target, query in PGQUERY_FETCHSAVE_DATA.items()}
+_STORAGE_ROW_TIME = itemgetter(0)
+_STORAGE_TIME_BOUND_MAX = 2**53
 
 def mergeRangeToRanges(ranges, range_new):
     if ranges is None: 
@@ -869,7 +872,7 @@ class Worker:
         differences = ' OR '.join(f'(stored.{name} IS NOT NULL AND incoming.{name} IS NOT NULL AND stored.{name} IS DISTINCT FROM incoming.{name})'
                                   for name in fields)
         diagnostic = (f'SELECT count(*) FROM {table} stored JOIN (VALUES %s) incoming({columns}) '
-                      'ON stored.time=incoming.time AND stored.symbol=incoming.symbol WHERE '+differences)
+                      'ON stored.time=incoming.time AND stored.symbol=incoming.symbol WHERE ('+differences+')')
         # A VALUES column containing only NULL resolves to TEXT without an
         # explicit type, including inside UNION; keep diagnostics schema-typed.
         diagnostic_types = {'symbol': 'text', 't_open': 'bigint', 't_close': 'bigint',
@@ -879,6 +882,21 @@ class Worker:
         cached = (insert, repair, diagnostic, diagnostic_template)
         _STORAGE_CONFLICT_QUERIES[target] = cached
         return cached
+
+    def __storageTimeBoundedQuery(self, query, column, rows):
+        timestamps = list(map(_STORAGE_ROW_TIME, rows))
+        try:
+            first, last = min(timestamps), max(timestamps)
+        except TypeError:
+            first = last = None
+        # Normal Unix integers need no float conversion or SQL adapter objects.
+        if (type(first) is int and type(last) is int and
+                -_STORAGE_TIME_BOUND_MAX <= first <= last <= _STORAGE_TIME_BOUND_MAX):
+            return query+f' AND {column} BETWEEN to_timestamp({first}) AND to_timestamp({last})'
+        # Retain the original values for fractional or other numeric inputs.
+        first, last = min(timestamps, key=float), max(timestamps, key=float)
+        return sql.SQL(query+' AND '+column+' BETWEEN to_timestamp({}) AND to_timestamp({})').format(
+            sql.Literal(first), sql.Literal(last))
 
     def __writeStorageRows(self, pgCursor, target, rows, insertStatus = None):
         if insertStatus is not None:
@@ -908,7 +926,8 @@ class Worker:
             if insertStatus is not None:
                 insertStatus['fresh'] = False
             insert, repair, diagnostic, diagnostic_template = self.__storageConflictQueries(target)
-            execute_values(cur=pgCursor, sql=diagnostic, argslist=page,
+            diagnostic_bounded = self.__storageTimeBoundedQuery(diagnostic, 'stored.time', page)
+            execute_values(cur=pgCursor, sql=diagnostic_bounded, argslist=page,
                            template=diagnostic_template, page_size=1000)
             conflicts = pgCursor.fetchone()[0]
             if conflicts:
@@ -1141,6 +1160,43 @@ class Worker:
         finally:
             pgCursor.execute('RELEASE SAVEPOINT market_data_recompression')
 
+    def __subtractMetricRanges(self, previous, recovered):
+        if not previous:
+            return []
+        if not recovered:
+            return previous
+        if not isinstance(previous, (list, tuple)) or not isinstance(recovered, (list, tuple)):
+            return subtractRangesFromRanges(previous, recovered)
+        # The linear walk requires sorted, disjoint integer intervals. Preserve
+        # the original behavior for all other inputs, including malformed ones.
+        for ranges in (previous, recovered):
+            last_end = None
+            for interval in ranges:
+                if (not isinstance(interval, (list, tuple)) or len(interval) != 2 or
+                        type(interval[0]) is not int or type(interval[1]) is not int or
+                        interval[1] < interval[0] or
+                        (last_end is not None and interval[0] <= last_end)):
+                    return subtractRangesFromRanges(previous, recovered)
+                last_end = interval[1]
+        remaining = []
+        index = 0
+        for interval in previous:
+            start, end = interval
+            while index < len(recovered) and recovered[index][1] < start:
+                index += 1
+            after = start
+            while index < len(recovered) and recovered[index][0] <= end:
+                cut_start, cut_end = recovered[index]
+                if after < cut_start:
+                    remaining.append([after, cut_start-1])
+                after = max(after, cut_end+1)
+                if end < after:
+                    break
+                index += 1
+            if after <= end:
+                remaining.append(interval if after == start else [after, end])
+        return remaining
+
     def __refreshMetricDummyRanges(self, pgCursor, rows, updates, fresh = False):
         if not rows:
             return
@@ -1163,17 +1219,19 @@ class Worker:
             partial_rows = []
         query = ("WITH incoming(time,symbol) AS (VALUES %s) "
                  "SELECT m.symbol,m.t_open,m.t_close FROM metrics m JOIN incoming i ON m.time=i.time AND m.symbol=i.symbol "
-                 f"WHERE m.mtype={FORMATTEDDATATYPE_INCOMPLETE} OR "
+                 f"WHERE (m.mtype={FORMATTEDDATATYPE_INCOMPLETE} OR "
                  "((m.open_interest IS NULL OR m.open_interest_value IS NULL OR m.long_short_ratio IS NULL) AND "
-                 "(m.open_interest IS NOT NULL OR m.open_interest_value IS NOT NULL OR m.long_short_ratio IS NOT NULL))")
+                 "(m.open_interest IS NOT NULL OR m.open_interest_value IS NOT NULL OR m.long_short_ratio IS NOT NULL)))")
         for offset in range(0, len(partial_rows), 1000):
-            execute_values(cur=pgCursor, sql=query, argslist=[(r[0], r[1]) for r in partial_rows[offset:offset+1000]],
+            page = [(r[0], r[1]) for r in partial_rows[offset:offset+1000]]
+            query_bounded = self.__storageTimeBoundedQuery(query, 'm.time', page)
+            execute_values(cur=pgCursor, sql=query_bounded, argslist=page,
                            template='(to_timestamp(%s), %s)', page_size=1000)
             for symbol, start, end in pgCursor.fetchall():
                 incomplete.setdefault(symbol, []).append([start, end])
         for symbol, ranges in recovered.items():
             previous = updates.get(symbol, self.__marketData[symbol]['metrics_dummyRanges'])
-            remaining = subtractRangesFromRanges(previous, self.__mergeStorageRanges(None, ranges))
+            remaining = self.__subtractMetricRanges(previous, self.__mergeStorageRanges(None, ranges))
             updates[symbol] = self.__mergeStorageRanges(remaining, incomplete.get(symbol))
 
     def __pp_saveStreamedData(self):

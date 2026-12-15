@@ -12,6 +12,9 @@ ATM_WRITER_FINAL_READ_ONLY=1 defers observer COUNT/visibility SELECTs until all
 input commits are profiled; commit completion is the comparison clock, followed
 by one final verification. In this mode progress prints every 30 seconds.
 Independent read-only mode: ATM_DIAG_WRITER_EXPLAIN=1 (no writer/container needed).
+ATM_DIAG_STORAGE_CHUNK_BOUNDS=1 compares fc85713/current Worker SQL in
+the approved isolated lab: unrelated chunk locks and 16 interleaved timing pairs.
+ATM_DIAG_STORAGE_LIVE_SHAPE=1 selects 50 symbols at 03:15/03:16 (100 rows).
 Run: python tests/run_tests.py test_live_history_writer
 
 The caller owns the approved ephemeral container. No files, Docker commands,
@@ -472,6 +475,246 @@ class StorageCompressionGateTests(unittest.TestCase):
                     self.assertTrue(cur.fetchone()[0])
                 conn.rollback()  # No replacement jobs or test rows escape this isolated transaction.
             finally:
+                conn.close()
+
+
+class StorageChunkBoundsTests(unittest.TestCase):
+    def testMetricRangeSubtractionMatchesOriginal(self):
+        import subprocess
+        import types
+        from live.core.market_data import market
+
+        subtract = getattr(market.Worker.__new__(market.Worker), '_Worker__subtractMetricRanges', None)
+        if subtract is None:
+            self.skipTest('Worker does not implement __subtractMetricRanges')
+        source = Path(market.__file__).resolve()
+        root = Path(subprocess.check_output(
+            ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        baseline = subprocess.check_output(
+            ['git', '--no-replace-objects', '-C', str(root), 'show',
+             'fc85713:'+source.relative_to(root).as_posix()])
+        original = types.ModuleType('_metric_range_subtraction_baseline')
+        original.__file__ = str(source)
+        exec(compile(baseline, str(source)+'@fc85713', 'exec'), original.__dict__)
+        cases = (
+            ('empty', [], []),
+            ('empty_previous', [], [[0, 3]]),
+            ('empty_recovered', [[0, 3]], []),
+            ('singleton_retained', [[3, 3]], [[4, 4]]),
+            ('singleton_removed', [[3, 3]], [[3, 3]]),
+            ('overlapping', [[0, 10]], [[-2, 2], [8, 12]]),
+            ('contiguous', [[0, 2], [3, 5]], [[2, 3]]),
+            ('split', [[0, 10]], [[3, 5]]),
+            ('negative_bounds', [[-10, -1], [2, 7]], [[-8, -4], [-1, 3]]),
+            ('unordered_previous', [[20, 30], [-10, -1], [2, 7]], [[-5, 4], [22, 24]]),
+            ('unordered_recovered', [[-10, -1], [2, 7], [20, 30]], [[22, 24], [-5, 4]]),
+        )
+        for name, previous, recovered in cases:
+            with self.subTest(case=name):
+                expected = original.subtractRangesFromRanges(
+                    [row[:] for row in previous], [row[:] for row in recovered])
+                actual = subtract([row[:] for row in previous], [row[:] for row in recovered])
+                self.assertEqual(actual, expected)
+
+    def testOriginalAndBoundedQueriesUnderUnrelatedChunkLock(self):
+        if os.environ.get('ATM_DIAG_STORAGE_CHUNK_BOUNDS') != '1':
+            self.skipTest('Requires ATM_DIAG_STORAGE_CHUNK_BOUNDS=1 and the approved isolated lab')
+        import statistics
+        import subprocess
+        import types
+        import psycopg2
+        from psycopg2 import sql
+        from psycopg2.extras import execute_values
+        from edge_inputs import lab, T
+        from live.core.market_data import market
+
+        source = Path(market.__file__).resolve()
+        root = Path(subprocess.check_output(
+            ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        revision = subprocess.check_output(
+            ['git', '-C', str(root), 'rev-parse', 'fc85713^{commit}'], text=True).strip()
+        baseline = subprocess.check_output(
+            ['git', '--no-replace-objects', '-C', str(root), 'show',
+             revision+':'+source.relative_to(root).as_posix()])
+        original = types.ModuleType('_storage_chunk_bounds_baseline')
+        original.__file__ = str(source)
+        exec(compile(baseline, str(source)+'@'+revision, 'exec'), original.__dict__)
+        variants = {'old': original, 'new': market}
+        live_shape = os.environ.get('ATM_DIAG_STORAGE_LIVE_SHAPE') == '1'
+        count, pairs = (100 if live_shape else 1001), 16
+        symbols = tuple(f'BOUNDS_{index:02d}' for index in range(50)) if live_shape else ('BOUNDS_A', 'BOUNDS_B')
+        start = T+3*3600+15*60 if live_shape else T
+        end = start+(60 if live_shape else (count-1)*60)+59
+
+        def coordinates(index):
+            return (start+(index//50)*60, symbols[index % 50]) if live_shape else (T+index*60, symbols[index % 2])
+        # Reversed evens followed by odds: neither page endpoint bounds the page.
+        order = list(range(0, count, 2))[::-1]+list(range(1, count, 2))
+        seed, incoming = {'kline': [], 'metric': []}, {'kline': [], 'metric': []}
+        fetched, empty = market.FORMATTEDDATATYPE_FETCHED, market.FORMATTEDDATATYPE_EMPTY
+        partial = market.FORMATTEDDATATYPE_INCOMPLETE
+        metric_seed = ((10., None, None, partial), (10., 20., None, partial),
+                       (None, None, None, empty), (10., 20., 3., fetched))
+        metric_input = ((None, 20., 3., partial), (99., None, None, partial),
+                        (None, None, 3., partial), (99., None, 9., partial))
+        for index in order:
+            tick, symbol = coordinates(index)
+            seed['kline'].append((tick, symbol, tick, tick+59, 1000.+index, 3., 1.,
+                                  None if index % 2 else 2., 5, 2., 4., 1., 2.,
+                                  empty if index % 2 else fetched))
+            incoming['kline'].append((tick, symbol, tick, tick+59, 2000.+index,
+                                      3., 1., 8., 5, 2., 4., 1., 2., fetched))
+            seed['metric'].append((tick, symbol, tick, tick+59)+metric_seed[index % 4])
+            incoming['metric'].append((tick, symbol, tick, tick+59)+metric_input[index % 4])
+
+        with lab() as (settings, schema):
+            conn, locker = psycopg2.connect(**settings), psycopg2.connect(**settings)
+            try:
+                # Disable only this test schema's policies, keeping synthetic old
+                # chunks uncompressed throughout lock and timing comparisons.
+                with conn.cursor() as cur:
+                    cur.execute("SELECT job_id FROM timescaledb_information.jobs "
+                                "WHERE hypertable_schema=%s AND proc_name='policy_compression'", (schema,))
+                    for job, in cur.fetchall():
+                        cur.execute('SELECT alter_job(%s,scheduled=>false)', (job,))
+                    for target in seed:
+                        table = target+'s'
+                        ancient = [(T-(week+4)*7*86400, 'BOUNDS_OLD') for week in range(32)]
+                        execute_values(cur, sql.SQL('INSERT INTO {}(time,symbol) VALUES %s').format(
+                            sql.Identifier(table)).as_string(cur), ancient,
+                            template='(to_timestamp(%s),%s)')
+                conn.commit()
+
+                def reset(target):
+                    # Untimed reset makes every variant see identical conflicts
+                    # and missing fields, including repairs made by the prior run.
+                    with conn.cursor() as cur:
+                        cur.execute(sql.SQL('DELETE FROM {} WHERE time>=to_timestamp(%s) '
+                                            'AND time<=to_timestamp(%s)').format(sql.Identifier(target+'s')),
+                                    (start, end))
+                        execute_values(cur, market.PGQUERY_FETCHSAVE_DATA[target], seed[target],
+                                       template=market.PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
+                    conn.commit()
+
+                def worker_for(module):
+                    worker = module.Worker.__new__(module.Worker)
+                    worker._Worker__logger = lambda **unused: None
+                    worker._Worker__marketData = {
+                        symbol: {'metrics_dummyRanges': [[coordinates(i)[0], coordinates(i)[0]+59]
+                                                         for i in range(count) if coordinates(i)[1] == symbol]}
+                        for symbol in symbols}
+                    return worker
+
+                workers = {module: worker_for(module) for module in variants.values()}
+
+                def operation(label, module):
+                    worker, updates = workers[module], {}
+                    with conn.cursor() as cur:
+                        if label == 'metric_readback':
+                            worker._Worker__refreshMetricDummyRanges(cur, incoming['metric'], updates, False)
+                            result = updates
+                        else:
+                            target = label.removeprefix('write_')
+                            status = {}
+                            rows = worker._Worker__writeStorageRows(cur, target, incoming[target], status)
+                            if target == 'metric':
+                                worker._Worker__refreshMetricDummyRanges(cur, rows, updates, status.get('fresh', False))
+                            result = updates
+                    conn.commit()
+                    return result
+
+                labels = ('write_kline', 'metric_readback', 'write_metric')
+                snapshots = {}
+                for name, module in variants.items():
+                    for target in seed:
+                        reset(target)
+                        updates = operation('write_'+target, module)
+                        with conn.cursor() as cur:
+                            columns = 't_open,symbol,p_open,p_close,ktype' if target == 'kline' else (
+                                't_open,symbol,open_interest,open_interest_value,long_short_ratio,mtype')
+                            cur.execute(sql.SQL('SELECT '+columns+' FROM {} WHERE time>=to_timestamp(%s) '
+                                                'AND time<=to_timestamp(%s) ORDER BY time,symbol').format(
+                                                    sql.Identifier(target+'s')), (start, end))
+                            rows = cur.fetchall()
+                        conn.rollback()
+                        self.assertEqual(len(rows), count)
+                        for index, row in enumerate(rows):
+                            tick, symbol = coordinates(index)
+                            expected = ((tick, symbol, 1000.+index,
+                                         8. if index % 2 else 2., fetched) if target == 'kline' else
+                                        (tick, symbol)+
+                                        ((10., 20., 3., fetched), (10., 20., None, partial),
+                                         (None, None, 3., partial), (10., 20., 3., fetched))[index % 4])
+                            self.assertEqual(row, expected)
+                        snapshots[name, target] = (rows, updates)
+                    self.assertEqual(snapshots[name, 'metric'][1], {
+                        symbol: ([[coordinates(i)[0], coordinates(i)[0]+59] for i in range(count)
+                                  if coordinates(i)[1] == symbol and i % 4 in (1, 2)] or None) for symbol in symbols})
+                for target in seed:
+                    self.assertEqual(snapshots['old', target], snapshots['new', target])
+
+                # An actual unrelated chunk lock, not a sleep or substituted SQL.
+                for label in labels:
+                    target = 'metric' if 'metric' in label else 'kline'
+                    reset(target)
+                    with locker.cursor() as lockcur:
+                        lockcur.execute('SELECT chunk_schema,chunk_name FROM timescaledb_information.chunks '
+                                        'WHERE hypertable_schema=%s AND hypertable_name=%s '
+                                        'AND range_end<to_timestamp(%s) ORDER BY range_start LIMIT 1',
+                                        (schema, target+'s', T-7*86400))
+                        chunk = lockcur.fetchone()
+                        self.assertIsNotNone(chunk, 'Unrelated ancient chunk required')
+                        lockcur.execute(sql.SQL('LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE').format(
+                            sql.Identifier(chunk[0]), sql.Identifier(chunk[1])))
+                    try:
+                        for name, module in variants.items():
+                            with conn.cursor() as cur:
+                                cur.execute("SET LOCAL lock_timeout='350ms'")
+                                cur.execute("SET LOCAL statement_timeout='2000ms'")
+                            began, code = time.perf_counter(), None
+                            try:
+                                operation(label, module)
+                            except psycopg2.Error as error:
+                                code = error.pgcode
+                                conn.rollback()
+                            elapsed = time.perf_counter()-began
+                            print(f'CHUNK_BOUNDS lock path={label} variant={name} pgcode={code} '
+                                  f'elapsed_s={elapsed:.6f} chunk={chunk[0]}.{chunk[1]}', flush=True)
+                            if name == 'old' and live_shape:
+                                self.assertIn(code, (None, '55P03'),
+                                              'Original live shape may prune naturally; unexpected errors must fail')
+                            else:
+                                self.assertEqual(code, '55P03' if name == 'old' else None,
+                                                 'Original must reproduce lock wait; bounded query must avoid it')
+                    finally:
+                        conn.rollback()
+                        locker.rollback()
+
+                for label in labels:
+                    target = 'metric' if 'metric' in label else 'kline'
+                    samples = {'old': [], 'new': []}
+                    # One unmeasured warmup per variant; alternate pair ordering.
+                    for pair in range(-1, pairs):
+                        for name in (('old', 'new') if pair % 2 == 0 else ('new', 'old')):
+                            reset(target)
+                            began = time.perf_counter_ns()
+                            operation(label, variants[name])
+                            elapsed = (time.perf_counter_ns()-began)/1e6
+                            if pair >= 0:
+                                samples[name].append(elapsed)
+                    for name, values in samples.items():
+                        print(f'CHUNK_BOUNDS performance path={label} variant={name} n={len(values)} '
+                              f'mean_ms={statistics.mean(values):.6f} median_ms={statistics.median(values):.6f} '
+                              f'samples_ms={values}', flush=True)
+                print(f'CHUNK_BOUNDS baseline={revision} recent_rows={count} symbols={len(symbols)} '
+                      f'live_shape={live_shape} ancient_chunks_per_table=32 '
+                      'correctness=identical_unordered_null_repairs_and_dummy_ranges '
+                      'scope=isolated_uncompressed_synthetic_SQL_no_live_loop_or_production_DB; '
+                      'full_write timings include conflict diagnosis, repair, optional partial metric readback, commit; '
+                      'resets excluded', flush=True)
+            finally:
+                locker.rollback()
+                locker.close()
                 conn.close()
 
 
