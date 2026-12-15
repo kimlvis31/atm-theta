@@ -3,7 +3,8 @@
 ATM_MULTI_RECHECK=confirm requires ATM_MULTI_SYMBOLS (50), ATM_MULTI_START and
 ATM_MULTI_UNTIL (exclusive UTC minute epochs, <=6 hours). archived requires
 ATM_MULTI_CORELOG pointing to the existing 2026-12-13.log. Default local port 10000.
-archived_recent requires an existing logs/live/core/YYYY-MM-DD.log, explicit
+archived_recent requires an existing logs/live/core/YYYY-MM-DD.log (or
+YYYY-MM-DD.N.log with a positive integer rotation number N), explicit
 ATM_MULTI_SYMBOLS (1-4), ATM_MULTI_START/UNTIL (past five-minute aligned epochs,
 exclusive upper bound, <=7 days). Only matching dm warnings are compared; no
 fallback to a broader window. Log reads are capped at 128 MiB/8 MiB per line.
@@ -736,9 +737,9 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     raise ValueError('past aligned five-minute window <=7 days required')
                 path = Path(os.environ['ATM_MULTI_CORELOG']).resolve()
                 if (path.parent != (ROOT / 'logs/live/core').resolve() or not path.is_file() or
-                        not re.fullmatch(r'\d{4}-\d{2}-\d{2}\.log', path.name)):
-                    raise ValueError('existing core YYYY-MM-DD.log required')
-                datetime.strptime(path.stem, '%Y-%m-%d')
+                        not re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:\.[1-9]\d*)?\.log', path.name)):
+                    raise ValueError('existing core YYYY-MM-DD.log or YYYY-MM-DD.N.log (positive integer N) required')
+                datetime.strptime(path.name.split('.', 1)[0], '%Y-%m-%d')
                 emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols,
                      core_log=path.name, warning_limit=20000, log_byte_limit=128*1024*1024,
                      limitation='Original warning order retained; only matching dm five-minute keys. '
