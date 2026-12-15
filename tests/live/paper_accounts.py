@@ -54,7 +54,7 @@ def _database(repository_root):
     return Path(repository_root) / 'sys/data/live/core/tm/atmTheta_accounts.db'
 
 
-def _read_database(repository_root, include_evidence = False):
+def _read_database(repository_root, include_evidence = False, symbol_evidence = None):
     """Read a consistent SQLite snapshot without creating a missing database."""
     path = _database(repository_root).resolve()
     if not path.is_file():
@@ -96,6 +96,21 @@ def _read_database(repository_root, include_evidence = False):
                                               '" ORDER BY id DESC LIMIT 200').fetchall()
                     item['storedTradeLogCount'] = count
                     item['recentTradeLogs'] = [_fill_evidence(value[0], json.loads(value[1])) for value in logs]
+                    if symbol_evidence is not None:
+                        candidates = connection.execute(
+                            'SELECT id,tradeLog FROM "' + expected['tradeLogsTableName'] +
+                            '" WHERE id IN (SELECT id FROM "' + expected['tradeLogsTableName'] +
+                            '" ORDER BY id DESC LIMIT ?) ORDER BY id DESC', (10000,)).fetchall()
+                        matching = []
+                        for value in candidates:
+                            log = json.loads(value['tradeLog'])
+                            if isinstance(log, dict) and log.get('positionSymbol') == symbol_evidence:
+                                matching.append(_fill_evidence(value['id'], log))
+                                if len(matching) == 200:
+                                    break
+                        item['selectedSymbolTradeLogs'] = {
+                            'symbol': symbol_evidence, 'recentIdWindow': 10000,
+                            'logs': matching}
                 result.append(item)
             return {'result': True, 'accounts': result, 'databaseReadOnly': True}
     except PaperSafetyError:
@@ -295,8 +310,12 @@ def trade_configurations():
 
 def evidence(client, symbols, repository_root = _ROOT):
     selected = _symbols(symbols)
+    symbol_evidence = os.environ.get('ATM_PAPER_LOG_EVIDENCE_SYMBOL')
+    if symbol_evidence is not None and symbol_evidence not in selected:
+        raise PaperSafetyError('Trade-log evidence symbol must be one of the selected symbols')
     _, state = _status(client, selected)
-    stored = _read_database(repository_root, include_evidence = True)
+    stored = _read_database(repository_root, include_evidence = True,
+                            symbol_evidence = symbol_evidence)
     return {'result': True, 'runtime': state, 'storage': stored,
             'note': 'Recent 200 persisted logs per account; enabled state alone does not prove a fill'}
 
