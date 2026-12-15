@@ -6,17 +6,17 @@ if [ ! -f "src/live/core/main.py" ]; then
     exit 1
 fi
 
-if [ ! -x ".venv-live-core/bin/python" ]; then
-    echo "[ERROR] Virtual environment not found: .venv-live-core" >&2
-    echo "Please run './setup/setup-live-core.sh' first." >&2
+if [ ! -x ".venv-core/bin/python" ]; then
+    echo "[ERROR] Virtual environment not found: .venv-core" >&2
+    echo "Please run './setup/setup-core.sh' first." >&2
     exit 1
 fi
 
 echo "[System] Activating virtual environment..."
-source ".venv-live-core/bin/activate" || exit 1
+source ".venv-core/bin/activate" || exit 1
 export QT_QPA_PLATFORM=xcb
 echo "[System] Starting AutoTradeMachine_Theta Live Core..."
-".venv-live-core/bin/python" "src/live/core/main.py"
+".venv-core/bin/python" "src/live/core/main.py"
 app_exit=$?
 echo "[System] Program Terminated. Press Enter Key To Exit."
 read -r

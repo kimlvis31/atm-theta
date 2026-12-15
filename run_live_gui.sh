@@ -6,17 +6,17 @@ if [ ! -f "src/live/gui/main.py" ]; then
     exit 1
 fi
 
-if [ ! -x ".venv-live-gui/bin/python" ]; then
-    echo "[ERROR] Virtual environment not found: .venv-live-gui" >&2
-    echo "Please run './setup/setup-live-gui.sh' first." >&2
+if [ ! -x ".venv-gui/bin/python" ]; then
+    echo "[ERROR] Virtual environment not found: .venv-gui" >&2
+    echo "Please run './setup/setup-gui.sh' first." >&2
     exit 1
 fi
 
 echo "[System] Activating virtual environment..."
-source ".venv-live-gui/bin/activate" || exit 1
+source ".venv-gui/bin/activate" || exit 1
 export QT_QPA_PLATFORM=xcb
 echo "[System] Starting AutoTradeMachine_Theta Live GUI..."
-".venv-live-gui/bin/python" "src/live/gui/main.py"
+".venv-gui/bin/python" "src/live/gui/main.py"
 app_exit=$?
 echo "[System] Program Terminated. Press Enter Key To Exit."
 read -r

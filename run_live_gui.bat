@@ -9,17 +9,17 @@ if not exist "src\live\gui\main.py" (
     exit /b 1
 )
 
-if not exist ".venv-live-gui\Scripts\python.exe" (
-    echo [ERROR] Virtual environment not found: .venv-live-gui
-    echo Please run 'setup\setup-live-gui.bat' first.
+if not exist ".venv-gui\Scripts\python.exe" (
+    echo [ERROR] Virtual environment not found: .venv-gui
+    echo Please run 'setup\setup-gui.bat' first.
     pause
     exit /b 1
 )
 
 echo [System] Activating virtual environment...
-call ".venv-live-gui\Scripts\activate.bat" || exit /b 1
+call ".venv-gui\Scripts\activate.bat" || exit /b 1
 echo [System] Starting AutoTradeMachine_Theta Live GUI...
-".venv-live-gui\Scripts\python.exe" "src\live\gui\main.py"
+".venv-gui\Scripts\python.exe" "src\live\gui\main.py"
 set "app_exit=%errorlevel%"
 echo [System] Program Terminated.
 pause

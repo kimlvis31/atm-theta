@@ -8,29 +8,29 @@ echo [System] Starting Environment Setup...
 py -3.12 --version >nul 2>&1
 if %errorlevel% neq 0 goto NO_PYTHON
 
-:: [2]: Check .venv-live-core Existence
-if exist .venv-live-core goto VENV_EXISTS
+:: [2]: Check .venv-gui Existence
+if exist .venv-gui goto VENV_EXISTS
 
 :: [3]: Create Virtual Environment
-echo [System] Creating virtual environment (.venv-live-core)...
-py -3.12 -m venv .venv-live-core
-if not exist .venv-live-core goto VENV_FAIL
-echo [System] .venv-live-core created successfully.
+echo [System] Creating virtual environment (.venv-gui)...
+py -3.12 -m venv .venv-gui
+if not exist .venv-gui goto VENV_FAIL
+echo [System] .venv-gui created successfully.
 goto INSTALL_PACKAGES
 
 :VENV_EXISTS
-echo [System] Virtual environment (.venv-live-core) already exists.
-.venv-live-core\Scripts\python.exe -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
+echo [System] Virtual environment (.venv-gui) already exists.
+.venv-gui\Scripts\python.exe -c "import sys; sys.exit(sys.version_info[:2] != (3, 12))"
 if errorlevel 1 (
-    echo [ERROR] An existing .venv-live-core must use Python 3.12.
+    echo [ERROR] An existing .venv-gui must use Python 3.12.
     pause
     exit /b 1
 )
 
 :INSTALL_PACKAGES
 :: [4]: Activate Virtual Environment and Install Requirements
-echo [System] Activating .venv-live-core and installing requirements...
-call .venv-live-core\Scripts\activate.bat
+echo [System] Activating .venv-gui and installing requirements...
+call .venv-gui\Scripts\activate.bat
 
 :: [5]: Upgrade PIP
 python -m pip install --upgrade pip
@@ -46,8 +46,8 @@ if exist setup\requirements.txt (
 :SUCCESS
 echo.
 echo -------------------------------------------------------
-echo [Success] Setup Completed! 
-echo Now you can run 'run_live_core.bat'.
+echo [Success] Setup Completed!
+echo You can now run 'run_live_gui.bat' or 'run_research_gui.bat'.
 pause
 exit
 
