@@ -8,6 +8,8 @@ samples per scope). Add ATM_FIRST_OPEN_MEMORY=1 in a separate invocation for
 one tracemalloc measurement per scope instead of timings. No network/DB used.
 ATM_MEMORY_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate diagnostic
 methods with fixed offline 50-symbol inputs; raw scan/full-format samples print.
+ATM_CONNECTION_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate connection
+checks and initialized available/unavailable/recovery paths with offline inputs.
 """
 import json
 import io
@@ -1214,6 +1216,206 @@ class APIMemoryDiagnosticSpeed(unittest.TestCase):
             print(json.dumps({'event': 'memory_diagnostic_benchmark_raw', 'long_metric_requests': longCount,
                               'warmups_per_variant': 1, 'samples_per_variant': 40,
                               'samples': records}), flush=True)
+
+
+class APIConnectionTransitionCheckpoint(unittest.TestCase):
+    """Real connection checks and transition handlers; only external IO is replaced."""
+    def boundary(self, module):
+        from contextlib import contextmanager, ExitStack
+        from unittest.mock import mock_open
+
+        @contextmanager
+        def offline():
+            output = []
+            sock, client, ipcA = Mock(), Mock(), Mock()
+            symbols = [{'symbol': f'SYMBOL{index:02d}', 'contractType': 'PERPETUAL',
+                        'status': 'TRADING', 'filters': []} for index in range(50)]
+            client.get_system_status.return_value = {'status': 0}
+            client.futures_exchange_info.return_value = {
+                'symbols': symbols, 'rateLimits': [dict(rateLimitType='REQUEST_WEIGHT',
+                    interval='MINUTE', intervalNum=1, limit=2400)]}
+            with ExitStack() as stack:
+                stack.enter_context(patch('builtins.open', mock_open(read_data='{}')))
+                stack.enter_context(patch('builtins.print', side_effect=lambda *args, **kwargs: output.append(args)))
+                stack.enter_context(patch.object(module.socket, 'socket', return_value=sock))
+                stack.enter_context(patch.object(module.binance, 'Client', return_value=client))
+                stack.enter_context(patch.object(module.binance, 'ThreadedWebsocketManager', return_value=Mock()))
+                stack.enter_context(patch.object(module.requests, 'Session', return_value=Mock()))
+                stack.enter_context(patch.object(module, 'ThreadPoolExecutor', return_value=Mock()))
+                stack.enter_context(patch.object(module.time, 'time', return_value=START))
+                stack.enter_context(patch.object(module.time, 'sleep'))
+                yield output, sock, client, ipcA
+        return offline()
+
+    def initialized(self, module, ipcA):
+        # The actual constructor/config loader/logger run with memory-only file IO.
+        return module.BinanceAPIManager('offline-project', ipcA)
+
+    def transitions(self, output):
+        return [str(args[0]) for args in output if args and 'Connection State Transition: ' in str(args[0])]
+
+    def invoke(self, api):
+        api._BinanceAPIManager__checkConnections()
+
+    def test_normal_network_failure_skip_and_recovery(self):
+        from live.core.exchange import binance_api as module
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+            self.assertEqual(len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols), 50)
+            output.clear()
+            self.invoke(api)
+            self.assertFalse(self.transitions(output), 'Steady normal checks must not emit transition diagnostics')
+            client.get_system_status.reset_mock()
+            sock.connect.side_effect = TimeoutError('private-url?token=secret-network')
+            self.invoke(api)
+            self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+            self.assertFalse(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols)
+            client.get_system_status.assert_not_called()
+            message = self.transitions(output)[0]
+            for field in ('unix_s=', 'pid=', 'available_before=True available_after=False',
+                          'network=False network_exception=TimeoutError',
+                          'binance_skipped=True binance_status=None binance_exception=None',
+                          'onServerUnavailable_entering=True'):
+                self.assertIn(field, message)
+            self.assertNotIn('secret-network', message)
+            self.assertLess(output.index(next(args for args in output if message == str(args[0]))),
+                            next(index for index, args in enumerate(output) if 'BINANCE SERVER NOW UNAVAILABLE!' in str(args[0])))
+            self.invoke(api)
+            self.assertEqual(len(self.transitions(output)), 1)
+            sock.connect.side_effect = None
+            self.invoke(api)
+            self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+            recovered = self.transitions(output)[-1]
+            for field in ('available_before=False available_after=True', 'network_exception=None',
+                          'binance_skipped=False binance_status=0 binance_exception=None',
+                          'onServerUnavailable_entering=False'):
+                self.assertIn(field, recovered)
+            self.assertEqual(len(self.transitions(output)), 2)
+
+    def test_binance_exception_status_and_sensitive_payload(self):
+        from live.core.exchange import binance_api as module
+        for status in (1, 7, 'secret-status\nsecret-line', None):
+            with self.subTest(status=status), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                output.clear()
+                client.get_system_status.return_value = {'status': status}
+                self.invoke(api)
+                message = self.transitions(output)[0]
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertIn(f'binance_skipped=False binance_status={status if type(status) is int else None} binance_exception=None', message)
+                self.assertNotIn('secret-status', message)
+                self.assertNotIn('\n', message)
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            output.clear()
+            error = RuntimeError('Authorization=secret-key https://private.invalid?signature=secret-signature')
+            error.response = Mock(headers={'Set-Cookie': 'secret-cookie'}, text='secret-body')
+            client.get_system_status.side_effect = error
+            self.invoke(api)
+            message = self.transitions(output)[0]
+            self.assertIn('binance_skipped=False binance_status=None binance_exception=RuntimeError', message)
+            for secret in ('secret-key', 'private.invalid', 'secret-signature', 'secret-cookie', 'secret-body', 'Authorization', 'Set-Cookie'):
+                self.assertNotIn(secret, message)
+            client.get_system_status.side_effect = None
+            self.invoke(api)
+            self.assertIn('binance_exception=None', self.transitions(output)[-1])
+            self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+
+    def test_diagnostic_failure_does_not_block_transition(self):
+        from live.core.exchange import binance_api as module
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            original = api._BinanceAPIManager__logger
+            def failing_diagnostic(*args, **kwargs):
+                if kwargs.get('logType') == 'Diagnostic':
+                    raise OSError('offline diagnostic sink failure')
+                return original(*args, **kwargs)
+            api._BinanceAPIManager__logger = failing_diagnostic
+            sock.connect.side_effect = OSError('offline failure')
+            self.invoke(api)
+            self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+            self.assertIsNone(api._BinanceAPIManager__binance_client_default)
+            sock.connect.side_effect = None
+            self.invoke(api)
+            self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+
+    @unittest.skipUnless(os.environ.get('ATM_CONNECTION_DIAGNOSTIC_SPEED') == '1',
+                         'Explicit unchanged-HEAD connection diagnostic benchmark required')
+    def test_connection_diagnostic_head_and_candidate_speed(self):
+        import gc
+        import hashlib
+        import statistics
+        import subprocess
+        import types
+        from pathlib import Path
+        from live.core.exchange import binance_api
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Benchmark must not enable network probes')
+        source = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        head = subprocess.check_output(['git', '-C', str(root), 'show', 'HEAD:'+source.relative_to(root).as_posix()])
+        candidate = source.read_bytes()
+        variants = {}
+        diagnostics = {}
+        for name, data in (('head', head), ('candidate', candidate)):
+            module = types.ModuleType('_connection_diagnostic_'+name)
+            module.__file__ = str(source)
+            exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module
+            diagnostics[name] = b'Connection State Transition: ' in data
+        records = []
+        for scope in ('steady_checks', 'initialized_failure_recovery'):
+            for iteration in range(21):
+                for name in (('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')):
+                    module = variants[name]
+                    with self.boundary(module) as (output, sock, client, ipcA):
+                        if scope == 'steady_checks':
+                            api = self.initialized(module, ipcA)
+                            self.invoke(api)
+                            output.clear()
+                        # Equal cleanup outside each measured interval; GC stays enabled.
+                        gc.collect()
+                        collections_before = [generation['collections'] for generation in gc.get_stats()]
+                        started = time.perf_counter_ns()
+                        if scope == 'steady_checks':
+                            for _ in range(200):
+                                self.invoke(api)
+                        else:
+                            api = self.initialized(module, ipcA)
+                            self.invoke(api)
+                            api._BinanceAPIManager__binance_TWM_StreamingData = {
+                                f'SYMBOL{index:02d}': {'subscriptions': [('offline', index)]} for index in range(50)}
+                            sock.connect.side_effect = TimeoutError('offline failure')
+                            self.invoke(api)
+                            sock.connect.side_effect = None
+                            self.invoke(api)
+                        elapsed = time.perf_counter_ns()-started
+                        collections = [generation['collections']-before for generation, before
+                                       in zip(gc.get_stats(), collections_before)]
+                        self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                        self.assertEqual(len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols), 50)
+                        if scope == 'steady_checks':
+                            self.assertFalse(self.transitions(output))
+                        else:
+                            self.assertEqual(len(api._BinanceAPIManager__binance_TWM_StreamingData_SubscriptionsBackUp), 50)
+                            self.assertEqual(len(self.transitions(output)), 3 if diagnostics[name] else 0)
+                        if iteration:
+                            records.append(dict(scope=scope, variant=name, iteration=iteration,
+                                                elapsed_ns=elapsed, gc_collections=collections))
+        summary = []
+        for scope in ('steady_checks', 'initialized_failure_recovery'):
+            for name in variants:
+                values = [row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]
+                summary.append(dict(scope=scope, variant=name, samples=len(values), mean_ns=statistics.mean(values), median_ns=statistics.median(values)))
+        print(json.dumps(dict(event='connection_diagnostic_benchmark', head_sha256=hashlib.sha256(head).hexdigest(),
+            candidate_sha256=hashlib.sha256(candidate).hexdigest(), symbols=50, warmups_per_scope_variant=1,
+            steady_checks_per_sample=200, samples=records, summary=summary, external_requests=0,
+            diagnostic_present=diagnostics,
+            limitation='Complete unchanged sources, alternating order, fixed wall-clock input. gc.collect runs before each timed sample; GC remains enabled and generation collection deltas are recorded per sample. Steady scope includes actual checks; full scope includes actual initialization/config/logger, available/unavailable/recovery handlers and 50 subscription backup entries. External sockets, clients, websocket manager, executor, files, IPC and print are memory substitutes; startup sleep is suppressed. No real network/terminal latency.')), flush=True)
 
 
 class OfflineRetryWindow(unittest.TestCase):

@@ -421,20 +421,36 @@ class BinanceAPIManager:
         serverAvailable = self.__connection_network and self.__connection_binance == _CONNECTIONSTATUS_BINANCE_CONNECTED
 
         #[2]: Connection status update handling
+        if self.__connection_serverAvailable != serverAvailable:
+            try:
+                binanceSkipped = not self.__connection_network
+                binanceException = None if binanceSkipped else self.__connection_binance_exception
+                binanceStatus = self.__connection_binance if not binanceSkipped and binanceException is None and type(self.__connection_binance) is int else None
+                self.__logger(message = (f"Connection State Transition: unix_s={time.time()} pid={os.getpid()} "
+                                         f"available_before={self.__connection_serverAvailable} available_after={serverAvailable} "
+                                         f"network={self.__connection_network} network_exception={self.__connection_network_exception} "
+                                         f"binance_skipped={binanceSkipped} binance_status={binanceStatus} binance_exception={binanceException} "
+                                         f"onServerUnavailable_entering={self.__connection_serverAvailable and not serverAvailable}"),
+                              logType = 'Diagnostic', color = 'light_yellow')
+            except: pass
         if   self.__connection_serverAvailable and not serverAvailable: self.__onServerUnavailable() #[1]: Available   -> Unavailable
         elif not self.__connection_serverAvailable and serverAvailable: self.__onServerAvailable()   #[2]: Unavailable -> Available
         self.__connection_serverAvailable = serverAvailable
     
     def __checkNetworkConnection(self):
+        self.__connection_network_exception = None
         testSocket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         testSocket.settimeout(1)
         try:
             testSocket.connect(("www.google.com", 80))
             testSocket.close()
             return True
-        except: return False
+        except BaseException as e:
+            self.__connection_network_exception = type(e).__name__
+            return False
     
     def __checkBinanceConnection(self):
+        self.__connection_binance_exception = None
         try:
             if self.__binance_client_default is None:
                 client = binance.Client()
@@ -443,7 +459,8 @@ class BinanceAPIManager:
                 return status
             else: 
                 return self.__binance_client_default.get_system_status()['status']
-        except: 
+        except BaseException as e:
+            self.__connection_binance_exception = type(e).__name__
             return _CONNECTIONSTATUS_BINANCE_DISCONNECTED
     
     def __onServerAvailable(self):
