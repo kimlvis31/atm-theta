@@ -76,6 +76,28 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_paper_status_lists_unready_general_indicators(self):
+        code = 'PAPER_BTCUSDT'
+        manager = receiver(currency_analyses, code)
+        settings = {key + '_Master': False for key in currency_analysis.analyzers.ANALYSES}
+        settings.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 5,
+                        NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        record = manager._CurrencyAnalyses__currencyAnalyses[code]
+        record.configuration = {0: settings}
+        manager._CurrencyAnalyses__linearizedAnalyses[code]['data'][1] = {}
+        manager._CurrencyAnalyses__linearizedAnalyses[code]['lastReceived'] = 1
+
+        status = manager.getPaperTestStatus()[0]
+        self.assertEqual(status['generalIndicatorCount'], 1)
+        self.assertEqual(status['generalIndicatorsReady'], 0)
+        self.assertEqual(status['missingGeneralIndicators'], ['0_SMA_0'])
+
+        manager._CurrencyAnalyses__linearizedAnalyses[code]['data'][1]['0_SMA_0_VALUE'] = 1.0
+        status = manager.getPaperTestStatus()[0]
+        self.assertEqual(status['generalIndicatorCount'], 1)
+        self.assertEqual(status['generalIndicatorsReady'], 1)
+        self.assertEqual(status['missingGeneralIndicators'], [])
+
     def test_closed_output_has_per_type_observations_and_no_result_contamination(self):
         item, ipc = ready(currency_analysis, 'PAPER_BTCUSDT')
         timestamp = 1767225600 + item._CurrencyAnalysis__paperTimingPhase * 60
@@ -161,6 +183,50 @@ class AnalysisLatencyTests(unittest.TestCase):
         item.restart({})
         self.assertEqual(item._CurrencyAnalysis__paperTimings, {})
         self.assertIsNone(item._CurrencyAnalysis__paperEarlyAggTradeCloseTS)
+
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_STATUS_BENCHMARK') == '1', 'Opt-in paper status benchmark')
+    def test_paper_status_query_and_serialization_benchmark(self):
+        source = subprocess.check_output(['git', '--no-replace-objects', 'show',
+            'd05e042:src/live/core/market_analysis/currency_analyses.py'], cwd = ROOT)
+        baseline = types.ModuleType('paper_status_baseline')
+        baseline.__file__ = currency_analyses.__file__
+        exec(compile(source, '<git-d05e042-currency_analyses>', 'exec'), baseline.__dict__)
+        settings = {key + '_Master': False for key in currency_analysis.analyzers.ANALYSES}
+        settings.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 5,
+                        NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        records, states = {}, {}
+        for index in range(50):
+            code = 'PAPER_BENCH' + str(index)
+            records[code] = CurrencyAnalysisRecord(code, 'SYMBOL' + str(index), 'CONFIG', {0: settings},
+                CurrencyAnalysisStatus.ANALYZING, allocatedAnalyzer = 0)
+            data = {'0_SMA_0_VALUE': float(index)} if index % 2 == 0 else {}
+            states[code] = {'lastReceived': 1767225600, 'data': {1767225600: data}}
+        manager = receiver(currency_analyses, 'PAPER_BENCH0')
+        manager._CurrencyAnalyses__currencyAnalyses = records
+        manager._CurrencyAnalyses__linearizedAnalyses = states
+        manager._CurrencyAnalyses__allocator = AnalyzerAllocator(OutputIPC(), ['ANALYZER0'], records,
+            lambda *args: None, lambda *args: None, lambda *args: None, lambda *args: None)
+        samples = {'baseline': [], 'current': []}
+        query_samples = {'baseline': [], 'current': []}
+        for repeat in range(12):
+            order = ('baseline', 'current') if repeat % 2 == 0 else ('current', 'baseline')
+            for label in order:
+                method = (baseline.CurrencyAnalyses.getPaperTestStatus if label == 'baseline'
+                          else currency_analyses.CurrencyAnalyses.getPaperTestStatus)
+                began = time.perf_counter_ns()
+                result = method(manager)
+                query_samples[label].append(time.perf_counter_ns() - began)
+                json.dumps(result, sort_keys = True)
+                samples[label].append(time.perf_counter_ns() - began)
+        clean = lambda result: [{key: value for key, value in row.items()
+                                 if key != 'missingGeneralIndicators'} for row in result]
+        self.assertEqual(clean(baseline.CurrencyAnalyses.getPaperTestStatus(manager)),
+                         clean(currency_analyses.CurrencyAnalyses.getPaperTestStatus(manager)))
+        summarize = lambda values: {'mean_ns': statistics.mean(values), 'median_ns': statistics.median(values)}
+        print('ATM_PAPER_STATUS_BENCHMARK ' + json.dumps({
+            'query_only': {label: summarize(values) for label, values in query_samples.items()},
+            'query_and_serialization': {label: summarize(values) for label, values in samples.items()}},
+            sort_keys = True), flush = True)
 
     @unittest.skipUnless(os.environ.get('ATM_ANALYSIS_LATENCY_BENCHMARK') == '1', 'Opt-in paired real-function benchmark')
     def test_interleaved_original_real_functions(self):

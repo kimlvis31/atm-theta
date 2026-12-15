@@ -733,9 +733,16 @@ class CurrencyAnalyses:
                 value = latest.get(key)
                 finite = isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
                 nna.append({'key': key, 'value': float(value) if finite else None})
-            readyGeneral = sum(any(key.startswith(code + '_') and isinstance(value, Real)
-                                   and not isinstance(value, bool) and math.isfinite(value)
-                                   for key, value in latest.items()) for code in generalCodes)
+            missingGeneralIndicators = []
+            readyGeneral = 0
+            for code in generalCodes:
+                ready = any(key.startswith(code + '_') and isinstance(value, Real)
+                            and not isinstance(value, bool) and math.isfinite(value)
+                            for key, value in latest.items())
+                if ready:
+                    readyGeneral += 1
+                else:
+                    missingGeneralIndicators.append(code)
             def finiteField(key):
                 value = latest.get(key)
                 return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
@@ -761,6 +768,7 @@ class CurrencyAnalyses:
                           'nnaReady': bool(nna) and all(item['value'] is not None for item in nna),
                           'generalIndicatorCount': len(generalCodes),
                           'generalIndicatorsReady': readyGeneral,
+                          'missingGeneralIndicators': missingGeneralIndicators,
                           'strategyInputsReady': strategyInputsReady,
                           'averageAnalysisGenerationTime_ns': average})
         return items
