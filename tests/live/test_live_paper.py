@@ -380,7 +380,7 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
                      'lastReceived', 'nnaReady', 'generalIndicatorCount', 'generalIndicatorsReady',
                      'missingGeneralIndicators',
                      'strategyInputsReady',
-                     'paperReceived_ns', 'paperPrevReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
+                     'paperReceived_ns', 'paperPrevReceived_ns', 'paperEarlierReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
                      'paperTimingSampleIntervalMinutes',
                      'latestOutputTimestamp', 'averageAnalysisGenerationTime_ns')}
                    for item in diagnostic.get('analysis', [])])
@@ -430,7 +430,9 @@ class LivePaperTests(unittest.TestCase):
                 return {'result': True, 'sampleEpochSeconds': 1,
                         'accounts': {'result': True, 'items': []},
                         'analysis': [{'code': 'PAPER_TEST', 'generalIndicatorCount': 1,
-                                      'generalIndicatorsReady': 1, 'missingGeneralIndicators': []},
+                                      'generalIndicatorsReady': 1, 'missingGeneralIndicators': [],
+                                      'paperPrevReceived_ns': 303000000000,
+                                      'paperEarlierReceived_ns': [302000000000, 301000000000]},
                                      {'code': 'PAPER_TEST_2', 'generalIndicatorCount': 1,
                                       'generalIndicatorsReady': 0,
                                       'missingGeneralIndicators': ['2_DMIxADX_0']}]}
@@ -441,6 +443,9 @@ class LivePaperTests(unittest.TestCase):
         self.assertEqual(len(analysis), 2)
         self.assertEqual(analysis[0]['generalIndicatorCount'], 1)
         self.assertEqual(analysis[0]['missingGeneralIndicators'], [])
+        self.assertEqual(analysis[0]['paperPrevReceived_ns'], 303000000000)
+        self.assertEqual(analysis[0]['paperEarlierReceived_ns'], [302000000000, 301000000000])
+        self.assertIsNone(analysis[1]['paperEarlierReceived_ns'])
         self.assertEqual(analysis[1]['missingGeneralIndicators'], ['2_DMIxADX_0'])
 
     def test_explicit_live_paper(self):

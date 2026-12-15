@@ -167,7 +167,19 @@ class CurrencyAnalyses:
                               color   = 'light_red')
         las_ca['lastReceived'] = la_openTime
         if caCode.startswith('PAPER_'):
-            las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, las_ca.get('paperReceived_ns'))
+            if lr_klineTS is not None and la_openTime == lr_klineTS + 60:
+                previousTiming = las_ca.get('paperTiming')
+                previousReceived_ns = las_ca.get('paperReceived_ns')
+                try:
+                    las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
+                                             previousTiming[3], previousTiming[4], previousTiming[5])
+                except (TypeError, IndexError):
+                    earlierReceived_ns = (previousTiming[3] if isinstance(previousTiming, tuple)
+                                          and len(previousTiming) == 4 and previousTiming[2] == lr_klineTS - 60 else None)
+                    las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
+                                             earlierReceived_ns, None, None)
+            else:
+                las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, None, None, None, None)
             las_ca['paperReceived_ns'] = time.time_ns()
         
         #[5]: Analysis Result Save
@@ -698,6 +710,14 @@ class CurrencyAnalyses:
         from common.market_analysis.analyzers import constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
 
         selected = None if symbols is None else set(symbols)
+        isfinite = math.isfinite
+        def finiteValue(value):
+            if value is None:
+                return False
+            valueType = type(value)
+            if valueType is float or valueType is int:
+                return isfinite(value)
+            return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
         items = []
         for ca in self.__currencyAnalyses.values():
             if not ca.code.startswith('PAPER_') or (selected is not None and ca.symbol not in selected):
@@ -708,10 +728,17 @@ class CurrencyAnalyses:
             now_ns = time.time_ns()
             received_ns = state.get('paperReceived_ns') if timestamp is not None else None
             timing = state.get('paperTiming')
-            previousReceived_ns = (timing[3] if timestamp is not None and isinstance(timing, tuple)
-                                   and len(timing) == 4 and timing[2] == timestamp - 60 else None)
+            timingLength = len(timing) if isinstance(timing, tuple) else 0
+            previousReceived_ns = (timing[3] if timestamp is not None
+                                   and timingLength in (4, 7) and timing[2] == timestamp - 60 else None)
+            earlierReceived_ns = ()
+            if timingLength == 7 and type(previousReceived_ns) is int and type(timing[4]) is int:
+                earlierCount = 5
+                if type(timing[5]) is int:
+                    earlierCount = 7 if type(timing[6]) is int else 6
+                earlierReceived_ns = timing[4:earlierCount]
             timing = (self.__paperTiming(timing[0], timestamp, timing[1])
-                      if timestamp is not None and isinstance(timing, tuple) and len(timing) in (2, 4) else None)
+                      if timestamp is not None and timingLength in (2, 4, 7) else None)
             chronological = ('empty' if timestamp is None else
                              'future' if timestamp > now_ns / 1000000000 else
                              'stale' if now_ns / 1000000000 - timestamp > 180 else 'current')
@@ -733,31 +760,28 @@ class CurrencyAnalyses:
             for code in nnaCodes:
                 key = code + '_NNA'
                 value = latest.get(key)
-                finite = isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+                finite = finiteValue(value)
                 nna.append({'key': key, 'value': float(value) if finite else None})
             missingGeneralIndicators = []
             readyGeneral = 0
             for code in generalCodes:
-                ready = any(key.startswith(code + '_') and isinstance(value, Real)
-                            and not isinstance(value, bool) and math.isfinite(value)
+                ready = any(key.startswith(code + '_') and finiteValue(value)
                             for key, value in latest.items())
                 if ready:
                     readyGeneral += 1
                 else:
                     missingGeneralIndicators.append(code)
-            def finiteField(key):
-                value = latest.get(key)
-                return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+            closePriceReady = finiteValue(latest.get('KLINE_CLOSEPRICE')) and latest['KLINE_CLOSEPRICE'] > 0
             strategyInputsReady = {
-                'MMACDDEFAULT': finiteField('0_MMACD_MSDELTAABSMAREL'),
-                'SPDDEFAULT': finiteField('0_SWING_0_LSPRICE') and latest['0_SWING_0_LSPRICE'] > 0
+                'MMACDDEFAULT': finiteValue(latest.get('0_MMACD_MSDELTAABSMAREL')),
+                'SPDDEFAULT': finiteValue(latest.get('0_SWING_0_LSPRICE')) and latest['0_SWING_0_LSPRICE'] > 0
                               and latest.get('0_SWING_0_LSTYPE') in (-1, 1)
-                              and finiteField('KLINE_CLOSEPRICE') and latest['KLINE_CLOSEPRICE'] > 0,
-                'example_momentum': finiteField('KLINE_CLOSEPRICE') and latest['KLINE_CLOSEPRICE'] > 0}
+                              and closePriceReady,
+                'example_momentum': closePriceReady}
             owner = ca.allocatedAnalyzer
             analyzer = self.__allocator.analyzers[owner]['processName'] if owner is not None else None
             average = self.__allocator.central['averageAnalysisGenerationTime_ns'].get(owner)
-            if not isinstance(average, Real) or isinstance(average, bool) or not math.isfinite(average):
+            if not finiteValue(average):
                 average = None
             items.append({'code': ca.code, 'symbol': ca.symbol, 'configurationCode': ca.configCode,
                           'status': ca.status._value_, 'analyzer': analyzer,
@@ -774,6 +798,8 @@ class CurrencyAnalyses:
                           'missingGeneralIndicators': missingGeneralIndicators,
                           'strategyInputsReady': strategyInputsReady,
                           'averageAnalysisGenerationTime_ns': average})
+            if earlierReceived_ns:
+                items[-1]['paperEarlierReceived_ns'] = earlierReceived_ns
         return items
 
     def getUpdates(self):

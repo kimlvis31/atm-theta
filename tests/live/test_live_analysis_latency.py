@@ -8,6 +8,7 @@ import subprocess
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 from live.core.market_analysis import analyzer, currency_analysis, currency_analyses
 from test_analyzer_worker import MarketSnapshotIPC
@@ -77,6 +78,67 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_paper_earlier_receipts_burst_rejections_gaps_reset_and_move(self):
+        code = 'PAPER_BTCUSDT'
+        manager = receiver(currency_analyses, code)
+        accept = manager._CurrencyAnalyses__far_onAnalysisGeneration
+        start = 1767225600
+        receipts = []
+
+        def receive(index, received_ns, owner = 'ANALYZER0', generation = 1):
+            with patch.object(currency_analyses.time, 'time_ns', return_value = received_ns):
+                accept(owner, code, {'OPENTIME': start + index * 60}, generationID = generation)
+            return manager.getPaperTestStatus()[0]
+
+        self.assertFalse(manager.getPaperTestStatus()[0].get('paperEarlierReceived_ns', ()))
+        # Three bars arrive within 30 seconds, retaining actual TM receipt times.
+        for index in range(8):
+            received_ns = (start + 600) * 1000000000 + index * 10000000000
+            status = receive(index, received_ns)
+            self.assertEqual(status['paperReceived_ns'], received_ns)
+            self.assertEqual(status['paperPrevReceived_ns'], receipts[-1] if receipts else None)
+            expected = tuple(reversed(receipts[max(0, index - 4):max(0, index - 1)]))
+            earlier = status.get('paperEarlierReceived_ns', ())
+            self.assertEqual(earlier, expected)
+            if earlier:
+                self.assertIs(type(earlier), tuple)
+                self.assertTrue(all(type(value) is int for value in earlier))
+            receipts.append(received_ns)
+        saved = (status['paperReceived_ns'], status['paperPrevReceived_ns'],
+                 status['paperEarlierReceived_ns'])
+        for index, owner, generation in ((7, 'ANALYZER0', 1), (0, 'ANALYZER0', 1),
+                (8, 'ANALYZER1', 1), (8, 'ANALYZER0', 2)):
+            status = receive(index, receipts[-1] + 1, owner, generation)
+            self.assertEqual((status['paperReceived_ns'], status['paperPrevReceived_ns'],
+                              status['paperEarlierReceived_ns']), saved)
+        # Ownership/generation changes preserve the accepted continuous history.
+        record = manager._CurrencyAnalyses__currencyAnalyses[code]
+        allocator = manager._CurrencyAnalyses__allocator
+        allocator.analyzers[0]['processName'] = 'ANALYZER1'
+        allocator.setLiveAnalyzerNames(['ANALYZER1'])
+        record.generationID = 2
+        moved = receipts[-1] + 10000000000
+        status = receive(8, moved, 'ANALYZER1', 2)
+        self.assertEqual(status['paperPrevReceived_ns'], receipts[-1])
+        self.assertEqual(status['paperEarlierReceived_ns'], tuple(reversed(receipts[-4:-1])))
+        status = receive(8, moved + 1, 'ANALYZER0', 1)
+        self.assertEqual(status['paperReceived_ns'], moved)
+        # A missing minute breaks the contiguous chain, which then rebuilds.
+        fresh = []
+        for index in range(10, 14):
+            received_ns = moved + index * 10000000000
+            status = receive(index, received_ns, 'ANALYZER1', 2)
+            self.assertEqual(status['paperPrevReceived_ns'], fresh[-1] if fresh else None)
+            self.assertEqual(status.get('paperEarlierReceived_ns', ()), tuple(reversed(fresh[:-1])))
+            fresh.append(received_ns)
+        manager._CurrencyAnalyses__resetAnalysis(code, CurrencyAnalysisStatus.ANALYZING)
+        status = manager.getPaperTestStatus()[0]
+        self.assertIsNone(status['paperPrevReceived_ns'])
+        self.assertFalse(status.get('paperEarlierReceived_ns', ()))
+        status = receive(0, moved + 200000000000, 'ANALYZER1', 2)
+        self.assertIsNone(status['paperPrevReceived_ns'])
+        self.assertFalse(status.get('paperEarlierReceived_ns', ()))
+
     def test_paper_previous_receipt_rejections_legacy_and_restart_reset(self):
         code = 'PAPER_BTCUSDT'
         manager = receiver(currency_analyses, code)
@@ -122,6 +184,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         self.assertEqual(legacy_state['lastReceived'], start)
         self.assertNotIn('paperPrevReceived_ns', legacy_state)
         self.assertNotIn('paperReceived_ns', legacy_state)
+        self.assertNotIn('paperEarlierReceived_ns', legacy_state)
 
     def test_paper_status_lists_unready_general_indicators(self):
         code = 'PAPER_BTCUSDT'
@@ -233,7 +296,7 @@ class AnalysisLatencyTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('ATM_PAPER_RECEIPT_BENCHMARK') == '1', 'Opt-in receipt benchmark')
     def test_paper_receipt_interleaved_exact_baseline(self):
-        revision = '1ee3de5'
+        revision = 'aa6f3c1'
         baseline = {}
         for name in ('currency_analysis', 'currency_analyses'):
             source = subprocess.check_output(['git', '--no-replace-objects', 'show',
@@ -246,7 +309,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         def clean(value):
             if isinstance(value, dict):
                 return {key: clean(item) for key, item in value.items() if key not in {
-                    'paperPrevReceived_ns', 'paperTiming', 'paperReceived_ns', 'barCloseToReceive_ms',
+                    'paperPrevReceived_ns', 'paperEarlierReceived_ns', 'paperTiming', 'paperReceived_ns', 'barCloseToReceive_ms',
                     'averageAnalysisGenerationTime_ns'}}
             if isinstance(value, (tuple, list)):
                 return [clean(item) for item in value]
@@ -351,10 +414,10 @@ class AnalysisLatencyTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_PAPER_STATUS_BENCHMARK') == '1', 'Opt-in paper status benchmark')
     def test_paper_status_query_and_serialization_benchmark(self):
         source = subprocess.check_output(['git', '--no-replace-objects', 'show',
-            'd05e042:src/live/core/market_analysis/currency_analyses.py'], cwd = ROOT)
+            'aa6f3c1:src/live/core/market_analysis/currency_analyses.py'], cwd = ROOT)
         baseline = types.ModuleType('paper_status_baseline')
         baseline.__file__ = currency_analyses.__file__
-        exec(compile(source, '<git-d05e042-currency_analyses>', 'exec'), baseline.__dict__)
+        exec(compile(source, '<git-aa6f3c1-currency_analyses>', 'exec'), baseline.__dict__)
         settings = {key + '_Master': False for key in currency_analysis.analyzers.ANALYSES}
         settings.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 5,
                         NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
@@ -383,11 +446,13 @@ class AnalysisLatencyTests(unittest.TestCase):
                 json.dumps(result, sort_keys = True)
                 samples[label].append(time.perf_counter_ns() - began)
         clean = lambda result: [{key: value for key, value in row.items()
-                                 if key not in ('missingGeneralIndicators', 'paperPrevReceived_ns')} for row in result]
+                                 if key not in ('missingGeneralIndicators', 'paperPrevReceived_ns',
+                                                'paperEarlierReceived_ns')} for row in result]
         self.assertEqual(clean(baseline.CurrencyAnalyses.getPaperTestStatus(manager)),
                          clean(currency_analyses.CurrencyAnalyses.getPaperTestStatus(manager)))
         summarize = lambda values: {'mean_ns': statistics.mean(values), 'median_ns': statistics.median(values)}
         print('ATM_PAPER_STATUS_BENCHMARK ' + json.dumps({
+            'baselineRevision': 'aa6f3c1',
             'query_only': {label: summarize(values) for label, values in query_samples.items()},
             'query_and_serialization': {label: summarize(values) for label, values in samples.items()}},
             sort_keys = True), flush = True)

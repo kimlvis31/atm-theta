@@ -104,12 +104,12 @@ def _previous_receipt(item):
 
 
 def _additional_receipt_latencies(item, seen, start = None, end = None):
-    """The preceding receipt uses acceptance-time windowing and shared latest dedup."""
+    """Consecutive receipts use acceptance-time windowing and shared latest dedup."""
     symbol = item.get('symbol')
     if not isinstance(symbol, str) or not symbol:
         return []
     values = []
-    for timestamp, received in _previous_receipt(item).items():
+    for timestamp, received in _consecutive_receipts(item).items():
         epoch = received / 1e9
         if (start is not None and epoch < start) or (end is not None and epoch >= end):
             continue
@@ -118,6 +118,21 @@ def _additional_receipt_latencies(item, seen, start = None, end = None):
             seen.add(key)
             values.append((received - (int(timestamp) + 60) * 1000000000) / 1e6)
     return values
+
+
+def _consecutive_receipts(item):
+    """Optional bounded history is usable only through a valid preceding minute."""
+    receipts = _previous_receipt(item)
+    earlier = item.get('paperEarlierReceived_ns')
+    if not receipts or not isinstance(earlier, (tuple, list)) or len(earlier) > 3:
+        return receipts
+    latest = item['latestOutputTimestamp']
+    for offset, received in enumerate(earlier, 2):
+        timestamp = latest - offset * 60
+        if timestamp < 0 or type(received) is not int or not 0 < received <= 2 ** 63 - 1:
+            break
+        receipts[timestamp] = received
+    return receipts
 
 
 def _output_observations(monitors, start = None, end = None):
@@ -152,7 +167,7 @@ def _output_observations(monitors, start = None, end = None):
                 continue
             counts['forwardJumpObservations'] += 1
             counts['unseenMinuteTimes'] += count
-            receipts = _previous_receipt(item)
+            receipts = _consecutive_receipts(item)
             paired = {time: accepted for time, accepted in receipts.items() if first <= time <= last}
             counts['unseenMinuteTimesWithReceiptEvidence'] += len(paired)
             counts['unseenMinuteTimesWithoutReceiptEvidence'] += count - len(paired)
@@ -179,6 +194,8 @@ def _output_observations(monitors, start = None, end = None):
                           'latest-output observer samples, not proof of lost outputs. paperPrevReceived_ns establishes '
                           'TM acceptance and measured bar-close latency only for latestOutputTimestamp minus 60 seconds; '
                           'TM supplies this stamp only when the actual preceding output is exactly 60 seconds earlier. '
+                          'Optional paperEarlierReceived_ns extends this evidence by at most three consecutive '
+                          'minutes, ordered latest minus 120, 180 and 240 seconds; invalid or missing entries stop continuity. '
                           'Other unseen times remain unknown, not losses. Stale observations '
                           'are counted separately and may repeat an output. Only matching lastReceived and '
                           'latestOutputTimestamp minute boundaries qualify; invalid observations reset continuity. '
@@ -637,7 +654,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                             'Analysis/NNA-ready counts describe each monitor sample, not new inference completions; absent or entirely unknown fields are not zero results.',
                             'Analyzer averages are sampler observations of averageAnalysisGenerationTime_ns, not individual inference timings.',
                             'Detailed paper latency samples one closed minute per five minutes, staggered by symbol; basic receipt remains every accepted minute. K/D/A/M missing stamps stay unknown. Generation includes raw replay, indicators, NNA, retention and linearization, not isolated inference. API stamps measure API dispatch to Analyzer handler, not exchange arrival. Monitor polling can miss outputs.',
-                            'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference. Optional paperPrevReceived_ns identifies only latestOutputTimestamp minus 60 seconds, guaranteed by TM. This preceding receipt contributes only acceptance times inside the requested window, assigned to the observing monitor load; latest-field behavior is unchanged.',
+                            'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference. Optional paperPrevReceived_ns identifies latestOutputTimestamp minus 60 seconds, guaranteed by TM. Optional paperEarlierReceived_ns extends valid preceding receipt evidence by up to three consecutive minutes in latest minus 120, 180, 240 order. These receipts contribute only acceptance times inside the requested window, assigned to the observing monitor load; latest-field behavior is unchanged.',
                             'Reads seek to recent file tails when byte limits apply; first/last retained epochs and skipped bytes disclose range censoring.',
                             'Append tails, bounded reads, missing samples and requested time windows can censor observations.']}
 
@@ -654,6 +671,50 @@ def run_statistics(emit):
 
 
 class PaperStatisticsTests(unittest.TestCase):
+    def test_burst_receipts_continuity_validation_and_boundaries(self):
+        item = {'symbol': 'KNCUSDT', 'latestOutputTimestamp': 300,
+                'paperPrevReceived_ns': 303000000000,
+                'paperEarlierReceived_ns': [302000000000, 301000000000, 300000000000]}
+        expected = {240: 303000000000, 180: 302000000000,
+                    120: 301000000000, 60: 300000000000}
+        self.assertEqual(_consecutive_receipts(item), expected)
+        self.assertEqual(_consecutive_receipts(dict(item, paperEarlierReceived_ns =
+                         tuple(item['paperEarlierReceived_ns']))), expected)
+        for value in (None, {}, 'invalid', [1, 2, 3, 4]):
+            self.assertEqual(_consecutive_receipts(dict(item, paperEarlierReceived_ns = value)),
+                             {240: 303000000000})
+        for value in (None, True, 0, -1, 1.5, 2 ** 63):
+            self.assertEqual(_consecutive_receipts(dict(item, paperEarlierReceived_ns =
+                             [302000000000, value, 300000000000])),
+                             {240: 303000000000, 180: 302000000000})
+        self.assertEqual(_consecutive_receipts(dict(item, paperPrevReceived_ns = None)), {})
+        self.assertEqual(_consecutive_receipts(dict(item, latestOutputTimestamp = 60)),
+                         {0: 303000000000})
+        self.assertEqual(_additional_receipt_latencies(item, set(), 301, 303), [62000, 121000])
+        seen = {('KNCUSDT', 300), ('KNCUSDT', 180)}
+        self.assertEqual(_additional_receipt_latencies(item, seen), [3000, 121000, 180000])
+        self.assertEqual(_additional_receipt_latencies(item, seen), [])
+        # A subsequent latest observation and its overlapping history share keys.
+        next_item = dict(item, latestOutputTimestamp = 360,
+                         paperPrevReceived_ns = 363000000000,
+                         paperEarlierReceived_ns = [303000000000, 302000000000])
+        self.assertEqual(_additional_receipt_latencies(next_item, seen), [])
+
+    def test_three_bar_burst_has_receipt_evidence_for_both_unseen_minutes(self):
+        def monitor(timestamp, **fields):
+            return {'epoch': timestamp + 61, 'analysis': [dict(
+                    code = 'PAPER_KNCUSDT', symbol = 'KNCUSDT', analyzer = 'Analyzer1',
+                    status = 'ANALYZING', lastReceived = timestamp,
+                    latestOutputTimestamp = timestamp, **fields)]}
+        result = _output_observations([monitor(60), monitor(240,
+                    paperPrevReceived_ns = 243000000000,
+                    paperEarlierReceived_ns = [242000000000])])
+        self.assertEqual(result['unseenMinuteTimes'], 2)
+        self.assertEqual(result['unseenMinuteTimesWithReceiptEvidence'], 2)
+        self.assertEqual(result['unseenMinuteTimesWithoutReceiptEvidence'], 0)
+        self.assertEqual([row['barCloseToReceive_ms'] for row in result['examples']],
+                         [62000, 3000])
+
     def test_previous_receipt_dedup_and_acceptance_window(self):
         item = {'symbol': 'BTCUSDT', 'latestOutputTimestamp': 240,
                 'paperPrevReceived_ns': 243000000000}
