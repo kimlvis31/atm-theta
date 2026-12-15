@@ -165,6 +165,8 @@ class CurrencyAnalyses:
                               logType = 'Warning', 
                               color   = 'light_red')
         las_ca['lastReceived'] = la_openTime
+        if caCode.startswith('PAPER_'):
+            las_ca['paperReceived_ns'] = time.time_ns()
         
         #[5]: Analysis Result Save
         las_ca_data       = las_ca['data']
@@ -656,6 +658,75 @@ class CurrencyAnalyses:
         return [{'code': ca.code, 'symbol': ca.symbol, 'status': ca.status._value_,
                  'analyzer': analyzers[ca.allocatedAnalyzer]['processName'] if ca.allocatedAnalyzer is not None else None}
                 for ca in self.__currencyAnalyses.values()]
+
+    def getPaperTestStatus(self, symbols = None):
+        """Return bounded, on-demand analysis readiness without exposing histories."""
+        import math
+        from numbers import Real
+        from common.market_analysis.analyzers import constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
+
+        selected = None if symbols is None else set(symbols)
+        items = []
+        for ca in self.__currencyAnalyses.values():
+            if not ca.code.startswith('PAPER_') or (selected is not None and ca.symbol not in selected):
+                continue
+            state = self.__linearizedAnalyses.get(ca.code, {})
+            timestamp = state.get('lastReceived')
+            latest = state.get('data', {}).get(timestamp, {})
+            now_ns = time.time_ns()
+            received_ns = state.get('paperReceived_ns') if timestamp is not None else None
+            chronological = ('empty' if timestamp is None else
+                             'future' if timestamp > now_ns / 1000000000 else
+                             'stale' if now_ns / 1000000000 - timestamp > 180 else 'current')
+            closeToReceive = ((received_ns - (timestamp + 60) * 1000000000) / 1000000
+                              if type(timestamp) in (int, float) and type(received_ns) is int else None)
+            configuration = ca.configuration or {}
+            generalCodes, nnaCodes = [], []
+            for interval, settings in configuration.items():
+                if type(interval) is not int:
+                    continue
+                parameters, invalid = constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(settings)
+                if invalid or parameters is None:
+                    continue
+                for code in parameters:
+                    (nnaCodes if code.startswith('NNA_') else generalCodes).append(str(interval) + '_' + code)
+            for code, settings in configuration.get('combined', {}).items():
+                (nnaCodes if settings.get('analysisType') == 'NNA' else generalCodes).append('combined_' + code)
+            nna = []
+            for code in nnaCodes:
+                key = code + '_NNA'
+                value = latest.get(key)
+                finite = isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+                nna.append({'key': key, 'value': float(value) if finite else None})
+            readyGeneral = sum(any(key.startswith(code + '_') and isinstance(value, Real)
+                                   and not isinstance(value, bool) and math.isfinite(value)
+                                   for key, value in latest.items()) for code in generalCodes)
+            def finiteField(key):
+                value = latest.get(key)
+                return isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+            strategyInputsReady = {
+                'MMACDDEFAULT': finiteField('0_MMACD_MSDELTAABSMAREL'),
+                'SPDDEFAULT': finiteField('0_SWING_0_LSPRICE') and latest['0_SWING_0_LSPRICE'] > 0
+                              and latest.get('0_SWING_0_LSTYPE') in (-1, 1)
+                              and finiteField('KLINE_CLOSEPRICE') and latest['KLINE_CLOSEPRICE'] > 0,
+                'example_momentum': finiteField('KLINE_CLOSEPRICE') and latest['KLINE_CLOSEPRICE'] > 0}
+            owner = ca.allocatedAnalyzer
+            analyzer = self.__allocator.analyzers[owner]['processName'] if owner is not None else None
+            average = self.__allocator.central['averageAnalysisGenerationTime_ns'].get(owner)
+            if not isinstance(average, Real) or isinstance(average, bool) or not math.isfinite(average):
+                average = None
+            items.append({'code': ca.code, 'symbol': ca.symbol, 'configurationCode': ca.configCode,
+                          'status': ca.status._value_, 'analyzer': analyzer,
+                          'appliedAccounts': sorted(ca.appliedAccounts), 'lastReceived': timestamp,
+                          'paperReceived_ns': received_ns, 'chronologicalStatus': chronological,
+                          'barCloseToReceive_ms': closeToReceive,
+                          'latestOutputTimestamp': latest.get('OPENTIME'), 'nna': nna,
+                          'nnaReady': bool(nna) and all(item['value'] is not None for item in nna),
+                          'generalIndicatorCount': len(generalCodes),
+                          'generalIndicatorsReady': readyGeneral,
+                          'strategyInputsReady': strategyInputsReady,
+                          'averageAnalysisGenerationTime_ns': average})
+        return items
 
     def getUpdates(self):
         updates = self.__updates.copy()

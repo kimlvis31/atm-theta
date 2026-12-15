@@ -730,6 +730,58 @@ class Accounts:
 
 
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def getPaperTestStatus(self, code = None, symbols = None):
+        """Read only, bounded diagnostics for the three isolated paper test accounts."""
+        from copy import deepcopy
+        allowed = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
+        rejected = {'result': False, 'message': 'PAPER_ACCOUNT_GUARD_REJECTED'}
+        if code is not None and code not in allowed:
+            return rejected
+        if symbols is None:
+            symbols = ()
+        if (not isinstance(symbols, (tuple, list)) or len(symbols) > 50 or
+            any(type(symbol) is not str or not symbol.endswith('USDT') for symbol in symbols) or
+            len(set(symbols)) != len(symbols)):
+            return rejected
+        if any(localID not in allowed or not account.isVirtual()
+               for localID, account in self.__accounts.items()):
+            return rejected
+        items = []
+        for localID in allowed:
+            account = self.__accounts.get(localID)
+            if account is None or (code is not None and code != localID):
+                continue
+            description = account.getAccountDescription()
+            if description['accountType'] != 'VIRTUAL' or description['buid'] is not None:
+                return rejected
+            positions = {}
+            for symbol in symbols:
+                position = description['positions'].get(symbol)
+                if position is None:
+                    continue
+                positions[symbol] = {key: deepcopy(position.get(key)) for key in
+                                     ('tradeStatus', 'tradable', 'currencyAnalysisCode', 'tradeConfigurationCode',
+                                      'quantity', 'entryPrice', 'currentPrice', 'leverage', 'isolated',
+                                      'assumedRatio', 'maxAllocatedBalance', 'allocatedBalance', 'unrealizedPNL',
+                                      'openOrderInitialMargin')}
+                tracker = position.get('tradeControlTracker', {})
+                positions[symbol]['decisionState'] = deepcopy({key: tracker.get(key) for key in
+                                                              ('teff_model', 'strategyState', 'strategyObservations')})
+            asset = description['assets'].get('USDT', {})
+            items.append({'id': localID, 'virtual': True, 'status': description['status'],
+                          'tradeStatus': description['tradeStatus'],
+                          'virtualServerConfirmed': self.__virtualServer.getAccount(localID) is not None,
+                          'enabledOutsideSelection': sum(position['tradeStatus'] is True
+                                                         for symbol, position in description['positions'].items()
+                                                         if symbol not in symbols) if symbols else 0,
+                          'assets': {'USDT': {key: asset.get(key) for key in
+                                             ('crossWalletBalance', 'walletBalance', 'availableBalance',
+                                              'allocationRatio', 'unrealizedPNL')}},
+                          'positions': positions})
+        configurations = {name: self.__tradeConfigurations.getConfiguration(name)
+                          for name in ('PAPER_T01', 'PAPER_T02', 'PAPER_T03')}
+        return {'result': True, 'items': items, 'tradeConfigurations': configurations}
+
     def getStatus(self, code = None):
         items = []
         for localID, account in self.__accounts.items():

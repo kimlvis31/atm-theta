@@ -178,7 +178,7 @@ class AnalyzerControlTests(unittest.TestCase):
         manager._TradeManager__registerAnalyzerHandlers()
         handlers = {call.args[0]: call.args[1] for call in manager.ipcA.addFARHandler.call_args_list}
         self.assertEqual(set(handlers), {'setAnalyzerCount', 'rebalanceAnalyzers', 'getAnalyzerStatus', 'getLiveStatus',
-                                         'getLiveConfigurations'})
+                                         'getLiveConfigurations', 'getPaperTestStatus'})
         self.assertEqual(handlers['setAnalyzerCount']('live-gui/GUI', 100, nAnalyzers = 2)['operationID'], 7)
         self.assertEqual(handlers['rebalanceAnalyzers']('MAIN', 101)['operationID'], 8)
         self.assertEqual(handlers['getAnalyzerStatus']('MAIN', 102)['nAnalyzers'], 2)

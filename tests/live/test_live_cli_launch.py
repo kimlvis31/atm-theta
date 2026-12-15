@@ -220,3 +220,135 @@ class LiveCLILaunchTests(unittest.TestCase):
         configs._CurrencyAnalysisConfigurations__path_cac.iterdir.return_value = []
         self.assertTrue(handler('MAIN', 1, 'SMA20', configuration)['result'])
         self.assertEqual(set(configs._CurrencyAnalysisConfigurations__addConfiguration.call_args.kwargs['configuration']), {0})
+
+
+class PaperAccountSafetyTests(unittest.TestCase):
+    def paper_accounts(self):
+        from live.core.trading.accounts.accounts import Accounts
+        role = Accounts.__new__(Accounts)
+        role._Accounts__accounts = {}
+        role._Accounts__virtualServer = SimpleNamespace(getAccount = mock.Mock(return_value = object()))
+        role._Accounts__tradeConfigurations = SimpleNamespace(getConfiguration = mock.Mock(return_value = None))
+        return role
+
+    def account(self, virtual = True):
+        return SimpleNamespace(isVirtual = lambda: virtual,
+                               getAccountDescription = mock.Mock(return_value = {
+                                   'accountType': 'VIRTUAL' if virtual else 'ACTUAL', 'buid': None,
+                                   'hashedPassword': b'NEVER-RETURN-THIS', 'status': 'ACTIVE', 'tradeStatus': False,
+                                   'assets': {'USDT': {'crossWalletBalance': 100000, 'allocationRatio': 1.0}},
+                                   'positions': {'BTCUSDT': {'tradeStatus': True, 'quantity': 0,
+                                                            'tradeControlTracker': {'teff_model': {'counter': 1}}}}}))
+
+    def testPaperDiagnosticRejectsUnknownAndRealBeforeReadingDescription(self):
+        for identity, virtual in (('user_account', True), ('ATM_PAPER_01', False)):
+            role = self.paper_accounts()
+            account = self.account(virtual)
+            role._Accounts__accounts[identity] = account
+            self.assertEqual(role.getPaperTestStatus(symbols = ['BTCUSDT']),
+                             {'result': False, 'message': 'PAPER_ACCOUNT_GUARD_REJECTED'})
+            account.getAccountDescription.assert_not_called()
+
+    def testPaperDiagnosticIsBoundedDetachedAndContainsNoPassword(self):
+        role = self.paper_accounts()
+        account = self.account()
+        role._Accounts__accounts['ATM_PAPER_01'] = account
+        result = role.getPaperTestStatus(symbols = ['BTCUSDT'])
+        item = result['items'][0]
+        self.assertTrue(item['virtualServerConfirmed'])
+        self.assertNotIn('hashedPassword', str(result))
+        self.assertNotIn('NEVER-RETURN-THIS', str(result))
+        item['positions']['BTCUSDT']['decisionState']['teff_model']['counter'] = 2
+        self.assertEqual(account.getAccountDescription.return_value['positions']['BTCUSDT']['tradeControlTracker']['teff_model']['counter'], 1)
+        self.assertFalse(role.getPaperTestStatus(symbols = ['BTCUSDT'] * 51)['result'])
+        self.assertFalse(role.getPaperTestStatus(code = 'user_account')['result'])
+
+    def testPaperRuntimeGuardRequiresConfirmedVirtualServer(self):
+        from paper_accounts import _status, PaperSafetyError
+        role = self.paper_accounts()
+        role._Accounts__accounts['ATM_PAPER_01'] = self.account()
+        role._Accounts__virtualServer.getAccount.return_value = None
+        client = SimpleNamespace(call = mock.Mock(return_value = {'result': True, 'accounts': role.getPaperTestStatus()}))
+        with self.assertRaises(PaperSafetyError):
+            _status(client, ())
+        self.assertEqual(client.call.call_args.args, ('getPaperTestStatus',))
+
+    def database(self, identity = 'ATM_PAPER_01', account_type = 'VIRTUAL', buid = None):
+        import sqlite3
+        connection = sqlite3.connect(':memory:')
+        connection.execute('CREATE TABLE accountDescriptions (localID,accountType,buid,assetsTableName,positionsTableName,tradeLogsTableName)')
+        connection.execute('INSERT INTO accountDescriptions VALUES (?,?,?,?,?,?)',
+                           (identity, account_type, buid, 'aat_' + identity, 'apt_' + identity, 'atlt_' + identity))
+        # The fixture is entirely in memory; no test directories or temporary files.
+        connection.execute('CREATE TABLE apt_ATM_PAPER_01 (symbol,tradeStatus,quantity,currencyAnalysisCode,tradeConfigurationCode)')
+        connection.execute('INSERT INTO apt_ATM_PAPER_01 VALUES (?,?,?,?,?)',
+                           ('BTCUSDT', 1, 0.0, 'PAPER_BTCUSDT', 'PAPER_T01'))
+        connection.commit()
+        return connection
+
+    def testPaperPreflightReadsStoredTypesAndPositionsUsingReadOnlyURI(self):
+        from paper_accounts import preflight_accounts
+        connection = self.database()
+        with mock.patch('paper_accounts.Path.is_file', return_value = True), \
+             mock.patch('paper_accounts.sqlite3.connect', return_value = connection) as connect:
+            result = preflight_accounts('.', ['BTCUSDT'])
+        self.assertTrue(result['databaseReadOnly'])
+        self.assertIn('?mode=ro', connect.call_args.args[0])
+        self.assertTrue(connect.call_args.kwargs['uri'])
+        self.assertEqual(result['accounts'][0]['positions'][0]['tradeStatus'], 1)
+
+    def testPaperPreflightRejectsRealUnknownAndUnselectedStoredTrading(self):
+        from paper_accounts import preflight_accounts, PaperSafetyError
+        for identity, kind, buid, selected in (
+                ('ATM_PAPER_01', 'ACTUAL', 123, ['BTCUSDT']),
+                ('user_account', 'VIRTUAL', None, ['BTCUSDT']),
+                ('ATM_PAPER_01', 'VIRTUAL', None, ['ETHUSDT'])):
+            connection = self.database(identity, kind, buid)
+            with mock.patch('paper_accounts.Path.is_file', return_value = True), \
+                 mock.patch('paper_accounts.sqlite3.connect', return_value = connection):
+                with self.assertRaises(PaperSafetyError):
+                    preflight_accounts('.', selected)
+
+    def testPaperPreflightModeHasNoIPCOrPasswordVaultAccess(self):
+        from paper_accounts import run_accounts
+        symbols = ['TEST' + str(index) + 'USDT' for index in range(50)]
+        client = SimpleNamespace(call = mock.Mock())
+        emit = mock.Mock()
+        expected = {'result': True, 'accounts': [], 'databaseReadOnly': True}
+        with mock.patch('paper_accounts.preflight_accounts', return_value = expected), \
+             mock.patch('paper_accounts._Vault') as vault:
+            self.assertEqual(run_accounts(client, emit, symbols, 'preflight'), expected)
+        client.call.assert_not_called()
+        vault.assert_not_called()
+
+    def testPaperStartRejectedDiagnosticNeverCallsAccountMutation(self):
+        from paper_accounts import run_accounts, PaperSafetyError
+        symbols = ['TEST' + str(index) + 'USDT' for index in range(50)]
+        client = SimpleNamespace(call = mock.Mock(return_value = {'result': False, 'message': 'PAPER_ACCOUNT_GUARD_REJECTED'}))
+        with mock.patch('paper_accounts.preflight_accounts', return_value = {'result': True}), \
+             mock.patch('paper_accounts._Vault') as vault:
+            with self.assertRaises(PaperSafetyError):
+                run_accounts(client, mock.Mock(), symbols, 'start', log_dir = '.')
+        self.assertEqual(client.call.call_count, 1)
+        self.assertEqual(client.call.call_args.args, ('getPaperTestStatus',))
+        vault.assert_not_called()
+
+    def testPaperKnownFillEvidenceExcludesUnknownQuantityChanges(self):
+        from paper_accounts import _fill_evidence
+        log = {'timestamp': 1, 'logicSource': 'ENTRY', 'requestComplete': True,
+               'side': 'BUY', 'quantity': 1.0, 'price': 100.0}
+        self.assertTrue(_fill_evidence(1, log)['confirmedExecution'])
+        self.assertFalse(_fill_evidence(2, dict(log, logicSource = 'UNKNOWN'))['confirmedExecution'])
+        self.assertFalse(_fill_evidence(3, dict(log, price = None))['confirmedExecution'])
+
+    def testPaperStrategiesPreserveStandardConfigurationRoundTrip(self):
+        import json
+        from paper_accounts import trade_configurations
+        from live.core.trading.trade_configurations import TradeConfigurations
+        from common.trade_strat.configuration import copyStrategySettings
+        configs = TradeConfigurations.__new__(TradeConfigurations)
+        expected = trade_configurations()
+        configs._TradeConfigurations__configurations = json.loads(json.dumps(expected))
+        for code, configuration in expected.items():
+            self.assertEqual(configs.getConfiguration(code), configuration)
+            self.assertEqual(copyStrategySettings(configuration), copyStrategySettings(configs.getConfiguration(code)))
