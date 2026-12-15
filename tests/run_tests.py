@@ -30,7 +30,8 @@ TEST_MODULES = {
     'test_research_launch': Path('research/test_research_launch.py'),
 }
 
-OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
+OPTIONAL_TEST_MODULES = {'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
+                         'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
                          'test_live_multisymbol_http': Path('live/test_live_multisymbol_http.py'),
                          'test_live_multisymbol_recheck': Path('live/test_live_multisymbol_recheck.py'),
                          'test_live_multisymbol_load': Path('live/test_live_multisymbol_load.py'),
