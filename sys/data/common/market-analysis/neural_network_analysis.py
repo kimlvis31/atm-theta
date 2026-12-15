@@ -164,10 +164,18 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
     nn  = neuralNetworks.get(nnCode, None)
     nna = None
     if nn is not None and getattr(nn, 'getInputs', lambda: None)() is not None:
-        from common.neural_networks.features import evaluateNNA
+        from common.neural_networks.features import InputTensorCache, evaluateNNA
         rawTimestamp = _.get('rawTimestamp')
         if rawTimestamp is not None:
-            nna = evaluateNNA(nn, rawTimestamp, _.get('dataRaw', {}), _.get('dataAggregated', {}), {}, alpha, beta)
+            inputCache = None
+            inputCaches = _.get('neuralNetworkInputCaches')
+            analysisCode = _.get('analysisCode')
+            if inputCaches is not None and analysisCode is not None:
+                inputCache = inputCaches.get(analysisCode)
+                if inputCache is None:
+                    inputCache = InputTensorCache(nn.getInputs(), nn.getNKlines())
+                    inputCaches[analysisCode] = inputCache
+            nna = evaluateNNA(nn, rawTimestamp, _.get('dataRaw', {}), _.get('dataAggregated', {}), {}, alpha, beta, inputCache = inputCache)
         nnas[timestamp] = {'NNA': nna, 'analysisCount': analysisCount}
         return (nn.getNKlines(), nn.getNKlines())
     if nn is not None:

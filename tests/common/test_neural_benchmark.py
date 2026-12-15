@@ -16,7 +16,7 @@ class NeuralBenchmarkTests(unittest.TestCase):
         import torch
         from common import auxiliaries
         from common.market_analysis.combined_analysis import CombinedAnalysis
-        from common.neural_networks.features import buildInputTensor, evaluateNNA
+        from common.neural_networks.features import InputTensorCache, buildInputTensor, evaluateNNA
         from common.neural_networks.inference import createModel, createInferenceModel
 
         kind = os.environ.get('ATM_BENCH_MODEL', 'MLP').upper()
@@ -124,6 +124,10 @@ class NeuralBenchmarkTests(unittest.TestCase):
             with torch.inference_mode():
                 return actual(resident)
 
+        if os.environ.get('ATM_BENCH_COMPARE') == '1':
+            self.compareOriginal(engine, parameters, wrapper, aggregated, timestamp, sync, pure, kind, device)
+            return
+
         operations = {'input_build': lambda: buildInputTensor(inputs, 100, timestamp, {}, aggregated),
                       'host_to_device': lambda: tensor.to(device), 'pure_forward': pure,
                       'wrapper_forward': lambda: wrapper.forward(tensor),
@@ -178,6 +182,51 @@ class NeuralBenchmarkTests(unittest.TestCase):
         self.assertEqual(len(engine.results['BENCH_0']), 1)
         direct_score = evaluateNNA(wrapper, timestamp, {}, aggregated, {}, 0.5, 2)
         self.assertAlmostEqual(next(iter(engine.results['BENCH_0'].values()))['NNA'], direct_score, places=5)
+
+        # Keep the original timing and memory window intact. Sample the new
+        # framework path separately, validating against a full rebuild off-clock.
+        full_update_count = calls
+        cache = InputTensorCache(inputs, 100, stableRows = True)
+        cache.build(timestamp, {}, aggregated, {})
+        intervals = {i: max(data['TREND_0']) for i, data in aggregated.items()}
+        reference_checks = 0
+        for case in ('forming', 'unchanged', 'new_minute'):
+            update_times, tensor_times = [], []
+            for sample in range(24):
+                if case == 'new_minute':
+                    timestamp += 60
+                for i, data in aggregated.items():
+                    tick = auxiliaries.getNextIntervalTickTimestamp(intervalID=i, timestamp=timestamp, nTicks=0)
+                    series = data['TREND_0']
+                    if tick != intervals[i]:
+                        series[tick] = {name: value + 0.001 for name, value in series[intervals[i]].items()}
+                        del series[min(series)]
+                        intervals[i] = tick
+                    elif case == 'forming' and i == 0:
+                        series[tick] = dict(series[tick], value0=series[tick]['value0'] + 0.0001)
+                previous = engine._nodes['BENCH_0']['last']
+                calls += 1
+                sync()
+                start = time.perf_counter_ns()
+                score = engine.update(timestamp, float(calls), {}, aggregated, updatedIntervals=intervals)['combined_BENCH_0_NNA']
+                sync()
+                elapsed = (time.perf_counter_ns() - start) / 1e6
+                start = time.perf_counter_ns()
+                cached = cache.build(timestamp, {}, aggregated, {})
+                tensor_ms = (time.perf_counter_ns() - start) / 1e6
+                self.assertFalse(engine.errors)
+                self.assertEqual(engine._nodes['BENCH_0']['last'], previous if case == 'unchanged' else float(calls))
+                rebuilt = buildInputTensor(inputs, 100, timestamp, {}, aggregated)
+                torch.testing.assert_close(cached, rebuilt, rtol=0, atol=0)
+                self.assertEqual(score, evaluateNNA(wrapper, timestamp, {}, aggregated, {}, 0.5, 2))
+                reference_checks += 1
+                if sample >= 4:
+                    update_times.append(elapsed)
+                    tensor_times.append(tensor_ms)
+            for prefix, samples in (('framework_', update_times), ('tensor_update_', tensor_times)):
+                timings[prefix + case] = {'count': len(samples), 'median_ms': statistics.median(samples),
+                                          'mean_ms': statistics.mean(samples),
+                                          'p95_ms': float(np.percentile(samples, 95))}
         print('NEURAL_BENCHMARK_JSON=' + json.dumps({
             'model': kind, 'device': device, 'seed': 1729, 'torch_version': torch.__version__,
             'threads': torch.get_num_threads(), 'interop_threads': torch.get_num_interop_threads(),
@@ -185,7 +234,8 @@ class NeuralBenchmarkTests(unittest.TestCase):
             'target_parameter_bytes': 100000000, 'input_shape': list(tensor.shape), 'dtype': str(tensor.dtype),
             'distinct_inputs': len(inputs), 'timeframes': 15, 'warmups_per_operation': 4,
             'fresh_full_update_ms': fresh_ms, 'fresh_score': fresh_score, 'reference_output': reference.item(),
-            'verified_output': result.item(), 'full_update_execution_count': calls,
+            'verified_output': result.item(), 'full_update_execution_count': full_update_count,
+            'framework_reference_checks': reference_checks,
             'memory_unit': 'bytes', 'memory_before_cuda': before_cuda, 'memory_baseline': baseline,
             'memory_before_model': before_model, 'memory_loaded_source_deleted': loaded,
             'memory_warmed': warmed, 'memory_final': final, 'steady_sampled_peak': peak,
@@ -193,3 +243,63 @@ class NeuralBenchmarkTests(unittest.TestCase):
             'memory_sample_interval_ms': 2, 'cuda_memory': cuda_info,
             'cuda_device_name': torch.cuda.get_device_name() if device == 'cuda' else None,
             'timings': timings}, sort_keys=True), flush=True)
+
+    def compareOriginal(self, engine, parameters, wrapper, aggregated, timestamp, sync, pure, kind, device):
+        """Run the pinned original and current engine on one model and the same changing input."""
+        from pathlib import Path
+        from types import ModuleType
+        import subprocess
+        import sys
+        import numpy as np
+        revision = '2d09db8321a7f72139701ecf3fbcf4cb39e0b470'
+        root = Path(__file__).resolve().parents[2]
+
+        def original(name):
+            path = 'src/' + name.replace('.', '/') + '.py'
+            source = subprocess.check_output(['git', '--no-replace-objects', 'show', revision + ':' + path], cwd=root)
+            module = ModuleType(name)
+            exec(compile(source, revision + ':' + path, 'exec'), module.__dict__)
+            return module
+
+        feature_name = 'common.neural_networks.features'
+        current_features = sys.modules[feature_name]
+        old_features = original(feature_name)
+        old_engine = original('common.market_analysis.combined_analysis').CombinedAnalysis(
+            {'BENCH_0': {'analysisType': 'NNA', 'nnCode': 'MODEL', 'alpha': 0.5, 'beta': 2}},
+            parameters, {'MODEL': wrapper}, {})
+        intervals = {i: max(data['TREND_0']) for i, data in aggregated.items()}
+        history = aggregated[0]['TREND_0']
+        timings = {key: [] for key in ('before', 'after', 'pure_before', 'pure_after')}
+        for index in range(24):
+            history[intervals[0]]['value0'] += 0.0001
+            scores = {}
+            for label in (('before', 'after') if index % 2 == 0 else ('after', 'before')):
+                previous = label == 'before'
+                target = old_engine if previous else engine
+                kwargs = {} if previous else {'updatedIntervals': intervals}
+                # Each engine lazily imports its own original feature functions.
+                sys.modules[feature_name] = old_features if previous else current_features
+                try:
+                    sync()
+                    start = time.perf_counter_ns()
+                    output = pure()
+                    sync()
+                    inference = (time.perf_counter_ns() - start) / 1e6
+                    del output
+                    start = time.perf_counter_ns()
+                    scores[label] = target.update(timestamp, float(index + 1), {}, aggregated, **kwargs)['combined_BENCH_0_NNA']
+                    sync()
+                    duration = (time.perf_counter_ns() - start) / 1e6
+                finally:
+                    sys.modules[feature_name] = current_features
+                self.assertFalse(target.errors)
+                self.assertIsNotNone(scores[label])
+                self.assertEqual(target._nodes['BENCH_0']['last'], float(index + 1))
+                if index >= 4:
+                    timings[label].append(duration)
+                    timings['pure_' + label].append(inference)
+            self.assertEqual(scores['before'], scores['after'])
+        summary = {key: {'median_ms': statistics.median(values), 'p95_ms': float(np.percentile(values, 95)),
+                         'samples_ms': values} for key, values in timings.items()}
+        print('NEURAL_BENCHMARK_JSON=' + json.dumps({'model': kind, 'device': device, 'baseline': revision,
+              'comparisons': 24, 'timings': summary}), flush=True)

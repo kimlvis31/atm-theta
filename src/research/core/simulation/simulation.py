@@ -161,6 +161,7 @@ class Simulation:
         self.__analyzers           = None
         self.__analysisKwargs      = None
         self.__neuralNetworks      = dict()
+        self.__neuralNetworkInputCaches = {}
 
         #---[2-5]: Simulation Results
         self.__tradeLogs         = list()
@@ -181,6 +182,7 @@ class Simulation:
         combinedConfigurations = {code: config.pop('combined', {}) for code, config in cacs.items()}
         self.__combinedEngines = {}
         self.__combinedLinearized = {}
+        self.__neuralNetworkInputCaches = {}
         func_ccapfcac = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
         func_filrts   = auxiliaries.formatInvalidLinesReportToString
         aGenOrder     = analyzers.ANALYSIS_GENERATIONORDER
@@ -1191,6 +1193,8 @@ class Simulation:
         positions     = self.__positions
         simAnalyzers  = self.__analyzers
         aKwargs       = self.__analysisKwargs
+        inputCaches = getattr(self, '_Simulation__neuralNetworkInputCaches', {})
+        self.__neuralNetworkInputCaches = inputCaches
         dRaw = self.__data_raw
         dAgg = self.__data_agg
         dTSs = self.__data_timestamps
@@ -1228,9 +1232,11 @@ class Simulation:
             bdRawTS_remove_min = None
             deferredNNA = []
             retention = {}
+            updatedIntervals = {}
             for iID in dAgg_symbol:
                 #[2-3-1]: Instances
                 aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
+                updatedIntervals[iID] = aggTS
                 dAgg_symbol_iID    = dAgg_symbol[iID]
                 dTSs_symbol_iID    = dTSs_symbol[iID]
                 lcas_symbol_iID    = lcas_symbol[iID]
@@ -1293,13 +1299,14 @@ class Simulation:
                                                analysisResults = results,
                                                rawTimestamp = timestamp, dataRaw = dRaw_symbol,
                                                dataAggregated = dAgg_symbol,
+                                               neuralNetworkInputCaches = inputCaches.setdefault((symbol, iID), {}),
                                                **aKwargs_symbol[iID], **aParams[iID][aCode])
                 retention[iID][0][aCode] = nAR_keep+1
                 retention[iID][1] = max(retention[iID][1], nBD_keep+1)
 
             if engine is not None:
                 engine.advanceBefore(timestamp+60)
-            combinedResults = engine.update(timestamp, timestamp+60, dRaw_symbol, dAgg_symbol) if engine is not None else {}
+            combinedResults = engine.update(timestamp, timestamp+60, dRaw_symbol, dAgg_symbol, updatedIntervals = updatedIntervals) if engine is not None else {}
             if engine is not None:
                 self.__combinedLinearized[symbol] = combinedResults
 

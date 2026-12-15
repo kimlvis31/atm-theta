@@ -193,6 +193,7 @@ class CurrencyAnalysis:
         cac_all = {iID: deepcopy(config) for iID, config in currencyAnalysisConfiguration.items() if iID != 'combined'}
         self.__combinedEngine = None
         self.__combinedLinearized = {}
+        self.__neuralNetworkInputCaches = {}
         self.__engineClock = None
         self.__causalAnalysis = bool(combined)
         self.__causalProcessed = {target: None for target in ('kline', 'depth', 'aggTrade', 'metric')}
@@ -331,6 +332,7 @@ class CurrencyAnalysis:
             state['lastStream'] = None
         self.__neuralNetworks.clear()
         self.__analysisKwargs = None
+        self.__neuralNetworkInputCaches = {}
         self.__combinedEngine = None
         self.__combinedLinearized = {}
 
@@ -823,6 +825,8 @@ class CurrencyAnalysis:
         atp_sorted = self.__analysisToProcess_sorted
         aKwargs    = self.__analysisKwargs
         aQueue     = self.__analysisQueue
+        inputCaches = getattr(self, '_CurrencyAnalysis__neuralNetworkInputCaches', {})
+        self.__neuralNetworkInputCaches = inputCaches
         caCode     = self.__currencyAnalysisCode
         subs       = self.__subscribers
         mc         = self.__memCtrl
@@ -848,9 +852,11 @@ class CurrencyAnalysis:
             bdRawTS_remove_min = None
             deferredNNA = []
             retention = {}
+            updatedIntervals = {}
             for iID in dAgg:
                 #[2-2-1]: Instances
                 aggTS = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = 0)
+                updatedIntervals[iID] = aggTS
                 dAgg_iID       = dAgg[iID]
                 dTSs_iID       = dTSs[iID]
                 lcas_iID       = lcas[iID]
@@ -893,6 +899,7 @@ class CurrencyAnalysis:
                                                analysisResults = results,
                                                rawTimestamp = aTargetTS, dataRaw = dRaw,
                                                dataAggregated = dAgg,
+                                               neuralNetworkInputCaches = inputCaches.setdefault(iID, {}),
                                                **aKwargs[iID], **aParams[iID][aCode])
                 retention[iID][0][aCode] = max(mc[iID]['analysisDisplayLength'], nAR_keep)+1
                 retention[iID][1] = max(retention[iID][1], nBD_keep+1)
@@ -902,7 +909,7 @@ class CurrencyAnalysis:
                 now = max(self.__engineClock or 0, min(wallTime, aTargetTS+60))
                 if aTargetTS+60 < wallTime:
                     engine.advanceBefore(now)
-                self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg)
+                self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg, updatedIntervals = updatedIntervals)
                 self.__engineClock = now
 
             for iID, (nAR_keeps, nBD_keep_max) in retention.items():

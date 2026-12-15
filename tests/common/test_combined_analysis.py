@@ -16,6 +16,111 @@ def configuration(minimum = 5, dependencies = None):
 
 
 class CombinedAnalysisTests(unittest.TestCase):
+    def testIntervalCacheTracksCorrectionsMissingCellsAndRepeatedInputs(self):
+        import importlib
+        import torch
+        from common.neural_networks.inference import createInferenceModel, createModel
+        from common.neural_networks.features import evaluateNNA
+        module = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        metadata = {'formatVersion': 2, 'analysisScope': 'interval', 'neuralNetworkType': 'MLP',
+                    'nKlines': 3, 'hiddenSize': 4, 'device': 'cpu',
+                    'inputs': [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]}
+        model = createInferenceModel(dict(metadata, stateDict = createModel(metadata).state_dict()))
+        raw = {'kline': {k: [0] * 5 + [k / 600] for k in range(0, 241, 60)}}
+        results, caches = {}, {}
+        def evaluate(now):
+            module.generate(0, now, raw['kline'], {'M': model}, 'M', .5, 2, results,
+                            rawTimestamp = now, analysisCode = 'NNA_0', dataRaw = raw, dataAggregated = {},
+                            neuralNetworkInputCaches = caches)
+            return results[now]['NNA']
+        baseline = evaluateNNA(model, 120, raw, {}, {}, .5, 2)
+        with mock.patch.object(model, 'forward', wraps = model.forward) as forward:
+            self.assertEqual(evaluate(120), baseline)
+            self.assertEqual(evaluate(120), baseline)
+            self.assertEqual(forward.call_count, 1)
+        self.assertIn('NNA_0', caches)
+        raw['kline'][60][5] = float('nan')
+        raw['kline'][120][5] = 1.e50
+        self.assertIsNone(evaluate(120))
+        raw['kline'][60][5] = .15
+        self.assertIsNone(evaluate(120))
+        raw['kline'][120][5] = .3
+        for now in (120, 180, 240, 120):
+            self.assertEqual(evaluate(now), evaluateNNA(model, now, raw, {}, {}, .5, 2))
+        torch.testing.assert_close(caches['NNA_0'].build(120, raw, {}, {}), torch.tensor([[0.], [.15], [.3]]))
+
+    def testIncrementalTensorMatchesMixedWindowRebuild(self):
+        import torch
+        from common.neural_networks.features import InputTensorCache, buildInputTensor
+        specs = [{'source': 'analysis', 'target': 'SMA_0', 'field': 'x', 'intervalID': 1, 'normalization': mode}
+                 for mode in ('none', 'minmax', 'maxabs', 'zscore')]
+        specs += [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'},
+                  {'source': 'aggregated', 'target': 'kline', 'field': 'CLOSEPRICE', 'intervalID': 1, 'normalization': 'maxabs'},
+                  {'source': 'combined', 'target': 'TREND_0', 'field': 'value', 'normalization': 'zscore'}]
+        def row(value):
+            return [0] * 5 + [value]
+        raw = {'kline': {ts: row(ts) for ts in range(0, 1081, 60)}}
+        slow = {ts: {'x': 2.0} for ts in range(0, 1081, 180)}
+        agg = {1: {'SMA_0': slow, 'kline': {ts: row(ts) for ts in slow}}}
+        combined = {'TREND_0': {0.1: {'value': 1}, 0.2: {'value': -2}, 0.3: {'value': 6}}}
+        cache = InputTensorCache(specs, 3)
+
+        def check(timestamp):
+            expected = buildInputTensor(specs, 3, timestamp, raw, agg, combined)
+            actual = cache.build(timestamp, raw, agg, combined)
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                torch.testing.assert_close(actual, expected, rtol = 0, atol = 0)
+        check(360)
+        slow[360]['x'] = -5.0
+        raw['kline'][360][5] = 0.0
+        check(360)
+        check(420)
+        slow[180]['x'] = 14
+        combined['TREND_0'][0.4] = {'value': 9}
+        check(420)
+        for invalid in (None, float('nan'), '', float('inf')):
+            slow[360]['x'] = invalid
+            check(480)
+            slow[360]['x'] = 3.0
+            check(480)
+        check(540)
+        del raw['kline'][540]
+        check(540)
+        raw['kline'][540] = row(-1)
+        check(540)
+        check(1080)
+        check(360)
+
+    def testFrameworkUpdatesRetainIsolatedHistoryAcrossDeadlines(self):
+        received = []
+        def generate(dataAggregated, **kwargs):
+            rows = dataAggregated[1]['SMA_0']
+            received.append([(k, r['x']) for k, r in rows.items()])
+            rows.clear()
+            return {'value': len(received)}
+        settings = configuration(5, [dependency('analysis', 'SMA_0', 2, intervalID = 1)])
+        engine = self.engine(generate, settings, {1: {'SMA_0': {}}})
+        rows = {0: {'x': 0}, 180: {'x': 1}, 360: {'x': 2}}
+        agg = {1: {'SMA_0': rows}}
+        def update(ts, now):
+            engine.update(ts, now, {}, agg, updatedIntervals = {1: ts // 180 * 180})
+            self.assertFalse(engine.errors)
+        update(180, 0)
+        update(240, 1)
+        self.assertFalse(engine.isDue(5))
+        rows[180]['x'] = 4
+        update(300, 2)
+        rows[180]['x'] = 8
+        engine.advanceBefore(6)
+        self.assertEqual(received[-1], [(0, 0), (180, 4)])
+        update(360, 10)
+        rows[180]['x'] = -3
+        update(360, 15)
+        self.assertEqual(received[-2:], [[(180, 8), (360, 2)], [(180, -3), (360, 2)]])
+        self.assertEqual(len(received), 4)
+
     def testHistoryTimestampMonthlyOffsetAndOrdinaryConstantTimePath(self):
         from datetime import datetime, timezone
         from common import constants
