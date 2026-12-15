@@ -16,6 +16,8 @@ compressed_coverage checks every compressed public market chunk against the
 50 explicitly named symbols' descriptor ranges; catalog and descriptors only.
 chunk_eof checks the catalog and saved minutes after the 04:26 ZIL backfill incident.
 metric_order replays synthetic minute boundaries in memory without a DB or client.
+warning_parser checks PID isolation in memory; warning_bench compares HEAD and
+current warning parsers offline on ATM_MULTI_CORELOG, 21 alternating pairs.
 Run only through tests/run_tests.py test_live_multisymbol_recheck.
 """
 import ast
@@ -290,7 +292,7 @@ def descriptor_ranges(rows, symbols, fields, lower, upper, prefix):
 def warnings(path, recent=False):
     if not recent and path.name != '2026-12-13.log':
         raise ValueError('expected existing 2026-12-13.log')
-    current = None
+    pending = {}
     with path.open(encoding='utf-8', errors='replace') as stream:
         consumed = 0
         lines = iter(lambda: stream.readline(8*1024*1024+1), '') if recent else stream
@@ -306,9 +308,13 @@ def warnings(path, recent=False):
             message = record.get('message')
             if not isinstance(message, str):
                 continue
+            # Missing PID is a separate legacy stream; never borrow another PID's fields.
+            pid = record.get('pid')
+            current = pending.get(pid)
             for message_line in message.splitlines():
                 if 'Unexpected Metric Detected' in message_line:
                     current = {}
+                    pending[pid] = current
                 elif current is not None:
                     match = re.search(r'\*\s*(Symbol|Cause|Timestamp|Metric):\s*(.*)', message_line)
                     if not match:
@@ -317,7 +323,90 @@ def warnings(path, recent=False):
                     current[name] = value.strip()
                     if name == 'Metric':
                         yield current
+                        pending.pop(pid, None)
                         current = None
+
+
+def warning_bench(path):
+    """Offline only: execute just HEAD's warnings definition, never its module."""
+    import io
+    import statistics
+    import subprocess
+
+    source = subprocess.run(
+        ['git', 'show', 'HEAD:tests/live/test_live_multisymbol_recheck.py'],
+        cwd=ROOT, check=True, capture_output=True, encoding='utf-8').stdout
+    original = next(node for node in ast.parse(source).body
+                    if isinstance(node, ast.FunctionDef) and node.name == 'warnings')
+    namespace = {'json': json, 're': re}
+    exec(compile(ast.Module(body=[original], type_ignores=[]), '<HEAD warnings>', 'exec'), namespace)
+    baseline = namespace['warnings']
+    initial_stat = path.stat()
+    if initial_stat.st_size > 128*1024*1024:
+        raise ValueError('core log read limit exceeded')
+    text = path.read_text(encoding='utf-8', errors='replace')
+
+    class MemoryLog:
+        name = path.name
+
+        def open(self, **kwargs):
+            return io.StringIO(text)
+
+    def keys(parser):
+        selected = []
+        for item in parser(path, recent=True):
+            if item.get('Cause') != 'dm':
+                continue
+            try:
+                ts = int(item['Timestamp'])
+                values = ast.literal_eval(item['Metric'])
+                if not isinstance(values, (tuple, list)) or len(values) != 3 or any(
+                        value is not None and (isinstance(value, bool) or
+                        not isinstance(value, (int, float)) or not finite(value)) for value in values):
+                    continue
+                if ts % 300 == 0:
+                    selected.append((item['Symbol'], ts, tuple(values)))
+            except (ValueError, SyntaxError, KeyError):
+                continue
+        return selected
+
+    samples = {stage: {name: [] for name in ('HEAD', 'current')}
+               for stage in ('parser', 'read_to_five_minute_keys')}
+    results = {}
+    for repeat in range(21):
+        parsers = [('HEAD', baseline), ('current', warnings)]
+        if repeat % 2:
+            parsers.reverse()
+        for stage in samples:
+            for name, parser in parsers:
+                started = time.perf_counter()
+                result = (list(parser(MemoryLog(), recent=True)) if stage == 'parser'
+                          else keys(parser))
+                samples[stage][name].append((time.perf_counter()-started)*1000)
+                results[stage, name] = result
+    final_stat = path.stat()
+    if (initial_stat.st_size, initial_stat.st_mtime_ns) != (final_stat.st_size, final_stat.st_mtime_ns):
+        raise ValueError('core log changed during benchmark; comparison incomplete')
+    old, new = results['parser', 'HEAD'], results['parser', 'current']
+    # Compare multisets by all non-symbol fields, so interleaved warning order
+    # and duplicate warnings cannot inflate the symbol-correction count.
+    def grouped(items):
+        groups = defaultdict(Counter)
+        for item in items:
+            groups[tuple(item.get(field) for field in ('Cause', 'Timestamp', 'Metric'))][item.get('Symbol')] += 1
+        return groups
+
+    old_groups, new_groups = grouped(old), grouped(new)
+    corrected = sum(min(sum((old_groups[key]-new_groups[key]).values()),
+                        sum((new_groups[key]-old_groups[key]).values()))
+                    for key in old_groups.keys() & new_groups.keys())
+    for stage, versions in samples.items():
+        emit('warning_benchmark', stage=stage, repeats=21, core_log=path.name,
+             timings_ms={name: dict(mean=statistics.mean(values), median=statistics.median(values))
+                         for name, values in versions.items()},
+             result_counts={name: len(results[stage, name]) for name in versions},
+             corrected_symbol_attributions=corrected, database_queries=0,
+             order='alternating HEAD/current pairs; parser uses preloaded StringIO; full includes file read')
 
 
 def archived(conn, path, symbols=None, lower=None, upper=None, recent=False):
@@ -614,6 +703,50 @@ def compressed_coverage(conn, symbols):
 
 
 class LiveMultisymbolRecheck(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_MULTI_RECHECK') in ('warning_parser', 'warning_bench'),
+                         'explicit warning_parser or warning_bench required')
+    def test_warning_pid_isolation(self):
+        import io
+
+        class MemoryLog:
+            name = '2026-12-13.log'
+
+            def __init__(self, records):
+                self.text = '\n'.join(json.dumps(record) for record in records)
+
+            def open(self, **kwargs):
+                return io.StringIO(self.text)
+
+        def row(message, pid=None):
+            return dict(message=message, **({} if pid is None else {'pid': pid}))
+
+        header = 'Unexpected Metric Detected'
+        records = [row(header, 7992), row('* Symbol: IOTAUSDT', 7992),
+                   row('* Cause: dm', 7992), row('* Symbol: NEARUSDT', 13832),
+                   row(header, 9000), row('* Symbol: BTCUSDT', 9000),
+                   row('* Timestamp: 1640914800', 7992),
+                   row('* Metric: [1, 2, None]', 7992),
+                   row('* Cause: dm', 9000), row('* Timestamp: 1640915100', 9000),
+                   row('* Metric: [3, 4, None]', 9000)]
+        expected = [dict(Symbol='IOTAUSDT', Cause='dm', Timestamp='1640914800', Metric='[1, 2, None]'),
+                    dict(Symbol='BTCUSDT', Cause='dm', Timestamp='1640915100', Metric='[3, 4, None]')]
+        self.assertEqual(list(warnings(MemoryLog(records))), expected)
+        legacy = [row(header), row('* Symbol: IOTAUSDT'), row('* Symbol: NEARUSDT', 13832),
+                  row('* Cause: dm'), row('* Timestamp: 1640914800'), row('* Metric: [1, 2, None]')]
+        self.assertEqual(list(warnings(MemoryLog(legacy))), expected[:1])
+        # Older writers can also emit the whole warning in one JSON message.
+        self.assertEqual(list(warnings(MemoryLog([row(header+'\n'+ '\n'.join(
+            '* '+key+': '+value for key, value in expected[0].items()))]))), expected[:1])
+
+    @unittest.skipUnless(os.environ.get('ATM_MULTI_RECHECK') == 'warning_bench',
+                         'explicit warning_bench required')
+    def test_warning_benchmark(self):
+        path = Path(os.environ['ATM_MULTI_CORELOG']).resolve()
+        if (path.parent != (ROOT / 'logs/live/core').resolve() or not path.is_file() or
+                not re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:\.[1-9]\d*)?\.log', path.name)):
+            raise ValueError('existing core log required')
+        warning_bench(path)
+
     @unittest.skipUnless(os.environ.get('ATM_MULTI_RECHECK') == 'metric_order', 'explicit metric_order required')
     def test_metric_order(self):
         """Compare an in-minute retry with one delivered in the next minute."""
