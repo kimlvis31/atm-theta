@@ -4,10 +4,10 @@ from common.market_analysis import analyzers
 from common.market_analysis.analysis_order import validateAnalysisModel, CombinedAnalysis, getHistoryTimestamp
 from common.market_data import aggregators
 import auxiliaries
-from common.trade_core import fees, margin, slippage, trade_control_tracker
+from common.trade_core import order_sizing, fees, margin, slippage, trade_control_tracker
 from common.neural_networks.model_registry import getInferenceModel
 import constants
-from common.trade_strat import teffunctions
+from common.trade_strat import strategy
 from common.neural_networks.model_store import loadInferenceData
 
 #Python Modules
@@ -658,7 +658,7 @@ class Simulation:
             #---[3-1-4]: OCR & Trade Handlers Clearing
             for symbol, position in positions.items():
                 ocr = position['_orderCreationRequest']
-                if ocr is not None and ocr['result'] is None:
+                if ocr is not None and ocr['result'] is None and ocr.get('strategyID') in (None, 'tef'):
                     func_rOrder(orderCode = ocr['orderCode'])
                     position['_orderCreationRequest'] = None
                 position['_tradeHandlers'].clear()
@@ -811,7 +811,30 @@ class Simulation:
         tradeHandlers = position['_tradeHandlers']
         precisions    = position_def['precisions']
 
-        #[2]: OCR Check
+        #[2]: Explicit Strategy Cancellations & OCR Check
+        # A persistent generic order must never obstruct a newly triggered FSL.
+        if any(handler['type'] in ('FSLIMMED', 'FSLCLOSE') for handler in tradeHandlers):
+            retained = [handler for handler in tradeHandlers if handler.get('strategyID') in (None, 'tef')]
+            tradeHandlers.clear()
+            tradeHandlers.extend(retained)
+            ocr = position['_orderCreationRequest']
+            if (ocr is not None and ocr.get('strategyID') not in (None, 'tef') and
+                ocr['logicSource'] in ('ENTRY', 'EXIT', 'CLEAR') and ocr['result'] is None):
+                self.__removeOrder(orderCode = ocr['orderCode'])
+                position['_orderCreationRequest'] = None
+        cancellations = [handler for handler in tradeHandlers if handler['type'] == 'CANCEL']
+        for cancel in cancellations:
+            tradeHandlers.remove(cancel)
+            if cancel.get('expiration') is not None and cancel['expiration'] <= timestamp:
+                continue
+            ocr = position['_orderCreationRequest']
+            if (ocr is not None and ocr['result'] is None and ocr['logicSource'] in ('ENTRY', 'EXIT', 'CLEAR') and
+                cancel.get('strategyID') is not None and cancel['strategyID'] == ocr.get('strategyID') and
+                cancel.get('tradeConfigurationCode') is not None and
+                cancel['tradeConfigurationCode'] == ocr.get('tradeConfigurationCode') and
+                ocr['orderParams']['symbol'] == symbol and cancel['side'] == ocr['orderParams']['side']):
+                self.__removeOrder(orderCode = ocr['orderCode'])
+                position['_orderCreationRequest'] = None
         if position['_orderCreationRequest'] is not None: 
             return
         
@@ -825,25 +848,42 @@ class Simulation:
             th_tefVal    = th['tefVal']
             th_timestamp = th['timestamp']
             th_price     = th['price']
+            if (th.get('strategyID') not in (None, 'tef') and
+                th.get('tradeConfigurationCode') != position_def['tradeConfigurationCode']):
+                continue
+            if th.get('expiration') is not None and th['expiration'] <= timestamp:
+                continue
 
             #[3-2]: Handling
             #---[3-2-1]: ENTRY
             if th_type == 'ENTRY':
+                if th.get('reduceOnly', False):
+                    continue
+                if th.get('strategyID') not in (None, 'tef'):
+                    if not tc['postStopLossReentry'] and position['tradeControlTracker']['slExited'] is not None:
+                        continue
+                    if tc['direction'] not in ('BOTH', 'LONG' if th_side == 'BUY' else 'SHORT'):
+                        continue
+
                 #[3-2-1-1]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or self.__allocateBalance(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                balance_toCommit  = balance_allocated*abs(th_tefVal)
-                balance_toEnter   = balance_toCommit-balance_committed
-                if not (0 < balance_toEnter): 
-                    continue
-                
-                balance_toEnter_eff = min(balance_toEnter, asset['availableBalance'])
-                if not (0 < balance_toEnter_eff): 
-                    continue
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                    balance_toCommit  = balance_allocated*abs(th_tefVal)
+                    balance_toEnter   = balance_toCommit-balance_committed
+                    if not (0 < balance_toEnter):
+                        continue
 
-                #[3-2-1-2]: Quantity Determination
-                quantity_minUnit = pow(10, -precisions['quantity'])
-                quantity         = round(int((balance_toEnter_eff/position['currentPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                    balance_toEnter_eff = min(balance_toEnter, asset['availableBalance'])
+                    if not (0 < balance_toEnter_eff):
+                        continue
+
+                    #[3-2-1-2]: Quantity Determination
+                    quantity_minUnit = pow(10, -precisions['quantity'])
+                    quantity         = round(int((balance_toEnter_eff/position['currentPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                else:
+                    quantity = order_sizing.getExplicitOrderQuantity(th, position, balance_allocated,
+                                                                      asset['availableBalance'], tc['leverage'], precisions['quantity'])
                 if quantity <= 0: 
                     continue
 
@@ -860,7 +900,8 @@ class Simulation:
                                                      side            = th_side,
                                                      quantity        = quantity,
                                                      price           = th_price,
-                                                     tcTrackerUpdate = None)
+                                                     tcTrackerUpdate = None,
+                                                     strategyID      = th.get('strategyID'))
                 return
                 
             #---[3-2-2]: CLEAR
@@ -882,7 +923,8 @@ class Simulation:
                                                      side            = th_side,
                                                      quantity        = quantity,
                                                      price           = th_price,
-                                                     tcTrackerUpdate = None)
+                                                     tcTrackerUpdate = None,
+                                                     strategyID      = th.get('strategyID'))
                 return
                 
             #---[3-2-3]: EXIT
@@ -890,17 +932,21 @@ class Simulation:
                 #[3-2-3-1]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or self.__allocateBalance(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                balance_toCommit  = balance_allocated*abs(th_tefVal)
-                balance_toEnter   = balance_toCommit-balance_committed
-                if not (balance_toEnter < 0): 
-                    continue
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                    balance_toCommit  = balance_allocated*abs(th_tefVal)
+                    balance_toEnter   = balance_toCommit-balance_committed
+                    if not (balance_toEnter < 0):
+                        continue
 
-                #[3-2-3-2]: Quantity Determination
-                if th_tefVal == 0.0:
-                    quantity = abs(position['quantity'])
+                    #[3-2-3-2]: Quantity Determination
+                    if th_tefVal == 0.0:
+                        quantity = abs(position['quantity'])
+                    else:
+                        quantity_minUnit = pow(10, -precisions['quantity'])
+                        quantity         = round(int((-balance_toEnter/position['entryPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
                 else:
-                    quantity_minUnit = pow(10, -precisions['quantity'])
-                    quantity         = round(int((-balance_toEnter/position['entryPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                    quantity = order_sizing.getExplicitOrderQuantity(th, position, balance_allocated,
+                                                                      asset['availableBalance'], tc['leverage'], precisions['quantity'])
                 if quantity < 0: 
                     continue
                 if quantity == 0: 
@@ -918,7 +964,8 @@ class Simulation:
                                                      side            = th_side,
                                                      quantity        = quantity,
                                                      price           = th_price,
-                                                     tcTrackerUpdate = None)
+                                                     tcTrackerUpdate = None,
+                                                     strategyID      = th.get('strategyID'))
                 return
 
             #---[3-2-4]: FSLIMMED & FSLCLOSE
@@ -944,7 +991,8 @@ class Simulation:
                                                      price           = th_price,
                                                      tcTrackerUpdate = {'slExited': {'onComplete': (slTriggeredSide, th_timestamp), 
                                                                                      'onPartial':  (slTriggeredSide, th_timestamp), 
-                                                                                     'onFail':     (slTriggeredSide, th_timestamp)}})
+                                                                                     'onFail':     (slTriggeredSide, th_timestamp)}},
+                                                     strategyID      = th.get('strategyID'))
                 return
             
     def __processTrades(self, symbol, timestamp):
@@ -1016,6 +1064,35 @@ class Simulation:
                                                                 precision_price = precisions['price'])
                 else:
                     t_price = o_price
+
+            # Recheck persistent generic requests against the current position and
+            # funds. An unaffordable request remains pending for explicit control.
+            if ocr.get('strategyID') not in (None, 'tef'):
+                valid = True
+                if ocr['logicSource'] == 'ENTRY':
+                    direction = 'LONG' if o_side == 'BUY' else 'SHORT'
+                    tc = self.__tradeConfigurations[position_def['tradeConfigurationCode']]
+                    valid = (ocr.get('tradeConfigurationCode') == position_def['tradeConfigurationCode'] and
+                             tc['direction'] in ('BOTH', direction) and
+                             (tc['postStopLossReentry'] or position['tradeControlTracker']['slExited'] is None) and
+                             ((position['quantity'] <= 0 and o_side == 'SELL') or
+                              (0 <= position['quantity'] and o_side == 'BUY')))
+                    if valid:
+                        allocated = position['allocatedBalance'] or self.__allocateBalance(symbol = symbol, apply = False)
+                        asset = self.__assets[position_def['quoteAsset']]
+                        bounded = order_sizing.getExplicitOrderQuantity(
+                            {'type': 'ENTRY', 'sizeType': 'QUANTITY', 'sizeValue': o_quantity, 'price': t_price},
+                            position, allocated, asset['availableBalance'], tc['leverage'], precisions['quantity'])
+                        valid = o_quantity <= bounded
+                elif ocr['logicSource'] in ('EXIT', 'CLEAR'):
+                    valid = (o_quantity <= abs(position['quantity']) and
+                             ((position['quantity'] < 0 and o_side == 'BUY') or
+                              (0 < position['quantity'] and o_side == 'SELL')))
+                if not valid:
+                    if liquidation is not None:
+                        self.__liquidatePosition(timestamp = timestamp, symbol = symbol)
+                        return True
+                    return False
 
             #[6-2-2]: Simulated Trade Processing
             self.__processTrade(timestamp = timestamp,
@@ -1406,90 +1483,56 @@ class Simulation:
             cp           = position['currentPrice']
             tc           = self.__tradeConfigurations[position_def['tradeConfigurationCode']]
     
-            #[2-2]: Target Exposure Factor
+            #[2-2]: Strategy Evaluation
             try:
-                tef_dir, tef_val = teffunctions.TEFFUNCTIONS_GET_TEF[tc['teff_functionType']](params             = tc['teff_functionParams'],
-                                                                                              linearizedAnalysis = linearizedAnalyses[symbol],
-                                                                                              tcTracker_model    = tcTracker['teff_model'])
+                tradeHandlers = strategy.evaluateTradingDecision(symbol              = symbol,
+                                                                  timestamp           = timestamp,
+                                                                  analysis            = linearizedAnalyses[symbol],
+                                                                  assets              = self.__assets,
+                                                                  positions           = self.__positions,
+                                                                  configuration       = tc,
+                                                                  tracker             = tcTracker,
+                                                                  orders              = self.__orders,
+                                                                  positionDefinitions = self.__positions_def)
             except Exception as e:
-                print(termcolor.colored(f"[SIMULATOR{self.simulatorIndex}] An Unexpected Error Occurred While Attempting To Compute Target Exposure Factor In Simulation.\n"
-                                        f" * Simulation Code:   {self.__simulationCode}\n"
-                                        f" * TEF Function Type: {tc['teff_functionType']}\n"
-                                        f" * Position Symbol:   {symbol}\n"
-                                        f" * Timestamp:         {timestamp}\n"
-                                        f" * Error:             {e}\n"
-                                        f" * Detailed Trace:    {traceback.format_exc()}", 
+                print(termcolor.colored(f"[SIMULATOR{self.simulatorIndex}] An Unexpected Error Occurred During Strategy Evaluation In Simulation.\n"
+                                        f" * Simulation Code: {self.__simulationCode}\n"
+                                        f" * Position Symbol: {symbol}\n"
+                                        f" * Timestamp:       {timestamp}\n"
+                                        f" * Error:           {e}\n"
+                                        f" * Detailed Trace:  {traceback.format_exc()}",
                                         'light_red'))
                 continue
-            if (tef_dir not in (None, 'SHORT', 'LONG') or 
-                not isinstance(tef_val, (int, float))  or 
-                not (-1 <= tef_val <= 1)):
-                print(termcolor.colored(f"[SIMULATOR{self.simulatorIndex}] An Unexpected TEF Result Detected. Direction Must Be None, 'SHORT' Or 'LONG', And The Value Must Be An Integer Or Float In Range [-1.0, 1.0].\n"
-                                        f" * Simulation Code:   {self.__simulationCode}\n"
-                                        f" * TEF Function Type: {tc['teff_functionType']}\n"
-                                        f" * TEF Direction:     {tef_dir}\n"
-                                        f" * TEF Value:         {tef_val}\n"
-                                        f" * Position Symbol:   {symbol}\n"
-                                        f" * Timestamp:         {timestamp}", 
-                                        'light_red'))
-                continue
-    
-            #[2-3]: SL Exit Flag
-            tct_sle = tcTracker['slExited']
-            if tct_sle is not None:
-                tct_sle_side, tct_sle_time = tct_sle
-                if tct_sle_time < timestamp and tct_sle_side != tef_dir:
-                    tcTracker['slExited'] = None
-    
-            #[2-4]: Trade Handlers Determination
-            tradeHandler_checkList = {'ENTRY': None,
-                                      'CLEAR': None,
-                                      'EXIT':  None}
-            #---[2-4-1]: CheckList 1: CLEAR
-            if   position['quantity'] < 0 and tef_dir != 'SHORT': tradeHandler_checkList['CLEAR'] = 'BUY'
-            elif 0 < position['quantity'] and tef_dir != 'LONG':  tradeHandler_checkList['CLEAR'] = 'SELL'
-            #---[2-4-2]: CheckList 2: ENTRY & EXIT
-            pslCheck = tc['postStopLossReentry'] or (tcTracker['slExited'] is None)
-            if tef_dir == 'SHORT':  
-                if pslCheck and tc['direction'] in ('BOTH', 'SHORT'): 
-                    tradeHandler_checkList['ENTRY'] = 'SELL'
-                tradeHandler_checkList['EXIT'] = 'BUY'
-            elif tef_dir == 'LONG':
-                if pslCheck and tc['direction'] in ('BOTH', 'LONG'): 
-                    tradeHandler_checkList['ENTRY'] = 'BUY'
-                tradeHandler_checkList['EXIT'] = 'SELL'
-            elif tef_dir is None:
-                if   position['quantity'] < 0: tradeHandler_checkList['EXIT'] = 'BUY'
-                elif 0 < position['quantity']: tradeHandler_checkList['EXIT'] = 'SELL'
-    
-            #[2-5]: Trade Handlers Determination
-            tradeHandlers = []
-            if tradeHandler_checkList['CLEAR'] is not None: tradeHandlers.append('CLEAR')
-            if tradeHandler_checkList['EXIT']  is not None: tradeHandlers.append('EXIT')
-            if tradeHandler_checkList['ENTRY'] is not None: tradeHandlers.append('ENTRY')
-    
-            #[2-6]: Update Trade Handlers
+
+            #[2-3]: Update Trade Handlers
             position_ths = position['_tradeHandlers']
             tc_orderType   = tc['orderType']
             tc_orderOffset = tc['orderOffset']
-            for thType in tradeHandlers:
-                side = tradeHandler_checkList[thType]
-                if tc_orderType == 'ADAPTIVE': #('ADAPTIVE': LIMIT By Default, MARKET On A TEF Direction Reversal (CLEAR))
+            for handler in tradeHandlers:
+                thType = handler.action
+                side = handler.side
+                th_orderType = handler.orderType or tc_orderType
+                if th_orderType == 'ADAPTIVE':
                     if thType == 'CLEAR': th_orderType = 'MARKET'
                     else:                 th_orderType = 'LIMIT'
-                else:
-                    th_orderType = tc_orderType
                 if th_orderType == 'LIMIT':
-                    if   side == 'BUY':  price = round(cp*(1-tc_orderOffset), precisions['price'])
-                    elif side == 'SELL': price = round(cp*(1+tc_orderOffset), precisions['price'])
+                    if handler.price is not None: price = round(handler.price, precisions['price'])
+                    elif side == 'BUY':           price = round(cp*(1-tc_orderOffset), precisions['price'])
+                    elif side == 'SELL':          price = round(cp*(1+tc_orderOffset), precisions['price'])
                 else:
                     price = cp
-                th = {'type':      thType, 
-                      'orderType': th_orderType,
-                      'side':      side,
-                      'tefVal':    tef_val,
-                      'timestamp': timestamp,
-                      'price':     price}
+                th = {'type':       thType,
+                      'orderType':  th_orderType,
+                      'side':       side,
+                      'tefVal':     handler.sizeValue,
+                      'sizeType':   handler.sizeType,
+                      'sizeValue':  handler.sizeValue,
+                      'reduceOnly': handler.reduceOnly,
+                      'expiration': handler.expiration,
+                      'strategyID': handler.strategyID,
+                      'tradeConfigurationCode': position_def['tradeConfigurationCode'],
+                      'timestamp':  timestamp,
+                      'price':      price}
                 position_ths.append(th)
 
     def __updateWalletBalanceTrendAnalysis(self, timestamp):
@@ -1758,7 +1801,7 @@ class Simulation:
 
 
     #---L2: Sub-Functions
-    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None):
+    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, strategyID = None):
         #[1]: Instances
         position     = self.__positions[symbol]
         position_def = self.__positions_def[symbol]
@@ -1767,7 +1810,9 @@ class Simulation:
         #[2]: OCR Generation
         if   side == 'BUY':  targetQuantity = round(position['quantity']+quantity, precisions['quantity'])
         elif side == 'SELL': targetQuantity = round(position['quantity']-quantity, precisions['quantity'])
-        ocr = {'logicSource':      logicSource,
+        ocr = {'tradeConfigurationCode': position_def['tradeConfigurationCode'],
+               'strategyID':       strategyID,
+               'logicSource':      logicSource,
                'originalQuantity': position['quantity'],
                'targetQuantity':   targetQuantity,
                'orderParams':      {'symbol':     symbol,

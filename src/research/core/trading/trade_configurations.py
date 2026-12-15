@@ -1,5 +1,6 @@
 #ATM Modules
 from common.comm import ipc
+from common.trade_strat.configuration import copyStrategySettings
 
 #Python Modules
 import time
@@ -13,6 +14,7 @@ from collections import deque
 #Constants
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
+
 
 class TradeConfigurations:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -153,6 +155,7 @@ class TradeConfigurations:
 
         #[3]: Configuration Add
         try:
+            copyStrategySettings(configuration)
             #[3-1]: Configuration Save
             configs[code]   = configuration
             aAccounts[code] = set()
@@ -254,9 +257,8 @@ class TradeConfigurations:
                      'direction':             tc['direction'],
                      'fullStopLossImmediate': tc['fullStopLossImmediate'],
                      'fullStopLossClose':     tc['fullStopLossClose'],
-                     'postStopLossReentry':   tc['postStopLossReentry'],
-                     'teff_functionType':     tc['teff_functionType'],
-                     'teff_functionParams':   tc['teff_functionParams'].copy()}
+                     'postStopLossReentry':   tc['postStopLossReentry']}
+        tc_copied.update(copyStrategySettings(tc))
 
         #[3]: Result Return
         return tc_copied

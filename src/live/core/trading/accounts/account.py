@@ -2,9 +2,9 @@
 from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSED
 from common.comm import ipc
 import auxiliaries
-from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker
+from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker, order_sizing
 import constants
-from common.trade_strat import teffunctions
+from common.trade_strat import strategy
 
 #Python Modules
 import time
@@ -1227,49 +1227,29 @@ class Account:
         tsInterval_next = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  1)
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
 
-        #[4]: Target Exposure Factor
-        tc_teff_fType   = tc['teff_functionType']
-        tc_teff_fParams = tc['teff_functionParams']
+        #[4]: Strategy Evaluation
         try:
-            tef_dir, tef_val = teffunctions.TEFFUNCTIONS_GET_TEF[tc_teff_fType](params             = tc_teff_fParams,
-                                                                                linearizedAnalysis = la,
-                                                                                tcTracker_model    = tcTracker['teff_model'])
+            tradeHandlers = strategy.evaluateTradingDecision(symbol        = symbol,
+                                                              timestamp     = la_openTime,
+                                                              analysis      = la,
+                                                              assets        = self.__assets,
+                                                              positions     = self.__positions,
+                                                              configuration = tc,
+                                                              tracker       = tcTracker,
+                                                              expired       = ar_expired)
         except Exception as e:
-            self.__logger(message = (f"An Unexpected Error Occurred During Target Exposure Factor Computation. User Attention Strongly Advised.\n"
+            self.__logger(message = (f"An Unexpected Error Occurred During Strategy Evaluation. User Attention Strongly Advised.\n"
                                      f" * Local ID:            {lID}\n"
                                      f" * Position Symbol:     {symbol}\n"
-                                     f" * TEF Function Type:   {tc_teff_fType}\n"
-                                     f" * TEF Function Params: {tc_teff_fParams}\n"
                                      f" * Linearized Analysis: {la}\n"
                                      f" * Time:                {time.time()}\n"
                                      f" * Error:               {e}\n"
-                                     f" * Detailed Trace:      {traceback.format_exc()}"), 
+                                     f" * Detailed Trace:      {traceback.format_exc()}"),
                           logType = 'Error',
                           color   = 'light_red')
             return
-        if (tef_dir not in (None, 'SHORT', 'LONG') or 
-            not isinstance(tef_val, (int, float))  or 
-            not (-1 <= tef_val <= 1)):
-            self.__logger(message = (f"An Unexpected TEF Result Detected. Direction Must Be None, 'SHORT' Or 'LONG', And The Value Must Be An Integer Or Float In Range [-1.0, 1.0].\n"
-                                     f" * Local ID:            {lID}\n"
-                                     f" * Position Symbol:     {symbol}\n"
-                                     f" * TEF Function Type:   {tc_teff_fType}\n"
-                                     f" * TEF Function Params: {tc_teff_fParams}\n"
-                                     f" * TEF Direction:       {tef_dir}\n"
-                                     f" * TEF Value:           {tef_val}\n"
-                                     f" * Linearized Analysis: {la}\n"
-                                     f" * Time:                {time.time()}"), 
-                          logType = 'Warning',
-                          color   = 'light_red')
-            return
 
-        #[5]: SL Exit Flag
-        #---[5-1]: Reset Check
-        tct_sle = tcTracker['slExited']
-        if tct_sle is not None and not ar_expired:
-            tct_sle_side, tct_sle_time = tct_sle
-            if tct_sle_time < la_openTime and tct_sle_side != tef_dir:
-                tcTracker['slExited'] = None
+        #[5]: Control Tracker Persistence
         #---[5-2]: Control Tracker Save (If Not Based On Expired Linearized Analysis Result)
         if not ar_expired:
             tcTracker_copied = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = tcTracker)
@@ -1289,43 +1269,22 @@ class Account:
         if not self.__tradeStatus:      return
         if not position['tradeStatus']: return
 
-        #[7]: Trade Handlers Determination
-        tradeHandler_checkList = {'ENTRY': None,
-                                  'CLEAR': None,
-                                  'EXIT':  None}
-        
-        #---[7-1]: CheckList 1: CLEAR
-        if   position['quantity'] < 0 and tef_dir != 'SHORT': tradeHandler_checkList['CLEAR'] = 'BUY'
-        elif 0 < position['quantity'] and tef_dir != 'LONG':  tradeHandler_checkList['CLEAR'] = 'SELL'
-
-        #---[7-2]: CheckList 2: ENTRY & EXIT
-        pslCheck = tc['postStopLossReentry'] or (tcTracker['slExited'] is None)
-        if tef_dir == 'SHORT':  
-            if pslCheck and tc['direction'] in ('BOTH', 'SHORT'): 
-                tradeHandler_checkList['ENTRY'] = 'SELL'
-            tradeHandler_checkList['EXIT'] = 'BUY'
-        elif tef_dir == 'LONG':
-            if pslCheck and tc['direction'] in ('BOTH', 'LONG'): 
-                tradeHandler_checkList['ENTRY'] = 'BUY'
-            tradeHandler_checkList['EXIT'] = 'SELL'
-        elif tef_dir is None:
-            if   position['quantity'] < 0: tradeHandler_checkList['EXIT'] = 'BUY'
-            elif 0 < position['quantity']: tradeHandler_checkList['EXIT'] = 'SELL'
-
-        #---[7-3]: Trade Handlers Determination
-        tradeHandlers = []
-        if tradeHandler_checkList['CLEAR'] is not None: tradeHandlers.append('CLEAR')
-        if tradeHandler_checkList['EXIT']  is not None: tradeHandlers.append('EXIT')
-        if tradeHandler_checkList['ENTRY'] is not None: tradeHandlers.append('ENTRY')
-
-        #[8]: Update Trade Handlers
+        #[7]: Update Trade Handlers
         position_ths = position['_tradeHandlers']
         th_genCnt    = position['_tradeHandlers_genCounter']
         th_new       = False
-        for thType in tradeHandlers:
-            th = {'type':              thType, 
-                  'side':              tradeHandler_checkList[thType],
-                  'tefVal':            tef_val,
+        for handler in tradeHandlers:
+            th = {'type':              handler.action,
+                  'side':              handler.side,
+                  'tefVal':            handler.sizeValue,
+                  'sizeType':          handler.sizeType,
+                  'sizeValue':         handler.sizeValue,
+                  'orderType':         handler.orderType,
+                  'price':             handler.price,
+                  'reduceOnly':        handler.reduceOnly,
+                  'expiration':        handler.expiration,
+                  'strategyID':        handler.strategyID,
+                  'tradeConfigurationCode': position['tradeConfigurationCode'],
                   'timestamp':         la_openTime,
                   'id':                th_genCnt,
                   'generationTime_ns': time.time_ns(),
@@ -1363,6 +1322,23 @@ class Account:
             tradeHandlers = position['_tradeHandlers']
 
             #[2-2]: Status Check
+            if not tradeHandlers:
+                continue
+            # Generic instructions age while an OCR is pending; cancellation
+            # suspension compensation belongs only to the legacy TEF queue.
+            now_ns = time.time_ns()
+            now_s = time.time()
+            retained = []
+            for queued in tradeHandlers:
+                if (queued.get('strategyID') not in (None, 'tef') and
+                    ((queued.get('expiration') is not None and queued['expiration'] <= now_s) or
+                     _TRADE_TRADEHANDLER_LIFETIME_NS < now_ns-queued['generationTime_ns'])):
+                    self.__logger(message = f"An Expired Strategy Handler Was Discarded For {lID}-{symbol}.",
+                                  logType = 'Warning', color = 'light_magenta')
+                    continue
+                retained.append(queued)
+            tradeHandlers.clear()
+            tradeHandlers.extend(retained)
             if not tradeHandlers: 
                 continue
             #---[2-2-1]: Trade Handlers Preceding The Latest FSL Removal
@@ -1373,6 +1349,25 @@ class Account:
             if idx_fsl is not None:
                 for _ in range(idx_fsl): 
                     tradeHandlers.popleft()
+            # Explicit cancellations never target manual or protective requests.
+            cancellations = [handler for handler in tradeHandlers if handler['type'] == 'CANCEL']
+            for cancel in cancellations:
+                tradeHandlers.remove(cancel)
+                if ((cancel.get('expiration') is not None and cancel['expiration'] <= time.time()) or
+                    _TRADE_TRADEHANDLER_LIFETIME_NS < time.time_ns()-cancel['generationTime_ns']-cancel['suspendedTime_ns']):
+                    continue
+                ocr = position['_orderCreationRequest']
+                if (ocr is not None and ocr['status'] == 'RESTING' and
+                    ocr.get('tradeHandlerID') is not None and ocr['logicSource'] in ('ENTRY', 'EXIT', 'CLEAR') and
+                    cancel.get('strategyID') is not None and cancel['strategyID'] == ocr.get('strategyID') and
+                    cancel.get('tradeConfigurationCode') is not None and
+                    cancel['tradeConfigurationCode'] == ocr.get('tradeConfigurationCode') and
+                    ocr['orderParams']['symbol'] == symbol and cancel['side'] == ocr['orderParams']['side']):
+                    self.__orderCreationRequest_cancel(symbol = symbol)
+                    self.__logger(message = f"OCR Canceling For {lID}-{symbol} By Explicit Strategy Handler.",
+                                  logType = 'Update', color = 'light_green')
+            if not tradeHandlers:
+                continue
             #---[2-2-2]: OCR Check
             ocr = position['_orderCreationRequest']
             if ocr is not None:
@@ -1380,9 +1375,11 @@ class Account:
                 ocr_thID    = ocr['tradeHandlerID']
                 th_hasFSL   = (tradeHandlers[0]['id'] is None)
                 th_newestID = tradeHandlers[-1]['id']
+                tefReplacement = (ocr.get('strategyID') in (None, 'tef') and
+                                  tradeHandlers[-1].get('strategyID') in (None, 'tef'))
                 if (ocr_status == 'RESTING' and                                           #Is this OCR at a RESTING status?
                     ocr_thID is not None    and                                           #Was this OCR generated by a TEF trade handler?
-                    (th_hasFSL or (th_newestID is not None and ocr_thID < th_newestID))): #Is there an FSL trade handler or a newer tick handler?
+                    (th_hasFSL or (tefReplacement and th_newestID is not None and ocr_thID < th_newestID))): #Is there an FSL trade handler or a newer tick handler?
                     self.__orderCreationRequest_cancel(symbol = symbol)
                     self.__logger(message = (f"OCR Canceling For {self.__localID}-{symbol} By Trade Handler.\n"
                                              f" * OCR: {func_gfOCRs(ocr = position['_orderCreationRequest'])}"),
@@ -1405,7 +1402,11 @@ class Account:
             th_timestamp  = th['timestamp']
             th_id         = th['id']
             th_genTime_ns = th['generationTime_ns']
-            if _TRADE_TRADEHANDLER_LIFETIME_NS < time.time_ns()-th_genTime_ns-th['suspendedTime_ns']:
+            if (th.get('strategyID') not in (None, 'tef') and
+                th.get('tradeConfigurationCode') != position['tradeConfigurationCode']):
+                continue
+            if ((th.get('expiration') is not None and th['expiration'] <= time.time()) or
+                _TRADE_TRADEHANDLER_LIFETIME_NS < time.time_ns()-th_genTime_ns-th['suspendedTime_ns']):
                 self.__logger(message = (f"A Trade Handler Is Expired And Will Be Discarded.\n"
                                          f" * Local ID:             {lID}\n"
                                          f" * Symbol:               {symbol}\n"
@@ -1418,7 +1419,7 @@ class Account:
                 continue
 
             #[2-4-1]: Order Type & Price Determination
-            tc_orderType = tc['orderType']
+            tc_orderType = th.get('orderType') or tc['orderType']
             if tc_orderType == 'ADAPTIVE': #'ADAPTIVE': LIMIT By Default, MARKET On A TEF Direction Reversal (CLEAR)
                 if th_type == 'CLEAR': tc_orderType = 'MARKET'
                 else:                  tc_orderType = 'LIMIT'
@@ -1428,8 +1429,9 @@ class Account:
                     if serverFilter['filterType'] == 'PRICE_FILTER':
                         tickSize = float(serverFilter['tickSize'])
                         break
-                if   th_side == 'BUY':  price_raw = position['currentPrice']*(1-tc['orderOffset'])
-                elif th_side == 'SELL': price_raw = position['currentPrice']*(1+tc['orderOffset'])
+                if th.get('price') is not None: price_raw = th['price']
+                elif th_side == 'BUY':          price_raw = position['currentPrice']*(1-tc['orderOffset'])
+                elif th_side == 'SELL':         price_raw = position['currentPrice']*(1+tc['orderOffset'])
                 if tickSize is None:
                     tc_orderPrice = round(price_raw, precisions['price'])
                 else:
@@ -1447,24 +1449,31 @@ class Account:
                     continue
 
                 #[2-5-1-2]: Reduce Only Check
-                if position['reduceOnly']:
+                if position['reduceOnly'] or th.get('reduceOnly', False):
+                    continue
+                if (th.get('strategyID') not in (None, 'tef') and
+                    tc['direction'] not in ('BOTH', 'LONG' if th_side == 'BUY' else 'SHORT')):
                     continue
 
                 #[2-5-1-3]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or func_allocBal(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                balance_toCommit  = balance_allocated*abs(th_tefVal)
-                balance_toEnter   = balance_toCommit-balance_committed
-                if not (0 < balance_toEnter): 
-                    continue
-                
-                balance_toEnter_eff = min(balance_toEnter, asset['availableBalance'])
-                if not (0 < balance_toEnter_eff): 
-                    continue
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                    balance_toCommit  = balance_allocated*abs(th_tefVal)
+                    balance_toEnter   = balance_toCommit-balance_committed
+                    if not (0 < balance_toEnter):
+                        continue
 
-                #[2-5-1-4]: Quantity Determination
-                quantity_minUnit = pow(10, -precisions['quantity'])
-                quantity         = round(int((balance_toEnter_eff/position['currentPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                    balance_toEnter_eff = min(balance_toEnter, asset['availableBalance'])
+                    if not (0 < balance_toEnter_eff):
+                        continue
+
+                    #[2-5-1-4]: Quantity Determination
+                    quantity_minUnit = pow(10, -precisions['quantity'])
+                    quantity         = round(int((balance_toEnter_eff/position['currentPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                else:
+                    quantity = order_sizing.getExplicitOrderQuantity(dict(th, price = tc_orderPrice), position, balance_allocated,
+                                                                      asset['availableBalance'], tc['leverage'], precisions['quantity'])
                 if quantity < 0: 
                     self.__logger(message = (f"A Trade Handler Failed Quantity Test And Will Be Discarded. - 'NEGATIVE QUANTITY'\n"
                                              f" * Local ID:             {lID}\n"
@@ -1539,7 +1548,8 @@ class Account:
                                                                     price           = tc_orderPrice,
                                                                     tcTrackerUpdate = None,
                                                                     ipcRID          = None,
-                                                                    tradeHandlerID  = th_id)
+                                                                    tradeHandlerID  = th_id,
+                                                                    strategyID      = th.get('strategyID'))
                 if ocrGenResult:
                     self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} By Trade Handler.\n"
                                              f" * OCR: {func_gfOCRs(ocr = position['_orderCreationRequest'])}"),
@@ -1610,7 +1620,8 @@ class Account:
                                                                     price           = tc_orderPrice,
                                                                     tcTrackerUpdate = None,
                                                                     ipcRID          = None,
-                                                                    tradeHandlerID  = th_id)
+                                                                    tradeHandlerID  = th_id,
+                                                                    strategyID      = th.get('strategyID'))
                 if ocrGenResult:
                     self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} By Trade Handler.\n"
                                              f" * OCR: {func_gfOCRs(ocr = position['_orderCreationRequest'])}"),
@@ -1622,16 +1633,20 @@ class Account:
                 #[2-5-3-1]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or func_allocBal(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                balance_toCommit  = balance_allocated*abs(th_tefVal)
-                balance_toEnter   = balance_toCommit-balance_committed
-                if not(balance_toEnter < 0): continue
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                    balance_toCommit  = balance_allocated*abs(th_tefVal)
+                    balance_toEnter   = balance_toCommit-balance_committed
+                    if not(balance_toEnter < 0): continue
 
-                #[2-5-3-2]: Quantity Determination
-                if th_tefVal == 0.0:
-                    quantity = abs(position['quantity'])
+                    #[2-5-3-2]: Quantity Determination
+                    if th_tefVal == 0.0:
+                        quantity = abs(position['quantity'])
+                    else:
+                        quantity_minUnit = pow(10, -precisions['quantity'])
+                        quantity         = round(int((-balance_toEnter/position['entryPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
                 else:
-                    quantity_minUnit = pow(10, -precisions['quantity'])
-                    quantity         = round(int((-balance_toEnter/position['entryPrice']*tc['leverage'])/quantity_minUnit)*quantity_minUnit, precisions['quantity'])
+                    quantity = order_sizing.getExplicitOrderQuantity(dict(th, price = tc_orderPrice), position, balance_allocated,
+                                                                      asset['availableBalance'], tc['leverage'], precisions['quantity'])
                 if quantity < 0: 
                     self.__logger(message = (f"A Trade Handler Failed Quantity Test And Will Be Discarded. - 'NEGATIVE QUANTITY'\n"
                                              f" * Local ID:             {lID}\n"
@@ -1705,7 +1720,8 @@ class Account:
                                                                     price           = tc_orderPrice,
                                                                     tcTrackerUpdate = None,
                                                                     ipcRID          = None,
-                                                                    tradeHandlerID  = th_id)
+                                                                    tradeHandlerID  = th_id,
+                                                                    strategyID      = th.get('strategyID'))
                 if ocrGenResult:
                     self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} By Trade Handler.\n"
                                              f" * OCR: {func_gfOCRs(ocr = position['_orderCreationRequest'])}"),
@@ -1780,14 +1796,15 @@ class Account:
                                                                                                     'onPartial':  (slTriggeredSide, th_timestamp), 
                                                                                                     'onFail':     (slTriggeredSide, th_timestamp)}},
                                                                     ipcRID          = None,
-                                                                    tradeHandlerID  = th_id)
+                                                                    tradeHandlerID  = th_id,
+                                                                    strategyID      = th.get('strategyID'))
                 if ocrGenResult:
                     self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} By Trade Handler.\n"
                                              f" * OCR: {func_gfOCRs(ocr = position['_orderCreationRequest'])}"),
                                   logType = 'Update',
                                   color   = 'light_green')
     
-    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, ipcRID = None, tradeHandlerID = None):
+    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, ipcRID = None, tradeHandlerID = None, strategyID = None):
         #[1]: Instances
         lID        = self.__localID
         aType      = self.__accountType
@@ -1839,6 +1856,8 @@ class Account:
                'nAttempts':            1,
                'cancelTime_ns':        None,
                'tradeHandlerID':       tradeHandlerID}
+        ocr['strategyID'] = strategyID
+        ocr['tradeConfigurationCode'] = position['tradeConfigurationCode']
         position['_orderCreationRequest'] = ocr
 
         #[4]: Request Dispatch
@@ -1952,7 +1971,8 @@ class Account:
         if ocr['cancelTime_ns'] is not None:
             suspended_ns = time.time_ns()-ocr['cancelTime_ns']
             for th in position['_tradeHandlers']:
-                th['suspendedTime_ns'] += suspended_ns
+                if th.get('strategyID') in (None, 'tef'):
+                    th['suspendedTime_ns'] += suspended_ns
 
         #[7]: OCR Initialization
         position['_orderCreationRequest'] = None
@@ -3114,6 +3134,7 @@ class Account:
         tcTracker_prev              = trade_control_tracker.copyTradeControlTracker(tradeControlTracker = position['tradeControlTracker'])
         tcTracker_new               = trade_control_tracker.getInitializedTradeControlTracker()
         tcTracker_new['teff_model'] = tcTracker_prev['teff_model'].copy()
+        tcTracker_new['strategyState'] = tcTracker_prev.get('strategyState', {})
         position['tradeControlTracker'] = tcTracker_new
 
         #[3]: Announcement

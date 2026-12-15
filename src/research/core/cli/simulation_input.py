@@ -106,6 +106,45 @@ def _json_tree(value, field):
     _error(field, 'contains unsupported JSON types')
 
 
+def _strategy_settings(tc):
+    strategyType = tc.get('strategyType', 'tef')
+    if 'strategyType' in tc:
+        try:
+            from common.trade_strat.strategy_loader import getStrategy, normalizeStrategyType
+            normalized = normalizeStrategyType(strategyType)
+            getStrategy(strategyType)
+        except Exception:
+            _error('tradeConfigurations strategyType', 'unsupported trading strategy')
+        params = tc.get('strategyParams', {} if normalized == 'tef' else None)
+        _object(params, 'tradeConfigurations strategyParams')
+        _json_tree(params, 'tradeConfigurations strategyParams')
+        tc['strategyParams'] = params
+        if normalized != 'tef':
+            return
+    elif 'strategyParams' in tc:
+        _error('tradeConfigurations strategyParams', 'requires strategyType')
+    for field in ('teff_functionType', 'teff_functionParams'):
+        if field not in tc:
+            _error('tradeConfigurations ' + field, 'is required for the TEF strategy')
+    functionType = _name(tc['teff_functionType'], 'tradeConfigurations teff_functionType')
+    registry = importlib.import_module('common.trade_strat.teffunctions')
+    if functionType not in registry.TEFFUNCTIONS_DESCRIPTORS:
+        _error('tradeConfigurations teff_functionType', 'unsupported TEF function')
+    descriptors = registry.TEFFUNCTIONS_DESCRIPTORS[functionType]
+    params = tc['teff_functionParams']
+    if type(params) not in (list, tuple) or len(params) != len(descriptors):
+        _error('tradeConfigurations teff_functionParams', 'parameter count must match the TEF descriptor')
+    for value, descriptor in zip(params, descriptors):
+        _json_tree(value, 'tradeConfigurations teff_functionParams')
+        try:
+            acceptable = descriptor['isAcceptable'](value)
+        except Exception:
+            acceptable = False
+        if not acceptable:
+            _error('tradeConfigurations teff_functionParams', 'parameter is outside the TEF descriptor range')
+    tc['teff_functionParams'] = tuple(params)
+
+
 def _validate(data):
     """Return fresh addSimulation kwargs, or raise a value-free field error.
 
@@ -161,10 +200,11 @@ def _validate(data):
         cacs[cacCode] = normalized
 
     tcFields = ('leverage', 'isolated', 'orderType', 'orderOffset', 'direction', 'fullStopLossImmediate',
-                'fullStopLossClose', 'postStopLossReentry', 'teff_functionType', 'teff_functionParams')
+                'fullStopLossClose', 'postStopLossReentry')
     for tcCode, tc in tcs.items():
         _name(tcCode, 'tradeConfigurations code')
-        _object(tc, 'tradeConfigurations settings', tcFields)
+        _object(tc, 'tradeConfigurations settings', tcFields,
+                ('teff_functionType', 'teff_functionParams', 'strategyType', 'strategyParams'))
         _number(tc['leverage'], 'tradeConfigurations leverage', 1, 20, integer = True)
         for field in ('isolated', 'postStopLossReentry'):
             _boolean(tc[field], 'tradeConfigurations ' + field)
@@ -180,23 +220,7 @@ def _validate(data):
         for field in ('fullStopLossImmediate', 'fullStopLossClose'):
             if tc[field] is not None:
                 _number(tc[field], 'tradeConfigurations ' + field, 0, 1)
-        functionType = _name(tc['teff_functionType'], 'tradeConfigurations teff_functionType')
-        registry = importlib.import_module('common.trade_strat.teffunctions')
-        if functionType not in registry.TEFFUNCTIONS_DESCRIPTORS:
-            _error('tradeConfigurations teff_functionType', 'unsupported TEF function')
-        descriptors = registry.TEFFUNCTIONS_DESCRIPTORS[functionType]
-        params = tc['teff_functionParams']
-        if type(params) not in (list, tuple) or len(params) != len(descriptors):
-            _error('tradeConfigurations teff_functionParams', 'parameter count must match the TEF descriptor')
-        for value, descriptor in zip(params, descriptors):
-            _json_tree(value, 'tradeConfigurations teff_functionParams')
-            try:
-                acceptable = descriptor['isAcceptable'](value)
-            except Exception:
-                acceptable = False
-            if not acceptable:
-                _error('tradeConfigurations teff_functionParams', 'parameter is outside the TEF descriptor range')
-        tc['teff_functionParams'] = tuple(params)
+        _strategy_settings(tc)
 
     positionFields = ('contractType', 'quoteAsset', 'precisions', 'dataRanges', 'currencyAnalysisConfigurationCode',
                       'tradeConfigurationCode', 'isolated', 'leverage', 'assumedRatio', 'weightedAssumedRatio',
@@ -391,11 +415,17 @@ async def _prompt(ask):
         if code in result['tradeConfigurations']:
             _error('tradeConfigurations code', 'duplicate configuration')
         tc = {}
+        strategyType = await text('tradeConfigurations strategyType', 'tef')
         for field, default in template['tradeConfigurations']['PASSIVE'].items():
+            if strategyType.lower() != 'tef' and field in ('teff_functionType', 'teff_functionParams'):
+                continue
             if type(default) is str:
                 tc[field] = await text('tradeConfigurations ' + field, default)
             else:
                 tc[field] = await typed('tradeConfigurations ' + field, default)
+        if strategyType.lower() != 'tef':
+            tc['strategyType'] = strategyType
+            tc['strategyParams'] = await typed('tradeConfigurations strategyParams', {})
         result['tradeConfigurations'][code] = tc
     # GUI-derived fields never need to be entered manually.
     for name, asset in result['assets'].items():

@@ -3,7 +3,7 @@ import importlib
 
 #Search Target Exposure Factor Function File
 path_PROJECT      = os.path.realpath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
-path_tefFunctions = os.path.join(path_PROJECT, 'sys', 'data', 'common', 'tef_function_models')
+path_tefFunctions = os.path.join(path_PROJECT, 'sys', 'data', 'common', 'trading_strategies', 'tef', 'functions')
 files_teffunctions = os.listdir(path_tefFunctions)
 
 #Import Target Exposure Factor Function Files
@@ -14,7 +14,7 @@ for name_file in files_teffunctions:
         name_module   = name_file[:-3]
         name_function = name_file[5:-3]
         try:
-            module = importlib.import_module(f"data.common.tef_function_models.{name_module}")
+            module = importlib.import_module(f"data.common.trading_strategies.tef.functions.{name_module}")
             func = getattr(module, 'getTEF')
             desc = getattr(module, 'DESCRIPTOR')
             TEFFUNCTIONS_GET_TEF[name_function]     = func

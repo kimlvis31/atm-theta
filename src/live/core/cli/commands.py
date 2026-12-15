@@ -131,7 +131,7 @@ class LiveCommands:
                     for item in result.get('items', []):
                         row = safeFields(item, ('code', 'kind', 'nIntervals', 'leverage', 'isolated', 'orderType',
                                                 'orderOffset', 'direction', 'fullStopLossImmediate', 'fullStopLossClose',
-                                                'postStopLossReentry', 'teff_functionType'))
+                                                'postStopLossReentry', 'teff_functionType', 'strategyType'))
                         if isinstance(item, dict) and isinstance(item.get('intervalIDs'), list):
                             row['intervalIDs'] = [value for value in item['intervalIDs'] if type(value) is int]
                         rows.append(row)

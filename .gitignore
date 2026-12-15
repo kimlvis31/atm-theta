@@ -105,11 +105,12 @@ sys/data/common/market-analysis/*.py
 !sys/data/common/market-analysis/weighted_order_imbalance.py
 !sys/data/common/market-analysis/net_execution_strength.py
 
-!sys/data/common/tef_function_models
-!sys/data/common/tef_function_models/.gitkeep
-sys/data/common/tef_function_models/*.py
-!sys/data/common/tef_function_models/teff_MMACDDEFAULT.py
-!sys/data/common/tef_function_models/teff_SPDDEFAULT.py
+!sys/data/common/trading_strategies
+sys/data/common/trading_strategies/**/*.py
+!sys/data/common/trading_strategies/tef/strategy.py
+!sys/data/common/trading_strategies/tef/functions/.gitkeep
+!sys/data/common/trading_strategies/tef/functions/teff_MMACDDEFAULT.py
+!sys/data/common/trading_strategies/tef/functions/teff_SPDDEFAULT.py
 
 !src/gui/fonts/*.ttf
 

@@ -99,6 +99,88 @@ class SimulationInputTests(unittest.TestCase):
             self.assertEqual(validate(data)['tradeConfigurations']['PASSIVE']['teff_functionParams'], ('typed-option',))
         self.invalid(lambda data: data['tradeConfigurations']['PASSIVE'].update(teff_functionParams = [0]), 'teff_functionParams')
 
+    def strategyExample(self):
+        data = self.example()
+        tc = data['tradeConfigurations']['PASSIVE']
+        del tc['teff_functionType'], tc['teff_functionParams']
+        tc.update(strategyType = 'CUSTOM', strategyParams = {'weights': [1, 2], 'nested': {'enabled': True}})
+        return data
+
+    def testNamedStrategyRequiresNoTEFFieldsAndCopiesNestedSettings(self):
+        data = self.strategyExample()
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy') as getStrategy:
+            result = validate(data)
+        getStrategy.assert_called_once_with('CUSTOM')
+        tc = result['tradeConfigurations']['PASSIVE']
+        self.assertEqual(tc['strategyType'], 'CUSTOM')
+        self.assertNotIn('teff_functionType', tc)
+        data['tradeConfigurations']['PASSIVE']['strategyParams']['weights'][0] = 999
+        self.assertEqual(tc['strategyParams']['weights'], [1, 2])
+
+    def testNamedStrategyInvalidNamesParametersAndCommonFieldsAreRejected(self):
+        for name in ('../private-secret', '', 1, 'CUSTOM-WRONG', 'CON'):
+            data = self.strategyExample()
+            data['tradeConfigurations']['PASSIVE']['strategyType'] = name
+            with self.assertRaisesRegex(ValueError, 'strategyType') as error:
+                validate(data)
+            self.assertNotIn('private-secret', str(error.exception))
+        data = self.strategyExample()
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy', side_effect = ValueError('private-secret')):
+            with self.assertRaisesRegex(ValueError, 'strategyType') as error:
+                validate(data)
+        self.assertNotIn('private-secret', str(error.exception))
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            for params in (None, [], {'value': float('nan')}, {'value': object()}):
+                data = self.strategyExample()
+                data['tradeConfigurations']['PASSIVE']['strategyParams'] = params
+                with self.assertRaises(ValueError):
+                    validate(data)
+            data = self.strategyExample()
+            del data['tradeConfigurations']['PASSIVE']['leverage']
+            with self.assertRaisesRegex(ValueError, 'required'):
+                validate(data)
+
+    def testLiveAndResearchTradeConfigurationGettersRetainBothStrategyFormats(self):
+        from common.trade_strat.configuration import copyStrategySettings
+        legacy = validate(self.example())['tradeConfigurations']['PASSIVE']
+        custom = self.strategyExample()['tradeConfigurations']['PASSIVE']
+        for program in ('live', 'research'):
+            configurationType = loadNode('src/' + program + '/core/trading/trade_configurations.py',
+                                          'TradeConfigurations', copyStrategySettings = copyStrategySettings)
+            worker = configurationType.__new__(configurationType)
+            worker._TradeConfigurations__configurations = {'LEGACY': legacy, 'CUSTOM': custom}
+            with self.subTest(program = program):
+                self.assertEqual(worker.getConfiguration('LEGACY')['teff_functionParams'], (0, 1, 1, 0, 1, 1))
+                with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+                    result = worker.getConfiguration('CUSTOM')
+                self.assertEqual(result['strategyType'], 'CUSTOM')
+                result['strategyParams']['weights'][0] = 999
+                self.assertEqual(custom['strategyParams']['weights'], [1, 2])
+                self.assertIsNone(worker.getConfiguration('MISSING'))
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            for params in ({'value': float('inf')}, {'value': object()}, {object(): 1}):
+                with self.assertRaises(ValueError):
+                    copyStrategySettings(dict(custom, strategyParams = params))
+
+    def testPromptSelectsNamedStrategyWithoutAskingTEFParameters(self):
+        labels = []
+        async def ask(label):
+            labels.append(label)
+            if label.startswith('Simulation start'):
+                return '2026-01-01T00:00:00Z'
+            if label.startswith('Simulation end'):
+                return '2026-01-02T00:00:00Z'
+            if label.startswith('tradeConfigurations strategyType'):
+                return 'CUSTOM'
+            if label.startswith('tradeConfigurations strategyParams'):
+                return '{"threshold": 0.25}'
+            return ''
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            result = validate(asyncio.run(prompt(ask)))
+        tc = result['tradeConfigurations']['PASSIVE']
+        self.assertEqual(tc['strategyParams'], {'threshold': .25})
+        self.assertFalse(any('teff_function' in label for label in labels))
+
     def testPromptCollectsIndividualFieldsAndDerivesInternalFields(self):
         labels = []
         async def ask(label):

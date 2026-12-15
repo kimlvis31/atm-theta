@@ -273,7 +273,7 @@ class TradeManager:
                     item['nIntervals'] = len(configuration)
                 else:
                     for field in ('leverage', 'isolated', 'orderType', 'orderOffset', 'direction',
-                                  'fullStopLossImmediate', 'fullStopLossClose', 'postStopLossReentry', 'teff_functionType'):
+                                  'fullStopLossImmediate', 'fullStopLossClose', 'postStopLossReentry', 'teff_functionType', 'strategyType'):
                         value = configuration.get(field)
                         if type(value) in (str, bool, int, float):
                             item[field] = value
