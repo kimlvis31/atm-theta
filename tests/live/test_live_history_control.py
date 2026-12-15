@@ -1041,3 +1041,218 @@ class FinalStorageBusyHintTests(unittest.TestCase):
                 events = worker._Worker__shutdownStorageDiagnostics
                 for kind in ('fetch', 'stream'):
                     self.assertEqual(events[kind].get('busyCheckError' if queryError else 'sqlException'), 1)
+
+
+class NormalStreamWorkerComparisonTests(unittest.TestCase):
+    """Opt-in, offline d05e042/current comparison; never opens a DB or socket.
+
+    ATM_NORMAL_STREAM_BENCH=1 through tests/run_tests.py test_live_history_control.
+    The full original market modules run without replacing Worker methods, clocks
+    or intervals. Only the external SQL/IPC boundaries record calls in memory.
+    The pipeline timing includes FAR callbacks, real queue ingress/egress, stream
+    receipt, SQL row preparation, range updates, notifications and commit calls.
+    It excludes IPC transport, worker scheduling waits and actual database I/O.
+    """
+
+    @unittest.skipUnless(os.environ.get('ATM_NORMAL_STREAM_BENCH') == '1',
+                         'Opt-in offline normal stream Worker comparison')
+    def test_fifty_symbol_normal_stream_worker_comparison(self):
+        import hashlib
+        import pickle
+        import statistics
+        import subprocess
+        import types
+        from unittest.mock import patch
+
+        root = Path(__file__).resolve().parents[2]
+        relative = 'src/live/core/market_data/market.py'
+        baseline_revision = subprocess.check_output(
+            ['git', 'rev-parse', 'd05e042'], cwd=root, text=True).strip()
+        sources = {
+            'd05e042': subprocess.check_output(
+                ['git', 'show', baseline_revision+':'+relative], cwd=root),
+            'current': (root / relative).read_bytes(),
+        }
+        modules = {}
+        for label, source in sources.items():
+            module = types.ModuleType('_normal_stream_bench_'+label)
+            module.__file__ = str(root / relative)
+            exec(compile(source, label+':'+relative, 'exec'), module.__dict__)
+            modules[label] = module
+        self.assertEqual(modules['d05e042'].FORMATTEDDATATYPE_STREAMED,
+                         modules['current'].FORMATTEDDATATYPE_STREAMED)
+        targets = ('kline', 'depth', 'aggTrade', 'metric')
+        symbols = tuple(f'BENCH{index:02d}USDT' for index in range(50))
+        minutes = 180
+        # Recent, already-closed continuous minutes avoid compression and repair
+        # scenarios. Both revisions receive the exact same immutable row tuples.
+        begin = int(time.time())//60*60-(minutes+1)*60
+        source = modules['current'].FORMATTEDDATATYPE_STREAMED
+        rows = {}
+        for index in range(minutes):
+            stamp = begin+index*60
+            rows[index] = {
+                'kline': (stamp, stamp+59, 100., 103., 98., 101., 5, 2., 201., 1., 100., True, source),
+                'depth': (stamp, stamp+59, *tuple(float(value) for value in range(1, 13)), True, source),
+                'aggTrade': (stamp, stamp+59, 2., 3., 4, 5, 200., 300., True, source),
+                'metric': (stamp, stamp+59, 10., 1000., 1.2, True, source),
+            }
+        tasks = {target: [
+            {'type': 'onDataStreamReceival', 'requester': 'BINANCEAPI', 'requestID': None,
+             'params': {'symbol': symbol, 'streamType': target, 'streamedData': rows[index][target]}}
+            for index in range(minutes) for symbol in symbols] for target in targets}
+        mixed = [tasks[target][index*len(symbols)+symbol_index]
+                 for index in range(minutes) for symbol_index in range(len(symbols)) for target in targets]
+
+        class RecordingIPC:
+            def __init__(self):
+                self.calls = []
+
+            def sendFAR(self, **params):
+                self.calls.append(('FAR', params))
+                return len(self.calls)
+
+            def sendPRDEDIT(self, **params):
+                self.calls.append(('PRDEDIT', params))
+
+        class RecordingConnection:
+            def __init__(self):
+                self.commits = 0
+                self.rollbacks = 0
+
+            def commit(self):
+                self.commits += 1
+
+            def rollback(self):
+                self.rollbacks += 1
+
+        class RecordingCursor:
+            def __init__(self):
+                self.calls = []
+                self.rowcount = 0
+
+            def execute(self, query, params=None):
+                if 'pg_stat_activity' not in query and not query.startswith(('SAVEPOINT ', 'RELEASE SAVEPOINT ')):
+                    raise AssertionError('Unexpected SQL in normal no-conflict benchmark: '+str(query))
+                self.calls.append(('execute', query, params))
+
+            def fetchone(self):
+                return (False,)  # External boundary reports an idle database.
+
+            def executemany(self, query, params):
+                self.calls.append(('executemany', query, tuple(params)))
+
+        def record_values(cur, sql, argslist, template=None, page_size=100):
+            if not sql.lstrip().startswith('INSERT INTO '):
+                raise AssertionError('Unexpected bulk query in normal no-conflict benchmark: '+str(sql))
+            cur.calls.append(('execute_values', sql, tuple(argslist), template, page_size))
+            cur.rowcount = len(argslist)
+
+        def prepare(module):
+            worker = module.Worker.__new__(module.Worker)
+            worker._Worker__ipcA = RecordingIPC()
+            worker._Worker__dmConfig = {f'print_{kind}': False for kind in ('Update', 'Warning', 'Error')}
+            worker._Worker__fetchRequests = {
+                'active': {target: {} for target in targets},
+                'pending': {target: set() for target in targets},
+                'validBufferLength': 0, 'pauseRequested': False}
+            worker._Worker__initializeFetchDispatchState()
+            worker._Worker__pgConn_write = RecordingConnection()
+            worker._Worker__pgCursor_write = RecordingCursor()
+            # Constructor-equivalent initial state: first normal save is eligible.
+            worker._Worker__periodicProcess_lastStreamDataSaved_s = 0
+            worker._Worker__marketData = {}
+            for symbol in symbols:
+                state = {'collecting': (True, True), '_subscribers': {'BENCH_OBSERVER'}}
+                for target in targets:
+                    state[f'{target}_firstOpenTS'] = begin-60
+                    state[f'{target}s_availableRanges'] = [[begin-60, begin-1]]
+                    state[f'{target}s_dummyRanges'] = None
+                    state[f'_stream_{target}s'] = {
+                        target+'s': [], 'ranges': [], 'firstOpenTS': None, 'lastOpenTS': None}
+                    for kind in ('fill', 'refetch', 'import'):
+                        state[f'_fetch_{target}s_{kind}'] = {
+                            'data': [], 'availableRanges': None, 'dummyRanges': None}
+                worker._Worker__marketData[symbol] = state
+            return worker
+
+        def run(module, scenario):
+            worker = prepare(module)
+            receive = worker._Worker__th_onDataStreamReceival
+            pipeline = scenario == 'pipeline_all_types'
+            selected = mixed if pipeline else tasks[scenario.removeprefix('receive_')]
+            callbacks = {target: getattr(worker, '_Worker__far_on'+target[0].upper()+target[1:]+'StreamReceival')
+                         for target in targets}
+            with patch.object(module, 'execute_values', record_values):
+                started = time.perf_counter()
+                if pipeline:
+                    for task in selected:
+                        params = task['params']
+                        callbacks[params['streamType']]('BINANCEAPI', params['symbol'], params['streamedData'])
+                    for unused in selected:
+                        receive(worker._Worker__taskQueue_stream.get_nowait())
+                    worker._Worker__pp_saveStreamedData()
+                else:
+                    for task in selected:
+                        receive(task)
+                elapsed = time.perf_counter()-started
+            # Assertions and fingerprints are outside the reported timings.
+            selected_targets = targets if pipeline else (scenario.removeprefix('receive_'),)
+            for state in worker._Worker__marketData.values():
+                for target in selected_targets:
+                    stream = state[f'_stream_{target}s']
+                    self.assertEqual(stream['firstOpenTS'], begin)
+                    self.assertEqual(stream['lastOpenTS'], begin+(minutes-1)*60)
+                    self.assertEqual(stream[target+'s'], [] if pipeline else [rows[i][target] for i in range(minutes)])
+                    self.assertEqual(stream['ranges'], [] if pipeline else [[begin, begin+minutes*60-1]])
+                    self.assertEqual(state[f'{target}s_availableRanges'],
+                                     [[begin-60, begin+minutes*60-1]] if pipeline else [[begin-60, begin-1]])
+                    self.assertIsNone(state[f'{target}s_dummyRanges'])
+            self.assertTrue(worker._Worker__taskQueue_stream.empty())
+            self.assertFalse(worker._Worker__fetchRequests.get('recovery'))
+            self.assertEqual(worker._Worker__pgConn_write.commits, int(pipeline))
+            self.assertEqual(worker._Worker__pgConn_write.rollbacks, int(pipeline))
+            self.assertEqual(len(worker._Worker__ipcA.calls), 350 if pipeline else 0)
+            if pipeline:
+                inserts = [call for call in worker._Worker__pgCursor_write.calls if call[0] == 'execute_values']
+                self.assertEqual(len(inserts), len(targets))
+                self.assertEqual(sum(len(call[2]) for call in inserts), len(mixed))
+                for target, call in zip(targets, inserts):
+                    expected = [(rows[index][target][0], symbol, *rows[index][target][:-2], source)
+                                for symbol in symbols for index in range(minutes)]
+                    self.assertEqual(list(call[2]), expected)
+            snapshot = (worker._Worker__marketData, worker._Worker__fetchRequests,
+                        worker._Worker__pgCursor_write.calls, worker._Worker__ipcA.calls)
+            return elapsed, snapshot
+
+        observations = {}
+        for scenario in (*('receive_'+target for target in targets), 'pipeline_all_types'):
+            samples = {label: [] for label in modules}
+            fingerprint = None
+            for repeat in range(11):
+                order = ('d05e042', 'current') if repeat % 2 == 0 else ('current', 'd05e042')
+                snapshots = {}
+                for label in order:
+                    elapsed, snapshots[label] = run(modules[label], scenario)
+                    if repeat >= 2:
+                        samples[label].append(elapsed)
+                self.assertEqual(snapshots['d05e042'], snapshots['current'])
+                fingerprint = hashlib.sha256(pickle.dumps(snapshots['current'])).hexdigest()
+            result = {label: {'raw_seconds': values, 'mean_seconds': statistics.mean(values),
+                              'median_seconds': statistics.median(values)} for label, values in samples.items()}
+            result['mean_change_percent'] = 100*(result['current']['mean_seconds']/result['d05e042']['mean_seconds']-1)
+            result['median_change_percent'] = 100*(result['current']['median_seconds']/result['d05e042']['median_seconds']-1)
+            result['equal_output_sha256'] = fingerprint
+            observations[scenario] = result
+            print('ATM_NORMAL_STREAM_BENCH_CASE '+json.dumps({scenario: result}, sort_keys=True), flush=True)
+        print('ATM_NORMAL_STREAM_BENCH_JSON '+json.dumps({
+            'baseline_revision': baseline_revision,
+            'source_sha256': {label: hashlib.sha256(value).hexdigest() for label, value in sources.items()},
+            'symbols': len(symbols), 'minutes_per_symbol': minutes, 'types': targets,
+            'rows_per_type': len(tasks['metric']), 'pipeline_rows': len(mixed),
+            'warmups_per_revision': 2, 'samples_per_revision': 9, 'alternating_revision_order': True,
+            'observations': observations,
+            'scope': 'Unmodified original Worker methods; receive per type and synchronous FAR/real queue/receive/save/SQL preparation/range updates/notifications/commit boundary. '
+                     'External SQL and IPC calls record in memory; no actual DB I/O, IPC transport, loop scheduling or periodic waits. '
+                     'Preparation and output equality checks are outside timing; clocks and stream save interval are unchanged.',
+        }, sort_keys=True), flush=True)

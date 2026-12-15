@@ -533,6 +533,195 @@ class LiveHistoryFlowControlTests(unittest.TestCase):
         self.assertEqual(state['_fetch_metrics_refetch']['data'], [partial])
         self.assertEqual(requests['validBufferLength'], 1)
 
+    def test_late_metric_poll_rows_survive_newer_stream_minute(self):
+        from edge_dispatch import _worker
+        from edge_inputs import T, S
+        from live.core.market_data import market
+        for flushed in (False, True):
+            with self.subTest(previous_stream_flushed=flushed):
+                worker, state = _worker()
+                stream = state['_stream_metrics']
+                def receive(row):
+                    worker._Worker__far_onMetricStreamReceival('BINANCEAPI', S, row)
+                    worker._Worker__th_onDataStreamReceival(worker._Worker__taskQueue_stream.get_nowait())
+                empty = [(T+offset, T+offset+59, None, None, None, True, market.FORMATTEDDATATYPE_EMPTY)
+                         for offset in (0, 60)]
+                for row in empty:
+                    receive(row)
+                newer = (T+120, T+179, 12.0, 1200.0, 1.2, True, market.FORMATTEDDATATYPE_STREAMED)
+                receive(newer)
+                if flushed:
+                    # A committed flush clears rows/ranges but retains stream anchors.
+                    stream['metrics'].clear()
+                    stream['ranges'].clear()
+                    state['metrics_availableRanges'] = [[T, T+179]]
+                    state['metrics_dummyRanges'] = [[T, T+119]]
+                completed = [(T+offset, T+offset+59, 10.0, 1000.0, 1.1, True, market.FORMATTEDDATATYPE_STREAMED)
+                             for offset in (0, 60)]
+                for row in completed:
+                    receive(row)
+                self.assertEqual(stream['metrics'][-2:], completed)
+                self.assertEqual(stream['ranges'], [[T, T+119]] if flushed else [[T, T+179]])
+                self.assertEqual(stream['firstOpenTS'], T)
+                self.assertEqual(stream['lastOpenTS'], T+120)
+                self.assertIn((S, 'metric'), worker._Worker__fetchRequests['recovery'])
+                following = (T+180, T+239, 13.0, 1300.0, 1.3, True, market.FORMATTEDDATATYPE_STREAMED)
+                receive(following)
+                self.assertEqual(stream['metrics'][-1], following)
+                self.assertEqual(stream['lastOpenTS'], T+180)
+
+    def test_late_metric_partial_duplicates_use_existing_storage_merge(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from edge_dispatch import _worker
+        from edge_inputs import T, S
+        from live.core.market_data import market
+        worker, state = _worker()
+        stream = state['_stream_metrics']
+        stream.update(firstOpenTS=T, lastOpenTS=T+120)
+        rows = [(T, T+59, None, None, 1.1, True, market.FORMATTEDDATATYPE_INCOMPLETE),
+                (T, T+59, 10.0, 1000.0, None, True, market.FORMATTEDDATATYPE_INCOMPLETE),
+                (T, T+59, 99.0, 9900.0, 9.9, True, market.FORMATTEDDATATYPE_STREAMED),
+                (T, T+59, None, None, None, True, market.FORMATTEDDATATYPE_EMPTY)]
+        for row in rows:
+            worker._Worker__th_onDataStreamReceival({'params': {'symbol': S, 'streamType': 'metric', 'streamedData': row}})
+        self.assertEqual(stream['metrics'], rows[:3])
+        self.assertEqual(stream['ranges'], [[T, T+59]])
+        self.assertEqual(stream['lastOpenTS'], T+120)
+        recovery = worker._Worker__fetchRequests['recovery'][(S, 'metric')]
+        self.assertEqual(recovery['ranges'], [[T, T+59]])
+        formatted = [(row[0], S, *row[:5], row[-1]) for row in stream['metrics']]
+        cursor, writes = SimpleNamespace(rowcount=0), []
+        def record_write(cur, sql, argslist, **kwargs):
+            writes.append((sql, list(argslist)))
+            cur.rowcount = len(argslist)
+        # Replace only the external SQL boundary; production deduplication and
+        # writer execute unchanged. No database or network is opened.
+        with patch.object(market, 'execute_values', record_write):
+            saved = worker._Worker__writeStorageRows(cursor, 'metric', formatted)
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0][4:7], (10.0, 1000.0, 1.1))
+        self.assertNotIn(saved[0][-1], (market.FORMATTEDDATATYPE_EMPTY, market.FORMATTEDDATATYPE_INCOMPLETE))
+        self.assertEqual(writes[0][1], saved)
+        repair = worker._Worker__storageConflictQueries('metric')[1]
+        for name in ('open_interest', 'open_interest_value', 'long_short_ratio'):
+            self.assertIn(f'{name}=COALESCE(metrics.{name}, EXCLUDED.{name})', repair)
+
+    def test_late_nonmetric_stream_rows_keep_existing_disposal(self):
+        from edge_dispatch import _worker, _row
+        from edge_inputs import T, S
+        for target in ('kline', 'depth', 'aggTrade'):
+            worker, state = _worker()
+            stream = state[f'_stream_{target}s']
+            stream.update(firstOpenTS=T, lastOpenTS=T+120)
+            worker._Worker__th_onDataStreamReceival({'params': {'symbol': S, 'streamType': target, 'streamedData': _row(target)}})
+            self.assertFalse(stream[f'{target}s'])
+            self.assertEqual(stream['lastOpenTS'], T+120)
+
+    def test_isolated_late_metric_sql_preserves_original_fields(self):
+        """Opt-in real SQL writer against a rollback-only local lab TEMP table.
+
+        ATM_DIAG_LATE_METRIC_SQL=1 plus approved ATM_WRITER_PORT/ID/PASSWORD.
+        Uses production receipt, deduplication, upsert and dummy refresh methods;
+        excludes periodic flush/commit, compression and Worker construction.
+        """
+        if os.environ.get('ATM_DIAG_LATE_METRIC_SQL') != '1':
+            self.skipTest('Requires ATM_DIAG_LATE_METRIC_SQL=1 and the approved isolated lab')
+        import re
+        import psycopg2
+        from edge_dispatch import _worker
+        from edge_inputs import T, S
+        from test_live_history_writer import guard
+        from live.core.market_data import market
+        port = int(os.environ['ATM_WRITER_PORT'])
+        probeID = os.environ['ATM_WRITER_ID']
+        if not 20000 <= port <= 65000 or not re.fullmatch('[0-9a-f]{32}', probeID):
+            raise ValueError('Invalid lab port or identity')
+        conn = psycopg2.connect(host='127.0.0.1', port=port, dbname='atm_pressure_lab', user='atm_probe',
+                               password=os.environ['ATM_WRITER_PASSWORD'], connect_timeout=5,
+                               options='-c statement_timeout=15000 -c lock_timeout=3000 -c search_path=pg_temp')
+        try:
+            guard(conn, probeID)
+            worker, state = _worker()
+            stream = state['_stream_metrics']
+            with conn.cursor() as cur:
+                cur.execute("SELECT EXISTS(SELECT 1 FROM pg_extension WHERE extname='timescaledb')")
+                self.assertTrue(cur.fetchone()[0], 'Approved TimescaleDB lab required')
+                cur.execute('CREATE TEMP TABLE metrics ('
+                            'time TIMESTAMPTZ NOT NULL, symbol TEXT NOT NULL, t_open BIGINT, t_close BIGINT, '
+                            'open_interest DOUBLE PRECISION, open_interest_value DOUBLE PRECISION, '
+                            'long_short_ratio DOUBLE PRECISION, mtype INTEGER, PRIMARY KEY(time,symbol)) ON COMMIT DROP')
+                cur.execute("SELECT relnamespace=pg_my_temp_schema(),relpersistence FROM pg_class "
+                            "WHERE oid='metrics'::regclass")
+                self.assertEqual(cur.fetchone(), (True, 't'), 'Writer must resolve only the session TEMP table')
+
+                def receive(offset, oi, value, ratio, source):
+                    row = (T+offset, T+offset+59, oi, value, ratio, True, source)
+                    worker._Worker__far_onMetricStreamReceival('BINANCEAPI', S, row)
+                    worker._Worker__th_onDataStreamReceival(worker._Worker__taskQueue_stream.get_nowait())
+
+                def write_pending():
+                    rows = [(row[0], S, *row[:5], row[-1]) for row in stream['metrics']
+                            if worker._Worker__isSavableMarketRow('metric', row)]
+                    status, updates = {}, {}
+                    saved = worker._Worker__writeStorageRows(cur, 'metric', rows, status)
+                    worker._Worker__refreshMetricDummyRanges(cur, saved, updates, status['fresh'])
+                    stream['metrics'].clear()
+                    stream['ranges'].clear()
+                    return saved, updates
+
+                def stored(offset):
+                    cur.execute('SELECT open_interest,open_interest_value,long_short_ratio,mtype '
+                                'FROM metrics WHERE time=to_timestamp(%s) AND symbol=%s', (T+offset, S))
+                    return cur.fetchone()
+
+                receive(0, None, None, None, market.FORMATTEDDATATYPE_EMPTY)
+                receive(60, None, None, None, market.FORMATTEDDATATYPE_EMPTY)
+                receive(120, 12.0, 1200.0, 1.2, market.FORMATTEDDATATYPE_STREAMED)
+                initial, unused = write_pending()
+                self.assertEqual(len(initial), 3)
+                self.assertEqual(stored(0), (None, None, None, market.FORMATTEDDATATYPE_EMPTY))
+                state['metrics_dummyRanges'] = [[T, T+119]]
+                for offset in (0, 60):
+                    receive(offset, 10.0, 1000.0, 1.1, market.FORMATTEDDATATYPE_STREAMED)
+                self.assertEqual(len(stream['metrics']), 2)
+                repaired, updates = write_pending()
+                self.assertEqual(len(repaired), 2)
+                self.assertFalse(updates[S], 'Actual complete upserts must clear the original missing range')
+                for offset in (0, 60):
+                    self.assertEqual(stored(offset), (10.0, 1000.0, 1.1, market.FORMATTEDDATATYPE_STREAMED))
+                self.assertEqual(stream['lastOpenTS'], T+120)
+
+                receive(180, 20.0, 2000.0, None, market.FORMATTEDDATATYPE_INCOMPLETE)
+                receive(240, 24.0, 2400.0, 1.24, market.FORMATTEDDATATYPE_STREAMED)
+                partial, updates = write_pending()
+                self.assertEqual(len(partial), 2)
+                self.assertEqual(stored(180), (20.0, 2000.0, None, market.FORMATTEDDATATYPE_INCOMPLETE))
+                self.assertIn([T+180, T+239], updates[S])
+                state['metrics_dummyRanges'] = [[T+180, T+239]]
+                receive(180, None, None, 1.4, market.FORMATTEDDATATYPE_INCOMPLETE)
+                for unused in range(2):
+                    receive(180, 999.0, 99900.0, 9.9, market.FORMATTEDDATATYPE_STREAMED)
+                receive(0, 99.0, 9900.0, 9.9, market.FORMATTEDDATATYPE_STREAMED)
+                receive(180, None, None, None, market.FORMATTEDDATATYPE_EMPTY)
+                self.assertEqual(len(stream['metrics']), 4, 'Late empty row must not enter the SQL batch')
+                combined, updates = write_pending()
+                self.assertEqual(len(combined), 2, 'Duplicate keys must reach actual upsert only once')
+                self.assertEqual(stored(180), (20.0, 2000.0, 1.4, market.FORMATTEDDATATYPE_STREAMED))
+                self.assertEqual(stored(0), (10.0, 1000.0, 1.1, market.FORMATTEDDATATYPE_STREAMED))
+                self.assertFalse(updates[S], 'Actual partial repair must clear the missing range')
+                self.assertEqual(stream['lastOpenTS'], T+240)
+                cur.execute('SELECT count(*) FROM metrics')
+                self.assertEqual(cur.fetchone()[0], 5)
+                print('LATE_METRIC_SQL: local guarded TimescaleDB TEMP table; original receipt/writer '
+                      'verified late complete repair, partial merge, duplicate-key upsert, existing value '
+                      'preservation and dummy refresh; transaction rollback only, no periodic commit')
+        finally:
+            try:
+                conn.rollback()
+            finally:
+                conn.close()
+
     def test_failed_ipc_response_releases_active_and_retries_missing_only(self):
         from edge_dispatch import _worker
         from edge_inputs import kline, T, S

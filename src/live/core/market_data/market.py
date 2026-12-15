@@ -3281,6 +3281,16 @@ class Worker:
 
             #[4-2]: Reverse
             elif sd_openTS < openTS_expected:
+                if (streamType == 'metric' and any(value is not None for value in streamedData[2:5]) and
+                        self.__isSavableMarketRow(streamType, streamedData)):
+                    # Poll responses can arrive after a newer minute. Preserve
+                    # their fields through the normal conflict-safe writer,
+                    # without moving the stream's forward timestamp backwards.
+                    sData_data.append(streamedData)
+                    sData['ranges'] = self.__mergeStorageRanges(sData_range, [[sd_openTS, sd_closeTS]])
+                    self.__logger(message = f'Late Metric Stream Data Buffered For Storage: symbol={symbol}, openTS={sd_openTS}',
+                                  logType = 'Diagnostic', color = 'light_cyan')
+                    return
                 self.__logger(message = (f"An Unexpected Streamed Data Detected And Will Be Disposed.\n"
                                          f" * Symbol:             {symbol}\n"
                                          f" * Streamed Data:      {streamedData}\n"

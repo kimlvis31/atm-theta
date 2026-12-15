@@ -271,6 +271,57 @@ class MinuteClosureTests(unittest.TestCase):
         self.assertEqual(data['metrics']['lastStream'][0], T+60)
         self.assertEqual(data['metrics']['metrics'][T][2:6], (7., 70., 1.2, True))
 
+    def test_120_second_block_announces_both_late_metric_closes(self):
+        api, data, sent, logs, requests = fixture()
+        subscribe(api, 'DATAMANAGER', False)
+        sent.clear()
+        metric = data['metrics']
+        metric['lastInterval'][2:5] = [None, None, None]
+        metric['waitingFetch'] = True
+        setattr(api, PREFIX+'binance_fetchBlock', True)
+        setattr(api, PREFIX+'binance_fetchRetryAfter', T+140)
+        endpointCalls = []
+        def oi(**kwargs):
+            endpointCalls.append(('OI', kwargs))
+            return [{'timestamp': T*1000, 'sumOpenInterest': '7', 'sumOpenInterestValue': '70'}]
+        def ls(**kwargs):
+            endpointCalls.append(('LS', kwargs))
+            return [{'timestamp': T*1000, 'longShortRatio': '1.2'}]
+        setattr(api, PREFIX+'binance_client_default', SimpleNamespace(
+            futures_open_interest_hist=oi, futures_global_longshort_ratio=ls))
+        task = {'status': 'pending', 'fetchTarget': (T, T+59)}
+        for timestamp in (T+62, T+122):
+            self.tick(api, timestamp)
+            call(api, 'handleFetchTask_REST_metric', 'TESTUSDT', 'poll', task, True, None)
+            data['lastAnnounced_ns'] = 0
+            call(api, 'processTWMStreamMessages')
+        self.assertFalse(endpointCalls)
+        self.assertFalse(requests)
+        self.assertEqual(set(metric['pendingIntervals']), {T, T+60})
+        self.assertFalse(metric['metrics'])
+        incomplete = [row['functionParams']['metric'] for row in sent
+                      if row['targetProcess'] == 'DATAMANAGER' and row['functionParams'].get('metric', (None,)*6)[5]]
+        self.assertEqual([(row[0], row[2:6]) for row in incomplete],
+                         [(T, (None, None, None, True)), (T+60, (None, None, None, True))])
+
+        sent.clear()
+        setattr(api, PREFIX+'binance_fetchBlock', False)
+        with patch.object(production.time, 'time', return_value=T+156.9):
+            call(api, 'handleFetchTask_REST_metric', 'TESTUSDT', 'poll', task, True, None)
+        data['lastAnnounced_ns'] = 0
+        call(api, 'processTWMStreamMessages')
+        recovered = [row['functionParams']['metric'] for row in sent
+                     if row['targetProcess'] == 'DATAMANAGER' and row['functionParams'].get('metric', (None,)*6)[5]]
+        self.assertEqual([(row[0], row[2:6]) for row in recovered],
+                         [(T, (7., 70., 1.2, True)), (T+60, (7., 70., 1.2, True))])
+        self.assertEqual([endpoint for endpoint, _ in endpointCalls], ['OI', 'LS'])
+        self.assertEqual(task['status'], 'complete')
+        self.assertEqual(metric['lastInterval'][0], T+120)
+        self.assertEqual(metric['lastInterval'][2:6], [7., 70., 1.2, False])
+        self.assertEqual(metric['lastStream'], (T+120, False))
+        self.assertNotIn('pendingIntervals', metric)
+        self.assertFalse(logs)
+
     def test_503_retry_after_preserves_cached_oi_and_blocks_followup(self):
         api, data, _, _, _ = fixture()
         data['metrics']['lastInterval'][2:5] = [None, None, None]
