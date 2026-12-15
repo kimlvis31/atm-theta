@@ -19,6 +19,7 @@ import numpy
 
 _TIMEOUT = 30.0
 _HISTORY_SIZE = 1024
+_HISTORY_FIELDS = 3
 _STAT_NAMES = ('batches', 'forwarded_samples', 'tensor_bytes_transferred',
                'inference_seconds', 'last_inference_seconds', 'last_batch_size',
                'max_batch_size', 'rss_bytes', 'vram_allocated_bytes',
@@ -115,7 +116,7 @@ class InferenceService:
         self._active = self._context.RawValue('b', False)
         self._demand = self._context.RawValue('b', False)
         self._stats = self._context.RawArray('d', len(_STAT_NAMES))
-        self._history = self._context.RawArray('d', _HISTORY_SIZE * 2)
+        self._history = self._context.RawArray('d', _HISTORY_SIZE * _HISTORY_FIELDS)
         self._process = None
         self._closed = False
         self._lock = threading.RLock()
@@ -224,8 +225,10 @@ class InferenceService:
                       period_ms = self.period_ms, last_error = self._last_error)
         count = result['batches']
         indices = range(max(0, count - _HISTORY_SIZE), count)
-        result['inference_samples_ms'] = [self._history[(index % _HISTORY_SIZE) * 2] * 1000 for index in indices]
-        result['batch_sizes'] = [int(self._history[(index % _HISTORY_SIZE) * 2 + 1]) for index in indices]
+        history = self._history[:]
+        result['inference_samples_ms'] = [history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS] * 1000 for index in indices]
+        result['batch_sizes'] = [int(history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS + 1]) for index in indices]
+        result['batch_devices'] = ['cuda' if history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS + 2] else 'cpu' for index in indices]
         return result
 
     def close(self):
@@ -658,8 +661,10 @@ def _serve(path_project, period_ms, port, authkey, generation, active, stats, hi
                     elapsed = time.perf_counter() - started
                     with statsLock:
                         historyIndex = int(stats[0]) % _HISTORY_SIZE
-                        history[historyIndex * 2] = elapsed
-                        history[historyIndex * 2 + 1] = inputs.shape[0]
+                        historyOffset = historyIndex * _HISTORY_FIELDS
+                        history[historyOffset] = elapsed
+                        history[historyOffset + 1] = inputs.shape[0]
+                        history[historyOffset + 2] = 1 if device == 'cuda' else 0
                         stats[0] += 1
                         stats[1] += inputs.shape[0]
                         stats[3] += elapsed
