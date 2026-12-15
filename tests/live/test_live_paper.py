@@ -16,6 +16,7 @@ from pathlib import Path
 import queue
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -377,6 +378,7 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
                    for item in accounts],
          analysis=[{key: item.get(key) for key in ('code', 'symbol', 'configurationCode', 'status', 'analyzer',
                      'lastReceived', 'nnaReady', 'generalIndicatorCount', 'generalIndicatorsReady',
+                     'missingGeneralIndicators',
                      'strategyInputsReady',
                      'paperReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
                      'paperTimingSampleIntervalMinutes',
@@ -420,6 +422,27 @@ def scale(client):
 
 
 class LivePaperTests(unittest.TestCase):
+    def test_monitor_sample_preserves_missing_general_indicators(self):
+        class OfflineClient:
+            log_size = 123
+
+            def call(self, function, **kwargs):
+                return {'result': True, 'sampleEpochSeconds': 1,
+                        'accounts': {'result': True, 'items': []},
+                        'analysis': [{'code': 'PAPER_TEST', 'generalIndicatorCount': 1,
+                                      'generalIndicatorsReady': 1, 'missingGeneralIndicators': []},
+                                     {'code': 'PAPER_TEST_2', 'generalIndicatorCount': 1,
+                                      'generalIndicatorsReady': 0,
+                                      'missingGeneralIndicators': ['2_DMIxADX_0']}]}
+
+        with patch(__name__ + '.emit') as output:
+            monitor_sample(OfflineClient(), ['TEST'], {'nAnalyzers': 1, 'nRunningAnalyzers': 1})
+        analysis = output.call_args.kwargs['analysis']
+        self.assertEqual(len(analysis), 2)
+        self.assertEqual(analysis[0]['generalIndicatorCount'], 1)
+        self.assertEqual(analysis[0]['missingGeneralIndicators'], [])
+        self.assertEqual(analysis[1]['missingGeneralIndicators'], ['2_DMIxADX_0'])
+
     def test_explicit_live_paper(self):
         if os.environ.get('ATM_PAPER') != 'confirm':
             self.skipTest('ATM_PAPER=confirm required')
