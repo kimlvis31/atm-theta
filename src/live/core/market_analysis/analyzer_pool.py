@@ -13,6 +13,16 @@ _REQUEST_STRIDE = 1 << 96
 _MAILBOX_LOCK_TIMEOUT_S = 0.1
 
 
+def configureCPUInference():
+    # Applied only inside a fresh Live Analyzer child, before loading any models.
+    # Small streaming models run faster without competing OpenMP worker pools.
+    os.environ['KMP_BLOCKTIME'] = '0'
+    os.environ['OMP_WAIT_POLICY'] = 'PASSIVE'
+    import torch
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+
+
 class AnalyzerMailbox:
     def __init__(self, context = None):
         context = context or multiprocessing.get_context('spawn')
@@ -122,6 +132,7 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
         mailbox.cancel_join_thread()
     ipcA = None
     try:
+        configureCPUInference()
         from common.comm import ipc
         from common.comm.core_messaging import CoreIPC
         from live.core.market_analysis.analyzer import Analyzer

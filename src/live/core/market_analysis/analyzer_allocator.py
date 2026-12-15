@@ -1,5 +1,63 @@
 #Python Modules
 import time
+import json
+import struct
+from pathlib import Path
+
+_MODEL_ROOT = Path(__file__).resolve().parents[4]
+
+
+def _cpuModelWeights(records, metadataCache = None):
+    """Count explicitly CPU NNA lines, reading headers only (never model tensors)."""
+    from common.neural_networks.model_store import inferenceModelPath
+    devices, weights = {}, {}
+    for code, analysis in records.items():
+        configuration = getattr(analysis, 'configuration', None) or {}
+        if not isinstance(configuration, dict):
+            weights[code] = 0
+            continue
+        models = []
+        for interval, settings in configuration.items():
+            if not isinstance(settings, dict):
+                continue
+            if interval == 'combined':
+                models.extend(line.get('nnCode') for line in settings.values()
+                              if isinstance(line, dict) and line.get('analysisType') == 'NNA')
+            elif type(interval) is int and settings.get('NNA_Master'):
+                models.extend(value for key, value in settings.items()
+                              if isinstance(key, str) and key.startswith('NNA_') and key.endswith('_NeuralNetworkCode')
+                              and settings.get(key.removesuffix('_NeuralNetworkCode') + '_LineActive'))
+        for model in models:
+            if not isinstance(model, str):
+                continue
+            if model in devices:
+                continue
+            devices[model] = None
+            try:
+                cached = None if metadataCache is None else metadataCache.get(model)
+                path = cached[2] if cached is not None else inferenceModelPath(_MODEL_ROOT, model)
+                stat = path.stat()
+                signature = (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size)
+                if cached is not None and cached[0] == signature:
+                    devices[model] = cached[1]
+                    continue
+                if cached is not None:
+                    # Revalidate the storage boundary before opening a changed file.
+                    path = inferenceModelPath(_MODEL_ROOT, model)
+                with path.open('rb') as source:
+                    size = struct.unpack('<Q', source.read(8))[0]
+                    if size > 1024 * 1024:
+                        continue
+                    metadata = json.loads(json.loads(source.read(size))['__metadata__']['metadata'])
+                if isinstance(metadata, dict) and metadata.get('neuralNetworkCode') == model:
+                    devices[model] = metadata.get('device')
+                if metadataCache is not None:
+                    metadataCache[model] = (signature, devices[model], path)
+            except (OSError, ValueError, TypeError, KeyError, struct.error):
+                # Placement is a hint; normal model loading remains authoritative.
+                continue
+        weights[code] = sum(devices.get(model) == 'cpu' for model in models if isinstance(model, str))
+    return weights
 
 
 class AnalyzerAllocator:
@@ -13,6 +71,8 @@ class AnalyzerAllocator:
         self.__logger = logger
         self.__hasPendingLifecycle = hasPendingLifecycle or (lambda: False)
         self.__nextGeneration = nextGeneration
+        self.__modelMetadata = {}
+        self.__cpuWeights = {}
         self.__generationSequence = 0
         self.__liveAnalyzerNames = set(analyzerProcessNames)
         self.__analyzerLiveness = None
@@ -84,10 +144,20 @@ class AnalyzerAllocator:
         if not available:
             self.__reset(code, 'ERROR')
             return None
-        # Retain symbol affinity before comparing analysis counts.
-        owner = next((i for i in available if analysis.symbol in self.analyzers[i]['currencySymbols']), None)
-        if owner is None:
-            owner = min(available, key = lambda i: (len(self.analyzers[i]['currencyAnalysisCodes']), i))
+        # Retain symbol affinity and count balancing; CPU load breaks equal choices.
+        matches = [i for i in available if analysis.symbol in self.analyzers[i]['currencySymbols']]
+        assigned = {other: record for other, record in self.__records.items()
+                    if record.allocatedAnalyzer is not None or other == code}
+        pending = {other: record for other, record in assigned.items()
+                   if other == code or other not in self.__cpuWeights
+                   or self.__cpuWeights[other][0] is not getattr(record, 'configuration', None)}
+        for other, weight in _cpuModelWeights(pending, self.__modelMetadata).items():
+            self.__cpuWeights[other] = (getattr(self.__records[other], 'configuration', None), weight)
+        weights = {other: self.__cpuWeights[other][1] for other in assigned}
+        # Leave low-CPU ties available for CPU models when adding other analyses.
+        cpuPriority = 1 if weights[code] else -1
+        owner = min(matches or available, key = lambda i: (len(self.analyzers[i]['currencyAnalysisCodes']),
+                    cpuPriority * sum(weights[other] for other in self.analyzers[i]['currencyAnalysisCodes']), i))
         analysis.allocatedAnalyzer = owner
         analyzer = self.analyzers[owner]
         analyzer['currencyAnalysisCodes'].add(code)
@@ -104,6 +174,7 @@ class AnalyzerAllocator:
 
     def __removePlacement(self, code):
         analysis = self.__records[code]
+        self.__cpuWeights.pop(code, None)
         owner = analysis.allocatedAnalyzer
         if owner is not None:
             analyzer = self.analyzers[owner]
@@ -169,18 +240,29 @@ class AnalyzerAllocator:
                         'nAnalyzers': len(self.analyzers)})
             return
         loads = [sum(owner == i for owner in assignments.values()) for i in range(len(names))]
+        weights = _cpuModelWeights(self.__records, self.__modelMetadata)
+        self.__cpuWeights = {code: (getattr(self.__records[code], 'configuration', None), weight)
+                             for code, weight in weights.items()}
+        cpuLoads = [sum(weights[code] for code, owner in assignments.items() if owner == i)
+                    for i in range(len(names))]
         if rebalance:
             base, remainder = divmod(len(assignments), len(names))
             larger = set(sorted(range(len(names)), key = lambda i: (-loads[i], i))[:remainder])
             targets = [base + (i in larger) for i in range(len(names))]
-            for code in sorted(assignments):
+            while any(loads[i] > targets[i] for i in range(len(names))):
+                # Every move fills a count deficit. Among those minimum moves,
+                # prefer the one reducing squared CPU loads the most.
+                choices = ((2 * weights[code] * (cpuLoads[destination] - cpuLoads[owner] + weights[code]),
+                            code, cpuLoads[destination], destination)
+                           for code, owner in assignments.items() if loads[owner] > targets[owner]
+                           for destination in range(len(names)) if loads[destination] < targets[destination])
+                _, code, _, destination = min(choices)
                 owner = assignments[code]
-                if loads[owner] <= targets[owner]:
-                    continue
-                destination = next(i for i in range(len(names)) if loads[i] < targets[i])
                 assignments[code] = destination
                 loads[owner] -= 1
                 loads[destination] += 1
+                cpuLoads[owner] -= weights[code]
+                cpuLoads[destination] += weights[code]
         else:
             symbolOwners = {}
             for code, owner in assignments.items():
@@ -191,9 +273,11 @@ class AnalyzerAllocator:
                     continue
                 symbol = self.__records[code].symbol
                 matches = symbolOwners.get(symbol, set())
-                destination = min(matches) if matches else min(range(len(names)), key = lambda i: (loads[i], i))
+                cpuPriority = 1 if weights[code] else -1
+                destination = min(matches or range(len(names)), key = lambda i: (loads[i], cpuPriority * cpuLoads[i], i))
                 assignments[code] = destination
                 loads[destination] += 1
+                cpuLoads[destination] += weights[code]
                 symbolOwners.setdefault(symbol, set()).add(destination)
         moves = {code: owner for code, owner in assignments.items() if self.__records[code].allocatedAnalyzer != owner}
         self.__analysisMoveSequence += 1

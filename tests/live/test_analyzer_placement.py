@@ -1,6 +1,16 @@
 import importlib
+import io
+import json
+import os
+from pathlib import Path
+import statistics
+import struct
+import subprocess
+import time
+from types import ModuleType
 import unittest
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
@@ -58,6 +68,150 @@ class AnalyzerPlacementTests(unittest.TestCase):
         done.reset_mock()
         manager.rebalanceAnalyzers(done)
         self.assertEqual(done.call_args.args[0]['moved'], [])
+
+    def test_cpu_tie_break_keeps_count_priority_and_symbol_affinity(self):
+        manager = self.makeManager({'cpu': 0, 'gpu': 1, 'incoming': None}, count = 2)
+        allocator = manager._CurrencyAnalyses__allocator
+        records = manager._CurrencyAnalyses__currencyAnalyses
+        records['cpu'].symbol, records['gpu'].symbol, records['incoming'].symbol = 'BTC', 'ETH', 'ETC'
+        allocator.rebuildCentral()
+        with patch('live.core.market_analysis.analyzer_allocator._cpuModelWeights',
+                   return_value = {'cpu': 1, 'gpu': 0, 'incoming': 1}):
+            self.assertEqual(allocator.allocate('incoming'), 'ANALYZER1')
+            allocator.deallocate('incoming')
+            records['incoming'].symbol = 'BTC'
+            self.assertEqual(allocator.allocate('incoming'), 'ANALYZER0')
+            allocator.deallocate('incoming')
+            records['incoming'].symbol = 'ETC'
+            records['gpu'].allocatedAnalyzer = 0
+            allocator.rebuildCentral()
+            self.assertEqual(allocator.allocate('incoming'), 'ANALYZER1')
+
+    def test_cpu_rebalance_spreads_three_models_with_minimum_moves(self):
+        manager = self.makeManager({'a': 0, 'b': 0, 'c': 0, 'd': 0, 'e': 1})
+        done = Mock()
+        with patch('live.core.market_analysis.analyzer_allocator._cpuModelWeights',
+                   return_value = {'a': 1, 'b': 1, 'c': 0, 'd': 0, 'e': 1}):
+            manager.rebalanceAnalyzers(done)
+            self.finishMove(manager)
+            self.assertEqual(len(done.call_args.args[0]['moved']), 2)
+            records = manager._CurrencyAnalyses__currencyAnalyses
+            self.assertEqual(sorted(sum(records[code].allocatedAnalyzer == owner for code in ('a', 'b', 'e'))
+                                    for owner in range(3)), [1, 1, 1])
+            done.reset_mock()
+            manager.rebalanceAnalyzers(done)
+            self.assertEqual(done.call_args.args[0]['moved'], [])
+
+    def test_assigned_cpu_weights_reuse_and_refresh_after_configuration_or_release(self):
+        manager = self.makeManager({'cpu': 0, 'gpu': 1, 'incoming': None}, count = 2)
+        allocator = manager._CurrencyAnalyses__allocator
+        records = manager._CurrencyAnalyses__currencyAnalyses
+        for code, record in records.items():
+            record.symbol, record.configuration = code, {'cpu': int(code != 'gpu')}
+        allocator.rebuildCentral()
+        def weights(pending, metadata):
+            return {code: record.configuration['cpu'] for code, record in pending.items()}
+        with patch('live.core.market_analysis.analyzer_allocator._cpuModelWeights', side_effect = weights) as reader:
+            allocator.allocate('incoming')
+            allocator.deallocate('incoming')
+            reader.reset_mock()
+            allocator.allocate('incoming')
+            self.assertEqual(set(reader.call_args.args[0]), {'incoming'})
+            records['cpu'].configuration = {'cpu': 0}
+            allocator.deallocate('incoming')
+            reader.reset_mock()
+            allocator.allocate('incoming')
+            self.assertEqual(set(reader.call_args.args[0]), {'cpu', 'incoming'})
+            allocator.deallocate('cpu')
+            reader.reset_mock()
+            allocator.allocate('cpu')
+            self.assertEqual(set(reader.call_args.args[0]), {'cpu'})
+
+    def test_real_paper_cpu_metadata_and_cached_header_reads(self):
+        from live.core.market_analysis.analyzer_allocator import _cpuModelWeights
+        from paper_models import build_plan, model_specs, CONFIRMED_SYMBOLS, CPU_SYMBOLS
+        specifications = model_specs()
+        plan = build_plan(CONFIRMED_SYMBOLS)
+        records = {item['symbol']: SimpleNamespace(configuration = item['configuration']) for item in plan}
+        paths = {}
+        for code, metadata in specifications.items():
+            data = json.dumps({'__metadata__': {'metadata': json.dumps(metadata)}}).encode()
+            path = Mock()
+            path.stat.return_value = SimpleNamespace(st_mtime_ns = 1, st_ctime_ns = 1, st_size = len(data) + 8)
+            path.open.side_effect = lambda mode, data = data: io.BytesIO(struct.pack('<Q', len(data)) + data)
+            paths[code] = path
+        cache = {}
+        with patch('common.neural_networks.model_store.inferenceModelPath', side_effect = lambda root, code: paths[code]):
+            weights = _cpuModelWeights(records, cache)
+            self.assertEqual({code for code, weight in weights.items() if weight}, CPU_SYMBOLS)
+            self.assertEqual(sum(weights.values()), 5)
+            self.assertEqual(_cpuModelWeights(records, cache), weights)
+        self.assertTrue(all(path.open.call_count <= 1 for path in paths.values()))
+        self.assertEqual(_cpuModelWeights({'legacy': SimpleNamespace()}), {'legacy': 0})
+        # Use the actual fifty-symbol order and settings with five process slots.
+        for item in plan:
+            record = records[item['symbol']]
+            record.symbol, record.allocatedAnalyzer, record.generationID = item['symbol'], None, 0
+        allocator = self.module.AnalyzerAllocator(Mock(), [f'ANALYZER{i}' for i in range(5)], records,
+                                                   Mock(), Mock(), Mock(), Mock())
+        with patch('common.neural_networks.model_store.inferenceModelPath', side_effect = lambda root, code: paths[code]):
+            for item in plan:
+                allocator.allocate(item['symbol'])
+        self.assertEqual([len(entry['currencyAnalysisCodes']) for entry in allocator.analyzers], [10] * 5)
+        self.assertEqual([sum(weights[code] for code in entry['currencyAnalysisCodes'])
+                          for entry in allocator.analyzers], [1] * 5)
+        for record in records.values():
+            record.allocatedAnalyzer = None
+        allocator = self.module.AnalyzerAllocator(Mock(), [f'ANALYZER{i}' for i in range(10)], records,
+                                                   Mock(), Mock(), Mock(), Mock())
+        with patch('common.neural_networks.model_store.inferenceModelPath', side_effect = lambda root, code: paths[code]):
+            for item in plan:
+                allocator.allocate(item['symbol'])
+        self.assertEqual([len(entry['currencyAnalysisCodes']) for entry in allocator.analyzers], [5] * 10)
+        self.assertEqual(sorted(sum(weights[code] for code in entry['currencyAnalysisCodes'])
+                                for entry in allocator.analyzers), [0] * 5 + [1] * 5)
+        print('CPU_PLACEMENT ' + json.dumps({'counts': [len(entry['currencyAnalysisCodes']) for entry in allocator.analyzers],
+            'cpu_models': [sum(weights[code] for code in entry['currencyAnalysisCodes']) for entry in allocator.analyzers]}), flush = True)
+
+    @unittest.skipUnless(os.environ.get('ATM_ANALYZER_CPU_BENCH') == '1', 'Opt-in placement baseline cost')
+    def test_placement_baseline_cost(self):
+        from paper_models import build_plan, CONFIRMED_SYMBOLS
+        root = Path(__file__).resolve().parents[2]
+        original = ModuleType('original_allocator')
+        source = subprocess.check_output(['git', '--no-replace-objects', 'show',
+            '9ca2597:src/live/core/market_analysis/analyzer_allocator.py'], cwd = root)
+        exec(compile(source, '9ca2597/analyzer_allocator.py', 'exec'), original.__dict__)
+        plan = build_plan(CONFIRMED_SYMBOLS)
+
+        class IPC:
+            def sendPRDEDIT(self, **params): pass
+            def sendFAR(self, **params): pass
+
+        measurements = {name: [] for name in ('baseline', 'current')}
+        for repeat in range(9):
+            for name in (('baseline', 'current') if repeat % 2 == 0 else ('current', 'baseline')):
+                records = {item['symbol']: SimpleNamespace(symbol = item['symbol'], configuration = item['configuration'],
+                           allocatedAnalyzer = None, generationID = 0) for item in plan}
+                implementation = original.AnalyzerAllocator if name == 'baseline' else self.module.AnalyzerAllocator
+                allocator = implementation(IPC(), [f'ANALYZER{i}' for i in range(10)], records,
+                                          lambda *args: None, lambda *args: None, lambda: None, Mock())
+                start = time.perf_counter_ns()
+                for item in plan:
+                    allocator.allocate(item['symbol'])
+                elapsed = time.perf_counter_ns() - start
+                self.assertEqual([len(entry['currencyAnalysisCodes']) for entry in allocator.analyzers], [5] * 10)
+                start = time.perf_counter_ns()
+                result = []
+                allocator.rebalanceAnalyzers(result.append)
+                rebalance = time.perf_counter_ns() - start
+                self.assertEqual(result[0]['moved'], [])
+                measurements[name].append((elapsed, rebalance))
+        for index, operation in enumerate(('allocate_50', 'balanced_rebalance')):
+            report = {'operation': operation, 'count': 9}
+            for name, samples in measurements.items():
+                report[name] = {'mean_ns': statistics.mean(value[index] for value in samples),
+                                'median_ns': statistics.median(value[index] for value in samples)}
+            print('PLACEMENT_COST ' + json.dumps(report), flush = True)
 
     def test_increase_does_not_move_and_shrink_waits_for_commit(self):
         manager = self.makeManager({'a': 0, 'b': 2})

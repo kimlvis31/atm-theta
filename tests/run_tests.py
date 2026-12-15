@@ -39,6 +39,9 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_analyzer_cpu': Path('live/test_analyzer_cpu.py'),
+                         'test_live_bar_close': Path('live/test_live_bar_close.py'),
+                         'test_live_analysis_latency': Path('live/test_live_analysis_latency.py'),
                          'test_live_paper': Path('live/test_live_paper.py'),
                          'test_live_paper_performance': Path('live/test_live_paper_performance.py'),
                          'test_live_paper_retention': Path('live/test_live_paper_retention.py'),
