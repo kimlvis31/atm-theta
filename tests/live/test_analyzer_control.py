@@ -210,10 +210,11 @@ class AnalyzerControlTests(unittest.TestCase):
         from live.core.trading.accounts.accounts import Accounts
         from live.core.market_analysis.currency_analyses import CurrencyAnalyses
         analyses = CurrencyAnalyses.__new__(CurrencyAnalyses)
-        analyses._CurrencyAnalyses__analyzers = [{'processName': 'ANALYZER0'}]
+        from live.core.market_analysis.currency_analysis_record import CurrencyAnalysisRecord, CurrencyAnalysisStatus
+        analyses._CurrencyAnalyses__allocator = Mock(analyzers = [{'processName': 'ANALYZER0'}])
         analyses._CurrencyAnalyses__currencyAnalyses = {
-            'CA0': {'currencySymbol': 'BTCUSDT', 'status': 'ANALYZING', 'allocatedAnalyzer': 0,
-                    'appliedAccounts': {'private': object()}}}
+            'CA0': CurrencyAnalysisRecord('CA0', 'BTCUSDT', 'CFG', {}, CurrencyAnalysisStatus.ANALYZING,
+                                          allocatedAnalyzer = 0, appliedAccounts = {'private': object()})}
         accounts = Accounts.__new__(Accounts)
         account = Mock()
         account.isVirtual.return_value = True

@@ -18,7 +18,7 @@ from live.core.trading.analyzer_control import AnalyzerControl
 class AnalyzerIntegrationTests(unittest.TestCase):
     def setUp(self):
         context = multiprocessing.get_context('spawn')
-        self.queues = {name: context.Queue() for name in ('TRADEMANAGER', 'BINANCEAPI', 'DATAMANAGER')}
+        self.queues = {name: context.Queue() for name in ('TRADEMANAGER', 'BINANCEAPI', 'DATAMANAGER', 'MAIN')}
         self.queues.update({f'ANALYZER{i}': AnalyzerMailbox(context) for i in range(2)})
         socketConfig = normalizeProgramConfig({}, 'live-core', secrets.token_hex(32))['IPC']
         self.pool = AnalyzerPool(self.queues, socketConfig, timeout_s = 60, stopTimeout_s = 2)
@@ -41,6 +41,7 @@ class AnalyzerIntegrationTests(unittest.TestCase):
             {'BTCUSDT': {'info_server': {'status': 'TRADING'}}}, configs)
         self.control = AnalyzerControl(self.project, self.pool, self.analyses)
         self.messages = []
+        self.requestID = 0
 
     def close(self):
         self.pool.close()
@@ -85,13 +86,29 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         return sum(target == 'BINANCEAPI' and sender == owner and kind == ipc._MESSAGETYPE_FAR and body[0] == functionID
                    for target, (sender, kind, body) in self.messages)
 
+    def command(self, functionID, **params):
+        # Exercise both the original request and the final manager reply on the queues.
+        self.requestID += 1
+        self.queues['TRADEMANAGER'].put(('MAIN', ipc._MESSAGETYPE_FAR, (functionID, params, self.requestID)))
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            self.pump()
+            try:
+                sender, kind, body = self.queues['MAIN'].get(timeout = 0.001)
+            except queue.Empty:
+                continue
+            self.assertEqual((sender, kind, body[1], body[2]),
+                             ('TRADEMANAGER', ipc._MESSAGETYPE_FARR, self.requestID, True))
+            return body[0]
+        self.fail('No final response for ' + functionID)
+
     def owners(self):
-        return {code: ca['allocatedAnalyzer'] for code, ca in self.analyses._CurrencyAnalyses__currencyAnalyses.items()}
+        return {code: ca.allocatedAnalyzer for code, ca in self.analyses._CurrencyAnalyses__currencyAnalyses.items()}
 
     def testRealGrowthRebalanceShrinkAndSlotReuse(self):
         for code in ('CA1', 'CA2'):
-            result = self.analyses._CurrencyAnalyses__far_addCurrencyAnalysis(
-                'GUI', None, 'BTCUSDT', code, 'CONFIG')
+            result = self.command('addCurrencyAnalysis', currencySymbol = 'BTCUSDT', currencyAnalysisCode = code,
+                                  currencyAnalysisConfigurationCode = 'CONFIG')
             self.assertTrue(result['result'], result)
         self.waitFor(lambda: self.subscriptionCount('ANALYZER0', 'registerStreamSubscription') == 1,
                      'Initial live analysis subscription was not received')
@@ -132,7 +149,7 @@ class AnalyzerIntegrationTests(unittest.TestCase):
         reset = Mock()
         movedCode = shrink['moved'][0]
         self.analyses.attachAccount(movedCode, 'account', reset)
-        restart = self.analyses._CurrencyAnalyses__far_restartCurrencyAnalysis('GUI', None, movedCode)
+        restart = self.command('restartCurrencyAnalysis', currencyAnalysisCode = movedCode)
         self.assertTrue(restart['result'], restart)
         reset.assert_called_once_with(currencyAnalysisCode = movedCode, symbol = 'BTCUSDT', linearizedAnalysis = None)
 
@@ -147,12 +164,13 @@ class AnalyzerIntegrationTests(unittest.TestCase):
     def testNormalSameSymbolRemovalThenImmediateShrinkAndReuse(self):
         self.finishOperation(self.control.setCount(2))
         for code in ('CA1', 'CA2', 'CA3', 'CA4'):
-            result = self.analyses._CurrencyAnalyses__far_addCurrencyAnalysis('GUI', None, 'BTCUSDT', code, 'CONFIG')
+            result = self.command('addCurrencyAnalysis', currencySymbol = 'BTCUSDT', currencyAnalysisCode = code,
+                                  currencyAnalysisConfigurationCode = 'CONFIG')
             self.assertTrue(result['result'], result)
         self.finishOperation(self.control.rebalance())
         retired = [code for code, owner in self.owners().items() if owner == 1]
         self.assertEqual(len(retired), 2)
-        removed = self.analyses._CurrencyAnalyses__far_removeCurrencyAnalysis('GUI', None, retired[0])
+        removed = self.command('removeCurrencyAnalysis', currencyAnalysisCode = retired[0])
         self.assertTrue(removed['result'], removed)
         self.finishOperation(self.control.setCount(1))
         self.assertEqual(set(self.owners().values()), {0})
@@ -166,7 +184,8 @@ class AnalyzerIntegrationTests(unittest.TestCase):
     def testUnexpectedIdleOwnerExitPurgesAndRestartsAnalysisOnSurvivor(self):
         self.finishOperation(self.control.setCount(2))
         for code in ('CA1', 'CA2'):
-            result = self.analyses._CurrencyAnalyses__far_addCurrencyAnalysis('GUI', None, 'BTCUSDT', code, 'CONFIG')
+            result = self.command('addCurrencyAnalysis', currencySymbol = 'BTCUSDT', currencyAnalysisCode = code,
+                                  currencyAnalysisConfigurationCode = 'CONFIG')
             self.assertTrue(result['result'], result)
         self.finishOperation(self.control.rebalance())
         affected = next(code for code, owner in self.owners().items() if owner == 1)
@@ -181,12 +200,14 @@ class AnalyzerIntegrationTests(unittest.TestCase):
                          'Exited idle owner was not failed and externally purged')
             self.assertEqual(self.pool.names, ['ANALYZER0'])
             self.assertIsNone(self.pool.purges['ANALYZER1']['error'])
-            self.assertEqual(self.analyses._CurrencyAnalyses__currencyAnalyses[affected]['status'], 'ERROR')
+            self.assertEqual(self.analyses._CurrencyAnalyses__currencyAnalyses[affected].status, 'ERROR')
             receiver.assert_called_once_with(currencyAnalysisCode = affected, symbol = 'BTCUSDT', linearizedAnalysis = None)
-            restart = self.analyses._CurrencyAnalyses__far_restartCurrencyAnalysis('GUI', None, affected)
+            restart = self.command('restartCurrencyAnalysis', currencyAnalysisCode = affected)
             self.assertTrue(restart['result'], restart)
             self.assertEqual(self.owners()[affected], 0)
-            self.assertFalse(self.analyses._CurrencyAnalyses__isAnalysisOwner('ANALYZER1', affected))
-            self.assertTrue(self.analyses._CurrencyAnalyses__isAnalysisOwner('ANALYZER0', affected))
+            generation = self.analyses._CurrencyAnalyses__currencyAnalyses[affected].generationID
+            allocator = self.analyses._CurrencyAnalyses__allocator
+            self.assertFalse(allocator.isOwner('ANALYZER1', affected, generation))
+            self.assertTrue(allocator.isOwner('ANALYZER0', affected, generation))
             self.assertFalse(self.control.status()['busy'])
             saving.assert_not_called()

@@ -40,6 +40,7 @@ OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory
                          'test_live_multisymbol_review': Path('live/test_live_multisymbol_review.py'),
                          'test_analyzer_integration': Path('live/test_analyzer_integration.py'),
                          'test_analyzer_baseline': Path('live/test_analyzer_baseline.py'),
+                         'test_analyzer_original': Path('live/test_analyzer_original.py'),
                          'test_analyzer_delivery': Path('live/test_analyzer_delivery.py'),
                          'test_live_collection': Path('live/test_live_collection.py'),
                          'test_live_history_rate': Path('live/test_live_history_rate.py'),
@@ -65,6 +66,8 @@ def main():
     parser = argparse.ArgumentParser(description='Run selected ATM test modules.')
     parser.add_argument('modules', nargs='*', metavar='MODULE', help=', '.join(modules))
     selected = parser.parse_args().modules or tuple(TEST_MODULES)
+    if 'test_analyzer_original' in selected and len(selected) != 1:
+        parser.error('The original Analyzer benchmark requires its own process.')
     for name in selected:
         if name not in modules:
             parser.error(f'Unknown test module: {name}')
@@ -80,3 +83,6 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+elif __name__ == '__mp_main__' and sys.argv[1:] == ['test_analyzer_original']:
+    # A spawned worker must load the same revision as the benchmark parent.
+    import test_analyzer_original

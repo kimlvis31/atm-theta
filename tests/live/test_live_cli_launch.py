@@ -84,7 +84,8 @@ class LiveCLILaunchTests(unittest.TestCase):
     def testOfflineConsoleThroughTwoAssistantsToExistingMissingAnalysisHandler(self):
         import io
         import time
-        from common.comm.ipc import IPCAssistant, _THREADTYPE_MT
+        from common.comm.ipc import IPCAssistant
+        from common.comm.core_messaging import CoreIPC
         from common.cli.console import CoreConsole
         from live.core.market_analysis.currency_analyses import CurrencyAnalyses
         queues = {'MAIN': queue.Queue(), 'TRADEMANAGER': queue.Queue()}
@@ -92,13 +93,8 @@ class LiveCLILaunchTests(unittest.TestCase):
         manager = IPCAssistant('TRADEMANAGER', queues)
         self.addCleanup(main.terminate)
         self.addCleanup(manager.terminate)
-        analyses = CurrencyAnalyses.__new__(CurrencyAnalyses)
-        for name, value in {'ipcA': manager, 'analysisMoves': None, 'caConfigs': None,
-                            'analyzers_central': {}, 'analyzers': [], 'currencyAnalyses': {},
-                            'currencyAnalyses_bySymbol': {}, 'linearizedAnalyses': {}}.items():
-            setattr(analyses, '_CurrencyAnalyses__' + name, value)
-        manager.addFARHandler('removeCurrencyAnalysis', analyses._CurrencyAnalyses__far_removeCurrencyAnalysis,
-                              executionThread=_THREADTYPE_MT, immediateResponse=True)
+        with mock.patch.object(CurrencyAnalyses, '_CurrencyAnalyses__readCurrencyAnalysisList'):
+            analyses = CurrencyAnalyses('.', CoreIPC(manager), {}, ['ANALYZER0'], {}, mock.Mock())
         output = io.StringIO()
         console = CoreConsole('.', 'live-core', {}, main, {}, mock.Mock(),
                               output=output, input=io.StringIO(), logViewer=mock.Mock())

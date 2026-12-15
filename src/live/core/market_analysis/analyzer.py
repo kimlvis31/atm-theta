@@ -37,6 +37,8 @@ class Analyzer:
 
         #Currency Analysis
         self.__currencyAnalysis = dict()
+        self.__analysisGenerations = dict()
+        self.__retiredAnalysisGeneration = 0
         self.__currencyAnalysis_currentPrep = None
         self.__currencyAnalysis_prepQueue   = deque()
         self.__marketDataSubscription       = dict()
@@ -53,6 +55,7 @@ class Analyzer:
         self.ipcA.addFARHandler('addCurrencyAnalysis',                        self.__far_addCurrencyAnalysis,                executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #TRADEMANAGER
         self.ipcA.addFARHandler('removeCurrencyAnalysis',                     self.__far_removeCurrencyAnalysis,             executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #TRADEMANAGER
         self.ipcA.addFARHandler('restartCurrencyAnalysis',                    self.__far_restartCurrencyAnalysis,            executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #TRADEMANAGER
+        self.ipcA.addFARHandler('getCurrencyAnalysisGeneration',             self.__far_getCurrencyAnalysisGeneration,      executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #TRADEMANAGER
         self.ipcA.addFARHandler('onKlineStreamReceival',                      self.__far_onKlineStreamReceival,              executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
         self.ipcA.addFARHandler('onDepthStreamReceival',                      self.__far_onDepthStreamReceival,              executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
         self.ipcA.addFARHandler('onAggTradeStreamReceival',                   self.__far_onAggTradeStreamReceival,           executionThread = _IPC_THREADTYPE_MT, immediateResponse = True) #BINANCEAPI
@@ -164,26 +167,67 @@ class Analyzer:
 
     #FAR Handlers -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     #<TRADEMANAGER>
-    def __far_addCurrencyAnalysis(self, requester, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration):
+    def __far_addCurrencyAnalysis(self, requester, requestID = None, currencyAnalysisCode = None, currencySymbol = None, currencyAnalysisConfigurationCode = None, currencyAnalysisConfiguration = None, generationID = None):
         #[1]: Requester Check
-        if requester != 'TRADEMANAGER': return
+        if requester != 'TRADEMANAGER':
+            return self.__analysisResponse(False, generationID, 'Invalid requester')
 
         #[2]: Instances
         cas          = self.__currencyAnalysis
 
         #[3]: Currency Analysis Generation
-        if currencyAnalysisCode in cas:
-            return
-        ca = currency_analysis.CurrencyAnalysis(path_project                      = self.path_project,
-                                               ipcA                              = self.ipcA,
-                                               currencyAnalysisCode              = currencyAnalysisCode,
-                                               currencySymbol                    = currencySymbol,
-                                               currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode,
-                                               currencyAnalysisConfiguration     = currencyAnalysisConfiguration)
-        self.__activateCurrencyAnalysis(currencyAnalysisCode, ca)
+        ca = None
+        try:
+            if not isinstance(currencyAnalysisCode, str) or not currencyAnalysisCode or not isinstance(currencySymbol, str) or not currencySymbol:
+                raise ValueError('Invalid currency analysis identity')
+            if type(generationID) is not int or generationID <= max(self.__retiredAnalysisGeneration, self.__analysisGenerations.get(currencyAnalysisCode, 0)):
+                raise ValueError('Invalid or stale analysis generation')
+            if currencyAnalysisCode in cas:
+                raise ValueError('Currency analysis already exists')
+            ca = currency_analysis.CurrencyAnalysis(path_project                      = self.path_project,
+                                                   ipcA                              = self.ipcA,
+                                                   currencyAnalysisCode              = currencyAnalysisCode,
+                                                   currencySymbol                    = currencySymbol,
+                                                   currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode,
+                                                   currencyAnalysisConfiguration     = currencyAnalysisConfiguration,
+                                                   generationID                      = generationID,
+                                                   pending                           = True)
+            if not ca.isPreparationValid():
+                raise ValueError('Currency analysis preparation failed')
+            self.__activateCurrencyAnalysis(currencyAnalysisCode, ca)
+            ca.activate(refresh = False, announce = False)
+        except Exception as error:
+            try:
+                if ca is not None:
+                    if cas.get(currencyAnalysisCode) is ca:
+                        cleanup = self.__far_removeCurrencyAnalysis(requester, currencyAnalysisCode = currencyAnalysisCode, generationID = generationID)
+                        if cleanup['result'] is not True:
+                            return self.__analysisResponse(False, generationID, str(error) + '; cleanup failed: ' + cleanup['message'], currencyAnalysisCode)
+                    else:
+                        ca.dispose()
+            except Exception as cleanupError:
+                return self.__analysisResponse(False, generationID, str(error) + '; cleanup failed: ' + str(cleanupError), currencyAnalysisCode)
+            return self.__analysisResponse(False, generationID, str(error), currencyAnalysisCode)
+        return self.__analysisResponse(True, generationID, 'Currency analysis created', currencyAnalysisCode)
+
+    def __analysisResponse(self, result, generationID, message, currencyAnalysisCode = None):
+        ca = self.__currencyAnalysis.get(currencyAnalysisCode) if isinstance(currencyAnalysisCode, str) else None
+        return {'result': result, 'generationID': generationID, 'message': message,
+                'exists': ca is not None, 'currentGenerationID': None if ca is None else ca.getGenerationID(),
+                'disposed': False if ca is None else ca.isDisposed()}
+
+    def __far_getCurrencyAnalysisGeneration(self, requester, requestID = None, currencyAnalysisCode = None):
+        if requester != 'TRADEMANAGER' or not isinstance(currencyAnalysisCode, str) or not currencyAnalysisCode:
+            return {'result': False, 'currencyAnalysisCode': currencyAnalysisCode,
+                    'generationID': None, 'exists': False, 'message': 'Invalid generation query'}
+        ca = self.__currencyAnalysis.get(currencyAnalysisCode)
+        return {'result': True, 'currencyAnalysisCode': currencyAnalysisCode,
+                'generationID': None if ca is None else ca.getGenerationID(),
+                'exists': ca is not None, 'message': 'Currency analysis generation read'}
 
     def __activateCurrencyAnalysis(self, currencyAnalysisCode, ca):
         self.__currencyAnalysis[currencyAnalysisCode] = ca
+        self.__analysisGenerations[currencyAnalysisCode] = ca.getGenerationID()
         currencySymbol = ca.getCurrencySymbol()
         func_sendFAR = self.ipcA.sendFAR
 
@@ -203,7 +247,7 @@ class Analyzer:
                          functionParams = {'symbol': currencySymbol}, 
                          farrHandler    = None)
 
-    def __far_prepareAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None):
+    def __far_prepareAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None, generations = None):
         #[1]: Validate the complete destination before changing live ownership.
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
@@ -214,6 +258,9 @@ class Analyzer:
             parametersByCode = {parameters['currencyAnalysisCode']: deepcopy(parameters) for parameters in analyses}
             if len(parametersByCode) != len(analyses):
                 raise ValueError('Duplicate currency analysis code')
+            expected = {code: parameters.get('generationID') for code, parameters in parametersByCode.items()}
+            if generations is not None and generations != expected:
+                raise ValueError('Preparation generations do not match manifest')
             previous = self.__analysisMoves.get(moveID)
             if previous is not None:
                 if previous['parameters'] != parametersByCode:
@@ -223,6 +270,9 @@ class Analyzer:
                 raise ValueError('Stale move preparation')
             for parameters in analyses:
                 caCode = parameters['currencyAnalysisCode']
+                generationID = parameters.get('generationID')
+                if type(generationID) is not int or generationID <= max(self.__retiredAnalysisGeneration, self.__analysisGenerations.get(caCode, 0)):
+                    raise ValueError('Invalid or stale analysis generation')
                 if caCode in pending or caCode in self.__currencyAnalysis:
                     raise ValueError('Currency analysis already exists')
                 ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
@@ -245,10 +295,11 @@ class Analyzer:
         self.__pendingAnalysisMoves[moveID] = pending
         self.__analysisMoves[moveID] = {'parameters': parametersByCode, 'activated': False,
                                        'removed': None, 'finalized': False,
-                                       'rolledBack': False, 'recovered': {}}
+                                       'rolledBack': False, 'recovered': {}, 'recoveredGenerations': {},
+                                       'sourceGenerations': {code: ca.getGenerationID() for code, ca in self.__currencyAnalysis.items()}}
         return self.__analysisMoveResponse(moveID, 'prepare', True)
 
-    def __far_cancelAnalysisMoves(self, requester, moveID, refreshCodes = None):
+    def __far_cancelAnalysisMoves(self, requester, moveID, refreshCodes = None, generations = None):
         if requester != 'TRADEMANAGER':
             return
         for ca in self.__pendingAnalysisMoves.pop(moveID, {}).values():
@@ -256,10 +307,13 @@ class Analyzer:
         record = self.__analysisMoves.get(moveID)
         if record is not None and not record['activated']:
             record['rolledBack'] = True
-        if record is not None and refreshCodes is not None:
+        if (record is not None or generations is not None) and refreshCodes is not None:
             for caCode in set(refreshCodes):
                 ca = self.__currencyAnalysis.get(caCode)
-                if ca is not None:
+                expected = (generations or {}).get(caCode)
+                if expected is None and record is not None:
+                    expected = record['recoveredGenerations'].get(caCode, record['parameters'].get(caCode, {}).get('generationID', record['sourceGenerations'].get(caCode)))
+                if ca is not None and ca.getGenerationID() == expected:
                     ca.announceStatus()
 
     def __far_commitAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None):
@@ -272,7 +326,7 @@ class Analyzer:
             result = self.__far_finalizeAnalysisMoves(requester, requestID, moveID, removeCodes)
         return self.__analysisMoveResponse(moveID, 'commit', result['result'], result.get('message', ''))
 
-    def __far_activateAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None):
+    def __far_activateAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None, generations = None):
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
         record = self.__analysisMoves.get(moveID)
@@ -283,6 +337,9 @@ class Analyzer:
                 raise ValueError('Activation manifest does not match preparation')
             if record['rolledBack']:
                 raise ValueError('Move was rolled back')
+            expected = {code: parameters['generationID'] for code, parameters in record['parameters'].items()}
+            if generations is not None and generations != expected:
+                raise ValueError('Activation generations do not match preparation')
             if record['activated']:
                 return self.__analysisMoveResponse(moveID, 'activate', True)
             pending = self.__pendingAnalysisMoves[moveID]
@@ -298,14 +355,14 @@ class Analyzer:
             if record is not None and not record['activated']:
                 for caCode, ca in self.__pendingAnalysisMoves.pop(moveID, {}).items():
                     if self.__currencyAnalysis.get(caCode) is ca:
-                        self.__far_removeCurrencyAnalysis(requester, caCode)
+                        self.__removeCurrencyAnalysis(caCode)
                     else:
                         ca.dispose()
                 record['rolledBack'] = True
             return self.__analysisMoveResponse(moveID, 'activate', False, str(error))
         return self.__analysisMoveResponse(moveID, 'activate', True)
 
-    def __far_finalizeAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None):
+    def __far_finalizeAnalysisMoves(self, requester, requestID = None, moveID = None, removeCodes = None, generations = None):
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
         record = self.__analysisMoves.get(moveID)
@@ -316,19 +373,28 @@ class Analyzer:
                     or record['recovered'] or (record['parameters'] and not record['activated'])):
                 raise ValueError('Invalid source removal manifest')
             codes = frozenset(removeCodes)
+            expected = {code: record['sourceGenerations'].get(code) for code in removeCodes}
+            if any(type(generation) is not int or generation < 1 for generation in expected.values()):
+                raise ValueError('Source analysis does not exist')
+            if generations is not None and generations != expected:
+                raise ValueError('Source generations do not match preparation')
             if record['removed'] is not None and record['removed'] != codes:
                 raise ValueError('Source removal manifest changed')
             if record['finalized']:
                 return self.__analysisMoveResponse(moveID, 'finalize', True)
+            for caCode, generationID in expected.items():
+                ca = self.__currencyAnalysis.get(caCode)
+                if ca is None or ca.getGenerationID() != generationID:
+                    raise ValueError('Source analysis generation does not match')
             record['removed'] = codes
             for caCode in removeCodes:
-                self.__far_removeCurrencyAnalysis(requester, caCode)
+                self.__removeCurrencyAnalysis(caCode)
             record['finalized'] = True
         except Exception as error:
             return self.__analysisMoveResponse(moveID, 'finalize', False, str(error))
         return self.__analysisMoveResponse(moveID, 'finalize', True)
 
-    def __far_rollbackAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None):
+    def __far_rollbackAnalysisMoves(self, requester, requestID = None, moveID = None, activateCodes = None, generations = None):
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
         record = self.__analysisMoves.get(moveID)
@@ -336,16 +402,24 @@ class Analyzer:
                 or len(activateCodes) != len(set(activateCodes))
                 or set(activateCodes) != set(record['parameters'])):
             return self.__analysisMoveResponse(moveID, 'rollback', False, 'Rollback manifest does not match preparation')
+        expected = {code: parameters['generationID'] for code, parameters in record['parameters'].items()}
+        if generations is not None and generations != expected:
+            return self.__analysisMoveResponse(moveID, 'rollback', False, 'Rollback generations do not match preparation')
         if not record['rolledBack']:
             for caCode in activateCodes:
                 if record['activated']:
-                    self.__far_removeCurrencyAnalysis(requester, caCode)
+                    ca = self.__currencyAnalysis.get(caCode)
+                    if ca is None or ca.getGenerationID() != expected[caCode]:
+                        return self.__analysisMoveResponse(moveID, 'rollback', False, 'Destination analysis generation does not match')
+            for caCode in activateCodes:
+                if record['activated']:
+                    self.__removeCurrencyAnalysis(caCode)
             for ca in self.__pendingAnalysisMoves.pop(moveID, {}).values():
                 ca.dispose()
             record['rolledBack'] = True
         return self.__analysisMoveResponse(moveID, 'rollback', True)
 
-    def __far_recoverAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None):
+    def __far_recoverAnalysisMoves(self, requester, requestID = None, moveID = None, analyses = None, generations = None):
         if requester != 'TRADEMANAGER':
             return {'result': False, 'message': 'Invalid requester'}
         record = self.__analysisMoves.get(moveID)
@@ -356,50 +430,108 @@ class Analyzer:
             codes = [parameters['currencyAnalysisCode'] for parameters in analyses]
             if len(codes) != len(set(codes)):
                 raise ValueError('Duplicate recovery code')
+            expected = {parameters['currencyAnalysisCode']: parameters.get('generationID') for parameters in analyses}
+            if generations is not None and generations != expected:
+                raise ValueError('Recovery generations do not match manifest')
             allowed = set(record['parameters']) | set(record['removed'] or ()) | set(self.__currencyAnalysis)
             if not set(codes) <= allowed:
                 raise ValueError('Recovery manifest contains an unknown analysis')
             for parameters in analyses:
                 caCode = parameters['currencyAnalysisCode']
+                generationID = parameters.get('generationID')
+                existingGenerationID = parameters.get('existingGenerationID')
+                if type(generationID) is not int or generationID < 1:
+                    raise ValueError('Invalid recovery generation')
+                if existingGenerationID is not None and (type(existingGenerationID) is not int or existingGenerationID < 1):
+                    raise ValueError('Invalid existing recovery generation')
                 if caCode in record['recovered'] and record['recovered'][caCode] != parameters:
                     raise ValueError('Recovery manifest changed')
-                if caCode not in self.__currencyAnalysis:
+                existing = self.__currencyAnalysis.get(caCode)
+                if existing is not None:
+                    actual = existing.getGenerationID()
+                    if actual not in (generationID, existingGenerationID):
+                        raise ValueError('Recovery analysis generation does not match')
+                else:
+                    if generationID <= max(self.__retiredAnalysisGeneration, self.__analysisGenerations.get(caCode, 0)):
+                        raise ValueError('Stale recovery generation')
+                    constructorParameters = {key: value for key, value in parameters.items() if key != 'existingGenerationID'}
                     ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
-                                                           ipcA = self.ipcA, pending = True, **parameters)
+                                                           ipcA = self.ipcA, pending = True, **constructorParameters)
                     if not ca.isPreparationValid():
                         ca.dispose()
                         raise ValueError('Recovery preparation failed')
                     created.append((caCode, ca))
                     self.__activateCurrencyAnalysis(caCode, ca)
                     ca.activate()
+                    actual = generationID
                 record['recovered'][caCode] = deepcopy(parameters)
+                record['recoveredGenerations'][caCode] = actual
         except Exception as error:
             for caCode, ca in created:
                 if self.__currencyAnalysis.get(caCode) is ca:
-                    self.__far_removeCurrencyAnalysis(requester, caCode)
+                    self.__removeCurrencyAnalysis(caCode)
                 else:
                     ca.dispose()
             return self.__analysisMoveResponse(moveID, 'recover', False, str(error))
         return self.__analysisMoveResponse(moveID, 'recover', True)
 
     def __analysisMoveResponse(self, moveID, phase, result, message = ''):
+        record = self.__analysisMoves.get(moveID)
+        generations = {}
+        if record is not None:
+            if phase == 'recover':
+                generations = record['recoveredGenerations'].copy()
+            elif phase == 'finalize':
+                generations = {code: record['sourceGenerations'][code] for code in record['removed'] or ()}
+            else:
+                generations = {code: parameters['generationID'] for code, parameters in record['parameters'].items()}
         self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER',
                          functionID = 'onAnalysisMovesResponse',
                          functionParams = {'moveID': moveID, 'phase': phase,
-                                           'result': result, 'message': message},
+                                           'result': result, 'message': message, 'generations': generations},
                          farrHandler = None)
-        return {'result': result, 'message': message}
+        return {'result': result, 'message': message, 'generations': generations}
 
-    def __far_restartCurrencyAnalysis(self, requester, currencyAnalysisCode, currencyAnalysisConfiguration):
+    def __far_restartCurrencyAnalysis(self, requester, requestID = None, currencyAnalysisCode = None, currencyAnalysisConfiguration = None, generationID = None, expectedGenerationID = None):
         #[1]: Requester Check
-        if requester != 'TRADEMANAGER': return
+        if requester != 'TRADEMANAGER':
+            return self.__analysisResponse(False, generationID, 'Invalid requester')
         
         #[2]: Currency Analysis Check
+        if not isinstance(currencyAnalysisCode, str) or not currencyAnalysisCode:
+            return self.__analysisResponse(False, generationID, 'Invalid currency analysis code', currencyAnalysisCode)
         ca = self.__currencyAnalysis.get(currencyAnalysisCode, None)
-        if ca is None: return
+        if ca is None:
+            return self.__analysisResponse(False, generationID, 'Currency analysis does not exist', currencyAnalysisCode)
+        if type(expectedGenerationID) is not int or ca.getGenerationID() != expectedGenerationID:
+            return self.__analysisResponse(False, generationID, 'Analysis generation does not match', currencyAnalysisCode)
+        if type(generationID) is not int or generationID <= max(self.__retiredAnalysisGeneration, self.__analysisGenerations.get(currencyAnalysisCode, 0)):
+            return self.__analysisResponse(False, generationID, 'Invalid or stale analysis generation', currencyAnalysisCode)
 
         #[3]: Restart
-        ca.restart(currencyAnalysisConfiguration = currencyAnalysisConfiguration)
+        replacement = None
+        try:
+            replacement = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+                                                            ipcA = self.ipcA,
+                                                            currencyAnalysisCode = currencyAnalysisCode,
+                                                            currencySymbol = ca.getCurrencySymbol(),
+                                                            currencyAnalysisConfigurationCode = ca.getConfigurationCode(),
+                                                            currencyAnalysisConfiguration = currencyAnalysisConfiguration,
+                                                            generationID = generationID,
+                                                            pending = True)
+            if not replacement.isPreparationValid():
+                raise ValueError('Currency analysis preparation failed')
+            replacement.activate(refresh = False)
+            ca.dispose()
+        except Exception as error:
+            if replacement is not None:
+                try:
+                    replacement.dispose()
+                except Exception as cleanupError:
+                    return self.__analysisResponse(False, generationID, str(error) + '; cleanup failed: ' + str(cleanupError), currencyAnalysisCode)
+            return self.__analysisResponse(False, generationID, str(error), currencyAnalysisCode)
+        self.__currencyAnalysis[currencyAnalysisCode] = replacement
+        self.__analysisGenerations[currencyAnalysisCode] = generationID
         if self.__currencyAnalysis_currentPrep == currencyAnalysisCode:
             self.__currencyAnalysis_currentPrep = None
             self.__analyzerSummary['currentlyPreparingCurrencyAnalysis'] = None
@@ -407,10 +539,27 @@ class Analyzer:
             self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalyzerSummaryUpdate', functionParams = {'updatedSummary': 'currentlyPreparingCurrencyAnalysis'}, farrHandler = None)
         while currencyAnalysisCode in self.__currencyAnalysis_prepQueue:
             self.__currencyAnalysis_prepQueue.remove(currencyAnalysisCode)
+        return self.__analysisResponse(True, generationID, 'Currency analysis restarted', currencyAnalysisCode)
 
-    def __far_removeCurrencyAnalysis(self, requester, currencyAnalysisCode):
+    def __far_removeCurrencyAnalysis(self, requester, requestID = None, currencyAnalysisCode = None, generationID = None):
         #[1]: Requester Check
-        if requester != 'TRADEMANAGER': return
+        if requester != 'TRADEMANAGER':
+            return self.__analysisResponse(False, generationID, 'Invalid requester')
+
+        if not isinstance(currencyAnalysisCode, str) or not currencyAnalysisCode:
+            return self.__analysisResponse(False, generationID, 'Invalid currency analysis code', currencyAnalysisCode)
+        ca = self.__currencyAnalysis.get(currencyAnalysisCode)
+        if ca is None:
+            return self.__analysisResponse(False, generationID, 'Currency analysis does not exist', currencyAnalysisCode)
+        if type(generationID) is not int or generationID < 1 or ca.getGenerationID() != generationID:
+            return self.__analysisResponse(False, generationID, 'Analysis generation does not match', currencyAnalysisCode)
+        try:
+            self.__removeCurrencyAnalysis(currencyAnalysisCode)
+        except Exception as error:
+            return self.__analysisResponse(False, generationID, str(error), currencyAnalysisCode)
+        return self.__analysisResponse(True, generationID, 'Currency analysis removed', currencyAnalysisCode)
+
+    def __removeCurrencyAnalysis(self, currencyAnalysisCode):
 
         #[2]: Instances
         cas          = self.__currencyAnalysis
@@ -441,6 +590,8 @@ class Analyzer:
         #[5]: Currency Analysis
         ca.dispose()
         del cas[currencyAnalysisCode]
+        self.__retiredAnalysisGeneration = max(self.__retiredAnalysisGeneration, ca.getGenerationID())
+        self.__analysisGenerations.pop(currencyAnalysisCode, None)
         if ca_cp == currencyAnalysisCode:
             self.__currencyAnalysis_currentPrep                          = None
             self.__analyzerSummary['currentlyPreparingCurrencyAnalysis'] = None

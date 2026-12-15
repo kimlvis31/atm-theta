@@ -33,12 +33,30 @@ class Endpoint:
         self.name = name
         self.pending = pending
         self.handlers = {}
+        self.responses = {}
+        self.callbacks = {}
+        self.serial = 0
 
     def addFARHandler(self, name, handler, **options):
         self.handlers[name] = handler
 
     def sendFAR(self, targetProcess, functionID, functionParams, farrHandler):
-        self.pending.append((self.name, targetProcess, functionID, functionParams))
+        requestID = None
+        if farrHandler is not None:
+            self.serial += 1
+            requestID = self.serial
+            self.callbacks[requestID] = farrHandler
+        self.pending.append((self.name, targetProcess, functionID, functionParams, requestID))
+        return requestID
+
+    def cancelFAR(self, requestID):
+        return self.callbacks.pop(requestID, None) is not None
+
+    def sendFARR(self, targetProcess, functionResult, requestID, complete = True):
+        if requestID in self.responses:
+            raise AssertionError('Duplicate final response')
+        self.responses[requestID] = functionResult
+        return True
 
     def getPRD(self, processName, prdAddress):
         return {'info_server': {'status': 'TRADING'}}
@@ -108,16 +126,21 @@ class AnalyzerBaselineTests(unittest.TestCase):
 
     def drain(self):
         while self.pending:
-            sender, target, name, params = self.pending.popleft()
+            sender, target, name, params, rid = self.pending.popleft()
             if target in self.endpoints:
-                self.endpoints[target].handlers[name](requester = sender, **params)
+                handler = self.endpoints[target].handlers[name]
+                if rid is None:
+                    handler(requester = sender, **params)
+                else:
+                    reply = handler(sender, rid, **params)
+                    self.endpoints[sender].callbacks.pop(rid)(target, rid, reply)
             if target != 'GUI':
                 self.events.append(name)
 
     def command(self, name, *args):
-        result = self.tm.handlers[name + 'CurrencyAnalysis']('MAIN', None, *args)
+        self.tm.handlers[name + 'CurrencyAnalysis']('MAIN', 1, *args)
         self.drain()
-        return result['result']
+        return self.tm.responses.pop(1)['result']
 
     def add(self, code = CODE):
         return self.command('add', SYMBOL, code, 'CFG')
@@ -136,6 +159,7 @@ class AnalyzerBaselineTests(unittest.TestCase):
                     self.ca.getStatus('unknown')])
         notify = self.tm.handlers['onAnalysisGeneration']
         status = self.tm.handlers['onCurrencyAnalysisStatusUpdate']
+        generation = self.ca._CurrencyAnalyses__currencyAnalyses[CODE].generationID
         received = []
         def receiver(**params):
             received.append(params['linearizedAnalysis'])
@@ -145,11 +169,11 @@ class AnalyzerBaselineTests(unittest.TestCase):
                    [self.command('remove', CODE), self.ca.isAttached(CODE, 'A')])
         times = [START, START, START - 60, START + 60]
         for ts in times:
-            notify('ANALYZER0', CODE, {'OPENTIME': ts})
+            notify('ANALYZER0', CODE, {'OPENTIME': ts}, generationID = generation)
         expected = [{'OPENTIME': START}, {'OPENTIME': START + 60}]
         self.check('delivery', times, [expected, expected],
                    [list(received), list(self.ca.getLinearizedAnalysis(CODE))])
-        status('ANALYZER0', CODE, manager.caWorker.STATUS_ANALYZING)
+        status('ANALYZER0', CODE, manager.caWorker.STATUS_ANALYZING, generationID = generation)
         self.check('status', [CODE, manager.caWorker.STATUS_ANALYZING], 'ANALYZING',
                    self.ca.getStatus(CODE)[0]['status'])
         self.events.clear()
@@ -189,6 +213,7 @@ class AnalyzerBaselineTests(unittest.TestCase):
             self.measure(key, samples[key], batch)
 
         self.assertTrue(self.add())
+        generation = self.ca._CurrencyAnalyses__currencyAnalyses[CODE].generationID
         self.ca.attachAccount(CODE, 'A', receiver)
         batch = 1000
         for name in ('status_update', 'account_attach_detach', 'result_to_account', 'get_status'):
@@ -199,10 +224,10 @@ class AnalyzerBaselineTests(unittest.TestCase):
                 start = CLOCK()
                 if name == 'result_to_account':
                     for row in rows:
-                        notify('ANALYZER0', CODE, row)
+                        notify('ANALYZER0', CODE, row, generationID = generation)
                 elif name == 'status_update':
                     for i in range(batch):
-                        status('ANALYZER0', CODE, manager.caWorker.STATUS_ANALYZING)
+                        status('ANALYZER0', CODE, manager.caWorker.STATUS_ANALYZING, generationID = generation)
                 elif name == 'account_attach_detach':
                     for i in range(batch):
                         self.ca.attachAccount(CODE, 'B', receiver)
@@ -285,9 +310,7 @@ class AnalyzerBaselineTests(unittest.TestCase):
         record('diagnostic', case = 'remove_configuration_during_move',
                input = ['A', 'B', 'C', 'rebalance', 'add LATE', 'defer', 'remove LATE', 'replay'],
                expected = expected, actual = actual, match = expected == actual)
-        if error:
-            self.assertIn('NoneType', error)
-            self.assertIn('items', error)
+        self.assertEqual(expected, actual)
 
     def testQueueLifecycle(self):
         # The existing isolated fixture launches an actual Analyzer. Observe both
@@ -296,6 +319,19 @@ class AnalyzerBaselineTests(unittest.TestCase):
         self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         ca = fixture.analyses
+        def request(operation, *args):
+            # Match the original manager entry point and await its terminal response.
+            fixture.requestID += 1
+            handler = getattr(ca, '_CurrencyAnalyses__far_' + operation + 'CurrencyAnalysis')
+            handler('MAIN', fixture.requestID, *args)
+            deadline = time.monotonic() + 5
+            while CODE in ca._CurrencyAnalyses__commands:
+                fixture.pump()
+                if time.monotonic() >= deadline:
+                    self.fail(operation + ' did not complete')
+                if CODE in ca._CurrencyAnalyses__commands:
+                    time.sleep(0.0005)
+
         def waitFor(function, count):
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
@@ -308,13 +344,20 @@ class AnalyzerBaselineTests(unittest.TestCase):
         samples = []
         for iteration in range(REPEATS + 1):
             start = CLOCK()
-            added = ca._CurrencyAnalyses__far_addCurrencyAnalysis('MAIN', None, SYMBOL, CODE, 'CFG')
+            request('add', SYMBOL, CODE, 'CFG')
             waitFor('registerStreamSubscription', 1)
-            restarted = ca._CurrencyAnalyses__far_restartCurrencyAnalysis('MAIN', None, CODE)
-            removed = ca._CurrencyAnalyses__far_removeCurrencyAnalysis('MAIN', None, CODE)
+            request('restart', CODE)
+            request('remove', CODE)
             waitFor('unregisterStreamSubscription', 1)
             elapsed = CLOCK() - start
-            observed = [added['result'], restarted['result'], removed['result'], ca.exists(CODE),
+            # Keep the caller's read outside the timed manager → Analyzer path.
+            replies = []
+            for rid in range(fixture.requestID - 2, fixture.requestID + 1):
+                sender, kind, body = fixture.queues['MAIN'].get(timeout = 2)
+                self.assertEqual((sender, kind, body[1], body[2]),
+                                 ('TRADEMANAGER', integration.ipc._MESSAGETYPE_FARR, rid, True))
+                replies.append(body[0]['result'])
+            observed = [*replies, ca.exists(CODE),
                         fixture.subscriptionCount('ANALYZER0', 'registerStreamSubscription'),
                         fixture.subscriptionCount('ANALYZER0', 'unregisterStreamSubscription')]
             if iteration == 0:

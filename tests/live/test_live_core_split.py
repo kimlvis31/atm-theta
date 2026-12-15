@@ -147,7 +147,7 @@ class LiveCoreSplitTests(unittest.TestCase):
              mock.patch.object(module, 'neural_networks', networkModule), \
              mock.patch.object(module, 'loadModelData', return_value = saved) as loader:
             analysis = module.CurrencyAnalysis(assistant, 'analysis', 'BTCUSDT', 'configuration', config,
-                                               path_project = str(projectPath))
+                                               path_project = str(projectPath), generationID = 1)
         loader.assert_called_once_with(str(projectPath), 'saved')
         model.importConnectionsData.assert_called_once_with(connections = saved['connections'])
         model.setEvaluationMode.assert_called_once_with()
@@ -159,7 +159,7 @@ class LiveCoreSplitTests(unittest.TestCase):
              mock.patch.object(module, 'neural_networks', networkModule), \
              mock.patch.object(module, 'loadModelData', return_value = None), mock.patch('builtins.print'):
             analysis = module.CurrencyAnalysis(assistant, 'missing', 'BTCUSDT', 'configuration', config,
-                                               path_project = str(projectPath))
+                                               path_project = str(projectPath), generationID = 2)
         self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
 
 

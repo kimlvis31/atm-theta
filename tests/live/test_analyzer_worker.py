@@ -44,11 +44,22 @@ class FakeIPC:
 class FakeAnalysis:
     def __init__(self, **parameters):
         self.symbol = parameters['currencySymbol']
+        self.generationID = parameters['generationID']
+        self.configurationCode = parameters['currencyAnalysisConfigurationCode']
         self.disposed = False
         self.active = False
 
     def getCurrencySymbol(self):
         return self.symbol
+
+    def getGenerationID(self):
+        return self.generationID
+
+    def isDisposed(self):
+        return self.disposed
+
+    def getConfigurationCode(self):
+        return self.configurationCode
 
     def isPreparationValid(self):
         return True
@@ -56,7 +67,7 @@ class FakeAnalysis:
     def dispose(self):
         self.disposed = True
 
-    def activate(self):
+    def activate(self, **kwargs):
         self.active = True
 
 
@@ -66,7 +77,7 @@ class AnalyzerWorkerTests(unittest.TestCase):
         self.worker = analyzer.Analyzer('', self.ipc, 0)
         self.parameters = {'currencyAnalysisCode': 'CA1', 'currencySymbol': 'BTCUSDT',
                            'currencyAnalysisConfigurationCode': 'CONFIG',
-                           'currencyAnalysisConfiguration': {}}
+                           'currencyAnalysisConfiguration': {}, 'generationID': 1}
 
     @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
     def testPrepareCommitAndDuplicateCommit(self):
@@ -111,19 +122,20 @@ class AnalyzerWorkerTests(unittest.TestCase):
         self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 14, [])
         self.assertTrue(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 2, 14, ['CA1'])['result'])
         self.assertNotIn('CA1', self.worker._Analyzer__currencyAnalysis)
-        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 3, 14, [self.parameters])['result'])
+        recovery = dict(self.parameters, generationID = 2, existingGenerationID = 1)
+        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 3, 14, [recovery])['result'])
         recovered = self.worker._Analyzer__currencyAnalysis['CA1']
         self.assertTrue(recovered.active)
         self.assertFalse(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 4, 14, ['CA1'])['result'])
         self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], recovered)
-        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 5, 14, [self.parameters])['result'])
+        self.assertTrue(self.worker._Analyzer__far_recoverAnalysisMoves('TRADEMANAGER', 5, 14, [recovery])['result'])
 
     @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
     def testDuplicateFinalizeAndStaleMoveDoNotRemoveReaddedAnalysis(self):
         self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
         self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 15, [])
         self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 2, 15, ['CA1'])
-        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **dict(self.parameters, generationID = 2))
         replacement = self.worker._Analyzer__currencyAnalysis['CA1']
         self.assertTrue(self.worker._Analyzer__far_finalizeAnalysisMoves('TRADEMANAGER', 3, 15, ['CA1'])['result'])
         self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], replacement)
@@ -143,15 +155,15 @@ class AnalyzerWorkerTests(unittest.TestCase):
         ca = self.worker._Analyzer__currencyAnalysis['CA1']
         self.worker._Analyzer__currencyAnalysis_currentPrep = 'CA1'
         self.worker._Analyzer__currencyAnalysis_prepQueue.extend(['CA1', 'CA1'])
-        self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 'CA1')
+        self.assertTrue(self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 22, currencyAnalysisCode = 'CA1', generationID = 1)['result'])
         self.assertTrue(ca.disposed)
         self.assertEqual(self.worker._Analyzer__currencyAnalysis_prepQueue, deque())
         self.worker._Analyzer__far_onCurrenciesUpdate('DATAMANAGER', [{'symbol': 'BTCUSDT'}])
         self.assertEqual([call['functionID'] for call in self.ipc.calls].count('unregisterStreamSubscription'), 1)
-        self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 'CA1')
+        self.assertFalse(self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 23, currencyAnalysisCode = 'CA1', generationID = 1)['result'])
 
     def testDisposedFetchCallbackDoesNotReadPayload(self):
-        ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG', {}, '')
+        ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG', {}, '', generationID = 1)
         ca._CurrencyAnalysis__fetchRequests = {1: {}}
         ca._CurrencyAnalysis__analysisQueue = deque([1])
         ca._CurrencyAnalysis__subscribers = {('receiver', 1): None}
@@ -165,6 +177,52 @@ class AnalyzerWorkerTests(unittest.TestCase):
         ipc.prd = {'BTCUSDT': {}}
         analyzer.Analyzer('', ipc, 0)
         self.assertEqual(ipc.prd, {'BTCUSDT': {}})
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testLifecycleAcknowledgmentsRejectStaleGenerations(self):
+        created = self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', 81, **self.parameters)
+        self.assertEqual(created, {'result': True, 'generationID': 1, 'message': 'Currency analysis created', 'exists': True, 'currentGenerationID': 1, 'disposed': False})
+        original = self.worker._Analyzer__currencyAnalysis['CA1']
+        stale = self.worker._Analyzer__far_restartCurrencyAnalysis('TRADEMANAGER', 82, currencyAnalysisCode = 'CA1', currencyAnalysisConfiguration = {}, generationID = 2, expectedGenerationID = 9)
+        self.assertFalse(stale['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], original)
+        restarted = self.worker._Analyzer__far_restartCurrencyAnalysis('TRADEMANAGER', 83, currencyAnalysisCode = 'CA1', currencyAnalysisConfiguration = {}, generationID = 2, expectedGenerationID = 1)
+        self.assertTrue(restarted['result'])
+        replacement = self.worker._Analyzer__currencyAnalysis['CA1']
+        self.assertEqual(replacement.getGenerationID(), 2)
+        self.assertTrue(original.disposed)
+        self.assertFalse(self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 84, currencyAnalysisCode = 'CA1', generationID = 1)['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], replacement)
+        self.assertTrue(self.worker._Analyzer__far_removeCurrencyAnalysis('TRADEMANAGER', 85, currencyAnalysisCode = 'CA1', generationID = 2)['result'])
+        self.assertFalse(self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', 86, **self.parameters)['result'])
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testInvalidRestartPreservesWorkingInstance(self):
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        original = self.worker._Analyzer__currencyAnalysis['CA1']
+        self.worker._Analyzer__currencyAnalysis_currentPrep = 'CA1'
+        self.worker._Analyzer__currencyAnalysis_prepQueue.append('CA1')
+        with patch.object(FakeAnalysis, 'isPreparationValid', return_value = False):
+            result = self.worker._Analyzer__far_restartCurrencyAnalysis('TRADEMANAGER', 91, currencyAnalysisCode = 'CA1', currencyAnalysisConfiguration = {}, generationID = 2, expectedGenerationID = 1)
+        self.assertFalse(result['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], original)
+        self.assertFalse(original.disposed)
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis_currentPrep, 'CA1')
+        self.assertEqual(self.worker._Analyzer__currencyAnalysis_prepQueue, deque(['CA1']))
+
+    @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
+    def testGenerationQueryReportsExistingAndAbsentExecution(self):
+        self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', **self.parameters)
+        result = self.worker._Analyzer__far_getCurrencyAnalysisGeneration('TRADEMANAGER', 101, 'CA1')
+        self.assertTrue(result['result'])
+        self.assertTrue(result['exists'])
+        self.assertEqual(result['currencyAnalysisCode'], 'CA1')
+        self.assertEqual(result['generationID'], 1)
+        missing = self.worker._Analyzer__far_getCurrencyAnalysisGeneration('TRADEMANAGER', 102, 'MISSING')
+        self.assertTrue(missing['result'])
+        self.assertFalse(missing['exists'])
+        self.assertIsNone(missing['generationID'])
+        self.assertFalse(self.worker._Analyzer__far_getCurrencyAnalysisGeneration('GUI', 103, 'CA1')['result'])
 
 
 class MarketSnapshotIPC(FakeIPC):
@@ -183,8 +241,8 @@ class CurrencyAnalysisSnapshotTests(unittest.TestCase):
     def setUp(self):
         self.ipc = MarketSnapshotIPC()
         self.worker = analyzer.Analyzer('', self.ipc, 0)
-        for code in ('CA1', 'CA2'):
-            self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', code, 'BTCUSDT', 'CONFIG', {})
+        for generationID, code in enumerate(('CA1', 'CA2'), 1):
+            self.worker._Analyzer__far_addCurrencyAnalysis('TRADEMANAGER', currencyAnalysisCode = code, currencySymbol = 'BTCUSDT', currencyAnalysisConfigurationCode = 'CONFIG', currencyAnalysisConfiguration = {}, generationID = generationID)
         self.first = self.worker._Analyzer__currencyAnalysis['CA1']
         self.second = self.worker._Analyzer__currencyAnalysis['CA2']
         self.metadata = self.ipc.currencies['BTCUSDT']
@@ -197,6 +255,19 @@ class CurrencyAnalysisSnapshotTests(unittest.TestCase):
         if nested:
             row[2] = {'values': [7]}
         return tuple(row) if asTuple else row
+
+    def testInvalidRestartRetainsMarketAndFetchBuffers(self):
+        row = self.makeRow('kline')
+        self.first._CurrencyAnalysis__data_raw['kline'][60000] = row
+        self.first._CurrencyAnalysis__fetchRequests[71] = {'target': 'kline', 'complete': False}
+        self.first._CurrencyAnalysis__analysisQueue.append(60000)
+        result = self.worker._Analyzer__far_restartCurrencyAnalysis('TRADEMANAGER', 104, currencyAnalysisCode = 'CA1', currencyAnalysisConfiguration = None, generationID = 3, expectedGenerationID = 1)
+        self.assertFalse(result['result'])
+        self.assertIs(self.worker._Analyzer__currencyAnalysis['CA1'], self.first)
+        self.assertIs(self.first._CurrencyAnalysis__data_raw['kline'][60000], row)
+        self.assertIn(71, self.first._CurrencyAnalysis__fetchRequests)
+        self.assertEqual(self.first._CurrencyAnalysis__analysisQueue, deque([60000]))
+        self.assertFalse(self.first._CurrencyAnalysis__disposed)
 
     def testSameSymbolSubscriptionAndMetadataSnapshots(self):
         for functionID in ('registerStreamSubscription', 'registerCurrecnyInfoSubscription'):
@@ -218,7 +289,7 @@ class CurrencyAnalysisSnapshotTests(unittest.TestCase):
         self.assertEqual(secondInfo['nested']['labels'], ['original'])
 
     def testPendingActivationRefreshesMetadataWithOwnedSnapshot(self):
-        pending = currency_analysis.CurrencyAnalysis(self.ipc, 'CA3', 'BTCUSDT', 'CONFIG', {}, '', pending = True)
+        pending = currency_analysis.CurrencyAnalysis(self.ipc, 'CA3', 'BTCUSDT', 'CONFIG', {}, '', pending = True, generationID = 3)
         self.metadata['precisions']['price'] = 11
         self.metadata['nested']['labels'].append('latest')
         pending.activate()
@@ -358,7 +429,7 @@ class CurrencyAnalysisSnapshotTests(unittest.TestCase):
         self.worker._Analyzer__far_cancelAnalysisMoves('TRADEMANAGER', 20, ['CA1', 'CA1', 'MISSING'])
         self.assertEqual(len(self.ipc.calls), 1)
         self.assertEqual(self.ipc.calls[0]['functionID'], 'onCurrencyAnalysisStatusUpdate')
-        self.assertEqual(self.ipc.calls[0]['functionParams'], {'currencyAnalysisCode': 'CA1', 'newStatus': currency_analysis.STATUS_QUEUED})
+        self.assertEqual(self.ipc.calls[0]['functionParams'], {'currencyAnalysisCode': 'CA1', 'generationID': 1, 'newStatus': currency_analysis.STATUS_QUEUED})
         self.assertFalse(self.first._CurrencyAnalysis__needQueueAppend)
         self.assertEqual(self.worker._Analyzer__currencyAnalysis_prepQueue, deque(['CA2']))
         self.assertEqual(self.worker._Analyzer__currencyAnalysis_currentPrep, 'CA2')

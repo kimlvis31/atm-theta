@@ -1,7 +1,4 @@
-"""Opt-in delivery diagnostics against original handlers; no processes or real I/O.
-
-DELIVERY records compare desired behavior with observations. A unittest pass means
-the controls held and evidence was collected; inspect match for product mismatches.
+"""Delivery regression tests with local IPC and explicit worker acknowledgments.
 Only IPC and filesystem boundaries are replaced, never manager/analyzer logic.
 """
 import json
@@ -18,12 +15,30 @@ class RecordingIPC:
     def __init__(self):
         self.handlers = {}
         self.messages = []
+        self.pending = []
+        self.replies = {}
+        self.serial = 0
 
     def addFARHandler(self, functionID, handler, **kwargs):
         self.handlers[functionID] = handler
 
     def sendFAR(self, **kwargs):
-        self.messages.append({'kind': 'FAR', **deepcopy(kwargs)})
+        handler = kwargs.pop('farrHandler', None)
+        self.messages.append({'kind': 'FAR', **deepcopy(kwargs), 'farrHandler': 'ACK' if handler else None})
+        if handler is not None:
+            self.serial += 1
+            self.pending.append((handler, self.serial, kwargs))
+            return self.serial
+
+    def sendFARR(self, targetProcess, functionResult, requestID, complete = True):
+        if requestID in self.replies or not complete:
+            raise AssertionError('Duplicate or non-terminal response')
+        self.replies[requestID] = functionResult
+        return True
+
+    def cancelFAR(self, requestID):
+        self.pending[:] = [row for row in self.pending if row[1] != requestID]
+        return True
 
     def sendPRDEDIT(self, **kwargs):
         self.messages.append({'kind': 'PRDEDIT', **deepcopy(kwargs)})
@@ -43,11 +58,13 @@ class AnalyzerDeliveryTests(unittest.TestCase):
 
     def setUp(self):
         # Keep the real persistence callers, replacing their filesystem boundary.
-        for boundary in (patch('builtins.open', mock_open(read_data = '{}')),
+        for boundary in (patch('live.core.market_analysis.currency_analyses.open', mock_open(read_data = '{}'), create = True),
                          patch.object(Path, 'mkdir')):
             boundary.start()
             self.addCleanup(boundary.stop)
         self.ipc = RecordingIPC()
+        self.workerIPC = RecordingIPC()
+        self.worker = Analyzer('', self.workerIPC, 0)
         self.configs = Mock()
         self.configs.getConfiguration.return_value = deepcopy(self.config)
         self.currencies = {self.symbol: {'info_server': {'status': 'TRADING'}}}
@@ -63,10 +80,28 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         self.ipc.messages.clear()
 
     def call(self, functionID, *args):
-        return self.ipc.handlers[functionID](*args)
+        if functionID in ('onAnalysisGeneration', 'onCurrencyAnalysisStatusUpdate'):
+            return self.ipc.handlers[functionID](*args, generationID = self.generation)
+        requester, _, *params = args
+        self.ipc.handlers[functionID](requester, 42, *params)
+        if self.ipc.pending:
+            self.assertNotIn(42, self.ipc.replies)
+            self.deliver()
+        return self.ipc.replies.pop(42)
+
+    def deliver(self):
+        handler, rid, command = self.ipc.pending.pop(0)
+        response = self.workerIPC.handlers[command['functionID']](
+            'TRADEMANAGER', rid, **command['functionParams'])
+        handler(command['targetProcess'], rid, response)
+        return response
+
+    @property
+    def generation(self):
+        return self.manager._CurrencyAnalyses__currencyAnalyses[self.code].generationID
 
     def analysis(self):
-        return self.manager._CurrencyAnalyses__currencyAnalyses[self.code]
+        return self.manager._CurrencyAnalyses__currencyAnalyses[self.code].descriptor()
 
     def attach(self, name, fails = False):
         def receive(**kwargs):
@@ -93,10 +128,11 @@ class AnalyzerDeliveryTests(unittest.TestCase):
             'ipc': self.ipc.messages}, ensure_ascii = True, allow_nan = False))
 
     def emit(self, case, inputs, expected, actual):
-        # A false match is deliberately retained as a diagnostic finding.
         print('DELIVERY ' + json.dumps({'case': case, 'input': inputs,
             'expected': expected, 'actual': actual, 'match': expected == actual},
             ensure_ascii = True, allow_nan = False), flush = True)
+
+        self.assertEqual(expected, actual, case)
 
     def callback(self, account, payload):
         return {'account': account, 'currencyAnalysisCode': self.code,
@@ -107,17 +143,20 @@ class AnalyzerDeliveryTests(unittest.TestCase):
                 'currencyAnalysisCode': self.code,
                 'message': f"Currency Analysis '{self.code}' Successfully Restarted!"}
 
-    def restartMessages(self):
-        return json.loads(json.dumps([
-            {'kind': 'FAR', 'targetProcess': 'ANALYZER0', 'functionID': 'restartCurrencyAnalysis',
-             'functionParams': {'currencyAnalysisCode': self.code,
-                                'currencyAnalysisConfiguration': self.config}, 'farrHandler': None},
-            {'kind': 'PRDEDIT', 'targetProcess': 'GUI',
-             'prdAddress': ('CURRENCYANALYSIS', self.code, 'currencyAnalysisConfiguration'),
-             'prdContent': self.config},
-            {'kind': 'FAR', 'targetProcess': 'GUI', 'functionID': 'onCurrencyAnalysisUpdate',
-             'functionParams': {'updateType': 'UPDATE_CURRENCYANALYSISCONFIGURATION',
-                                'currencyAnalysisCode': self.code}, 'farrHandler': None}]))
+    def restart(self, case):
+        old = self.generation
+        result = self.call('restartCurrencyAnalysis', 'MAIN', None, self.code)
+        self.assertGreater(self.generation, old)
+        self.assertEqual(self.restartResult(), result)
+        commands = [m for m in self.ipc.messages if m.get('functionID') == 'restartCurrencyAnalysis']
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0]['functionParams']['generationID'], self.generation)
+        self.assertEqual(commands[0]['farrHandler'], 'ACK')
+        self.assertTrue(any(m.get('prdAddress') == ('CURRENCYANALYSIS', self.code, 'currencyAnalysisConfiguration')
+                            and m['prdContent'] == self.config for m in self.ipc.messages))
+        self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), [])
+        self.emit(case, {'requester': 'MAIN', 'code': self.code}, self.restartResult(), result)
+        return old
 
     def test_normal_and_wrong_owner_controls(self):
         self.attach('healthy')
@@ -152,16 +191,12 @@ class AnalyzerDeliveryTests(unittest.TestCase):
 
     def test_late_delivery_after_restart(self):
         self.attach('healthy')
-        expected = self.snapshot(self.restartResult())
-        expected.update(callbacks = [self.callback('healthy', None)], ipc = self.restartMessages())
-        actual = self.observe('restartCurrencyAnalysis', 'MAIN', None, self.code)
-        self.emit('restart_dispatch_control', {'requester': 'MAIN', 'code': self.code}, expected, actual)
-        self.assertEqual(expected, actual)
-        self.callbacks.clear()
-        self.ipc.messages.clear()
-        self.lateMessages('after_restart')
+        old = self.restart('restart_dispatch_control')
+        self.assertEqual(self.callbacks, [self.callback('healthy', None)])
+        self.lateMessages('after_restart', old)
 
     def test_late_delivery_after_delete_and_code_reuse(self):
+        old = self.generation
         removed = self.call('removeCurrencyAnalysis', 'MAIN', None, self.code)
         self.assertTrue(removed['result'], removed)
         removalIPC = deepcopy(self.ipc.messages)
@@ -173,9 +208,10 @@ class AnalyzerDeliveryTests(unittest.TestCase):
                           'addReturn': added, 'addIPC': deepcopy(self.ipc.messages)}
         self.attach('healthy')
         self.ipc.messages.clear()
-        self.lateMessages('after_delete_reuse')
+        self.lateMessages('after_delete_reuse', old)
 
-    def lateMessages(self, lifecycle):
+    def lateMessages(self, lifecycle, old):
+        self.assertNotEqual(old, self.generation)
         inputs = {'lifecycle': lifecycle, 'requester': 'ANALYZER0', 'code': self.code,
                   'queuedBeforeLifecycle': True}
         for functionID, value in (('onAnalysisGeneration', self.payload),
@@ -183,7 +219,8 @@ class AnalyzerDeliveryTests(unittest.TestCase):
             self.ipc.messages.clear()
             self.callbacks.clear()
             expected = self.snapshot()
-            actual = self.observe(functionID, 'ANALYZER0', self.code, deepcopy(value))
+            self.ipc.handlers[functionID]('ANALYZER0', self.code, deepcopy(value), generationID = old)
+            actual = self.snapshot()
             if hasattr(self, 'lifecycle'):
                 expected['lifecycle'] = deepcopy(self.lifecycle)
                 actual['lifecycle'] = deepcopy(self.lifecycle)
@@ -191,21 +228,18 @@ class AnalyzerDeliveryTests(unittest.TestCase):
                       {**inputs, 'functionID': functionID, 'payload': value}, expected, actual)
 
     def test_restart_when_worker_has_no_analysis(self):
-        receiverIPC = RecordingIPC()
-        receiver = Analyzer(str(Path(__file__).resolve().parents[2]), receiverIPC, 0)
-        self.assertEqual(receiver._Analyzer__currencyAnalysis, {})
-        actual = self.observe('restartCurrencyAnalysis', 'MAIN', None, self.code)
-        command = next(message for message in self.ipc.messages
-                       if message.get('functionID') == 'restartCurrencyAnalysis')
-        receiverReturn = receiverIPC.handlers[command['functionID']](
-            'TRADEMANAGER', **command['functionParams'])
-        actual.update(receiverReturn = receiverReturn, receiverIPC = receiverIPC.messages,
-                      receiverHasAnalysis = self.code in receiver._Analyzer__currencyAnalysis)
-        expected = deepcopy(actual)
-        # Compare the success claim, without inventing a receiver error contract.
-        expected['return']['result'] = False
-        self.emit('restart_missing_worker_analysis', {'requester': 'MAIN', 'code': self.code,
-            'receiverInitialCodes': [], 'command': command}, expected, actual)
+        self.workerIPC = RecordingIPC()
+        self.worker = Analyzer('', self.workerIPC, 0)
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 42, self.code)
+        self.assertNotIn(42, self.ipc.replies)
+        response = self.deliver()
+        reply = self.ipc.replies.pop(42)
+        self.assertEqual(reply['responseOn'], 'RESTARTCURRENCYANALYSIS')
+        self.assertIsNone(self.analysis()['allocatedAnalyzer'])
+        self.assertEqual(self.analysis()['status'], 'ERROR')
+        self.assertFalse(self.manager._CurrencyAnalyses__uncertainAnalyses)
+        self.emit('restart_missing_worker_analysis', {'code': self.code, 'receiverInitialCodes': []},
+                  [False, False], [response['result'], reply['result']])
 
     def test_account_failure_during_result(self):
         self.attach('failing', fails = True)
@@ -224,14 +258,22 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         self.call('onAnalysisGeneration', 'ANALYZER0', self.code, deepcopy(self.payload))
         self.attach('failing', fails = True)
         self.attach('healthy')
-        expected = self.snapshot(self.restartResult())
-        expected.update(lastReceived = None, data = {}, timestamps = [],
-            callbacks = [self.callback('failing', None), self.callback('healthy', None)],
-            ipc = self.restartMessages())
-        actual = self.observe('restartCurrencyAnalysis', 'MAIN', None, self.code)
-        self.emit('account_failure_restart', {'requester': 'MAIN', 'code': self.code,
-            'seedResult': self.payload, 'accountOrder': ['failing', 'healthy'],
-            'failingRaises': 'RuntimeError'}, expected, actual)
+        self.restart('account_failure_restart')
+        self.assertEqual(self.callbacks, [self.callback('failing', None), self.callback('healthy', None)])
+        self.callbacks.clear()
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        self.assertEqual(self.callbacks, [self.callback('healthy', self.payload)])
+        self.assertTrue(self.manager.isAttached(self.code, 'failing'))
+        self.attach('failing')
+        self.callbacks.clear()
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, {'OPENTIME': self.payload['OPENTIME'] + 60})
+        self.assertEqual([item['account'] for item in self.callbacks], ['healthy'])
+        self.ipc.messages.clear()
+        self.callbacks.clear()
+        self.restart('account_delivery_resumes_after_successful_reset')
+        self.callbacks.clear()
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        self.assertEqual([item['account'] for item in self.callbacks], ['failing', 'healthy'])
 
     def missingConfiguration(self, tradingStatus):
         removed = self.call('removeCurrencyAnalysis', 'MAIN', None, self.code)
@@ -249,6 +291,8 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         result, error = None, None
         try:
             result = callback(*args)
+            if self.ipc.pending:
+                self.deliver()
         except Exception as exception:
             error = {'type': type(exception).__name__, 'message': str(exception)}
         actual = self.snapshot(result, error)
@@ -284,7 +328,10 @@ class AnalyzerDeliveryTests(unittest.TestCase):
             'prdAddress': ['CURRENCYANALYSIS', self.code, 'currencyAnalysisConfiguration'],
             'prdContent': self.config}
         expected['lateConfiguration']['configurationPRD'] = [announcement]
-        expected['lateConfiguration']['ipc'] = [announcement]
+        expected['lateConfiguration']['ipc'] = [announcement, {
+            'kind': 'FAR', 'targetProcess': 'GUI', 'functionID': 'onCurrencyAnalysisUpdate',
+            'functionParams': {'updateType': 'UPDATE_CURRENCYANALYSISCONFIGURATION',
+                               'currencyAnalysisCode': self.code}, 'farrHandler': None}]
         self.emit('late_configuration_waiting_trading', {
             'initialCurrencyStatus': 'BREAK', 'initialConfiguration': None,
             'initialAnalysisStatus': 'WAITINGTRADING',
@@ -300,3 +347,118 @@ class AnalyzerDeliveryTests(unittest.TestCase):
             'initialCurrencyStatus': 'TRADING', 'initialAnalysisStatus': 'CONFIGNOTFOUND',
             'event': {'onNewCurrencyAnalysisConfiguration': 'CONFIG'},
             'configurationAtDelivery': None}, expected, actual)
+
+    def test_real_account_reset_and_independent_delivery(self):
+        from collections import deque
+        from live.core.trading.accounts.account import Account
+        accounts = []
+        for index, previous in enumerate((None, deque([self.payload]))):
+            account = Account.__new__(Account)
+            position = {'currencyAnalysisCode': self.code, 'tradeStatus': True, '_linearizedAnalyses': previous}
+            account._Account__positions = {self.symbol: position}
+            account._Account__currencyAnalyses = self.manager
+            self.manager.attachAccount(self.code, str(index), account.onAnalysisGeneration)
+            accounts.append(position)
+        self.restart('account_reset_real_callback')
+        first, second = (position['_linearizedAnalyses'] for position in accounts)
+        self.assertIsNot(first, second)
+        self.assertEqual((first, second), (deque(), deque()))
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        self.assertEqual((list(first), list(second)), ([self.payload], [self.payload]))
+
+    def test_wrong_duplicate_and_overlapping_ack(self):
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 20, self.code)
+        handler, rid, command = self.ipc.pending[0]
+        ack = {'result': True, 'generationID': command['functionParams']['generationID']}
+        handler('ANALYZER1', rid, ack)
+        handler('ANALYZER0', rid + 1, ack)
+        self.assertNotIn(20, self.ipc.replies)
+        self.ipc.handlers['removeCurrencyAnalysis']('MAIN', 21, self.code)
+        self.assertFalse(self.ipc.replies[21]['result'])
+        self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), [self.payload])
+        done = []
+        self.manager.rebalanceAnalyzers(done.append)
+        self.assertFalse(done[0]['result'])
+        self.deliver()
+        handler('ANALYZER0', rid, ack)
+        self.assertTrue(self.ipc.replies[20]['result'])
+        self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), [])
+
+    def test_lost_restart_ack_reconciles_on_next_request(self):
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 50, self.code)
+        handler, rid, command = self.ipc.pending.pop()
+        ack = self.workerIPC.handlers[command['functionID']]('TRADEMANAGER', rid, **command['functionParams'])
+        self.assertTrue(ack['result'])
+        self.manager.processAnalyzerMoves()
+        self.manager._CurrencyAnalyses__commands[self.code]['deadline'] = 0
+        self.manager.processAnalyzerMoves()
+        self.assertFalse(self.ipc.replies[50]['result'])
+        handler('ANALYZER0', rid, ack)
+        self.assertFalse(self.ipc.replies[50]['result'])
+        self.assertFalse(self.ipc.pending)
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 51, self.code)
+        self.assertEqual(self.ipc.pending[0][2]['functionID'], 'getCurrencyAnalysisGeneration')
+        self.deliver()
+        self.assertNotIn(51, self.ipc.replies)
+        self.assertEqual(self.ipc.pending[0][2]['functionID'], 'restartCurrencyAnalysis')
+        self.deliver()
+        self.assertTrue(self.ipc.replies[51]['result'])
+        self.assertFalse(self.manager._CurrencyAnalyses__commands)
+
+    def test_negative_ack_with_wrong_generation_keeps_results(self):
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 52, self.code)
+        handler, rid, command = self.ipc.pending.pop()
+        handler('ANALYZER0', rid, {'result': True, 'generationID': command['functionParams']['generationID'] + 1})
+        self.assertFalse(self.ipc.replies[52]['result'])
+        self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), [self.payload])
+
+    def test_failed_callback_logged_and_next_result_still_delivered(self):
+        from live.core.market_analysis import currency_analyses
+        self.attach('A01', fails = True)
+        self.attach('B02')
+        with patch.object(currency_analyses._LOGGER, 'error') as error:
+            for i in range(2):
+                self.call('onAnalysisGeneration', 'ANALYZER0', self.code, {'OPENTIME': 1700000040 + 60 * i})
+        self.assertEqual(error.call_count, 2)
+        for call in error.call_args_list:
+            self.assertIn('A01', str(call))
+            self.assertIn('diagnostic account failure', str(call))
+        self.assertEqual([c['account'] for c in self.callbacks], ['A01', 'B02', 'A01', 'B02'])
+
+    def test_rejected_restart_keeps_original_execution(self):
+        self.call('onCurrencyAnalysisStatusUpdate', 'ANALYZER0', self.code, caWorker.STATUS_ANALYZING)
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, self.payload)
+        old = self.generation
+        self.attach('healthy')
+        self.configs.getConfiguration.return_value = {'invalid': None}
+        reply = self.call('restartCurrencyAnalysis', 'MAIN', None, self.code)
+        self.assertFalse(reply['result'])
+        self.assertEqual(self.generation, old)
+        self.assertEqual(self.analysis()['status'], 'ANALYZING')
+        self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), [self.payload])
+        self.assertFalse(self.manager._CurrencyAnalyses__uncertainAnalyses)
+        self.assertEqual(self.callbacks, [])
+        self.call('onAnalysisGeneration', 'ANALYZER0', self.code, {'OPENTIME': 1700000100})
+        self.assertEqual(len(self.callbacks), 1)
+
+    def test_owner_exit_clears_ambiguous_command(self):
+        self.ipc.handlers['restartCurrencyAnalysis']('MAIN', 56, self.code)
+        self.manager.processAnalyzerMoves()
+        self.manager._CurrencyAnalyses__commands[self.code]['deadline'] = 0
+        self.manager.processAnalyzerMoves()
+        self.assertIn(self.code, self.manager._CurrencyAnalyses__uncertainAnalyses)
+        self.manager.setLiveAnalyzerNames(['ANALYZER1'])
+        self.assertFalse(self.manager._CurrencyAnalyses__uncertainAnalyses)
+        self.assertIsNone(self.analysis()['allocatedAnalyzer'])
+        self.assertEqual(self.analysis()['status'], 'ERROR')
+
+    def test_pending_remove_prevents_late_attachment(self):
+        self.ipc.handlers['removeCurrencyAnalysis']('MAIN', 57, self.code)
+        self.assertTrue(self.manager.exists(self.code))
+        self.attach('late')
+        self.assertFalse(self.manager.isAttached(self.code, 'late'))
+        self.deliver()
+        self.assertTrue(self.ipc.replies[57]['result'])
+        self.assertFalse(self.manager.exists(self.code))

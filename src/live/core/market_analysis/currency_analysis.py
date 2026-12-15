@@ -131,7 +131,9 @@ def _snapshotMarketRow(row):
 
 class CurrencyAnalysis:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False):
+    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False, generationID = None):
+        if type(generationID) is not int or generationID < 1:
+            raise ValueError('Invalid analysis generation')
         #[1]: Instances
         self.ipcA         = ipcA
         self.path_project = path_project
@@ -140,6 +142,7 @@ class CurrencyAnalysis:
         self.__currencyAnalysisCode              = currencyAnalysisCode
         self.__currencySymbol                    = currencySymbol
         self.__currencyAnalysisConfigurationCode = currencyAnalysisConfigurationCode
+        self.__generationID                      = generationID
         self.__currencyAnalysisConfiguration     = deepcopy(currencyAnalysisConfiguration)
         self.__disposed                          = False
         self.__pending                           = pending
@@ -272,10 +275,12 @@ class CurrencyAnalysis:
     def isPreparationValid(self):
         return not self.__disposed and self.__status != STATUS_ERROR
 
-    def activate(self):
-        self.__currencyInfo = deepcopy(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', self.__currencySymbol)))
+    def activate(self, refresh = True, announce = True):
+        if refresh:
+            self.__currencyInfo = deepcopy(self.ipcA.getPRD(processName = 'DATAMANAGER', prdAddress = ('CURRENCIES', self.__currencySymbol)))
         self.__pending = False
-        self.__updateStatus(status = self.__status)
+        if announce:
+            self.__updateStatus(status = self.__status)
 
     def dispose(self):
         #[1]: Stop detached instances and ignore outstanding fetch responses.
@@ -316,6 +321,15 @@ class CurrencyAnalysis:
 
     def getCurrencySymbol(self):
         return self.__currencySymbol
+
+    def getGenerationID(self):
+        return self.__generationID
+
+    def isDisposed(self):
+        return self.__disposed
+
+    def getConfigurationCode(self):
+        return self.__currencyAnalysisConfigurationCode
 
     def onCurrencyUpdate(self, currencyInfo):
         #[1]: Currency Info Update
@@ -842,6 +856,7 @@ class CurrencyAnalysis:
                 func_sendFAR(targetProcess  = 'TRADEMANAGER', 
                              functionID     = 'onAnalysisGeneration', 
                              functionParams = {'currencyAnalysisCode': caCode,
+                                                'generationID':         self.__generationID,
                                                'linearizedAnalysis':   aLinearized}, 
                              farrHandler    = None)
                     
@@ -919,5 +934,6 @@ class CurrencyAnalysis:
         self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
                           functionID     = 'onCurrencyAnalysisStatusUpdate', 
                           functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode, 
+                                             'generationID':         self.__generationID,
                                             'newStatus':            self.__status},
                           farrHandler    = None)
