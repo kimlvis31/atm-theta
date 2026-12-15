@@ -3,10 +3,16 @@
 The deterministic weights are fixtures, never trained trading signals. Files are
 published through the standard model store without replacing existing models.
 Only the opt-in paper runner calls these helpers.
+
+Device migration through tests/run_tests.py paper_models is explicitly opt-in:
+ATM_PAPER_DEVICE_MODE=plan|check|apply|verify, ATM_PAPER_DEVICE_LAUNCH=<latest>,
+ATM_PAPER_DEVICE_TARGET=cpu5_gpu45 (default) or original. Apply requires stopped
+Live processes and holds Live MAIN's singleton throughout verification/writes.
 """
 import hashlib
 import json
 import math
+import os
 import random
 import time
 import unittest
@@ -18,6 +24,14 @@ ROOT = Path(__file__).resolve().parents[2]
 SEED = 20261215
 MODEL_PREFIX = 'ATM_PAPER_FIXTURE_'
 ALLOWED_ACCOUNTS = {'ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'}
+CPU_SYMBOLS = frozenset(('BTCUSDT', 'LTCUSDT', 'ETCUSDT', 'DASHUSDT', 'RLCUSDT'))
+CONFIRMED_SYMBOLS = ('BTCUSDT', 'ETHUSDT', 'BCHUSDT', 'XRPUSDT', 'LTCUSDT', 'TRXUSDT', 'ETCUSDT',
+                     'LINKUSDT', 'XLMUSDT', 'ADAUSDT', 'XMRUSDT', 'DASHUSDT', 'ZECUSDT', 'XTZUSDT',
+                     'ATOMUSDT', 'BNBUSDT', 'ONTUSDT', 'IOTAUSDT', 'BATUSDT', 'VETUSDT', 'NEOUSDT',
+                     'QTUMUSDT', 'IOSTUSDT', 'THETAUSDT', 'ALGOUSDT', 'ZILUSDT', 'KNCUSDT', 'ZRXUSDT',
+                     'COMPUSDT', 'DOGEUSDT', 'KAVAUSDT', 'BANDUSDT', 'RLCUSDT', 'SNXUSDT', 'DOTUSDT',
+                     'YFIUSDT', 'CRVUSDT', 'TRBUSDT', 'SUSHIUSDT', 'RUNEUSDT', 'EGLDUSDT', 'SOLUSDT',
+                     'UNIUSDT', 'AVAXUSDT', 'ENJUSDT', 'KSMUSDT', 'NEARUSDT', 'FILUSDT', 'AAVEUSDT', 'RSRUSDT')
 GENERAL_POOL = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'MFI', 'PSAR', 'VOL', 'NES', 'WOI', 'MST')
 RAW_INPUTS = [{'source': 'raw', 'target': 'kline', 'field': field, 'normalization': normalization}
               for field, normalization in (('OPENPRICE', 'zscore'), ('HIGHPRICE', 'zscore'),
@@ -86,11 +100,15 @@ def _activate(settings, master, rng):
             settings['SWING_0_SwingRange'] = rng.choice((0.001, 0.0025, 0.005))
 
 
-def build_plan(symbols):
+def build_plan(symbols, allocation = 'cpu5_gpu45'):
     """Return exact seeded per-symbol settings; never touches live state."""
     from common.market_analysis import analyzers
     from live.core.cli.launch import validateConfiguration
     symbols = _symbols(symbols)
+    if allocation not in ('original', 'cpu5_gpu45'):
+        raise ValueError('Unknown paper inference device allocation')
+    if allocation == 'cpu5_gpu45' and not CPU_SYMBOLS.issubset(symbols):
+        raise ValueError('The five confirmed CPU symbols are required for the 5/45 allocation')
     rng = random.Random(SEED)
     assignments = [(scope, ('MLP', 'CNN', 'RNN')[index % 3],
                     ('cpu', 'cuda')[(index // 3) % 2])
@@ -107,6 +125,9 @@ def build_plan(symbols):
             _activate(settings, master, rng)
             general.append({'analysisType': master, 'intervalID': interval,
                             'analysisCode': 'MMACD' if master == 'MMACD' else master + '_0'})
+        # Consume exactly the original random sequence before changing devices.
+        if allocation == 'cpu5_gpu45':
+            device = 'cpu' if symbol in CPU_SYMBOLS else 'cuda'
         code = MODEL_PREFIX + network + '_' + scope.upper() + '_' + device.upper()
         interval = rng.choice(sorted(configuration)) if scope == 'interval' else None
         if interval is None:
@@ -173,17 +194,19 @@ def _fixture(metadata):
     return model
 
 
-def _model_preflight():
+def _model_preflight(require_cuda = True, exact = False):
     import torch
     from common.neural_networks.model_store import inferenceModelPath, loadInferenceData
-    if not torch.cuda.is_available():
+    if require_cuda and not torch.cuda.is_available():
         raise RuntimeError('The confirmed mixed CPU/GPU test requires available CUDA; no CPU fallback is permitted')
     prepared = []
     for code, metadata in model_specs().items():
         path = inferenceModelPath(ROOT, code)
         model, stored = _fixture(metadata), loadInferenceData(ROOT, code)
         if stored is not None:
-            if any(stored.get(key) != value for key, value in metadata.items()):
+            actualMetadata = {key: value for key, value in stored.items() if key not in ('stateDict', 'revision')}
+            if ((exact and actualMetadata != metadata) or
+                    any(stored.get(key) != value for key, value in metadata.items())):
                 raise FileExistsError('Existing model metadata differs from the paper fixture: ' + code)
             if any(not torch.equal(value, stored['stateDict'][key]) for key, value in model.state_dict().items()):
                 raise FileExistsError('Existing model weights differ from the paper fixture: ' + code)
@@ -296,13 +319,309 @@ def run_models(client, emit, symbols, mode, limit = None):
     raise ValueError('Unknown paper model phase: ' + str(mode))
 
 
+def _read_bytes(path, maximum = 4 * 1024 * 1024):
+    path = Path(path)
+    resolved = path.resolve(strict = True)
+    if not resolved.is_relative_to(ROOT.resolve()) or not resolved.is_file():
+        raise ValueError('Paper migration input is outside the repository')
+    for component in (path, *path.parents):
+        if component == ROOT.parent:
+            break
+        if component.is_symlink() or (hasattr(component, 'is_junction') and component.is_junction()):
+            raise ValueError('Linked paper migration inputs are not permitted')
+    if resolved.stat().st_size > maximum:
+        raise ValueError('Paper migration input exceeds its read bound')
+    with resolved.open('rb') as stream:
+        data = stream.read(maximum + 1)
+    if len(data) > maximum:
+        raise ValueError('Paper migration input exceeds its read bound')
+    return data
+
+
+def _decode_json(data):
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise ValueError('Duplicate paper migration JSON field')
+            result[key] = value
+        return result
+    return json.loads(data.decode('utf-8-sig'), object_pairs_hook = pairs)
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _manifest():
+    """Hash other settings/state too, without printing their contents."""
+    result, total = {}, 0
+    for directory in ('sys/configs/common', 'sys/configs/live',
+                      'sys/data/live/core/tm', 'sys/data/common/neural-networks'):
+        for path in sorted((ROOT / directory).rglob('*')):
+            if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
+                raise ValueError('Linked paper migration state is not permitted')
+            if path.is_dir():
+                continue
+            data = _read_bytes(path, 64 * 1024 * 1024)
+            total += len(data)
+            if len(result) >= 10000 or total > 256 * 1024 * 1024:
+                raise ValueError('Paper migration state manifest exceeds its bound')
+            result[path.relative_to(ROOT).as_posix()] = _sha(data)
+    return result
+
+
+def _manifest_digest(manifest):
+    return _sha(json.dumps(manifest, sort_keys = True, separators = (',', ':')).encode())
+
+
+def _migration_context(number):
+    from test_live_paper import selection, LOG_DIR
+    if type(number) is not int or not 1 <= number <= 999:
+        raise ValueError('An explicit paper launch number in 1..999 is required')
+    launches = [int(path.stem.removeprefix('launch_')) for path in LOG_DIR.glob('launch_*.json')
+                if path.stem.removeprefix('launch_').isdigit()]
+    if not launches or number != max(launches):
+        raise ValueError('Paper device migration requires the latest recorded launch')
+    symbols = selection()
+    if tuple(symbols) != CONFIRMED_SYMBOLS:
+        raise ValueError('The confirmed paper symbol order has changed')
+    launch = _decode_json(_read_bytes(LOG_DIR / f'launch_{number:02d}.json', 65536))
+    if (type(launch.get('main')) is not int or launch['main'] <= 0 or
+            type(launch.get('created')) not in (int, float) or not math.isfinite(launch['created'])
+            or launch['created'] <= 0 or launch.get('selection_count') != 50):
+        raise ValueError('Paper device migration launch identity is invalid')
+    return symbols, launch, LOG_DIR
+
+
+def _migration_state(symbols):
+    """Accept only one complete known allocation, never a partially edited one."""
+    import torch
+    from common.market_analysis.configuration import decodeConfiguration
+    originals = build_plan(symbols, allocation = 'original')
+    targets = build_plan(symbols, allocation = 'cpu5_gpu45')
+    original_cpu = {item['symbol'] for item in originals if item['nna']['device'] == 'cpu'}
+    if len(original_cpu) != 26 or not CPU_SYMBOLS.issubset(original_cpu):
+        raise ValueError('A retained CPU symbol was not originally CPU')
+    directory = ROOT / 'sys/data/live/core/tm/cac'
+    expected_names = {item['configurationCode'] + '.cac' for item in originals}
+    actual_names = {path.name for path in directory.glob('PAPER_*.cac')}
+    if actual_names != expected_names:
+        raise ValueError('Exactly the fifty named paper analysis configurations are required')
+    models = _model_preflight(require_cuda = False, exact = True)
+    expected_models = {code + '.safetensors' for code, *_ in models}
+    actual_models = {path.name for path in (ROOT / 'sys/data/common/neural-networks').glob('*.safetensors')}
+    if actual_models != expected_models or any(stored is None for _, _, _, stored, _ in models):
+        raise ValueError('Exactly the twelve existing fixture models are required')
+    states = {code: stored for code, _, _, stored, _ in models}
+    for code, _, _, stored, _ in models:
+        if code.endswith('_CPU'):
+            counterpart = states[code[:-4] + '_CUDA']
+            if any(not torch.equal(value, counterpart['stateDict'][key])
+                   for key, value in stored['stateDict'].items()):
+                raise ValueError('The paired CPU/CUDA fixture weights are different')
+    raw, decoded = {}, {}
+    for item in originals:
+        name = item['configurationCode']
+        raw[name] = _read_bytes(directory / (name + '.cac'), 131072)
+        decoded[name] = decodeConfiguration(_decode_json(raw[name]))
+    matches = [name for name, plan in (('original', originals), ('cpu5_gpu45', targets))
+               if all(decoded[item['configurationCode']] == item['configuration'] for item in plan)]
+    if len(matches) != 1:
+        raise ValueError('Paper configurations differ from both complete confirmed allocations')
+    cal = _decode_json(_read_bytes(ROOT / 'sys/data/live/core/tm/cal.json'))
+    expected = {item['analysisCode']: {'currencySymbol': item['symbol'],
+                                     'currencyAnalysisConfigurationCode': item['configurationCode']}
+                for item in originals}
+    if {code: settings for code, settings in cal.items() if code.startswith('PAPER_')} != expected:
+        raise ValueError('The stored fifty paper analysis identities or configuration mappings changed')
+    flags = _decode_json(_read_bytes(ROOT / 'sys/configs/live/core/dmConfig_cSymbols.config'))
+    for field in ('collectingStream', 'collectingHistorical'):
+        if (any(not isinstance(value, dict) or type(value.get(field, False)) is not bool for value in flags.values())
+                or {symbol for symbol, value in flags.items() if value.get(field, False)} != set(symbols)):
+            raise ValueError('The confirmed fifty-symbol collection flags changed')
+    return {'allocation': matches[0], 'plans': {'original': originals, 'cpu5_gpu45': targets},
+            'raw': raw, 'models': {code: stored['revision'] for code, _, _, stored, _ in models},
+            'nonPaperAnalyses': sum(not code.startswith('PAPER_') for code in cal)}
+
+
+def _live_evidence(launch, directory, number):
+    """Inspect identities and listeners; never contact the core or exchange."""
+    import psutil
+    from common.program_config import normalizeProgramConfig
+    identities = {(launch['main'], launch['created'])}
+    tree_evidence = False
+    stages = directory / f'db_stages_{number:03d}.jsonl'
+    if stages.exists():
+        with stages.open('rb') as stream:
+            size = stages.stat().st_size
+            offset = max(0, size - 4 * 1024 * 1024)
+            stream.seek(offset)
+            tail = stream.read(size - offset)
+            lines = tail.splitlines()[1:] if offset else tail.splitlines()
+            for raw in lines:
+                try:
+                    row = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                tree = row.get('process_tree', {})
+                if (tree.get('root_pid') == launch['main'] and
+                        type(tree.get('root_created_epoch')) in (int, float) and
+                        abs(tree['root_created_epoch'] - launch['created']) < 0.1):
+                    tree_evidence = True
+                    for member in tree.get('members', []):
+                        if type(member.get('pid')) is int and type(member.get('created_epoch')) in (int, float):
+                            identities.add((member['pid'], member['created_epoch']))
+    alive = []
+    for pid, created in sorted(identities):
+        try:
+            process = psutil.Process(pid)
+            if process.is_running() and abs(process.create_time() - created) < 0.1:
+                alive.append(pid)
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.AccessDenied:
+            raise RuntimeError('A recorded Live process exit cannot be verified') from None
+    shared = _decode_json(_read_bytes(ROOT / 'sys/configs/common/system.config'))
+    port = normalizeProgramConfig(shared, 'live-core', shared['IPC']['authKey'])['IPC']['ports']['live-core']
+    listening = any(connection.status == psutil.CONN_LISTEN and connection.laddr
+                    and connection.laddr.port == port for connection in psutil.net_connections(kind = 'tcp'))
+    return {'recordedProcessIdentities': len(identities), 'runningRecordedPids': alive,
+            'processTreeEvidencePresent': tree_evidence,
+            'liveCoreListenerPresent': listening, 'stopped': not alive and not listening}
+
+
+def _write_existing(path, data):
+    """Preserve the existing file and encoding; no temporary or backup files."""
+    with path.open('r+b') as stream:
+        stream.seek(0)
+        if stream.write(data) != len(data):
+            raise OSError('Paper configuration write was incomplete')
+        stream.truncate()
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def run_device_migration(emit, mode, target, number):
+    """Explicit plan/check/apply/verify hook for the existing fifty fixtures."""
+    if mode not in ('plan', 'check', 'apply', 'verify') or target not in ('original', 'cpu5_gpu45'):
+        raise ValueError('Unknown paper device migration operation or target')
+    symbols, launch, directory = _migration_context(number)
+    selection_bytes = _read_bytes(directory / 'selection.jsonl')
+    launch_bytes = _read_bytes(directory / f'launch_{number:02d}.json', 65536)
+    state = _migration_state(symbols)
+    current = state['allocation']
+    before = {item['configurationCode']: item for item in state['plans'][current]}
+    changes = []
+    for item in state['plans'][target]:
+        name = item['configurationCode']
+        old = before[name]['nna']['code']
+        new = item['nna']['code']
+        if old == new:
+            continue
+        original = state['raw'][name]
+        old_token = json.dumps(old).encode('ascii')
+        new_token = json.dumps(new).encode('ascii')
+        if original.count(old_token) != 1:
+            raise ValueError('Expected exactly one unescaped model-code token in the original configuration')
+        updated = original.replace(old_token, new_token, 1)
+        from common.market_analysis.configuration import decodeConfiguration
+        if decodeConfiguration(_decode_json(updated)) != item['configuration']:
+            raise ValueError('The byte-preserving model-code replacement changed another configuration value')
+        changes.append({'name': name, 'symbol': item['symbol'], 'old': old, 'new': new,
+                        'original': original, 'updated': updated})
+    if len(changes) != (0 if current == target else 21):
+        raise ValueError('Exactly twenty-one device references must change between the confirmed allocations')
+    evidence = _live_evidence(launch, directory, number)
+    emit('paper_device_before', mode = mode, target = target, allocation = current, launch = number,
+         cpuSymbols = sorted(item['symbol'] for item in state['plans'][current] if item['nna']['device'] == 'cpu'),
+         models = state['models'], configurations = 50, nonPaperAnalyses = state['nonPaperAnalyses'],
+         changes = [{'configuration': item['name'], 'symbol': item['symbol'], 'old': item['old'], 'new': item['new'],
+                     'beforeSha256': _sha(item['original']), 'afterSha256': _sha(item['updated'])} for item in changes],
+         live = evidence, selectionSha256 = _sha(selection_bytes), launchSha256 = _sha(launch_bytes))
+    if mode in ('plan', 'check'):
+        emit('paper_device_checked', allocation = current, target = target, changes = len(changes), writes = 0)
+        return
+    if mode == 'verify':
+        if current != target:
+            raise RuntimeError('The complete paper configuration is not at the requested allocation')
+        emit('paper_device_verified', allocation = current, configurations = 50, models = 12, writes = 0)
+        return
+    from multiprocessing.shared_memory import SharedMemory
+    try:
+        singleton = SharedMemory(name = 'ATMTHETA_live-core', create = True, size = 4096)
+    except FileExistsError:
+        raise RuntimeError('Live Core still owns its singleton; no configuration was changed') from None
+    written, manifest = [], None
+    try:
+        evidence = _live_evidence(launch, directory, number)
+        if not evidence['stopped'] or not evidence['processTreeEvidencePresent']:
+            raise RuntimeError('All recorded Live processes and its listener must stop before applying')
+        latest_symbols, latest_launch, _ = _migration_context(number)
+        if (latest_symbols != symbols or latest_launch != launch or
+                _read_bytes(directory / 'selection.jsonl') != selection_bytes or
+                _read_bytes(directory / f'launch_{number:02d}.json', 65536) != launch_bytes):
+            raise RuntimeError('The selected symbols or launch record changed during preflight')
+        # Validate again after acquiring the same singleton used by Live MAIN.
+        checked = _migration_state(symbols)
+        if checked['allocation'] != current or checked['raw'] != state['raw'] or checked['models'] != state['models']:
+            raise RuntimeError('Paper configuration or models changed during migration preflight')
+        manifest = _manifest()
+        expected_manifest = dict(manifest)
+        for item in changes:
+            relative = 'sys/data/live/core/tm/cac/' + item['name'] + '.cac'
+            if manifest.get(relative) != _sha(item['original']):
+                raise RuntimeError('A configuration changed before its byte replacement')
+            expected_manifest[relative] = _sha(item['updated'])
+        for item in changes:
+            path = ROOT / 'sys/data/live/core/tm/cac' / (item['name'] + '.cac')
+            if _read_bytes(path) != item['original']:
+                raise RuntimeError('A configuration changed during migration')
+            written.append(item)
+            _write_existing(path, item['updated'])
+        after = _migration_state(symbols)
+        actual_manifest = _manifest()
+        final_symbols, final_launch, _ = _migration_context(number)
+        if (after['allocation'] != target or after['models'] != state['models'] or actual_manifest != expected_manifest
+                or final_symbols != symbols or final_launch != launch
+                or _read_bytes(directory / 'selection.jsonl') != selection_bytes
+                or _read_bytes(directory / f'launch_{number:02d}.json', 65536) != launch_bytes):
+            raise RuntimeError('Post-migration full-state verification failed')
+        emit('paper_device_applied', allocation = target, cpu = 5 if target == 'cpu5_gpu45' else 26,
+             gpu = 45 if target == 'cpu5_gpu45' else 24, changedFiles = len(changes),
+             beforeManifestSha256 = _manifest_digest(manifest), afterManifestSha256 = _manifest_digest(actual_manifest),
+             otherFilesUnchanged = True, modelsUnchanged = True, singletonHeld = True)
+    except BaseException:
+        failures = []
+        for item in reversed(written):
+            try:
+                _write_existing(ROOT / 'sys/data/live/core/tm/cac' / (item['name'] + '.cac'), item['original'])
+            except BaseException:
+                failures.append(item['name'])
+        try:
+            restored = not failures and (manifest is None or _manifest() == manifest)
+        except BaseException:
+            restored = False
+        emit('paper_device_rollback', attemptedFiles = len(written), restored = restored, failedConfigurations = failures)
+        if not restored:
+            raise RuntimeError('Paper device migration rollback could not restore the complete original state') from None
+        raise
+    finally:
+        singleton.close()
+        singleton.unlink()
+
+
 class PaperModelPlanTests(unittest.TestCase):
-    """Offline validation only: no files, accounts, IPC or collector operations."""
+    """Pure fixture checks plus one separately opted-in migration operation."""
+
+    def setUp(self):
+        if os.environ.get('ATM_PAPER_DEVICE_MODE') and self._testMethodName != 'test_explicit_device_migration':
+            self.skipTest('Run pure fixture checks separately from the explicit existing-file operation')
 
     def test_all_fifty_plans_have_exact_counts_and_repeatable_assignments(self):
         symbols = ['PAPERTEST' + str(index).zfill(2) + 'USDT' for index in range(50)]
-        plan = build_plan(symbols)
-        self.assertEqual(plan, build_plan(symbols))
+        plan = build_plan(symbols, allocation = 'original')
+        self.assertEqual(plan, build_plan(symbols, allocation = 'original'))
         self.assertEqual(len({item['configurationCode'] for item in plan}), 50)
         self.assertEqual({item['nna']['code'] for item in plan}, set(model_specs()))
         self.assertEqual(sum(item['nna']['scope'] == 'combined' for item in plan), 25)
@@ -318,7 +637,40 @@ class PaperModelPlanTests(unittest.TestCase):
                 self.assertGreaterEqual(len([key for key in item['configuration'] if type(key) is int]), 2)
         for bad in (symbols[:49], symbols + ['EXTRAUSDT'], symbols[:49] + [symbols[0]]):
             with self.assertRaises(ValueError):
-                build_plan(bad)
+                build_plan(bad, allocation = 'original')
+
+    def test_cpu5_gpu45_changes_only_twenty_one_device_references(self):
+        original = build_plan(CONFIRMED_SYMBOLS, allocation = 'original')
+        updated = build_plan(CONFIRMED_SYMBOLS)
+        self.assertEqual(sum(item['nna']['device'] == 'cuda' for item in updated), 45)
+        self.assertEqual({item['symbol'] for item in updated if item['nna']['device'] == 'cpu'}, CPU_SYMBOLS)
+        self.assertEqual(sum(old['nna']['code'] != new['nna']['code'] for old, new in zip(original, updated)), 21)
+        for old, new in zip(original, updated):
+            with self.subTest(symbol = old['symbol']):
+                self.assertEqual(old['symbol'], new['symbol'])
+                self.assertEqual(old['analysisCode'], new['analysisCode'])
+                self.assertEqual(old['configurationCode'], new['configurationCode'])
+                self.assertEqual(old['general'], new['general'])
+                for field in ('scope', 'intervalID', 'type'):
+                    self.assertEqual(old['nna'][field], new['nna'][field])
+                restored = deepcopy(new['configuration'])
+                interval = new['nna']['intervalID']
+                if interval is None:
+                    restored['combined']['NNA_0']['nnCode'] = old['nna']['code']
+                else:
+                    restored[interval]['NNA_0_NeuralNetworkCode'] = old['nna']['code']
+                self.assertEqual(restored, old['configuration'])
+
+    def test_explicit_device_migration(self):
+        mode = os.environ.get('ATM_PAPER_DEVICE_MODE')
+        if not mode:
+            self.skipTest('ATM_PAPER_DEVICE_MODE required for the existing-file device migration')
+        target = os.environ.get('ATM_PAPER_DEVICE_TARGET', 'cpu5_gpu45')
+        number = int(os.environ['ATM_PAPER_DEVICE_LAUNCH'])
+        def emit(event, **values):
+            print(json.dumps({'event': event, 'observerEpochSeconds': time.time(), **values},
+                             allow_nan = False, separators = (',', ':')), flush = True)
+        run_device_migration(emit, mode, target, number)
 
     def test_fixture_metadata_tensor_roundtrip_and_cpu_inference(self):
         import torch

@@ -1,0 +1,549 @@
+"""Explicit, opt-in paper setup against the already running Live Core.
+
+Only invoke through tests/run_tests.py test_live_paper. ATM_PAPER=confirm is
+required, and ATM_PAPER_MODE selects status (default), scale, model_prepare,
+analysis_configure, analysis_status, accounts, account_status or monitor.
+ATM_PAPER_LIMIT=1..50 bounds incremental analysis creation (default 1).
+No shutdown, real-account activation, process launch, or automatic mutation retry.
+"""
+import copy
+import errno
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import queue
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
+MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
+         'analysis_status', 'accounts', 'account_status', 'monitor', 'preflight'}
+READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
+
+
+class ReadOnlyQueryTimeout(RuntimeError):
+    """Only a confirmed read timeout can be a missing monitor sample."""
+    def __init__(self, function_id, timeout_kind):
+        self.safe_diagnostics = {'paper_stage': 'paper_diagnostic', 'paper_function': function_id,
+                                 'paper_outcome': timeout_kind, 'paper_mutation': False}
+        super().__init__('Read-only IPC query timed out')
+
+
+def emit(event, **values):
+    """Only deliberately selected evidence belongs in this stream."""
+    print(json.dumps({'event': event, 'observerEpochSeconds': time.time(), **values}, ensure_ascii=True,
+                     allow_nan=False), flush=True)
+
+
+def safe_error(error):
+    """Report only static local guard messages and numeric/location diagnostics."""
+    trace = error.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    reason = 'Raw error text omitted'
+    if trace is not None and Path(trace.tb_frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+        message = str(error)
+        if type(error) in (RuntimeError, ValueError) and message in trace.tb_frame.f_code.co_consts and len(message) <= 180:
+            reason = message
+    details = {'error_type': type(error).__name__, 'reason': reason,
+            'errno': error.errno if isinstance(error, OSError) and type(error.errno) is int else None,
+            'winerror': getattr(error, 'winerror', None) if type(getattr(error, 'winerror', None)) is int else None,
+            'filename': Path(trace.tb_frame.f_code.co_filename).name if trace is not None else None,
+            'lineno': trace.tb_lineno if trace is not None else None}
+    from paper_accounts import PaperCallError
+    if isinstance(error, (PaperCallError, ReadOnlyQueryTimeout)):
+        values = error.safe_diagnostics
+        # Copy only recognized values from our concrete exception classes.
+        for key, allowed in (
+                ('paper_stage', {'paper_diagnostic', 'paper_virtual_mutation'}),
+                ('paper_function', READ_ONLY_QUERIES | {'addAccount', 'verifyPassword', 'transferBalance',
+                    'updateAllocationRatio', 'addTradeConfiguration', 'updatePositionTraderParams',
+                    'updatePositionTradeStatus', 'setAccountTradeStatus'}),
+                ('paper_outcome', {'uncertain', 'rejected', 'remote_read_timeout', 'local_read_deadline'})):
+            if type(values.get(key)) is str and values[key] in allowed:
+                details[key] = values[key]
+        if type(values.get('paper_mutation')) is bool:
+            details['paper_mutation'] = values['paper_mutation']
+    return details
+
+
+def checked_monitor_contention(error, client):
+    """Only an occupied loopback GUI listener may excuse a read-only sample."""
+    if (not isinstance(error, OSError) or
+            getattr(error, '_paper_stage', None) != 'live-gui IPC listener setup' or
+            getattr(error, '_paper_gui_port', None) != client.config['ports']['live-gui'] or
+            getattr(error, '_paper_gui_host', None) != client.config['host'] or
+            not (error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) == 10048)):
+        return False
+    # Recheck identity and collection guards even while yielding the GUI port.
+    client.validate()
+    host = '127.0.0.1' if client.config['host'] == 'localhost' else client.config['host']
+    return any(connection.status == client.psutil.CONN_LISTEN and connection.laddr and
+               connection.laddr.ip == host and ipaddress.ip_address(connection.laddr.ip).is_loopback and
+               connection.laddr.port == client.config['ports']['live-gui'] and
+               connection.pid is not None and connection.pid != os.getpid()
+               for connection in client.psutil.net_connections(kind='tcp'))
+
+
+def selection():
+    with (LOG_DIR / 'selection.jsonl').open(encoding='utf-8') as stream:
+        records = [json.loads(line) for line in stream if line.strip()]
+    summaries = [item for item in records if item.get('event') == 'selection_summary']
+    records = [item for item in records if item.get('event') == 'selection']
+    if len(records) != 50 or len(summaries) != 1:
+        raise ValueError('Expected the fixed 50-symbol selection')
+    if {item.get('rank') for item in records} != set(range(1, 51)):
+        raise ValueError('Selection ranks are invalid')
+    symbols = [item['symbol'] for item in sorted(records, key=lambda item: item['rank'])]
+    if summaries[0].get('symbols') != symbols:
+        raise ValueError('Selection summary differs from ranked selection')
+    if len(set(symbols)) != 50 or any(not isinstance(symbol, str) or
+            not 0 < len(symbol) <= 64 or not symbol.isascii() or
+            not symbol.isalnum() for symbol in symbols):
+        raise ValueError('Selection symbols are invalid')
+    return symbols
+
+
+def log_bytes():
+    total = sum(path.stat().st_size for path in (ROOT / 'logs').rglob('*') if path.is_file())
+    if total >= 20_000_000_000:
+        raise RuntimeError('20 GB log ceiling reached; no deletion or shutdown attempted')
+    return total
+
+
+class LiveClient:
+    """One request at a time; uncertain dispatch poisons further commands."""
+    def __init__(self, symbols, connect=True):
+        import psutil
+        from common.comm import ipc
+        from common.program_config import normalizeProgramConfig
+
+        self.ipc = ipc
+        self.psutil = psutil
+        self.symbols = symbols
+        self.assistants = []
+        self.failed = False
+        self.attempted_mutations = 0
+        self.operation = 'connect'
+        self.stage = 'launch identity validation'
+        self.log_size = log_bytes()
+        candidates = [path for path in LOG_DIR.glob('launch_*.json')
+                      if path.stem.removeprefix('launch_').isdigit()]
+        if not candidates:
+            raise ValueError('No launch identity record')
+        launch_path = max(candidates, key=lambda path: int(path.stem.removeprefix('launch_')))
+        with launch_path.open(encoding='utf-8') as stream:
+            launch = json.load(stream)
+        self.pid = int(launch['main'])
+        self.created = float(launch['created'])
+        if self.pid <= 0 or not math.isfinite(self.created) or self.created <= 0:
+            raise ValueError('Invalid launch identity')
+        if launch.get('selection_count') != 50:
+            raise ValueError('Launch selection count mismatch')
+        self.process = psutil.Process(self.pid)
+        with (ROOT / 'sys/configs/common/system.config').open(encoding='utf-8') as stream:
+            shared = json.load(stream)
+        self.config = normalizeProgramConfig(shared, 'live-gui', shared['IPC']['authKey'])['IPC']
+        self.validate()
+        if not connect:
+            return
+        queues = {name: queue.Queue() for name in ('MAIN', 'GUI')}
+        try:
+            for name in ('MAIN', 'GUI'):
+                assistant = ipc.IPCAssistant(name, queues, programID='live-gui',
+                                            socketConfig=self.config, remoteReady=False)
+                # Transport diagnostics must never echo sensitive FAR parameters.
+                assistant._IPCAssistant__logger = lambda *args, **kwargs: None
+                self.assistants.append(assistant)
+            self.main, self.gui = self.assistants
+            self.stage = 'live-gui IPC listener setup'
+            if not self.main.startRemote() or not self.gui.startRemote():
+                raise RuntimeError('GUI IPC endpoint unavailable')
+            self.validate()
+            emit('paper_target_validated', pid=self.pid, created=self.created,
+                 launch_record=launch_path.name, symbols=len(symbols),
+                 log_bytes=self.log_size, shutdown=False, real_trading=False)
+        except BaseException as error:
+            error._paper_stage = self.stage
+            error._paper_operation = self.operation
+            error._paper_gui_port = self.config['ports']['live-gui']
+            error._paper_gui_host = self.config['host']
+            self.close()
+            raise
+
+    def validate(self):
+        self.stage = 'target process and loopback listener validation'
+        process = self.process
+        if not process.is_running() or abs(process.create_time() - self.created) > 0.1:
+            raise RuntimeError('Target process identity changed')
+        command = process.cmdline()
+        if not command or Path(command[0]).stem.lower() not in ('python', 'pythonw'):
+            raise RuntimeError('Target is not Python MAIN')
+        arguments = command[1:]
+        while arguments and arguments[0] in {'-u', '-B', '-E', '-I', '-s', '-S', '-O', '-OO', '-q'}:
+            arguments = arguments[1:]
+        if not arguments:
+            raise RuntimeError('Target script unavailable')
+        script = Path(arguments[0])
+        if not script.is_absolute():
+            script = Path(process.cwd()) / script
+        if script.resolve() != (ROOT / 'src/live/core/main.py').resolve():
+            raise RuntimeError('Target is not this repository Live Core MAIN')
+        host = '127.0.0.1' if self.config['host'] == 'localhost' else self.config['host']
+        if not any(connection.status == self.psutil.CONN_LISTEN and connection.laddr and
+                   connection.laddr.port == self.config['ports']['live-core'] and
+                   connection.laddr.ip == host and
+                   ipaddress.ip_address(connection.laddr.ip).is_loopback
+                   for connection in process.net_connections(kind='tcp')):
+            raise RuntimeError('Target does not own Live Core listener')
+        with (ROOT / 'sys/configs/live/core/dmConfig_cSymbols.config').open(encoding='utf-8') as stream:
+            settings = json.load(stream)
+        if not isinstance(settings, dict) or any(not isinstance(value, dict) or
+                any(type(value.get(key, False)) is not bool
+                    for key in ('collectingStream', 'collectingHistorical'))
+                for value in settings.values()):
+            raise ValueError('Invalid collection flags')
+        for key in ('collectingStream', 'collectingHistorical'):
+            if {symbol for symbol, value in settings.items() if value.get(key, False)} != set(self.symbols):
+                raise RuntimeError('Collection flags differ from fixed 50 symbols')
+
+    def pump(self):
+        for assistant in self.assistants:
+            assistant.processFARs()
+            assistant.processFARRs()
+
+    def call(self, functionID, **params):
+        started = time.monotonic()
+        self._last_call_outcome = 'validation_or_transport_error'
+        self._last_call_timings = {'validation_ms': None, 'response_wait_ms': None}
+        outcome = 'validation_or_transport_error'
+        try:
+            result = self._call(functionID, **params)
+            outcome = 'accepted' if result.get('result') is True else 'rejected'
+            return result
+        except ReadOnlyQueryTimeout as error:
+            outcome = error.safe_diagnostics['paper_outcome']
+            raise
+        finally:
+            if functionID in READ_ONLY_QUERIES:
+                emit('paper_read_query', function=functionID, outcome=outcome,
+                     failure_kind=self._last_call_outcome if outcome == 'validation_or_transport_error' else None,
+                     elapsed_ms=(time.monotonic()-started)*1000,
+                     **self._last_call_timings,
+                     mutation=False, mutation_retry=False)
+
+    def _call(self, functionID, **params):
+        self.operation = functionID
+        if self.failed:
+            raise RuntimeError('IPC client stopped after an uncertain request; no retry')
+        allowed = {'getAnalyzerStatus', 'setAnalyzerCount', 'getPaperTestStatus',
+                   'addCurrencyAnalysisConfiguration', 'addCurrencyAnalysis', 'addTradeConfiguration',
+                   'addAccount', 'verifyPassword', 'transferBalance', 'updateAllocationRatio',
+                   'updatePositionTraderParams', 'updatePositionTradeStatus', 'setAccountTradeStatus'}
+        if functionID not in allowed:
+            raise ValueError('Function is outside paper runner allowlist')
+        mutation = not functionID.startswith('get')
+        if functionID == 'setAnalyzerCount' and params != {'nAnalyzers': 10}:
+            raise ValueError('Only the authorized target of ten Analyzers is allowed')
+        if functionID in ('addAccount', 'verifyPassword', 'transferBalance',
+                          'updateAllocationRatio', 'updatePositionTraderParams',
+                          'updatePositionTradeStatus', 'setAccountTradeStatus'):
+            if params.get('localID') not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
+                raise ValueError('Account request is outside the three paper accounts')
+            if functionID == 'addAccount' and (params.get('accountType') != 'VIRTUAL' or
+                    params.get('buid', 'missing') is not None):
+                raise ValueError('Only an explicitly virtual account with no exchange ID may be added')
+            if any(key.lower().replace('_', '') in ('apikey', 'secretkey', 'apisecret', 'encryption') for key in params):
+                raise ValueError('Exchange credentials are prohibited')
+        validation_started = time.monotonic()
+        try:
+            self.validate()
+        finally:
+            self._last_call_timings['validation_ms'] = (time.monotonic()-validation_started)*1000
+        self.stage = 'IPC ' + functionID
+        response = []
+        invalid_responder = []
+
+        def receive(responder, requestID, functionResult):
+            if responder != 'live-core/TRADEMANAGER':
+                self.failed = True
+                invalid_responder.append(True)
+                response.append(None)
+            else:
+                response.append(functionResult)
+
+        if mutation:
+            self.attempted_mutations += 1
+        request = self.gui.sendFAR(targetProcess='live-core/TRADEMANAGER',
+                                   functionID=functionID, functionParams=params,
+                                   farrHandler=receive)
+        if request is None:
+            self.failed = True
+            self._last_call_outcome = 'dispatch_not_confirmed'
+            raise RuntimeError('IPC dispatch was not confirmed; no retry')
+        wait_started = time.monotonic()
+        deadline = time.monotonic() + self.config['requestTimeout_s'] + 2
+        while not response and time.monotonic() < deadline:
+            self.pump()
+            time.sleep(0.01)
+        self._last_call_timings['response_wait_ms'] = (time.monotonic()-wait_started)*1000
+        if not response or response[0] == self.ipc._FAR_TIMEOUT:
+            self.gui.cancelFAR(request)
+            self.failed = True
+            if functionID in READ_ONLY_QUERIES and self.attempted_mutations == 0 and not invalid_responder:
+                raise ReadOnlyQueryTimeout(functionID, 'local_read_deadline' if not response else 'remote_read_timeout')
+            raise RuntimeError('IPC response unavailable or uncertain; no retry')
+        if invalid_responder:
+            self.failed = True
+            self._last_call_outcome = 'invalid_responder'
+            raise RuntimeError('IPC response came from an invalid responder; no retry')
+        if response[0] == self.ipc._FAR_INVALIDFUNCTIONID:
+            self.failed = True
+            self._last_call_outcome = 'invalid_function'
+            raise RuntimeError('IPC function is not available; no retry')
+        if response[0] == self.ipc._FAR_DELIVERYFAILED:
+            self.failed = True
+            self._last_call_outcome = 'delivery_failed'
+            raise RuntimeError('IPC delivery failed; no retry')
+        if response[0] == self.ipc._FAR_DELIVERYUNKNOWN:
+            self.failed = True
+            self._last_call_outcome = 'delivery_unknown'
+            raise RuntimeError('IPC delivery outcome is unknown; no retry')
+        if response[0] is None:
+            self.failed = True
+            self._last_call_outcome = 'empty_response'
+            raise RuntimeError('IPC returned an empty response; no retry')
+        if not isinstance(response[0], dict):
+            self.failed = True
+            self._last_call_outcome = 'unexpected_response_shape'
+            raise RuntimeError('Unexpected IPC response shape')
+        return response[0]
+
+    def read_prd(self, address):
+        """Read authenticated snapshots only; absence is never an empty state."""
+        self.validate()
+        deadline = time.monotonic() + self.config['requestTimeout_s']
+        while time.monotonic() < deadline:
+            self.pump()
+            value = self.gui.getPRD('live-core/TRADEMANAGER', address)
+            if value != self.ipc._PRD_INVALIDADDRESS:
+                return copy.deepcopy(value)
+            time.sleep(0.02)
+        raise RuntimeError('Required authenticated GUI snapshot unavailable')
+
+    def close(self):
+        for assistant in reversed(self.assistants):
+            assistant.terminate()
+        self.assistants.clear()
+
+
+def analyzer_status(client):
+    status = client.call('getAnalyzerStatus')
+    if status.get('result') is not True:
+        raise RuntimeError('Analyzer status rejected')
+    emit('paper_analyzer_status', **status)
+    return status
+
+
+def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_samples=0):
+    diagnostic = client.call('getPaperTestStatus', symbols=symbols)
+    if diagnostic.get('result') is not True:
+        raise RuntimeError('Paper diagnostic rejected')
+    account_state = diagnostic.get('accounts')
+    if not isinstance(account_state, dict) or account_state.get('result') is not True or not isinstance(account_state.get('items'), list):
+        raise RuntimeError('Paper monitor account safety evidence is missing or rejected')
+    accounts = account_state['items']
+    if any(not isinstance(item, dict) or item.get('id') not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') or
+           item.get('virtual') is not True or item.get('virtualServerConfirmed') is not True for item in accounts):
+        raise RuntimeError('Paper monitor virtual account safety evidence was rejected')
+    emit('paper_monitor_sample', sampleEpochSeconds=diagnostic.get('sampleEpochSeconds'),
+         missing_samples=missing_samples, completed_samples=completed_samples + 1,
+         nAnalyzers=analyzer.get('nAnalyzers'), nRunningAnalyzers=analyzer.get('nRunningAnalyzers'),
+         log_bytes=client.log_size,
+         accounts=[{'id': item.get('id'), 'status': item.get('status'),
+                    'tradeStatus': item.get('tradeStatus'), 'assets': item.get('assets'),
+                    'nPositions': len(item.get('positions', {})),
+                    'nEnabledPositions': sum(position.get('tradeStatus') is True
+                                             for position in item.get('positions', {}).values()),
+                    'nStrategyTrackedPositions': sum(any(bool(position.get('decisionState', {}).get(key))
+                                                        for key in ('teff_model', 'strategyState', 'strategyObservations'))
+                                                     for position in item.get('positions', {}).values()),
+                    'nOpenPositions': sum(bool(position.get('quantity'))
+                                          for position in item.get('positions', {}).values())}
+                   for item in accounts],
+         analysis=[{key: item.get(key) for key in ('code', 'symbol', 'configurationCode', 'status', 'analyzer',
+                     'lastReceived', 'nnaReady', 'generalIndicatorCount', 'generalIndicatorsReady',
+                     'strategyInputsReady',
+                     'paperReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms',
+                     'latestOutputTimestamp', 'averageAnalysisGenerationTime_ns')}
+                   for item in diagnostic.get('analysis', [])])
+
+
+def scale(client):
+    status = analyzer_status(client)
+    if status.get('busy') or status.get('placement', {}).get('busy'):
+        raise RuntimeError('Existing Analyzer operation is busy; no mutation')
+    current = status.get('nRunningAnalyzers')
+    if type(current) is not int or status.get('nAnalyzers') != current or not 1 <= current <= 10:
+        raise RuntimeError('Unexpected Analyzer count; no shrink or repair attempted')
+    if current == 10:
+        emit('paper_scale_verified', nAnalyzers=10, changed=False)
+        return
+    acceptance = client.call('setAnalyzerCount', nAnalyzers=10)
+    if acceptance.get('result') is not True or type(acceptance.get('operationID')) is not int:
+        raise RuntimeError('Analyzer resize rejected; no retry')
+    operation = acceptance['operationID']
+    emit('paper_scale_accepted', operationID=operation, target=10, retry=False)
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        status = client.call('getAnalyzerStatus')
+        if status.get('result') is not True or status.get('operationID') != operation:
+            raise RuntimeError('Analyzer operation identity changed; no retry')
+        if not status.get('busy'):
+            result = status.get('lastResult') or {}
+            if result.get('operationID') != operation or result.get('result') is not True or \
+                    result.get('persisted') is not True or status.get('nAnalyzers') != 10 or \
+                    status.get('nRunningAnalyzers') != 10 or \
+                    {item.get('name') for item in status.get('analyzers', [])} != \
+                    {f'ANALYZER{i}' for i in range(10)}:
+                raise RuntimeError('Analyzer resize outcome not verified; no retry')
+            emit('paper_scale_verified', operationID=operation, nAnalyzers=10, changed=True)
+            analyzer_status(client)
+            return
+        time.sleep(1)
+    raise RuntimeError('Analyzer resize observation timed out; no retry')
+
+
+class LivePaperTests(unittest.TestCase):
+    def test_explicit_live_paper(self):
+        if os.environ.get('ATM_PAPER') != 'confirm':
+            self.skipTest('ATM_PAPER=confirm required')
+        client = None
+        mode = os.environ.get('ATM_PAPER_MODE', 'status')
+        started = time.monotonic()
+        operation = 'input_validation'
+        stage = 'input/target validation'
+        missing_samples = 0
+        completed_samples = 0
+        try:
+            if mode not in MODES:
+                raise ValueError('Unknown ATM_PAPER_MODE')
+            symbols = selection()
+            if mode == 'preflight':
+                from paper_accounts import run_accounts
+                run_accounts(None, emit, symbols, 'preflight', repository_root=ROOT, log_dir=LOG_DIR)
+                emit('paper_run_complete', mode=mode, attempted_mutations=0, shutdown=False)
+                return
+            operation = 'initial_connect'
+            stage = 'initial target/config validation and IPC setup'
+            client = LiveClient(symbols, connect=mode != 'monitor')
+            if mode == 'scale':
+                scale(client)
+            elif mode in ('model_prepare', 'analysis_configure', 'analysis_status'):
+                from paper_models import run_models
+                limit = int(os.environ.get('ATM_PAPER_LIMIT', '1'))
+                if not 1 <= limit <= 50:
+                    raise ValueError('ATM_PAPER_LIMIT must be 1..50')
+                run_models(client, emit, symbols, mode, limit)
+            elif mode in ('accounts', 'account_status'):
+                from paper_accounts import run_accounts
+                run_accounts(client, emit, symbols, 'start' if mode == 'accounts' else 'status',
+                             repository_root=ROOT, log_dir=LOG_DIR)
+            elif mode == 'monitor':
+                seconds = int(os.environ.get('ATM_PAPER_MONITOR_SECONDS', '0'))
+                if not 0 <= seconds <= 86400:
+                    raise ValueError('ATM_PAPER_MONITOR_SECONDS must be 0 (until target exits) or 1..86400')
+                interval = int(os.environ.get('ATM_PAPER_MONITOR_INTERVAL', '30'))
+                if not 5 <= interval <= 60:
+                    raise ValueError('ATM_PAPER_MONITOR_INTERVAL must be 5..60')
+                deadline = time.monotonic() + seconds if seconds else math.inf
+                identity = (client.pid, client.created)
+                next_sample = time.monotonic()
+                emit('paper_monitor_started', pid=client.pid, created=client.created,
+                     interval_seconds=interval, missing_samples=0, completed_samples=0)
+                while True:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(min(max(0, next_sample-time.monotonic()), max(0, deadline-time.monotonic())))
+                    if time.monotonic() >= deadline:
+                        break
+                    if not client.process.is_running():
+                        emit('paper_monitor_complete', pid=client.pid, reason='original_target_exited',
+                             missing_samples=missing_samples, completed_samples=completed_samples)
+                        break
+                    if not client.assistants:
+                        operation = 'monitor_reconnect'
+                        stage = 'monitor reconnect target/config validation and IPC setup'
+                        try:
+                            client = LiveClient(symbols)
+                        except OSError as error:
+                            if not checked_monitor_contention(error, client):
+                                raise
+                            missing_samples += 1
+                            next_sample = time.monotonic() + interval
+                            emit('paper_monitor_sample_skipped', pid=client.pid,
+                                 stage=getattr(error, '_paper_stage', stage), operation=operation,
+                                 missing_samples=missing_samples, completed_samples=completed_samples,
+                                 skip_reason='checked_loopback_gui_listener_contention',
+                                 next_sample_delay_seconds=interval, mutation_retry=False,
+                                 **safe_error(error))
+                            continue
+                        if (client.pid, client.created) != identity:
+                            raise RuntimeError('Monitor target launch identity changed')
+                    operation = 'monitor_sample'
+                    sample_started = time.monotonic()
+                    try:
+                        analyzer = analyzer_status(client)
+                        monitor_sample(client, symbols, analyzer, missing_samples, completed_samples)
+                    except ReadOnlyQueryTimeout as error:
+                        if client.attempted_mutations != 0:
+                            raise
+                        timed_out_operation = client.operation
+                        timed_out_stage = client.stage
+                        # Revalidate before accepting a missing read sample. A
+                        # dead/replaced target or changed collection flags fails.
+                        client.validate()
+                        missing_samples += 1
+                        client.close()
+                        next_sample = time.monotonic() + interval
+                        emit('paper_monitor_sample_skipped', pid=client.pid,
+                             stage=timed_out_stage, operation=timed_out_operation,
+                             missing_samples=missing_samples, completed_samples=completed_samples,
+                             skip_reason='read_only_query_timeout',
+                             sample_elapsed_ms=(time.monotonic()-sample_started)*1000,
+                             next_sample_delay_seconds=interval, mutation_retry=False,
+                             **safe_error(error))
+                        continue
+                    completed_samples += 1
+                    emit('paper_monitor_sample_timing', sample_elapsed_ms=(time.monotonic()-sample_started)*1000,
+                         missing_samples=missing_samples, completed_samples=completed_samples)
+                    # Yield the live-gui listener between low-load samples so a
+                    # separate explicit controller can inspect or stop paper trading.
+                    client.close()
+                    next_sample = time.monotonic() + interval
+            else:
+                analyzer_status(client)
+            emit('paper_run_complete', mode=mode, pid=client.pid,
+                 attempted_mutations=client.attempted_mutations,
+                 missing_samples=missing_samples, completed_samples=completed_samples,
+                 elapsed_seconds=time.monotonic()-started, shutdown=False)
+        except Exception as error:
+            if (mode == 'monitor' and client is not None and isinstance(error, client.psutil.NoSuchProcess) and
+                    getattr(error, 'pid', None) == client.pid and not client.process.is_running()):
+                emit('paper_monitor_complete', pid=client.pid, reason='original_target_exited',
+                     missing_samples=missing_samples, completed_samples=completed_samples)
+                return
+            emit('paper_run_error', mode=mode,
+                 stage=getattr(error, '_paper_stage', stage if operation == 'monitor_reconnect' or client is None else client.stage),
+                 operation=getattr(error, '_paper_operation', operation if operation == 'monitor_reconnect' or client is None else client.operation),
+                 attempted_mutations=client.attempted_mutations if client is not None else 0,
+                 missing_samples=missing_samples, completed_samples=completed_samples,
+                 retry=False, **safe_error(error))
+            self.fail('Live paper runner failed: ' + type(error).__name__ + '; no retry')
+        finally:
+            if client is not None:
+                client.close()

@@ -39,6 +39,11 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_live_paper': Path('live/test_live_paper.py'),
+                         'test_live_paper_performance': Path('live/test_live_paper_performance.py'),
+                         'test_live_paper_retention': Path('live/test_live_paper_retention.py'),
+                         'paper_models': Path('live/paper_models.py'),
+                         'paper_statistics': Path('live/paper_statistics.py'),
                          'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
                          'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
                          'test_live_multisymbol_http': Path('live/test_live_multisymbol_http.py'),
