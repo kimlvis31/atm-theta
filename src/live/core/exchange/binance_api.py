@@ -1646,6 +1646,8 @@ class BinanceAPIManager:
         # Only recent recovery may bypass a DM head; ordinary deque order stays FIFO.
         # Futures remain attached to their original requests while another request runs.
         self.__recentRecoverySelection = None
+        self.__recentRecoveryReclaim = False
+        self.__recentRecoveryFutureCount = None
         if not frs_bsp and getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0):
             recovery = getattr(self, '_BinanceAPIManager__recentRecoveryActive', None)
             if recovery is not None:
@@ -1679,6 +1681,7 @@ class BinanceAPIManager:
                     break
             self.__recentRecoveryActive = recovery
             chooseRecovery = recovery and (not general or not getattr(self, '_BinanceAPIManager__recentRecoveryLastTurn', False))
+            selectedRequest = None
             if recovery or general:
                 if chooseRecovery:
                     candidate, fp, _ = recovery
@@ -1689,6 +1692,34 @@ class BinanceAPIManager:
                 selectedRequest = recovery[2] if chooseRecovery else self.__binance_fetchRequests[candidate][(candidateTarget, 'dm')][0]
                 self.__recentRecoverySelection = (candidate, candidateTarget, selectedRequest)
                 self.__recentRecoveryLastTurn = bool(chooseRecovery)
+
+            if ((not chooseRecovery or general is None)
+                    and not self.__binance_fetchRequests_dmCausePause):
+                owners = []
+                recoveryFutureCount = self.__countRecoveryOutstandingFutures(owners = owners)
+                self.__recentRecoveryFutureCount = recoveryFutureCount
+                # Reclaim on a general turn, leaving the next recent turn available.
+                if recoveryFutureCount >= 19:
+                    readyOwner = None
+                    readyPriority = None
+                    for candidate, candidateTarget, request, future in owners:
+                        if candidate not in sd or not future.done():
+                            continue
+                        fp = next((fp for fp in (0, 1, 2) if candidate in frs_sbp[fp]), None)
+                        if fp is None:
+                            continue
+                        if request is selectedRequest:
+                            readyOwner = (candidate, fp, candidateTarget, request)
+                            break
+                        ownerPriority = (fp, ('kline', 'depth', 'aggTrade', 'metric').index(candidateTarget))
+                        if readyPriority is None or ownerPriority < readyPriority:
+                            readyOwner = (candidate, fp, candidateTarget, request)
+                            readyPriority = ownerPriority
+                    if readyOwner is not None:
+                        candidate, fp, candidateTarget, request = readyOwner
+                        fetchTarget = (candidate, fp)
+                        self.__recentRecoverySelection = (candidate, candidateTarget, request)
+                        self.__recentRecoveryReclaim = True
 
         #[3]: Target Process
         symbol, priority = fetchTarget
@@ -1885,6 +1916,8 @@ class BinanceAPIManager:
         frs       = self.__binance_fetchRequests
         vExecutor = self.__binance_visionExecutor
         func_gbvf = self.__getBinanceVisionFiles
+        recoveryFutureCount = getattr(self, '_BinanceAPIManager__recentRecoveryFutureCount', None)
+        self.__recentRecoveryFutureCount = None
 
         #[2]: Fetch Request Check (Prioritize Stream Cause)
         frs_symbol = frs[symbol]
@@ -1918,7 +1951,12 @@ class BinanceAPIManager:
             fr['_lastSelectedAt'] = time.monotonic()
             fr['_selections'] = fr.get('_selections', 0)+1
         recoveryScheduling = cause == 'dm' and bool(getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0))
-        recoveryFutureCount = self.__countRecoveryOutstandingFutures() if recoveryScheduling else 0
+        recoveryReclaim = recoveryScheduling and getattr(self, '_BinanceAPIManager__recentRecoveryReclaim', False)
+        if recoveryScheduling:
+            if recoveryFutureCount is None:
+                recoveryFutureCount = self.__countRecoveryOutstandingFutures()
+        else:
+            recoveryFutureCount = 0
 
         #[4]: If Pending, Check If There Is A Need To Check Data Availability From Binance Vision, And Submit Check Task If Do
         if fr['_status'] == 'pending':
@@ -1983,6 +2021,10 @@ class BinanceAPIManager:
             for taskIndex, task in enumerate(tasks_incomplete):
                 #[7-1-1]: Handling Limit Check
                 task_status_prev = task['status']
+                # Leave reclaimed slots available to the next regular/recovery turn.
+                if task_status_prev == 'pending' and recoveryReclaim:
+                    dispatchBlocked = True
+                    continue
                 headRetry = cause == 'dm' and taskIndex == 0 and nHandlingTasks == 19
                 if recoveryScheduling and not fr.get('recentRecovery', False) and taskIndex == 0 and nHandlingTasks == 18:
                     headRetry = True
@@ -2202,14 +2244,27 @@ class BinanceAPIManager:
             except Exception:
                 pass
 
-    def __countRecoveryOutstandingFutures(self):
+    def __countRecoveryOutstandingFutures(self, owners = None):
         count = 0
-        for requests in self.__binance_fetchRequests.values():
-            for queue in requests.values():
+        for symbol, requests in self.__binance_fetchRequests.items():
+            for (target, cause), queue in requests.items():
                 for request in queue:
-                    if request.get('_GBVFFuture') is not None:
+                    future = request.get('_GBVFFuture')
+                    if future is not None:
                         count += 1
-                    count += sum(task.get('future') is not None for task in request.get('_tasks') or ())
+                    if owners is None:
+                        count += sum(task.get('future') is not None for task in request.get('_tasks') or ())
+                        continue
+                    eligible = cause == 'dm' and (request is queue[0] or request.get('recentRecovery', False))
+                    if eligible and future is not None:
+                        owners.append((symbol, target, request, future))
+                    for task in request.get('_tasks') or ():
+                        future = task.get('future')
+                        if future is None:
+                            continue
+                        count += 1
+                        if eligible:
+                            owners.append((symbol, target, request, future))
         return count
 
     def __pauseFetchRequestCurrentTarget(self, preserveFutures = False):

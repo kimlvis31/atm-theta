@@ -737,6 +737,77 @@ class RecentMetricRecoveryCheckpoint(unittest.TestCase):
         for future in futures:
             future.cancel.assert_not_called()
 
+    def test_full_global_vision_limit_still_advances_existing_other_symbol_owners(self):
+        from concurrent.futures import Future
+
+        symbols = self.api._BinanceAPIManager__binance_TWM_StreamingData
+        for symbol, priority in (('BNBUSDT', 1), ('ZECUSDT', 0), ('UNIUSDT', 2)):
+            symbols[symbol] = {'fetchPriority': priority}
+            self.api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority[priority].add(symbol)
+
+        # BNB recovery and ZEC ordinary requests compete with unrelated UNI owners.
+        recovery = self.register('BNBUSDT', requestID=31, recentRecovery=True)
+        ordinary = self.register('ZECUSDT', requestID=32)
+        metric_owner = self.register('UNIUSDT', requestID=33)
+        agg_owner = self.register('UNIUSDT', target='aggTrade', requestID=34)
+
+        events = []
+        owner_futures = []
+        for request, count in ((metric_owner, 17), (agg_owner, 2)):
+            tasks = []
+            for _ in range(count):
+                future = Future()
+                future.set_result({'files': []})
+                owner_futures.append(future)
+                tasks.append({'source': 'VISION', 'status': 'waitingResult', 'future': future})
+            request['_status'] = 'handleTasks'
+            request['_tasks'] = tasks
+
+        def complete_owner_task(**kwargs):
+            task = kwargs['fetchTask']
+            self.assertTrue(task['future'].done())
+            events.append(('owner', kwargs['symbol'], kwargs['requestID']))
+            task['future'] = None
+            task['status'] = 'complete'
+
+        executor = Mock()
+        submit_future = Future()
+        def submit(*args, **kwargs):
+            events.append(('submit', kwargs.get('symbol')))
+            return submit_future
+        executor.submit.side_effect = submit
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {
+            ('VISION', 'metric'): complete_owner_task,
+            ('VISION', 'aggTrade'): complete_owner_task,
+        }
+
+        self.assertEqual(self.api._BinanceAPIManager__countRecoveryOutstandingFutures(), 19)
+        self.assertFalse(self.api._BinanceAPIManager__binance_fetchRequests_dmCausePause)
+        self.assertFalse(self.api._BinanceAPIManager__binance_fetchBlock)
+
+        # The first turn selects recovery. The second turn reclaims a completed
+        # existing owner; the third returns to recovery and submits its discovery.
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(recovery['_selections'], 1)
+        self.assertFalse(events)
+        self.api._BinanceAPIManager__processFetchRequests()
+        self.assertTrue(events, 'Existing UNI futures were never selected for result handling')
+        self.assertEqual(events[0][0:2], ('owner', 'UNIUSDT'))
+        selected_owner = metric_owner if events[0][2] == 33 else agg_owner
+        self.assertTrue(all(task['status'] == 'complete' and task['future'] is None
+                            for task in selected_owner['_tasks']))
+        self.assertTrue(all(not future.cancelled() for future in owner_futures))
+        self.assertEqual((recovery['_status'], ordinary['_status']), ('pending', 'pending'))
+        self.api._BinanceAPIManager__processFetchRequests()
+        executor.submit.assert_called_once()
+        self.assertEqual(events[-1], ('submit', 'BNBUSDT'))
+        self.assertEqual(recovery['_status'], 'GBVF_waiting')
+        self.assertIs(recovery['_GBVFFuture'], submit_future)
+        self.assertEqual(ordinary['_status'], 'pending')
+        self.assertEqual(self.api._BinanceAPIManager__countRecoveryOutstandingFutures(),
+                         20-len(selected_owner['_tasks']))
+
     def test_recovery_dispatch_still_obeys_pause_and_ack_row_budget(self):
         task = {'data': [(START, START+59, 1, 2, 3)]}
         dispatch = self.api._BinanceAPIManager__dispatchHistoryData
