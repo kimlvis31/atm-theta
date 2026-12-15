@@ -7,6 +7,8 @@ ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
 ATM_MULTI_TIMING=stages samples sanitized query categories only, without table reads.
 Lock waits add one bounded catalog-only evidence query; errors do not stop sampling.
 ATM_MULTI_TIMING=locks takes one such snapshot and exits (no process/symbol inputs).
+ATM_MULTI_TIMING=metric_scope takes one catalog-only writer/chunk-lock snapshot.
+It requires no process/symbol inputs and never reads market rows or returns SQL.
 ATM_MULTI_FOLLOW=1 removes the time limit and ATM_MULTI_UNTIL requirement,
 while retaining PID/creation-time checks and stopping when that identity exits.
 ATM_MULTI_TIMING=tcp independently observes Windows API-process external TCP/443
@@ -84,6 +86,74 @@ SELECT waiting.pid, cardinality(waiting.blockers),
   FROM (SELECT lock_type, lock_mode, relation_oid FROM pending
         WHERE pending.pid=waiting.pid LIMIT 4) limited), '[]'::jsonb)
 FROM waiting ORDER BY waiting.pid"""
+
+
+# One bounded catalog snapshot. Relation locks accumulate for the transaction;
+# they are not evidence that every locked chunk was scanned by the current query.
+# Only direct public.metrics children are mapped; other relations are unattributed.
+METRIC_SCOPE = r"""WITH activity AS MATERIALIZED (
+ SELECT pid, leader_pid, state, wait_event_type, wait_event, query_start, xact_start,
+        query, CASE
+ WHEN lower(query) ~ '^\s*with\s+incoming\s*\(time,\s*symbol\)' THEN 'metric_partial_readback'
+ WHEN lower(query) ~ '^\s*select count\(\*\) from metrics stored join' THEN 'metric_conflict_check'
+ WHEN lower(query) ~ '^\s*insert into metrics' THEN 'metric_insert'
+ END AS kind
+ FROM pg_stat_activity
+ WHERE datname=current_database() AND pid<>pg_backend_pid()
+), leaders AS MATERIALIZED (
+ SELECT * FROM activity WHERE state='active' AND leader_pid IS NULL AND kind IS NOT NULL
+ ORDER BY pid LIMIT 16
+), members AS MATERIALIZED (
+ SELECT a.* FROM activity a JOIN leaders w ON COALESCE(a.leader_pid,a.pid)=w.pid
+), public_chunks AS MATERIALIZED (
+ SELECT c.oid AS original_oid, n.nspname AS original_namespace
+ FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid
+ JOIN pg_namespace n ON n.oid=c.relnamespace
+ WHERE i.inhparent='public.metrics'::regclass
+), locks AS MATERIALIZED (
+ SELECT l.pid, l.relation::bigint AS relation_oid, l.mode, l.granted,
+        r.original_namespace AS namespace
+ FROM pg_locks l JOIN members a ON a.pid=l.pid JOIN public_chunks r ON r.original_oid=l.relation
+ WHERE l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+), summaries AS MATERIALIZED (
+ SELECT COALESCE(a.leader_pid,a.pid) AS leader, l.mode, l.granted, l.namespace,
+        count(*) AS lock_count, count(DISTINCT l.relation_oid) AS relation_count
+ FROM locks l JOIN members a ON a.pid=l.pid GROUP BY 1,2,3,4
+)
+SELECT jsonb_build_object(
+ 'leaders_limit',16,
+ 'metric_chunk_count',(SELECT count(*) FROM public_chunks),
+ 'compressed_mapping_status','not_queried_other_relations_unattributed',
+ 'leaders_truncated',(SELECT count(*)>16 FROM activity WHERE state='active' AND leader_pid IS NULL AND kind IS NOT NULL),
+ 'query_buffer_bytes',pg_size_bytes(current_setting('track_activity_query_size')),
+ 'writers',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+   'backend',w.pid, 'kind',w.kind,
+   'parallel_workers',(SELECT count(*) FROM members m WHERE m.leader_pid=w.pid),
+   'query_visibility',CASE WHEN w.query IS NULL OR w.query='<insufficient privilege>' THEN 'unavailable'
+     WHEN octet_length(w.query)>=pg_size_bytes(current_setting('track_activity_query_size'))-4
+       THEN 'possibly_truncated' ELSE 'below_buffer_limit' END,
+   'query_bytes',octet_length(w.query),
+   'time_between_status',CASE WHEN w.query IS NULL OR w.query='<insufficient privilege>' THEN 'unavailable'
+     WHEN octet_length(w.query)>=pg_size_bytes(current_setting('track_activity_query_size'))-4
+       THEN 'possibly_truncated_not_extracted'
+     WHEN bounds IS NULL THEN 'complete_buffer_no_supported_terminal_between'
+     ELSE 'complete_buffer_terminal_between' END,
+   'between_start_epoch',CASE WHEN octet_length(w.query)<pg_size_bytes(current_setting('track_activity_query_size'))-4
+     THEN bounds[1]::float8 END,
+   'between_end_epoch',CASE WHEN octet_length(w.query)<pg_size_bytes(current_setting('track_activity_query_size'))-4
+     THEN bounds[2]::float8 END))
+ FROM leaders w LEFT JOIN LATERAL regexp_match(lower(w.query),
+   '\mtime\s+between\s+to_timestamp\(\s*(-?[0-9]{1,16}(?:\.[0-9]{1,9})?)\s*\)\s+and\s+to_timestamp\(\s*(-?[0-9]{1,16}(?:\.[0-9]{1,9})?)\s*\)\s*;?\s*$') AS match(bounds) ON true), '[]'::jsonb),
+ 'activity',COALESCE((SELECT jsonb_agg(jsonb_build_object(
+   'backend',pid,'leader',COALESCE(leader_pid,pid),'parallel_worker',leader_pid IS NOT NULL,
+   'active',state='active','wait_type',wait_event_type,'wait',wait_event,
+   'statement_seconds',EXTRACT(EPOCH FROM clock_timestamp()-query_start)::float8,
+   'transaction_seconds',EXTRACT(EPOCH FROM clock_timestamp()-xact_start)::float8)) FROM members), '[]'::jsonb),
+ 'lock_summary',COALESCE((SELECT jsonb_agg(to_jsonb(s)) FROM summaries s), '[]'::jsonb),
+ 'chunk_relation_locks',COALESCE((SELECT jsonb_agg(to_jsonb(d)) FROM (
+   SELECT * FROM locks ORDER BY pid,relation_oid,mode,granted LIMIT 64) d), '[]'::jsonb),
+ 'chunk_relation_locks_total',(SELECT count(*) FROM locks),
+ 'chunk_relation_locks_truncated',(SELECT count(*)>64 FROM locks))"""
 
 
 class ObservationStopped(Exception):
@@ -261,12 +331,41 @@ class LiveMultisymbolTiming(unittest.TestCase):
             from live_tcp_observer import observe
             observe(emit)
             return
-        if mode not in ('observe', 'stages', 'locks'):
+        if mode not in ('observe', 'stages', 'locks', 'metric_scope'):
             self.skipTest('Explicit ATM_MULTI_TIMING required')
         conn = None
         reason = 'failed'
         cycles = snapshots = 0
         try:
+            if mode == 'metric_scope':
+                conn = connect()
+                end = time.monotonic()+2.0
+
+                def scope_deadline():
+                    if time.monotonic() >= end:
+                        raise ObservationStopped('deadline')
+
+                with conn.cursor() as cursor:
+                    cursor.execute("SET jit = off")
+                    cursor.execute("SET statement_timeout = '350ms'")
+                    cursor.execute("SET lock_timeout = '100ms'")
+                rows, report = query(conn, METRIC_SCOPE, None, scope_deadline)
+                emit('metric_scope_snapshot', epoch=report['started_epoch'], query=report,
+                     evidence=rows[0][0], statement_timeout_ms=350, lock_timeout_ms=100,
+                     limitation='Single catalog snapshot; at most 16 active metric leaders and 64 '
+                                'detailed chunk relation locks. Lock summaries include all matched '
+                                'relation locks for selected leaders and workers. Locks accumulate '
+                                'through the transaction, not necessarily current-query scans or IO. '
+                                'Chunk identities come from direct pg_inherits children of public.metrics; '
+                                'chunk time ranges are not queried. Workers may exit during sampling. '
+                                'Below-buffer query capture plus a complete terminal time BETWEEN '
+                                'permits epoch extraction; near-limit text is never parsed. '
+                                'Permissions may hide writers; absent rows do not prove no writer. '
+                                'Compressed and other relation access cannot be attributed; '
+                                'no Timescale catalogs or market rows are read.')
+                cycles = 1
+                reason = 'snapshot_complete'
+                return
             if mode == 'locks':
                 conn = connect()
                 end = time.monotonic()+2.0
