@@ -424,14 +424,42 @@ class BinanceAPIManager:
         if self.__connection_network and self.__connection_network_first: 
             self.__connection_network_first = False
             time.sleep(5)
-        if self.__connection_network: self.__connection_binance = self.__checkBinanceConnection()
-        else:                         self.__connection_binance = _CONNECTIONSTATUS_BINANCE_DISCONNECTED
+        networkTimeoutFallback = (not self.__connection_network
+                                  and self.__connection_network_exception == 'TimeoutError'
+                                  and self.__connection_serverAvailable
+                                  and not self.__connection_network_first
+                                  and self.__connection_binance == _CONNECTIONSTATUS_BINANCE_CONNECTED
+                                  and self.__binance_client_default is not None
+                                  and not self.__binance_client_users
+                                  and not self.__binance_activatedAccounts_LocalIDs
+                                  and not self.__binance_createdOrders
+                                  and not self.__binance_fetchBlock
+                                  and time.time() >= self.__binance_fetchRetryAfter)
+        if self.__connection_network or networkTimeoutFallback:
+            self.__connection_binance = self.__checkBinanceConnection()
+        else:
+            self.__connection_binance = _CONNECTIONSTATUS_BINANCE_DISCONNECTED
+        if networkTimeoutFallback:
+            self.__connection_network = (self.__connection_binance_exception is None
+                                         and type(self.__connection_binance) is int
+                                         and self.__connection_binance == _CONNECTIONSTATUS_BINANCE_CONNECTED)
+            try:
+                now = time.time()
+                if 60 <= now-getattr(self, '_BinanceAPIManager__connection_networkTimeoutDiagnostic_s', 0):
+                    self.__connection_networkTimeoutDiagnostic_s = now
+                    self.__logger(message = (f"Network Probe Timeout: unix_s={now} pid={os.getpid()} "
+                                             f"network_exception=TimeoutError binance_checked=True "
+                                             f"binance_status={self.__connection_binance if type(self.__connection_binance) is int else None} "
+                                             f"binance_exception={self.__connection_binance_exception} "
+                                             f"market_data_connection_preserved={self.__connection_network}"),
+                                  logType = 'Diagnostic', color = 'light_yellow')
+            except: pass
         serverAvailable = self.__connection_network and self.__connection_binance == _CONNECTIONSTATUS_BINANCE_CONNECTED
 
         #[2]: Connection status update handling
         if self.__connection_serverAvailable != serverAvailable:
             try:
-                binanceSkipped = not self.__connection_network
+                binanceSkipped = not (self.__connection_network or networkTimeoutFallback)
                 binanceException = None if binanceSkipped else self.__connection_binance_exception
                 binanceStatus = self.__connection_binance if not binanceSkipped and binanceException is None and type(self.__connection_binance) is int else None
                 self.__logger(message = (f"Connection State Transition: unix_s={time.time()} pid={os.getpid()} "

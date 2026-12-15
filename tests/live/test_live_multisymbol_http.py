@@ -1629,14 +1629,14 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
             self.invoke(api)
             self.assertFalse(self.transitions(output), 'Steady normal checks must not emit transition diagnostics')
             client.get_system_status.reset_mock()
-            sock.connect.side_effect = TimeoutError('private-url?token=secret-network')
+            sock.connect.side_effect = OSError('private-url?token=secret-network')
             self.invoke(api)
             self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
             self.assertFalse(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols)
             client.get_system_status.assert_not_called()
             message = self.transitions(output)[0]
             for field in ('unix_s=', 'pid=', 'available_before=True available_after=False',
-                          'network=False network_exception=TimeoutError',
+                          'network=False network_exception=OSError',
                           'binance_skipped=True binance_status=None binance_exception=None',
                           'onServerUnavailable_entering=True'):
                 self.assertIn(field, message)
@@ -1654,6 +1654,88 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
                           'onServerUnavailable_entering=False'):
                 self.assertIn(field, recovered)
             self.assertEqual(len(self.transitions(output)), 2)
+
+    def test_google_timeout_preserves_available_market_state_only_on_status_zero(self):
+        from live.core.exchange import binance_api as module
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            symbols = api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols
+            streaming = {'SYMBOL00': {'subscriptions': [('offline', 0)], 'data': [1, 2]}}
+            api._BinanceAPIManager__binance_TWM_StreamingData = streaming
+            manager = api._BinanceAPIManager__binance_TWM
+            manager.reset_mock()
+            output.clear()
+            client.get_system_status.reset_mock()
+            sock.connect.side_effect = TimeoutError('secret-timeout-payload')
+            for _ in range(2):
+                self.invoke(api)
+                self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertIs(api._BinanceAPIManager__binance_client_default, client)
+                self.assertIs(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols, symbols)
+                self.assertEqual(len(symbols), 50)
+                self.assertIs(api._BinanceAPIManager__binance_TWM_StreamingData, streaming)
+                self.assertIs(api._BinanceAPIManager__binance_TWM, manager)
+            self.assertEqual(client.get_system_status.call_count, 2)
+            manager.stop.assert_not_called()
+            self.assertFalse(manager.method_calls)
+            self.assertFalse(self.transitions(output))
+            self.assertNotIn('secret-timeout-payload', str(output))
+
+    def test_google_timeout_failed_binance_status_or_exception_disconnects(self):
+        from live.core.exchange import binance_api as module
+        for status in (1, 7, None, '0', False, 0.0, 'secret-status'):
+            with self.subTest(status=status), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                output.clear()
+                client.get_system_status.reset_mock()
+                client.get_system_status.return_value = {'status': status}
+                sock.connect.side_effect = TimeoutError('offline timeout')
+                self.invoke(api)
+                client.get_system_status.assert_called_once_with()
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertFalse(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols)
+                message = self.transitions(output)[0]
+                self.assertIn('binance_skipped=False', message)
+                self.assertIn(f'binance_status={status if type(status) is int else None} binance_exception=None', message)
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            output.clear()
+            client.get_system_status.reset_mock()
+            client.get_system_status.side_effect = RuntimeError('secret-binance-error')
+            sock.connect.side_effect = TimeoutError('offline timeout')
+            self.invoke(api)
+            client.get_system_status.assert_called_once_with()
+            self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+            self.assertIn('binance_skipped=False binance_status=None binance_exception=RuntimeError',
+                          self.transitions(output)[0])
+            self.assertNotIn('secret-binance-error', str(output))
+
+    def test_google_timeout_ineligible_paths_keep_existing_skip(self):
+        from live.core.exchange import binance_api as module
+        cases = {'startup': {}, 'already_unavailable': {'connection_serverAvailable': False},
+                 'missing_client': {'binance_client_default': None},
+                 'user_client': {'binance_client_users': {'offline': {}}},
+                 'active_account': {'binance_activatedAccounts_LocalIDs': ['offline']},
+                 'created_order': {'binance_createdOrders': {'offline': {}}},
+                 'fetch_block': {'binance_fetchBlock': True},
+                 'retry_after': {'binance_fetchRetryAfter': START+60},
+                 'prior_binance_unavailable': {'connection_binance': 1},
+                 'first_network': {'connection_network_first': True}}
+        for case, changes in cases.items():
+            with self.subTest(case=case), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                if case != 'startup':
+                    self.invoke(api)
+                for field, value in changes.items():
+                    setattr(api, '_BinanceAPIManager__'+field, value)
+                client.get_system_status.reset_mock()
+                sock.connect.side_effect = TimeoutError('offline timeout')
+                self.invoke(api)
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                client.get_system_status.assert_not_called()
 
     def test_binance_exception_status_and_sensitive_payload(self):
         from live.core.exchange import binance_api as module
@@ -1720,24 +1802,57 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
         root = Path(subprocess.check_output(['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
         head = subprocess.check_output(['git', '-C', str(root), 'show', 'HEAD:'+source.relative_to(root).as_posix()])
         candidate = source.read_bytes()
-        variants = {}
-        diagnostics = {}
-        for name, data in (('head', head), ('candidate', candidate)):
+        original_revision = '1d67265ef83105b74ddc5dfb27329adfe2517199'
+        def load_variant(name, data):
             module = types.ModuleType('_connection_diagnostic_'+name)
             module.__file__ = str(source)
             exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
-            variants[name] = module
+            return module
+
+        def timeout_outcome(module):
+            with self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                client.get_system_status.reset_mock()
+                sock.connect.side_effect = TimeoutError('offline Google timeout')
+                self.invoke(api)
+                return dict(available=api._BinanceAPIManager__connection_serverAvailable,
+                    symbols=len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols),
+                    binance_checks=client.get_system_status.call_count)
+
+        original_outcome = dict(available=False, symbols=0, binance_checks=0)
+        fixed_outcome = dict(available=True, symbols=50, binance_checks=1)
+        head_outcome = timeout_outcome(load_variant('current_head', head))
+        self.assertIn(head_outcome, (original_outcome, fixed_outcome),
+                      'HEAD timeout behavior must match the original or corrected contract')
+        baseline_revision = original_revision if head_outcome == fixed_outcome else 'HEAD'
+        baseline = (subprocess.check_output(['git', '-C', str(root), 'show',
+                    original_revision+':'+source.relative_to(root).as_posix()])
+                    if baseline_revision == original_revision else head)
+        variants = {}
+        diagnostics = {}
+        for name, data in (('baseline', baseline), ('candidate', candidate)):
+            variants[name] = load_variant(name, data)
             diagnostics[name] = b'Connection State Transition: ' in data
         records = []
-        for scope in ('steady_checks', 'initialized_failure_recovery'):
+        scopes = ('steady_checks', 'initialized_failure_recovery', 'google_timeout_binance_healthy')
+        reproduction = {}
+        for name, module in variants.items():
+            reproduction[name] = timeout_outcome(module)
+        self.assertEqual(reproduction['baseline'], original_outcome,
+                         'Unchanged pre-fix baseline must reproduce the original timeout teardown')
+        self.assertEqual(reproduction['candidate'], fixed_outcome)
+        for scope in scopes:
             for iteration in range(21):
-                for name in (('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')):
+                for name in (('baseline', 'candidate') if iteration % 2 == 0 else ('candidate', 'baseline')):
                     module = variants[name]
                     with self.boundary(module) as (output, sock, client, ipcA):
-                        if scope == 'steady_checks':
+                        if scope in ('steady_checks', 'google_timeout_binance_healthy'):
                             api = self.initialized(module, ipcA)
                             self.invoke(api)
                             output.clear()
+                            if scope == 'google_timeout_binance_healthy':
+                                sock.connect.side_effect = TimeoutError('offline Google timeout')
                         # Equal cleanup outside each measured interval; GC stays enabled.
                         gc.collect()
                         collections_before = [generation['collections'] for generation in gc.get_stats()]
@@ -1745,38 +1860,45 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
                         if scope == 'steady_checks':
                             for _ in range(200):
                                 self.invoke(api)
+                        elif scope == 'google_timeout_binance_healthy':
+                            self.invoke(api)
                         else:
                             api = self.initialized(module, ipcA)
                             self.invoke(api)
                             api._BinanceAPIManager__binance_TWM_StreamingData = {
                                 f'SYMBOL{index:02d}': {'subscriptions': [('offline', index)]} for index in range(50)}
-                            sock.connect.side_effect = TimeoutError('offline failure')
+                            sock.connect.side_effect = OSError('offline failure')
                             self.invoke(api)
                             sock.connect.side_effect = None
                             self.invoke(api)
                         elapsed = time.perf_counter_ns()-started
                         collections = [generation['collections']-before for generation, before
                                        in zip(gc.get_stats(), collections_before)]
-                        self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
-                        self.assertEqual(len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols), 50)
+                        expected_available = scope != 'google_timeout_binance_healthy' or name == 'candidate'
+                        self.assertEqual(api._BinanceAPIManager__connection_serverAvailable, expected_available)
+                        self.assertEqual(len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols),
+                                         50 if expected_available else 0)
                         if scope == 'steady_checks':
                             self.assertFalse(self.transitions(output))
-                        else:
+                        elif scope == 'initialized_failure_recovery':
                             self.assertEqual(len(api._BinanceAPIManager__binance_TWM_StreamingData_SubscriptionsBackUp), 50)
                             self.assertEqual(len(self.transitions(output)), 3 if diagnostics[name] else 0)
                         if iteration:
                             records.append(dict(scope=scope, variant=name, iteration=iteration,
                                                 elapsed_ns=elapsed, gc_collections=collections))
         summary = []
-        for scope in ('steady_checks', 'initialized_failure_recovery'):
+        for scope in scopes:
             for name in variants:
                 values = [row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]
                 summary.append(dict(scope=scope, variant=name, samples=len(values), mean_ns=statistics.mean(values), median_ns=statistics.median(values)))
         print(json.dumps(dict(event='connection_diagnostic_benchmark', head_sha256=hashlib.sha256(head).hexdigest(),
+            baseline_revision=baseline_revision, baseline_sha256=hashlib.sha256(baseline).hexdigest(),
+            current_head_timeout_outcome=head_outcome,
             candidate_sha256=hashlib.sha256(candidate).hexdigest(), symbols=50, warmups_per_scope_variant=1,
             steady_checks_per_sample=200, samples=records, summary=summary, external_requests=0,
             diagnostic_present=diagnostics,
-            limitation='Complete unchanged sources, alternating order, fixed wall-clock input. gc.collect runs before each timed sample; GC remains enabled and generation collection deltas are recorded per sample. Steady scope includes actual checks; full scope includes actual initialization/config/logger, available/unavailable/recovery handlers and 50 subscription backup entries. External sockets, clients, websocket manager, executor, files, IPC and print are memory substitutes; startup sleep is suppressed. No real network/terminal latency.')), flush=True)
+            original_timeout_reproduction=reproduction,
+            limitation='Complete unchanged sources; baseline is HEAD when it reproduces the original teardown, otherwise the specified pre-fix revision. Alternating order, fixed wall-clock input. gc.collect runs before each timed sample; GC remains enabled and generation collection deltas are recorded per sample. Steady scope includes actual checks; full scope includes actual initialization/config/logger, available/unavailable/recovery handlers and 50 subscription backup entries. External sockets, clients, websocket manager, executor, files, IPC and print are memory substitutes; startup sleep is suppressed. No real network/terminal latency.')), flush=True)
 
 
 class OfflineRetryWindow(unittest.TestCase):
