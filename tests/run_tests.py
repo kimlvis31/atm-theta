@@ -39,6 +39,8 @@ OPTIONAL_TEST_MODULES = {'test_analyzer_memory': Path('live/test_analyzer_memory
                          'test_live_multisymbol_end': Path('live/test_live_multisymbol_end.py'),
                          'test_live_multisymbol_review': Path('live/test_live_multisymbol_review.py'),
                          'test_analyzer_integration': Path('live/test_analyzer_integration.py'),
+                         'test_analyzer_baseline': Path('live/test_analyzer_baseline.py'),
+                         'test_analyzer_delivery': Path('live/test_analyzer_delivery.py'),
                          'test_live_collection': Path('live/test_live_collection.py'),
                          'test_live_history_rate': Path('live/test_live_history_rate.py'),
                          'test_live_history_control': Path('live/test_live_history_control.py'),
