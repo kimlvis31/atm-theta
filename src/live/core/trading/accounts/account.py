@@ -462,22 +462,35 @@ class Account:
                 
                 if position['isolated']: wb = position['isolatedWalletBalance']
                 else:                    wb = asset['crossWalletBalance']
-                liqPrice = func_clp(positionSymbol    = symbol,
-                                    walletBalance     = wb,
-                                    quantity          = position['quantity'],
-                                    entryPrice        = position['entryPrice'],
-                                    currentPrice      = position['currentPrice'],
-                                    maintenanceMargin = position['maintenanceMargin'],
-                                    upnl              = position['unrealizedPNL'],
-                                    isolated          = position['isolated'],
-                                    mm_crossTotal     = asset['crossMaintenanceMargin'],
-                                    upnl_crossTotal   = asset['crossUnrealizedPNL'])
+                # During startup individual positions may be ready before their
+                # asset totals. Keep the price unknown until every input used
+                # by the existing liquidation formula is available.
+                liqInputsMissing = (wb is None or position['entryPrice'] is None or
+                                    position['currentPrice'] is None or position['maintenanceMargin'] is None or
+                                    (not position['isolated'] and (position['unrealizedPNL'] is None or
+                                                                  asset['crossMaintenanceMargin'] is None or
+                                                                  asset['crossUnrealizedPNL'] is None)))
+                if liqInputsMissing:
+                    liqPrice = None
+                else:
+                    liqPrice = func_clp(positionSymbol    = symbol,
+                                        walletBalance     = wb,
+                                        quantity          = position['quantity'],
+                                        entryPrice        = position['entryPrice'],
+                                        currentPrice      = position['currentPrice'],
+                                        maintenanceMargin = position['maintenanceMargin'],
+                                        upnl              = position['unrealizedPNL'],
+                                        isolated          = position['isolated'],
+                                        mm_crossTotal     = asset['crossMaintenanceMargin'],
+                                        upnl_crossTotal   = asset['crossUnrealizedPNL'])
                 position['liquidationPrice'] = None if liqPrice is None else round(liqPrice, position['precisions']['price'])
                 ep = position['entryPrice']
                 cp = position['currentPrice']
                 lp = position['liquidationPrice']
                 cr = position['commitmentRate']
-                if ep is not None and cp is not None:
+                if liqInputsMissing:
+                    position['riskLevel'] = None
+                elif ep is not None and cp is not None:
                     if lp is None: lp = 0
                     if   0 < quantity: rl = (ep-cp)/(ep-lp)
                     elif quantity < 0: rl = (cp-ep)/(lp-ep)

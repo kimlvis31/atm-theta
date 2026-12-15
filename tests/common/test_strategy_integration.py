@@ -1,11 +1,13 @@
 """Compare the original and current TEF decision paths without running a core."""
 from collections import deque
+from copy import deepcopy
 from itertools import product
 from pathlib import Path
 from statistics import mean, median
 from types import ModuleType
 from unittest import mock
 import os
+import math
 import subprocess
 import time
 import unittest
@@ -92,6 +94,96 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testRestoredCrossAccountWaitsForMissingSymbolPriceAndRecovers(self):
+        """Use the real virtual restart, stream, and public Account.update path."""
+        from live.core.trading.paper.account_virtual_server import VirtualAccount
+
+        symbols = ('BTCUSDT', 'ETHUSDT')
+        config = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
+        currencies = {symbol: {'quoteAsset': 'USDT', 'contractType': 'PERPETUAL',
+                               'precisions': {'price': 2, 'quantity': 3, 'quote': 8},
+                               'info_server': {'status': 'TRADING'}} for symbol in symbols}
+        output = Output()
+        analyses = mock.Mock()
+        analyses.isAttached.return_value = False
+        configurations = mock.Mock()
+        configurations.getConfiguration.return_value = None
+        virtual_boundary = mock.Mock()
+        last_klines = {}
+        arguments = dict(ipcA = output, tmConfig = config, accountStorage = output,
+                         currencies = currencies, currencies_lastKline = last_klines,
+                         virtualServer = virtual_boundary, currencyAnalyses = analyses,
+                         tradeConfigurations = configurations, localID = 'offline-cross-restart',
+                         accountType = account.ACCOUNT_TYPE_VIRTUAL, buid = None, hashedPassword = b'offline')
+        # Obtain persisted-shape fields through the real formatter, then restore
+        # two pre-existing cross positions without opening any account database.
+        formatted = account.Account(**arguments)
+        stored = deepcopy(formatted.getAccountDescription())
+        # Virtual persistence always has a numeric wallet for both base assets;
+        # Account's formatter initially leaves its imported live balances unknown.
+        for asset in stored['assets'].values():
+            asset['crossWalletBalance'] = 0.0
+        stored['assets']['USDT']['crossWalletBalance'] = 50.0
+        for symbol, quantity, entry in (('BTCUSDT', 1.0, 100.0), ('ETHUSDT', 2.0, 50.0)):
+            stored['positions'][symbol].update(quantity = quantity, entryPrice = entry,
+                                                isolated = False, leverage = 5,
+                                                isolatedWalletBalance = 0.0)
+        restored = account.Account(**arguments, assets = deepcopy(stored['assets']),
+                                   positions = deepcopy(stored['positions']))
+        server = VirtualAccount(config, currencies, 'offline-cross-restart',
+                                deepcopy(stored['assets']), deepcopy(stored['positions']))
+
+        def receive(symbol, price):
+            row = [1700000040, 1700000099, price, price, price, price, 1, 1, price, 1, price, True, 0]
+            last_klines[symbol] = row
+            server.onKlineStreamReceival(symbol, row)
+
+        receive('BTCUSDT', 110.0)
+        self.assertEqual(server.process(), [])
+        partial_assets = {item['asset']: item for item in server.getAssets()}
+        partial_positions = {item['symbol']: item for item in server.getPositions()}
+        for field in ('marginBalance', 'walletBalance', 'availableBalance'):
+            self.assertIsNone(partial_assets['USDT'][field])
+        self.assertIsNotNone(partial_positions['BTCUSDT']['maintMargin'])
+        self.assertIsNone(partial_positions['ETHUSDT']['maintMargin'])
+        self.assertIsNone(partial_positions['ETHUSDT']['unrealizedProfit'])
+        # Before the fix this exact public call raises None - float from
+        # computeLiquidationPrice: a ready BTC position with unknown asset totals.
+        restored.update(assets = server.getAssets(), positions = server.getPositions())
+        partial = restored.getAccountDescription()
+        self.assertEqual(partial['positions']['BTCUSDT']['quantity'], 1.0)
+        self.assertIsNone(partial['assets']['USDT']['crossMaintenanceMargin'])
+        self.assertIsNone(partial['positions']['BTCUSDT']['liquidationPrice'])
+        self.assertIsNone(partial['positions']['BTCUSDT']['riskLevel'])
+
+        receive('ETHUSDT', 55.0)
+        self.assertEqual(server.process(), [])
+        ready_assets = {item['asset']: item for item in server.getAssets()}
+        ready_positions = {item['symbol']: item for item in server.getPositions()}
+        # Cross initial margin is 110/5 + (2*55)/5 = 44, and total PNL is 20.
+        self.assertEqual(ready_assets['USDT']['crossWalletBalance'], 50.0)
+        self.assertEqual(ready_assets['USDT']['walletBalance'], 50.0)
+        self.assertEqual(ready_assets['USDT']['marginBalance'], 70.0)
+        self.assertEqual(ready_assets['USDT']['availableBalance'], 26.0)
+        restored.update(assets = server.getAssets(), positions = server.getPositions())
+        ready = restored.getAccountDescription()
+        self.assertEqual(ready['assets']['USDT']['crossMaintenanceMargin'],
+                         sum(item['maintMargin'] for item in ready_positions.values()))
+        self.assertEqual(ready['assets']['USDT']['crossUnrealizedPNL'], 20.0)
+        self.assertEqual(ready['assets']['USDT']['availableBalance'], 26.0)
+        for symbol, quantity, entry in (('BTCUSDT', 1.0, 100.0), ('ETHUSDT', 2.0, 50.0)):
+            with self.subTest(symbol = symbol):
+                position = ready['positions'][symbol]
+                self.assertEqual(position['quantity'], quantity)
+                self.assertEqual(position['entryPrice'], entry)
+                self.assertFalse(position['isolated'])
+                self.assertTrue(math.isfinite(position['liquidationPrice']))
+                self.assertGreater(position['liquidationPrice'], 0)
+                self.assertTrue(math.isfinite(position['riskLevel']))
+                self.assertFalse(position['_tradeHandlers'])
+        self.assertFalse(virtual_boundary.mock_calls)
+        self.assertFalse(output.errors)
+
     def testEquivalentTEFDecisionsAcrossCores(self):
         timestamp = int(time.time())//60*60
         for values in product((-1, 0, 1), ('BOTH', 'SHORT', 'LONG'),

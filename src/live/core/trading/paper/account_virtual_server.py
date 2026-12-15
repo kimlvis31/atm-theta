@@ -140,6 +140,13 @@ class VirtualAccount:
             position['leverage']               = position_ip['leverage']
             position['isolated']               = position_ip['isolated']
             position['isolatedWalletBalance']  = position_ip['isolatedWalletBalance']
+            asset = assets[position['quoteAsset']]
+            if position['isolated']:
+                asset['_positionSymbols_isolated'].add(symbol)
+                asset['_positionSymbols_crossed'].discard(symbol)
+            else:
+                asset['_positionSymbols_crossed'].add(symbol)
+                asset['_positionSymbols_isolated'].discard(symbol)
     
     def __formatNewAsset(self, assetName):
         #[1]: Asset Formatting
