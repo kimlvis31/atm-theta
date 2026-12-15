@@ -94,6 +94,57 @@ def _gaps(epochs, expected = None):
             'gapsOverTwiceInterval': sum(gap > 2 * expected for gap in gaps) if expected else None}
 
 
+def _output_observations(monitors, start = None, end = None):
+    """Bounded examples of unseen minute outputs; never infer delivery failure."""
+    previous, counts, examples = {}, Counter(), []
+    for monitor in monitors:
+        for item in monitor['analysis'] or []:
+            if not isinstance(item, dict):
+                continue
+            status = item.get('chronologicalStatus')
+            counts['staleSymbolObservations'] += int(status == 'stale')
+            identity = tuple(item.get(key) for key in ('code', 'symbol', 'analyzer'))
+            if not all(isinstance(value, str) and value for value in identity):
+                continue
+            timestamp = item.get('latestOutputTimestamp')
+            if (item.get('status') != 'ANALYZING' or not _number(timestamp)
+                    or timestamp % 60 or item.get('lastReceived') != timestamp):
+                previous.pop(identity, None)
+                continue
+            prior = previous.get(identity)
+            previous[identity] = (timestamp, monitor['epoch'])
+            if prior is None or timestamp - prior[0] <= 60:
+                continue
+            first = prior[0] + 60
+            last = timestamp - 60
+            if start is not None:
+                first = max(first, math.ceil(start / 60) * 60)
+            if end is not None:
+                last = min(last, (math.ceil(end / 60) - 1) * 60)
+            count = max(0, int((last - first) // 60) + 1)
+            if not count:
+                continue
+            counts['forwardJumpObservations'] += 1
+            counts['unseenMinuteTimes'] += count
+            received = item.get('paperReceived_ns')
+            for offset in range(min(count, 10 - len(examples))):
+                examples.append({'code': identity[0], 'symbol': identity[1], 'analyzer': identity[2],
+                                 'unseenOutputTimestamp': first + offset * 60,
+                                 'previousOutputTimestamp': prior[0], 'nextOutputTimestamp': timestamp,
+                                 'previousSampleEpochSeconds': prior[1],
+                                 'nextSampleEpochSeconds': monitor['epoch'],
+                                 'nextPaperReceived_ns': received if type(received) is int and received > 0 else None,
+                                 'outputGapSeconds': timestamp - prior[0]})
+    return {'staleSymbolObservations': counts['staleSymbolObservations'],
+            'forwardJumpObservations': counts['forwardJumpObservations'],
+            'unseenMinuteTimes': counts['unseenMinuteTimes'], 'examples': examples,
+            'limitation': 'Unseen minute times between consecutive valid ANALYZING observations are missing '
+                          'observer samples, not proof of lost outputs or measured latency. Stale observations '
+                          'are counted separately and may repeat an output. Only matching lastReceived and '
+                          'latestOutputTimestamp minute boundaries qualify; invalid observations reset continuity. '
+                          'Window edges and bounded log retention can censor gaps; examples are capped at 10.'}
+
+
 def _epoch(row):
     for key in ('sampleEpochSeconds', 'epoch', 'started_epoch'):
         if _number(row.get(key)):
@@ -527,6 +578,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                          'processTree': _gaps(tree_epochs, 5), 'paperMonitor': _gaps(monitor_epochs),
                          'databaseSnapshots': _gaps([item['started_epoch'] for item in snapshots])},
             'analysisReceiptObservations': dict(invalid_receipts),
+            'analysisOutputObservations': _output_observations(monitors, start, end),
             'database': _db_statistics(snapshots, symbols),
             'temperatureCelsius': {key: distribution([item.get(key) for item in temperatures])
                                    for key in TEMPERATURE_FIELDS},
@@ -559,6 +611,32 @@ def run_statistics(emit):
 
 
 class PaperStatisticsTests(unittest.TestCase):
+    def test_unseen_minutes_are_separate_from_stale_observations(self):
+        def monitor(epoch, timestamp, **changes):
+            item = {'code': 'PAPER_ZRXUSDT', 'symbol': 'ZRXUSDT', 'analyzer': 'Analyzer1',
+                    'status': 'ANALYZING', 'lastReceived': timestamp,
+                    'latestOutputTimestamp': timestamp, 'paperReceived_ns': 123,
+                    'chronologicalStatus': 'stale'}
+            item.update(changes)
+            return {'epoch': epoch, 'analysis': [item]}
+        rows = [monitor(1797367381, 1797367320), monitor(1797367501, 1797367440)]
+        result = _output_observations(rows)
+        self.assertEqual(result['unseenMinuteTimes'], 1)
+        self.assertEqual(result['staleSymbolObservations'], 2)
+        self.assertEqual(result['examples'][0]['unseenOutputTimestamp'], 1797367380)
+        self.assertEqual(result['examples'][0]['previousSampleEpochSeconds'], 1797367381)
+        self.assertEqual(result['examples'][0]['nextPaperReceived_ns'], 123)
+        self.assertEqual(_output_observations(rows, end = 1797367380)['unseenMinuteTimes'], 0)
+        self.assertEqual(_output_observations(rows, start = 1797367381)['unseenMinuteTimes'], 0)
+        changed = [rows[0], monitor(1797367501, 1797367440, analyzer = 'Analyzer2')]
+        self.assertEqual(_output_observations(changed)['unseenMinuteTimes'], 0)
+        invalid = monitor(1797367390, 1797367320, status = 'IDLE')
+        self.assertEqual(_output_observations([rows[0], invalid, rows[1]])['unseenMinuteTimes'], 0)
+        bounded = _output_observations([monitor(1, 60), monitor(2, 6000, paperReceived_ns = -1)])
+        self.assertEqual(bounded['unseenMinuteTimes'], 98)
+        self.assertEqual(len(bounded['examples']), 10)
+        self.assertIsNone(bounded['examples'][0]['nextPaperReceived_ns'])
+
     def test_memory_capacity_percent_and_missing_temperature_samples(self):
         self.assertEqual(_memory_usage(100, 25), {'bytes': 25, 'pct': 25.0})
         self.assertEqual(_memory_usage(100, 0), {'bytes': 0, 'pct': 0.0})
