@@ -19,6 +19,8 @@ uses c1aad6f by default, two 50-symbol minutes separated by 33 weeks, and an
 unrelated locked middle chunk; baseline must wait and current behavior is reported
 as observed (wait or avoidance), without treating a reproduced wait as avoidance.
 ATM_DIAG_STORAGE_LIVE_SHAPE=1 selects 50 symbols at 03:15/03:16 (100 rows).
+ATM_DIAG_STORAGE_AA=1 uses c1aad6f for both labels to measure timing noise.
+Timing uses 16 randomized, balanced pairs; resets and verification are untimed.
 Run: python tests/run_tests.py test_live_history_writer
 
 The caller owns the approved ephemeral container. No files, Docker commands,
@@ -483,6 +485,24 @@ class StorageCompressionGateTests(unittest.TestCase):
 
 
 class StorageChunkBoundsTests(unittest.TestCase):
+    @staticmethod
+    def diagnostic_count(worker, cursor, target, rows):
+        """Call the production reader when present; retain baseline paging."""
+        _, _, diagnostic, template = worker._Worker__storageConflictQueries(target)
+        reader = getattr(worker, '_Worker__storageDiagnosticCount', None)
+        total = 0
+        from psycopg2.extras import execute_values
+        for offset in range(0, len(rows), 1000):
+            page = rows[offset:offset+1000]
+            if reader is not None:
+                total += reader(cursor, target, diagnostic, template, page)
+            else:
+                bound = getattr(worker, '_Worker__storageTimeBoundedQuery', None)
+                bounded = bound(diagnostic, 'stored.time', page) if bound is not None else diagnostic
+                execute_values(cursor, bounded, page, template=template, page_size=1000)
+                total += cursor.fetchone()[0]
+        return total
+
     def testMetricRangeSubtractionMatchesOriginal(self):
         import subprocess
         import types
@@ -524,6 +544,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
         if os.environ.get('ATM_DIAG_STORAGE_CHUNK_BOUNDS') != '1':
             self.skipTest('Requires ATM_DIAG_STORAGE_CHUNK_BOUNDS=1 and the approved isolated lab')
         import statistics
+        import random
         import subprocess
         import types
         import psycopg2
@@ -536,8 +557,11 @@ class StorageChunkBoundsTests(unittest.TestCase):
         root = Path(subprocess.check_output(
             ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
         sparse = os.environ.get('ATM_DIAG_STORAGE_SPARSE') == '1'
-        baseline_ref = os.environ.get('ATM_DIAG_STORAGE_BASELINE') or ('c1aad6f' if sparse else 'fc85713')
+        aa = os.environ.get('ATM_DIAG_STORAGE_AA') == '1'
+        baseline_ref = os.environ.get('ATM_DIAG_STORAGE_BASELINE') or ('c1aad6f' if sparse or aa else 'fc85713')
         self.assertIn(baseline_ref, ('fc85713', 'c1aad6f'), 'Only fixed reviewed baseline revisions are allowed')
+        if aa:
+            self.assertEqual(baseline_ref, 'c1aad6f', 'A/A requires the same c1aad6f baseline for both labels')
         revision = subprocess.check_output(
             ['git', '-C', str(root), 'rev-parse', baseline_ref+'^{commit}'], text=True).strip()
         baseline = subprocess.check_output(
@@ -546,7 +570,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
         original = types.ModuleType('_storage_chunk_bounds_baseline')
         original.__file__ = str(source)
         exec(compile(baseline, str(source)+'@'+revision, 'exec'), original.__dict__)
-        variants = {'old': original, 'new': market}
+        variants = {'old': original, 'new': original if aa else market}
         live_shape = sparse or os.environ.get('ATM_DIAG_STORAGE_LIVE_SHAPE') == '1'
         count, pairs = (100 if live_shape else 1001), 16
         symbols = tuple(f'BOUNDS_{index:02d}' for index in range(50)) if live_shape else ('BOUNDS_A', 'BOUNDS_B')
@@ -621,10 +645,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
                     worker, updates = workers[module], {}
                     with conn.cursor() as cur:
                         if label == 'metric_conflict':
-                            _, _, diagnostic, template = worker._Worker__storageConflictQueries('metric')
-                            diagnostic = worker._Worker__storageTimeBoundedQuery(diagnostic, 'stored.time', incoming['metric'])
-                            execute_values(cur, diagnostic, incoming['metric'], template=template, page_size=1000)
-                            result = cur.fetchone()[0]
+                            result = self.diagnostic_count(worker, cur, 'metric', incoming['metric'])
                         elif label == 'metric_readback':
                             worker._Worker__refreshMetricDummyRanges(cur, incoming['metric'], updates, False)
                             result = updates
@@ -639,9 +660,21 @@ class StorageChunkBoundsTests(unittest.TestCase):
                     return result
 
                 labels = (('metric_conflict', 'metric_readback', 'write_metric') if sparse else
-                          ('write_kline', 'metric_readback', 'write_metric'))
+                          ('write_kline', 'metric_conflict', 'metric_readback', 'write_metric'))
                 snapshots = {}
                 for name, module in variants.items():
+                    split = getattr(workers[module], '_Worker__storageReadPages', None)
+                    if split is not None:
+                        for offset in range(0, count, 1000):
+                            page = incoming['metric'][offset:offset+1000]
+                            groups = split(page)
+                            self.assertEqual(len(groups), 2 if sparse else 1)
+                            if not sparse:
+                                self.assertIs(groups[0], page, 'Dense and live input must retain the original page')
+                    reset('metric')
+                    self.assertEqual(operation('metric_conflict', module),
+                                     sum(index % 4 in (1, 3) for index in range(count)),
+                                     'Conflict SELECT must count every matching incoming row across all pages')
                     for target in seed:
                         reset(target)
                         updates = operation('write_'+target, module)
@@ -703,7 +736,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
                             print(f'CHUNK_BOUNDS lock path={label} variant={name} pgcode={code} '
                                   f'elapsed_s={elapsed:.6f} chunk={chunk[0]}.{chunk[1]}', flush=True)
                             if sparse:
-                                if name == 'old':
+                                if name == 'old' or aa:
                                     self.assertEqual(code, '55P03', 'Sparse baseline must reproduce the middle chunk wait')
                                 else:
                                     self.assertIn(code, (None, '55P03'), 'Current sparse diagnostic must complete or reproduce the lock wait')
@@ -725,25 +758,99 @@ class StorageChunkBoundsTests(unittest.TestCase):
                 for label in labels:
                     target = 'metric' if 'metric' in label else 'kline'
                     samples = {'old': [], 'new': []}
-                    # One unmeasured warmup per variant; alternate pair ordering.
-                    for pair in range(-1, pairs):
-                        for name in (('old', 'new') if pair % 2 == 0 else ('new', 'old')):
+                    # One unmeasured warmup each, then reproducibly randomized
+                    # pairs with exactly eight starts per label for every shape.
+                    for name in variants:
+                        reset(target)
+                        operation(label, variants[name])
+                    order_seed = 20261216
+                    pair_order = [('old', 'new')]*(pairs//2)+[('new', 'old')]*(pairs//2)
+                    random.Random(order_seed).shuffle(pair_order)
+                    for order in pair_order:
+                        for name in order:
                             reset(target)
                             began = time.perf_counter_ns()
                             operation(label, variants[name])
                             elapsed = (time.perf_counter_ns()-began)/1e6
-                            if pair >= 0:
-                                samples[name].append(elapsed)
+                            samples[name].append(elapsed)
                     for name, values in samples.items():
                         print(f'CHUNK_BOUNDS performance path={label} variant={name} n={len(values)} '
                               f'mean_ms={statistics.mean(values):.6f} median_ms={statistics.median(values):.6f} '
                               f'samples_ms={values}', flush=True)
+                    ratios = [new/old for old, new in zip(samples['old'], samples['new'])]
+                    deltas = [new-old for old, new in zip(samples['old'], samples['new'])]
+                    print(f'CHUNK_BOUNDS paired path={label} aa={aa} order_seed={order_seed} '
+                          f'first_labels={[order[0] for order in pair_order]} '
+                          f'new_over_old_median={statistics.median(ratios):.6f} '
+                          f'new_minus_old_mean_ms={statistics.mean(deltas):.6f} '
+                          f'ratios={ratios} deltas_ms={deltas}', flush=True)
+                # Untimed real-SQL cases retain duplicate JOIN multiplicity,
+                # partial repairs and the existing unusual-timestamp fallback.
+                from decimal import Decimal
+                case_symbols = ['BOUNDS_CASE_A', 'BOUNDS_CASE_B', 'BOUNDS_CASE_C']
+                for case, convert in (('scattered_duplicates', int),
+                                      ('fractional_fallback', lambda tick: float(tick)+.25),
+                                      ('decimal_fallback', lambda tick: Decimal(tick)+Decimal('.25'))):
+                    ticks = (T+60, T+33*7*86400+60, T+120)
+                    case_seed = [
+                        (convert(ticks[0]), case_symbols[0], ticks[0], ticks[0]+59, 10., None, None, partial),
+                        (convert(ticks[1]), case_symbols[1], ticks[1], ticks[1]+59, None, 20., None, partial),
+                        (convert(ticks[2]), case_symbols[2], ticks[2], ticks[2]+59, 10., 20., 3., fetched)]
+                    def case_row(index, values):
+                        return case_seed[index][:4]+values+(partial,)
+                    case_input = [case_row(1, (99., 40., None)), case_row(0, (None, 30., None)),
+                                  case_row(2, (99., None, None)), case_row(1, (None, None, None)),
+                                  case_row(0, (99., None, 4.))]
+                    case_snapshots = {}
+                    for name, module in variants.items():
+                        worker = module.Worker.__new__(module.Worker)
+                        worker._Worker__logger = lambda **unused: None
+                        worker._Worker__marketData = {
+                            symbol: {'metrics_dummyRanges': [[tick, tick+59]]}
+                            for symbol, tick in zip(case_symbols, ticks)}
+                        split = getattr(worker, '_Worker__storageReadPages', None)
+                        if split is not None:
+                            groups = split(case_input)
+                            self.assertEqual(len(groups), 2 if case == 'scattered_duplicates' else 1)
+                            if case != 'scattered_duplicates':
+                                self.assertIs(groups[0], case_input, 'Fallback must retain the original page')
+                            else:
+                                self.assertEqual(groups[0], [row for row in case_input if row[0] != ticks[1]])
+                                self.assertEqual(groups[1], [row for row in case_input if row[0] == ticks[1]])
+                        with conn.cursor() as cur:
+                            cur.execute('DELETE FROM metrics WHERE symbol=ANY(%s)', (case_symbols,))
+                            execute_values(cur, module.PGQUERY_FETCHSAVE_DATA['metric'], case_seed,
+                                           template=module.PGTEMPLATE_FETCHSAVE_DATA['metric'], page_size=1000)
+                            self.assertEqual(self.diagnostic_count(worker, cur, 'metric', case_input), 3,
+                                             f'{case}/{name}: actual conflict count lost duplicate or partial rows')
+                            status, updates = {}, {}
+                            saved = worker._Worker__writeStorageRows(cur, 'metric', case_input, status)
+                            self.assertEqual(len(saved), 3)
+                            worker._Worker__refreshMetricDummyRanges(cur, saved, updates, status.get('fresh', False))
+                            cur.execute('SELECT t_open,symbol,open_interest,open_interest_value,long_short_ratio,mtype '
+                                        'FROM metrics WHERE symbol=ANY(%s) ORDER BY symbol', (case_symbols,))
+                            rows = cur.fetchall()
+                        conn.commit()
+                        self.assertEqual(rows, [
+                            (ticks[0], case_symbols[0], 10., 30., 4., fetched),
+                            (ticks[1], case_symbols[1], 99., 20., None, partial),
+                            (ticks[2], case_symbols[2], 10., 20., 3., fetched)])
+                        self.assertEqual(updates, {case_symbols[0]: None,
+                                                  case_symbols[1]: [[ticks[1], ticks[1]+59]],
+                                                  case_symbols[2]: None})
+                        case_snapshots[name] = (rows, updates)
+                    self.assertEqual(case_snapshots['old'], case_snapshots['new'])
+                    print(f'CHUNK_BOUNDS correctness case={case} actual_conflicts=3 '
+                          'saved_unique_rows=3 duplicate_partial_repairs_and_dummy_ranges=identical', flush=True)
+
                 print(f'CHUNK_BOUNDS baseline={revision} recent_rows={count} symbols={len(symbols)} '
-                      f'live_shape={live_shape} sparse={sparse} unrelated_chunks_per_table=32 '
+                      f'live_shape={live_shape} sparse={sparse} aa={aa} unrelated_chunks_per_table=32 '
                       'correctness=identical_unordered_null_repairs_and_dummy_ranges '
                       'scope=isolated_uncompressed_synthetic_SQL_no_live_loop_or_production_DB; '
                       'full_write timings include conflict diagnosis, repair, optional partial metric readback, commit; '
-                      'resets excluded', flush=True)
+                      'one warmup per label; randomized balanced paired ordering; resets/verification excluded; '
+                      'aa uses the same baseline module and SQL on both labels; '
+                      '16 pairs describe this run and do not eliminate cache/thermal/shared-server noise', flush=True)
             finally:
                 locker.rollback()
                 locker.close()

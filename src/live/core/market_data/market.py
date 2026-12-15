@@ -898,6 +898,37 @@ class Worker:
         return sql.SQL(query+' AND '+column+' BETWEEN to_timestamp({}) AND to_timestamp({})').format(
             sql.Literal(first), sql.Literal(last))
 
+    def __storageReadPages(self, rows):
+        timestamps = list(map(_STORAGE_ROW_TIME, rows))
+        if len(timestamps) < 2 or any(type(value) is not int or
+                not -_STORAGE_TIME_BOUND_MAX <= value <= _STORAGE_TIME_BOUND_MAX for value in timestamps):
+            return (rows,)
+        # Dense pages keep their original SELECT; sort only when a week-sized
+        # gap is possible, and split at most once at the largest actual gap.
+        if max(timestamps)-min(timestamps) <= 7*86400:
+            return (rows,)
+        ordered = sorted(set(timestamps))
+        largest_gap = 7*86400
+        split_at = None
+        for first, last in zip(ordered, ordered[1:]):
+            if last-first > largest_gap:
+                largest_gap = last-first
+                split_at = first
+        if split_at is None:
+            return (rows,)
+        return ([row for row in rows if row[0] <= split_at],
+                [row for row in rows if row[0] > split_at])
+
+    def __storageDiagnosticCount(self, pgCursor, target, diagnostic, diagnostic_template, page):
+        pages = self.__storageReadPages(page) if target == 'metric' else (page,)
+        conflicts = 0
+        for read_page in pages:
+            diagnostic_bounded = self.__storageTimeBoundedQuery(diagnostic, 'stored.time', read_page)
+            execute_values(cur=pgCursor, sql=diagnostic_bounded, argslist=read_page,
+                           template=diagnostic_template, page_size=1000)
+            conflicts += pgCursor.fetchone()[0]
+        return conflicts
+
     def __writeStorageRows(self, pgCursor, target, rows, insertStatus = None):
         if insertStatus is not None:
             insertStatus['fresh'] = True
@@ -926,10 +957,7 @@ class Worker:
             if insertStatus is not None:
                 insertStatus['fresh'] = False
             insert, repair, diagnostic, diagnostic_template = self.__storageConflictQueries(target)
-            diagnostic_bounded = self.__storageTimeBoundedQuery(diagnostic, 'stored.time', page)
-            execute_values(cur=pgCursor, sql=diagnostic_bounded, argslist=page,
-                           template=diagnostic_template, page_size=1000)
-            conflicts = pgCursor.fetchone()[0]
+            conflicts = self.__storageDiagnosticCount(pgCursor, target, diagnostic, diagnostic_template, page)
             if conflicts:
                 self.__logger(message=f"Preserved Existing {target} Values For {conflicts} Conflicting Stored Rows",
                               logType='Warning', color='light_yellow')
@@ -1224,11 +1252,12 @@ class Worker:
                  "(m.open_interest IS NOT NULL OR m.open_interest_value IS NOT NULL OR m.long_short_ratio IS NOT NULL)))")
         for offset in range(0, len(partial_rows), 1000):
             page = [(r[0], r[1]) for r in partial_rows[offset:offset+1000]]
-            query_bounded = self.__storageTimeBoundedQuery(query, 'm.time', page)
-            execute_values(cur=pgCursor, sql=query_bounded, argslist=page,
-                           template='(to_timestamp(%s), %s)', page_size=1000)
-            for symbol, start, end in pgCursor.fetchall():
-                incomplete.setdefault(symbol, []).append([start, end])
+            for read_page in self.__storageReadPages(page):
+                query_bounded = self.__storageTimeBoundedQuery(query, 'm.time', read_page)
+                execute_values(cur=pgCursor, sql=query_bounded, argslist=read_page,
+                               template='(to_timestamp(%s), %s)', page_size=1000)
+                for symbol, start, end in pgCursor.fetchall():
+                    incomplete.setdefault(symbol, []).append([start, end])
         for symbol, ranges in recovered.items():
             previous = updates.get(symbol, self.__marketData[symbol]['metrics_dummyRanges'])
             remaining = self.__subtractMetricRanges(previous, self.__mergeStorageRanges(None, ranges))
