@@ -1,5 +1,8 @@
 """Standard model construction and validated, evaluation-only inference."""
 from collections.abc import Mapping
+from copy import deepcopy
+
+from .features import validateInputs
 
 import torch
 
@@ -14,8 +17,12 @@ def _positiveInteger(value, name):
 def _validateMetadata(metadata):
     if not isinstance(metadata, Mapping):
         raise ValueError('Model metadata must be a mapping')
-    if type(metadata.get('formatVersion')) is not int or metadata['formatVersion'] != 1:
+    if type(metadata.get('formatVersion')) is not int or metadata['formatVersion'] not in (1, 2):
         raise ValueError('Unsupported model formatVersion')
+    if metadata['formatVersion'] == 2:
+        validateInputs(metadata.get('inputs'))
+        if metadata.get('analysisScope') not in ('interval', 'combined'):
+            raise ValueError('analysisScope must be interval or combined for formatVersion 2')
     if metadata.get('neuralNetworkType') not in ('MLP', 'CNN', 'RNN'):
         raise ValueError('neuralNetworkType must be MLP, CNN or RNN')
     _positiveInteger(metadata.get('nKlines'), 'nKlines')
@@ -39,18 +46,27 @@ class _Model(torch.nn.Module):
         super().__init__()
         self.neuralNetworkType = metadata['neuralNetworkType']
         self.nKlines = metadata['nKlines']
+        self.inputs = deepcopy(metadata.get('inputs')) if metadata['formatVersion'] == 2 else None
+        self.inputSize = len(self.inputs) if self.inputs is not None else 6
+        self.analysisScope = metadata['analysisScope'] if metadata['formatVersion'] == 2 else 'interval'
         _hiddenSize = metadata['hiddenSize']
         if self.neuralNetworkType == 'MLP':
-            self.hidden = torch.nn.Linear(self.nKlines * 6, _hiddenSize, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.Linear(self.nKlines * self.inputSize, _hiddenSize, device = 'cpu', dtype = torch.float32)
         elif self.neuralNetworkType == 'CNN':
-            self.hidden = torch.nn.Conv1d(6, _hiddenSize, kernel_size = 3, padding = 1, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.Conv1d(self.inputSize, _hiddenSize, kernel_size = 3, padding = 1, device = 'cpu', dtype = torch.float32)
         else:
-            self.hidden = torch.nn.RNN(6, _hiddenSize, batch_first = True, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.RNN(self.inputSize, _hiddenSize, batch_first = True, device = 'cpu', dtype = torch.float32)
         self.output = torch.nn.Linear(_hiddenSize, 1, device = 'cpu', dtype = torch.float32)
 
+    def getInputs(self):
+        return deepcopy(self.inputs)
+
+    def getAnalysisScope(self):
+        return self.analysisScope
+
     def forward(self, inputData):
-        if inputData.ndim != 3 or tuple(inputData.shape[1:]) != (self.nKlines, 6):
-            raise ValueError('Model input must have shape [batch, nKlines, 6]')
+        if inputData.ndim != 3 or tuple(inputData.shape[1:]) != (self.nKlines, self.inputSize):
+            raise ValueError('Model input must have shape [batch, nKlines, inputSize]')
         if self.neuralNetworkType == 'MLP':
             _hidden = torch.relu(self.hidden(inputData.flatten(start_dim = 1)))
         elif self.neuralNetworkType == 'CNN':
@@ -72,14 +88,15 @@ def validateModelState(metadata, stateDict):
     _validateMetadata(metadata)
     if not isinstance(stateDict, Mapping):
         raise ValueError('A complete trained stateDict is required for inference')
+    _inputSize = len(metadata['inputs']) if metadata['formatVersion'] == 2 else 6
     _hiddenSize = metadata['hiddenSize']
     _expected = {'output.weight': (1, _hiddenSize), 'output.bias': (1,)}
     if metadata['neuralNetworkType'] == 'MLP':
-        _expected.update({'hidden.weight': (_hiddenSize, metadata['nKlines'] * 6), 'hidden.bias': (_hiddenSize,)})
+        _expected.update({'hidden.weight': (_hiddenSize, metadata['nKlines'] * _inputSize), 'hidden.bias': (_hiddenSize,)})
     elif metadata['neuralNetworkType'] == 'CNN':
-        _expected.update({'hidden.weight': (_hiddenSize, 6, 3), 'hidden.bias': (_hiddenSize,)})
+        _expected.update({'hidden.weight': (_hiddenSize, _inputSize, 3), 'hidden.bias': (_hiddenSize,)})
     else:
-        _expected.update({'hidden.weight_ih_l0': (_hiddenSize, 6), 'hidden.weight_hh_l0': (_hiddenSize, _hiddenSize),
+        _expected.update({'hidden.weight_ih_l0': (_hiddenSize, _inputSize), 'hidden.weight_hh_l0': (_hiddenSize, _hiddenSize),
                           'hidden.bias_ih_l0': (_hiddenSize,), 'hidden.bias_hh_l0': (_hiddenSize,)})
     if set(stateDict) != set(_expected):
         raise ValueError('stateDict keys do not match the model architecture')
@@ -97,14 +114,23 @@ def validateModelState(metadata, stateDict):
 class _InferenceModel:
     def __init__(self, model, nKlines, device):
         self.__model = model
+        self.inputs = model.getInputs()
+        self.__analysisScope = model.getAnalysisScope()
+        self.__inputSize = len(self.inputs) if self.inputs is not None else 6
         self.__nKlines = nKlines
         self.__device = device
 
     def getNKlines(self):
         return self.__nKlines
 
+    def getInputs(self):
+        return deepcopy(self.inputs)
+
     def getDevice(self):
         return self.__device
+
+    def getAnalysisScope(self):
+        return self.__analysisScope
 
     def forward(self, inputData):
         if isinstance(inputData, torch.Tensor):
@@ -112,12 +138,12 @@ class _InferenceModel:
         else:
             _input = torch.as_tensor(inputData, device = 'cpu', dtype = torch.float32)
         _single = _input.ndim in (1, 2)
-        if _input.ndim == 1 and _input.numel() == self.__nKlines * 6:
-            _input = _input.reshape(1, self.__nKlines, 6)
-        elif _input.ndim == 2 and tuple(_input.shape) == (self.__nKlines, 6):
+        if _input.ndim == 1 and _input.numel() == self.__nKlines * self.__inputSize:
+            _input = _input.reshape(1, self.__nKlines, self.__inputSize)
+        elif _input.ndim == 2 and tuple(_input.shape) == (self.__nKlines, self.__inputSize):
             _input = _input.unsqueeze(0)
-        elif _input.ndim != 3 or tuple(_input.shape[1:]) != (self.__nKlines, 6):
-            raise ValueError('Input must have shape [6*nKlines], [nKlines, 6] or [batch, nKlines, 6]')
+        elif _input.ndim != 3 or tuple(_input.shape[1:]) != (self.__nKlines, self.__inputSize):
+            raise ValueError('Input must have shape [inputSize*nKlines], [nKlines, inputSize] or [batch, nKlines, inputSize]')
         if _input.shape[0] < 1 or not torch.isfinite(_input).all().item():
             raise ValueError('Input must contain a nonempty batch of finite values')
         _input = _input.to(device = self.__device)

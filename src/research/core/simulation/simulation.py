@@ -1,6 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.market_analysis import analyzers
+from common.market_analysis.analysis_order import validateAnalysisModel
 from common.market_data import aggregators
 import auxiliaries
 from common.trade_core import fees, margin, slippage, trade_control_tracker
@@ -377,8 +378,10 @@ class Simulation:
                 modelData = loadInferenceData(self.path_project, nnCode)
                 if modelData is None:
                     raise ValueError(f"Saved neural network '{nnCode}' was not found")
+                validateAnalysisModel(modelData)
                 nns[nnCode] = getInferenceModel(self.path_project, nnCode, modelData)
-            except Exception:
+            except Exception as error:
+                print(termcolor.colored(f'[SIMULATOR{self.simulatorIndex}] Unable to load neural-network analysis: {error}', 'light_red'))
                 self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                 return
 
@@ -1200,6 +1203,8 @@ class Simulation:
 
             #[2-3]: Analysis Generation
             bdRawTS_remove_min = None
+            deferredNNA = []
+            retention = {}
             for iID in dAgg_symbol:
                 #[2-3-1]: Instances
                 aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
@@ -1236,6 +1241,9 @@ class Simulation:
                 nAR_keeps    = dict()
                 nBD_keep_max = 1
                 for aType, aCode in atp_sorted_iID:
+                    if aType == 'NNA':
+                        deferredNNA.append((iID, aCode))
+                        continue
                     dAgg_symbol_iID_aCode = dAgg_symbol_iID[aCode]
                     dTSs_symbol_iID_aCode = dTSs_symbol_iID[aCode]
                     if aggTS not in dAgg_symbol_iID_aCode:
@@ -1249,6 +1257,29 @@ class Simulation:
                     if nBD_keep_max < nBD_keep: nBD_keep_max = nBD_keep 
                 nBD_keep_max += 1
 
+                retention[iID] = [nAR_keeps, nBD_keep_max]
+
+            # Complete every ordinary interval before any neural-network analysis.
+            for iID, aCode in deferredNNA:
+                aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
+                results = dAgg_symbol[iID][aCode]
+                timestamps = dTSs_symbol[iID][aCode]
+                if aggTS not in results:
+                    timestamps.append(aggTS)
+                nAR_keep, nBD_keep = func_aGen(analysisType = 'NNA', timestamp = aggTS,
+                                               analysisResults = results,
+                                               rawTimestamp = timestamp, dataRaw = dRaw_symbol,
+                                               dataAggregated = dAgg_symbol,
+                                               **aKwargs_symbol[iID], **aParams[iID][aCode])
+                retention[iID][0][aCode] = nAR_keep+1
+                retention[iID][1] = max(retention[iID][1], nBD_keep+1)
+
+            for iID, (nAR_keeps, nBD_keep_max) in retention.items():
+                aggTS = func_gnitt(intervalID = iID, timestamp = timestamp, nTicks = 0)
+                dAgg_symbol_iID = dAgg_symbol[iID]
+                dTSs_symbol_iID = dTSs_symbol[iID]
+                lcas_symbol_iID = lcas_symbol[iID]
+                lTSs_symbol_iID = lTSs_symbol[iID]
                 #[2-3-4]: Memory Optimization (Analysis & Aggregated Base Data)
                 #---[2-3-4-1]: Analysis
                 for aCode, nAr_keep in nAR_keeps.items():

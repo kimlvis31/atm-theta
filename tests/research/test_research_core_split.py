@@ -461,14 +461,77 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertEqual(statuses[0]['neuralNetworks']['MODEL']['status'], 'STANDBY')
         printError.assert_called_once()
 
+    def testAllIntervalsFinishOrdinaryAnalysisBeforeNNAAndRetention(self):
+        from common import constants
+        with mock.patch.dict('sys.modules', {'constants': constants}):
+            from common import auxiliaries
+        targets = ('kline', 'depth', 'aggTrade', 'metric')
+        now = 1080
+        calls = []
+        raw = {target: {ts: [ts] for ts in range(0, now+1, 60)} for target in targets}
+        aggregated = {}
+        timestamps = {'raw': {target: deque(raw[target]) for target in targets}}
+        closed = {}
+        closedTS = {}
+        params = {}
+        order = {}
+        kwargs = {}
+        for intervalID, step in ((0, 60), (1, 180)):
+            aggregated[intervalID] = {target: {ts: [ts] for ts in range(0, now+1, step)} for target in targets}
+            timestamps[intervalID] = {target: deque(aggregated[intervalID][target]) for target in targets}
+            closed[intervalID] = {target: {} for target in targets}
+            closedTS[intervalID] = {target: deque() for target in targets}
+            params[intervalID] = {'SMA_0': {}, 'NNA_0': {}}
+            order[intervalID] = [('SMA', 'SMA_0'), ('NNA', 'NNA_0')]
+            kwargs[intervalID] = {'intervalID': intervalID}
+            for code in params[intervalID]:
+                aggregated[intervalID][code] = {ts: {'value': 1} for ts in range(0, now, step)}
+                timestamps[intervalID][code] = deque(aggregated[intervalID][code])
+        def generate(analysisType, timestamp, analysisResults, intervalID, **extra):
+            calls.append((analysisType, intervalID))
+            if analysisType == 'NNA':
+                self.assertEqual(extra['rawTimestamp'], now)
+                self.assertIs(extra['dataRaw'], raw)
+                self.assertIs(extra['dataAggregated'], aggregated)
+                for targetInterval in (0, 1):
+                    self.assertEqual(aggregated[targetInterval]['SMA_0'][now], {'value': 99})
+                    self.assertIn(900, aggregated[targetInterval]['SMA_0'])
+            else:
+                self.assertEqual(extra, {})
+            analysisResults[timestamp] = {'value': 99}
+            return (3, 3) if analysisType == 'SMA' else (1, 1)
+        dependencies = types.SimpleNamespace(analysisGenerator = generate,
+                                       linearizeAnalysis = lambda **values: {'CLOSED_0': False})
+        Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
+                                   analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0)
+        instance = Simulation.__new__(Simulation)
+        fields = {'analysisExport': False, 'positions_def': {'BTCUSDT': {'precisions': {}, 'currencyAnalysisConfigurationCode': 'CONFIG'}},
+                  'positions': {'BTCUSDT': {'GR': (0, now)}},
+                  'analyzers': {'CONFIG': {'analysisParams': params, 'analysisToProcess_sorted': order}},
+                  'analysisKwargs': {'BTCUSDT': kwargs}, 'data_raw': {'BTCUSDT': raw},
+                  'data_agg': {'BTCUSDT': aggregated}, 'data_timestamps': {'BTCUSDT': timestamps},
+                  'lastClosedAggregations': {'BTCUSDT': closed}, 'lastClosedAggregations_timestamps': {'BTCUSDT': closedTS},
+                  'aggregators': {target: lambda **values: None for target in targets}}
+        for name, value in fields.items():
+            setattr(instance, '_Simulation__'+name, value)
+        instance._Simulation__generateAnalysis(now)
+        self.assertEqual(calls, [('SMA', 0), ('SMA', 1), ('NNA', 0), ('NNA', 1)])
+        for intervalID in (0, 1):
+            self.assertIn(900, aggregated[intervalID]['SMA_0'])
+            self.assertNotIn(0, aggregated[intervalID]['SMA_0'])
+            self.assertIn(900, aggregated[intervalID]['kline'])
+        self.assertIn(900, raw['kline'])
+
     def testSimulationStartReachesMarketFetchWithAndWithoutStoredModel(self):
-        for useModel in (False, True, 'missing', 'invalid'):
+        for useModel in (False, True, 'missing', 'invalid', 'interval', 'combined'):
             with self.subTest(useModel = useModel):
                 network = mock.Mock()
                 networkFactory = mock.Mock(return_value = network)
                 storedModel = {'neuralNetworkCode': 'MODEL', 'formatVersion': 1, 'revision': 'research-v1',
                                'neuralNetworkType': 'RNN', 'nKlines': 2, 'hiddenSize': 1,
                                'device': 'auto', 'stateDict': {}}
+                if useModel in ('interval', 'combined'):
+                    storedModel.update(formatVersion = 2, analysisScope = useModel)
                 loadModel = mock.Mock(return_value = None if useModel == 'missing' else storedModel)
                 if useModel == 'invalid':
                     networkFactory.side_effect = ValueError('invalid model')
@@ -483,7 +546,9 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                              deque = deque, KLINTERVAL = 0, _FETCHCHUNKSIZE = 1440,
                                              trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
                                              loadInferenceData = loadModel,
-                                             getInferenceModel = networkFactory)
+                                             getInferenceModel = networkFactory,
+                                             validateAnalysisModel = importlib.import_module('common.market_analysis.analysis_order').validateAnalysisModel,
+                                             termcolor = types.SimpleNamespace(colored = lambda text, color: text))
                 simulation = Simulation.__new__(Simulation)
                 simulation.path_project = 'unused-project'
                 simulation.simulatorIndex = 0
@@ -504,7 +569,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                     setattr(simulation, '_Simulation__' + name, value)
                 simulation._Simulation__raiseSimulationError = mock.Mock()
                 simulation.start()
-                if useModel in ('missing', 'invalid'):
+                if useModel in ('missing', 'invalid', 'interval', 'combined'):
                     simulation._Simulation__raiseSimulationError.assert_called_once_with(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                     self.assertFalse(any(call['functionID'] == 'fetchMarketData' for call in simulation.ipcA.calls))
                     continue

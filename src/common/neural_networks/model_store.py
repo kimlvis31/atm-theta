@@ -75,6 +75,13 @@ def saveInferenceModel(path_project, neuralNetworkCode, metadata, model):
     for attribute in ('nKlines', 'neuralNetworkType'):
         if hasattr(model, attribute) and getattr(model, attribute) != metadata[attribute]:
             raise ValueError('Model ' + attribute + ' conflicts with metadata')
+    if metadata['formatVersion'] == 2:
+        if not callable(getattr(model, 'getInputs', None)) or model.getInputs() != metadata['inputs']:
+            raise ValueError('Model inputs conflict with metadata')
+        if not callable(getattr(model, 'getAnalysisScope', None)) or model.getAnalysisScope() != metadata['analysisScope']:
+            raise ValueError('Model analysisScope conflicts with metadata')
+    elif callable(getattr(model, 'getInputs', None)) and isinstance(model.getInputs(), list):
+        raise ValueError('A version 2 model cannot be saved with version 1 metadata')
     # On case-insensitive filesystems, a differently cased code can name an
     # existing file. Never silently replace a different model's identity.
     try:

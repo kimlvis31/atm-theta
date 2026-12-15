@@ -1,6 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.market_analysis import analyzers
+from common.market_analysis.analysis_order import validateAnalysisModel
 from common.market_data import aggregators
 import auxiliaries
 from common.neural_networks.model_registry import getInferenceModel
@@ -348,6 +349,7 @@ class CurrencyAnalysis:
                 modelData = loadInferenceData(self.path_project, neuralNetworkCode)
                 if modelData is None:
                     raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
+                validateAnalysisModel(modelData)
                 nn = getInferenceModel(self.path_project, neuralNetworkCode, modelData)
                 nns[neuralNetworkCode] = nn
         except Exception as error:
@@ -769,6 +771,8 @@ class CurrencyAnalysis:
 
             #[2-2]: Analysis Generation
             bdRawTS_remove_min = None
+            deferredNNA = []
+            retention = {}
             for iID in dAgg:
                 #[2-2-1]: Instances
                 aggTS = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = 0)
@@ -785,6 +789,9 @@ class CurrencyAnalysis:
                 nAR_keeps    = dict()
                 nBD_keep_max = mc_iID_adl
                 for aType, aCode in atp_sorted_iID:
+                    if aType == 'NNA':
+                        deferredNNA.append((iID, aCode))
+                        continue
                     dAgg_iID_aCode = dAgg_iID[aCode]
                     dTSs_iID_aCode = dTSs_iID[aCode]
                     if aggTS not in dAgg_iID_aCode:
@@ -798,6 +805,29 @@ class CurrencyAnalysis:
                     if nBD_keep_max < nBD_keep: nBD_keep_max = nBD_keep
                 nBD_keep_max += 1 #Add 1 For Re-Analysis
                     
+                retention[iID] = [nAR_keeps, nBD_keep_max]
+
+            # Complete every ordinary interval before any neural-network analysis.
+            for iID, aCode in deferredNNA:
+                aggTS = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = 0)
+                results = dAgg[iID][aCode]
+                timestamps = dTSs[iID][aCode]
+                if aggTS not in results:
+                    timestamps.append(aggTS)
+                nAR_keep, nBD_keep = func_aGen(analysisType = 'NNA', timestamp = aggTS,
+                                               analysisResults = results,
+                                               rawTimestamp = aTargetTS, dataRaw = dRaw,
+                                               dataAggregated = dAgg,
+                                               **aKwargs[iID], **aParams[iID][aCode])
+                retention[iID][0][aCode] = max(mc[iID]['analysisDisplayLength'], nAR_keep)+1
+                retention[iID][1] = max(retention[iID][1], nBD_keep+1)
+
+            for iID, (nAR_keeps, nBD_keep_max) in retention.items():
+                aggTS = func_gnitt(intervalID = iID, timestamp = aTargetTS, nTicks = 0)
+                dAgg_iID = dAgg[iID]
+                dTSs_iID = dTSs[iID]
+                lcas_iID = lcas[iID]
+                lTSs_iID = lTSs[iID]
                 #[2-2-3]: Memory Optimization (Analysis & Aggregated Base Data)
                 #---[2-2-3-1]: Analysis
                 for aCode, nAr_keep in nAR_keeps.items():

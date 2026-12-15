@@ -21,6 +21,51 @@ def populateModel(sqlConn, code = 'MODEL_A'):
 
 
 class ModelStoreTests(unittest.TestCase):
+    def testVersionTwoSixInputsCannotBeSavedAsVersionOne(self):
+        from common.neural_networks.inference import createModel
+        inputs = [{'source': 'raw', 'target': 'kline', 'field': field, 'normalization': 'none'}
+                  for field in ('openPrice', 'highPrice', 'lowPrice', 'closePrice', 'volBase', 'volBaseTakerBuy')]
+        metadata = {'formatVersion': 2, 'neuralNetworkType': 'MLP', 'nKlines': 2,
+                    'hiddenSize': 3, 'inputs': inputs, 'analysisScope': 'combined'}
+        model = createModel(metadata)
+        legacyMetadata = {key: value for key, value in metadata.items() if key not in ('inputs', 'analysisScope')}
+        legacyMetadata['formatVersion'] = 1
+        with mock.patch.object(Path, 'read_bytes') as read:
+            with self.assertRaisesRegex(ValueError, 'version 2 model'):
+                model_store.saveInferenceModel('unused-project', 'MODEL_V2', legacyMetadata, model)
+            read.assert_not_called()
+
+    def testVersionTwoPreservesOrderedInputsAndRejectsDifferentModelInputs(self):
+        from safetensors.torch import save
+        from common.neural_networks.inference import createModel
+        inputs = [{'source': 'raw', 'target': 'kline', 'field': 'closePrice', 'normalization': 'minmax'},
+                  {'source': 'raw', 'target': 'kline', 'field': 'volBase', 'normalization': 'maxabs'}]
+        metadata = {'formatVersion': 2, 'neuralNetworkType': 'MLP', 'nKlines': 2,
+                    'hiddenSize': 3, 'neuralNetworkCode': 'MODEL_V2', 'inputs': inputs, 'analysisScope': 'interval'}
+        model = createModel(metadata)
+        data = save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)})
+        self.assertEqual(model_store._decodeInferenceData(data, 'MODEL_V2')['inputs'], inputs)
+        self.assertEqual(model_store._decodeInferenceData(data, 'MODEL_V2')['analysisScope'], 'interval')
+        with mock.patch.object(Path, 'read_bytes') as read:
+            with self.assertRaisesRegex(ValueError, 'analysisScope conflicts'):
+                model_store.saveInferenceModel('unused-project', 'MODEL_V2', {**metadata, 'analysisScope': 'combined'}, model)
+            read.assert_not_called()
+        for scope in (None, '', 'other'):
+            invalid = {**metadata, 'analysisScope': scope}
+            if scope is None:
+                invalid.pop('analysisScope')
+            with self.subTest(analysisScope = scope), self.assertRaisesRegex(ValueError, 'analysisScope'):
+                model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(invalid)}), 'MODEL_V2')
+        for changedInputs in (list(reversed(inputs)), [inputs[0], {**inputs[1], 'normalization': 'none'}]):
+            with self.subTest(inputs = changedInputs), mock.patch.object(Path, 'read_bytes') as read:
+                with self.assertRaisesRegex(ValueError, 'inputs conflict'):
+                    model_store.saveInferenceModel('unused-project', 'MODEL_V2', {**metadata, 'inputs': changedInputs}, model)
+                read.assert_not_called()
+        with mock.patch.object(Path, 'read_bytes') as read:
+            with self.assertRaisesRegex(ValueError, 'inputs conflict'):
+                model_store.saveInferenceModel('unused-project', 'MODEL_V2', metadata, object())
+            read.assert_not_called()
+
     def testSaveRejectsModelMetadataMismatchBeforeWriting(self):
         from common.neural_networks.inference import createModel
         for networkType in ('MLP', 'CNN', 'RNN'):

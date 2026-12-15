@@ -170,6 +170,19 @@ class LiveCoreSplitTests(unittest.TestCase):
                                                    path_project = str(projectPath), generationID = 3)
             self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
 
+        for scope in ('interval', 'combined'):
+            with self.subTest(scope = scope), \
+                 mock.patch.object(module, 'analyzers', analysisModule), \
+                 mock.patch.object(module, 'loadInferenceData', return_value = dict(saved, formatVersion = 2, analysisScope = scope)), \
+                 mock.patch.object(module, 'getInferenceModel') as factory, \
+                 mock.patch('builtins.print') as printError:
+                analysis = module.CurrencyAnalysis(assistant, 'version-two', 'BTCUSDT', 'configuration', config,
+                                                   path_project = str(projectPath), generationID = 4)
+            self.assertEqual(analysis._CurrencyAnalysis__status, module.STATUS_ERROR)
+            factory.assert_not_called()
+            self.assertIn(scope, str(printError.call_args))
+            self.assertIn('time alignment', str(printError.call_args))
+
 
     def testNNAProcessesDummyKlinesWithAllInferenceModelTypes(self):
         import math
@@ -211,6 +224,74 @@ class LiveCoreSplitTests(unittest.TestCase):
                     self.assertEqual(nna.linearize(constants.KLINE_INTERVAL_ID_1m, 'NNA_0', results[timestamp]),
                                      {f'{constants.KLINE_INTERVAL_ID_1m}_NNA_0_NNA': results[timestamp]['NNA']})
                 self.assertEqual(inference.getDevice(), device)
+
+    def testAllIntervalsFinishOrdinaryAnalysisBeforeNNAAndRetention(self):
+        from common import constants
+        with mock.patch.dict('sys.modules', {'constants': constants}):
+            from common import auxiliaries
+        targets = ('kline', 'depth', 'aggTrade', 'metric')
+        now = 1080
+        calls = []
+        raw = {target: {ts: [ts] for ts in range(0, now+1, 60)} for target in targets}
+        aggregated = {}
+        timestamps = {'raw': {target: deque(raw[target]) for target in targets}}
+        closed = {}
+        closedTS = {}
+        params = {}
+        order = {}
+        kwargs = {}
+        for intervalID, step in ((0, 60), (1, 180)):
+            aggregated[intervalID] = {target: {ts: [ts] for ts in range(0, now+1, step)} for target in targets}
+            timestamps[intervalID] = {target: deque(aggregated[intervalID][target]) for target in targets}
+            closed[intervalID] = {target: {} for target in targets}
+            closedTS[intervalID] = {target: deque() for target in targets}
+            params[intervalID] = {'SMA_0': {}, 'NNA_0': {}}
+            order[intervalID] = [('SMA', 'SMA_0'), ('NNA', 'NNA_0')]
+            kwargs[intervalID] = {'intervalID': intervalID}
+            for code in params[intervalID]:
+                aggregated[intervalID][code] = {ts: {'value': 1} for ts in range(0, now, step)}
+                timestamps[intervalID][code] = deque(aggregated[intervalID][code])
+        def generate(analysisType, timestamp, analysisResults, intervalID, **extra):
+            calls.append((analysisType, intervalID))
+            if analysisType == 'NNA':
+                self.assertEqual(extra['rawTimestamp'], now)
+                self.assertIs(extra['dataRaw'], raw)
+                self.assertIs(extra['dataAggregated'], aggregated)
+                for targetInterval in (0, 1):
+                    self.assertEqual(aggregated[targetInterval]['SMA_0'][now], {'value': 99})
+                    self.assertIn(900, aggregated[targetInterval]['SMA_0'])
+            else:
+                self.assertEqual(extra, {})
+            analysisResults[timestamp] = {'value': 99}
+            return (3, 3) if analysisType == 'SMA' else (1, 1)
+        dependencies = SimpleNamespace(analysisGenerator = generate,
+                                       linearizeAnalysis = lambda **values: {'CLOSED_0': False})
+        with mock.patch.dict('sys.modules', {'constants': constants, 'auxiliaries': auxiliaries}):
+            module = importlib.import_module('live.core.market_analysis.currency_analysis')
+        instance = module.CurrencyAnalysis.__new__(module.CurrencyAnalysis)
+        instance.ipcA = mock.Mock()
+        fields = {'data_raw': raw, 'data_agg': aggregated, 'data_timestamps': timestamps,
+                  'lastClosedAggregations': closed, 'lastClosedAggregations_timestamps': closedTS,
+                  'analysisParams': params, 'analysisToProcess_sorted': order, 'analysisKwargs': kwargs,
+                  'analysisQueue': deque([now]), 'currencyAnalysisCode': 'TEST', 'subscribers': {},
+                  'memCtrl': {intervalID: {'analysisDisplayLength': 1} for intervalID in params}}
+        for name, value in fields.items():
+            setattr(instance, '_CurrencyAnalysis__'+name, value)
+        with mock.patch.object(module, 'analyzers', dependencies):
+            instance._CurrencyAnalysis__analyzeData()
+        self.assertEqual(calls, [('SMA', 0), ('SMA', 1), ('NNA', 0), ('NNA', 1)])
+        for intervalID in (0, 1):
+            self.assertIn(900, aggregated[intervalID]['SMA_0'])
+            self.assertNotIn(0, aggregated[intervalID]['SMA_0'])
+            self.assertIn(900, aggregated[intervalID]['kline'])
+        self.assertIn(900, raw['kline'])
+
+    def testAnalysisIntegrationRejectsVersionTwoUntilAlignmentIsDefined(self):
+        from common.market_analysis.analysis_order import validateAnalysisModel
+        validateAnalysisModel({'formatVersion': 1})
+        for scope in ('interval', 'combined'):
+            with self.subTest(scope = scope), self.assertRaisesRegex(ValueError, scope + r'.*time alignment'):
+                validateAnalysisModel({'formatVersion': 2, 'analysisScope': scope})
 
     def testInferenceRegistrySharesOnlyMatchingRevisionAndDevice(self):
         from common.neural_networks import model_registry

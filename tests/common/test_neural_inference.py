@@ -1,5 +1,6 @@
 """Real-file inference round trips, corruption rejection and device parity."""
 from pathlib import Path
+from itertools import product
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -9,9 +10,83 @@ import torch
 from common.neural_networks.inference import createInferenceModel, createModel
 from common.neural_networks.model_store import loadInferenceData, saveInferenceModel
 from common.neural_networks.model_registry import getInferenceModel
+from common.neural_networks.features import validateInputs
 
 
 class NeuralInferenceTests(unittest.TestCase):
+    def inputs(self):
+        return [{'source': 'raw', 'target': 'kline', 'field': 'closePrice', 'normalization': 'none'},
+                {'source': 'aggregated', 'target': 'depth', 'field': 'BIDS0', 'intervalID': 1, 'normalization': 'maxabs'},
+                {'source': 'analysis', 'target': 'SMA_0', 'field': 'VALUE', 'intervalID': 1, 'normalization': 'zscore'}]
+
+    def test_v2_real_file_models(self):
+        with TemporaryDirectory(prefix = 'neural_inference_', dir = Path(__file__).parent) as directory:
+            for networkType, scope in product(('MLP', 'CNN', 'RNN'), ('interval', 'combined')):
+                with self.subTest(networkType = networkType, scope = scope):
+                    metadata = dict(self.metadata(networkType), formatVersion = 2, inputs = self.inputs(), analysisScope = scope)
+                    model = createModel(metadata)
+                    self.assertEqual(model.getInputs(), metadata['inputs'])
+                    self.assertEqual(model.getAnalysisScope(), scope)
+                    copied = model.getInputs()
+                    copied[0]['field'] = 'OPENPRICE'
+                    self.assertEqual(model.getInputs(), metadata['inputs'])
+                    samples = torch.linspace(-1, 1, 30).reshape(2, 5, 3)
+                    model.eval()
+                    with torch.inference_mode():
+                        expected = model(samples)
+                    saveInferenceModel(directory, networkType, metadata, model)
+                    loaded = loadInferenceData(directory, networkType)
+                    inference = createInferenceModel(loaded)
+                    self.assertEqual(loaded['analysisScope'], scope)
+                    self.assertEqual(inference.getAnalysisScope(), scope)
+                    self.assertEqual(inference.getInputs(), metadata['inputs'])
+                    inference.getInputs()[0]['field'] = 'OPENPRICE'
+                    self.assertEqual(inference.getInputs(), metadata['inputs'])
+                    torch.testing.assert_close(inference.forward(samples), expected)
+                    torch.testing.assert_close(inference.forward(samples[0]), expected[0])
+                    torch.testing.assert_close(inference.forward(samples[0].flatten()), expected[0])
+                    with self.assertRaises(ValueError):
+                        inference.forward(torch.zeros(5, 6))
+                    if torch.cuda.is_available():
+                        gpu = createInferenceModel(loaded, device = 'cuda')
+                        torch.testing.assert_close(gpu.forward(samples).cpu(), expected, rtol = 1e-4, atol = 1e-5)
+            self.assertIsNone(createModel(self.metadata()).getInputs())
+            self.assertIsNone(createInferenceModel(self.modelData()).getInputs())
+            self.assertEqual(createModel(self.metadata()).getAnalysisScope(), 'interval')
+            self.assertEqual(createInferenceModel(self.modelData()).getAnalysisScope(), 'interval')
+
+    def test_v2_analysis_scope_required(self):
+        for scope in (None, '', 'Interval', 'global', True, 0):
+            metadata = dict(self.metadata(), formatVersion = 2, inputs = self.inputs(), analysisScope = scope)
+            with self.subTest(scope = scope), self.assertRaises(ValueError):
+                createModel(metadata)
+            with self.subTest(inferenceScope = scope), self.assertRaises(ValueError):
+                createInferenceModel(dict(metadata, stateDict = {}))
+        metadata = dict(self.metadata(), formatVersion = 2, inputs = self.inputs())
+        with self.assertRaises(ValueError):
+            createModel(metadata)
+
+    def test_v2_invalid_inputs(self):
+        for key, value in (('source', 'unknown'), ('target', 'NNA_0'), ('target', 'SMA_bad'),
+                           ('intervalID', True), ('intervalID', '1'), ('intervalID', 15),
+                           ('normalization', 'unknown'), ('field', '')):
+            specs = self.inputs()
+            specs[2][key] = value
+            with self.subTest(key = key, value = value), self.assertRaises(ValueError):
+                createModel(dict(self.metadata(), formatVersion = 2, inputs = specs, analysisScope = 'interval'))
+        for specs in (None, [], {}, [dict(self.inputs()[0], field = 'NOT_A_FIELD')],
+                      [dict(self.inputs()[0], intervalID = 1)], [dict(self.inputs()[0], extra = 1)]):
+            with self.subTest(specs = specs), self.assertRaises(ValueError):
+                validateInputs(specs)
+        specs = self.inputs()
+        del specs[1]['intervalID']
+        with self.assertRaises(ValueError):
+            validateInputs(specs)
+        validateInputs([dict(self.inputs()[2], target = 'MMACD')])
+        for target in ('NNA', 'nna_1'):
+            with self.assertRaises(ValueError):
+                validateInputs([dict(self.inputs()[2], target = target)])
+
     def metadata(self, networkType = 'MLP', device = 'cpu'):
         return {'formatVersion': 1, 'neuralNetworkType': networkType,
                 'nKlines': 5, 'hiddenSize': 7, 'device': device}
@@ -41,6 +116,8 @@ class NeuralInferenceTests(unittest.TestCase):
                     loaded = loadInferenceData(directory, networkType)
                     inference = createInferenceModel(loaded)
                     print(networkType, 'execution device:', inference.getDevice())
+                    self.assertNotIn('analysisScope', loaded)
+                    self.assertEqual(inference.getAnalysisScope(), 'interval')
                     self.assertEqual(inference.getNKlines(), 5)
                     self.assertEqual(inference.getDevice(), 'cpu')
                     output = inference.forward(inputData = inputs)
