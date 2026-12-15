@@ -9,6 +9,9 @@ Lock waits add one bounded catalog-only evidence query; errors do not stop sampl
 ATM_MULTI_TIMING=locks takes one such snapshot and exits (no process/symbol inputs).
 ATM_MULTI_TIMING=metric_scope takes one catalog-only writer/chunk-lock snapshot.
 It requires no process/symbol inputs and never reads market rows or returns SQL.
+ATM_MULTI_TIMING=metric_follow tails an existing ATM_MULTI_STAGE_LOG JSONL file.
+It requires ATM_MULTI_PID, ATM_MULTI_CREATED and ATM_COLLECTION_PORT, plus
+ATM_MULTI_UNTIL unless ATM_MULTI_FOLLOW=1 follows the identity without a time limit.
 ATM_MULTI_FOLLOW=1 removes the time limit and ATM_MULTI_UNTIL requirement,
 while retaining PID/creation-time checks and stopping when that identity exits.
 ATM_MULTI_TIMING=tcp independently observes Windows API-process external TCP/443
@@ -16,9 +19,11 @@ connections; requires ATM_MULTI_PID and ATM_MULTI_CREATED only. Runs until that
 identity exits, or ATM_MULTI_TCP_SAMPLES positive successful/failed sample attempts.
 """
 import math
+import json
 import os
 import time
 import unittest
+from pathlib import Path
 
 from test_live_multisymbol_load import ACTIVITY, CLASSIFY
 from test_live_multisymbol_recheck import FIELDS, connect, emit
@@ -179,6 +184,154 @@ def query(conn, sql, params, check_deadline):
         raise
 
 
+def metric_follow(emit):
+    """Tail stage JSONL without touching the DB until a fresh metric stage appears."""
+    import psutil
+    from test_live_multisymbol_recheck import connect
+
+    path = Path(os.environ['ATM_MULTI_STAGE_LOG'])
+    pid = int(os.environ['ATM_MULTI_PID'])
+    created = float(os.environ['ATM_MULTI_CREATED'])
+    follow = os.environ.get('ATM_MULTI_FOLLOW') == '1'
+    until = math.inf if follow else float(os.environ['ATM_MULTI_UNTIL'])
+    now = time.time()
+    if (not path.is_file() or pid <= 0 or not math.isfinite(created) or created <= 0
+            or (not follow and (not math.isfinite(until) or not now < until <= now+86400))):
+        raise ValueError('Invalid metric-follow inputs')
+
+    # A named OS mutex prevents duplicate observers without creating a lock file.
+    import ctypes
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    kernel32.CloseHandle.restype = ctypes.c_bool
+    mutex_name = f'Local\\ATM_MULTI_METRIC_FOLLOW_{pid}_{int(created*1000)}'
+    ctypes.set_last_error(0)
+    mutex = kernel32.CreateMutexW(None, False, mutex_name)
+    if not mutex:
+        raise OSError('metric-follow mutex unavailable')
+    if ctypes.get_last_error() == 183:
+        kernel32.CloseHandle(mutex)
+        raise ValueError('metric-follow observer already running for this identity')
+
+    process = psutil.Process(pid)
+    observer = psutil.Process()
+    last_query = -math.inf
+    last_heartbeat = time.monotonic()
+    records = queries = 0
+    reason = 'failed'
+
+    def verify():
+        if time.time() >= until:
+            raise ObservationStopped('deadline')
+        try:
+            if (not process.is_running() or abs(process.create_time()-created) > 0.01
+                    or (follow and process.status() == psutil.STATUS_ZOMBIE)):
+                raise ObservationStopped('process_identity_changed')
+        except psutil.NoSuchProcess:
+            raise ObservationStopped('process_exited') from None
+
+    def inspect_stage(event):
+        nonlocal last_query, queries
+        stamped = event.get('epoch')
+        tree = event.get('process_tree') or {}
+        if (not isinstance(stamped, (int, float)) or not math.isfinite(stamped)
+                or time.time()-stamped < -1 or time.time()-stamped > 7
+                or tree.get('root_pid') != pid
+                or not isinstance(tree.get('root_created_epoch'), (int, float))
+                or abs(tree['root_created_epoch']-created) > 0.01):
+            return
+        activity = event.get('activity')
+        if not isinstance(activity, list) or not any(
+                isinstance(item, dict) and item.get('kind') in
+                ('metric_conflict_check', 'metric_partial_readback') for item in activity):
+            return
+        verify()
+        tick = time.monotonic()
+        if tick-last_query < 30:
+            emit('metric_follow_skipped', epoch=time.time(), reason='minimum_query_interval',
+                 seconds_until_next=round(30-(tick-last_query), 3))
+            return
+        last_query = tick
+        conn = None
+        try:
+            verify()
+            conn = connect()
+            with conn.cursor() as cursor:
+                cursor.execute('SET jit = off')
+                cursor.execute("SET statement_timeout = '350ms'")
+                cursor.execute("SET lock_timeout = '100ms'")
+            end = time.monotonic()+2.0
+
+            def scope_deadline():
+                if time.monotonic() >= end:
+                    raise ObservationStopped('deadline')
+
+            rows, report = query(conn, METRIC_SCOPE, None, scope_deadline)
+            emit('metric_scope_snapshot', epoch=report['started_epoch'], query=report,
+                 source_stage_epoch=stamped, evidence=rows[0][0], statement_timeout_ms=350,
+                 lock_timeout_ms=100,
+                 limitation='Triggered by a fresh matching stage_sample; catalog-only snapshot. '
+                            'Same limits and attribution caveats as metric_scope mode.')
+            queries += 1
+        except Exception as error:
+            emit('metric_follow_error', epoch=time.time(), error_type=type(error).__name__,
+                 sqlstate=getattr(error, 'pgcode', None),
+                 reason='Triggered read-only snapshot failed; sensitive text omitted; '
+                        'this stage is not retried; next eligible new stage may be observed')
+        finally:
+            if conn is not None:
+                conn.close()
+
+    try:
+        verify()
+        with path.open('r', encoding='utf-8') as source:
+            source.seek(0, os.SEEK_END)
+            position = source.tell()
+            emit('metric_follow_start', epoch=time.time(), stage_log=str(path), pid=pid,
+                 process_created_epoch=created, initial_offset=position,
+                 heartbeat_seconds=30, minimum_query_interval_seconds=30,
+                 poll_seconds=1, follow_process=follow, until_epoch=None if follow else until,
+                 observer_rss_bytes=observer.memory_info().rss)
+            while True:
+                verify()
+                current_size = path.stat().st_size
+                if current_size < position:
+                    source.seek(0)
+                    position = 0
+                line_start = position
+                line = source.readline()
+                if line:
+                    if not line.endswith('\n'):
+                        source.seek(line_start)
+                        time.sleep(1)
+                        continue
+                    position = source.tell()
+                    records += 1
+                    try:
+                        event = json.loads(line)
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+                    if isinstance(event, dict) and event.get('event') == 'stage_sample':
+                        inspect_stage(event)
+                else:
+                    source.seek(position)
+                    time.sleep(1)
+                tick = time.monotonic()
+                if tick-last_heartbeat >= 30:
+                    emit('metric_follow_heartbeat', epoch=time.time(), records=records,
+                         queries=queries, offset=position,
+                         observer_rss_bytes=observer.memory_info().rss)
+                    last_heartbeat = tick
+    except ObservationStopped as stop:
+        reason = str(stop)
+    finally:
+        kernel32.CloseHandle(mutex)
+        emit('metric_follow_stop', epoch=time.time(), reason=reason, records=records,
+             queries=queries)
+
+
 def lock_evidence(conn, rows, check_deadline):
     waiters = [row[0] for row in rows if row[2] == 'Lock'][:32]
     if not waiters:
@@ -330,6 +483,9 @@ class LiveMultisymbolTiming(unittest.TestCase):
         if mode == 'tcp':
             from live_tcp_observer import observe
             observe(emit)
+            return
+        if mode == 'metric_follow':
+            metric_follow(emit)
             return
         if mode not in ('observe', 'stages', 'locks', 'metric_scope'):
             self.skipTest('Explicit ATM_MULTI_TIMING required')
