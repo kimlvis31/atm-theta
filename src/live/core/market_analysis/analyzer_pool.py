@@ -116,7 +116,7 @@ class AnalyzerMailbox:
 
 
 def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generation,
-                    logQueue = None, logDropped = None, logLevel = 'INFO'):
+                    logQueue = None, logDropped = None, logLevel = 'INFO', inferenceEndpoint = None):
     """Real spawn entrypoint; deliberately independent of live.core.main."""
     if logQueue is not None:
         configureProducer(logQueue, processName, logDropped, logLevel)
@@ -145,7 +145,7 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
         rawIPC.requestIDs_Availables = set(range(base, base + ipc._RID_INITIALAVAILABLES))
         rawIPC.requestIDs_nPrepared = base + ipc._RID_INITIALAVAILABLES
         ipcA = CoreIPC(rawIPC)
-        manager = Analyzer(projectPath, ipcA, int(processName[8:]))
+        manager = Analyzer(projectPath, ipcA, int(processName[8:]), inferenceEndpoint = inferenceEndpoint)
         ipcA.addFARHandler('TERMINATEMANAGER', manager.terminate,
                           executionThread = ipc._THREADTYPE_MT, immediateResponse = True)
         ipcA.startRemote()
@@ -172,7 +172,8 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
 
 class AnalyzerPool:
     def __init__(self, ipcQueues, socketConfig, timeout_s = 60, stopTimeout_s = 3,
-                 processTarget = analyzerProcess, logQueue = None, logDropped = None, logLevel = 'INFO'):
+                 processTarget = analyzerProcess, logQueue = None, logDropped = None, logLevel = 'INFO',
+                 path_project = None, nnaBatchPeriod_ms = 100):
         self.ipcQueues = ipcQueues
         self.socketConfig = socketConfig
         self.timeout_s = timeout_s
@@ -184,6 +185,10 @@ class AnalyzerPool:
         self.ipcA = None
         self.purges = {}
         self.logParams = {} if logQueue is None else {'logQueue': logQueue, 'logDropped': logDropped, 'logLevel': logLevel}
+        self.inferenceService = None
+        if path_project is not None:
+            from common.neural_networks.inference_service import InferenceService
+            self.inferenceService = InferenceService(path_project, period_ms = nnaBatchPeriod_ms)
 
     def setIPC(self, ipcA):
         self.ipcA = ipcA
@@ -246,9 +251,12 @@ class AnalyzerPool:
         try:
             generation = mailbox.activate()
             ready, stop = self.context.Event(), self.context.Event()
+            parameters = self.logParams.copy()
+            if self.inferenceService is not None:
+                parameters['inferenceEndpoint'] = self.inferenceService.endpoint(int(name[8:]))
             process = self.context.Process(target = self.processTarget,
                                           args = (name, self.ipcQueues, self.socketConfig, ready, stop, generation),
-                                          kwargs = self.logParams,
+                                          kwargs = parameters,
                                           name = name)
             self.children[name] = {'process': process, 'ready': ready, 'stop': stop}
             process.start()
@@ -316,6 +324,8 @@ class AnalyzerPool:
         self.pending['deadline'] = time.monotonic() + self.stopTimeout_s
 
     def process(self):
+        if self.inferenceService is not None:
+            self.inferenceService.poll()
         for name in tuple(self.purges):
             self._purge(name)
         pending = self.pending
@@ -444,3 +454,5 @@ class AnalyzerPool:
         for name in self.children:
             self._drain(name, max(0, deadline - time.monotonic()))
         self.children.clear()
+        if self.inferenceService is not None:
+            self.inferenceService.close()

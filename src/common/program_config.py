@@ -130,6 +130,10 @@ def _selectProgramConfig(shared, programID):
     if programID == 'live-core':
         count = config.get('nAnalyzers', 1)
         config['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
+        period = config.get('nnaBatchPeriod_ms', 100)
+        if type(period) not in (int, float) or not 0 <= period < math.inf:
+            raise ValueError('nnaBatchPeriod_ms must be a finite nonnegative number')
+        config['nnaBatchPeriod_ms'] = period
     socketConfig = shared['IPC'].copy()
     ports        = socketConfig['ports']
 
@@ -232,6 +236,10 @@ def loadProgramConfig(pathProject, programID):
         liveConfig = roles['live-core'].copy()
         count      = liveConfig.get('nAnalyzers', merged.get('nAnalyzers', 1))
         liveConfig['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
+        period = liveConfig.get('nnaBatchPeriod_ms', 100)
+        if type(period) not in (int, float) or not 0 <= period < math.inf:
+            raise ValueError('nnaBatchPeriod_ms must be a finite nonnegative number')
+        liveConfig['nnaBatchPeriod_ms'] = period
         updatedRoles = roles.copy()
         updatedRoles['live-core'] = liveConfig
         for roleID in ('live-core', 'research-core'):

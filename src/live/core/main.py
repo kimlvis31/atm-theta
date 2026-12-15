@@ -59,7 +59,9 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, log
         if   (processType == 'DATAMANAGER'):          manager = data_manager.DataManager(path_PROJECT, ipcA, recipientProcesses = tuple(name for name in ipc_Queues if not name.startswith('ANALYZER')))
         elif (processType == 'BINANCEAPI'):           manager = binance_api.BinanceAPIManager(path_PROJECT,              ipcA)
         elif (processType == 'TRADEMANAGER'):
-            analyzerPool = AnalyzerPool(ipc_Queues, socketConfig, logQueue = logQueue, logDropped = logDropped, logLevel = logLevel)
+            programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
+            analyzerPool = AnalyzerPool(ipc_Queues, socketConfig, logQueue = logQueue, logDropped = logDropped, logLevel = logLevel,
+                                        path_project = path_PROJECT, nnaBatchPeriod_ms = programConfig['nnaBatchPeriod_ms'])
             analyzerPool.setIPC(ipcA)
             manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA, analyzerProcesses, analyzerPool = analyzerPool)
 

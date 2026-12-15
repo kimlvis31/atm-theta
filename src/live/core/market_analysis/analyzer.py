@@ -25,7 +25,7 @@ _AVERAGEANALYSISGENERATIONTIME_KVALUE                  = 2/(_AVERAGEANALYSISGENE
 
 class Analyzer:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, ipcA, analyzerIndex):
+    def __init__(self, path_project, ipcA, analyzerIndex, inferenceEndpoint = None):
         #IPC Assistance
         self.ipcA = ipcA
 
@@ -34,6 +34,8 @@ class Analyzer:
 
         #Project Path
         self.path_project = path_project
+        self.__inferenceEndpoint = inferenceEndpoint
+        self.__inferenceClient = None
 
         #Currency Analysis
         self.__currencyAnalysis = dict()
@@ -85,14 +87,23 @@ class Analyzer:
     #Manager Process Functions ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def start(self):
         self.ipcA.sendPRDEDIT(targetProcess = 'TRADEMANAGER', prdAddress = 'ANALYZERSUMMARY', prdContent = self.__analyzerSummary)
-        while self.__processLoopContinue:
-            #Process any existing FAR and FARRs
-            self.ipcA.processFARs()
-            self.ipcA.processFARRs()
-            #Process Currency Analysis
-            self.__process()
-            #Process Loop Control
-            self.__loopSleeper()
+        try:
+            while self.__processLoopContinue:
+                #Process any existing FAR and FARRs
+                self.ipcA.processFARs()
+                self.ipcA.processFARRs()
+                #Process Currency Analysis
+                self.__process()
+                #Process Loop Control
+                self.__loopSleeper()
+        finally:
+            for ca in tuple(self.__currencyAnalysis.values()):
+                ca.dispose()
+            for analyses in self.__pendingAnalysisMoves.values():
+                for ca in analyses.values():
+                    ca.dispose()
+            if self.__inferenceClient is not None:
+                self.__inferenceClient.close()
 
     def __loopSleeper(self):
         for ca in self.__currencyAnalysis.values():
@@ -101,6 +112,14 @@ class Analyzer:
 
     def terminate(self, requester):
         self.__processLoopContinue = False
+
+    def __getInferenceClient(self, configuration):
+        if not isinstance(configuration, dict) or configuration.get('nnaExecutionMode', 'LOCAL') != 'DEDICATED':
+            return None
+        if self.__inferenceClient is None and self.__inferenceEndpoint is not None:
+            from common.neural_networks.inference_service import InferenceClient
+            self.__inferenceClient = InferenceClient(self.__inferenceEndpoint)
+        return self.__inferenceClient
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -184,7 +203,8 @@ class Analyzer:
                 raise ValueError('Invalid or stale analysis generation')
             if currencyAnalysisCode in cas:
                 raise ValueError('Currency analysis already exists')
-            ca = currency_analysis.CurrencyAnalysis(path_project                      = self.path_project,
+            ca = currency_analysis.CurrencyAnalysis(inferenceClient                   = self.__getInferenceClient(currencyAnalysisConfiguration),
+                                                   path_project                      = self.path_project,
                                                    ipcA                              = self.ipcA,
                                                    currencyAnalysisCode              = currencyAnalysisCode,
                                                    currencySymbol                    = currencySymbol,
@@ -282,7 +302,8 @@ class Analyzer:
                     raise ValueError('Invalid or stale analysis generation')
                 if caCode in pending or caCode in self.__currencyAnalysis:
                     raise ValueError('Currency analysis already exists')
-                ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+                ca = currency_analysis.CurrencyAnalysis(inferenceClient = self.__getInferenceClient(parameters.get('currencyAnalysisConfiguration')),
+                                                        path_project = self.path_project,
                                                         ipcA = self.ipcA, pending = True,
                                                         **parameters)
                 pending[caCode] = ca
@@ -462,7 +483,8 @@ class Analyzer:
                     if generationID <= max(self.__retiredAnalysisGeneration, self.__analysisGenerations.get(caCode, 0)):
                         raise ValueError('Stale recovery generation')
                     constructorParameters = {key: value for key, value in parameters.items() if key != 'existingGenerationID'}
-                    ca = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+                    ca = currency_analysis.CurrencyAnalysis(inferenceClient = self.__getInferenceClient(constructorParameters.get('currencyAnalysisConfiguration')),
+                                                           path_project = self.path_project,
                                                            ipcA = self.ipcA, pending = True, **constructorParameters)
                     if not ca.isPreparationValid():
                         ca.dispose()
@@ -518,7 +540,8 @@ class Analyzer:
         #[3]: Restart
         replacement = None
         try:
-            replacement = currency_analysis.CurrencyAnalysis(path_project = self.path_project,
+            replacement = currency_analysis.CurrencyAnalysis(inferenceClient = self.__getInferenceClient(currencyAnalysisConfiguration),
+                                                            path_project = self.path_project,
                                                             ipcA = self.ipcA,
                                                             currencyAnalysisCode = currencyAnalysisCode,
                                                             currencySymbol = ca.getCurrencySymbol(),

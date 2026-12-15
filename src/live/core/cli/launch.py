@@ -71,7 +71,7 @@ def validateConfiguration(data):
     import math
     from common.market_analysis import analyzers
     from common.market_analysis.configuration import decodeConfiguration
-    data = decodeConfiguration(data)
+    data = decodeConfiguration(data, allowExecutionMode = True)
     defaults = {'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}
     for master in MASTERS:
         descriptor = analyzers.ANALYSES.get(master)
@@ -80,6 +80,9 @@ def validateConfiguration(data):
             defaults.update(descriptor['FN_PG_AUTOTRADE_GDAC']())
     result = {}
     for key, settings in data.items():
+        if key == 'nnaExecutionMode':
+            result[key] = settings
+            continue
         if key == 'combined':
             result[key] = settings
             continue

@@ -11,6 +11,8 @@ import constants
 #Python Modules
 import time
 import termcolor
+import threading
+import uuid
 from collections import deque
 from copy import deepcopy
 
@@ -132,7 +134,7 @@ def _snapshotMarketRow(row):
 
 class CurrencyAnalysis:
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False, generationID = None):
+    def __init__(self, ipcA, currencyAnalysisCode, currencySymbol, currencyAnalysisConfigurationCode, currencyAnalysisConfiguration, path_project, pending = False, generationID = None, inferenceClient = None):
         if type(generationID) is not int or generationID < 1:
             raise ValueError('Invalid analysis generation')
         #[1]: Instances
@@ -152,6 +154,15 @@ class CurrencyAnalysis:
         self.__paperEarlyAggTradeCloseTS          = None
         self.__status                            = STATUS_WAITINGSTREAM
         self.__needQueueAppend                   = False
+        self.__inferenceClient                   = inferenceClient
+        self.__inferenceOwner                    = f'{currencyAnalysisCode}:{generationID}:{uuid.uuid4().hex}'
+        self.__inferenceOwners                   = set()
+        self.__dedicatedInference                = False
+        self.__analysisWorker                    = None
+        self.__analysisWorkerDone                = threading.Event()
+        self.__analysisWorkerResult              = None
+        self.__analysisWorkerLock                = threading.RLock()
+        self.__deferredCalls                     = deque()
 
         #[3]: Market Data Control
         self.__data_raw           = {target: dict() for target in ('kline', 'depth', 'aggTrade', 'metric')}
@@ -192,8 +203,12 @@ class CurrencyAnalysis:
         self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
     def __initializeAnalysisControl(self, currencyAnalysisConfiguration):
+        mode = currencyAnalysisConfiguration.get('nnaExecutionMode', 'LOCAL')
+        if mode not in ('LOCAL', 'DEDICATED'):
+            raise ValueError('nnaExecutionMode must be LOCAL or DEDICATED')
+        self.__dedicatedInference = mode == 'DEDICATED'
         combined = deepcopy(currencyAnalysisConfiguration.get('combined', {}))
-        cac_all = {iID: deepcopy(config) for iID, config in currencyAnalysisConfiguration.items() if iID != 'combined'}
+        cac_all = {iID: deepcopy(config) for iID, config in currencyAnalysisConfiguration.items() if iID not in ('combined', 'nnaExecutionMode')}
         self.__combinedEngine = None
         self.__combinedLinearized = {}
         self.__neuralNetworkInputCaches = {}
@@ -271,7 +286,7 @@ class CurrencyAnalysis:
                        'maxMarketDataReferenceLength': mmdrl}
         self.__memCtrl = mc
 
-        #[6]: Load persisted inference models without another process.
+        #[6]: Load persisted inference models in the selected execution mode.
         if nns and self.__status != STATUS_ERROR:
             self.__loadNeuralNetworks()
         if self.__status != STATUS_ERROR and self.__causalAnalysis:
@@ -301,9 +316,13 @@ class CurrencyAnalysis:
 
     def dispose(self):
         #[1]: Stop detached instances and ignore outstanding fetch responses.
-        self.__disposed = True
-        self.__resetSubscribers()
-        self.__releaseWork()
+        with self.__analysisWorkerLock:
+            self.__disposed = True
+            self.__deferredCalls.clear()
+            if self.__analysisWorker is not None and not self.__analysisWorkerDone.is_set():
+                return
+            self.__resetSubscribers()
+            self.__releaseWork()
 
     def __cancelFetchRequests(self):
         for requestID, request in tuple(self.__fetchRequests.items()):
@@ -341,6 +360,10 @@ class CurrencyAnalysis:
         self.__neuralNetworkInputCaches = {}
         self.__combinedEngine = None
         self.__combinedLinearized = {}
+        if self.__dedicatedInference and self.__inferenceClient is not None:
+            for owner in tuple(self.__inferenceOwners):
+                self.__inferenceClient.release(owner)
+                self.__inferenceOwners.discard(owner)
 
     def getCurrencySymbol(self):
         return self.__currencySymbol
@@ -355,6 +378,11 @@ class CurrencyAnalysis:
         return self.__currencyAnalysisConfigurationCode
 
     def onCurrencyUpdate(self, currencyInfo):
+        if self.__disposed:
+            return
+        if self.__analysisWorker is not None:
+            self.__deferMutation(self.onCurrencyUpdate, deepcopy(currencyInfo))
+            return
         #[1]: Currency Info Update
         self.__currencyInfo = deepcopy(currencyInfo)
 
@@ -369,14 +397,22 @@ class CurrencyAnalysis:
         versionTwoCodes = set()
         try:
             for neuralNetworkCode in nns:
-                modelData = loadInferenceData(self.path_project, neuralNetworkCode)
-                if modelData is None:
-                    raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
-                validateAnalysisModel(modelData)
-                if modelData['formatVersion'] == 2:
+                if self.__dedicatedInference:
+                    if self.__inferenceClient is None:
+                        raise ValueError('Dedicated inference service is unavailable')
+                    owner = self.__inferenceOwner + ':' + neuralNetworkCode
+                    self.__inferenceOwners.add(owner)
+                    nn, formatVersion = self.__inferenceClient.load(neuralNetworkCode, owner)
+                else:
+                    modelData = loadInferenceData(self.path_project, neuralNetworkCode)
+                    if modelData is None:
+                        raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
+                    validateAnalysisModel(modelData)
+                    formatVersion = modelData['formatVersion']
+                    nn = getInferenceModel(self.path_project, neuralNetworkCode, modelData)
+                if formatVersion == 2:
                     self.__causalAnalysis = True
                     versionTwoCodes.add(neuralNetworkCode)
-                nn = getInferenceModel(self.path_project, neuralNetworkCode, modelData)
                 nns[neuralNetworkCode] = nn
         except Exception as error:
             print(termcolor.colored(f"[ANALYZER] Unable to load saved neural network '{neuralNetworkCode}': {error}", 'light_red'))
@@ -406,6 +442,10 @@ class CurrencyAnalysis:
         self.__updateStatus(status = STATUS_WAITINGSTREAM)
 
     def addSubscriber(self, subscriber, requestID, targetProcess = 'GUI'):
+        if self.__disposed:
+            return None
+        if self.__deferMutation(self.addSubscriber, subscriber, requestID, targetProcess):
+            return {'currencyAnalysisCode': self.__currencyAnalysisCode, 'analysisParams': self.__analysisParams}
         #[1]: Instance
         subs = self.__subscribers
 
@@ -418,6 +458,8 @@ class CurrencyAnalysis:
                 'analysisParams':       self.__analysisParams}
 
     def removeSubscriber(self, subscriber, subRequestID):
+        if self.__disposed or self.__deferMutation(self.removeSubscriber, subscriber, subRequestID):
+            return
         #[1]: Instance
         subs = self.__subscribers
 
@@ -428,6 +470,8 @@ class CurrencyAnalysis:
         self.__subscriberTargets.pop(subID, None)
 
     def isBusy(self):
+        if self.__analysisWorker is not None:
+            return False
         return (0 < len(self.__analysisQueue))
 
     def isRunning(self):
@@ -442,6 +486,65 @@ class CurrencyAnalysis:
         return need
 
     def process(self, allowPrep):
+        if not getattr(self, '_CurrencyAnalysis__dedicatedInference', False):
+            return self.__processSynchronous(allowPrep)
+        if self.__disposed:
+            return None
+        result = None
+        if self.__analysisWorker is not None:
+            if not self.__analysisWorkerDone.is_set():
+                return None
+            self.__analysisWorker.join()
+            self.__analysisWorker = None
+            result = self.__analysisWorkerResult
+        while self.__deferredCalls and not self.__disposed:
+            function, args = self.__deferredCalls.popleft()
+            function(*args)
+        if self.__disposed or self.__status == STATUS_ERROR:
+            return result
+        if self.__status in (STATUS_ANALYZING, STATUS_INITIALANALYZING):
+            engine = self.__combinedEngine
+            if self.__status == STATUS_ANALYZING and not self.__analysisQueue and not (engine is not None and engine.isDue(time.time())):
+                return result
+            self.__analysisWorkerResult = None
+            self.__analysisWorkerDone.clear()
+            self.__analysisWorker = threading.Thread(target = self.__runAnalysisWorker, args = (allowPrep,), daemon = True)
+            self.__analysisWorker.start()
+            return result
+        return self.__processSynchronous(allowPrep)
+
+    def __deferMutation(self, function, *args):
+        # The Analyzer thread retains arrival order while this CA waits on inference.
+        if self.__analysisWorker is not None:
+            self.__deferredCalls.append((function, args))
+            return True
+        return False
+
+    def __sendAnalysisFAR(self, **parameters):
+        if not getattr(self, '_CurrencyAnalysis__dedicatedInference', False):
+            return self.ipcA.sendFAR(**parameters)
+        # Disposal and dispatch share one short lock; inference never owns it.
+        with self.__analysisWorkerLock:
+            if not self.__disposed:
+                return self.ipcA.sendFAR(**parameters)
+
+    def __runAnalysisWorker(self, allowPrep):
+        try:
+            self.__analysisWorkerResult = self.__processSynchronous(allowPrep)
+        except Exception as error:
+            print(termcolor.colored(f'[ANALYZER] Dedicated analysis failed for {self.__currencyAnalysisCode}: {error}', 'light_red'))
+            if not self.__disposed:
+                self.__updateStatus(status = STATUS_ERROR)
+        finally:
+            with self.__analysisWorkerLock:
+                try:
+                    if self.__disposed:
+                        self.__resetSubscribers()
+                        self.__releaseWork()
+                finally:
+                    self.__analysisWorkerDone.set()
+
+    def __processSynchronous(self, allowPrep):
         if self.__disposed:
             return None
         #[1]: Instances
@@ -466,7 +569,7 @@ class CurrencyAnalysis:
                 acs = self.__availabilityChecks
                 frs = self.__fetchRequests
                 func_gnitt   = auxiliaries.getNextIntervalTickTimestamp
-                func_sendFAR = self.ipcA.sendFAR
+                func_sendFAR = self.__sendAnalysisFAR
                 for t in ('kline', 'depth', 'aggTrade', 'metric'):
                     for aCheck_beg, aCheck_end in acs[t]:
                         chunkBeg = aCheck_beg
@@ -516,6 +619,9 @@ class CurrencyAnalysis:
         return aGenTime_ns
 
     def restart(self, currencyAnalysisConfiguration):
+        if self.__analysisWorker is not None:
+            self.__deferMutation(self.restart, deepcopy(currencyAnalysisConfiguration))
+            return
         self.__cancelFetchRequests()
         self.__resetSubscribers()
         self.__releaseWork()
@@ -541,6 +647,9 @@ class CurrencyAnalysis:
     def onDataStreamReceival(self, target, stream, apiSent_ns = None, analyzerReceived_ns = None, paperEarlyClose = False):
         #[1]: Error Raised Check
         if self.__disposed or self.__status == STATUS_ERROR:
+            return
+        if self.__analysisWorker is not None:
+            self.__deferMutation(self.onDataStreamReceival, target, _snapshotMarketRow(stream), apiSent_ns, analyzerReceived_ns, paperEarlyClose)
             return
         
         #[2]: Instances
@@ -670,6 +779,9 @@ class CurrencyAnalysis:
     def __onFetchRequestResponse_FARR(self, responder, requestID, functionResult):
         #[1]: Detached or stale fetch responses have no effect.
         if self.__disposed:
+            return
+        if self.__analysisWorker is not None:
+            self.__deferMutation(self.__onFetchRequestResponse_FARR, responder, requestID, deepcopy(functionResult))
             return
         fReq = self.__fetchRequests.get(requestID, None)
         if fReq is None:
@@ -831,7 +943,7 @@ class CurrencyAnalysis:
         for (receiver, requestID) in self.__subscribers:
             data = {iID: {target: {} for target in self.__data_agg[iID]} for iID in self.__data_agg}
             data['combined'] = dict(self.__combinedLinearized)
-            self.ipcA.sendFAR(targetProcess = self.__subscriberTargets.get((receiver, requestID), 'GUI'),
+            self.__sendAnalysisFAR(targetProcess = self.__subscriberTargets.get((receiver, requestID), 'GUI'),
                               functionID = receiver,
                               functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode,
                                                 'subRequestID': requestID, 'data_agg': data}, farrHandler = None)
@@ -860,13 +972,13 @@ class CurrencyAnalysis:
         func_aGen      = analyzers.analysisGenerator
         func_gnitt     = auxiliaries.getNextIntervalTickTimestamp
         func_lAnalysis = analyzers.linearizeAnalysis
-        func_sendFAR   = self.ipcA.sendFAR
+        func_sendFAR   = self.__sendAnalysisFAR
 
         #[2]: Analysis
         count        = 0
         aTargetTS    = None
         aTime_beg_ns = time.perf_counter_ns()
-        while aQueue:
+        while aQueue and not getattr(self, '_CurrencyAnalysis__disposed', False):
             #[2-1]: Queue
             aTargetTS = aQueue.popleft()
             paperSample = paperTimings.get(aTargetTS) if paperTimings is not None else None
@@ -937,6 +1049,9 @@ class CurrencyAnalysis:
                     engine.advanceBefore(now)
                 self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg, updatedIntervals = updatedIntervals)
                 self.__engineClock = now
+
+            if getattr(self, '_CurrencyAnalysis__disposed', False):
+                return (False, None)
 
             for iID, (nAR_keeps, nBD_keep_max) in retention.items():
                 if requirements is not None:
@@ -1027,7 +1142,7 @@ class CurrencyAnalysis:
         else:     aGenTime_ns = None
 
         #[3]: Analysis Dispatch
-        if aTargetTS is not None:
+        if aTargetTS is not None and not getattr(self, '_CurrencyAnalysis__disposed', False):
             for (dRecv, subRequestID), lastReceived in subs.items():
                 #[3-1]: Dispatch Data Formatting
                 dAgg_copy = {iID: {target: dict() for target in ('kline', 'depth', 'aggTrade', 'metric')} for iID in dAgg}
@@ -1091,7 +1206,7 @@ class CurrencyAnalysis:
     def announceStatus(self):
         if self.__disposed or self.__pending:
             return
-        self.ipcA.sendFAR(targetProcess  = 'TRADEMANAGER', 
+        self.__sendAnalysisFAR(targetProcess  = 'TRADEMANAGER',
                           functionID     = 'onCurrencyAnalysisStatusUpdate', 
                           functionParams = {'currencyAnalysisCode': self.__currencyAnalysisCode, 
                                              'generationID':         self.__generationID,

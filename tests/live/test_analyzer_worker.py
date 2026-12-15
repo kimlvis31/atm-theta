@@ -1,8 +1,13 @@
 """Network-free Analyzer move lifecycle checks."""
 import unittest
 import threading
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from concurrent.futures import ThreadPoolExecutor
 from collections import deque
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from types import SimpleNamespace
 
 from live.core.market_analysis import analyzer, currency_analysis
 from common.comm import ipc
@@ -235,6 +240,228 @@ class MarketSnapshotIPC(FakeIPC):
 
     def getPRD(self, processName, prdAddress):
         return self.currencies if prdAddress == 'CURRENCIES' else self.currencies[prdAddress[1]]
+
+
+class DedicatedCurrencyAnalysisTests(unittest.TestCase):
+    def makeAnalysis(self, code = 'CA1', mode = 'DEDICATED', client = None):
+        ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), code, 'BTCUSDT', 'CONFIG',
+                                                {'nnaExecutionMode': mode}, '', generationID = 1,
+                                                inferenceClient = client)
+        self.addCleanup(ca.dispose)
+        return ca
+
+    def testDedicatedLoadUsesDistinctModelOwnersAndReleasesAll(self):
+        models = {code: Mock(getNKlines = Mock(return_value = 4)) for code in ('FIRST', 'SECOND')}
+        client = Mock(load = Mock(side_effect = lambda code, owner: (models[code], 1)))
+        dependencies = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ('NNA',),
+            constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda settings:
+                ({f'NNA_{index}': {'nnCode': code} for index, code in enumerate(models)}, []))
+        config = {'nnaExecutionMode': 'DEDICATED', 0: {'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}}
+        with patch.object(currency_analysis, 'analyzers', dependencies), \
+             patch.object(currency_analysis, 'loadInferenceData') as localLoader, \
+             patch.object(currency_analysis, 'getInferenceModel') as localFactory:
+            ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG',
+                                                    config, '', generationID = 1, inferenceClient = client)
+        self.addCleanup(ca.dispose)
+        self.assertTrue(ca.isPreparationValid())
+        localLoader.assert_not_called()
+        localFactory.assert_not_called()
+        owners = {call.args[1] for call in client.load.call_args_list}
+        self.assertEqual(len(owners), 2)
+        self.assertEqual(ca._CurrencyAnalysis__memCtrl[0]['maxMarketDataReferenceLength'], 4)
+        ca.dispose()
+        self.assertEqual({call.args[0] for call in client.release.call_args_list}, owners)
+
+    def testFailedSecondModelLoadImmediatelyReleasesEarlierOwners(self):
+        client = Mock(load = Mock(side_effect = [(Mock(getNKlines = Mock(return_value = 4)), 1), ValueError('missing')]))
+        dependencies = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ('NNA',),
+            constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda settings:
+                ({'NNA_0': {'nnCode': 'FIRST'}, 'NNA_1': {'nnCode': 'SECOND'}}, []))
+        config = {'nnaExecutionMode': 'DEDICATED', 0: {'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2}}
+        with patch.object(currency_analysis, 'analyzers', dependencies), patch('builtins.print'):
+            ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG',
+                                                    config, '', generationID = 1, inferenceClient = client)
+        self.addCleanup(ca.dispose)
+        self.assertFalse(ca.isPreparationValid())
+        self.assertEqual({call.args[0] for call in client.release.call_args_list},
+                         {call.args[1] for call in client.load.call_args_list})
+        self.assertEqual(ca._CurrencyAnalysis__inferenceOwners, set())
+
+    def testRealDedicatedInitialIntervalAndCombinedOutputsMatchLocal(self):
+        import torch
+        from common.neural_networks.inference import createModel
+        from common.neural_networks.inference_service import InferenceClient
+        from common.neural_networks.model_store import saveInferenceModel
+        from live.core.market_analysis.analyzer_pool import AnalyzerPool
+        constants = currency_analysis.constants
+        inputs = [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'maxabs'}]
+        settings = {code + '_Master': False for code in currency_analysis.analyzers.ANALYSES}
+        settings.update(NNA_Master = True, NNA_0_LineActive = True, NNA_0_NeuralNetworkCode = 'INTERVAL',
+                        NNA_0_Alpha = 0.5, NNA_0_Beta = 2, NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        config = {0: settings, 'combined': {'NNA_0': {'analysisType': 'NNA', 'nnCode': 'COMBINED'}}}
+        baseTime = 1797292800
+        with TemporaryDirectory(prefix = 'neural_inference_', dir = Path(__file__).parents[1] / 'common') as project:
+            torch.manual_seed(1729)
+            for code, scope in (('INTERVAL', 'interval'), ('COMBINED', 'combined')):
+                metadata = {'formatVersion': 2, 'analysisScope': scope, 'neuralNetworkType': 'MLP',
+                            'nKlines': 2, 'hiddenSize': 2, 'device': 'cpu', 'inputs': inputs}
+                saveInferenceModel(project, code, metadata, createModel(metadata))
+            pool = AnalyzerPool({}, None, path_project = project, nnaBatchPeriod_ms = 0)
+            client = InferenceClient(pool.inferenceService.endpoint(0))
+            analyses = []
+            try:
+                pool.process()
+                self.assertIsNone(pool.inferenceService.stats()['pid'])
+                local = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'LOCAL', 'BTCUSDT', 'CONFIG',
+                                                           config, project, generationID = 1)
+                analyses.append(local)
+                with ThreadPoolExecutor(max_workers = 1) as executor:
+                    future = executor.submit(currency_analysis.CurrencyAnalysis, MarketSnapshotIPC(), 'DEDICATED',
+                                             'BTCUSDT', 'CONFIG', dict(config, nnaExecutionMode = 'DEDICATED'),
+                                             project, generationID = 1, inferenceClient = client)
+                    deadline = time.monotonic() + 45
+                    while not future.done():
+                        pool.process()
+                        self.assertLess(time.monotonic(), deadline, 'Lazy inference load timed out')
+                        time.sleep(0.01)
+                    dedicated = future.result()
+                analyses.append(dedicated)
+                self.assertTrue(pool.inferenceService.stats()['alive'])
+                for ca in analyses:
+                    self.assertTrue(ca.isPreparationValid())
+                    ca._CurrencyAnalysis__currencyInfo.update({target + 's_availableRanges': [(baseTime, baseTime+1000)]
+                                                               for target in ('kline', 'depth', 'aggTrade', 'metric')})
+                    self.assertTrue(ca._CurrencyAnalysis__checkDataAvailable())
+                    for offset in (0, 60, 120):
+                        stamp = baseTime + offset
+                        price = 100.0 + offset / 60
+                        rows = {'kline': (stamp, stamp+59, price, price+1, price-1, price, 1, 10.0, 1000.0, 4.0, 400.0, True, constants.FORMATTEDDATATYPE_FETCHED),
+                                'depth': (stamp, stamp+59)+(1.0,)*12+(True, constants.FORMATTEDDATATYPE_FETCHED),
+                                'aggTrade': (stamp, stamp+59, 2.0, 1.0, 1, 1, 200.0, 100.0, True, constants.FORMATTEDDATATYPE_FETCHED),
+                                'metric': (stamp, stamp+59, 100.0, 10000.0, 1.0, True, constants.FORMATTEDDATATYPE_FETCHED)}
+                        for target, row in rows.items():
+                            ca._CurrencyAnalysis__data_raw[target][stamp] = row
+                            ca._CurrencyAnalysis__data_timestamps['raw'][target].append(stamp)
+                    ca._CurrencyAnalysis__status = currency_analysis.STATUS_INITIALANALYZING
+                    ca.process(True)
+                    if ca is dedicated:
+                        self.assertTrue(ca._CurrencyAnalysis__analysisWorkerDone.wait(10))
+                        ca.process(True)
+                    self.assertTrue(ca.isRunning())
+                for key in ('combined_NNA_0_NNA',):
+                    self.assertIsNotNone(local._CurrencyAnalysis__combinedLinearized[key])
+                    self.assertAlmostEqual(local._CurrencyAnalysis__combinedLinearized[key],
+                                           dedicated._CurrencyAnalysis__combinedLinearized[key], places = 5)
+                expected = local._CurrencyAnalysis__data_agg[0]['NNA_0'][baseTime+120]['NNA']
+                actual = dedicated._CurrencyAnalysis__data_agg[0]['NNA_0'][baseTime+120]['NNA']
+                self.assertIsNotNone(expected)
+                self.assertAlmostEqual(expected, actual, places = 5)
+            finally:
+                for ca in analyses:
+                    ca.dispose()
+                client.close()
+                pool.close()
+
+    def testBlockedDedicatedAnalysisDoesNotBlockAnotherCAAndBuffersArrivals(self):
+        first, second = self.makeAnalysis(), self.makeAnalysis('CA2')
+        started, finish = threading.Event(), threading.Event()
+        first._CurrencyAnalysis__status = currency_analysis.STATUS_ANALYZING
+        first._CurrencyAnalysis__analysisQueue.append(60)
+        second._CurrencyAnalysis__status = currency_analysis.STATUS_ANALYZING
+        def analyze():
+            started.set()
+            if not finish.wait(3):
+                raise TimeoutError('Test worker was not released')
+            first._CurrencyAnalysis__analysisQueue.clear()
+            return True, 123
+        with patch.object(first, '_CurrencyAnalysis__analyzeData', side_effect = analyze), \
+             patch.object(first, '_CurrencyAnalysis__aggregateData', return_value = True):
+            try:
+                self.assertIsNone(first.process(False))
+                self.assertTrue(started.wait(1))
+                second.process(False)
+                original = {'precisions': {'price': 7}}
+                first.onCurrencyUpdate(original)
+                original['precisions']['price'] = 9
+                first.addSubscriber('receiver', 17)
+                self.assertNotIn(('receiver', 17), first._CurrencyAnalysis__subscribers)
+                self.assertEqual(first._CurrencyAnalysis__currencyInfo['precisions']['price'], 2)
+                finish.set()
+                self.assertTrue(first._CurrencyAnalysis__analysisWorkerDone.wait(2))
+                self.assertEqual(first.process(False), 123)
+                self.assertEqual(first._CurrencyAnalysis__currencyInfo['precisions']['price'], 7)
+                self.assertIn(('receiver', 17), first._CurrencyAnalysis__subscribers)
+            finally:
+                finish.set()
+                first._CurrencyAnalysis__analysisWorkerDone.wait(2)
+
+    def testDedicatedVersionTwoModelsPrepareIntervalAndCombinedDependencies(self):
+        inputs = [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]
+        models = {code: Mock(getNKlines = Mock(return_value = 4), getInputs = Mock(return_value = inputs),
+                            getAnalysisScope = Mock(return_value = scope), getMinInterval = Mock(return_value = 0))
+                  for code, scope in (('INTERVAL', 'interval'), ('COMBINED', 'combined'))}
+        client = Mock(load = Mock(side_effect = lambda code, owner: (models[code], 2)))
+        dependencies = SimpleNamespace(ANALYSES = {}, ANALYSIS_GENERATIONORDER = ('NNA',), COMBINED_ANALYSES = {},
+            constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration = lambda settings:
+                ({'NNA_0': {'nnCode': 'INTERVAL', 'alpha': 0.5, 'beta': 2}}, []))
+        config = {'nnaExecutionMode': 'DEDICATED', 0: {'NI_MinCompleteAnalysis': 1, 'NI_NAnalysisToDisplay': 2},
+                  'combined': {'NNA_0': {'analysisType': 'NNA', 'nnCode': 'COMBINED'}}}
+        with patch.object(currency_analysis, 'analyzers', dependencies):
+            ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'CA1', 'BTCUSDT', 'CONFIG',
+                                                    config, '', generationID = 1, inferenceClient = client)
+        self.addCleanup(ca.dispose)
+        self.assertTrue(ca.isPreparationValid())
+        self.assertEqual(ca._CurrencyAnalysis__combinedEngine.retention['raw'], 4)
+        self.assertEqual(ca._CurrencyAnalysis__memCtrl[0]['maxMarketDataReferenceLength'], 1)
+        self.assertEqual({call.args[0] for call in client.load.call_args_list}, set(models))
+
+    def testExecutionModeDecodeIsLiveOnlyAndStrict(self):
+        from common.market_analysis.configuration import decodeConfiguration
+        for mode in ('LOCAL', 'DEDICATED'):
+            config = {0: {}, 'nnaExecutionMode': mode}
+            self.assertEqual(decodeConfiguration(config, allowExecutionMode = True), config)
+            with self.assertRaises(ValueError):
+                decodeConfiguration(config)
+        self.assertNotIn('nnaExecutionMode', decodeConfiguration({0: {}}))
+        for mode in (None, True, 'local', 'REMOTE'):
+            with self.assertRaises(ValueError):
+                decodeConfiguration({0: {}, 'nnaExecutionMode': mode}, allowExecutionMode = True)
+
+    def testDisposeDuringInitialInferenceSuppressesLateDispatch(self):
+        ca = self.makeAnalysis()
+        started, finish = threading.Event(), threading.Event()
+        ca._CurrencyAnalysis__status = currency_analysis.STATUS_INITIALANALYZING
+        ca._CurrencyAnalysis__data_raw['kline'][60] = ('retained',)
+        def analyze():
+            started.set()
+            if not finish.wait(3):
+                raise TimeoutError('Test worker was not released')
+            ca._CurrencyAnalysis__sendAnalysisFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalysisGeneration',
+                                                 functionParams = {'generationID': 1})
+            return True, None
+        with patch.object(ca, '_CurrencyAnalysis__aggregateData', return_value = True), \
+             patch.object(ca, '_CurrencyAnalysis__analyzeData', side_effect = analyze):
+            try:
+                ca.process(True)
+                self.assertTrue(started.wait(1))
+                ca.dispose()
+                self.assertIn(60, ca._CurrencyAnalysis__data_raw['kline'])
+                finish.set()
+                self.assertTrue(ca._CurrencyAnalysis__analysisWorkerDone.wait(2))
+                self.assertEqual(ca._CurrencyAnalysis__data_raw['kline'], {})
+                self.assertFalse(any(call['functionID'] == 'onAnalysisGeneration' for call in ca.ipcA.calls))
+            finally:
+                finish.set()
+                ca._CurrencyAnalysis__analysisWorkerDone.wait(2)
+
+    def testOmittedModeRemainsLocalWithoutWorkerOrService(self):
+        ca = currency_analysis.CurrencyAnalysis(MarketSnapshotIPC(), 'LOCAL', 'BTCUSDT', 'CONFIG', {}, '', generationID = 1)
+        self.addCleanup(ca.dispose)
+        ca._CurrencyAnalysis__status = currency_analysis.STATUS_ANALYZING
+        with patch.object(ca, '_CurrencyAnalysis__analyzeData', return_value = (True, 17)), \
+             patch.object(currency_analysis.threading, 'Thread') as thread:
+            self.assertEqual(ca.process(False), 17)
+        thread.assert_not_called()
 
 
 class CurrencyAnalysisSnapshotTests(unittest.TestCase):

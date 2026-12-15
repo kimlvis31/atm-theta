@@ -63,7 +63,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(set(self.readPaths), {self.commonPath, *self.rolePaths.values()})
         self.assertEqual(set(self.files), {self.commonPath, *self.rolePaths.values()})
         self.assertNotIn('nAnalyzers', saved)
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 1, **CORE_DEFAULTS})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 1, 'nnaBatchPeriod_ms': 100, **CORE_DEFAULTS})
         for programID in self.programs[1:]:
             expected = CORE_DEFAULTS if programID == 'research-core' else {}
             self.assertEqual(json.loads(self.files[self.rolePaths[programID]]), expected)
@@ -103,7 +103,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(saved['IPC']['extra'], original['IPC']['extra'])
         self.assertEqual(result['IPC']['extra'], original['IPC']['extra'])
         self.assertNotIn('nAnalyzers', saved)
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 4, **CORE_DEFAULTS})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 4, 'nnaBatchPeriod_ms': 100, **CORE_DEFAULTS})
         self.assertNotIn(self.legacyPath, self.files)
         self.assertEqual(self.removedPaths, [self.legacyPath])
 
@@ -131,7 +131,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(result['IPC']['authKey'], 'b' * 32)
         self.assertEqual(result['IPC']['extra'], {'legacy': True})
         self.assertEqual(result['custom'], {'legacy': True, 'priority': 'new'})
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {**live, **CORE_DEFAULTS})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {**live, 'nnaBatchPeriod_ms': 100, **CORE_DEFAULTS})
         self.assertEqual(json.loads(self.files[self.rolePaths['live-gui']]), gui)
         self.assertIn(self.rolePaths['live-core'], self.writePaths)
         self.assertNotIn(self.rolePaths['live-gui'], self.writePaths)
@@ -168,7 +168,7 @@ class ProgramConfigTests(unittest.TestCase):
         self.assertEqual(self.files[self.legacyPath], original)
         self.assertNotIn(self.commonPath, self.files)
         self.assertEqual(self.removedPaths, [])
-        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 7, **CORE_DEFAULTS})
+        self.assertEqual(json.loads(self.files[self.rolePaths['live-core']]), {'nAnalyzers': 7, 'nnaBatchPeriod_ms': 100, **CORE_DEFAULTS})
         result = program_config.loadProgramConfig(self.project, 'live-core')
         self.assertEqual(result['nAnalyzers'], 7)
         self.assertEqual(result['IPC']['authKey'], 'a' * 32)
@@ -190,7 +190,7 @@ class ProgramConfigTests(unittest.TestCase):
                     self.assertIn('nSimulators', result)
                 saved = json.loads(self.files[livePath])
                 self.assertIs(type(saved['nAnalyzers']), int)
-                self.assertEqual(saved, {'nAnalyzers': expected, 'keep': True, **CORE_DEFAULTS})
+                self.assertEqual(saved, {'nAnalyzers': expected, 'nnaBatchPeriod_ms': 100, 'keep': True, **CORE_DEFAULTS})
                 self.assertNotIn('nAnalyzers', json.loads(self.files[self.commonPath]))
                 for programID in self.programs[1:]:
                     self.assertNotIn('nAnalyzers', json.loads(self.files[self.rolePaths[programID]]))
@@ -341,3 +341,28 @@ class ProgramConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 program_config.saveAnalyzerCount(self.project, count)
         self.assertEqual(json.loads(self.files[livePath]), expected)
+
+    def testInferenceBatchPeriodDefaultsAndPersistsOnlyInLiveCore(self):
+        livePath = self.rolePaths['live-core']
+        for period in (0, 25.5, 100):
+            with self.subTest(period = period):
+                self.files[livePath] = json.dumps({'nnaBatchPeriod_ms': period, 'keep': True})
+                loaded = program_config.loadProgramConfig(self.project, 'live-core')
+                self.assertEqual(loaded['nnaBatchPeriod_ms'], period)
+                self.assertEqual(json.loads(self.files[livePath])['nnaBatchPeriod_ms'], period)
+                self.assertTrue(json.loads(self.files[livePath])['keep'])
+                for programID in self.programs[1:]:
+                    self.assertNotIn('nnaBatchPeriod_ms', json.loads(self.files[self.rolePaths[programID]]))
+        normalized = program_config.normalizeProgramConfig({}, 'live-core', 'a' * 32)
+        self.assertEqual(normalized['nnaBatchPeriod_ms'], 100)
+
+    def testInvalidInferenceBatchPeriodFailsBeforeWriting(self):
+        livePath = self.rolePaths['live-core']
+        for period in (-1, True, '100', None, float('nan'), float('inf')):
+            with self.subTest(period = period):
+                self.files[livePath] = json.dumps({'nnaBatchPeriod_ms': period})
+                with self.assertRaisesRegex(ValueError, 'nnaBatchPeriod_ms'):
+                    program_config.loadProgramConfig(self.project, 'live-core')
+                with self.assertRaisesRegex(ValueError, 'nnaBatchPeriod_ms'):
+                    program_config.normalizeProgramConfig({'nnaBatchPeriod_ms': period}, 'live-core', 'a' * 32)
+                self.assertEqual(self.writePaths, [])

@@ -63,11 +63,18 @@ def validateCombinedConfiguration(configuration):
     return deepcopy(configuration)
 
 
-def decodeConfiguration(configuration):
+def decodeConfiguration(configuration, allowExecutionMode = False):
     if not isinstance(configuration, dict) or not configuration:
         raise ValueError('Analysis configuration must be a nonempty map')
     result = {}
     for key, settings in configuration.items():
+        if key == 'nnaExecutionMode':
+            if not allowExecutionMode:
+                raise ValueError('nnaExecutionMode is only supported by Live Core')
+            if settings not in ('LOCAL', 'DEDICATED'):
+                raise ValueError('nnaExecutionMode must be LOCAL or DEDICATED')
+            result[key] = settings
+            continue
         if key == 'combined':
             result[key] = validateCombinedConfiguration(settings)
             continue

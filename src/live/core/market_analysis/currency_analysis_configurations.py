@@ -89,7 +89,7 @@ class CurrencyAnalysisConfigurations:
             #[1]: File Read
             try:
                 with open(file_path, 'r', encoding = 'utf-8') as f:
-                    cac_iIDs_json = decodeConfiguration(json.load(f))
+                    cac_iIDs_json = decodeConfiguration(json.load(f), allowExecutionMode = True)
             except Exception as e:
                 self.__logger(message = (f"An Unexpected Error Occurred While Attempting to Read A Currency Analysis Configuration."
                                          f" * File:           {file_path}\n"
@@ -169,7 +169,7 @@ class CurrencyAnalysisConfigurations:
         #[3]: Configuration Add
         try:
             #[3-1]: Configuration Save
-            configs[code] = decodeConfiguration(configuration)
+            configs[code] = decodeConfiguration(configuration, allowExecutionMode = True)
             aCAs[code]    = set()
             if not isImport:
                 self.__save(code = code)
@@ -262,7 +262,7 @@ class CurrencyAnalysisConfigurations:
             return None
         
         #[2]: Configuration Copy
-        cac = {iID: deepcopy(cac_iID) if iID == 'combined' else cac_iID.copy() for iID, cac_iID in configs[code].items()}
+        cac = {iID: deepcopy(cac_iID) if iID in ('combined', 'nnaExecutionMode') else cac_iID.copy() for iID, cac_iID in configs[code].items()}
 
         #[3]: Result Return
         return cac
