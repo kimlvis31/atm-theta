@@ -1,5 +1,6 @@
 """External host/GPU samples. Join db_stages process counters by launch and epoch."""
 import json
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -38,10 +39,26 @@ def gpuSample():
                 vram_used_bytes = used * 1048576, vram_total_bytes = total * 1048576)
 
 
+def readTemperatures(output):
+    values = {}
+    for name, token in zip(('gpu_c', 'vram_c'), output.strip().split(','), strict = True):
+        try:
+            value = float(token)
+        except ValueError:
+            value = None
+        values[name] = value if value is not None and math.isfinite(value) else None
+    return values
+
+
 class LivePaperPerformance(unittest.TestCase):
+    def test_temperature_fields(self):
+        self.assertEqual(readTemperatures('46.53, N/A'), {'gpu_c': 46.53, 'vram_c': None})
+        self.assertEqual(readTemperatures('NaN, 68'), {'gpu_c': None, 'vram_c': 68.0})
+
     def test_follow_launch(self):
-        if os.environ.get('ATM_PAPER_PERF') != 'follow':
-            self.skipTest('Explicit ATM_PAPER_PERF=follow required')
+        mode = os.environ.get('ATM_PAPER_PERF')
+        if mode not in ('follow', 'temperature'):
+            self.skipTest('Explicit ATM_PAPER_PERF=follow or temperature required')
         import psutil
         number = int(os.environ['ATM_PAPER_LAUNCH'])
         launch = json.loads((DIRECTORY / f'launch_{number:02d}.json').read_text(encoding = 'utf-8-sig'))
@@ -50,6 +67,9 @@ class LivePaperPerformance(unittest.TestCase):
         self.assertTrue(any((Path(process.cwd()) / arg).resolve() == ROOT / 'src/live/core/main.py'
                             for arg in process.cmdline()[1:] if arg.endswith('main.py')))
         psutil.cpu_percent()
+        if mode == 'temperature':
+            self.followTemperatures(process, launch, number)
+            return
         emit('performance_start', epoch = time.time(), launch = number, pid = process.pid,
              created = launch['created'], revision = launch['revision'], logical_cpus = psutil.cpu_count(),
              interval_s = INTERVAL, scope = 'host and GPU 0, not per-process', log_limit_bytes = LOG_LIMIT)
@@ -79,3 +99,30 @@ class LivePaperPerformance(unittest.TestCase):
                 due = time.monotonic() + INTERVAL
             time.sleep(max(0, due - time.monotonic()))
         emit('performance_end', epoch = time.time(), samples = count)
+
+    def followTemperatures(self, process, launch, number):
+        # The ACPI thermal zone is not identified as a CPU or DIMM sensor.
+        emit('temperature_start', epoch = time.time(), launch = number, pid = process.pid,
+             created = launch['created'], interval_s = INTERVAL, source = 'nvidia-smi GPU 0',
+             unavailable = ['cpu_c', 'ram_c'], unsupported_readings = None)
+        count = 0
+        due = time.monotonic()
+        while process.is_running():
+            started, epoch = time.monotonic(), time.time()
+            if count % 60 == 0 and logSize() >= LOG_LIMIT * 0.975:
+                emit('temperature_budget_stop', epoch = epoch)
+                break
+            values = dict(cpu_c = None, ram_c = None, gpu_c = None, vram_c = None)
+            try:
+                result = subprocess.run(['nvidia-smi', '--id=0', '--query-gpu=temperature.gpu,temperature.memory',
+                                         '--format=csv,noheader,nounits'], capture_output = True, text = True,
+                                        check = True, timeout = 3, creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                values.update(readTemperatures(result.stdout))
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                values['error_type'] = type(error).__name__
+            emit('temperature_sample', epoch = epoch, seq = count,
+                 sample_ms = round((time.monotonic() - started) * 1000, 2), **values)
+            count += 1
+            due = max(due + INTERVAL, time.monotonic())
+            time.sleep(max(0, due - time.monotonic()))
+        emit('temperature_end', epoch = time.time(), samples = count)

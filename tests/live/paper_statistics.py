@@ -21,10 +21,31 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_RECORDS = 250000
 MAX_LINE = 2 * 1024 * 1024
 ACCOUNT_IDS = {'ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'}
+TEMPERATURE_FIELDS = ('gpu_c', 'vram_c', 'cpu_c', 'ram_c')
 
 
 def _number(value):
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _memory_usage(total, used):
+    if not _number(total) or not _number(used) or total <= 0 or not 0 <= used <= total:
+        return {'bytes': None, 'pct': None}
+    return {'bytes': used, 'pct': 100 * used / total}
+
+
+def _analysis_readiness(analysis):
+    """Count observed booleans separately from absent analysis/result fields."""
+    rows = {}
+    for item in (analysis if isinstance(analysis, list) else []):
+        if isinstance(item, dict) and isinstance(item.get('code'), str) and item['code']:
+            rows[item['code']] = item
+    known = [item['nnaReady'] for item in rows.values() if type(item.get('nnaReady')) is bool]
+    return {'analysisCount': len(rows) if rows else None,
+            'nnaReadyCount': sum(value is True for value in known) if known else None,
+            'nnaNotReadyCount': sum(value is False for value in known) if known else None,
+            'nnaKnownCount': len(known) if rows else None,
+            'nnaUnknownCount': len(rows) - len(known) if rows else None}
 
 
 def distribution(values):
@@ -202,8 +223,7 @@ def _load(monitor, analyzer_status):
     if any(item.get('id') not in ACCOUNT_IDS or type(item.get('tradeStatus')) is not bool for item in accounts):
         return None
     count = analyzer_status.get('nRunningAnalyzers') if analyzer_status else None
-    return (count if type(count) is int else None,
-            len({item.get('code') for item in analyses if isinstance(item.get('code'), str)}),
+    return (count if type(count) is int else None, _analysis_readiness(analyses)['analysisCount'],
             sum(item['tradeStatus'] is True for item in accounts))
 
 
@@ -296,7 +316,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
     budget = {'maxBytes': max_bytes, 'maxRetainedRecords': MAX_RECORDS,
               'bytesRead': 0, 'recordsRead': 0, 'recordsScanned': 0, 'recordsDroppedFromHead': 0, 'invalidLines': 0,
               'incompleteTailLines': 0, 'boundedStop': False, 'tailFiles': 0, 'files': []}
-    hosts, trees, snapshots, monitors, monitor_references, phases = [], [], [], [], [], []
+    hosts, trees, snapshots, monitors, monitor_references, phases, temperatures = [], [], [], [], [], [], []
     analyzer_pids, symbols, events = {}, set(), Counter()
     pending_status = {}
     logical_cpus = None
@@ -322,7 +342,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
         monitor = None
         if event == 'paper_monitor_sample' and _number(epoch):
             monitor = {'epoch': epoch, 'load': _load(row, pending_status.get(source)),
-                       'analysis': row.get('analysis', [])}
+                       'analysis': row.get('analysis') if isinstance(row.get('analysis'), list) else None}
             monitor_references.append(monitor)
         if event.startswith('paper_') and event not in ('paper_monitor_sample', 'paper_analysis_status'):
             phase = {'source': source, 'line': line, 'event': event, 'epoch': epoch,
@@ -337,7 +357,10 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
         events[event] += 1
         if event == 'host_sample':
             hosts.append({key: row.get(key) for key in ('epoch', 'cpu_pct', 'gpu_pct', 'vram_used_bytes',
-                                                       'ram_available_bytes', 'ram_total_bytes', 'late_ms', 'sample_ms')})
+                                                       'vram_total_bytes', 'ram_available_bytes', 'ram_total_bytes',
+                                                       'late_ms', 'sample_ms')})
+        elif event == 'temperature_sample':
+            temperatures.append({'epoch': epoch, **{key: row.get(key) for key in TEMPERATURE_FIELDS}})
         elif event == 'stage_sample':
             tree = _tree(row, identity)
             if tree is not None:
@@ -349,6 +372,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
     trees.sort(key = lambda item: item['epoch'])
     hosts.sort(key = lambda item: item['epoch'])
     monitors.sort(key = lambda item: item['epoch'])
+    temperatures.sort(key = lambda item: item['epoch'])
     monitor_references.sort(key = lambda item: item['epoch'])
     monitor_reference_epochs = [item['epoch'] for item in monitor_references]
     monitor_epochs = [item['epoch'] for item in monitors]
@@ -366,7 +390,8 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
     def group(load):
         if load not in groups:
             groups[load] = {'epochs': [], 'series': defaultdict(list), 'cpuPairs': [],
-                            'partialMemorySamples': 0, 'processErrors': 0, 'analyzerTimes': {}, 'snapshots': []}
+                            'partialMemorySamples': 0, 'processErrors': 0, 'analyzerTimes': {}, 'snapshots': [],
+                            'temperatures': [], 'readiness': []}
         return groups[load]
     for snapshot in snapshots:
         bucket = group(load_at(snapshot['started_epoch']))
@@ -395,13 +420,28 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
         for key in ('cpu_pct', 'gpu_pct', 'vram_used_bytes', 'late_ms', 'sample_ms'):
             bucket['series']['host_' + key].append(host.get(key))
         total, available = host.get('ram_total_bytes'), host.get('ram_available_bytes')
-        bucket['series']['host_ram_used_bytes'].append(total - available if _number(total) and _number(available) else None)
+        ram = _memory_usage(total, total - available if _number(total) and _number(available) else None)
+        vram = _memory_usage(host.get('vram_total_bytes'), host.get('vram_used_bytes'))
+        bucket['series']['host_ram_used_bytes'].append(ram['bytes'])
+        bucket['series']['host_ram_used_pct'].append(ram['pct'])
+        bucket['series']['host_vram_used_pct'].append(vram['pct'])
+    for temperature in temperatures:
+        bucket = group(load_at(temperature['epoch']))
+        bucket['epochs'].append(temperature['epoch'])
+        bucket['temperatures'].append(temperature)
     seen_nna, seen_analyzer = set(), set()
     invalid_receipts = Counter()
     for monitor in monitors:
         bucket = group(monitor['load'] or load_at(monitor['epoch']))
         bucket['epochs'].append(monitor['epoch'])
-        for item in monitor['analysis']:
+        readiness = {'epoch': monitor['epoch'], **_analysis_readiness(monitor['analysis'])}
+        bucket['readiness'].append(readiness)
+        for key, value in readiness.items():
+            if key != 'epoch':
+                bucket['series']['monitor_' + key].append(value)
+        for item in monitor['analysis'] or []:
+            if not isinstance(item, dict):
+                continue
             symbol, timestamp = item.get('symbol'), item.get('latestOutputTimestamp')
             value, received = item.get('barCloseToReceive_ms'), item.get('paperReceived_ns')
             if isinstance(symbol, str) and _number(timestamp):
@@ -432,6 +472,10 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
         loads.append({'load': {'analyzers': load[0], 'analyses': load[1], 'activeVirtualAccounts': load[2]},
                       'observed': _gaps(bucket['epochs']),
                       'statistics': {key: distribution(values) for key, values in bucket['series'].items()},
+                      'temperatureCelsius': {key: distribution([item.get(key) for item in bucket['temperatures']])
+                                             for key in TEMPERATURE_FIELDS},
+                      'temperatureObservedSamples': len(bucket['temperatures']),
+                      'analysisReadinessSamples': bucket['readiness'],
                       'cpu': {'pairedSamples': len(pairs), 'usablePairs': len(usable),
                               'pairedElapsedSeconds': elapsed, 'matchedCpuSeconds': cpu_seconds if usable else None,
                               'weightedOneCorePct': one_core,
@@ -451,10 +495,13 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
             'range': {'startInclusive': start, 'endExclusive': end}, 'logicalCpus': logical_cpus,
             'input': budget, 'events': dict(events), 'phases': phases, 'loads': loads,
             'sampling': {'host': _gaps([item['epoch'] for item in hosts], 5),
+                         'temperature': _gaps([item['epoch'] for item in temperatures]),
                          'processTree': _gaps(tree_epochs, 5), 'paperMonitor': _gaps(monitor_epochs),
                          'databaseSnapshots': _gaps([item['started_epoch'] for item in snapshots])},
             'analysisReceiptObservations': dict(invalid_receipts),
             'database': _db_statistics(snapshots, symbols),
+            'temperatureCelsius': {key: distribution([item.get(key) for item in temperatures])
+                                   for key in TEMPERATURE_FIELDS},
             'limitations': ['Null load dimensions mean no timed evidence; no monitor yet is not zero accounts/analyses.',
                             'Monitor load carries forward at most 90 seconds; host/process joins use a preceding tree within 10 seconds.',
                             'Without monitors, analyzer counts are observed PID/name matches from status records, not configured capacity.',
@@ -462,6 +509,9 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                             'CPU uses adjacent same PID+created counters; new/exited identities are excluded from that interval.',
                             'RSS/private are totals within one sequential tree snapshot, not summed per-process lifetime peaks; shared RSS can double count.',
                             'GPU and VRAM describe GPU 0 host-wide; CPU percent in host samples is also host-wide.',
+                            'RAM/VRAM used percent measures memory capacity consumption, separately from GPU computation utilization.',
+                            'Temperatures are Celsius sensor observations from the separate temperature log; unsupported values stay null and contribute no valid samples.',
+                            'Analysis/NNA-ready counts describe each monitor sample, not new inference completions; absent or entirely unknown fields are not zero results.',
                             'Analyzer averages are sampler observations of averageAnalysisGenerationTime_ns, not individual inference timings.',
                             'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference.',
                             'Reads seek to recent file tails when byte limits apply; first/last retained epochs and skipped bytes disclose range censoring.',
@@ -480,6 +530,24 @@ def run_statistics(emit):
 
 
 class PaperStatisticsTests(unittest.TestCase):
+    def test_memory_capacity_percent_and_missing_temperature_samples(self):
+        self.assertEqual(_memory_usage(100, 25), {'bytes': 25, 'pct': 25.0})
+        self.assertEqual(_memory_usage(100, 0), {'bytes': 0, 'pct': 0.0})
+        for total, used in ((None, 25), (100, None), (0, 0), (100, 101), (100, -1)):
+            self.assertEqual(_memory_usage(total, used), {'bytes': None, 'pct': None})
+        self.assertEqual(distribution([None, 70.0, None, 72.0])['count'], 2)
+        self.assertEqual(distribution([None, None])['mean'], None)
+
+    def test_observed_analysis_and_nna_ready_counts_remain_distinct(self):
+        rows = [{'code': 'PAPER_BTCUSDT', 'nnaReady': True},
+                {'code': 'PAPER_ETHUSDT', 'nnaReady': False}, {'code': 'PAPER_LTCUSDT', 'nnaReady': None}]
+        self.assertEqual(_analysis_readiness(rows), {'analysisCount': 3, 'nnaReadyCount': 1,
+                         'nnaNotReadyCount': 1, 'nnaKnownCount': 2, 'nnaUnknownCount': 1})
+        self.assertEqual(_analysis_readiness(rows[1:2])['nnaReadyCount'], 0)
+        self.assertIsNone(_analysis_readiness(rows[2:])['nnaReadyCount'])
+        self.assertIsNone(_analysis_readiness([])['analysisCount'])
+        self.assertIsNone(_analysis_readiness(None)['nnaReadyCount'])
+
     def test_explicit_summary(self):
         if not os.environ.get('ATM_PAPER_STATS_LAUNCH'):
             self.skipTest('ATM_PAPER_STATS_LAUNCH required for read-only log statistics')
