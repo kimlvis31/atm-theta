@@ -3,8 +3,11 @@
 Dates use UTC (``YYYY/MM/DD HH:MM`` or an ISO date with a UTC offset).
 The returned dictionary is suitable for TRADEMANAGER's ``runTraining`` FAR.
 Model existence, its control key and locally available data remain core checks.
+Interactive ``safetensors:SOURCE`` asks for a new output code and optional
+analysis configuration JSON; ordinary DB model codes retain their questions.
 """
 import math
+import json
 from datetime import datetime, timezone
 
 
@@ -18,6 +21,7 @@ _OPTIMIZERS = {
 _LOSSES = ('MSE', 'MAE', 'BCE')
 _FIELDS = {'neuralNetworkCode', 'controlKey', 'targetCurrencySymbol', 'targetRange',
            'optimizer', 'lossFunction', 'swingRange', 'nEpochs', 'batchSize', 'learningRate'}
+_OPTIONAL_FIELDS = {'outputNeuralNetworkCode', 'analysisConfig'}
 
 
 def _error(field, reason):
@@ -112,12 +116,34 @@ def validate(data, requireControlKey = True):
     """
     if not isinstance(data, dict):
         _error('training', 'must be an object')
-    if set(data) - _FIELDS:
+    if set(data) - _FIELDS - _OPTIONAL_FIELDS:
         _error('training', 'contains unsupported fields')
     for field in sorted(_FIELDS - {'controlKey'}):
         if field not in data:
             _error(field, 'is required')
     result = {}
+    if 'outputNeuralNetworkCode' in data:
+        from research.core.cli.simulation_input import _name
+        result['outputNeuralNetworkCode'] = _name(data['outputNeuralNetworkCode'], 'outputNeuralNetworkCode')
+    if 'analysisConfig' in data:
+        from common.market_analysis.configuration import decodeConfiguration
+        from research.core.cli.simulation_input import _json_tree, _boolean, _MASTERS
+        try:
+            configuration = decodeConfiguration(data['analysisConfig'])
+        except ValueError:
+            _error('analysisConfig', 'must be a valid interval/combined analysis configuration')
+        for interval, settings in configuration.items():
+            if interval == 'combined':
+                continue
+            _json_tree(settings, 'analysisConfig settings')
+            for master in _MASTERS:
+                _boolean(settings.get(master + '_Master'), 'analysisConfig ' + master + '_Master')
+            for name, value in settings.items():
+                if name.endswith('_LineActive'):
+                    _boolean(value, 'analysisConfig LineActive')
+        result['analysisConfig'] = configuration
+    if 'analysisConfig' in data and 'outputNeuralNetworkCode' not in data:
+        _error('analysisConfig', 'requires outputNeuralNetworkCode for safetensors training')
     for field in ('neuralNetworkCode', 'targetCurrencySymbol'):
         if not isinstance(data[field], str) or not data[field].strip():
             _error(field, 'must be a nonempty string')
@@ -131,8 +157,10 @@ def validate(data, requireControlKey = True):
         except UnicodeEncodeError:
             _error('controlKey', 'must be valid UTF-8')
         result['controlKey'] = key
-    elif requireControlKey:
+    elif requireControlKey and 'outputNeuralNetworkCode' not in result:
         _error('controlKey', 'is required')
+    elif requireControlKey:
+        result['controlKey'] = ''
     target = data['targetRange']
     if not isinstance(target, (list, tuple)) or len(target) != 2:
         _error('targetRange', 'must contain start and end dates')
@@ -157,6 +185,7 @@ async def prompt(ask):
 
     ``ask`` is an async callable receiving one label and returning a string.
     Cancellation is handled by the caller. Validate the result before key input.
+    A ``safetensors:SOURCE`` code selects a separately named safetensors output.
     """
     async def integer(label, field):
         try:
@@ -186,6 +215,17 @@ async def prompt(ask):
 
     data = {}
     data['neuralNetworkCode'] = await ask('Existing model code (model list): ')
+    if data['neuralNetworkCode'].startswith('safetensors:'):
+        from research.core.cli.simulation_input import _name
+        data['neuralNetworkCode'] = _name(data['neuralNetworkCode'][len('safetensors:'):], 'neuralNetworkCode')
+        data['outputNeuralNetworkCode'] = _name(await ask('New output model code (must not exist): '),
+                                                'outputNeuralNetworkCode')
+        rawConfig = await ask('Analysis configuration JSON [none] (Enter for raw kline inputs): ')
+        if rawConfig.strip():
+            try:
+                data['analysisConfig'] = json.loads(rawConfig)
+            except (ValueError, RecursionError):
+                _error('analysisConfig', 'must be a JSON interval/combined analysis configuration')
     data['targetCurrencySymbol'] = await ask('Target currency symbol (for example BTCUSDT): ')
     start = await ask('Start UTC (YYYY/MM/DD HH:MM): ')
     end = await ask('End UTC (YYYY/MM/DD HH:MM): ')

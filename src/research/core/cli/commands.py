@@ -14,6 +14,7 @@ class ResearchCommands:
             'simulation result ID [summary|trades|reports|analysis] [OFFSET] | simulation compare ID ID [ID ...]\n'
             'model list | model info ID | training list | training status ID\n'
             'training queue | training result MODEL_ID [OFFSET] | training start [--file NAME.json]\n'
+            'training start: enter safetensors:SOURCE as model code for a new output and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
                    'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'compare': None,
@@ -213,9 +214,11 @@ class ResearchCommands:
     def _jobs(self, command, args):
         if not ((args == ['list']) or (command == 'training' and args == ['queue']) or (len(args) == 2 and args[0] == ('info' if command == 'model' else 'status'))):
             raise ValueError(self.help)
-        fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s') if command == 'model' else (
+        fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s',
+                  'safetensors', 'formatVersion', 'analysisScope', 'sourceNeuralNetworkCode',
+                  'headerStatus', 'weightsValidated') if command == 'model' else (
             'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol', 'targetCurrencySymbol',
-            'nEpochs', 'batchSize', 'learningRate', 'generationTime')
+            'nEpochs', 'batchSize', 'learningRate', 'generationTime', 'sourceNeuralNetworkCode')
 
         def show(result):
             if not isinstance(result, dict) or not result.get('result'):
@@ -228,8 +231,22 @@ class ResearchCommands:
                     and (command != 'training' or not isinstance(item, dict) or item.get('processType') in (None, 'TRAINING'))]
             if len(args) == 2 and not rows:
                 self.console.notify('Requested research item was not found.')
-            self.console.show({'items': rows, 'jobError': result.get('lastError') is not None,
-                               'storageError': result.get('storageError') is not None})
+            view = {'items': rows, 'jobError': result.get('lastError') is not None,
+                    'storageError': result.get('storageError') is not None}
+            errors = result.get('checkpointErrors')
+            if isinstance(errors, dict) and errors:
+                reasons = {'Checkpoint storage is not accessible',
+                           'Checkpoint filenames contain invalid model codes',
+                           'Checkpoint metadata is invalid or unreadable; weights were not loaded',
+                           'Checkpoint path is invalid, duplicated or inaccessible',
+                           'Checkpoint code conflicts with a protected DB model'}
+                filtered = {code: reason if isinstance(reason, str) and reason in reasons else 'Checkpoint inspection failed'
+                            for code, reason in errors.items()
+                            if isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,100}', code)
+                            and (len(args) == 1 or code in (args[1], 'storage', 'invalidNames'))}
+                if filtered:
+                    view['checkpointErrors'] = dict(list(filtered.items())[:50])
+            self.console.show(view)
 
         self.console.request(command.title() + ' status', 'getResearchJobStatus', {}, show)
         return True

@@ -30,6 +30,8 @@ TEST_MODULES = {
     'test_research_data_manager': Path('research/test_research_data_manager.py'),
     'test_research_core_split': Path('research/test_research_core_split.py'),
     'test_training_input': Path('research/test_training_input.py'),
+    'test_safetensors_training': Path('research/test_safetensors_training.py'),
+    'test_training_features': Path('research/test_training_features.py'),
     'test_simulation_input': Path('research/test_simulation_input.py'),
     'test_strategy_batch': Path('research/test_strategy_batch.py'),
     'test_example_strategy': Path('research/test_example_strategy.py'),

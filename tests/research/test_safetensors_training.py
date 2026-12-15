@@ -1,0 +1,490 @@
+"""CPU-only training and atomic checkpoint boundaries with in-memory storage."""
+import ast
+import io
+import json
+import queue
+import time
+import traceback
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy
+import torch
+from safetensors.torch import save
+
+from common.neural_networks import inference, model_store
+from common import auxiliaries
+from research.core.cli import training_input
+from research.core.cli.commands import ResearchCommands
+from research.core.training import safetensors_training
+from research.core.training import stored_models
+from test_training_input import example, productionClass
+
+
+def modelData(kind = 'MLP', version = 2, trainingLogs = None):
+    metadata = {'formatVersion': version, 'neuralNetworkCode': 'SOURCE', 'neuralNetworkType': kind,
+                'nKlines': 2, 'hiddenSize': 3, 'device': 'cpu'}
+    if version == 2:
+        metadata.update(analysisScope = 'interval', inputs = [
+            {'source': 'raw', 'target': 'kline', 'field': 'closePrice', 'normalization': 'minmax'},
+            {'source': 'raw', 'target': 'kline', 'field': 'volBase', 'normalization': 'maxabs'}])
+    if trainingLogs is not None:
+        metadata['trainingLogs'] = trainingLogs
+    model = inference.createModel(metadata)
+    return model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)}), 'SOURCE')
+
+
+def trainerFor(data, output = 'OUTPUT'):
+    with mock.patch.object(safetensors_training, 'loadInferenceData', return_value = data), \
+         mock.patch.object(Path, 'exists', return_value = False):
+        return safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', output)
+
+
+def jobsFor():
+    path = Path(__file__).resolve().parents[2] / 'src/research/core/training/research_jobs.py'
+    namespace = dict(time = time, torch = torch, numpy = numpy, _NUMPYDTYPE = numpy.float64,
+                     auxiliaries = auxiliaries, KLINTERVAL = 0, traceback = traceback,
+                     termcolor = types.SimpleNamespace(colored = lambda text, *args: text))
+    tree = ast.parse(path.read_text(encoding = 'utf-8'))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and
+                (target.id.startswith('_PROCESS_') or target.id.startswith('KLINDEX_')) for target in node.targets):
+            exec(compile(ast.Module(body = [node], type_ignores = []), str(path), 'exec'), namespace)
+    cls = productionClass('src/research/core/training/research_jobs.py', 'ResearchJobs', **namespace)
+    jobs = cls.__new__(cls)
+    jobs.path_project = 'memory-project'
+    jobs.ipcA = mock.Mock()
+    jobs._ResearchJobs__neuralNetworks = {}
+    jobs._ResearchJobs__neuralNetwork_processes = {}
+    jobs._ResearchJobs__neuralNetwork_processQueues = []
+    jobs._ResearchJobs__neuralNetwork_currentProcessCode = None
+    jobs._ResearchJobs__currencies = {'BTCUSDT': {'klines_availableRanges': [(0, 2000000000)]}}
+    return jobs
+
+
+class SafetensorsTrainingTests(unittest.TestCase):
+    def testAllArchitecturesTrainAndPersistCompleteInferenceStateWithoutChangingSource(self):
+        for kind in ('MLP', 'CNN', 'RNN'):
+            with self.subTest(kind = kind):
+                data = modelData(kind)
+                source = {name: tensor.clone() for name, tensor in data['stateDict'].items()}
+                trainer = trainerFor(data)
+                trainer.setOptimizer(0.01, {'type': 'Adam', 'params': {}})
+                trainer.setLossFunction({'type': 'BCE', 'params': {}})
+                rows = torch.tensor([[0., .1, .2, .3, .4], [1., .4, .3, .2, .1], [1., .2, .3, .4, .5]])
+                self.assertEqual(trainer.loadDataSet(rows, 2), 2)
+                trainer.setTrainMode()
+                for _ in range(2):
+                    trainer.trainOnBatch()
+                self.assertTrue(any(not torch.equal(source[name], tensor) for name, tensor in trainer.model.state_dict().items()))
+                for name, tensor in source.items():
+                    self.assertTrue(torch.equal(tensor, data['stateDict'][name]))
+                self.assertEqual({parameter.device.type for parameter in trainer.model.parameters()}, {'cpu'})
+                trainer.setEvaluationMode()
+                trainer.updateBatchSize(1)
+                self.assertTrue(numpy.isfinite(trainer.evaluateBatch()))
+
+                def memorySave(project, code, metadata, model, overwrite):
+                    self.assertFalse(overwrite)
+                    return model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)}), code)
+
+                with mock.patch.object(safetensors_training, 'saveInferenceModel', side_effect = memorySave):
+                    result = trainer.save({'lossAverage': .25})
+                self.assertEqual(result['trainingSource']['revision'], data['revision'])
+                self.assertEqual(result['inputs'], data['inputs'])
+                loaded = inference.createInferenceModel(result, device = 'cpu')
+                inputs = rows[:, 1:].reshape(3, 2, 2)
+                with torch.inference_mode():
+                    torch.testing.assert_close(loaded.forward(inputs), trainer.model(inputs))
+
+    def testBadDatasetAndInvalidWeightsNeverReachCheckpointSave(self):
+        trainer = trainerFor(modelData())
+        for rows in ([], [[0, 1]], [[2., 1, 2, 3, 4]], [[0., float('nan'), 2, 3, 4]]):
+            with self.subTest(rows = rows), self.assertRaises(ValueError):
+                trainer.loadDataSet(rows, 1)
+        data = modelData()
+        data['stateDict']['output.bias'][0] = float('nan')
+        with self.assertRaisesRegex(ValueError, 'non-finite'):
+            trainerFor(data)
+
+    def testOutputIdentityAndExistingCheckpointAreRejected(self):
+        with self.assertRaisesRegex(ValueError, 'different model code'):
+            trainerFor(modelData(), 'source')
+        for output in ('../escape', 'NUL'):
+            with self.subTest(output = output), self.assertRaises(ValueError):
+                trainerFor(modelData(), output)
+        with mock.patch.object(Path, 'exists', return_value = True), \
+             mock.patch.object(safetensors_training, 'loadInferenceData') as load:
+            with self.assertRaises(FileExistsError):
+                safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', 'OUTPUT')
+            load.assert_not_called()
+
+    def testNewJSONFieldsDoNotRequireControlKeyAndPreserveLegacyRequirement(self):
+        settings = dict(example(), outputNeuralNetworkCode = 'OUTPUT')
+        result = training_input.validate(settings)
+        self.assertEqual(result['controlKey'], '')
+        self.assertEqual(result['outputNeuralNetworkCode'], 'OUTPUT')
+        with self.assertRaisesRegex(ValueError, 'controlKey'):
+            training_input.validate(example())
+        with self.assertRaisesRegex(ValueError, 'analysisConfig'):
+            training_input.validate(dict(settings, analysisConfig = {'15': {}}))
+
+    def testProtectedDBModelCannotUseNewOutputToBypassAuthentication(self):
+        jobs = jobsFor()
+        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE', outputNeuralNetworkCode = 'OUTPUT'))
+        with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {'SOURCE': {}}), \
+             mock.patch.object(safetensors_training, 'SafetensorsTrainer') as constructor:
+            result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+        self.assertFalse(result['result'])
+        self.assertIn('control-key', result['message'])
+        constructor.assert_not_called()
+        self.assertEqual(jobs._ResearchJobs__neuralNetwork_processQueues, [])
+
+    def testManagerQueuesSeparateModelAndDoesNotExposeSubmittedKey(self):
+        jobs = jobsFor()
+        trainer = trainerFor(modelData())
+        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE', outputNeuralNetworkCode = 'OUTPUT', controlKey = 'private-secret'))
+        with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
+             mock.patch.object(safetensors_training, 'SafetensorsTrainer', return_value = trainer):
+            result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+        self.assertTrue(result['result'])
+        self.assertEqual(result['outputNeuralNetworkCode'], 'OUTPUT')
+        process = jobs._ResearchJobs__neuralNetwork_processes[result['processCode']]
+        self.assertEqual(process['neuralNetworkCode'], 'OUTPUT')
+        self.assertEqual(process['sourceNeuralNetworkCode'], 'SOURCE')
+        self.assertNotIn('controlKey', process)
+        self.assertNotIn('SOURCE', jobs._ResearchJobs__neuralNetworks)
+
+    def testRealResearchJobLabelsBuildsInputsTrainsAndReachesCheckpointBoundary(self):
+        for version in (1, 2):
+            with self.subTest(formatVersion = version):
+                jobs = jobsFor()
+                jobs._ResearchJobs__neuralNetwork_processes['old-failure'] = {'neuralNetworkCode': 'OUTPUT', 'status': 'ERROR'}
+                sourceLog = {'startTime': 1, 'endTime': 2, 'target': 'BTCUSDT', 'lossAverage': .5,
+                             'targetRange': [0, 1], 'controlKey': 'private-secret'}
+                data = modelData(version = version, trainingLogs = [sourceLog])
+                settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE',
+                    outputNeuralNetworkCode = 'OUTPUT', nEpochs = 1, batchSize = 2))
+                prices = [100, 103, 101, 98, 102, 105, 101, 97, 103, 106, 102, 96, 104, 107, 103, 95]
+                klines = [[1704067200 + index * 60, 1704067259 + index * 60,
+                           price, price + .1, price - .1, price, 5, index + 1, price * (index + 1), 1, price]
+                          for index, price in enumerate(prices)]
+                saved = []
+
+                def memorySave(project, code, metadata, model, overwrite):
+                    self.assertFalse(overwrite)
+                    self.assertTrue(any(not torch.equal(data['stateDict'][name], tensor)
+                                        for name, tensor in model.state_dict().items()))
+                    blob = save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)})
+                    loaded = model_store._decodeInferenceData(blob, code)
+                    saved.append((blob, loaded))
+                    return loaded
+
+                with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
+                     mock.patch.object(safetensors_training, 'loadInferenceData', return_value = data), \
+                     mock.patch.object(Path, 'exists', return_value = False), \
+                     mock.patch.object(safetensors_training, 'saveInferenceModel', side_effect = memorySave) as publish:
+                    result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+                    self.assertTrue(result['result'], result)
+                    jobs._ResearchJobs__processNeuralNetworks()
+                    request = jobs._ResearchJobs__neuralNetwork_currentProcessInternalData['klineFetchRequestRID']
+                    jobs._ResearchJobs__farr_onKlineFetchRequestResponse('DATAMANAGER', request,
+                                                                        {'result': 'SDF', 'data': klines})
+                    for _ in range(100):
+                        jobs._ResearchJobs__processNeuralNetworks()
+                        if jobs._ResearchJobs__neuralNetwork_currentProcessCode is None:
+                            break
+                    self.assertIsNone(jobs._ResearchJobs__neuralNetwork_currentProcessCode)
+                    publish.assert_called_once()
+                    output = jobs._ResearchJobs__neuralNetworks['OUTPUT']
+                    self.assertEqual(output['status'], 'STANDBY')
+                    self.assertEqual(len(output['trainingLogs']), 2)
+                    self.assertNotIn('private-secret', json.dumps(output))
+                    self.assertNotIn('instance', output)
+                    self.assertNotIn('trainingProcessCode', output)
+                    beforeRestart = jobs._ResearchJobs__far_getResearchTrainingResult('MAIN', 1, 'OUTPUT')
+                    self.assertEqual(beforeRestart['total'], 2)
+                    blob, loaded = saved[0]
+                    with mock.patch.object(Path, 'open', return_value = io.BytesIO(blob)):
+                        stored = stored_models.StoredTrainingModels('memory-project')._read(Path('memory'), 'OUTPUT', len(blob))
+                    self.assertEqual(stored['trainingLogs'], output['trainingLogs'])
+                    restarted = jobsFor()
+                    restarted._ResearchJobs__storedModelIndex = mock.Mock()
+                    restarted._ResearchJobs__storedModelIndex.snapshot.return_value = ({'OUTPUT': stored}, {})
+                    self.assertEqual(restarted._ResearchJobs__far_getResearchTrainingResult('MAIN', 2, 'OUTPUT'), beforeRestart)
+                    model = inference.createInferenceModel(loaded, device = 'cpu')
+                    prediction = model.forward(torch.zeros(2, 6 if version == 1 else 2))
+                    self.assertEqual(tuple(prediction.shape), (1,))
+                    self.assertTrue(torch.isfinite(prediction).all().item())
+                    self.assertFalse(any(call.kwargs.get('targetProcess') == 'MODELSTORE'
+                                         for call in jobs.ipcA.sendFAR.call_args_list))
+
+    def testFailedTrainingAndFetchReleaseTensorsAndAllowSameOutputRetry(self):
+        for failure in ('training', 'fetch'):
+            with self.subTest(failure = failure):
+                jobs = jobsFor()
+                settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE',
+                                                         outputNeuralNetworkCode = 'OUTPUT'))
+                with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
+                     mock.patch.object(safetensors_training, 'loadInferenceData', return_value = modelData()), \
+                     mock.patch.object(Path, 'exists', return_value = False):
+                    result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+                    self.assertTrue(result['result'])
+                    jobs._ResearchJobs__processNeuralNetworks()
+                    trainer = jobs._ResearchJobs__neuralNetworks['OUTPUT']['instance']
+                    trainer.loadDataSet([[0, 1, 2, 3, 4]], 1)
+                    trainer.setOptimizer(.01, {'type': 'Adam', 'params': {}})
+                    trainer._features = object()
+                    if failure == 'training':
+                        with mock.patch('builtins.print'):
+                            jobs._ResearchJobs__onJobError(ValueError('CPU training failed'))
+                    else:
+                        request = jobs._ResearchJobs__neuralNetwork_currentProcessInternalData['klineFetchRequestRID']
+                        jobs._ResearchJobs__farr_onKlineFetchRequestResponse('DATAMANAGER', request,
+                            {'result': False, 'message': 'Kline fetch failed'})
+                    self.assertNotIn('OUTPUT', jobs._ResearchJobs__neuralNetworks)
+                    self.assertIsNone(trainer.model)
+                    self.assertIsNone(trainer._data)
+                    self.assertIsNone(trainer._optimizer)
+                    self.assertIsNone(trainer._features)
+                    self.assertIsNone(jobs._ResearchJobs__neuralNetwork_currentProcessInternalData)
+                    self.assertEqual(jobs._ResearchJobs__neuralNetwork_processes[result['processCode']]['status'], 'ERROR')
+                    retry = jobs._ResearchJobs__far_runTraining('MAIN', 2, **settings)
+                    self.assertTrue(retry['result'], retry)
+
+    def testFailedQueueNotificationReleasesOnlyItsReservation(self):
+        jobs = jobsFor()
+        jobs._ResearchJobs__neuralNetworks['PROTECTED'] = {'hashedControlKey': b'protected', 'status': 'STANDBY'}
+        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE', outputNeuralNetworkCode = 'OUTPUT'))
+        with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
+             mock.patch.object(safetensors_training, 'loadInferenceData', return_value = modelData()), \
+             mock.patch.object(Path, 'exists', return_value = False):
+            jobs.ipcA.sendPRDEDIT.side_effect = RuntimeError('Notification failed')
+            result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+            self.assertFalse(result['result'])
+            self.assertEqual(set(jobs._ResearchJobs__neuralNetworks), {'PROTECTED'})
+            self.assertEqual(jobs._ResearchJobs__neuralNetwork_processQueues, [])
+            jobs.ipcA.sendPRDEDIT.side_effect = None
+            self.assertTrue(jobs._ResearchJobs__far_runTraining('MAIN', 2, **settings)['result'])
+
+
+class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
+    async def testInteractiveCommandQueuesSafetensorsWithoutAskingForControlKey(self):
+        console = mock.Mock()
+        console._closed.is_set.return_value = False
+        console._shutdownRequested.is_set.return_value = False
+        console._commands = queue.Queue()
+        commands = ResearchCommands(console)
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', 'BTCUSDT',
+                        '2024/01/01 00:00', '2024/02/01 00:00',
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', 'yes'])
+
+        async def ask(label, **options):
+            self.assertFalse(options.get('secret', False))
+            return next(answers)
+
+        self.assertTrue(await commands.readCommand('training start', ask))
+        kind, token = console._commands.get_nowait()
+        self.assertEqual(kind, 'research-launch')
+        _, params = commands._launches[token]
+        self.assertEqual(params['neuralNetworkCode'], 'SOURCE')
+        self.assertEqual(params['outputNeuralNetworkCode'], 'OUTPUT')
+        self.assertEqual(params['controlKey'], '')
+
+    async def testPrefixAddsOnlyOutputAndOptionalAnalysisQuestionsWithoutKey(self):
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', 'BTCUSDT',
+                        '2024/01/01 00:00', '2024/02/01 00:00',
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+        labels = []
+
+        async def ask(label):
+            labels.append(label)
+            return next(answers)
+
+        result = training_input.validate(await training_input.prompt(ask))
+        self.assertEqual(labels[0], 'Existing model code (model list): ')
+        self.assertEqual(len(labels), 18)
+        self.assertEqual(result['neuralNetworkCode'], 'SOURCE')
+        self.assertEqual(result['outputNeuralNetworkCode'], 'OUTPUT')
+        self.assertEqual(result['controlKey'], '')
+        self.assertNotIn('analysisConfig', result)
+        self.assertFalse(any('control' in label.lower() for label in labels))
+
+    async def testOrdinaryModelPreservesAllOriginalQuestions(self):
+        answers = iter(['SOURCE', 'BTCUSDT', '2024/01/01 00:00', '2024/02/01 00:00',
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+        labels = []
+
+        async def ask(label):
+            labels.append(label)
+            return next(answers)
+
+        result = await training_input.prompt(ask)
+        self.assertEqual(len(labels), 16)
+        self.assertEqual(labels[:2], ['Existing model code (model list): ',
+                                     'Target currency symbol (for example BTCUSDT): '])
+        self.assertNotIn('outputNeuralNetworkCode', result)
+        self.assertFalse(any('Analysis configuration' in label or 'output model' in label for label in labels))
+
+    async def testAnalysisJSONIsDecodedAndMalformedJSONDoesNotEchoContents(self):
+        configuration = {'0': {master + '_Master': False for master in
+                               ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI',
+                                'MMACD', 'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')}}
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', json.dumps(configuration), 'BTCUSDT',
+                        '2024/01/01 00:00', '2024/02/01 00:00',
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+
+        async def ask(label):
+            return next(answers)
+
+        result = training_input.validate(await training_input.prompt(ask))
+        self.assertEqual(result['analysisConfig'][0], configuration['0'])
+        invalid = iter(['safetensors:SOURCE', 'OUTPUT', '{private-secret'])
+
+        async def invalidAsk(label):
+            return next(invalid)
+
+        with self.assertRaisesRegex(ValueError, '^analysisConfig:') as error:
+            await training_input.prompt(invalidAsk)
+        self.assertNotIn('private-secret', str(error.exception))
+
+
+class SafetensorsCommandViewTests(unittest.TestCase):
+    def testModelViewsExposeKnownSafeMetadataAndErrorsOnlyWhenPresent(self):
+        console = mock.Mock()
+        commands = ResearchCommands(console)
+        self.assertIn('safetensors:SOURCE', commands.help)
+        commands.execute('model', ['list'])
+        show = console.request.call_args.args[3]
+        result = {'result': True, 'neuralNetworks': {'OUTPUT': {
+            'type': 'CNN', 'status': 'STORED', 'formatVersion': 2, 'analysisScope': 'combined',
+            'sourceNeuralNetworkCode': 'SOURCE', 'headerStatus': 'VALID', 'weightsValidated': False,
+            'hashedControlKey': 'private-hash', 'controlKey': 'private-secret', 'inputs': [{'secret': 1}]}}}
+        show(result)
+        view = console.show.call_args.args[0]
+        self.assertEqual(view['items'][0]['formatVersion'], 2)
+        self.assertEqual(view['items'][0]['analysisScope'], 'combined')
+        self.assertNotIn('checkpointErrors', view)
+        self.assertNotIn('private-', json.dumps(view))
+        show({**result, 'checkpointErrors': {
+            'COLLISION': 'Checkpoint code conflicts with a protected DB model',
+            'BROKEN': 'private-secret'}})
+        errors = console.show.call_args.args[0]['checkpointErrors']
+        self.assertIn('protected DB model', errors['COLLISION'])
+        self.assertEqual(errors['BROKEN'], 'Checkpoint inspection failed')
+        self.assertNotIn('private-', json.dumps(errors))
+
+    def testMissingModelInfoExplainsItsCheckpointIssue(self):
+        console = mock.Mock()
+        ResearchCommands(console).execute('model', ['info', 'BROKEN'])
+        console.request.call_args.args[3]({'result': True, 'neuralNetworks': {}, 'checkpointErrors': {
+            'BROKEN': 'Checkpoint metadata is invalid or unreadable; weights were not loaded',
+            'OTHER': 'Checkpoint code conflicts with a protected DB model'}})
+        view = console.show.call_args.args[0]
+        self.assertEqual(view['items'], [])
+        self.assertEqual(set(view['checkpointErrors']), {'BROKEN'})
+
+
+class ExclusiveCheckpointTests(unittest.TestCase):
+    def testExistingOutputNeverReachesSerializer(self):
+        data = modelData()
+        with mock.patch.object(Path, 'exists', return_value = True), \
+             mock.patch('safetensors.torch.save') as serializer:
+            with self.assertRaises(FileExistsError):
+                model_store.saveInferenceModel('memory-project', 'OUTPUT', {**data, 'neuralNetworkCode': 'OUTPUT'},
+                                                inference.createModel(data), overwrite = False)
+            serializer.assert_not_called()
+
+    def testRacePublishesWithExclusiveLinkAndAlwaysCleansStage(self):
+        data = modelData()
+        metadata = {key: value for key, value in data.items() if key not in ('stateDict', 'revision')}
+        metadata['neuralNetworkCode'] = 'OUTPUT'
+        stage = mock.MagicMock()
+        stage.__enter__.return_value = stage
+        stage.name = 'memory-stage.tmp'
+        for error in (None, FileExistsError('created concurrently')):
+            with self.subTest(error = error), \
+                 mock.patch.object(Path, 'exists', side_effect = [False, True]), \
+                 mock.patch.object(Path, 'read_bytes', side_effect = FileNotFoundError), \
+                 mock.patch.object(Path, 'mkdir'), mock.patch.object(Path, 'unlink') as unlink, \
+                 mock.patch.object(model_store.tempfile, 'NamedTemporaryFile', return_value = stage), \
+                 mock.patch.object(model_store.os, 'fsync'), \
+                 mock.patch.object(model_store.os, 'link', side_effect = error) as link, \
+                 mock.patch.object(model_store.os, 'replace') as replace:
+                if error is None:
+                    result = model_store.saveInferenceModel('memory-project', 'OUTPUT', metadata,
+                                                             inference.createModel(metadata), overwrite = False)
+                    self.assertEqual(result['neuralNetworkCode'], 'OUTPUT')
+                else:
+                    with self.assertRaises(FileExistsError):
+                        model_store.saveInferenceModel('memory-project', 'OUTPUT', metadata,
+                                                       inference.createModel(metadata), overwrite = False)
+                link.assert_called_once()
+                replace.assert_not_called()
+                unlink.assert_called_once()
+
+
+class StoredTrainingModelTests(unittest.TestCase):
+    def testHeadersOnlyAreReadAndUnchangedFilesAreCachedWithoutSecrets(self):
+        data = modelData()
+        metadata = {key: value for key, value in data.items() if key not in ('stateDict', 'revision')}
+        metadata.update(controlKey = 'private-secret', hashedControlKey = 'private-hash',
+                        trainingLogs = [{'startTime': 1, 'endTime': 2, 'target': 'BTCUSDT',
+                                         'lossAverage': .1, 'controlKey': 'private-secret'}])
+        blob = save(data['stateDict'], metadata = {'metadata': json.dumps(metadata)})
+        sizes = []
+
+        class HeaderReader(io.BytesIO):
+            def read(self, size = -1):
+                sizes.append(size)
+                return super().read(size)
+
+        index = stored_models.StoredTrainingModels('memory-project')
+        with mock.patch.object(stored_models, 'inferenceModelPath',
+                               side_effect = lambda project, code: Path('memory') / (code + '.safetensors')), \
+             mock.patch.object(Path, 'glob', return_value = [Path('memory/SOURCE.safetensors')]), \
+             mock.patch.object(Path, 'stat', return_value = types.SimpleNamespace(st_size = len(blob), st_mtime_ns = 1, st_ctime_ns = 1)), \
+             mock.patch.object(Path, 'open', side_effect = lambda *args: HeaderReader(blob)) as opened, \
+             mock.patch.object(stored_models.time, 'monotonic', side_effect = [0, 2, 3]):
+            models, errors = index.snapshot()
+            self.assertEqual(errors, {})
+            self.assertEqual(models['SOURCE']['status'], 'STORED')
+            self.assertFalse(models['SOURCE']['weightsValidated'])
+            self.assertEqual(len(models['SOURCE']['trainingLogs']), 1)
+            self.assertNotIn('private-', json.dumps(models))
+            self.assertEqual(index.snapshot(), (models, errors))
+            opened.assert_called_once()
+            hidden, collision = index.snapshot(['source'])
+            self.assertEqual(hidden, {})
+            self.assertIn('SOURCE', collision)
+        self.assertEqual(len(sizes), 2)
+        self.assertLess(sum(sizes), len(blob))
+
+    def testMalformedHeadersAreReportedWithoutReadingWeightsOrLeakingFileContents(self):
+        blob = b'\xff' * 8 + b'private-secret'
+        index = stored_models.StoredTrainingModels('memory-project')
+        with mock.patch.object(stored_models, 'inferenceModelPath',
+                               side_effect = lambda project, code: Path('memory') / (code + '.safetensors')), \
+             mock.patch.object(Path, 'glob', return_value = [Path('memory/SOURCE.safetensors')]), \
+             mock.patch.object(Path, 'stat', return_value = types.SimpleNamespace(st_size = len(blob), st_mtime_ns = 1, st_ctime_ns = 1)), \
+             mock.patch.object(Path, 'open', return_value = io.BytesIO(blob)):
+            models, errors = index.snapshot()
+        self.assertEqual(models, {})
+        self.assertIn('SOURCE', errors)
+        self.assertNotIn('private-', json.dumps(errors))
+
+    def testRestartedManagerRetrievesPersistedLogsAndStatus(self):
+        jobs = jobsFor()
+        jobs.lastError = None
+        jobs._ResearchJobs__modelWorker = types.SimpleNamespace(lastError = None)
+        stored = {'SOURCE': {'safetensors': True, 'status': 'STORED',
+                             'trainingLogs': [{'startTime': 1, 'endTime': 2, 'lossAverage': .5}]}}
+        jobs._ResearchJobs__storedModelIndex = mock.Mock()
+        jobs._ResearchJobs__storedModelIndex.snapshot.return_value = (stored, {})
+        status = jobs._ResearchJobs__far_getResearchJobStatus('MAIN', 1)
+        self.assertEqual(status['neuralNetworks']['SOURCE']['status'], 'STORED')
+        result = jobs._ResearchJobs__far_getResearchTrainingResult('MAIN', 2, 'SOURCE')
+        self.assertTrue(result['result'])
+        self.assertEqual(result['items'][0]['lossAverage'], .5)

@@ -67,10 +67,14 @@ def _decodeInferenceData(data, neuralNetworkCode):
         raise ValueError('Invalid inference model ' + neuralNetworkCode + ': ' + str(error)) from error
 
 
-def saveInferenceModel(path_project, neuralNetworkCode, metadata, model):
+def saveInferenceModel(path_project, neuralNetworkCode, metadata, model, overwrite = True):
     """Validate and atomically publish one standard safetensors inference file."""
     from safetensors.torch import save
+    if type(overwrite) is not bool:
+        raise ValueError('overwrite must be a boolean')
     path = inferenceModelPath(path_project, neuralNetworkCode)
+    if not overwrite and path.exists():
+        raise FileExistsError('The output model already exists')
     metadata = _inferenceMetadata(metadata, neuralNetworkCode)
     for attribute in ('nKlines', 'neuralNetworkType'):
         if hasattr(model, attribute) and getattr(model, attribute) != metadata[attribute]:
@@ -103,7 +107,12 @@ def saveInferenceModel(path_project, neuralNetworkCode, metadata, model):
             output.write(data)
             output.flush()
             os.fsync(output.fileno())
-        os.replace(temporaryPath, path)
+        if overwrite:
+            os.replace(temporaryPath, path)
+        else:
+            # A hard link publishes the complete file atomically and cannot
+            # replace a checkpoint created after the initial existence check.
+            os.link(temporaryPath, path)
     finally:
         if temporaryPath is not None and temporaryPath.exists():
             temporaryPath.unlink()

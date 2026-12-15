@@ -181,6 +181,7 @@ class ResearchJobs:
             model = self.__neuralNetworks.get(process['neuralNetworkCode'])
             if model is not None:
                 model['status'] = 'STANDBY'
+            self.__releaseSafetensorsTrainer(code)
             self.__neuralNetwork_currentProcessCode = None
             self.__neuralNetwork_currentProcessInternalData = None
         print(termcolor.colored(f"[RESEARCHJOBS] Job processing failed: {error}\n{self.lastError['traceback']}", 'light_red'))
@@ -194,6 +195,27 @@ class ResearchJobs:
 
     
     #Manager Internal Functions ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __releaseSafetensorsTrainer(self, processCode):
+        process = self.__neuralNetwork_processes.get(processCode)
+        if process is None:
+            return
+        modelCode = process['neuralNetworkCode']
+        model = self.__neuralNetworks.get(modelCode)
+        if model is None or not model.get('safetensors') or model.get('trainingProcessCode') != processCode:
+            return
+        trainer = model.pop('instance', None)
+        if trainer is not None:
+            trainer.close()
+        if model.get('revision'):
+            model.pop('trainingProcessCode', None)
+            model['status'] = 'STANDBY'
+            model['completion'] = None
+            model['completion_ETC_s'] = None
+        else:
+            # The original checkpoint and any concurrently published output
+            # stay untouched. Only this job's unsaved in-memory reservation ends.
+            del self.__neuralNetworks[modelCode]
+
     def __processNeuralNetworks(self):
         #Process Target Update (If needed)
         if (self.__neuralNetwork_currentProcessCode is None):
@@ -281,6 +303,11 @@ class ResearchJobs:
                 _klines = _cpi['klines']
                 _cpi['klines_timestamps'] = list(_klines['raw'].keys()); _cpi['klines_timestamps'].sort()
                 _cpi['klines_length']     = len(_klines['raw'])
+                if _neuralNetwork.get('safetensors'):
+                    _neuralNetwork['instance'].configureFeatures(
+                        _klines['raw'], _process.get('analysisConfig'),
+                        self.__currencies[_process['targetCurrencySymbol']].get('precisions'))
+                    _cpi['feature_validIndexes'] = []
                 #[1-2]: Set Status
                 _cpi['status']     = _PROCESS_STATUS_PREPROCESSING
                 _process['status'] = 'PREPROCESSING'
@@ -353,6 +380,15 @@ class ResearchJobs:
                     _dataSet = _cpi['dataSet']
                     _t_beg_ns = time.perf_counter_ns()
                     while ((time.perf_counter_ns()-_t_beg_ns <= _PROCESS_TIMEOUT_NS) and (_cpi['preprocessing_normalizationIndex'] <= _cpi['preprocessing_samplingRange'][1])):
+                        if _neuralNetwork.get('safetensors') and _neuralNetwork['instance'].metadata['formatVersion'] == 2:
+                            _sIndex = _cpi['preprocessing_normalizationIndex'] - _cpi['preprocessing_samplingRange'][0]
+                            _sample = _neuralNetwork['instance'].buildSample(
+                                _klineTimestamps[_cpi['preprocessing_normalizationIndex']], _klines['raw'])
+                            if _sample is not None:
+                                _dataSet[_sIndex, 1:] = _sample
+                                _cpi['feature_validIndexes'].append(_sIndex)
+                            _cpi['preprocessing_normalizationIndex'] += 1
+                            continue
                         #Normalization Target Index Range
                         _klineTSIndexes = range(_cpi['preprocessing_normalizationIndex']-(_neuralNetwork['nKlines']-1), _cpi['preprocessing_normalizationIndex']+1)
                         #Kline Raw
@@ -426,11 +462,15 @@ class ResearchJobs:
                     #[2-5-1]: Label Search -> Labeling
                     if (_cpi['preprocessing_type'] == _PROCESS_PREPROCESSINGTYPE_LABELSEARCH):
                         if (_cpi['preprocessing_labelSearchIndex'] == _cpi['klines_length']):
+                            if _neuralNetwork.get('safetensors') and len(_cpi['preprocessing_swings']) < 2:
+                                raise ValueError('Not enough market swings to label training samples')
                             #First Swing
                             if (_neuralNetwork['nKlines']-1 < _cpi['preprocessing_swings'][1][0]): _firstLabelableIndex = _cpi['preprocessing_swings'][1][0]
                             else:                                                                  _firstLabelableIndex = _neuralNetwork['nKlines']-1
                             #Sampling Range Determination
                             _cpi['preprocessing_samplingRange']  = (_firstLabelableIndex, _cpi['preprocessing_swings'][-1][0]-1)
+                            if _neuralNetwork.get('safetensors') and _cpi['preprocessing_samplingRange'][1] < _firstLabelableIndex:
+                                raise ValueError('Not enough historical klines to create training samples')
                             _cpi['preprocessing_nextSwingIndex'] = 0
                             while (_cpi['preprocessing_swings'][_cpi['preprocessing_nextSwingIndex']][0] < _cpi['preprocessing_samplingRange'][0]): _cpi['preprocessing_nextSwingIndex'] += 1
                             #Finally
@@ -438,6 +478,10 @@ class ResearchJobs:
                             _cpi['preprocessing_labelingIndex']  = _cpi['preprocessing_samplingRange'][0]
                             _nSamples   = _cpi['preprocessing_samplingRange'][1]-_cpi['preprocessing_samplingRange'][0]+1
                             _sampleSize = _neuralNetwork['nKlines']*6+1
+                            if _neuralNetwork.get('safetensors'):
+                                if _nSamples < 1:
+                                    raise ValueError('Not enough historical klines to create training samples')
+                                _sampleSize = _neuralNetwork['nKlines'] * _neuralNetwork['instance'].inputSize + 1
                             _cpi['dataSet'] = numpy.zeros(shape = (_nSamples, _sampleSize), dtype = _NUMPYDTYPE)
                             _cpi['completion_avgRate'] = None
                     #[2-5-2]: Labeling -> Normalization
@@ -450,6 +494,11 @@ class ResearchJobs:
                     #[2-5-3]: Normalization End
                     elif (_cpi['preprocessing_type'] == _PROCESS_PREPROCESSINGTYPE_NORMALIZATION):
                         if (_cpi['preprocessing_normalizationIndex'] == _cpi['preprocessing_samplingRange'][1]+1):
+                            if _neuralNetwork.get('safetensors') and _neuralNetwork['instance'].metadata['formatVersion'] == 2:
+                                if not _cpi['feature_validIndexes']:
+                                    raise ValueError('No complete feature windows are available for training')
+                                _dataSet = _cpi['dataSet'][_cpi['feature_validIndexes']]
+                                _cpi['dataSet'] = _dataSet
                             #[2-5-3-1]: Dataset loading & network setup
                             _neuralNetwork['instance'].setLossFunction(lossFunctionDescription = _process['lossFunction'])
                             _cpi['dataSet_batchIndex'] = 0
@@ -559,13 +608,24 @@ class ResearchJobs:
                                         'target':      _process['targetCurrencySymbol'],
                                         'targetRange': _process['targetRange'],
                                         'lossAverage': _lossAverage}
-                        _neuralNetwork['trainingLogs'].append(_trainingLog)
-                        self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'addNeuralNetworkTrainingLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'trainingLog': _trainingLog}, farrHandler = None)
+                        if _neuralNetwork.get('safetensors'):
+                            _saved = _neuralNetwork['instance'].save(_trainingLog)
+                            _neuralNetwork['revision'] = _saved['revision']
+                        else:
+                            self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'addNeuralNetworkTrainingLog', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'trainingLog': _trainingLog}, farrHandler = None)
+                        if _neuralNetwork.get('safetensors'):
+                            from research.core.cli.result_view import scalarFields, TRAINING_FIELDS
+                            _neuralNetwork['trainingLogs'].append(scalarFields(_trainingLog, TRAINING_FIELDS))
+                        else:
+                            _neuralNetwork['trainingLogs'].append(_trainingLog)
+                        if _neuralNetwork.get('safetensors'):
+                            self.__releaseSafetensorsTrainer(self.__neuralNetwork_currentProcessCode)
                         self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'TRAININGLOG', 'updatedContent': (_process['neuralNetworkCode'], _trainingLog)}, farrHandler = None)
                         #New connections data save request & announcement to subscribers
-                        _connections = _neuralNetwork['instance'].getConnections()
-                        _neuralNetwork['connections'] = _connections
-                        self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
+                        if not _neuralNetwork.get('safetensors'):
+                            _connections = _neuralNetwork['instance'].getConnections()
+                            _neuralNetwork['connections'] = _connections
+                            self.ipcA.sendFAR(targetProcess = 'MODELSTORE', functionID = 'updateNeuralNetworkConnectionData', functionParams = {'neuralNetworkCode': _process['neuralNetworkCode'], 'newNeuralNetworkConnectionData': _connections}, farrHandler = None)
                     #---[2-2]: Performance Test
                     elif (_cpi['type'] == _PROCESS_TYPE_PERFORMANCETEST):
                         _lossAverage = _cpi['result']['loss_sum']/_cpi['result']['loss_n']
@@ -581,6 +641,8 @@ class ResearchJobs:
                     #---Neural Network
                     _moreProcesses = False
                     for _pCode in self.__neuralNetwork_processes:
+                        if _neuralNetwork.get('safetensors') and self.__neuralNetwork_processes[_pCode]['status'] == 'ERROR':
+                            continue
                         if ((_pCode != self.__neuralNetwork_currentProcessCode) and (self.__neuralNetwork_processes[_pCode]['neuralNetworkCode'] == _process['neuralNetworkCode'])): _moreProcesses = True; break
                     if (_moreProcesses == True): _neuralNetwork['status'] = 'QUEUED'
                     else:                        _neuralNetwork['status'] = 'STANDBY'
@@ -602,6 +664,8 @@ class ResearchJobs:
     def __initializeNeuralNetwork(self, neuralNetworkCode, initialization, controlKey):
         if (neuralNetworkCode in self.__neuralNetworks):
             _neuralNetwork = self.__neuralNetworks[neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return {'result': False, 'message': 'Safetensors outputs cannot be reinitialized through the DB model API'}
             #Check Control Key
             _controlKeyTest = bcrypt.checkpw(controlKey.encode(encoding = "utf-8"), _neuralNetwork['hashedControlKey'])
             if (_controlKeyTest == True):
@@ -730,6 +794,8 @@ class ResearchJobs:
     def __removeNeuralNetwork(self, neuralNetworkCode, controlKey):
         if (neuralNetworkCode in self.__neuralNetworks):
             _neuralNetwork = self.__neuralNetworks[neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return {'result': False, 'message': 'Safetensors outputs cannot be removed through the DB model API'}
             #Check Control Key
             _controlKeyTest = bcrypt.checkpw(controlKey.encode(encoding = "utf-8"), _neuralNetwork['hashedControlKey'])
             if (_controlKeyTest == True):
@@ -754,9 +820,77 @@ class ResearchJobs:
             else: return {'result': False, 'message': "Neural Network '{:s}' Removal Failed. 'Incorrect Control Key'".format(neuralNetworkCode)}
         else:     return {'result': False, 'message': "Neural Network '{:s}' Removal Failed. 'The Neural Network Code Does Not Exist'".format(neuralNetworkCode)}
 
-    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate):
+    def __queueSafetensorsTraining(self, neuralNetworkCode, outputNeuralNetworkCode, controlKey,
+                                   targetCurrencySymbol, targetRange, optimizer, lossFunction,
+                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig):
+        from common.neural_networks.model_store import loadModelDescriptions
+        from research.core.cli import training_input
+        from research.core.training.safetensors_training import SafetensorsTrainer
+        processCode = None
+        try:
+            settings = dict(neuralNetworkCode = neuralNetworkCode, outputNeuralNetworkCode = outputNeuralNetworkCode,
+                            controlKey = controlKey, targetCurrencySymbol = targetCurrencySymbol, targetRange = targetRange,
+                            optimizer = optimizer, lossFunction = lossFunction, swingRange = swingRange,
+                            nEpochs = nEpochs, batchSize = batchSize, learningRate = learningRate)
+            if analysisConfig is not None:
+                settings['analysisConfig'] = analysisConfig
+            settings = training_input.validate(settings)
+            neuralNetworkCode = settings['neuralNetworkCode']
+            outputNeuralNetworkCode = settings['outputNeuralNetworkCode']
+            # A new output code never grants access to a protected legacy model.
+            descriptions = loadModelDescriptions(self.path_project)
+            protectedCodes = {code.casefold() for code in descriptions}
+            protectedCodes.update(code.casefold() for code, model in self.__neuralNetworks.items()
+                                  if not model.get('safetensors'))
+            if neuralNetworkCode.casefold() in protectedCodes:
+                raise ValueError('DB models require the existing control-key training flow')
+            if outputNeuralNetworkCode.casefold() in protectedCodes or any(
+                    outputNeuralNetworkCode.casefold() == code.casefold() for code in self.__neuralNetworks):
+                raise ValueError('The output model code already exists')
+            if not self.__checkCurrencyDataRange(targetCurrencySymbol, settings['targetRange']):
+                raise ValueError('Check target symbol and available data ranges')
+            trainer = SafetensorsTrainer(self.path_project, neuralNetworkCode, outputNeuralNetworkCode)
+            if trainer.metadata['formatVersion'] == 1 and analysisConfig is not None:
+                raise ValueError('Version 1 models use the established six-column input normalization')
+            model = {'instance': trainer, 'safetensors': True, 'type': trainer.metadata['neuralNetworkType'],
+                     'formatVersion': trainer.metadata['formatVersion'],
+                     'nKlines': trainer.getNKlines(), 'trainingLogs': list(trainer.trainingLogs), 'performanceTestLogs': [],
+                     'sourceNeuralNetworkCode': neuralNetworkCode, 'status': 'QUEUED',
+                     'completion': None, 'completion_ETC_s': None}
+            if trainer.metadata['formatVersion'] == 2:
+                model['analysisScope'] = trainer.metadata['analysisScope']
+            processCode = 'NNP_{:d}'.format(time.perf_counter_ns())
+            model['trainingProcessCode'] = processCode
+            process = {key: value for key, value in settings.items() if key not in ('controlKey', 'outputNeuralNetworkCode')}
+            process.update(neuralNetworkCode = outputNeuralNetworkCode, sourceNeuralNetworkCode = neuralNetworkCode,
+                           processType = 'TRAINING', status = 'QUEUED', completion = None, completion_ETC_s = None)
+            self.__neuralNetworks[outputNeuralNetworkCode] = model
+            self.__neuralNetwork_processes[processCode] = process
+            self.__neuralNetwork_processQueues.append(processCode)
+            self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('NEURALNETWORKS', outputNeuralNetworkCode),
+                                  prdContent = {key: value for key, value in model.items() if key != 'instance'})
+            self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('PROCESSES', processCode), prdContent = process)
+            return {'result': True, 'message': 'Safetensors training queued for a separately named output model',
+                    'outputNeuralNetworkCode': outputNeuralNetworkCode, 'processCode': processCode}
+        except (ValueError, TypeError, OSError, RuntimeError) as error:
+            if processCode is not None:
+                self.__releaseSafetensorsTrainer(processCode)
+                self.__neuralNetwork_processes.pop(processCode, None)
+                if processCode in self.__neuralNetwork_processQueues:
+                    self.__neuralNetwork_processQueues.remove(processCode)
+            return {'result': False, 'message': str(error)}
+
+    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None):
+        if outputNeuralNetworkCode is not None:
+            return self.__queueSafetensorsTraining(neuralNetworkCode, outputNeuralNetworkCode, controlKey,
+                                                   targetCurrencySymbol, targetRange, optimizer, lossFunction,
+                                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig)
+        if analysisConfig is not None:
+            return {'result': False, 'message': 'analysisConfig requires a separately named safetensors output model'}
         if (neuralNetworkCode in self.__neuralNetworks): 
             _neuralNetwork = self.__neuralNetworks[neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return {'result': False, 'message': 'Safetensors training requires outputNeuralNetworkCode'}
             #Check Control Key
             _controlKeyTest = bcrypt.checkpw(controlKey.encode(encoding = "utf-8"), _neuralNetwork['hashedControlKey'])
             if (_controlKeyTest == True):
@@ -793,6 +927,8 @@ class ResearchJobs:
     def __addPerformanceTest(self, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):
         if (neuralNetworkCode in self.__neuralNetworks):
             _neuralNetwork = self.__neuralNetworks[neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return {'result': False, 'message': 'Safetensors outputs include evaluation during their training job'}
             if (self.__checkCurrencyDataRange(targetCurrencySymbol = targetCurrencySymbol, targetRange = targetRange)):
                 if (_neuralNetwork['status'] == 'STANDBY'): 
                     _neuralNetwork['status'] = 'QUEUED'
@@ -832,6 +968,8 @@ class ResearchJobs:
             _process           = self.__neuralNetwork_processes[processCode]
             _neuralNetworkCode = _process['neuralNetworkCode']
             _neuralNetwork     = self.__neuralNetworks[_neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return {'result': False, 'message': 'Safetensors training cannot be canceled through the DB control-key API'}
             #Check Control Key
             _controlKeyTest = bcrypt.checkpw(controlKey.encode(encoding = "utf-8"), _neuralNetwork['hashedControlKey'])
             if (_controlKeyTest == True):
@@ -868,11 +1006,24 @@ class ResearchJobs:
 
 
     #FAR Handlers -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __storedModels(self):
+        from research.core.training.stored_models import StoredTrainingModels
+        index = getattr(self, '_ResearchJobs__storedModelIndex', None)
+        if index is None:
+            index = StoredTrainingModels(self.path_project)
+            self.__storedModelIndex = index
+        protected = [code for code, model in self.__neuralNetworks.items() if not model.get('safetensors')]
+        return index.snapshot(protected)
+
     def __far_getResearchJobStatus(self, requester, requestID):
+        stored, errors = self.__storedModels()
+        models = dict(stored)
+        models.update({code: {key: value for key, value in model.items() if key not in ('instance', 'hashedControlKey')}
+                       for code, model in self.__neuralNetworks.items()})
         return {'result': True, 'lastError': self.lastError, 'storageError': self.__modelWorker.lastError,
+                'checkpointErrors': errors,
                 'processes': {code: process.copy() for code, process in self.__neuralNetwork_processes.items()},
-                'neuralNetworks': {code: {key: value for key, value in model.items() if key not in ('instance', 'hashedControlKey')}
-                                   for code, model in self.__neuralNetworks.items()}}
+                'neuralNetworks': models}
 
     def __far_getResearchTrainingResult(self, requester, requestID, neuralNetworkCode, offset = 0):
         from research.core.cli.result_view import scalarFields, TRAINING_FIELDS
@@ -880,7 +1031,10 @@ class ResearchJobs:
             return {'result': False}
         model = self.__neuralNetworks.get(neuralNetworkCode)
         if model is None:
-            return {'result': False}
+            stored, errors = self.__storedModels()
+            model = stored.get(neuralNetworkCode)
+            if model is None:
+                return {'result': False}
         logs = model.get('trainingLogs', [])
         rows = [scalarFields(log, TRAINING_FIELDS) for log in logs[offset:offset + 20]]
         return {'result': True, 'offset': offset, 'total': len(logs), 'items': rows,
@@ -929,6 +1083,7 @@ class ResearchJobs:
                     process['status'] = 'ERROR'
                     process['errorMsg'] = self.lastError['error']
                     self.__neuralNetworks[process['neuralNetworkCode']]['status'] = 'STANDBY'
+                    self.__releaseSafetensorsTrainer(self.__neuralNetwork_currentProcessCode)
                     self.__neuralNetwork_currentProcessCode = None
                     self.__neuralNetwork_currentProcessInternalData = None
     #<GUI>
@@ -950,7 +1105,7 @@ class ResearchJobs:
         if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
-    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate):
+    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None):
         if requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
@@ -961,8 +1116,11 @@ class ResearchJobs:
                                          swingRange           = swingRange,
                                          nEpochs              = nEpochs, 
                                          batchSize            = batchSize, 
-                                         learningRate         = learningRate)
-            return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST', 'result': _result['result'], 'message': _result['message']}
+                                         learningRate         = learningRate,
+                                         **({'outputNeuralNetworkCode': outputNeuralNetworkCode, 'analysisConfig': analysisConfig}
+                                            if outputNeuralNetworkCode is not None or analysisConfig is not None else {}))
+            return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST',
+                    **_result}
     def __far_runPerformanceTest(self, requester, requestID, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):
         if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__addPerformanceTest(neuralNetworkCode    = neuralNetworkCode, 
@@ -979,6 +1137,8 @@ class ResearchJobs:
     def __far_getNeuralNetworkConnections(self, requester, requestID, neuralNetworkCode):
         if (neuralNetworkCode in self.__neuralNetworks): 
             _neuralNetwork = self.__neuralNetworks[neuralNetworkCode]
+            if _neuralNetwork.get('safetensors'):
+                return None
             _nKlines      = _neuralNetwork['nKlines']
             _hiddenLayers = [_hiddenLayer.copy() for _hiddenLayer in _neuralNetwork['hiddenLayers']]
             _outputLayer  = _neuralNetwork['outputLayer'].copy()

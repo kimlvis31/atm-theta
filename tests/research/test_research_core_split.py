@@ -441,6 +441,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
         jobs._ResearchJobs__neuralNetwork_currentProcessInternalData = {}
         jobs._ResearchJobs__neuralNetwork_processes = {'JOB': {'neuralNetworkCode': 'MODEL', 'status': 'TRAINING'}}
         jobs._ResearchJobs__neuralNetworks = {'MODEL': {'status': 'TRAINING'}}
+        jobs.path_project = _PROJECT / 'tests' / 'research'
         jobs._ResearchJobs__processNeuralNetworks = mock.Mock()
         statuses = []
         def badCallback():
