@@ -497,7 +497,22 @@ class Account:
 
         #[8]: Trade Handling
         self.__handleAnalysisResults()
+        paperTiming = self.__paperTimingEnabled()
+        if paperTiming:
+            handlerQueueBefore = sum(len(position.get('_tradeHandlers') or ()) for position in positions.values())
+            handlerStarted_ns = time.perf_counter_ns()
         self.__processTradeHandlers()
+        if paperTiming:
+            handlerElapsed_ns = time.perf_counter_ns()-handlerStarted_ns
+            if 250000000 <= handlerElapsed_ns:
+                handlerQueueAfter = sum(len(position.get('_tradeHandlers') or ()) for position in positions.values())
+                self.__logger(message = (f"Paper Test Trade Handler Processing Was Slow.\n"
+                                         f" * Local ID:             {self.__localID}\n"
+                                         f" * Positions Visited:    {len(positions)}\n"
+                                         f" * Queue Depth Before:   {handlerQueueBefore}\n"
+                                         f" * Queue Depth After:    {handlerQueueAfter}\n"
+                                         f" * Elapsed [ms]:         {handlerElapsed_ns/1e6:.3f}"),
+                              logType = 'Warning', color = 'light_yellow')
         
         #[9]: Announce Updated Data
         db_uReqs = []
@@ -1182,11 +1197,26 @@ class Account:
 
 
     #<Trade Processing>
+    def __paperTimingEnabled(self):
+        # __new__-based offline fixtures may intentionally omit account identity
+        # and logging configuration. Such fixtures and all other accounts are
+        # outside this explicitly scoped diagnostic.
+        return (getattr(self, '_Account__localID', None) in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
+                getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
+                getattr(self, '_Account__tmConfig', {}).get('print_Warning', False))
+
     def __handleAnalysisResults(self):
         #[1]: Instances
         currencies = self.__currencies
         positions  = self.__positions
         func_hAR   = self.__handleAnalysisResult
+        paperTiming = self.__paperTimingEnabled()
+        if paperTiming:
+            started_ns = time.perf_counter_ns()
+            queueBefore = sum(len(position.get('_linearizedAnalyses') or ()) for position in positions.values())
+            resultsProcessed = symbolsProcessed = 0
+            slowestSymbol = None
+            slowestElapsed_ns = slowestResults = 0
 
         #[2]: Positions Processing
         for symbol, position in positions.items():
@@ -1201,8 +1231,34 @@ class Account:
 
             #[2-3]: Analysis Handling
             las = position['_linearizedAnalyses']
+            if paperTiming:
+                symbolStarted_ns = time.perf_counter_ns() if las else 0
+                symbolResults = 0
             while las:
                 func_hAR(symbol = symbol, linearizedAnalysis = las.popleft())
+                if paperTiming:
+                    symbolResults += 1
+            if paperTiming and symbolResults:
+                symbolElapsed_ns = time.perf_counter_ns()-symbolStarted_ns
+                resultsProcessed += symbolResults
+                symbolsProcessed += 1
+                if slowestElapsed_ns < symbolElapsed_ns:
+                    slowestSymbol, slowestElapsed_ns, slowestResults = symbol, symbolElapsed_ns, symbolResults
+        if paperTiming:
+            elapsed_ns = time.perf_counter_ns()-started_ns
+            if 250000000 <= elapsed_ns:
+                queueAfter = sum(len(position.get('_linearizedAnalyses') or ()) for position in positions.values())
+                self.__logger(message = (f"Paper Test Analysis Result Processing Was Slow.\n"
+                                         f" * Local ID:             {self.__localID}\n"
+                                         f" * Results Processed:    {resultsProcessed}\n"
+                                         f" * Symbols Processed:    {symbolsProcessed}\n"
+                                         f" * Queue Depth Before:   {queueBefore}\n"
+                                         f" * Queue Depth After:    {queueAfter}\n"
+                                         f" * Elapsed [ms]:         {elapsed_ns/1e6:.3f}\n"
+                                         f" * Slowest Symbol:       {slowestSymbol}\n"
+                                         f" * Slowest Results:      {slowestResults}\n"
+                                         f" * Slowest Elapsed [ms]: {slowestElapsed_ns/1e6:.3f}"),
+                              logType = 'Warning', color = 'light_yellow')
     
     def __handleAnalysisResult(self, symbol, linearizedAnalysis):
         #[1]: Instances

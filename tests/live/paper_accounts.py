@@ -26,6 +26,17 @@ class PaperSafetyError(RuntimeError):
     """An unproven paper-only condition prevents further mutation."""
 
 
+class PaperCallError(PaperSafetyError):
+    """Safe operation context; deliberately excludes transport error text/params."""
+    def __init__(self, function_id, outcome):
+        self.safe_diagnostics = {
+            'paper_stage': 'paper_diagnostic' if function_id == 'getPaperTestStatus' else 'paper_virtual_mutation',
+            'paper_function': function_id,
+            'paper_outcome': outcome,
+            'paper_mutation': function_id != 'getPaperTestStatus'}
+        super().__init__('Paper IPC ' + outcome + ': ' + function_id)
+
+
 def _symbols(symbols):
     values = tuple(symbols)
     if (len(values) != 50 or len(set(values)) != 50 or
@@ -126,14 +137,19 @@ def _call(client, function_id, **parameters):
         result = client.call(function_id, **parameters)
     except Exception:
         # Neither parameters nor arbitrary transport exceptions may expose a password.
-        raise PaperSafetyError('Paper IPC operation failed: ' + function_id) from None
+        raise PaperCallError(function_id, 'uncertain') from None
     if not isinstance(result, dict) or result.get('result') is not True:
-        raise PaperSafetyError('Paper IPC operation was rejected: ' + function_id)
+        raise PaperCallError(function_id, 'rejected')
     return result
 
 
-def _status(client, symbols):
-    reply = _call(client, 'getPaperTestStatus', symbols = list(symbols))
+def _status(client, symbols, code = None):
+    parameters = {'symbols': list(symbols)}
+    if code is not None:
+        if code not in ACCOUNT_IDS:
+            raise PaperSafetyError('Paper status account identity is not permitted')
+        parameters['code'] = code
+    reply = _call(client, 'getPaperTestStatus', **parameters)
     account_result = reply.get('accounts', reply)
     if not isinstance(account_result, dict) or account_result.get('result') is not True:
         raise PaperSafetyError('Paper account diagnostic rejected the account set')
@@ -147,20 +163,58 @@ def _status(client, symbols):
             type(item.get('tradeStatus')) is not bool or item.get('enabledOutsideSelection', 0) != 0):
             raise PaperSafetyError('Active virtual server identity could not be proven')
         ids.append(item['id'])
+        if code is not None and item['id'] != code:
+            raise PaperSafetyError('Paper diagnostic returned a different requested account')
     if len(ids) != len(set(ids)):
         raise PaperSafetyError('Duplicate runtime paper account identities')
     return reply, account_result
 
 
-def _wait(client, symbols, predicate, description, timeout = 30):
+def _wait(client, symbols, predicate, description, timeout = 30, code = None):
     deadline = time.monotonic() + timeout
     while True:
-        outer, state = _status(client, symbols)
+        outer, state = _status(client, symbols, code = code)
         if predicate(outer, state):
             return outer, state
         if time.monotonic() >= deadline:
             raise PaperSafetyError('Paper state confirmation timed out: ' + description)
         time.sleep(0.25)
+
+
+def _virtual_call(client, account_id, function_id, **parameters):
+    """Recheck global paper identity and stopped target using a small response.
+
+    The full selected-position guard is checked at each batch boundary. An
+    empty symbols list intentionally omits position/analysis payload here.
+    client.call still performs its normal validation on every individual call.
+    """
+    _, state = _status(client, (), code = account_id)
+    if len(state['items']) != 1 or state['items'][0]['tradeStatus'] is not False:
+        raise PaperSafetyError('Paper setup mutation requires the exact stopped virtual account')
+    return _call(client, function_id, localID = account_id, **parameters)
+
+
+def _expected_positions(index, symbols):
+    rng = random.Random(SEED + index)
+    weights = [rng.uniform(0.8, 1.2) for symbol in symbols]
+    total = sum(weights)
+    ratios = [weight / total for weight in weights]
+    return {symbol: ('PAPER_' + symbol, TRADE_CODES[index], ratio,
+                     min(2000.0, VIRTUAL_BALANCE * ratio))
+            for symbol, ratio in zip(symbols, ratios)}
+
+
+def _position_matches(position, expected):
+    return isinstance(position, dict) and tuple(position.get(key) for key in
+        ('currencyAnalysisCode', 'tradeConfigurationCode', 'assumedRatio', 'maxAllocatedBalance')) == expected
+
+
+def _account_prepared(account, expected, enabled = False):
+    positions = account.get('positions', {})
+    return (set(positions) == set(expected) and account['assets']['USDT']['allocationRatio'] == 1.0 and
+            all(_position_matches(positions[symbol], values) and positions[symbol].get('tradable') is True and
+                (not enabled or positions[symbol].get('tradeStatus') is True)
+                for symbol, values in expected.items()))
 
 
 def _dpapi(data, decrypt = False):
@@ -284,85 +338,87 @@ def run_accounts(client, emit, symbols, mode, *, repository_root = None, log_dir
         if not isinstance(entry.get('password'), str) or len(entry['password']) > 72:
             raise PaperSafetyError('Paper password vault entry is malformed')
         if account_id not in accounts:
-            _status(client, selected)
+            _status(client, ())
             _call(client, 'addAccount', localID = account_id, buid = None, accountType = 'VIRTUAL', password = entry['password'])
-            _, state = _wait(client, selected, lambda outer, value: any(item['id'] == account_id for item in value['items']), 'account creation')
-            accounts = {item['id']: item for item in state['items']}
-        _wait(client, selected, lambda outer, value: any(
-            item['id'] == account_id and _number(item['assets']['USDT']['crossWalletBalance']) and
-            len(item['positions']) == 50 and all(_number(position.get('quantity')) for position in item['positions'].values())
-            for item in value['items']), 'virtual account balance initialization')
+            _, state = _wait(client, selected, lambda outer, value: any(item['id'] == account_id for item in value['items']), 'account creation', code = account_id)
+            accounts.update({item['id']: item for item in state['items']})
+        item = accounts[account_id]
+        if (not _number(item['assets']['USDT']['crossWalletBalance']) or len(item['positions']) != 50 or
+            any(not _number(position.get('quantity')) for position in item['positions'].values())):
+            _, state = _wait(client, selected, lambda outer, value: any(
+                item['id'] == account_id and _number(item['assets']['USDT']['crossWalletBalance']) and
+                len(item['positions']) == 50 and all(_number(position.get('quantity')) for position in item['positions'].values())
+                for item in value['items']), 'virtual account balance initialization', code = account_id)
+            accounts.update({item['id']: item for item in state['items']})
         verification = _call(client, 'verifyPassword', localID = account_id, password = entry['password'])
         if verification.get('result_detailed', {}).get('isPasswordCorrect') is not True:
             raise PaperSafetyError('Protected paper password does not match the named virtual account')
         if entry.get('funding') == 'pending':
             raise PaperSafetyError('A previous virtual funding call has an uncertain result; inspect evidence before resuming')
         if entry.get('funding') == 'not_started':
-            _, current = _status(client, selected)
+            _, current = _status(client, selected, code = account_id)
             item = next(value for value in current['items'] if value['id'] == account_id)
             balance = item.get('assets', {}).get('USDT', {}).get('crossWalletBalance')
             if balance != 0 or item['tradeStatus'] or any(value.get('quantity') != 0 for value in item['positions'].values()):
                 raise PaperSafetyError('An unfunded paper account is not empty and stopped')
             entry['funding'] = 'pending'
             vault.save()
-            _call(client, 'transferBalance', localID = account_id, password = entry['password'], asset = 'USDT', amount = VIRTUAL_BALANCE)
+            _virtual_call(client, account_id, 'transferBalance', password = entry['password'], asset = 'USDT', amount = VIRTUAL_BALANCE)
             _wait(client, selected, lambda outer, value: any(
                 item['id'] == account_id and item['assets']['USDT']['crossWalletBalance'] == VIRTUAL_BALANCE
-                for item in value['items']), 'virtual funding')
+                for item in value['items']), 'virtual funding', code = account_id)
             entry['funding'] = 'complete'
             vault.save()
         elif entry.get('funding') != 'complete':
             raise PaperSafetyError('Paper funding marker is malformed')
-    _, state = _status(client, selected)
     existing = state.get('tradeConfigurations', {})
     for code in TRADE_CODES:
         current = existing.get(code)
         if current is None:
-            _status(client, selected)
+            _status(client, ())
             _call(client, 'addTradeConfiguration', tradeConfigurationCode = code, tradeConfiguration = configs[code])
         elif json.dumps(current, sort_keys = True) != json.dumps(configs[code], sort_keys = True):
             raise PaperSafetyError('Existing paper trade configuration differs from the requested test')
     for index, account_id in enumerate(ACCOUNT_IDS):
         password = vault.state['accounts'][account_id]['password']
-        _, state = _status(client, selected)
+        expected_positions = _expected_positions(index, selected)
+        _, state = _status(client, selected, code = account_id)
         account = next(item for item in state['items'] if item['id'] == account_id)
+        if account['tradeStatus']:
+            if not _account_prepared(account, expected_positions, enabled = True):
+                raise PaperSafetyError('Already running paper account does not match the full expected configuration')
+            emit('paper_account_verified_running', id = account_id, virtual = True, symbols = len(selected),
+                 tradeConfigurationCode = TRADE_CODES[index])
+            continue
         if account['assets']['USDT']['allocationRatio'] != 1.0:
-            if account['tradeStatus']:
-                raise PaperSafetyError('Cannot change allocation of an already running paper account')
-            _call(client, 'updateAllocationRatio', localID = account_id, password = password,
-                  asset = 'USDT', newAllocationRatio = 1.0)
-        rng = random.Random(SEED + index)
-        weights = [rng.uniform(0.8, 1.2) for symbol in selected]
-        ratios = [value / sum(weights) for value in weights]
-        for symbol, ratio in zip(selected, ratios):
-            _, state = _status(client, selected)
-            account = next(item for item in state['items'] if item['id'] == account_id)
+            _virtual_call(client, account_id, 'updateAllocationRatio', password = password,
+                          asset = 'USDT', newAllocationRatio = 1.0)
+        # Configure the stopped target from one account snapshot. Every mutation
+        # still rechecks its identity/stopped state; full positions are checked
+        # once after this batch instead of several times for every symbol.
+        for symbol, expected in expected_positions.items():
             position = account['positions'].get(symbol)
             if position is None:
                 raise PaperSafetyError('Selected symbol is missing from the virtual account')
-            expected = ('PAPER_' + symbol, TRADE_CODES[index], ratio, min(2000.0, VIRTUAL_BALANCE * ratio))
-            actual = tuple(position.get(key) for key in ('currencyAnalysisCode', 'tradeConfigurationCode', 'assumedRatio', 'maxAllocatedBalance'))
-            if actual != expected:
-                if account['tradeStatus'] or position.get('tradeStatus') or position.get('quantity') != 0:
+            if not _position_matches(position, expected):
+                if position.get('tradeStatus') or position.get('quantity') != 0:
                     raise PaperSafetyError('Cannot change a running or exposed paper position configuration')
-                _call(client, 'updatePositionTraderParams', localID = account_id, password = password, positionSymbol = symbol,
-                      newCurrencyAnalysisCode = expected[0], newTradeConfigurationCode = expected[1],
-                      newAssumedRatio = expected[2], newMaxAllocatedBalance = expected[3])
-            _wait(client, selected, lambda outer, value: any(
-                item['id'] == account_id and item['positions'].get(symbol, {}).get('tradable') is True
-                for item in value['items']), 'paper position tradability')
-            _, state = _status(client, selected)
-            account = next(item for item in state['items'] if item['id'] == account_id)
+                _virtual_call(client, account_id, 'updatePositionTraderParams', password = password, positionSymbol = symbol,
+                              newCurrencyAnalysisCode = expected[0], newTradeConfigurationCode = expected[1],
+                              newAssumedRatio = expected[2], newMaxAllocatedBalance = expected[3])
+        _, state = _wait(client, selected, lambda outer, value: len(value['items']) == 1 and
+                        _account_prepared(value['items'][0], expected_positions),
+                        'paper account position configuration and tradability', code = account_id)
+        account = state['items'][0]
+        for symbol in selected:
             if account['positions'][symbol].get('tradeStatus') is not True:
-                _call(client, 'updatePositionTradeStatus', localID = account_id, password = password,
-                      positionSymbol = symbol, newTradeStatus = True)
-        _, state = _status(client, selected)
-        account = next(item for item in state['items'] if item['id'] == account_id)
-        if account['tradeStatus'] is not True:
-            _call(client, 'setAccountTradeStatus', localID = account_id, password = password, newStatus = True)
+                _virtual_call(client, account_id, 'updatePositionTradeStatus', password = password,
+                              positionSymbol = symbol, newTradeStatus = True)
+        _wait(client, selected, lambda outer, value: len(value['items']) == 1 and
+              _account_prepared(value['items'][0], expected_positions, enabled = True),
+              'all selected paper positions enabled', code = account_id)
+        _virtual_call(client, account_id, 'setAccountTradeStatus', password = password, newStatus = True)
         emit('paper_account_started', id = account_id, virtual = True, symbols = len(selected), tradeConfigurationCode = TRADE_CODES[index])
-    _wait(client, selected, lambda outer, value: len(value['items']) == 3 and all(
-        item['tradeStatus'] is True and len(item['positions']) == 50 and
-        all(position.get('tradeStatus') is True and position.get('tradable') is True for position in item['positions'].values())
-        for item in value['items']), 'three paper accounts trading')
+    _wait(client, (), lambda outer, value: len(value['items']) == 3 and all(
+        item['tradeStatus'] is True for item in value['items']), 'three paper accounts trading')
     return evidence(client, selected, root)
