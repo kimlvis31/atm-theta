@@ -7,6 +7,9 @@ ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
 ATM_MULTI_TIMING=stages samples sanitized query categories only, without table reads.
 ATM_MULTI_FOLLOW=1 removes the time limit and ATM_MULTI_UNTIL requirement,
 while retaining PID/creation-time checks and stopping when that identity exits.
+ATM_MULTI_TIMING=tcp independently observes Windows API-process external TCP/443
+connections; requires ATM_MULTI_PID and ATM_MULTI_CREATED only. Runs until that
+identity exits, or ATM_MULTI_TCP_SAMPLES positive successful/failed sample attempts.
 """
 import math
 import os
@@ -175,6 +178,10 @@ def process_sample(process, created):
 class LiveMultisymbolTiming(unittest.TestCase):
     def test_observe_database_timing(self):
         mode = os.environ.get('ATM_MULTI_TIMING')
+        if mode == 'tcp':
+            from live_tcp_observer import observe
+            observe(emit)
+            return
         if mode not in ('observe', 'stages'):
             self.skipTest('Explicit ATM_MULTI_TIMING required')
         conn = None
