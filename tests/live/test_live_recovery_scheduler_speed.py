@@ -2,6 +2,8 @@
 
 ATM_RECOVERY_SCHEDULER_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_VISION_SWITCH_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
+ATM_RECOVERY_HOL_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed
+Use ATM_RECOVERY_HOL_REGRESSION=before before applying the production correction.
 ATM_SCHEDULER_SAMPLES selects measured samples for either mode (default 10; 10-60).
 Complete source files execute unchanged in memory. Only executor and IPC edges
 are memory-only fixtures; no real executor, network, database or temporary files.
@@ -25,6 +27,7 @@ import zipfile
 
 START = 1797173700
 PREFIX = '_BinanceAPIManager'
+RECOVERY_BASELINE = '2b00f2790ee3b55ee68959756a5682f4da7b1ad7'
 
 
 def scheduler_sample_count():
@@ -75,11 +78,11 @@ class SwitchExecutor:
         return future
 
 
-def archive(target, rows=60):
+def archive(target, rows=60, start=START):
     """Actual received ZIP shape, shared immutable bytes for both variants."""
     lines = []
     for index in range(rows):
-        timestamp = START+index*60
+        timestamp = start+index*60
         if target == 'kline':
             row = (timestamp*1000, 2, 3, 1, 2, 5, (timestamp+59)*1000, 10, 7, 2, 4, 0)
         elif target == 'aggTrade':
@@ -112,13 +115,14 @@ def initialize(api_type):
     return api
 
 
-def register(api, symbol, target, request_id, recovery=False, cause='dm', priority=2):
+def register(api, symbol, target, request_id, recovery=False, cause='dm', priority=2, fetch_ranges=None):
     streams = api._BinanceAPIManager__binance_TWM_StreamingData
     streams.setdefault(symbol, dict(fetchPriority=priority, klines=dict(buffer=[], waitingFetch=True),
                                     metrics=dict(buffer=[], waitingFetch=True)))
     api._BinanceAPIManager__addFetchRequest(symbol, target, cause, dict(
         requestID=request_id, fetchTargetRangeType='timestamp',
-        fetchTargetRanges=[(START, START+3599)], recentRecovery=recovery))
+        fetchTargetRanges=[(START, START+3599)] if fetch_ranges is None else fetch_ranges,
+        recentRecovery=recovery))
     return api._BinanceAPIManager__binance_fetchRequests[symbol][(target, cause)][-1]
 
 
@@ -229,10 +233,9 @@ def regression_checks(test, variants, payloads):
             delivered = sum(len(item['functionResult']['data']) for item in api.ipcA.results)
             submissions = len(api._BinanceAPIManager__binance_visionExecutor.submissions)
             test.assertTrue(all(not future.cancelled() for future in futures))
-            if name == 'candidate':
-                test.assertEqual(delivered, 19*60, 'Saturated owner must drain all received rows')
-                test.assertTrue(all(task['status'] == 'complete' for task in owner['_tasks']))
-                test.assertEqual((recovery['_status'], submissions), ('GBVF_waiting', 1))
+            test.assertEqual(delivered, 19*60, 'Saturated owner must drain all received rows')
+            test.assertTrue(all(task['status'] == 'complete' for task in owner['_tasks']))
+            test.assertEqual((recovery['_status'], submissions), ('GBVF_waiting', 1))
             reports.append(dict(case='saturated_19_same_queue' if same_queue else 'saturated_19_other_symbol',
                                 variant=name, bounded_ticks=calls, delivered_rows=delivered,
                                 recovery_state=recovery['_status'], discovery_submissions=submissions,
@@ -271,14 +274,14 @@ def regression_checks(test, variants, payloads):
                               discovery_symbols=[params['symbol'] for params, _ in executor.submissions],
                               recovery_state=recovery['_status'], general_state=general['_status'],
                               delivered_rows=sum(len(item['functionResult']['data']) for item in api.ipcA.results)))
-            if name == 'candidate' and tick == 1:
+            if tick == 1:
                 test.assertEqual((completed, len(executor.submissions)), ({'metric': 0, 'kline': 0}, 0))
-            if name == 'candidate' and tick == 2:
+            if tick == 2:
                 test.assertEqual(completed, {'metric': 0, 'kline': 2}, 'Second turn must reclaim one UNI owner')
                 test.assertEqual(len(executor.submissions), 0)
                 test.assertEqual(trace[-1]['delivered_rows'], 120)
                 test.assertEqual(general['_status'], 'pending')
-            if name == 'candidate' and tick == 3:
+            if tick == 3:
                 test.assertEqual(completed, {'metric': 0, 'kline': 2})
                 test.assertEqual(trace[-1]['discovery_symbols'], ['BNB'])
                 test.assertEqual(recovery['_status'], 'GBVF_waiting')
@@ -287,8 +290,8 @@ def regression_checks(test, variants, payloads):
         test.assertTrue(all(future.done() and not future.cancelled() for future in futures))
         reports.append(dict(case='saturated_19_unselected_lower_priority_owner', variant=name,
                             priorities={'ZEC': 0, 'BNB': 1, 'UNI': 2}, initial_finished_futures=19,
-                            head_stall_reproduced=(trace[-1]['reclaimed_future_slots'] == 0
-                                                   and not trace[-1]['discovery_symbols']) if name == 'head' else None,
+                            legacy_saturated_stall_reproduced=(trace[-1]['reclaimed_future_slots'] == 0
+                                                              and not trace[-1]['discovery_symbols']),
                             bounded_ticks=8, trace=trace, excluded_from_speed_ratios=True,
                             limitation='Live incident UNI metric 17 + aggTrade 2; offline fixture uses metric 17 + kline 2 with real ZIP parsers and dispatch'))
     # A failed Future and malformed received ZIP follow the unchanged error paths.
@@ -316,6 +319,211 @@ def regression_checks(test, variants, payloads):
                                  api._BinanceAPIManager__fetchDispatchRows))
         test.assertEqual(*observations)
         reports.append(dict(case=failure, identical_error_and_state=True))
+    return reports
+
+
+def recovery_variants():
+    root = Path(__file__).resolve().parents[2]
+    source_path = root/'src/live/core/exchange/binance_api.py'
+    head = subprocess.check_output(['git', '-C', str(root), 'show',
+                                    RECOVERY_BASELINE+':src/live/core/exchange/binance_api.py'])
+    candidate = source_path.read_bytes()
+    variants = {}
+    for name, source in (('head', head), ('candidate', candidate)):
+        module = types.ModuleType('_recovery_scheduler_'+name)
+        module.__file__ = str(source_path)
+        exec(compile(source, str(source_path)+'@'+name, 'exec'), module.__dict__)
+        variants[name] = module.BinanceAPIManager
+    return variants, dict(head_commit=RECOVERY_BASELINE, head_sha256=hashlib.sha256(head).hexdigest(),
+                          candidate_sha256=hashlib.sha256(candidate).hexdigest())
+
+
+class RecoveryHOLExecutor:
+    """Only the download edge is substituted; delivery happens between scheduler turns."""
+    def __init__(self, payloads):
+        self.payloads = payloads
+        self.submissions = []
+
+    def submit(self, function, **kwargs):
+        if function.__name__ != '__downloadBinanceVisionFile' or set(kwargs) != {'file'}:
+            raise AssertionError('Unexpected executor operation in recovery HOL fixture')
+        if kwargs['file'] not in self.payloads:
+            raise AssertionError('Unknown offline Vision file')
+        future = Future()
+        future.set_running_or_notify_cancel()
+        self.submissions.append((kwargs, future))
+        return future
+
+
+class RecoveryHOLClient:
+    """Received REST response edge; the original REST parser/throttle remain active."""
+    def __init__(self, expected_ranges):
+        self.expected_ranges = expected_ranges
+        self.calls = []
+
+    def response(self, endpoint, kwargs):
+        begin, end = kwargs['startTime']//1000, kwargs['endTime']//1000
+        if (begin, end) not in self.expected_ranges:
+            raise AssertionError('Unexpected offline REST range')
+        if kwargs != dict(symbol='BANDUSDT', period='5m', startTime=begin*1000,
+                          endTime=end*1000, limit=500):
+            raise AssertionError('Unexpected offline REST request: '+repr(kwargs))
+        self.calls.append(endpoint)
+        if endpoint == 'OI':
+            return [dict(timestamp=stamp*1000, sumOpenInterest='10', sumOpenInterestValue='1000')
+                    for stamp in range(begin, end+1, 300)]
+        return [dict(timestamp=stamp*1000, longShortRatio='1.2')
+                for stamp in range(begin, end+1, 300)]
+
+    def futures_open_interest_hist(self, **kwargs):
+        return self.response('OI', kwargs)
+
+    def futures_global_longshort_ratio(self, **kwargs):
+        return self.response('LS', kwargs)
+
+
+def recent_recovery_hol_checks(test, variants, mode='after'):
+    from common import constants
+    reports = []
+    # Actual task formation uses the current 28-day REST cutoff. These fixed
+    # offsets keep both variants on the same side of it without replacing time.
+    today = int(time.time())//86400*86400
+    cases = dict(vision4_rest=([-5, -4, -3, -2, -1], 4, 0),
+                 vision3_rest2=([-6, -5, -4, -2, -1], 3, 0),
+                 vision2_dummy2_rest=([-35, -34, -32, -30, -1], 2, 2))
+    for case, (days, vision_count, dummy_count) in cases.items():
+        rest_count = 5-vision_count-dummy_count
+        ranges = [(today+day*86400, today+day*86400+3599) for day in days]
+        files = ['offline/BANDUSDT-metrics-'+datetime.fromtimestamp(begin, timezone.utc).strftime('%Y-%m-%d')+'.zip'
+                 for begin, _ in ranges[:vision_count]]
+        payloads = {file: archive('metric', start=ranges[index][0]) for index, file in enumerate(files)}
+        for name, api_type in variants.items():
+            api = initialize(api_type)
+            executor = RecoveryHOLExecutor(payloads)
+            client = RecoveryHOLClient(ranges[-rest_count:])
+            api._BinanceAPIManager__binance_visionExecutor = executor
+            api._BinanceAPIManager__binance_client_default = client
+            api.config_BinanceAPI = dict(rateLimitIPSharingNumber=1, print_Update=False, print_Warning=False)
+            api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+                'REQUEST_WEIGHT': [dict(limit=2400, interval_sec=60, tracker_usedLimit=0)]}
+            api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = set()
+            api._BinanceAPIManager__binance_createdOrders = {}
+            api._BinanceAPIManager__binance_fetchTaskHandlers[('REST', 'metric')] = api._BinanceAPIManager__handleFetchTask_REST_metric
+            recent = register(api, 'BANDUSDT', 'metric', 763, recovery=True, priority=0, fetch_ranges=ranges)
+            # Discovery has returned. All five tasks are created by the original
+            # generator inside processFetchRequests; no task handler is replaced
+            # and no task status is changed by the fixture after this entry.
+            recent['_status'] = 'generateTasks'
+            recent['_GBVFResult'] = files
+            owner = register(api, 'SATURATED_OWNER', 'kline', 764, priority=2)
+            owner['_status'] = 'handleTasks'
+            owner_futures = [Future() for _ in range(19)]
+            for future in owner_futures:
+                future.set_running_or_notify_cancel()
+            owner['_tasks'] = [dict(source='VISION', status='waitingResult', future=future,
+                                    dummyFill=False, fetchTarget=('offline.zip', [(START, START+3599)]))
+                              for future in owner_futures]
+            trace, offset, peak_rows = [], 0, 0
+
+            def step(stage):
+                nonlocal offset, peak_rows
+                api._BinanceAPIManager__processFetchRequests()
+                futures = api._BinanceAPIManager__countRecoveryOutstandingFutures()
+                test.assertLessEqual(futures, 19, 'Global Vision slots must remain capped at 19')
+                rows = api._BinanceAPIManager__fetchDispatchRows
+                peak_rows = max(peak_rows, rows)
+                test.assertLessEqual(rows, 14400)
+                dispatch_ids = [result['functionResult']['dispatchID'] for result in api.ipcA.results[offset:]
+                                if 'dispatchID' in result['functionResult']]
+                api._BinanceAPIManager__far_acknowledgeMarketDataFetch('UNAUTHORIZED', dispatch_ids)
+                test.assertEqual(api._BinanceAPIManager__fetchDispatchRows, rows)
+                offset = acknowledge(api, offset)
+                test.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+                test.assertFalse(api._BinanceAPIManager__fetchDispatches)
+                trace.append(dict(stage=stage, statuses=[task['status'] for task in recent['_tasks']],
+                                  future_slots=futures, download_submissions=len(executor.submissions),
+                                  recent_rows=sum(len(result['functionResult']['data']) for result in api.ipcA.results
+                                                  if result['requestID'] == 763)))
+
+            step('saturated_entry')
+            tasks = recent['_tasks']
+            test.assertEqual(len(tasks), 5)
+            blocked = ['pending']*vision_count+['formatted']*dummy_count+(
+                ['pending']*rest_count if dummy_count else ['formatted']+['pending']*(rest_count-1))
+            test.assertEqual([task['status'] for task in tasks], blocked)
+            test.assertEqual([task['source'] for task in tasks], ['VISION']*(vision_count+dummy_count)+['REST']*rest_count)
+            test.assertEqual(client.calls, [] if dummy_count else ['OI', 'LS'])
+            test.assertFalse(executor.submissions)
+            for _ in range(3):
+                step('saturated_wait')
+            test.assertEqual([task['status'] for task in tasks], blocked)
+            test.assertFalse(api.ipcA.results)
+
+            api._BinanceAPIManager__far_pauseMarketDataFetch('DATAMANAGER')
+            for _ in range(2):
+                step('paused_saturated')
+            test.assertEqual([task['status'] for task in tasks], blocked)
+            test.assertFalse(api.ipcA.results)
+            test.assertFalse(executor.submissions)
+            api._BinanceAPIManager__far_continueMarketDataFetch('DATAMANAGER')
+
+            # Complete the existing owner Futures at the executor edge. Real
+            # reclaim/handlers must free all slots before we diagnose the HOL.
+            owner_payload = archive('kline')
+            for future in owner_futures:
+                future.set_result(owner_payload)
+            for _ in range(4):
+                step('reclaim_finished_owner')
+                if all(task['status'] == 'complete' for task in owner['_tasks']):
+                    break
+            test.assertTrue(all(task['status'] == 'complete' for task in owner['_tasks']))
+            test.assertEqual(sum(len(result['functionResult']['data']) for result in api.ipcA.results
+                                 if result['requestID'] == 764), 19*60)
+            test.assertEqual(api._BinanceAPIManager__countRecoveryOutstandingFutures(), 0)
+            test.assertEqual([task['status'] for task in tasks], blocked)
+
+            stuck = name == 'head' or mode == 'before'
+            for _ in range(32 if stuck else 128):
+                if not api._BinanceAPIManager__binance_fetchRequests:
+                    break
+                step('slots_available')
+                for kwargs, future in executor.submissions:
+                    if not future.done():
+                        future.set_result(payloads[kwargs['file']])
+                if (not stuck and getattr(api, PREFIX+'__metricRESTThrottle', {}).get('blocked') == 'dm_pair_spacing'):
+                    # Real DM REST pairs retain their one-second spacing. This
+                    # correctness fixture is excluded from measured speed paths.
+                    time.sleep(.025)
+            recent_results = [result for result in api.ipcA.results if result['requestID'] == 763]
+            if stuck:
+                test.assertEqual([task['status'] for task in tasks], blocked)
+                test.assertFalse(executor.submissions)
+                test.assertFalse(recent_results)
+                test.assertEqual(api._BinanceAPIManager__recentRecoveryPending, 1)
+                test.assertEqual(api._BinanceAPIManager__countRecoveryOutstandingFutures(), 0)
+            else:
+                test.assertFalse(api._BinanceAPIManager__binance_fetchRequests, 'Five-task recovery did not finish')
+                test.assertTrue(all(task['status'] == 'complete' for task in tasks))
+                test.assertEqual(api._BinanceAPIManager__recentRecoveryPending, 0)
+                test.assertEqual(len(executor.submissions), vision_count)
+                test.assertEqual(client.calls, ['OI', 'LS']*rest_count)
+                expected = [(stamp, stamp+59, None, None, None, True, constants.FORMATTEDDATATYPE_DUMMY)
+                            if vision_count <= index < vision_count+dummy_count else
+                            (stamp, stamp+59, 10., 1000., 1.2, True, constants.FORMATTEDDATATYPE_FETCHED)
+                            for index, (begin, end) in enumerate(ranges) for stamp in range(begin, end+1, 60)]
+                test.assertEqual([row for result in recent_results for row in result['functionResult']['data']], expected)
+                test.assertEqual([result['complete'] for result in recent_results], [False]*4+[True])
+                test.assertEqual([result['functionResult']['status'] for result in recent_results], ['fetching']*4+['complete'])
+                test.assertTrue(all(result['targetProcess'] == 'DATAMANAGER' for result in recent_results))
+                test.assertTrue(all(result['functionResult']['target'] == 'metric' for result in recent_results))
+                test.assertEqual([result['functionResult']['fetchedRange'] for result in recent_results],
+                                 [list(item) for item in ranges])
+            test.assertTrue(all(future.done() and not future.cancelled() for future in owner_futures))
+            test.assertTrue(all(future.done() and not future.cancelled() for _, future in executor.submissions))
+            reports.append(dict(case=case, variant=name, incident_symbol='BANDUSDT', incident_request_id=763,
+                                incident_serial=56, task_count=5, initial_global_future_slots=19,
+                                baseline_hol_reproduced=stuck, mode=mode, peak_unacknowledged_rows=peak_rows,
+                                trace=trace, excluded_from_speed_ratios=True))
     return reports
 
 
@@ -484,31 +692,29 @@ class VisionSwitchSpeed(unittest.TestCase):
 
 
 class RecoverySchedulerSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RECOVERY_HOL_REGRESSION') in ('before', 'after'),
+                         'Explicit offline recentRecovery HOL regression required')
+    def test_pinned_recent_recovery_hol(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        variants, sources = recovery_variants()
+        print('ATM_RECOVERY_HOL_SOURCES_JSON '+json.dumps(sources, sort_keys=True), flush=True)
+        print('ATM_RECOVERY_HOL_REGRESSION_JSON '+json.dumps(recent_recovery_hol_checks(
+            self, variants, os.environ['ATM_RECOVERY_HOL_REGRESSION']), sort_keys=True), flush=True)
+
     @unittest.skipUnless(os.environ.get('ATM_RECOVERY_SCHEDULER_SPEED') == '1',
                          'Explicit offline recovery scheduler A/B benchmark required')
     def test_head_and_candidate_speed(self):
         sample_count = scheduler_sample_count()
         self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
-        root = Path(__file__).resolve().parents[2]
-        source_path = root/'src/live/core/exchange/binance_api.py'
-        head = subprocess.check_output(['git', '-C', str(root), 'show',
-                                        'HEAD:src/live/core/exchange/binance_api.py'])
-        candidate = source_path.read_bytes()
-        variants = {}
-        for name, source in (('head', head), ('candidate', candidate)):
-            module = types.ModuleType('_recovery_scheduler_'+name)
-            module.__file__ = str(source_path)
-            exec(compile(source, str(source_path)+'@'+name, 'exec'), module.__dict__)
-            variants[name] = module.BinanceAPIManager
+        variants, sources = recovery_variants()
         payloads = {target: archive(target) for target in ('kline', 'metric')}
         print(json.dumps(dict(event='recovery_scheduler_sources',
-                              head_commit=subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip(),
-                              head_sha256=hashlib.sha256(head).hexdigest(),
-                              candidate_sha256=hashlib.sha256(candidate).hexdigest(),
+                              **sources,
                               payload_sha256={key: hashlib.sha256(value).hexdigest() for key, value in payloads.items()},
                               scope='Unchanged scheduler/handlers/ZIP parse/dispatch and ACK; in-memory IPC, no transport, network or DB; fixture creation and validation excluded; GC enabled'), sort_keys=True), flush=True)
         print('ATM_RECOVERY_SCHEDULER_REGRESSION_JSON '+json.dumps(
-            regression_checks(self, variants, payloads), sort_keys=True), flush=True)
+            regression_checks(self, variants, payloads)+recent_recovery_hol_checks(self, variants),
+            sort_keys=True), flush=True)
         reports = []
         for scope in ('waiting_scheduler', 'received_zip_18', 'formatted_19'):
             samples = defaultdict(list)

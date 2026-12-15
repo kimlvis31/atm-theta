@@ -2077,6 +2077,10 @@ class BinanceAPIManager:
                 headRetry = cause == 'dm' and taskIndex == 0 and nHandlingTasks == 19
                 if recoveryScheduling and not fr.get('recentRecovery', False) and taskIndex == 0 and nHandlingTasks == 18:
                     headRetry = True
+                # Later formatted or dummy tasks must not prevent the ordered head
+                # from progressing. The global VISION future limit still applies.
+                if recoveryScheduling and fr.get('recentRecovery', False) and taskIndex == 0 and task_status_prev == 'pending':
+                    headRetry = True
                 if task_status_prev == 'pending' and recoveryScheduling:
                     handlingLimit = 1 if fr.get('recentRecovery', False) else 18
                     if nHandlingTasks >= handlingLimit and not headRetry:
