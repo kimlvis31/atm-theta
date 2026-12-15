@@ -235,12 +235,19 @@ class Analyzer:
         mds = self.__marketDataSubscription
         if currencySymbol in mds:
             mds[currencySymbol].add(currencyAnalysisCode)
+            if currencyAnalysisCode.startswith('PAPER_'):
+                func_sendFAR(targetProcess = 'BINANCEAPI', functionID = 'registerStreamSubscription',
+                             functionParams = {'subscriptionID': None, 'currencySymbol': currencySymbol,
+                                               'paperTiming': True, 'earlyAggTradeClose': True}, farrHandler = None)
         else:
             mds[currencySymbol] = {currencyAnalysisCode,}
+            streamParameters = {'subscriptionID': None, 'currencySymbol': currencySymbol}
+            if currencyAnalysisCode.startswith('PAPER_'):
+                streamParameters['paperTiming'] = True
+                streamParameters['earlyAggTradeClose'] = True
             func_sendFAR(targetProcess  = 'BINANCEAPI', 
                          functionID     = 'registerStreamSubscription', 
-                         functionParams = {'subscriptionID': None, 
-                                           'currencySymbol': currencySymbol}, 
+                         functionParams = streamParameters,
                          farrHandler    = None)
             func_sendFAR(targetProcess  = 'DATAMANAGER', 
                          functionID     = 'registerCurrecnyInfoSubscription', 
@@ -602,7 +609,7 @@ class Analyzer:
 
 
     #<BINANCEAPI>
-    def __far_onKlineStreamReceival(self, requester, symbol, kline):
+    def __far_onKlineStreamReceival(self, requester, symbol, kline, apiSent_ns = None):
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
@@ -615,11 +622,16 @@ class Analyzer:
         if symbol not in mds:
             return
 
+        received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
-            cas[caCode].onDataStreamReceival(target = 'kline', stream = kline)
+            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+                cas[caCode].onDataStreamReceival(target = 'kline', stream = kline,
+                                                apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
+            else:
+                cas[caCode].onDataStreamReceival(target = 'kline', stream = kline)
 
-    def __far_onDepthStreamReceival(self, requester, symbol, depth):
+    def __far_onDepthStreamReceival(self, requester, symbol, depth, apiSent_ns = None):
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
@@ -632,11 +644,16 @@ class Analyzer:
         if symbol not in mds:
             return
         
+        received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
-            cas[caCode].onDataStreamReceival(target = 'depth', stream = depth)
+            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+                cas[caCode].onDataStreamReceival(target = 'depth', stream = depth,
+                                                apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
+            else:
+                cas[caCode].onDataStreamReceival(target = 'depth', stream = depth)
 
-    def __far_onAggTradeStreamReceival(self, requester, symbol, aggTrade):
+    def __far_onAggTradeStreamReceival(self, requester, symbol, aggTrade, apiSent_ns = None, paperEarlyClose = False):
         #[1]: Source Check
         if requester != 'BINANCEAPI':
             return
@@ -649,11 +666,22 @@ class Analyzer:
         if symbol not in mds:
             return
 
+        received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
-            cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade)
+            if paperEarlyClose:
+                if caCode.startswith('PAPER_'):
+                    cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
+                                                    apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns,
+                                                    paperEarlyClose = True)
+                continue
+            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+                cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
+                                                apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
+            else:
+                cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade)
 
-    def __far_onMetricStreamReceival(self, requester, symbol, metric):
+    def __far_onMetricStreamReceival(self, requester, symbol, metric, apiSent_ns = None):
             #[1]: Source Check
             if requester != 'BINANCEAPI':
                 return
@@ -666,9 +694,14 @@ class Analyzer:
             if symbol not in mds:
                 return
     
+            received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
             #[4]: Data Rerouting
             for caCode in mds[symbol]:
-                cas[caCode].onDataStreamReceival(target = 'metric', stream = metric)
+                if apiSent_ns is not None and caCode.startswith('PAPER_'):
+                    cas[caCode].onDataStreamReceival(target = 'metric', stream = metric,
+                                                    apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
+                else:
+                    cas[caCode].onDataStreamReceival(target = 'metric', stream = metric)
 
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):

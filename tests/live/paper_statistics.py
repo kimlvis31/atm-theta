@@ -62,6 +62,29 @@ def distribution(values):
             'p50': percentile(0.5), 'p95': percentile(0.95), 'max': values[-1]}
 
 
+def _latency_observations(item):
+    """Only measured durations belonging to this exact accepted output."""
+    timing = item.get('paperTiming')
+    if not isinstance(timing, dict) or timing.get('openTime') != item.get('latestOutputTimestamp'):
+        return {}
+    result = {}
+    for field in ('generation_ms', 'dispatchToTradeManager_ms'):
+        value = timing.get(field)
+        if _number(value) and value >= 0:
+            result['analysis_' + field] = value
+    rows = timing.get('dataTypes', {})
+    for label in ('K', 'D', 'A', 'M'):
+        row = rows.get(label, {}) if isinstance(rows, dict) else {}
+        if not isinstance(row, dict):
+            continue
+        for field in ('apiToAnalyzer_ms', 'analyzerStreamHandling_ms',
+                      'arrivalToGenerationStart_ms', 'arrivalToTradeManager_ms'):
+            value = row.get(field)
+            if _number(value) and value >= 0:
+                result['analysis_' + label + '_' + field] = value
+    return result
+
+
 def _gaps(epochs, expected = None):
     epochs = sorted(set(epoch for epoch in epochs if _number(epoch)))
     gaps = [right - left for left, right in zip(epochs, epochs[1:])]
@@ -429,7 +452,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
         bucket = group(load_at(temperature['epoch']))
         bucket['epochs'].append(temperature['epoch'])
         bucket['temperatures'].append(temperature)
-    seen_nna, seen_analyzer = set(), set()
+    seen_nna, seen_analyzer, seen_latency = set(), set(), set()
     invalid_receipts = Counter()
     for monitor in monitors:
         bucket = group(monitor['load'] or load_at(monitor['epoch']))
@@ -443,6 +466,11 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
             if not isinstance(item, dict):
                 continue
             symbol, timestamp = item.get('symbol'), item.get('latestOutputTimestamp')
+            latency_key = (item.get('code'), item.get('analyzer'), item.get('paperReceived_ns'), timestamp)
+            if latency_key not in seen_latency:
+                seen_latency.add(latency_key)
+                for field, value in _latency_observations(item).items():
+                    bucket['series'][field].append(value)
             value, received = item.get('barCloseToReceive_ms'), item.get('paperReceived_ns')
             if isinstance(symbol, str) and _number(timestamp):
                 key = (symbol, timestamp)
@@ -513,6 +541,7 @@ def summarize(directory = DIRECTORY, launch = None, start = None, end = None, ma
                             'Temperatures are Celsius sensor observations from the separate temperature log; unsupported values stay null and contribute no valid samples.',
                             'Analysis/NNA-ready counts describe each monitor sample, not new inference completions; absent or entirely unknown fields are not zero results.',
                             'Analyzer averages are sampler observations of averageAnalysisGenerationTime_ns, not individual inference timings.',
+                            'Detailed paper latency samples one closed minute per five minutes, staggered by symbol; basic receipt remains every accepted minute. K/D/A/M missing stamps stay unknown. Generation includes raw replay, indicators, NNA, retention and linearization, not isolated inference. API stamps measure API dispatch to Analyzer handler, not exchange arrival. Monitor polling can miss outputs.',
                             'Receipt latency is deduplicated by symbol/openTime and measures bar close to TM acceptance, not model inference.',
                             'Reads seek to recent file tails when byte limits apply; first/last retained epochs and skipped bytes disclose range censoring.',
                             'Append tails, bounded reads, missing samples and requested time windows can censor observations.']}

@@ -378,7 +378,8 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
          analysis=[{key: item.get(key) for key in ('code', 'symbol', 'configurationCode', 'status', 'analyzer',
                      'lastReceived', 'nnaReady', 'generalIndicatorCount', 'generalIndicatorsReady',
                      'strategyInputsReady',
-                     'paperReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms',
+                     'paperReceived_ns', 'chronologicalStatus', 'barCloseToReceive_ms', 'paperTiming',
+                     'paperTimingSampleIntervalMinutes',
                      'latestOutputTimestamp', 'averageAnalysisGenerationTime_ns')}
                    for item in diagnostic.get('analysis', [])])
 

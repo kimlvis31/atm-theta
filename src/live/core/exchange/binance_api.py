@@ -127,6 +127,7 @@ _BINANCE_TWM_EXPIRATIONCHECKINTERVAL_NS       = 100e6
 _BINANCE_TWM_NSYMBOLSPERCONN                  = 50     #Recommended maximum number of streams per connection according to Binance WebSocket API is 200, in this program, it only utilizes 75% of that maximum recommended number (50 streams per conn, 3 streams per symbol -> 150 symbols per conn)
 _BINANCE_TWM_STREAMRENEWALPERIOD_S            = 60*240 #Every 240 Minutes (4 Hours)
 _BINANCE_TWM_CLOSEDKLINESMAXWAITTIME_S        = 15
+_BINANCE_TWM_AGGTRADECLOSEGRACE_S             = 2
 
 _BINANCE_TWM_STREAMDATATYPE_KLINE       = 'continuous_kline'
 _BINANCE_TWM_STREAMDATATYPE_DEPTHUPDATE = 'depthUpdate'
@@ -3310,6 +3311,36 @@ class BinanceAPIManager:
             #[3-4]: Task Status Update
             fetchTask['status'] = 'complete'
 
+    def __releaseCachedMetricOI(self, symbol, rows):
+        # A Failed LS Request Must Not Hide OI Already Received For The Same Bucket.
+        state = self.__binance_TWM_StreamingData.get(symbol, {}).get('metrics')
+        if state is None:
+            return
+        retained = dict(state.get('pendingIntervals', {}))
+        active = state['lastInterval']
+        if active is not None:
+            retained[active[0]] = tuple(active)
+        values = {}
+        for row in rows:
+            timestamp = row.get('timestamp')
+            if type(timestamp) is not int or timestamp < 0 or timestamp % (KLINTERVAL_METRICS_S*1000):
+                continue
+            fields = values.setdefault(timestamp//1000, [None, None])
+            for index, field in enumerate(('sumOpenInterest', 'sumOpenInterestValue')):
+                if fields[index] is None:
+                    fields[index] = self.__metricValue(row.get(field))
+        for timestamp, previous in retained.items():
+            bucket = timestamp//KLINTERVAL_METRICS_S*KLINTERVAL_METRICS_S
+            fields = values.get(bucket)
+            if fields is None or all(value is None for value in fields):
+                continue
+            _, _, updated = self.__processInternalStreamMessages_Metric(
+                streamData = {'e': 'metric', 'E': timestamp, 'a': previous[1], 's': symbol,
+                              'o': fields[0], 'v': fields[1], 'r': None, 'x': previous[5]},
+                ignoreFetchWaitCheck = True)
+            if updated:
+                self.__binance_TWM_StreamingData[symbol]['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['metric']
+
     def __handleFetchTask_REST_metric(self, symbol, cause, fetchTask, isLastCompletion, requestID):
         #[1]: Instances
         func_gnitt = auxiliaries.getNextIntervalTickTimestamp
@@ -3381,6 +3412,8 @@ class BinanceAPIManager:
                 if statusCode is None and errorResponse is not None:
                     statusCode = getattr(errorResponse, 'status_code', None)
                 self.__applyMetricRetryAfter(responseHeaders, statusCode)
+                if cause in ('poll', 'stream') and fetchTask.get('metricOI'):
+                    self.__releaseCachedMetricOI(symbol, fetchTask['metricOI'])
                 if recordEvidence:
                     oiRows = fetchTask.get('metricOI') or []
                     oiBucketReceived = any(type(row.get('timestamp')) is int and row['timestamp']//1000 == ftr_eff[0]
@@ -3548,6 +3581,7 @@ class BinanceAPIManager:
 
             #[4-3]: Poll Cause
             elif cause == 'poll':
+                retryBuckets = set()
                 for metric in metrics_formatted:
                     #[4-3-1]: Data Formatting
                     sd = {'e': 'metric',                              # Event type
@@ -3559,10 +3593,29 @@ class BinanceAPIManager:
                           'r': metric[METRICINDEX_LONGSHORTRATIO],    # Long Short Ratio
                           'x': metric[METRICINDEX_CLOSED]}            # Is This Metric Closed?
                     #[4-3-2]: Process Attempt
-                    _symbol, _dType, _raiseUFlag = self.__processInternalStreamMessages_Metric(streamData = sd, ignoreFetchWaitCheck = True)
+                    bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = metric[0], mrktReg = None, nTicks = 0)
+                    _symbol, _dType, _raiseUFlag = self.__processInternalStreamMessages_Metric(
+                        streamData = sd, ignoreFetchWaitCheck = True, updatePollingRetry = bucket not in retryBuckets)
+                    retryBuckets.add(bucket)
                     #[4-3-3]: Update Flag Raise
                     if _raiseUFlag:
                         self.__binance_TWM_StreamingData[_symbol]['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['metric']
+
+                state = self.__binance_TWM_StreamingData[symbol]['metrics']
+                active = state['lastInterval']
+                retained = dict(state.get('pendingIntervals', {}))
+                if active is not None:
+                    retained[active[0]] = tuple(active)
+                for metric in metrics_formatted:
+                    bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = metric[0], mrktReg = None, nTicks = 0)
+                    for timestamp, previous in retained.items():
+                        if metric[0] < timestamp < bucket+KLINTERVAL_METRICS_S:
+                            _, _, updated = self.__processInternalStreamMessages_Metric(
+                                streamData = {'e': 'metric', 'E': timestamp, 'a': previous[1], 's': symbol,
+                                              'o': metric[2], 'v': metric[3], 'r': metric[4], 'x': previous[5]},
+                                ignoreFetchWaitCheck = True)
+                            if updated:
+                                self.__binance_TWM_StreamingData[symbol]['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['metric']
 
             #[4-4]: DM Cause
             elif cause == 'dm':
@@ -4589,16 +4642,60 @@ class BinanceAPIManager:
         func_gnitt  = auxiliaries.getNextIntervalTickTimestamp
         interval_1min_current = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, mrktReg = None, nTicks = 0)
 
-        #[2]: New Interval Handling
+        #[2]: Minute Closures Are Local Work; Pending REST Requests Must Not Stall Them.
         for symbol, sd_symbol in self.__binance_TWM_StreamingData.items():
-            #[2-1]: Instances
-            sd_metrics = sd_symbol['metrics']
-            li         = sd_metrics['lastInterval']
+            # A Matching Exchange-Closed Kline Confirms The Minute Boundary And Volumes.
+            # Only Explicit Paper Subscribers Receive This Snapshot; Storage Keeps Its
+            # Existing ID-Continuous Finalization Path And The Mutable Original.
+            trades = sd_symbol['aggTrades']
+            trade_interval = trades['lastInterval']
+            kline = sd_symbol['klines'].get('lastExchangeClosed')
+            if (trade_interval is not None and not trade_interval[ATINDEX_CLOSED]
+                    and t_current >= trade_interval[ATINDEX_CLOSETIME]+1+_BINANCE_TWM_AGGTRADECLOSEGRACE_S
+                    and not trades['waitingFetch'] and not trades['buffer']
+                    and trades.get('paperClosedTimestamp') != trade_interval[ATINDEX_OPENTIME]
+                    and kline is not None and kline[KLINDEX_CLOSED]
+                    and kline[KLINDEX_OPENTIME] == trade_interval[ATINDEX_OPENTIME]
+                    and kline[KLINDEX_SOURCE] == FORMATTEDDATATYPE_STREAMED
+                    and time.monotonic()-sd_symbol['klines'].get('lastExchangeClosedReceived', float('inf')) >= _BINANCE_TWM_AGGTRADECLOSEGRACE_S
+                    and any(sub.get('earlyAggTradeClose', False) for sub in sd_symbol['subscriptions'])):
+                totals = sd_symbol['klines'].get('lastExchangeClosedTotals')
+                if totals is None:
+                    qp, vp = sd_symbol['quantityPrecision'], sd_symbol['quotePrecision']
+                    totals = (round(kline[KLINDEX_VOLBASETAKERBUY], qp),
+                              round(kline[KLINDEX_VOLBASE]-kline[KLINDEX_VOLBASETAKERBUY], qp),
+                              round(kline[KLINDEX_VOLQUOTETAKERBUY], vp),
+                              round(kline[KLINDEX_VOLQUOTE]-kline[KLINDEX_VOLQUOTETAKERBUY], vp))
+                # AggTrade Accumulators Are Already Rounded At Every Real Trade.
+                if (trade_interval[ATINDEX_QUANTITYBUY], trade_interval[ATINDEX_QUANTITYSELL],
+                        trade_interval[ATINDEX_NOTIONALBUY], trade_interval[ATINDEX_NOTIONALSELL]) == totals:
+                    snapshot = list(trade_interval)
+                    snapshot[ATINDEX_CLOSED] = True
+                    trades['paperClose'] = tuple(snapshot)
+                    trades['paperClosedTimestamp'] = snapshot[ATINDEX_OPENTIME]
+                    trades['paperCloseSnapshot'] = tuple(snapshot)
+                    sd_symbol['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['aggTrade']
 
-            #[2-2]: Fetch Request Check
+            sd_metrics = sd_symbol['metrics']
+            li = sd_metrics['lastInterval']
+            if li is not None and li[METRICINDEX_CLOSETIME] < t_current_s:
+                li = tuple(li)
+                bucket_end = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = li[0], mrktReg = None, nTicks = 1)-1
+                for offset in (0, 1):
+                    opened = func_gnitt(intervalID = KLINTERVAL, timestamp = li[0], mrktReg = None, nTicks = offset)
+                    closed = func_gnitt(intervalID = KLINTERVAL, timestamp = opened, mrktReg = None, nTicks = 1)-1
+                    values = li[2:5] if opened <= bucket_end else (None, None, None)
+                    _, _, updated = self.__processInternalStreamMessages_Metric(
+                        streamData = {'e': 'metric', 'E': opened, 'a': closed, 's': symbol,
+                                      'o': values[0], 'v': values[1], 'r': values[2], 'x': offset == 0},
+                        ignoreFetchWaitCheck = True)
+                    if updated:
+                        sd_symbol['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['metric']
+                    if opened == bucket_end+1:
+                        sd_metrics['pollingStandBy'] = (opened, closed)
+
             if sd_metrics['waitingFetch']:
                 continue
-
             retry = sd_metrics.get('pollingRetry')
             if retry is not None and retry[1] <= 3 and retry[2] <= t_current:
                 bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = interval_1min_current, mrktReg = None, nTicks = 0)
@@ -4611,56 +4708,21 @@ class BinanceAPIManager:
                                                     f"poll_attempt={retry[1]+1} scheduled_at={round(retry[2], 3)} overdue={round(t_current-retry[2], 3)}")
                     continue
                 sd_metrics['pollingRetry'] = None
-
-            #[2-3]: Initial Polling
+            li = sd_metrics['lastInterval']
             if li is None:
-                fr_beg = interval_1min_current
-                fr_end = func_gnitt(intervalID = KLINTERVAL, timestamp = fr_beg, mrktReg = None, nTicks = 1)-1
-                self.__addFetchRequest(symbol        = symbol, 
-                                       target        = 'metric', 
-                                       cause         = 'poll', 
-                                       requestParams = {'requestID':            None,
-                                                        'fetchTargetRangeType': 'timestamp',
-                                                        'fetchTargetRanges':    [(fr_beg, fr_end),]})
+                self.__addFetchRequest(symbol = symbol, target = 'metric', cause = 'poll',
+                                       requestParams = {'requestID': None, 'fetchTargetRangeType': 'timestamp',
+                                                        'fetchTargetRanges': [(interval_1min_current, interval_1min_current+59)]})
                 sd_metrics['waitingFetch'] = True
                 continue
-
-            #[2-4]: New Interval Handling
-            li  = tuple(li)
-            psb = sd_metrics['pollingStandBy']
-            #---[2-4-1]: Standing By For 5m Interval Polling
-            if psb and psb[0]+3 < t_current_s:
-                self.__addFetchRequest(symbol        = symbol, 
-                                       target        = 'metric', 
-                                       cause         = 'poll', 
-                                       requestParams = {'requestID':            None,
-                                                        'fetchTargetRangeType': 'timestamp',
-                                                        'fetchTargetRanges':    [psb,]})
-                sd_metrics['waitingFetch']   = True
+            standby = sd_metrics['pollingStandBy']
+            if standby and standby[0]+3 < t_current_s:
+                self.__addFetchRequest(symbol = symbol, target = 'metric', cause = 'poll',
+                                       requestParams = {'requestID': None, 'fetchTargetRangeType': 'timestamp',
+                                                        'fetchTargetRanges': [standby]})
+                sd_metrics['waitingFetch'] = True
                 sd_metrics['pollingStandBy'] = None
-            #---[2-4-2]: Normal Case
-            else:
-                #[2-4-2-1]: New 1 Min Interval Handling (Internally Generated Announcement)
-                if li[METRICINDEX_CLOSETIME] < t_current_s:
-                    li_closeTS_5min = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = li[METRICINDEX_OPENTIME], mrktReg = None, nTicks = 1)-1
-                    for mIdx in (0, 1):
-                        metric_t_open  = func_gnitt(intervalID = KLINTERVAL, timestamp = li[METRICINDEX_OPENTIME], mrktReg = None, nTicks = mIdx)
-                        metric_t_close = func_gnitt(intervalID = KLINTERVAL, timestamp = metric_t_open,            mrktReg = None, nTicks = 1)-1
-                        sd = {'e': 'metric',                          # Event type
-                              'E': metric_t_open,                     # Open Time
-                              'a': metric_t_close,                    # Close Time
-                              's': symbol,                            # Symbol
-                              'o': li[METRICINDEX_OPENINTEREST] if metric_t_open <= li_closeTS_5min else None,
-                              'v': li[METRICINDEX_OPENINTERESTVALUE] if metric_t_open <= li_closeTS_5min else None,
-                              'r': li[METRICINDEX_LONGSHORTRATIO] if metric_t_open <= li_closeTS_5min else None,
-                              'x': (mIdx == 0)}                       # Is This Metric Closed?
-                        _symbol, _dType, _raiseUFlag = self.__processInternalStreamMessages_Metric(streamData = sd)
-                        if _raiseUFlag:
-                            sd_symbol['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['metric']
-                        if li_closeTS_5min+1 == metric_t_open:
-                            sd_metrics['pollingStandBy'] = (metric_t_open,
-                                                            metric_t_close)
-    
+
     def __processTWMStreamMessages(self):
         #[1]: Instances
         conns        = self.__binance_TWM_Connections
@@ -4689,6 +4751,9 @@ class BinanceAPIManager:
 
             #[2-2]: Instances
             uTypes = sd['updatedTypes']
+            timingPhase = sd.get('paperTimingPhase')
+            if timingPhase is None:
+                timingPhase = sd['paperTimingPhase'] = sum(symbol.encode('utf-8')) % 5
             for dataType, meta in _BINANCE_TWM_ANNOUNCE_META.items():
                 if not (uTypes & _BINANCE_TWM_STREAMDATATYPE_FLAGS[meta['flag']]):
                     continue
@@ -4703,8 +4768,25 @@ class BinanceAPIManager:
                         if sub['closedOnly'] and not item[meta['closedIdx']]: continue
                         ipca_sendFAR(targetProcess  = sub['subscriber'], 
                                      functionID     = fID, 
-                                     functionParams = far_fParams, 
+                                     functionParams = (dict(far_fParams, apiSent_ns = time.perf_counter_ns())
+                                                       if sub.get('paperTiming', False) and item[meta['closedIdx']] and ts % 300 == timingPhase*60 else far_fParams),
                                      farrHandler    = None)
+                if dataType == 'aggTrade':
+                    early = sd['aggTrades'].pop('paperClose', None)
+                    active = sd['aggTrades']['lastInterval']
+                    if early is not None and active is not None and active[0] == early[0] and not active[ATINDEX_CLOSED]:
+                        for sub in sd['subscriptions']:
+                            if not sub.get('earlyAggTradeClose', False) or sub.get('lastEarlyAggTradeCloseTS') == early[0]:
+                                continue
+                            fID = sub[meta['fID']]
+                            if fID is None:
+                                continue
+                            params = {'symbol': symbol, 'aggTrade': early, 'paperEarlyClose': True}
+                            if sub.get('paperTiming', False) and early[0] % 300 == timingPhase*60:
+                                params['apiSent_ns'] = time.perf_counter_ns()
+                            ipca_sendFAR(targetProcess = sub['subscriber'], functionID = fID,
+                                         functionParams = params, farrHandler = None)
+                            sub['lastEarlyAggTradeCloseTS'] = early[0]
                 sd_container.clear()
                 
 
@@ -4872,6 +4954,12 @@ class BinanceAPIManager:
                        kl_volQuoteTB,
                        kl_closed,
                        FORMATTEDDATATYPE_STREAMED)
+            if kl_closed:
+                sd_klines['lastExchangeClosed'] = kl_base
+                sd_klines['lastExchangeClosedReceived'] = time.monotonic()
+                qp, vp = sd_symbol['quantityPrecision'], sd_symbol['quotePrecision']
+                sd_klines['lastExchangeClosedTotals'] = (round(kl_volBaseTB, qp), round(kl_volBase-kl_volBaseTB, qp),
+                                                         round(kl_volQuoteTB, vp), round(kl_volQuote-kl_volQuoteTB, vp))
             
             #[1-5]: Data Formatting & Data Update
             #---[1-5-1]: If Waiting Fetch, Add Base Data To Buffer
@@ -5300,9 +5388,10 @@ class BinanceAPIManager:
         #[1]: Process Attempt
         try:
             symbol = streamData.get('s')
-            state = self.__binance_TWM_StreamingData.get(symbol, {}).get('aggTrades')
+            sd_symbol = self.__binance_TWM_StreamingData.get(symbol)
+            state = sd_symbol['aggTrades'] if sd_symbol is not None else None
             if (not self.__isValidTradeIDRange(streamData.get('a'), streamData.get('f'), streamData.get('l'))
-                    or any(key not in streamData for key in ('p', 'q', 'm', 'T'))):
+                    or 'p' not in streamData or 'q' not in streamData or 'm' not in streamData or 'T' not in streamData):
                 if state is not None and type(streamData.get('a')) is int and 0 <= streamData['a'] and not state['waitingFetch']:
                     firstID = state['lastStream']+1 if state['lastStream'] is not None else streamData['a']
                     if firstID <= streamData['a']:
@@ -5324,7 +5413,6 @@ class BinanceAPIManager:
             sData_tradeTime_int = int(sData_tradeTime)
 
             #[1-2]: Instances & Continuity Check
-            sd_symbol = self.__binance_TWM_StreamingData.get(sData_symbol, None)
             if sd_symbol is None: return (None, None, False)
             sd_aggTrades         = sd_symbol['aggTrades']
             sd_quantityPrecision = sd_symbol['quantityPrecision']
@@ -5464,6 +5552,14 @@ class BinanceAPIManager:
                         lastInterval[ATINDEX_NOTIONALBUY] = round(lastInterval[ATINDEX_NOTIONALBUY]+db_quantity*db_tradePrice, sd_quotePrecision)
 
                     #[1-5-2-2-6]: Interval Tuplization & Announcement Buffer Update
+                    if 'paperClosedTimestamp' in sd_aggTrades and sd_aggTrades['paperClosedTimestamp'] == db_intervalTS:
+                        previous = sd_aggTrades.get('paperCloseSnapshot')
+                        if previous is not None and tuple(lastInterval[2:8]) != previous[2:8]:
+                            self.__logger(message = (f"Late AggTrade After Reconciled Paper Minute Close. Storage Retains The Corrected Original. "
+                                                     f"symbol={sData_symbol} timestamp={db_intervalTS} aggTID={db_aggTID} "
+                                                     f"previous_counts={previous[4:6]} current_counts={tuple(lastInterval[4:6])}"),
+                                          logType = 'Warning', color = 'light_magenta')
+                            sd_aggTrades['paperCloseSnapshot'] = tuple(lastInterval)
                     sd_aggTrades_aggTrades[db_intervalTS] = tuple(lastInterval)
                     
                 #[1-5-2-3]: Clear Buffer
@@ -5496,16 +5592,16 @@ class BinanceAPIManager:
                   'r': 1.16352201       # Long Short Ratio
                   'x': True}            # Is This Metric Closed?
     """ #Expand to check an aggTrade stream data example
-    def __processInternalStreamMessages_Metric(self, streamData, ignoreFetchWaitCheck = False):
+    def __processInternalStreamMessages_Metric(self, streamData, ignoreFetchWaitCheck = False, updatePollingRetry = False):
         #[1]: Process Attempt
         try:
             #[1-1]: Data Read
             sData_symbol   = streamData['s']
             sData_openTS   = streamData['E']
             sData_closeTS  = streamData['a']
-            sData_oi       = self.__metricValue(streamData['o'])
-            sData_oiValue  = self.__metricValue(streamData['v'])
-            sData_lsRatio  = self.__metricValue(streamData['r'])
+            sData_oi       = self.__metricValue(streamData.get('o'))
+            sData_oiValue  = self.__metricValue(streamData.get('v'))
+            sData_lsRatio  = self.__metricValue(streamData.get('r'))
             sData_closed   = streamData['x']
 
             #[1-2]: Instances & Continuity Check
@@ -5514,7 +5610,7 @@ class BinanceAPIManager:
             sd_metrics = sd_symbol['metrics']
             sd_ls      = sd_metrics['lastStream']
             active = sd_metrics['lastInterval']
-            if active is not None and sData_openTS < active[METRICINDEX_OPENTIME]:
+            if not ignoreFetchWaitCheck and active is not None and sData_openTS < active[METRICINDEX_OPENTIME]:
                 self.__logger(message = (f"A Past Interval Timestamp Detected During Internal Metric Stream Handling. This Means A System Logic Failure. Developer Attention Advised.\n"
                                          f" * Stream Data:                 {streamData}\n"
                                          f" * Current  Interval Timestamp: {sData_openTS}\n"
@@ -5529,7 +5625,7 @@ class BinanceAPIManager:
                 m_openTS_prev, m_closed_prev = sd_ls
                 
                 #[1-2-1]: OpenTS_new < OpenTS_prev -> Ignore
-                if sData_openTS < m_openTS_prev:
+                if sData_openTS < m_openTS_prev and not ignoreFetchWaitCheck:
                     return (sData_symbol, 'metric', False)
                 
                 #[1-2-2]: OpenTS_prev == OpenTS_new -> Check Closed
@@ -5607,26 +5703,6 @@ class BinanceAPIManager:
 
                     #[1-5-2-2-3]: On New Interval
                     if ic_newInterval:
-                        if (ignoreFetchWaitCheck and sd_metrics['waitingFetch'] and lastInterval is not None
-                                and not lastInterval[METRICINDEX_CLOSED]
-                                and ('metric', 'stream') in self.__binance_fetchRequests.get(sData_symbol, {})):
-                            pending = sd_metrics.setdefault('pendingIntervals', {})
-                            bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = m_openTS, mrktReg = None, nTicks = 0)
-                            expired = [ts for ts in pending if ts < bucket]
-                            for ts in expired:
-                                sd_metrics_metrics.setdefault(ts, pending.pop(ts))
-                            if expired:
-                                self.__logger(message = (f"Pending Metric Backfill Did Not Arrive Before The Next Metric Bucket. Available Fields Are Released Without Completing The Interval.\n"
-                                                         f" * Symbol: {sData_symbol}\n"
-                                                         f" * Timestamps: {expired}"),
-                                              logType = 'Warning',
-                                              color = 'light_magenta')
-                            if bucket <= lastInterval[METRICINDEX_OPENTIME]:
-                                pending[lastInterval[METRICINDEX_OPENTIME]] = tuple(lastInterval)
-                            else:
-                                sd_metrics_metrics.setdefault(lastInterval[METRICINDEX_OPENTIME], tuple(lastInterval))
-                            if not pending:
-                                sd_metrics.pop('pendingIntervals', None)
                         #[1-5-2-2-3-1]: Gap Filling (Dummy Metrics For Any Skipped Intervals)
                         if lastInterval is not None:
                             li_openTS = lastInterval[METRICINDEX_OPENTIME]
@@ -5676,11 +5752,18 @@ class BinanceAPIManager:
 
                     #[1-5-2-2-5]: Interval Tuplization & Announcement Buffer Update
                     sd_metrics_metrics[m_openTS] = tuple(interval)
+                    if sd_metrics['waitingFetch'] and m_closed and m_source == FORMATTEDDATATYPE_INCOMPLETE:
+                        pending = sd_metrics.setdefault('pendingIntervals', {})
+                        bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = m_openTS, mrktReg = None, nTicks = 0)
+                        for timestamp in tuple(pending):
+                            if timestamp < bucket:
+                                del pending[timestamp]
+                        pending[m_openTS] = tuple(interval)
 
                 #[1-5-2-3]: Clear Buffer
                 sd_metrics['buffer'].clear()
 
-                if ignoreFetchWaitCheck:
+                if updatePollingRetry:
                     bucket = func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = sData_openTS, mrktReg = None, nTicks = 0)
                     if lastInterval[2] is not None and lastInterval[3] is not None and lastInterval[4] is not None:
                         sd_metrics['pollingRetry'] = None
@@ -5690,7 +5773,8 @@ class BinanceAPIManager:
                         sd_metrics['pollingRetry'] = (bucket, attempts, time.time()+min(5*2**min(attempts-1, 3), 40))
 
             #[1-6]: Save The Last Stream
-            sd_metrics['lastStream'] = (sData_openTS, sData_closed or (sd_ls is not None and sd_ls[0] == sData_openTS and sd_ls[1]))
+            if sd_ls is None or sd_ls[0] <= sData_openTS:
+                sd_metrics['lastStream'] = (sData_openTS, sData_closed or (sd_ls is not None and sd_ls[0] == sData_openTS and sd_ls[1]))
 
             #[1-7]: Identifier Return
             if not ignoreFetchWaitCheck and sd_metrics['waitingFetch']: return (sData_symbol, 'metric', False)
@@ -6388,15 +6472,19 @@ class BinanceAPIManager:
 
 
     #<#COMMON#>
-    def __far_registerStreamSubscription(self, requester, subscriptionID, currencySymbol):
+    def __far_registerStreamSubscription(self, requester, subscriptionID, currencySymbol, paperTiming = False, earlyAggTradeClose = False):
         #[1]: Data Formatting
         if currencySymbol not in self.__binance_TWM_StreamingData:
             self.__initializeStreamingDataForSymbol(symbol = currencySymbol)
         sd = self.__binance_TWM_StreamingData[currencySymbol]
 
-        if any(subscription['subscriber'] == requester and subscription['subscriptionID'] == subscriptionID
-               for subscription in sd['subscriptions']):
-            return
+        for existing in sd['subscriptions']:
+            if existing['subscriber'] == requester and existing['subscriptionID'] == subscriptionID:
+                if paperTiming:
+                    existing['paperTiming'] = True
+                if earlyAggTradeClose:
+                    existing['earlyAggTradeClose'] = True
+                return
 
         #[2}: Subscription
         if subscriptionID is None:
@@ -6415,7 +6503,9 @@ class BinanceAPIManager:
                         'fID_depth':      fID_depth,
                         'fID_aggTrade':   fID_aggTrade,
                         'fID_metric':     fID_metric,
-                        'closedOnly':     False}
+                        'closedOnly':     False,
+                        'paperTiming':    bool(paperTiming),
+                        'earlyAggTradeClose': bool(earlyAggTradeClose)}
         
         #[3]: Fetch Priority
         subscribers = set(_subscription['subscriber'] for _subscription in sd['subscriptions']) | {requester,}
@@ -6442,6 +6532,8 @@ class BinanceAPIManager:
                 continue
             far_fParams = {'symbol':         currencySymbol, 
                            meta['paramKey']: tuple(li)}
+            if paperTiming and li[meta['closedIdx']] and li[0] % 300 == (sum(currencySymbol.encode('utf-8')) % 5)*60:
+                far_fParams['apiSent_ns'] = time.perf_counter_ns()
             ipca_sendFAR(targetProcess  = requester, 
                          functionID     = subscription[meta['fID']], 
                          functionParams = far_fParams, 

@@ -147,6 +147,9 @@ class CurrencyAnalysis:
         self.__currencyAnalysisConfiguration     = deepcopy(currencyAnalysisConfiguration)
         self.__disposed                          = False
         self.__pending                           = pending
+        self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') else None
+        self.__paperTimingPhase                  = sum(currencySymbol.encode('utf-8')) % 5
+        self.__paperEarlyAggTradeCloseTS          = None
         self.__status                            = STATUS_WAITINGSTREAM
         self.__needQueueAppend                   = False
 
@@ -320,6 +323,9 @@ class CurrencyAnalysis:
         targets.clear()
 
     def __releaseWork(self):
+        if self.__paperTimings is not None:
+            self.__paperTimings.clear()
+        self.__paperEarlyAggTradeCloseTS = None
         self.__cancelFetchRequests()
         self.__analysisQueue.clear()
         self.__needQueueAppend = False
@@ -532,7 +538,7 @@ class CurrencyAnalysis:
         self.__currencyAnalysisConfiguration = deepcopy(currencyAnalysisConfiguration)
         self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
-    def onDataStreamReceival(self, target, stream):
+    def onDataStreamReceival(self, target, stream, apiSent_ns = None, analyzerReceived_ns = None, paperEarlyClose = False):
         #[1]: Error Raised Check
         if self.__disposed or self.__status == STATUS_ERROR:
             return
@@ -542,6 +548,14 @@ class CurrencyAnalysis:
         sControl_dt = sControl[target]
         stream_openTime = stream[COMMONDATAINDEXES['openTime'][target]]
         stream_closed   = stream[COMMONDATAINDEXES['closed'][target]]
+        paperTimings = self.__paperTimings
+        if paperEarlyClose and (paperTimings is None or target != 'aggTrade' or not stream_closed):
+            return
+        if paperTimings is not None and target == 'aggTrade' and stream_openTime == self.__paperEarlyAggTradeCloseTS:
+            return
+        arrival_ns = ((analyzerReceived_ns if type(analyzerReceived_ns) is int else time.perf_counter_ns())
+                      if paperTimings is not None and stream_closed
+                      and stream_openTime % 300 == self.__paperTimingPhase * 60 else None)
         func_gnitt = auxiliaries.getNextIntervalTickTimestamp
 
         #[3]: Waiting Stream
@@ -597,6 +611,8 @@ class CurrencyAnalysis:
                         
         #[5]: Data Record
         if discontinuity != _STREAMCONTINUITY_REVERSE:
+            if paperEarlyClose:
+                self.__paperEarlyAggTradeCloseTS = stream_openTime
             #[5-1]: Last Stream Record
             sControl_dt['lastStream'] = (stream_openTime, stream_closed)
             #[5-2]: Raw Data Record
@@ -605,9 +621,16 @@ class CurrencyAnalysis:
             if stream_openTime not in dRaw_target:
                 dTSs_raw_target.append(stream_openTime)
             dRaw_target[stream_openTime] = _snapshotMarketRow(stream)
+            if arrival_ns is not None:
+                sample = paperTimings.setdefault(stream_openTime, {})
+                sample[target] = [arrival_ns, None, apiSent_ns]
+                while len(paperTimings) > 64:
+                    del paperTimings[next(iter(paperTimings))]
             #[5-3]: Aggregation Queue
             if self.__status == STATUS_ANALYZING and discontinuity == _STREAMCONTINUITY_NORMAL:
                 self.__aggregateData(target = target)
+            if arrival_ns is not None:
+                sample[target][1] = time.perf_counter_ns()
 
     def __checkDataAvailable(self):
         #[1]: Currency Data
@@ -828,6 +851,7 @@ class CurrencyAnalysis:
         inputCaches = getattr(self, '_CurrencyAnalysis__neuralNetworkInputCaches', {})
         self.__neuralNetworkInputCaches = inputCaches
         caCode     = self.__currencyAnalysisCode
+        paperTimings = getattr(self, '_CurrencyAnalysis__paperTimings', None)
         subs       = self.__subscribers
         mc         = self.__memCtrl
         engine = getattr(self, '_CurrencyAnalysis__combinedEngine', None)
@@ -845,6 +869,8 @@ class CurrencyAnalysis:
         while aQueue:
             #[2-1]: Queue
             aTargetTS = aQueue.popleft()
+            paperSample = paperTimings.get(aTargetTS) if paperTimings is not None else None
+            paperStart_ns = time.perf_counter_ns() if paperSample is not None else None
             if engine is not None:
                 self.__replayRaw(aTargetTS)
 
@@ -979,11 +1005,17 @@ class CurrencyAnalysis:
             if engine is not None:
                 aLinearized.update(self.__combinedLinearized)
             if aLinearized['CLOSED_0']:
+                parameters = {'currencyAnalysisCode': caCode,
+                              'generationID': self.__generationID,
+                              'linearizedAnalysis': aLinearized}
+                if paperSample is not None:
+                    samples = paperTimings.pop(aTargetTS, {})
+                    parameters['paperTiming'] = {'openTime': aTargetTS, 'generationStart_ns': paperStart_ns,
+                                                  'dispatch_ns': time.perf_counter_ns(), 'samples': samples,
+                                                  'sampleIntervalMinutes': 5}
                 func_sendFAR(targetProcess  = 'TRADEMANAGER', 
                              functionID     = 'onAnalysisGeneration', 
-                             functionParams = {'currencyAnalysisCode': caCode,
-                                                'generationID':         self.__generationID,
-                                               'linearizedAnalysis':   aLinearized}, 
+                             functionParams = parameters,
                              farrHandler    = None)
                     
             #[2-5] Count Update

@@ -115,7 +115,8 @@ class CurrencyAnalyses:
                 return
         self.__setStatus(currencyAnalysisCode, status)
 
-    def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None):
+    def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None, paperTiming = None):
+        received_ns = time.perf_counter_ns() if paperTiming is not None else None
         if not self.__allocator.isOwner(requester, currencyAnalysisCode, generationID):
             return
         if currencyAnalysisCode in self.__uncertainAnalyses:
@@ -167,6 +168,7 @@ class CurrencyAnalyses:
         las_ca['lastReceived'] = la_openTime
         if caCode.startswith('PAPER_'):
             las_ca['paperReceived_ns'] = time.time_ns()
+            las_ca['paperTiming'] = (paperTiming, received_ns)
         
         #[5]: Analysis Result Save
         las_ca_data       = las_ca['data']
@@ -182,6 +184,34 @@ class CurrencyAnalyses:
 
         #[7]: Announcement
         self.__deliverAnalysis(ca, linearizedAnalysis)
+
+    @staticmethod
+    def __paperTiming(timing, timestamp, received_ns):
+        if not isinstance(timing, dict) or timing.get('openTime') != timestamp:
+            return None
+        start, dispatch = timing.get('generationStart_ns'), timing.get('dispatch_ns')
+        if not all(type(value) is int for value in (start, dispatch, received_ns)) or not 0 <= start <= dispatch <= received_ns:
+            return None
+        samples = timing.get('samples')
+        if not isinstance(samples, dict):
+            return None
+        rows = {}
+        for target, label in (('kline', 'K'), ('depth', 'D'), ('aggTrade', 'A'), ('metric', 'M')):
+            row = samples.get(target)
+            values = {'apiToAnalyzer_ms': None, 'analyzerStreamHandling_ms': None,
+                      'arrivalToGenerationStart_ms': None, 'arrivalToTradeManager_ms': None}
+            if isinstance(row, (list, tuple)) and len(row) == 3:
+                arrival, handled, sent = row
+                if type(arrival) is int and type(handled) is int and 0 <= arrival <= handled <= start:
+                    values.update(analyzerStreamHandling_ms = (handled - arrival) / 1000000,
+                                  arrivalToGenerationStart_ms = (start - arrival) / 1000000,
+                                  arrivalToTradeManager_ms = (received_ns - arrival) / 1000000)
+                    if type(sent) is int and 0 <= sent <= arrival:
+                        values['apiToAnalyzer_ms'] = (arrival - sent) / 1000000
+            rows[label] = values
+        return {'openTime': timestamp, 'generation_ms': (dispatch - start) / 1000000,
+                'dispatchToTradeManager_ms': (received_ns - dispatch) / 1000000,
+                'dataTypes': rows, 'sampleIntervalMinutes': 5}
 
     def __far_onAnalysisMovesResponse(self, requester, moveID, phase, result, message = '', generations = None):
         self.__allocator.onMovesResponse(requester, moveID, phase, result, message, generations)
@@ -237,6 +267,8 @@ class CurrencyAnalyses:
         result['data'].clear()
         result['timestamps'].clear()
         result['lastReceived'] = None
+        result.pop('paperTiming', None)
+        result.pop('paperReceived_ns', None)
         self.__deliverAnalysis(ca, None)
         self.__setStatus(code, status)
 
@@ -675,6 +707,9 @@ class CurrencyAnalyses:
             latest = state.get('data', {}).get(timestamp, {})
             now_ns = time.time_ns()
             received_ns = state.get('paperReceived_ns') if timestamp is not None else None
+            timing = state.get('paperTiming')
+            timing = (self.__paperTiming(timing[0], timestamp, timing[1])
+                      if timestamp is not None and isinstance(timing, tuple) and len(timing) == 2 else None)
             chronological = ('empty' if timestamp is None else
                              'future' if timestamp > now_ns / 1000000000 else
                              'stale' if now_ns / 1000000000 - timestamp > 180 else 'current')
@@ -719,6 +754,8 @@ class CurrencyAnalyses:
                           'status': ca.status._value_, 'analyzer': analyzer,
                           'appliedAccounts': sorted(ca.appliedAccounts), 'lastReceived': timestamp,
                           'paperReceived_ns': received_ns, 'chronologicalStatus': chronological,
+                          'paperTiming': timing,
+                          'paperTimingSampleIntervalMinutes': 5,
                           'barCloseToReceive_ms': closeToReceive,
                           'latestOutputTimestamp': latest.get('OPENTIME'), 'nna': nna,
                           'nnaReady': bool(nna) and all(item['value'] is not None for item in nna),
