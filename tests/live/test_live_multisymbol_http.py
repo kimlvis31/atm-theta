@@ -710,6 +710,289 @@ class RecentMetricRecoveryCheckpoint(unittest.TestCase):
         for future in futures:
             future.cancel.assert_not_called()
 
+    def assert_poll_preserves_ordinary_aggtrade_download(self, finished, cause='poll', queued=False, chained=False):
+        from concurrent.futures import Future
+
+        self.api._BinanceAPIManager__recentRecoveryPending = 0
+        self.api._BinanceAPIManager__binance_TWM_StreamingData['ETHUSDT'] = {
+            'fetchPriority': 2, 'quantityPrecision': 3, 'quotePrecision': 2,
+            'metrics': {'waitingFetch': True}}
+        request = self.register('ETHUSDT', target='aggTrade')
+        file = 'data/futures/um/daily/aggTrades/ETHUSDT/ETHUSDT-aggTrades-2026-12-13.zip'
+        task = {'source': 'VISION', 'status': 'pending', 'future': None,
+                'fetchTarget': (file, [(START, START+59)]), 'dummyFill': False}
+        request.update(_status='handleTasks', _tasks=[task])
+        executor = Mock()
+        submitted = []
+
+        def submit(function, **kwargs):
+            self.assertEqual(function, self.api._BinanceAPIManager__downloadBinanceVisionFile)
+            self.assertEqual(kwargs, {'file': file})
+            future = Future()
+            submitted.append(future)
+            return future
+
+        executor.submit.side_effect = submit
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {
+            ('VISION', 'aggTrade'): self.api._BinanceAPIManager__handleFetchTask_VISION_aggTrade}
+        process = self.api._BinanceAPIManager__processFetchRequests
+        process()  # The production handler submits the ordinary DM download.
+        original = submitted[0]
+        if not queued:
+            self.assertTrue(original.set_running_or_notify_cancel())
+        if finished:
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, 'w') as zipped:
+                zipped.writestr('aggTrades.csv', f'1,2000,1,1,1,{START*1000},true\n')
+            original.set_result(archive.getvalue())
+
+        self.api._BinanceAPIManager__addFetchRequest('ETHUSDT', 'metric', cause, {
+            'requestID': 8, 'fetchTargetRangeType': 'timestamp', 'fetchTargetRanges': []})
+        poll = self.api._BinanceAPIManager__binance_fetchRequests['ETHUSDT'][('metric', cause)][0]
+        poll.update(_status='handleTasks', _tasks=[])  # A completed no-work live request preempts DM.
+        process()
+        retained = task['future'] is original and task['status'] == 'waitingResult'
+        reset = task['future'] is None and task['status'] == 'pending'
+        if chained:
+            self.api._BinanceAPIManager__addFetchRequest('ETHUSDT', 'metric', 'poll', {
+                'requestID': 9, 'fetchTargetRangeType': 'timestamp', 'fetchTargetRanges': []})
+            followup = self.api._BinanceAPIManager__binance_fetchRequests['ETHUSDT'][('metric', 'poll')][0]
+            followup.update(_status='handleTasks', _tasks=[])
+            process()
+            retained = retained and task['future'] is original and task['status'] == 'waitingResult'
+        process()  # Return through the actual scheduler and VISION handler.
+
+        self.assertEqual((self.api._BinanceAPIManager__dmPreemptionPreservedFutures,
+                          self.api._BinanceAPIManager__dmPreemptionSameDMResumes,
+                          self.api._BinanceAPIManager__dmPreemptionOtherDMFallbacks),
+                         (0, 0, 0) if queued else (1, 1, 0))
+        if queued:
+            self.assertTrue(original.cancelled())
+            self.assertTrue(reset, 'A successfully cancelled download must return to pending')
+            self.assertEqual(executor.submit.call_count, 2)
+            self.assertIs(task['future'], submitted[1])
+            self.assertEqual(task['status'], 'waitingResult')
+            return
+        self.assertEqual(executor.submit.call_count, 1,
+                         f'{cause} preemption resubmitted the same uncancellable ETHUSDT archive')
+        self.assertTrue(retained, f'{cause} preemption discarded the original download Future')
+        self.assertFalse(original.cancelled())
+        if finished:
+            self.assertEqual(task['status'], 'complete')
+            self.api.ipcA.sendFARR.assert_called_once()
+        else:
+            self.assertEqual(task['status'], 'waitingResult')
+            self.assertIs(task['future'], original)
+
+    def test_poll_preserves_running_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=False)
+
+    def test_poll_preserves_finished_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=True)
+
+    def test_stream_preserves_running_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=False, cause='stream')
+
+    def test_stream_preserves_finished_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=True, cause='stream')
+
+    def test_poll_cancels_queued_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=False, queued=True)
+
+    def test_stream_cancels_queued_ordinary_ethusdt_vision_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=False, cause='stream', queued=True)
+
+    def test_stream_then_poll_preserves_running_ordinary_ethusdt_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=False, cause='stream', chained=True)
+
+    def test_stream_then_poll_preserves_finished_ordinary_ethusdt_download(self):
+        self.assert_poll_preserves_ordinary_aggtrade_download(finished=True, cause='stream', chained=True)
+
+    def assert_live_preemption_preserves_ordinary_discovery(self, cause, state):
+        from concurrent.futures import Future
+
+        self.api._BinanceAPIManager__recentRecoveryPending = 0
+        self.api._BinanceAPIManager__binance_TWM_StreamingData['ETHUSDT'] = {
+            'fetchPriority': 2, 'metrics': {'waitingFetch': True}}
+        request = self.register('ETHUSDT', target='aggTrade')
+        file = 'data/futures/um/daily/aggTrades/ETHUSDT/ETHUSDT-aggTrades-2026-12-13.zip'
+        discoveries = []
+        downloads = []
+
+        def submit(function, **kwargs):
+            future = Future()
+            if function == self.api._BinanceAPIManager__getBinanceVisionFiles:
+                self.assertEqual(kwargs, {'symbol': 'ETHUSDT', 'dataType': 'aggTrade',
+                                          'range_beg': START, 'range_end': START+59, 'firstOnly': False})
+                discoveries.append(future)
+            else:
+                self.assertEqual(function, self.api._BinanceAPIManager__downloadBinanceVisionFile)
+                self.assertEqual(kwargs, {'file': file})
+                downloads.append(future)
+            return future
+
+        executor = Mock()
+        executor.submit.side_effect = submit
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {
+            ('VISION', 'aggTrade'): self.api._BinanceAPIManager__handleFetchTask_VISION_aggTrade}
+        process = self.api._BinanceAPIManager__processFetchRequests
+        process()
+        original = discoveries[0]
+        if state != 'queued':
+            self.assertTrue(original.set_running_or_notify_cancel())
+        if state == 'finished':
+            original.set_result([file])
+        self.api._BinanceAPIManager__addFetchRequest('ETHUSDT', 'metric', cause, {
+            'requestID': 8, 'fetchTargetRangeType': 'timestamp', 'fetchTargetRanges': []})
+        live = self.api._BinanceAPIManager__binance_fetchRequests['ETHUSDT'][('metric', cause)][0]
+        live.update(_status='handleTasks', _tasks=[])
+        process()
+        retained = request['_GBVFFuture'] is original and request['_status'] == 'GBVF_waiting'
+        reset = request['_GBVFFuture'] is None and request['_status'] == 'pending'
+        process()
+        self.assertEqual((self.api._BinanceAPIManager__dmPreemptionPreservedFutures,
+                          self.api._BinanceAPIManager__dmPreemptionSameDMResumes,
+                          self.api._BinanceAPIManager__dmPreemptionOtherDMFallbacks),
+                         (0, 0, 0) if state == 'queued' else (1, 1, 0))
+        if state == 'queued':
+            self.assertTrue(original.cancelled())
+            self.assertTrue(reset)
+            self.assertEqual(len(discoveries), 2)
+            self.assertIs(request['_GBVFFuture'], discoveries[1])
+        else:
+            self.assertEqual(len(discoveries), 1, 'Live preemption resubmitted uncancellable discovery')
+            self.assertTrue(retained)
+            self.assertFalse(original.cancelled())
+            if state == 'finished':
+                self.assertEqual(request['_status'], 'handleTasks')
+                self.assertEqual(len(downloads), 1)
+                self.assertIs(request['_tasks'][0]['future'], downloads[0])
+            else:
+                self.assertIs(request['_GBVFFuture'], original)
+                self.assertEqual(request['_status'], 'GBVF_waiting')
+
+    def test_poll_preserves_running_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('poll', 'running')
+
+    def test_poll_preserves_finished_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('poll', 'finished')
+
+    def test_stream_preserves_running_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('stream', 'running')
+
+    def test_stream_preserves_finished_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('stream', 'finished')
+
+    def test_poll_cancels_queued_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('poll', 'queued')
+
+    def test_stream_cancels_queued_ordinary_ethusdt_vision_discovery(self):
+        self.assert_live_preemption_preserves_ordinary_discovery('stream', 'queued')
+
+    def test_explicit_pause_keeps_original_vision_cancellation_path(self):
+        from concurrent.futures import Future
+
+        for stage in ('discovery', 'download'):
+            for state in ('queued', 'running', 'finished'):
+                with self.subTest(stage=stage, state=state):
+                    self.setUp()
+                    request = self.register('GENERAL', target='aggTrade')
+                    future = Future()
+                    if state != 'queued':
+                        self.assertTrue(future.set_running_or_notify_cancel())
+                    if state == 'finished':
+                        future.set_result(b'completed')
+                    if stage == 'discovery':
+                        request.update(_status='GBVF_waiting', _GBVFFuture=future)
+                    else:
+                        task = {'source': 'VISION', 'status': 'waitingResult', 'future': future}
+                        request.update(_status='handleTasks', _tasks=[task])
+                    self.api._BinanceAPIManager__binance_fetchRequests_currentTarget = ('GENERAL', 'aggTrade', 'dm')
+                    self.api._BinanceAPIManager__currentFetchRequest = request
+                    self.api._BinanceAPIManager__pauseFetchRequestCurrentTarget()
+                    self.assertEqual(future.cancelled(), state == 'queued')
+                    if stage == 'discovery':
+                        self.assertIsNone(request['_GBVFFuture'])
+                        self.assertEqual(request['_status'], 'pending')
+                    else:
+                        self.assertIsNone(task['future'])
+                        self.assertEqual(task['status'], 'pending')
+                    self.assertIsNone(self.api._BinanceAPIManager__binance_fetchRequests_currentTarget)
+                    self.assertIsNone(self.api._BinanceAPIManager__currentFetchRequest)
+                    self.assertEqual((self.api._BinanceAPIManager__dmPreemptionPreservedFutures,
+                                      self.api._BinanceAPIManager__dmPreemptionSameDMResumes,
+                                      self.api._BinanceAPIManager__dmPreemptionOtherDMFallbacks), (0, 0, 0))
+
+    def test_different_dm_after_poll_keeps_original_release_limit_and_progress(self):
+        from concurrent.futures import Future
+
+        self.api._BinanceAPIManager__recentRecoveryPending = 0
+        symbols = self.api._BinanceAPIManager__binance_TWM_StreamingData
+        symbols['ETHUSDT'] = {'fetchPriority': 2, 'quantityPrecision': 3,
+                             'quotePrecision': 2, 'metrics': {'waitingFetch': True}}
+        symbols['GENERAL'].update(fetchPriority=0, quantityPrecision=3, quotePrecision=2)
+        original = self.register('ETHUSDT', target='aggTrade', requestID=7)
+
+        def tasks(symbol, count):
+            return [{'source': 'VISION', 'status': 'pending', 'future': None, 'dummyFill': False,
+                     'fetchTarget': (f'{symbol}-aggTrades-2026-12-{index+1:02d}.zip', [(START, START+59)])}
+                    for index in range(count)]
+
+        original.update(_status='handleTasks', _tasks=tasks('ETHUSDT', 19))
+        executor = Mock()
+
+        def submit(function, **kwargs):
+            self.assertEqual(function, self.api._BinanceAPIManager__downloadBinanceVisionFile)
+            future = Future()
+            self.assertTrue(future.set_running_or_notify_cancel())
+            future.cancel = Mock(wraps=future.cancel)
+            return future
+
+        executor.submit.side_effect = submit
+        self.api._BinanceAPIManager__binance_visionExecutor = executor
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {
+            ('VISION', 'aggTrade'): self.api._BinanceAPIManager__handleFetchTask_VISION_aggTrade}
+        process = self.api._BinanceAPIManager__processFetchRequests
+        process()
+        original_futures = [task['future'] for task in original['_tasks']]
+        self.assertEqual(executor.submit.call_count, 19)
+
+        self.api._BinanceAPIManager__addFetchRequest('ETHUSDT', 'metric', 'poll', {
+            'requestID': 8, 'fetchTargetRangeType': 'timestamp', 'fetchTargetRanges': []})
+        poll = self.api._BinanceAPIManager__binance_fetchRequests['ETHUSDT'][('metric', 'poll')][0]
+        poll.update(_status='handleTasks', _tasks=[])
+        process()
+        self.assertTrue(all(task['future'] is future
+                            for task, future in zip(original['_tasks'], original_futures)))
+
+        other = self.register('GENERAL', target='aggTrade', requestID=9)
+        other.update(_status='handleTasks', _tasks=tasks('GENERAL', 20))
+        process()  # A higher-priority ordinary DM takes the original cancellation fallback.
+        self.assertEqual(self.api._BinanceAPIManager__binance_fetchRequests_currentTarget,
+                         ('GENERAL', 'aggTrade', 'dm'))
+        self.assertTrue(all(task['future'] is None and task['status'] == 'pending'
+                            for task in original['_tasks']))
+        for future in original_futures:
+            future.cancel.assert_called_once()
+            self.assertFalse(future.cancelled())  # Running I/O remains uncancellable.
+        self.assertEqual(sum(task['future'] is not None for task in other['_tasks']), 19)
+        self.assertEqual(other['_tasks'][-1]['status'], 'pending')
+
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as zipped:
+            zipped.writestr('aggTrades.csv', f'1,2000,1,1,1,{START*1000},true\n')
+        other['_tasks'][0]['future'].set_result(archive.getvalue())
+        process()  # Consuming one result releases a slot for the twentieth task.
+        self.assertEqual(other['_tasks'][0]['status'], 'complete')
+        self.assertEqual(other['_tasks'][-1]['status'], 'waitingResult')
+        self.assertEqual(sum(task['future'] is not None for task in other['_tasks']), 19)
+        self.assertEqual(executor.submit.call_count, 39)
+        self.assertEqual((self.api._BinanceAPIManager__dmPreemptionPreservedFutures,
+                          self.api._BinanceAPIManager__dmPreemptionSameDMResumes,
+                          self.api._BinanceAPIManager__dmPreemptionOtherDMFallbacks), (19, 0, 1))
+
     def test_existing_nineteen_dm_tasks_drain_before_recovery_discovery(self):
         request = self.register('GENERAL', target='kline')
         futures = [Mock() for _ in range(19)]
@@ -1017,6 +1300,8 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
             self.api._BinanceAPIManager__flushMemoryDiagnostics(START)
         counts = json.loads(self.logger.call_args.kwargs['message'].split('counts=', 1)[1])
         detail = counts['long_wait_metric_dm']
+        self.assertEqual(counts['dm_preemption'], {
+            'preserved_futures': 0, 'same_dm_resumes': 0, 'other_dm_fallbacks': 0})
         self.assertEqual((detail['total'], len(detail['rows']), detail['omitted']), (300, 200, 100))
         rows = [dict(zip(detail['fields'], row)) for row in detail['rows']]
         self.assertEqual(len({row['symbol'] for row in rows}), 50)
@@ -1092,6 +1377,9 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
             'metrics': {'metrics': {1: None}, 'buffer': [None, None]}}}
         self.api._BinanceAPIManager__fetchDispatches = {9: (3, 100)}
         self.api._BinanceAPIManager__fetchDispatchRows = 3
+        self.api._BinanceAPIManager__dmPreemptionPreservedFutures = 7
+        self.api._BinanceAPIManager__dmPreemptionSameDMResumes = 3
+        self.api._BinanceAPIManager__dmPreemptionOtherDMFallbacks = 2
         with patch.dict('sys.modules', {'psutil': self.psutil}), patch(
                 'live.core.exchange.binance_api.time.monotonic', return_value=100), patch(
                 'live.core.exchange.binance_api.time.perf_counter', return_value=1):
@@ -1099,6 +1387,8 @@ class APIMemoryOwnershipCheckpoint(unittest.TestCase):
         message = self.logger.call_args.kwargs['message']
         counts = json.loads(message.split('counts=', 1)[1])
         self.assertEqual(counts['requests'], {'metric/dm/handleTasks': 1})
+        self.assertEqual(counts['dm_preemption'], {
+            'preserved_futures': 7, 'same_dm_resumes': 3, 'other_dm_fallbacks': 2})
         self.assertEqual(counts['futures'], {'metric/dm/discovery/PENDING': 1,
                                           'metric/dm/VISION/FINISHED': 1,
                                           'metric/dm/REST/RUNNING': 1})

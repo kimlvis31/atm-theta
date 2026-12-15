@@ -1,6 +1,8 @@
 """Opt-in offline HEAD/working-tree scheduler comparison.
 
 ATM_RECOVERY_SCHEDULER_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
+ATM_VISION_SWITCH_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
+ATM_SCHEDULER_SAMPLES selects measured samples for either mode (default 10; 10-60).
 Complete source files execute unchanged in memory. Only executor and IPC edges
 are memory-only fixtures; no real executor, network, database or temporary files.
 The saturated-19 correctness case is never counted as a speed comparison.
@@ -23,6 +25,16 @@ import zipfile
 
 START = 1797173700
 PREFIX = '_BinanceAPIManager'
+
+
+def scheduler_sample_count():
+    try:
+        count = int(os.environ.get('ATM_SCHEDULER_SAMPLES', '10'))
+    except ValueError as error:
+        raise ValueError('ATM_SCHEDULER_SAMPLES must be an integer from 10 to 60') from error
+    if not 10 <= count <= 60:
+        raise ValueError('ATM_SCHEDULER_SAMPLES must be an integer from 10 to 60')
+    return count
 
 
 class OfflineExecutor:
@@ -49,6 +61,20 @@ class RecordingIPC:
         raise AssertionError('Unexpected delayed dispatch probe in offline benchmark')
 
 
+class SwitchExecutor:
+    """Download edge only; every submitted Future starts running, without threads."""
+    def __init__(self):
+        self.submissions = []
+
+    def submit(self, function, **kwargs):
+        if function.__name__ != '__downloadBinanceVisionFile' or kwargs != {'file': 'offline.zip'}:
+            raise AssertionError('Unexpected submission in offline switch benchmark')
+        future = Future()
+        future.set_running_or_notify_cancel()
+        self.submissions.append((kwargs, future))
+        return future
+
+
 def archive(target, rows=60):
     """Actual received ZIP shape, shared immutable bytes for both variants."""
     lines = []
@@ -56,6 +82,8 @@ def archive(target, rows=60):
         timestamp = START+index*60
         if target == 'kline':
             row = (timestamp*1000, 2, 3, 1, 2, 5, (timestamp+59)*1000, 10, 7, 2, 4, 0)
+        elif target == 'aggTrade':
+            row = (index, 2, 5, index*2, index*2+1, timestamp*1000, 'true' if index % 2 else 'false')
         else:
             stamp = datetime.fromtimestamp(timestamp, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
             row = (stamp, 'RECOVERY', 10, 1000, 1.2, 1.2, 1.2, 1.2)
@@ -80,7 +108,7 @@ def initialize(api_type):
     api._BinanceAPIManager__initializeFetchDispatchState()
     api._BinanceAPIManager__binance_fetchTaskHandlers = {
         ('VISION', target): getattr(api, PREFIX+'__handleFetchTask_VISION_'+target)
-        for target in ('kline', 'metric')}
+        for target in ('kline', 'aggTrade', 'metric')}
     return api
 
 
@@ -291,10 +319,175 @@ def regression_checks(test, variants, payloads):
     return reports
 
 
+def switch_sample(test, api_type, payload, state):
+    api = initialize(api_type)
+    executor = SwitchExecutor()
+    api._BinanceAPIManager__binance_visionExecutor = executor
+    api._BinanceAPIManager__recentRecoveryPending = 0
+    request = register(api, 'ETHUSDT', 'aggTrade', 1)
+    api._BinanceAPIManager__binance_TWM_StreamingData['ETHUSDT'].update(quantityPrecision=3, quotePrecision=2)
+    request['_status'] = 'handleTasks'
+    task = dict(source='VISION', status='pending', dummyFill=False,
+                fetchTarget=('offline.zip', [(START, START+3599)]))
+    request['_tasks'] = [task]
+    process = api._BinanceAPIManager__processFetchRequests
+    elapsed, calls, offset = 0, 0, 0
+
+    def step():
+        nonlocal elapsed, calls, offset
+        started = time.perf_counter_ns()
+        process()
+        offset = acknowledge(api, offset)
+        duration = time.perf_counter_ns()-started
+        elapsed += duration
+        calls += 1
+        return duration
+
+    step()  # Establish DM ownership through the unchanged scheduler/download handler.
+    test.assertEqual(len(executor.submissions), 1)
+    original = executor.submissions[0][1]
+    test.assertIs(task['future'], original)
+    preemption_ns, first_resume_ns, retained = None, None, None
+    if state != 'no_preemption':
+        if state == 'done':
+            original.set_result(payload)
+        poll = register(api, 'ETHUSDT', 'kline', 2, cause='poll')
+        poll['_status'] = 'handleTasks'
+        poll['_tasks'] = [dict(source='VISION', status='formatted',
+                               fetchTarget=('offline.zip', [(START, START+3599)]),
+                               data=[formatted('kline')])]
+        # Both variants do the same poll handling; this includes the real cancel
+        # attempt on the running/done DM Future, but no DM ZIP parsing.
+        preemption_ns = step()
+        retained = task.get('future') is original
+        test.assertFalse(original.cancelled())
+        test.assertNotIn(('kline', 'poll'), api._BinanceAPIManager__binance_fetchRequests['ETHUSDT'])
+        first_resume_ns = step()
+        # The first return may parse/dispatch in one variant and resubmit in the
+        # other. Report it as a reference only, never as equivalent-work speed.
+    # Supply identical ZIP bytes at the executor edge, outside measured work.
+    # HEAD's duplicate and the detached original are both completed, without
+    # executing the real download function or replacing production handlers.
+    for _, future in executor.submissions:
+        if not future.done():
+            future.set_result(payload)
+    for _ in range(8):
+        if not api._BinanceAPIManager__binance_fetchRequests:
+            break
+        step()
+    test.assertFalse(api._BinanceAPIManager__binance_fetchRequests, 'Bounded switch path stalled')
+    test.assertEqual(api._BinanceAPIManager__recentRecoveryPending, 0)
+    test.assertTrue(all(future.done() and not future.cancelled() for _, future in executor.submissions))
+    test.assertEqual(len(api.ipcA.results), 1)
+    result = api.ipcA.results[0]
+    test.assertEqual((result['requestID'], result['targetProcess'], result['complete']),
+                     (1, 'DATAMANAGER', True))
+    response = result['functionResult']
+    test.assertEqual((response['target'], response['status'], response['fetchedRange']),
+                     ('aggTrade', 'complete', [START, START+3599]))
+    test.assertEqual([row[0] for row in response['data']], [START+i*60 for i in range(60)])
+    test.assertTrue(all(row[2:8] == ((5., 0., 2, 0, 10., 0.) if index % 2 == 0
+                                   else (0., 5., 0, 2, 0., 10.))
+                        for index, row in enumerate(response['data'])))
+    test.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+    test.assertFalse(api._BinanceAPIManager__fetchDispatches)
+    return dict(full_path_ns=elapsed, poll_preemption_ns=preemption_ns,
+                first_resume_reference_ns=first_resume_ns, scheduler_ticks=calls,
+                submissions=len(executor.submissions), resubmissions=len(executor.submissions)-1,
+                original_future_retained_after_poll=retained), response['data']
+
+
+class VisionSwitchSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_VISION_SWITCH_SPEED') == '1',
+                         'Explicit offline ordinary Vision switch A/B benchmark required')
+    def test_ad0201d_and_candidate_switch_speed(self):
+        sample_count = scheduler_sample_count()
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        root = Path(__file__).resolve().parents[2]
+        source_path = root/'src/live/core/exchange/binance_api.py'
+        baseline = 'ad0201d'
+        head = subprocess.check_output(['git', '-C', str(root), 'show',
+                                        baseline+':src/live/core/exchange/binance_api.py'])
+        candidate = source_path.read_bytes()
+        variants = {}
+        for name, source in (('head', head), ('candidate', candidate)):
+            module = types.ModuleType('_vision_switch_'+name)
+            module.__file__ = str(source_path)
+            exec(compile(source, str(source_path)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module.BinanceAPIManager
+        payload = archive('aggTrade')
+        print('ATM_VISION_SWITCH_SOURCES_JSON '+json.dumps(dict(
+            baseline_commit=subprocess.check_output(['git', '-C', str(root), 'rev-parse', baseline], text=True).strip(),
+            head_sha256=hashlib.sha256(head).hexdigest(), candidate_sha256=hashlib.sha256(candidate).hexdigest(),
+            payload_sha256=hashlib.sha256(payload).hexdigest(), symbol='ETHUSDT', target='aggTrade', recentRecoveryPending=0,
+            scope='Unchanged source; offline running/done download Futures; scheduler, handlers, ZIP parse, dispatch and ACK; fixture/input delivery/validation excluded; GC enabled',
+            timing='Sum of real scheduler calls and ACK durations; poll_preemption is equivalent poll work including cancellation; first_resume is unequal-work reference only; full_path delivers the same 60 rows',
+            limitations='No network, executor threads, DB, transport or real download latency; one outstanding DM file, no saturated recovery case'),
+            sort_keys=True), flush=True)
+        reports = []
+        for state in ('running', 'done', 'no_preemption'):
+            observations = defaultdict(list)
+            signature = None
+            for iteration in range(sample_count+1):
+                batch = defaultdict(list)
+                for repeat in range(10):
+                    order = ('head', 'candidate') if (iteration+repeat) % 2 == 0 else ('candidate', 'head')
+                    for name in order:
+                        observed, rows = switch_sample(self, variants[name], payload, state)
+                        if signature is None:
+                            signature = rows
+                        self.assertEqual(rows, signature, name+' output differs for '+state)
+                        expected_duplicates = int(name == 'head' and state != 'no_preemption')
+                        self.assertEqual(observed['resubmissions'], expected_duplicates)
+                        if state != 'no_preemption':
+                            self.assertEqual(observed['original_future_retained_after_poll'], name == 'candidate')
+                        batch[name].append(observed)
+                if iteration:
+                    for name, values in batch.items():
+                        # One reported timing sample is the mean of ten real,
+                        # independently initialized, alternating A/B trials.
+                        observed = dict(values[0])
+                        for key in ('poll_preemption_ns', 'first_resume_reference_ns', 'full_path_ns'):
+                            if observed[key] is not None:
+                                observed[key] = statistics.mean(value[key] for value in values)
+                        self.assertTrue(all(value['scheduler_ticks'] == observed['scheduler_ticks'] for value in values))
+                        observed.update(trials=10, total_submissions=sum(value['submissions'] for value in values),
+                                        total_resubmissions=sum(value['resubmissions'] for value in values))
+                        observations[name].append(observed)
+            timings = {}
+            for scope in ('poll_preemption_ns', 'first_resume_reference_ns', 'full_path_ns'):
+                if state == 'no_preemption' and scope != 'full_path_ns':
+                    continue
+                summary = {}
+                for name, values in observations.items():
+                    raw = [value[scope] for value in values]
+                    summary[name] = dict(sample_count=len(raw), mean_ns=statistics.mean(raw),
+                                         median_ns=statistics.median(raw), raw_ns=raw)
+                timings[scope] = dict(samples=summary,
+                    candidate_mean_change_pct=(summary['candidate']['mean_ns']/summary['head']['mean_ns']-1)*100,
+                    candidate_median_change_pct=(summary['candidate']['median_ns']/summary['head']['median_ns']-1)*100,
+                    equivalent_work=scope != 'first_resume_reference_ns',
+                    rollback_required=scope != 'first_resume_reference_ns' and (
+                        summary['candidate']['mean_ns']/summary['head']['mean_ns'] >= 1.1 or
+                        summary['candidate']['median_ns']/summary['head']['median_ns'] >= 1.1))
+            reports.append(dict(state_at_poll=state, warmup_batches_per_variant=1, trials_per_batch=10,
+                                measured_trials_per_variant=sample_count*10, identical_output=True,
+                                rows_per_trial=60, timings=timings,
+                                observations={name: [dict((key, value) for key, value in item.items()
+                                                         if not key.endswith('_ns')) for item in values]
+                                              for name, values in observations.items()}))
+        print('ATM_VISION_SWITCH_SPEED_JSON '+json.dumps(reports, sort_keys=True), flush=True)
+        for report in reports:
+            for scope, timing in report['timings'].items():
+                self.assertFalse(timing['rollback_required'], report['state_at_poll']+'/'+scope+
+                                 ': candidate is at least 10% slower by mean or median; rollback required')
+
+
 class RecoverySchedulerSpeed(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_RECOVERY_SCHEDULER_SPEED') == '1',
                          'Explicit offline recovery scheduler A/B benchmark required')
     def test_head_and_candidate_speed(self):
+        sample_count = scheduler_sample_count()
         self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
         root = Path(__file__).resolve().parents[2]
         source_path = root/'src/live/core/exchange/binance_api.py'
@@ -321,7 +514,7 @@ class RecoverySchedulerSpeed(unittest.TestCase):
             samples = defaultdict(list)
             signatures = {}
             ticks = defaultdict(list)
-            for iteration in range(11):
+            for iteration in range(sample_count+1):
                 order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
                 for name in order:
                     api, futures, expected = fixture(variants[name], payloads, scope)

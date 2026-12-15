@@ -159,6 +159,10 @@ _BINANCE_FUTURESSTART_MONTH = 8
 _BINANCE_FUTURESSTART_YEAR_TIMESTAMP  = 1546300800
 _BINANCE_FUTURESSTART_MONTH_TIMESTAMP = 1564617600
 
+_BINANCE_FETCHREQUESTIDS_STREAMPOLL = (('kline', 'stream'), ('depth', 'stream'), ('aggTrade', 'stream'), ('metric', 'stream'),
+                                       ('kline', 'poll'),   ('depth', 'poll'),   ('aggTrade', 'poll'),   ('metric', 'poll'))
+_BINANCE_FETCHREQUESTIDS_DM = (('kline', 'dm'), ('depth', 'dm'), ('aggTrade', 'dm'), ('metric', 'dm'))
+
 TWMSTATUS_PREPARING = 0
 TWMSTATUS_READY     = 1
 TWMSTATUS_EXPIRED   = 2
@@ -169,6 +173,10 @@ SUBSCRIPTIONMODE_AGGTRADES   = 0b10
 
 
 class BinanceAPIManager:
+    __interruptedDMFetchRequest       = None
+    __dmPreemptionPreservedFutures    = 0
+    __dmPreemptionSameDMResumes       = 0
+    __dmPreemptionOtherDMFallbacks    = 0
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA):
         print(termcolor.colored("   Initializing", 'green'), termcolor.colored("BINANCEAPI Manager", 'light_blue'), termcolor.colored("----------------------------------------------------------------------------------------------------------------", 'green'))
@@ -1620,7 +1628,10 @@ class BinanceAPIManager:
         #---[2-1]: Give Major Priority To Those With Requests Caused By Stream Or Poll
         if frs_bsp:
             for priority in (0, 1, 2):
-                symbols = frs_sbp[priority] & frs_bsp
+                symbols = frs_sbp[priority]
+                if not symbols:
+                    continue
+                symbols = symbols & frs_bsp
                 for symbol in symbols:
                     if symbol not in sd: 
                         continue
@@ -1922,29 +1933,39 @@ class BinanceAPIManager:
         #[2]: Fetch Request Check (Prioritize Stream Cause)
         frs_symbol = frs[symbol]
         fr         = None
-        for cause in ('stream', 'poll', 'dm'):
-            if cause == 'dm' and self.__binance_fetchRequests_dmCausePause:
-                continue
-            for target in ('kline', 'depth', 'aggTrade', 'metric'):
-                rID = (target, cause)
-                selection = getattr(self, '_BinanceAPIManager__recentRecoverySelection', None)
-                if cause == 'dm' and selection is not None and selection[:2] != (symbol, target):
-                    continue
-                if rID in frs_symbol:
-                    fr = frs_symbol[rID][0]
-                    if cause == 'dm' and selection is not None:
-                        fr = selection[2]
-                    break
-            if fr is not None:
+        for rID in _BINANCE_FETCHREQUESTIDS_STREAMPOLL:
+            if rID in frs_symbol:
+                fr = frs_symbol[rID][0]
                 break
+        if fr is None and not self.__binance_fetchRequests_dmCausePause:
+            selection = getattr(self, '_BinanceAPIManager__recentRecoverySelection', None)
+            if selection is None:
+                for rID in _BINANCE_FETCHREQUESTIDS_DM:
+                    if rID in frs_symbol:
+                        fr = frs_symbol[rID][0]
+                        break
+            elif selection[0] == symbol:
+                rID = (selection[1], 'dm')
+                if rID in _BINANCE_FETCHREQUESTIDS_DM and rID in frs_symbol:
+                    fr = selection[2]
         if fr is None:
             return
+        target, cause = rID
         
         #[3]: Fetch Target Change Check
         currentRequest = getattr(self, '_BinanceAPIManager__currentFetchRequest', None)
         if (self.__binance_fetchRequests_currentTarget != (symbol, target, cause)
                 or (currentRequest is not None and currentRequest is not fr)):
-            self.__pauseFetchRequestCurrentTarget(preserveFutures = bool(getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0)))
+            recoveryPending = bool(getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0))
+            interrupted = self.__interruptedDMFetchRequest
+            if interrupted is not None and cause == 'dm':
+                if interrupted[2] is fr:
+                    self.__interruptedDMFetchRequest = None
+                    self.__dmPreemptionPreservedFutures += interrupted[3]
+                    self.__dmPreemptionSameDMResumes += 1
+                else:
+                    self.__clearInterruptedDMFetchRequest(preserveFutures = recoveryPending, otherDM = True)
+            self.__pauseFetchRequestCurrentTarget(preserveFutures = recoveryPending, nextCause = cause)
         self.__binance_fetchRequests_currentTarget = (symbol, target, cause)
         self.__currentFetchRequest = fr
         if cause == 'dm':
@@ -2099,6 +2120,10 @@ class BinanceAPIManager:
                       'stream_items': {}, 'buffer_items': {}, 'metric_oi_cache_rows': 0,
                       'dispatch_wait_tasks': 0, 'total_task_count': 0,
                       'inspected_task_count': 0, 'truncated': False}
+            interrupted = self.__interruptedDMFetchRequest
+            counts['dm_preemption'] = {'preserved_futures': self.__dmPreemptionPreservedFutures+(interrupted[3] if interrupted is not None else 0),
+                                       'same_dm_resumes': self.__dmPreemptionSameDMResumes,
+                                       'other_dm_fallbacks': self.__dmPreemptionOtherDMFallbacks}
             longWait = {'fields': ['symbol', 'requestID', 'queue_position', 'wait_s', '_status',
                                    'recentRecovery', 'selections', 'last_selected_ago_s', 'is_current', 'task_total'],
                         'threshold_s': 300, 'row_limit': 256, 'per_symbol_limit': 4,
@@ -2267,7 +2292,32 @@ class BinanceAPIManager:
                             owners.append((symbol, target, request, future))
         return count
 
-    def __pauseFetchRequestCurrentTarget(self, preserveFutures = False):
+    def __clearInterruptedDMFetchRequest(self, preserveFutures = False, otherDM = False):
+        interrupted = self.__interruptedDMFetchRequest
+        if interrupted is None:
+            return
+        self.__interruptedDMFetchRequest = None
+        symbol, target, request, preserved = interrupted
+        self.__dmPreemptionPreservedFutures += preserved
+        queue = self.__binance_fetchRequests.get(symbol, {}).get((target, 'dm'))
+        if not queue or queue[0] is not request or preserveFutures:
+            return
+        # These futures already refused cancellation at preemption; reset without cancelling twice.
+        if request['_status'] == 'GBVF_waiting':
+            request['_GBVFFuture'] = None
+            request['_status']     = 'pending'
+        elif request['_status'] == 'handleTasks':
+            for task in request['_tasks']:
+                if task['source'] != 'VISION':        continue
+                if task['status'] != 'waitingResult': continue
+                task['future'] = None
+                task['status'] = 'pending'
+        if otherDM:
+            self.__dmPreemptionOtherDMFallbacks += 1
+
+    def __pauseFetchRequestCurrentTarget(self, preserveFutures = False, nextCause = None):
+        if nextCause is None:
+            self.__clearInterruptedDMFetchRequest(preserveFutures = preserveFutures)
         #[1]: Current Target
         ct = self.__binance_fetchRequests_currentTarget
         if ct is None: return
@@ -2283,21 +2333,33 @@ class BinanceAPIManager:
         if fr is None:
             fr = self.__binance_fetchRequests[symbol][(target, cause)][0]
         fr_status = fr['_status']
+        preserveRunningFutures = (cause == 'dm' and nextCause in ('stream', 'poll')
+                                  and not self.__binance_fetchRequests_dmCausePause)
+        preserved = 0
 
         #---[2-1]: If Is In 'GBVF_waiting' State, Cancel Thread Pool Task If Possible And Bring Back To Pending State
         if fr_status == 'GBVF_waiting':
-            fr['_GBVFFuture'].cancel()
-            fr['_GBVFFuture'] = None
-            fr['_status']     = 'pending'
+            cancelled = fr['_GBVFFuture'].cancel()
+            if preserveRunningFutures and not cancelled:
+                preserved += 1
+            else:
+                fr['_GBVFFuture'] = None
+                fr['_status']     = 'pending'
 
         #---[2-2]: If Is In 'handleTasks' State, Cancel Thread Pool Tasks If Possible And Bring Back To Pending State
         elif fr_status == 'handleTasks':
             for task in fr['_tasks']:
                 if task['source'] != 'VISION':        continue
                 if task['status'] != 'waitingResult': continue
-                task['future'].cancel()
-                task['future'] = None
-                task['status'] = 'pending'
+                cancelled = task['future'].cancel()
+                if preserveRunningFutures and not cancelled:
+                    preserved += 1
+                else:
+                    task['future'] = None
+                    task['status'] = 'pending'
+
+        if preserved:
+            self.__interruptedDMFetchRequest = (symbol, target, fr, preserved)
 
         #[3]: Current Target Update
         self.__binance_fetchRequests_currentTarget = None
@@ -5690,6 +5752,10 @@ class BinanceAPIManager:
             #[4-1]: Collecting Historical Check
             if collHist: continue
 
+            interrupted = self.__interruptedDMFetchRequest
+            if interrupted is not None and interrupted[0] == symbol:
+                self.__clearInterruptedDMFetchRequest()
+
             #[4-2]: First Open Timestamp
             if symbol in fotsr:
                 for target, request in fotsr[symbol].items():
@@ -5865,6 +5931,7 @@ class BinanceAPIManager:
         
         #[2]: Market Data Fetch Pause Flag Update
         self.__binance_fetchRequests_dmCausePause = True
+        self.__clearInterruptedDMFetchRequest()
 
     def __far_continueMarketDataFetch(self, requester):
         #[1]: Source Check
