@@ -1,7 +1,7 @@
 """Offline metric failure checkpoints; optional independent one-request probe.
 
 Run through tests/run_tests.py test_live_multisymbol_http. Network access is
-disabled unless ATM_MULTI_HTTP=ont or pair. Probes are independent of collectors.
+disabled unless ATM_MULTI_HTTP=ont, pair, or restart_archive. Probes are independent of collectors.
 ATM_STAGE_SOURCE selects the checkout before any live-module imports. Optional
 ATM_FIRST_OPEN_SPEED=1 benchmarks received first-open ZIPs (one warmup and five
 samples per scope). Add ATM_FIRST_OPEN_MEMORY=1 in a separate invocation for
@@ -1771,3 +1771,77 @@ class IndependentPairProbe(unittest.TestCase):
             session.close()
             emit('stop' if reason else 'complete', reason=reason)
         self.assertIsNone(reason, 'Independent pair stopped; see sanitized JSONL')
+
+
+class RestartArchiveProbe(unittest.TestCase):
+    """One explicit, bounded public archive listing for restart diagnosis."""
+    @unittest.skipUnless(os.environ.get('ATM_MULTI_HTTP') == 'restart_archive',
+                         'Explicit restart archive listing required')
+    def test_restart_archive_listing(self):
+        import re
+        import requests
+        import xml.etree.ElementTree as ET
+        from datetime import date, timedelta
+
+        symbol = os.environ.get('ATM_RESTART_ARCHIVE_SYMBOL', 'DASHUSDT')
+        date_text = os.environ.get('ATM_RESTART_ARCHIVE_DATE', '2026-12-15')
+        self.assertRegex(symbol, r'^[A-Z0-9]+USDT$')
+        self.assertRegex(date_text, r'^\d{4}-\d{2}-\d{2}$')
+        target_date = date.fromisoformat(date_text)
+        marker_date = target_date - timedelta(days=5)
+        prefix = f'data/futures/um/daily/aggTrades/{symbol}/'
+        marker = f'{prefix}{symbol}-aggTrades-{marker_date.isoformat()}.zip'
+        url = 'https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/'
+        session = requests.Session()
+        session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+        measured_at = datetime.now(timezone.utc).isoformat()
+        status = retry_after = None
+        present = most_recent = truncated = None
+        outcome = None
+        failure = None
+        try:
+            response = session.get(url, params={'prefix': prefix, 'marker': marker,
+                                   'max-keys': 20}, timeout=(3, 5), allow_redirects=False)
+            status = response.status_code
+            retry_after = response.headers.get('Retry-After')
+            if status != 200:
+                outcome = 'http_error'
+                failure = 'HTTP status was not 200'
+            else:
+                root = ET.fromstring(response.content)
+                local_name = root.tag.rsplit('}', 1)[-1]
+                contents = root.findall('.//{*}Contents')
+                keys = [node.text for node in root.findall('.//{*}Contents/{*}Key') if node.text]
+                trunc_text = root.findtext('.//{*}IsTruncated')
+                if local_name != 'ListBucketResult' or trunc_text not in ('true', 'false'):
+                    outcome = 'invalid_response'
+                    failure = 'Malformed listing response'
+                elif contents and len(keys) != len(contents):
+                    outcome = 'invalid_response'
+                    failure = 'Contents entry missing Key'
+                else:
+                    truncated = trunc_text == 'true'
+                    dates = []
+                    for key in keys:
+                        match = re.search(re.escape(symbol) + r'-aggTrades-(\d{4}-\d{2}-\d{2})\.zip$', key)
+                        if match:
+                            dates.append(match.group(1))
+                    present = any(key.endswith(f'{symbol}-aggTrades-{date_text}.zip') for key in keys)
+                    most_recent = max(dates) if dates else None
+                    if truncated and not present and (most_recent is None or most_recent < date_text):
+                        present = None
+                    outcome = 'empty_list' if not keys else 'listing'
+        except (requests.RequestException, ET.ParseError, ValueError) as error:
+            outcome = 'request_or_parse_error'
+            error_type = type(error).__name__
+            failure = error_type
+        finally:
+            session.close()
+        print(json.dumps({'event': 'restart_archive_listing', 'symbol': symbol, 'date': date_text,
+                          'outcome': outcome,
+                          'http_status': status, 'retry_after': retry_after,
+                          'measured_at_utc': measured_at, 'date_zip_present': present,
+                          'most_recent_zip_date': most_recent, 'truncated': truncated,
+                          **({'error_type': error_type} if 'error_type' in locals() else {})}), flush=True)
+        if failure:
+            self.fail(f'{outcome}: {failure}')

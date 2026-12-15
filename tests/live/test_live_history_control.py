@@ -95,6 +95,40 @@ class LiveHistoryControlTests(unittest.TestCase):
                 assistant.terminate()
 
 
+class RestartArchiveTaskRoutingTests(unittest.TestCase):
+    """Reproduce conditional task routing; this does not verify observed input files."""
+
+    def test_timestamp_tasks_without_archive_and_with_aggtrade_archive(self):
+        from datetime import datetime, timezone
+        from live.core.exchange.binance_api import BinanceAPIManager
+
+        api = BinanceAPIManager.__new__(BinanceAPIManager)
+        restart = 1797300300  # Reproduction input: 2026-12-15 11:05 KST (02:05 UTC).
+        ranges = [[restart, restart + 59]]
+
+        for target in ('aggTrade', 'depth'):
+            with self.subTest(target=target, archive=False):
+                tasks = api._BinanceAPIManager__generateFetchTasks(target, [], 'timestamp', ranges)
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]['source'], 'VISION')
+                self.assertTrue(tasks[0]['dummyFill'])
+
+        kline = api._BinanceAPIManager__generateFetchTasks('kline', [], 'timestamp', ranges)
+        self.assertEqual([(task['source'], task['fetchTarget']) for task in kline], [('REST', ranges[0])])
+
+        date = datetime.fromtimestamp(restart, timezone.utc).strftime('%Y-%m-%d')
+        archive = [f'data/futures/um/daily/aggTrades/DASHUSDT/DASHUSDT-aggTrades-{date}.zip']
+        with self.subTest(target='aggTrade', archive=True):
+            tasks = api._BinanceAPIManager__generateFetchTasks('aggTrade', archive, 'timestamp', ranges)
+            self.assertEqual(len(tasks), 1)
+            self.assertEqual(tasks[0]['source'], 'VISION')
+            self.assertFalse(tasks[0]['dummyFill'])
+
+        recent = int(time.time()) // 300 * 300
+        metric = api._BinanceAPIManager__generateFetchTasks('metric', [], 'timestamp', [[recent, recent + 299]])
+        self.assertEqual([(task['source'], task['fetchTarget']) for task in metric], [('REST', (recent, recent + 299))])
+
+
 class AggTradeRestartRecoveryTests(unittest.TestCase):
     T = 1797227400
 
