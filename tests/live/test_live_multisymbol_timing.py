@@ -5,6 +5,8 @@ ATM_MULTI_TIMING=observe, ATM_MULTI_SYMBOLS (50 comma-separated symbols),
 ATM_MULTI_PID, ATM_MULTI_CREATED, ATM_COLLECTION_PORT and ATM_MULTI_UNTIL
 (absolute UTC epoch, at most 24 hours ahead). No collector/API calls or retries.
 ATM_MULTI_TIMING=stages samples sanitized query categories only, without table reads.
+Lock waits add one bounded catalog-only evidence query; errors do not stop sampling.
+ATM_MULTI_TIMING=locks takes one such snapshot and exits (no process/symbol inputs).
 ATM_MULTI_FOLLOW=1 removes the time limit and ATM_MULTI_UNTIL requirement,
 while retaining PID/creation-time checks and stopping when that identity exits.
 ATM_MULTI_TIMING=tcp independently observes Windows API-process external TCP/443
@@ -38,6 +40,52 @@ STAGES = r"""SELECT pid, CASE
  ORDER BY pid LIMIT 32"""
 
 
+# SQL and application names never leave the server. Unknown values become 'other'.
+# pg_blocking_pids is the source of blocker identity; lock rows are supplementary
+# waiter evidence, not an inferred blocker/lock pairing. All result arrays are capped.
+LOCK_EVIDENCE = r"""WITH waiting AS MATERIALIZED (
+ SELECT pid, pg_blocking_pids(pid) AS blockers
+ FROM unnest(%s::integer[]) AS requested(pid) LIMIT 32
+), pending AS MATERIALIZED (
+ SELECT pid,
+ CASE WHEN locktype IN ('relation','extend','frozenid','page','tuple','transactionid',
+                       'virtualxid','spectoken','object','userlock','advisory','applytransaction')
+      THEN locktype ELSE 'other' END AS lock_type,
+ CASE WHEN mode IN ('AccessShareLock','RowShareLock','RowExclusiveLock',
+                   'ShareUpdateExclusiveLock','ShareLock','ShareRowExclusiveLock',
+                   'ExclusiveLock','AccessExclusiveLock','SIReadLock')
+      THEN mode ELSE 'other' END AS lock_mode,
+ relation::bigint AS relation_oid
+ FROM pg_locks WHERE pid=ANY(%s::integer[]) AND NOT granted LIMIT 128
+)
+SELECT waiting.pid, cardinality(waiting.blockers),
+ COALESCE((SELECT jsonb_agg(jsonb_build_object(
+   'backend', b.pid,
+   'kind', CASE WHEN b.pid=0 THEN 'prepared_transaction'
+                WHEN a.pid IS NULL THEN 'unavailable'
+                WHEN lower(a.query) ~ '\mmarket_compress_complete_chunks\M'
+                     THEN 'market_compress_complete_chunks'
+                ELSE """ + CLASSIFY.replace('lower(query)', 'lower(a.query)').replace('%', '%%') + r""" END,
+   'backend_type', CASE WHEN a.backend_type IN ('client backend','autovacuum worker',
+           'parallel worker','background worker','logical replication worker',
+           'walsender','walreceiver') THEN a.backend_type ELSE 'other' END,
+   'application', CASE
+     WHEN a.application_name='market_compress_complete_chunks'
+       THEN 'market_compress_complete_chunks'
+     WHEN a.application_name ~ '^User-Defined Action \[[0-9]+\]$'
+       THEN 'timescale_user_defined_action'
+     WHEN a.application_name ~ '^Compression Policy \[[0-9]+\]$'
+       THEN 'timescale_compression_policy'
+     ELSE 'other' END))
+  FROM unnest((waiting.blockers)[1:8]) AS b(pid)
+  LEFT JOIN pg_stat_activity a ON a.pid=b.pid), '[]'::jsonb),
+ COALESCE((SELECT jsonb_agg(jsonb_build_object(
+   'type', limited.lock_type, 'mode', limited.lock_mode, 'relation_oid', limited.relation_oid))
+  FROM (SELECT lock_type, lock_mode, relation_oid FROM pending
+        WHERE pending.pid=waiting.pid LIMIT 4) limited), '[]'::jsonb)
+FROM waiting ORDER BY waiting.pid"""
+
+
 class ObservationStopped(Exception):
     pass
 
@@ -59,6 +107,37 @@ def query(conn, sql, params, check_deadline):
              error_type=type(error).__name__, sqlstate=getattr(error, 'pgcode', None),
              reason='Sensitive database error text omitted; observer stops without retry')
         raise
+
+
+def lock_evidence(conn, rows, check_deadline):
+    waiters = [row[0] for row in rows if row[2] == 'Lock'][:32]
+    if not waiters:
+        return {'status': 'no_lock_wait', 'waiters': []}
+    check_deadline()
+    started, tick = time.time(), time.monotonic()
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(LOCK_EVIDENCE, (waiters, waiters))
+            evidence = cursor.fetchall()
+        report = {'status': 'ok', 'started_epoch': started, 'ended_epoch': time.time(),
+                  'duration_ms': round((time.monotonic()-tick)*1000, 3), 'rows': len(evidence)}
+    except ObservationStopped:
+        raise
+    except Exception as error:
+        # Autocommit/read-only connection: a timeout rolls back only this SELECT.
+        return {'status': 'failed', 'started_epoch': started, 'ended_epoch': time.time(),
+                'duration_ms': round((time.monotonic()-tick)*1000, 3),
+                'error_type': type(error).__name__, 'sqlstate': getattr(error, 'pgcode', None),
+                'waiters': [], 'requested_backends': waiters}
+    return {'status': 'ok', 'query': report,
+            'waiters': [dict(backend=backend, blocker_count=count, blockers=blockers,
+                             blockers_truncated=count > 8, pending_locks=locks)
+                        for backend, count, blockers, locks in evidence],
+            'limitation': 'Later than the activity sample; blockers may change or exit. '
+                          'At most 32 waiters, 8 blockers per waiter and 128 pending locks '
+                          '(4 per waiter); pending locks are supplementary, not blocker pairings. '
+                          'No lock rows does not prove absence; permissions may hide activity. '
+                          'Application categories are labels, not verified job identity.'}
 
 
 def snapshot(conn, symbols, minute, phase, check_deadline, observer):
@@ -182,12 +261,36 @@ class LiveMultisymbolTiming(unittest.TestCase):
             from live_tcp_observer import observe
             observe(emit)
             return
-        if mode not in ('observe', 'stages'):
+        if mode not in ('observe', 'stages', 'locks'):
             self.skipTest('Explicit ATM_MULTI_TIMING required')
         conn = None
         reason = 'failed'
         cycles = snapshots = 0
         try:
+            if mode == 'locks':
+                conn = connect()
+                end = time.monotonic()+2.0
+
+                def lock_deadline():
+                    if time.monotonic() >= end:
+                        raise ObservationStopped('deadline')
+
+                with conn.cursor() as cursor:
+                    cursor.execute("SET statement_timeout = '350ms'")
+                    cursor.execute("SET lock_timeout = '100ms'")
+                rows, report = query(conn, STAGES, None, lock_deadline)
+                locks = lock_evidence(conn, rows, lock_deadline)
+                emit('stage_lock_snapshot', epoch=report['started_epoch'], query=report,
+                     activity=[dict(backend=backend, kind=kind, wait_type=wait_type, wait=wait,
+                                    statement_seconds=age, transaction_seconds=transaction)
+                               for backend, kind, wait_type, wait, age, transaction in rows],
+                     lock_evidence=locks)
+                cycles = 1
+                if locks['status'] == 'failed':
+                    reason = 'lock_evidence_failed'
+                    raise ValueError('Lock evidence snapshot failed')
+                reason = 'snapshot_complete'
+                return
             import psutil
             from test_live_multisymbol import valid_symbol
             symbols = os.environ['ATM_MULTI_SYMBOLS'].split(',')
@@ -233,7 +336,9 @@ class LiveMultisymbolTiming(unittest.TestCase):
                     verify()
                     tick = time.monotonic()
                     rows, report = query(conn, STAGES, None, deadline)
+                    locks = lock_evidence(conn, rows, deadline)
                     emit('stage_sample', epoch=report['started_epoch'], query=report,
+                         lock_evidence=locks,
                          observer_rss_bytes=observer.memory_info().rss,
                          process_tree=process_sample(process, created),
                          activity=[dict(backend=backend, kind=kind, wait_type=wait_type, wait=wait,
