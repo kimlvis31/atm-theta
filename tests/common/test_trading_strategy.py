@@ -11,7 +11,7 @@ import numpy
 from common.trade_core.trade_control_tracker import copyTradeControlTracker, getInitializedTradeControlTracker
 from common.trade_core.trade_handler import TradeHandler
 from common.trade_strat import strategy_loader, teffunctions
-from common.trade_strat.strategy import TradingStrategy, evaluateStrategy, evaluateTradingDecision
+from common.trade_strat.strategy import TradingStrategy, _TEFResult, evaluateStrategy, evaluateTradingDecision
 from common.trade_strat.trading_context import createTradingContext
 
 
@@ -249,6 +249,54 @@ class TradingStrategyTests(unittest.TestCase):
         checkpoint = copyTradeControlTracker(tracker)
         checkpoint['strategyState']['custom']['history'].append(33)
         self.assertEqual(tracker['strategyState']['custom']['history'], [1, 2])
+
+    def testLifecycleObservationsCommitWithStateAndFailureRollsBackBoth(self):
+        calls = []
+        class Custom(TradingStrategy):
+            def initialize(self, ctx, cfg, state):
+                calls.append('initialize')
+                state['positionUpdates'] = 0
+            def loadState(self, ctx, cfg, state):
+                calls.append('load')
+            def onPositionUpdate(self, ctx, cfg, state):
+                state['positionUpdates'] += 1
+            def evaluate(self, ctx, cfg, state):
+                return ()
+            def getState(self, ctx, cfg, state):
+                return state
+        tracker = getInitializedTradeControlTracker()
+        cfg = configuration(strategyType = 'custom')
+        with mock.patch.object(strategy_loader, 'getStrategy', side_effect = lambda name: Custom()):
+            evaluateStrategy(context(1), cfg, tracker)
+            evaluateStrategy(context(2), cfg, tracker)
+        self.assertEqual(calls, ['initialize', 'load', 'load'])
+        self.assertEqual(tracker['strategyState']['custom']['positionUpdates'], 1)
+        self.assertEqual(tracker['strategyObservations']['custom']['position']['quantity'], 2)
+        checkpoint = copyTradeControlTracker(tracker)
+        checkpoint['strategyObservations']['custom']['position']['quantity'] = 99
+        self.assertEqual(tracker['strategyObservations']['custom']['position']['quantity'], 2)
+        before = deepcopy(tracker)
+        class Broken(Custom):
+            def getState(self, ctx, cfg, state):
+                return {'bad': object()}
+        with mock.patch.object(strategy_loader, 'getStrategy', return_value = Broken()):
+            with self.assertRaises(TypeError):
+                evaluateStrategy(context(3), cfg, tracker)
+        self.assertEqual(tracker, before)
+
+    def testLightweightPathStillValidatesArbitraryTEFModuleInstructions(self):
+        class InvalidTEF(TradingStrategy):
+            def evaluate(self, ctx, cfg, state):
+                raise AssertionError('unexpected full-context path')
+            def evaluateTEF(self, analysis, functionType, params, state, quantity):
+                state['changed'] = True
+                return _TEFResult('LONG', (TradeHandler('ENTRY', 'BUY', sizeValue = float('nan')),))
+        tracker = getInitializedTradeControlTracker()
+        before = deepcopy(tracker)
+        with mock.patch.object(strategy_loader, 'getStrategy', return_value = InvalidTEF()):
+            with self.assertRaises(ValueError):
+                evaluateTradingDecision('BTCUSDT', 200, {}, {}, {'BTCUSDT': {'quantity': 0}}, configuration(), tracker)
+        self.assertEqual(tracker, before)
 
     def testStablePriorityAndCanonicalImmutableInstructions(self):
         handlers = (TradeHandler('CANCEL', 'BUY', priority = 1),
