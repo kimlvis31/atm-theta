@@ -114,6 +114,20 @@ class TrainingInputTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^optimizer.params:'):
             training_input.validate(data, False)
 
+    def testTrainingDeviceSupportsInferenceConventionsWithoutHardwareProbing(self):
+        for device in ('auto', 'cpu', 'cuda', 'cuda:0'):
+            data = dict(example(), outputNeuralNetworkCode = 'OUTPUT', trainingDevice = device)
+            result = training_input.validate(data)
+            self.assertEqual(result['trainingDevice'], device)
+            self.assertEqual(training_input.validate(result), result)
+        for device in ('gpu', 'mps', 'cuda:1', None, 1, ['cpu']):
+            data = dict(example(), outputNeuralNetworkCode = 'OUTPUT', trainingDevice = device)
+            with self.subTest(device = device), self.assertRaisesRegex(ValueError, '^trainingDevice:'):
+                training_input.validate(data)
+        with self.assertRaisesRegex(ValueError, '^trainingDevice: requires outputNeuralNetworkCode'):
+            training_input.validate(dict(example(), trainingDevice = 'cpu'), False)
+        self.assertNotIn('trainingDevice', training_input.validate(example(), False))
+
 
 class TrainingPromptTests(unittest.IsolatedAsyncioTestCase):
     async def testPromptsOneFieldAtATimeWithoutControlKey(self):

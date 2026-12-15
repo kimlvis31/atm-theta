@@ -285,8 +285,24 @@ class ResearchJobs:
                 _process['status'] = 'PREPARING'
                 self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = ('PROCESSES', self.__neuralNetwork_currentProcessCode, 'status'), prdContent = _process['status'])
                 self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onProcessUpdate', functionParams = {'updateType': 'STATUS', 'updatedContent': self.__neuralNetwork_currentProcessCode}, farrHandler = None)
-                #Klines Request
-                self.__neuralNetwork_currentProcessInternalData['klineFetchRequestRID'] = self.ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
+                # Feature models fetch every required market-data stream before replay.
+                if _neuralNetwork.get('safetensors'):
+                    _cpi = self.__neuralNetwork_currentProcessInternalData
+                    _cpi['marketData'] = {}
+                    _cpi['marketFetchRequests'] = {}
+                    for target in ('kline', 'depth', 'aggTrade', 'metric'):
+                        if target not in _process['marketDataTargets']:
+                            continue
+                        requestID = self.ipcA.sendFAR(targetProcess = 'DATAMANAGER',
+                            functionID = 'fetchMarketData',
+                            functionParams = {'symbol': _process['targetCurrencySymbol'],
+                                              'target': target, 'fetchRange': _process['targetRange']},
+                            farrHandler = self.__farr_onTrainingMarketDataResponse)
+                        _cpi['marketFetchRequests'][requestID] = target
+                        if target == 'kline':
+                            _cpi['klineFetchRequestRID'] = requestID
+                else:
+                    self.__neuralNetwork_currentProcessInternalData['klineFetchRequestRID'] = self.ipcA.sendFAR(targetProcess  = 'DATAMANAGER',
                                                                                                             functionID     = 'fetchMarketData',
                                                                                                             functionParams = {'symbol':     _process['targetCurrencySymbol'],
                                                                                                                               'target': 'kline',
@@ -306,7 +322,8 @@ class ResearchJobs:
                 if _neuralNetwork.get('safetensors'):
                     _neuralNetwork['instance'].configureFeatures(
                         _klines['raw'], _process.get('analysisConfig'),
-                        self.__currencies[_process['targetCurrencySymbol']].get('precisions'))
+                        self.__currencies[_process['targetCurrencySymbol']].get('precisions'),
+                        marketData = _cpi.get('marketData'))
                     _cpi['feature_validIndexes'] = []
                 #[1-2]: Set Status
                 _cpi['status']     = _PROCESS_STATUS_PREPROCESSING
@@ -822,16 +839,19 @@ class ResearchJobs:
 
     def __queueSafetensorsTraining(self, neuralNetworkCode, outputNeuralNetworkCode, controlKey,
                                    targetCurrencySymbol, targetRange, optimizer, lossFunction,
-                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig):
+                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice):
         from common.neural_networks.model_store import loadModelDescriptions
         from research.core.cli import training_input
         from research.core.training.safetensors_training import SafetensorsTrainer
+        from research.core.training.feature_data import getTrainingTargets
         processCode = None
+        trainer = None
         try:
             settings = dict(neuralNetworkCode = neuralNetworkCode, outputNeuralNetworkCode = outputNeuralNetworkCode,
                             controlKey = controlKey, targetCurrencySymbol = targetCurrencySymbol, targetRange = targetRange,
                             optimizer = optimizer, lossFunction = lossFunction, swingRange = swingRange,
-                            nEpochs = nEpochs, batchSize = batchSize, learningRate = learningRate)
+                            nEpochs = nEpochs, batchSize = batchSize, learningRate = learningRate,
+                            trainingDevice = trainingDevice)
             if analysisConfig is not None:
                 settings['analysisConfig'] = analysisConfig
             settings = training_input.validate(settings)
@@ -849,13 +869,23 @@ class ResearchJobs:
                 raise ValueError('The output model code already exists')
             if not self.__checkCurrencyDataRange(targetCurrencySymbol, settings['targetRange']):
                 raise ValueError('Check target symbol and available data ranges')
-            trainer = SafetensorsTrainer(self.path_project, neuralNetworkCode, outputNeuralNetworkCode)
+            trainer = SafetensorsTrainer(self.path_project, neuralNetworkCode, outputNeuralNetworkCode,
+                                         device = settings['trainingDevice'])
             if trainer.metadata['formatVersion'] == 1 and analysisConfig is not None:
                 raise ValueError('Version 1 models use the established six-column input normalization')
+            targets = getTrainingTargets(trainer.metadata, settings.get('analysisConfig'),
+                                          path_project = self.path_project, sourceCode = neuralNetworkCode)
+            targets.add('kline')  # Swing labels always require prices.
+            currency = self.__currencies[targetCurrencySymbol]
+            for target in targets - {'kline'}:
+                if not any(beg <= settings['targetRange'][1] and settings['targetRange'][0] <= end
+                           for beg, end in currency.get(target + 's_availableRanges') or ()):
+                    raise ValueError(f'Required {target} data is unavailable in the training range')
             model = {'instance': trainer, 'safetensors': True, 'type': trainer.metadata['neuralNetworkType'],
                      'formatVersion': trainer.metadata['formatVersion'],
                      'nKlines': trainer.getNKlines(), 'trainingLogs': list(trainer.trainingLogs), 'performanceTestLogs': [],
                      'sourceNeuralNetworkCode': neuralNetworkCode, 'status': 'QUEUED',
+                     'trainingDevice': trainer.device,
                      'completion': None, 'completion_ETC_s': None}
             if trainer.metadata['formatVersion'] == 2:
                 model['analysisScope'] = trainer.metadata['analysisScope']
@@ -863,6 +893,7 @@ class ResearchJobs:
             model['trainingProcessCode'] = processCode
             process = {key: value for key, value in settings.items() if key not in ('controlKey', 'outputNeuralNetworkCode')}
             process.update(neuralNetworkCode = outputNeuralNetworkCode, sourceNeuralNetworkCode = neuralNetworkCode,
+                           marketDataTargets = sorted(targets), trainingDeviceResolved = trainer.device,
                            processType = 'TRAINING', status = 'QUEUED', completion = None, completion_ETC_s = None)
             self.__neuralNetworks[outputNeuralNetworkCode] = model
             self.__neuralNetwork_processes[processCode] = process
@@ -878,13 +909,17 @@ class ResearchJobs:
                 self.__neuralNetwork_processes.pop(processCode, None)
                 if processCode in self.__neuralNetwork_processQueues:
                     self.__neuralNetwork_processQueues.remove(processCode)
+            elif trainer is not None:
+                trainer.close()
             return {'result': False, 'message': str(error)}
 
-    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None):
+    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto'):
         if outputNeuralNetworkCode is not None:
             return self.__queueSafetensorsTraining(neuralNetworkCode, outputNeuralNetworkCode, controlKey,
                                                    targetCurrencySymbol, targetRange, optimizer, lossFunction,
-                                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig)
+                                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice)
+        if trainingDevice != 'auto':
+            return {'result': False, 'message': 'trainingDevice requires a separately named safetensors output model'}
         if analysisConfig is not None:
             return {'result': False, 'message': 'analysisConfig requires a separately named safetensors output model'}
         if (neuralNetworkCode in self.__neuralNetworks): 
@@ -1054,7 +1089,69 @@ class ResearchJobs:
                 return
             neuralNetworkDescriptions = functionResult
             for _neuralNetworkCode in neuralNetworkDescriptions: self.__importNeuralNetwork(neuralNetworkCode = _neuralNetworkCode, neuralNetworkDescription = neuralNetworkDescriptions[_neuralNetworkCode])
+    def __farr_onTrainingMarketDataResponse(self, responder, requestID, functionResult):
+        if responder != 'DATAMANAGER':
+            return
+        current = self.__neuralNetwork_currentProcessInternalData
+        if current is None or requestID not in current.get('marketFetchRequests', {}):
+            return
+        target = current['marketFetchRequests'][requestID]
+        process = self.__neuralNetwork_processes[self.__neuralNetwork_currentProcessCode]
+        try:
+            if not isinstance(functionResult, dict) or functionResult.get('result') != 'SDF':
+                result = functionResult.get('result') if isinstance(functionResult, dict) else functionResult
+                raise ValueError(f'Required {target} data fetch failed: {result}')
+            returnedRange = functionResult.get('fetchRange')
+            if returnedRange is not None and tuple(returnedRange) != tuple(process['targetRange']):
+                raise ValueError(f'Required {target} data fetch returned a different range')
+            rows = functionResult.get('data')
+            if not isinstance(rows, (list, tuple)) or not rows:
+                raise ValueError(f'Required {target} data fetch returned no rows')
+            payloadLength = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}[target]
+            data = {}
+            hasValues = False
+            for row in rows:
+                if not isinstance(row, (list, tuple)) or len(row) not in (payloadLength, payloadLength + 2):
+                    raise ValueError(f'Required {target} data contains an invalid row')
+                timestamp = row[0]
+                if type(timestamp) is not int or timestamp % 60:
+                    raise ValueError(f'Required {target} data contains an invalid timestamp')
+                if timestamp in data or not process['targetRange'][0] <= timestamp <= process['targetRange'][1]:
+                    raise ValueError(f'Required {target} data contains duplicate or out-of-range timestamps')
+                if len(row) == payloadLength + 2 and row[payloadLength] is not True:
+                    raise ValueError(f'Required {target} data contains an unclosed row')
+                values = row[2:payloadLength]
+                if target == 'kline' and any(value is None for value in values):
+                    raise ValueError('Required kline data contains missing prices or volume')
+                if any(not numpy.isfinite(float(value)) for value in values if value is not None):
+                    raise ValueError(f'Required {target} data contains non-finite values')
+                hasValues = hasValues or any(value is not None for value in values)
+                data[timestamp] = tuple(row)
+            if not hasValues:
+                raise ValueError(f'Required {target} data contains only missing rows')
+            if target == 'kline':
+                rawStatus = {}
+                for index, timestamp in enumerate(sorted(data)):
+                    row = data[timestamp]
+                    previous = auxiliaries.getNextIntervalTickTimestamp(
+                        intervalID = KLINTERVAL, timestamp = timestamp, mrktReg = None, nTicks = -1)
+                    prior = rawStatus.get(previous, {})
+                    rawStatus[timestamp] = {'index': index,
+                        'p_max': max(row[KLINDEX_HIGHPRICE], prior.get('p_max', row[KLINDEX_HIGHPRICE])),
+                        'vol_max': max(row[KLINDEX_VOLBASE], prior.get('vol_max', row[KLINDEX_VOLBASE]))}
+                current['klines'] = {'raw': data, 'raw_status': rawStatus}
+            else:
+                current['marketData'][target] = data
+            del current['marketFetchRequests'][requestID]
+            if not current['marketFetchRequests']:
+                current['status'] = _PROCESS_STATUS_KLINESRECEIVED
+        except (ValueError, TypeError, OverflowError) as error:
+            self.__onJobError(error)
+
     def __farr_onKlineFetchRequestResponse(self, responder, requestID, functionResult):
+        current = self.__neuralNetwork_currentProcessInternalData
+        if current is not None and 'marketFetchRequests' in current:
+            return self.__farr_onTrainingMarketDataResponse(responder, requestID, functionResult)
         if (responder == 'DATAMANAGER'):
             if ((self.__neuralNetwork_currentProcessInternalData != None) and (requestID == self.__neuralNetwork_currentProcessInternalData['klineFetchRequestRID'])):
                 _rr_result = functionResult.get('result') if isinstance(functionResult, dict) else str(functionResult)
@@ -1105,7 +1202,7 @@ class ResearchJobs:
         if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
-    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None):
+    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto'):
         if requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
@@ -1117,8 +1214,9 @@ class ResearchJobs:
                                          nEpochs              = nEpochs, 
                                          batchSize            = batchSize, 
                                          learningRate         = learningRate,
-                                         **({'outputNeuralNetworkCode': outputNeuralNetworkCode, 'analysisConfig': analysisConfig}
-                                            if outputNeuralNetworkCode is not None or analysisConfig is not None else {}))
+                                         **({'outputNeuralNetworkCode': outputNeuralNetworkCode, 'analysisConfig': analysisConfig,
+                                             'trainingDevice': trainingDevice}
+                                            if outputNeuralNetworkCode is not None or analysisConfig is not None or trainingDevice != 'auto' else {}))
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST',
                     **_result}
     def __far_runPerformanceTest(self, requester, requestID, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):

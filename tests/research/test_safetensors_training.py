@@ -1,4 +1,4 @@
-"""CPU-only training and atomic checkpoint boundaries with in-memory storage."""
+"""CPU/CUDA training and atomic checkpoint boundaries with in-memory storage."""
 import ast
 import io
 import json
@@ -36,10 +36,10 @@ def modelData(kind = 'MLP', version = 2, trainingLogs = None):
     return model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)}), 'SOURCE')
 
 
-def trainerFor(data, output = 'OUTPUT'):
+def trainerFor(data, output = 'OUTPUT', device = 'cpu'):
     with mock.patch.object(safetensors_training, 'loadInferenceData', return_value = data), \
          mock.patch.object(Path, 'exists', return_value = False):
-        return safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', output)
+        return safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', output, device = device)
 
 
 def jobsFor():
@@ -166,7 +166,7 @@ class SafetensorsTrainingTests(unittest.TestCase):
                              'targetRange': [0, 1], 'controlKey': 'private-secret'}
                 data = modelData(version = version, trainingLogs = [sourceLog])
                 settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE',
-                    outputNeuralNetworkCode = 'OUTPUT', nEpochs = 1, batchSize = 2))
+                    outputNeuralNetworkCode = 'OUTPUT', nEpochs = 1, batchSize = 2, trainingDevice = 'cpu'))
                 prices = [100, 103, 101, 98, 102, 105, 101, 97, 103, 106, 102, 96, 104, 107, 103, 95]
                 klines = [[1704067200 + index * 60, 1704067259 + index * 60,
                            price, price + .1, price - .1, price, 5, index + 1, price * (index + 1), 1, price]
@@ -226,7 +226,7 @@ class SafetensorsTrainingTests(unittest.TestCase):
             with self.subTest(failure = failure):
                 jobs = jobsFor()
                 settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE',
-                                                         outputNeuralNetworkCode = 'OUTPUT'))
+                                                         outputNeuralNetworkCode = 'OUTPUT', trainingDevice = 'cpu'))
                 with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
                      mock.patch.object(safetensors_training, 'loadInferenceData', return_value = modelData()), \
                      mock.patch.object(Path, 'exists', return_value = False):
@@ -257,7 +257,7 @@ class SafetensorsTrainingTests(unittest.TestCase):
     def testFailedQueueNotificationReleasesOnlyItsReservation(self):
         jobs = jobsFor()
         jobs._ResearchJobs__neuralNetworks['PROTECTED'] = {'hashedControlKey': b'protected', 'status': 'STANDBY'}
-        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE', outputNeuralNetworkCode = 'OUTPUT'))
+        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE', outputNeuralNetworkCode = 'OUTPUT', trainingDevice = 'cpu'))
         with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
              mock.patch.object(safetensors_training, 'loadInferenceData', return_value = modelData()), \
              mock.patch.object(Path, 'exists', return_value = False):
@@ -270,6 +270,194 @@ class SafetensorsTrainingTests(unittest.TestCase):
             self.assertTrue(jobs._ResearchJobs__far_runTraining('MAIN', 2, **settings)['result'])
 
 
+class SafetensorsDeviceTests(unittest.TestCase):
+    def testCLIExplainsExplicitCUDARejectionWithoutEchoingArbitraryManagerMessages(self):
+        console = mock.Mock()
+        console._closed.is_set.return_value = False
+        console._shutdownRequested.is_set.return_value = False
+        commands = ResearchCommands(console)
+        token = object()
+        commands._launches[token] = ('training', {})
+        commands.dispatchLaunch(token)
+        confirmed = console.request.call_args.args[3]
+        confirmed({'responseOn': 'RUNTRAININGREQUEST', 'result': False,
+                   'message': 'CUDA was explicitly requested, but CUDA is unavailable'})
+        self.assertIn('Choose trainingDevice cpu or auto', console.notify.call_args.args[0])
+        confirmed({'responseOn': 'RUNTRAININGREQUEST', 'result': False, 'message': 'private-secret'})
+        self.assertNotIn('private-secret', console.notify.call_args.args[0])
+
+    def testSelectionDoesNotFollowSourceInferencePreferenceAndUnavailableCUDAFails(self):
+        data = modelData()
+        data['device'] = 'cuda'
+        with mock.patch.object(torch.cuda, 'is_available', return_value = False):
+            trainer = trainerFor(data, device = 'auto')
+            self.assertEqual(trainer.device, 'cpu')
+            self.assertEqual({parameter.device.type for parameter in trainer.model.parameters()}, {'cpu'})
+            trainer.close()
+            for device in ('cuda', 'cuda:0'):
+                with self.subTest(device = device), self.assertRaisesRegex(RuntimeError, 'CUDA.*unavailable'):
+                    trainerFor(data, device = device)
+        for device in ('gpu', 'mps', 'cuda:1', None, 1):
+            with self.subTest(device = device), self.assertRaisesRegex(ValueError, 'device must be'):
+                trainerFor(data, device = device)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA hardware is unavailable')
+    def testCUDAArchitecturesBackpropagateEvaluateAndSavePortableCPUSnapshots(self):
+        for kind in ('MLP', 'CNN', 'RNN'):
+            for version in (1, 2):
+                with self.subTest(kind = kind, formatVersion = version):
+                    data = modelData(kind, version)
+                    source = {name: tensor.clone() for name, tensor in data['stateDict'].items()}
+                    trainer = trainerFor(data, device = 'cuda')
+                    try:
+                        self.assertEqual({parameter.device.type for parameter in trainer.model.parameters()}, {'cuda'})
+                        trainer.setOptimizer(.01, {'type': 'Adam', 'params': {}})
+                        trainer.setLossFunction({'type': 'BCE', 'params': {}})
+                        inputs = torch.arange(4 * 2 * trainer.inputSize, dtype = torch.float32).reshape(4, -1) / 100
+                        rows = torch.cat((torch.tensor([[0.], [1.], [0.], [1.]]), inputs), dim = 1)
+                        trainer.loadDataSet(rows, 2, shuffle = True)
+                        self.assertEqual(trainer._data.device.type, 'cpu')
+                        batch, labels = trainer._batch()
+                        self.assertEqual((batch.device.type, labels.device.type), ('cuda', 'cuda'))
+                        trainer.setTrainMode()
+                        trainer.trainOnBatch()
+                        self.assertTrue(all(parameter.grad is not None and parameter.grad.device.type == 'cuda'
+                                            and torch.isfinite(parameter.grad).all().item()
+                                            for parameter in trainer.model.parameters()))
+                        self.assertTrue(any(not torch.equal(source[name], tensor.cpu())
+                                            for name, tensor in trainer.model.state_dict().items()))
+                        self.assertTrue(all(torch.equal(source[name], tensor) for name, tensor in data['stateDict'].items()))
+                        self.assertTrue(all(state['exp_avg'].device.type == 'cuda'
+                                            for state in trainer._optimizer.state.values()))
+                        trainer.setEvaluationMode()
+                        trainer.updateBatchSize(4)
+                        self.assertTrue(numpy.isfinite(trainer.evaluateBatch()))
+                        stage = mock.MagicMock()
+                        stage.__enter__.return_value = stage
+                        stage.name = 'memory-stage.tmp'
+                        with mock.patch.object(Path, 'exists', side_effect = [False, True]), \
+                             mock.patch.object(Path, 'read_bytes', side_effect = FileNotFoundError), \
+                             mock.patch.object(Path, 'mkdir'), mock.patch.object(Path, 'unlink'), \
+                             mock.patch.object(model_store.tempfile, 'NamedTemporaryFile', return_value = stage), \
+                             mock.patch.object(model_store.os, 'fsync'), mock.patch.object(model_store.os, 'link'):
+                            result = trainer.save({'lossAverage': .25})
+                        serialized = model_store._decodeInferenceData(stage.write.call_args.args[0], 'OUTPUT')
+                        self.assertEqual({tensor.device.type for tensor in result['stateDict'].values()}, {'cpu'})
+                        self.assertEqual(result['device'], data['device'])
+                        self.assertEqual({parameter.device.type for parameter in trainer.model.parameters()}, {'cuda'})
+                        loaded = inference.createInferenceModel(serialized, device = 'cpu')
+                        with torch.inference_mode():
+                            expected = trainer.model(inputs.reshape(4, 2, trainer.inputSize).to('cuda')).cpu()
+                        torch.testing.assert_close(loaded.forward(inputs.reshape(4, 2, trainer.inputSize)), expected,
+                                                   rtol = 1e-4, atol = 1e-5)
+                    finally:
+                        trainer.close()
+
+
+class SafetensorsMarketFetchTests(unittest.TestCase):
+    def queue(self, targets = ('kline', 'depth', 'aggTrade', 'metric'), available = True):
+        jobs = jobsFor()
+        jobs.ipcA.sendFAR.side_effect = range(1, 100)
+        metadata = {key: value for key, value in modelData().items() if key not in ('stateDict', 'revision')}
+        fields = {'kline': 'closePrice', 'depth': 'bids0', 'aggTrade': 'quantityBuy', 'metric': 'openInterest'}
+        metadata['inputs'] = [{'source': 'raw', 'target': target, 'field': fields[target], 'normalization': 'none'}
+                              for target in targets]
+        data = model_store._decodeInferenceData(save(inference.createModel(metadata).state_dict(),
+            metadata = {'metadata': json.dumps(metadata)}), 'SOURCE')
+        if available:
+            for target in targets:
+                jobs._ResearchJobs__currencies['BTCUSDT'][target + 's_availableRanges'] = [(0, 2000000000)]
+        settings = training_input.validate(dict(example(), neuralNetworkCode = 'SOURCE',
+            outputNeuralNetworkCode = 'OUTPUT', trainingDevice = 'cpu'))
+        with mock.patch.object(model_store, 'loadModelDescriptions', return_value = {}), \
+             mock.patch.object(safetensors_training, 'loadInferenceData', return_value = data), \
+             mock.patch.object(Path, 'exists', return_value = False):
+            result = jobs._ResearchJobs__far_runTraining('MAIN', 1, **settings)
+        return jobs, result
+
+    def testAllRequiredTargetsWaitForMatchingResponsesAndRetainSimulatorRows(self):
+        jobs, result = self.queue()
+        self.assertTrue(result['result'], result)
+        jobs._ResearchJobs__processNeuralNetworks()
+        current = jobs._ResearchJobs__neuralNetwork_currentProcessInternalData
+        requests = {target: request for request, target in current['marketFetchRequests'].items()}
+        fetches = [call.kwargs['functionParams'] for call in jobs.ipcA.sendFAR.call_args_list
+                   if call.kwargs.get('functionID') == 'fetchMarketData']
+        self.assertEqual({item['target'] for item in fetches}, {'kline', 'depth', 'aggTrade', 'metric'})
+        self.assertEqual(len(fetches), 4)
+        timestamp = 1704067200
+        rows = {'kline': (timestamp, timestamp + 59, 100, 101, 99, 100, 5, 2, 200, 1, 100, True, 0),
+                'depth': (timestamp, timestamp + 59, *range(1, 13), True, 0),
+                'aggTrade': (timestamp, timestamp + 59, 2, 3, 4, 5, 200, 300, True, 0),
+                'metric': (timestamp, timestamp + 59, 10, 1000, 1.2, True, 0)}
+        response = jobs._ResearchJobs__farr_onTrainingMarketDataResponse
+        response('OTHER', requests['kline'], {'result': False})
+        response('DATAMANAGER', -1, {'result': False})
+        self.assertEqual(len(current['marketFetchRequests']), 4)
+        for target in ('metric', 'kline', 'depth'):
+            response('DATAMANAGER', requests[target], {'result': 'SDF', 'data': [rows[target]]})
+            self.assertEqual(current['status'], 0)
+            response('DATAMANAGER', requests[target], {'result': False})
+            self.assertEqual(jobs._ResearchJobs__neuralNetwork_currentProcessCode, result['processCode'])
+        response('DATAMANAGER', requests['aggTrade'], {'result': 'SDF', 'data': [rows['aggTrade']]})
+        self.assertEqual(current['status'], 1)
+        self.assertEqual(current['klines']['raw'][timestamp], rows['kline'])
+        self.assertEqual(current['marketData'], {target: {timestamp: rows[target]}
+                         for target in ('depth', 'aggTrade', 'metric')})
+        trainer = jobs._ResearchJobs__neuralNetworks['OUTPUT']['instance']
+        with mock.patch.object(trainer, 'configureFeatures') as configure:
+            jobs._ResearchJobs__processNeuralNetworks()
+        self.assertEqual(configure.call_args.kwargs['marketData'], current['marketData'])
+        trainer.close()
+
+    def testMissingRequiredDescriptorDoesNotQueueOrKeepTrainer(self):
+        jobs, result = self.queue(available = False)
+        self.assertFalse(result['result'])
+        self.assertIn('unavailable', result['message'])
+        self.assertEqual(jobs._ResearchJobs__neuralNetwork_processQueues, [])
+        self.assertEqual(jobs._ResearchJobs__neuralNetworks, {})
+
+    def testFailedMalformedAndEmptyTargetResponsesReleaseReservationAndIgnoreLateResponses(self):
+        timestamp = 1704067200
+        for response in ({'result': 'DNA'}, {'result': 'SDF', 'data': []},
+                         {'result': 'SDF', 'data': [(timestamp,)]},
+                         {'result': 'SDF', 'data': [(timestamp, timestamp + 59, None, None, None, True, 2)]},
+                         {'result': 'SDF', 'data': [(timestamp, timestamp + 59, 10, 1000, 1.2, True, 0)],
+                          'fetchRange': (0, 1)}):
+            with self.subTest(response = response):
+                jobs, result = self.queue(('metric',))
+                self.assertTrue(result['result'], result)
+                jobs._ResearchJobs__processNeuralNetworks()
+                current = jobs._ResearchJobs__neuralNetwork_currentProcessInternalData
+                requests = {target: request for request, target in current['marketFetchRequests'].items()}
+                trainer = jobs._ResearchJobs__neuralNetworks['OUTPUT']['instance']
+                with mock.patch('builtins.print'):
+                    jobs._ResearchJobs__farr_onTrainingMarketDataResponse('DATAMANAGER', requests['metric'], response)
+                self.assertEqual(jobs._ResearchJobs__neuralNetwork_processes[result['processCode']]['status'], 'ERROR')
+                self.assertIsNone(jobs._ResearchJobs__neuralNetwork_currentProcessInternalData)
+                self.assertIsNone(trainer.model)
+                self.assertNotIn('OUTPUT', jobs._ResearchJobs__neuralNetworks)
+                jobs._ResearchJobs__farr_onTrainingMarketDataResponse('DATAMANAGER', requests['kline'], {'result': False})
+
+    def testSparseNonKlineRowsRetainDummyFieldsAndKlineOnlyRequestsStayMinimal(self):
+        jobs, result = self.queue(('metric',))
+        self.assertTrue(result['result'], result)
+        jobs._ResearchJobs__processNeuralNetworks()
+        current = jobs._ResearchJobs__neuralNetwork_currentProcessInternalData
+        request = next(request for request, target in current['marketFetchRequests'].items() if target == 'metric')
+        timestamp = 1704067200
+        rows = [(timestamp, timestamp + 59, 10, 1000, 1.2, True, 0),
+                (timestamp + 60, timestamp + 119, None, None, None, True, 2)]
+        jobs._ResearchJobs__farr_onTrainingMarketDataResponse('DATAMANAGER', request, {'result': 'SDF', 'data': rows})
+        self.assertEqual(current['marketData']['metric'], {row[0]: row for row in rows})
+        jobs._ResearchJobs__neuralNetworks['OUTPUT']['instance'].close()
+        jobs, result = self.queue(('kline',))
+        self.assertTrue(result['result'], result)
+        jobs._ResearchJobs__processNeuralNetworks()
+        self.assertEqual(set(jobs._ResearchJobs__neuralNetwork_currentProcessInternalData['marketFetchRequests'].values()), {'kline'})
+        jobs._ResearchJobs__neuralNetworks['OUTPUT']['instance'].close()
+
+
 class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
     async def testInteractiveCommandQueuesSafetensorsWithoutAskingForControlKey(self):
         console = mock.Mock()
@@ -277,7 +465,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
         console._shutdownRequested.is_set.return_value = False
         console._commands = queue.Queue()
         commands = ResearchCommands(console)
-        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', 'BTCUSDT',
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', 'cpu', '', 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
                         'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', 'yes'])
 
@@ -291,10 +479,11 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
         _, params = commands._launches[token]
         self.assertEqual(params['neuralNetworkCode'], 'SOURCE')
         self.assertEqual(params['outputNeuralNetworkCode'], 'OUTPUT')
+        self.assertEqual(params['trainingDevice'], 'cpu')
         self.assertEqual(params['controlKey'], '')
 
-    async def testPrefixAddsOnlyOutputAndOptionalAnalysisQuestionsWithoutKey(self):
-        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', 'BTCUSDT',
+    async def testPrefixAddsOutputDeviceAndOptionalAnalysisQuestionsWithoutKey(self):
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', '', 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
                         'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
         labels = []
@@ -305,10 +494,11 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
 
         result = training_input.validate(await training_input.prompt(ask))
         self.assertEqual(labels[0], 'Existing model code (model list): ')
-        self.assertEqual(len(labels), 18)
+        self.assertEqual(len(labels), 19)
         self.assertEqual(result['neuralNetworkCode'], 'SOURCE')
         self.assertEqual(result['outputNeuralNetworkCode'], 'OUTPUT')
         self.assertEqual(result['controlKey'], '')
+        self.assertEqual(result['trainingDevice'], 'auto')
         self.assertNotIn('analysisConfig', result)
         self.assertFalse(any('control' in label.lower() for label in labels))
 
@@ -332,7 +522,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
         configuration = {'0': {master + '_Master': False for master in
                                ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI',
                                 'MMACD', 'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')}}
-        answers = iter(['safetensors:SOURCE', 'OUTPUT', json.dumps(configuration), 'BTCUSDT',
+        answers = iter(['safetensors:SOURCE', 'OUTPUT', '', json.dumps(configuration), 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
                         'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
 
@@ -341,7 +531,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
 
         result = training_input.validate(await training_input.prompt(ask))
         self.assertEqual(result['analysisConfig'][0], configuration['0'])
-        invalid = iter(['safetensors:SOURCE', 'OUTPUT', '{private-secret'])
+        invalid = iter(['safetensors:SOURCE', 'OUTPUT', '', '{private-secret'])
 
         async def invalidAsk(label):
             return next(invalid)

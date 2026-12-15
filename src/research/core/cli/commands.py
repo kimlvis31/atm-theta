@@ -14,7 +14,7 @@ class ResearchCommands:
             'simulation result ID [summary|trades|reports|analysis] [OFFSET] | simulation compare ID ID [ID ...]\n'
             'model list | model info ID | training list | training status ID\n'
             'training queue | training result MODEL_ID [OFFSET] | training start [--file NAME.json]\n'
-            'training start: enter safetensors:SOURCE as model code for a new output and optional analysisConfig JSON\n'
+            'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
                    'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'compare': None,
@@ -133,6 +133,8 @@ class ResearchCommands:
             elif isinstance(result, dict) and result.get('responseOn') == response and result.get('result') is False:
                 if kind == 'simulation' and result.get('reason') == 'INVALID_ANALYSIS':
                     guidance = 'Check currency analysis settings: indicator parameters may be invalid or no indicator lines are active.'
+                elif kind == 'training' and result.get('message') == 'CUDA was explicitly requested, but CUDA is unavailable':
+                    guidance = 'CUDA was requested but is unavailable. Choose trainingDevice cpu or auto, or check the CUDA installation.'
                 else:
                     guidance = ('Check duplicate simulation codes and simulator enable/status.' if kind == 'simulation' else
                                 'Check the existing model, control key, market data and whether this model is already training.')
@@ -216,9 +218,10 @@ class ResearchCommands:
             raise ValueError(self.help)
         fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s',
                   'safetensors', 'formatVersion', 'analysisScope', 'sourceNeuralNetworkCode',
-                  'headerStatus', 'weightsValidated') if command == 'model' else (
+                  'headerStatus', 'weightsValidated', 'trainingDevice') if command == 'model' else (
             'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol', 'targetCurrencySymbol',
-            'nEpochs', 'batchSize', 'learningRate', 'generationTime', 'sourceNeuralNetworkCode')
+            'nEpochs', 'batchSize', 'learningRate', 'generationTime', 'sourceNeuralNetworkCode',
+            'trainingDevice', 'trainingDeviceResolved')
 
         def show(result):
             if not isinstance(result, dict) or not result.get('result'):

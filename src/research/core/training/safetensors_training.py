@@ -1,10 +1,10 @@
-"""CPU training adapter for persisted common MLP, CNN and RNN models."""
+"""CPU/CUDA training adapter for persisted common MLP, CNN and RNN models."""
 from copy import deepcopy
 import math
 
 import torch
 
-from common.neural_networks.inference import createModel, validateModelState
+from common.neural_networks.inference import _resolveDevice, createModel, validateModelState
 from common.neural_networks.model_store import (inferenceModelPath, loadInferenceData,
                                                saveInferenceModel)
 from research.core.cli import training_input
@@ -16,7 +16,8 @@ class SafetensorsTrainer:
 
     Feature histories use the same input builder as common inference.
     """
-    def __init__(self, path_project, neuralNetworkCode, outputNeuralNetworkCode):
+    def __init__(self, path_project, neuralNetworkCode, outputNeuralNetworkCode, device = 'auto'):
+        self.device = _resolveDevice(device)
         self.path_project = path_project
         self.outputCode = outputNeuralNetworkCode
         outputPath = inferenceModelPath(path_project, outputNeuralNetworkCode)
@@ -36,9 +37,10 @@ class SafetensorsTrainer:
             raise ValueError('Model trainingLogs must be a list')
         self.trainingLogs = [scalarFields(log, TRAINING_FIELDS) for log in sourceLogs]
         self.metadata['neuralNetworkCode'] = outputNeuralNetworkCode
-        # Training never moves this model to a device selected by live metadata.
+        # Training selection is independent of the source's inference preference.
         self.model = createModel(data)
         self.model.load_state_dict(data['stateDict'], strict = True)
+        self.model.to(device = self.device)
         self.sourceCode = neuralNetworkCode
         self.sourceRevision = data['revision']
         self.inputSize = len(data['inputs']) if data['formatVersion'] == 2 else 6
@@ -60,12 +62,13 @@ class SafetensorsTrainer:
             return None
         return sample.flatten().numpy()
 
-    def configureFeatures(self, klines, analysisConfig = None, precisions = None):
+    def configureFeatures(self, klines, analysisConfig = None, precisions = None, marketData = None):
         if self.metadata['formatVersion'] == 2:
             from research.core.training.feature_data import TrainingFeatureData
             self._features = TrainingFeatureData(self.metadata, klines, analysisConfig,
                                                   precisions = precisions, path_project = self.path_project,
-                                                  sourceCode = self.sourceCode)
+                                                  sourceCode = self.sourceCode, marketData = marketData,
+                                                  device = self.device)
 
     def setOptimizer(self, learningRate, optimizerDescription):
         description = training_input._optimizer(optimizerDescription)
@@ -128,7 +131,9 @@ class SafetensorsTrainer:
             raise ValueError('Training dataset and loss must be configured')
         indexes = self._indexes[self._batchIndex * self._batchSize:(self._batchIndex + 1) * self._batchSize]
         self._batchIndex = (self._batchIndex + 1) % self._nBatches
-        return self._data[indexes, 1:].reshape(-1, self.getNKlines(), self.inputSize), self._data[indexes, :1]
+        inputs = self._data[indexes, 1:].reshape(-1, self.getNKlines(), self.inputSize)
+        labels = self._data[indexes, :1]
+        return inputs.to(device = self.device), labels.to(device = self.device)
 
     def trainOnBatch(self):
         if self._optimizer is None:

@@ -3,8 +3,8 @@
 Dates use UTC (``YYYY/MM/DD HH:MM`` or an ISO date with a UTC offset).
 The returned dictionary is suitable for TRADEMANAGER's ``runTraining`` FAR.
 Model existence, its control key and locally available data remain core checks.
-Interactive ``safetensors:SOURCE`` asks for a new output code and optional
-analysis configuration JSON; ordinary DB model codes retain their questions.
+Interactive ``safetensors:SOURCE`` asks for a new output code, a CPU/CUDA device
+and optional analysis configuration JSON; ordinary DB model codes retain their questions.
 """
 import math
 import json
@@ -21,7 +21,7 @@ _OPTIMIZERS = {
 _LOSSES = ('MSE', 'MAE', 'BCE')
 _FIELDS = {'neuralNetworkCode', 'controlKey', 'targetCurrencySymbol', 'targetRange',
            'optimizer', 'lossFunction', 'swingRange', 'nEpochs', 'batchSize', 'learningRate'}
-_OPTIONAL_FIELDS = {'outputNeuralNetworkCode', 'analysisConfig'}
+_OPTIONAL_FIELDS = {'outputNeuralNetworkCode', 'analysisConfig', 'trainingDevice'}
 
 
 def _error(field, reason):
@@ -125,6 +125,12 @@ def validate(data, requireControlKey = True):
     if 'outputNeuralNetworkCode' in data:
         from research.core.cli.simulation_input import _name
         result['outputNeuralNetworkCode'] = _name(data['outputNeuralNetworkCode'], 'outputNeuralNetworkCode')
+    if 'trainingDevice' in data:
+        if not isinstance(data['trainingDevice'], str) or data['trainingDevice'] not in ('auto', 'cpu', 'cuda', 'cuda:0'):
+            _error('trainingDevice', 'must be auto, cpu, cuda or cuda:0')
+        if 'outputNeuralNetworkCode' not in result:
+            _error('trainingDevice', 'requires outputNeuralNetworkCode for safetensors training')
+        result['trainingDevice'] = data['trainingDevice']
     if 'analysisConfig' in data:
         from common.market_analysis.configuration import decodeConfiguration
         from research.core.cli.simulation_input import _json_tree, _boolean, _MASTERS
@@ -220,7 +226,8 @@ async def prompt(ask):
         data['neuralNetworkCode'] = _name(data['neuralNetworkCode'][len('safetensors:'):], 'neuralNetworkCode')
         data['outputNeuralNetworkCode'] = _name(await ask('New output model code (must not exist): '),
                                                 'outputNeuralNetworkCode')
-        rawConfig = await ask('Analysis configuration JSON [none] (Enter for raw kline inputs): ')
+        data['trainingDevice'] = (await ask('Training device (auto, cpu, cuda, cuda:0) [auto] (Enter for default): ')).strip() or 'auto'
+        rawConfig = await ask('Analysis configuration JSON [none] (Enter for raw inputs): ')
         if rawConfig.strip():
             try:
                 data['analysisConfig'] = json.loads(rawConfig)

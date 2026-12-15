@@ -7,13 +7,15 @@ from unittest import mock
 
 import torch
 
-from common import auxiliaries
+from common import auxiliaries, constants
 from common.market_analysis import analyzers
+from common.market_analysis.combined_analysis import CombinedAnalysis
 from common.market_analysis.configuration import decodeConfiguration
+from common.market_data import aggregators
 from common.market_data.aggregators import aggregator_kline
 from common.neural_networks.features import buildInputTensor
 from common.neural_networks.inference import createModel
-from research.core.training.feature_data import TrainingFeatureData
+from research.core.training.feature_data import TrainingFeatureData, getTrainingTargets
 
 
 _PROJECT = Path(__file__).resolve().parents[2]
@@ -36,6 +38,21 @@ def rows(count = 40):
 
 def spec(source = 'raw', target = 'kline', field = 'CLOSEPRICE', normalization = 'none', **extra):
     return dict(source = source, target = target, field = field, normalization = normalization, **extra)
+
+
+def marketRows(count = 40):
+    """Canonical simulator depth snapshots, execution sums and metric snapshots."""
+    result = {target: {} for target in ('depth', 'aggTrade', 'metric')}
+    for index in range(count):
+        timestamp = _BEGIN + index * 60
+        result['depth'][timestamp] = (timestamp, timestamp + 59,
+            *(100. + index * 2 + level for level in range(6)),
+            *(70. + index + level for level in range(6)), True, constants.FORMATTEDDATATYPE_FETCHED)
+        result['aggTrade'][timestamp] = (timestamp, timestamp + 59, 10. + index, 8. + index,
+            5 + index, 3 + index, 1000. + index * 13, 800. + index * 7, True, constants.FORMATTEDDATATYPE_FETCHED)
+        result['metric'][timestamp] = (timestamp, timestamp + 59, 10000. + index * 3,
+            1000000. + index * 11, 1.1 + index * .001, True, constants.FORMATTEDDATATYPE_FETCHED)
+    return result
 
 
 def metadata(inputs, length = 3, scope = 'combined'):
@@ -198,17 +215,111 @@ class TrainingFeatureTests(unittest.TestCase):
         self.assertTrue(all(all(key <= timestamp for key in keys) for timestamp, keys in calls))
 
     def testUnavailableInputsAndMissingPrecisionFailWithCause(self):
-        with self.assertRaisesRegex(ValueError, 'missing target: depth'):
-            TrainingFeatureData(metadata([spec(target = 'depth', field = 'BIDS0')]), rows())
+        missing = TrainingFeatureData(metadata([spec(target = 'depth', field = 'BIDS0')]), rows())
+        self.assertIsNone(missing.build(_BEGIN + 5 * 60))
         with self.assertRaisesRegex(ValueError, 'actual symbol precisions'):
             TrainingFeatureData(metadata([spec('aggregated', intervalID = 1)]), rows())
         with self.assertRaisesRegex(ValueError, 'Missing training interval analysis'):
             TrainingFeatureData(metadata([spec('analysis', 'SMA_0', 'SMA', intervalID = 1)]), rows())
         config = configuration(0)
         config[0].update(WOI_Master = True, WOI_0_LineActive = True, WOI_0_NSamples = 3)
-        with self.assertRaisesRegex(ValueError, 'requires depth'):
-            TrainingFeatureData(metadata([spec('analysis', 'WOI_0', 'WOI', intervalID = 0)]), rows(), config,
-                                precisions = _PRECISIONS)
+        missing = TrainingFeatureData(metadata([spec('analysis', 'WOI_0', 'WOI', intervalID = 0)]), rows(), config,
+                                      precisions = _PRECISIONS)
+        self.assertIsNone(missing.build(_BEGIN + 5 * 60))
+
+    def testEveryRawAndActiveAggregateMarketMatchesSharedReplayWithMissingMinutes(self):
+        candles, markets = rows(), marketRows()
+        del markets['depth'][_BEGIN + 12 * 60]
+        del markets['metric'][_BEGIN + 17 * 60]
+        fields = {'kline': 'CLOSEPRICE', 'depth': 'BIDS0', 'aggTrade': 'NOTIONALBUY', 'metric': 'OPENINTEREST'}
+        inputs = [spec(source, target, field, normalization = normalization, **({'intervalID': 1} if source == 'aggregated' else {}))
+                  for source in ('raw', 'aggregated') for target, field in fields.items()
+                  for normalization in ('none', 'minmax', 'zscore', 'maxabs')]
+        # Fetched database payloads omit the canonical closed/source columns.
+        payloads = {target: {ts: row[:-2] for ts, row in history.items()} for target, history in markets.items()}
+        features = TrainingFeatureData(metadata(inputs), candles, marketData = payloads, precisions = _PRECISIONS)
+        self.assertEqual(getTrainingTargets(metadata(inputs)), set(fields))
+        raw = {target: {} for target in fields}
+        aggregate = {target: {} for target in fields}
+        closed = {target: {} for target in fields}
+        available = []
+        for now in candles:
+            tick = auxiliaries.getNextIntervalTickTimestamp(1, now, nTicks = 0)
+            for target in fields:
+                source = candles if target == 'kline' else markets[target]
+                raw[target][now] = source.get(now, (now, now + 59, *constants.DUMMYFRAMES[target]))
+                getattr(aggregators, 'aggregator_' + target)(raw[target], aggregate[target], closed[target], now, tick, 1, _PRECISIONS)
+            expected = buildInputTensor(inputs, 3, now, raw, {1: aggregate})
+            actual = features.build(now)
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                available.append(now)
+                torch.testing.assert_close(actual, expected, rtol = 0, atol = 0)
+        self.assertTrue(available)
+        self.assertNotIn(_BEGIN + 12 * 60, available)
+        self.assertNotIn(_BEGIN + 17 * 60, available)
+        rewind = _BEGIN + 23 * 60
+        fresh = TrainingFeatureData(metadata(inputs), {ts: row for ts, row in candles.items() if ts <= rewind},
+            marketData = {target: {ts: row for ts, row in history.items() if ts <= rewind} for target, history in markets.items()},
+            precisions = _PRECISIONS)
+        torch.testing.assert_close(features.build(rewind), fresh.build(rewind), rtol = 0, atol = 0)
+
+    def testNonKlineIndicatorsAndFinalCombinedMatchSharedAnalyzer(self):
+        def generate(timestamp, dataRaw, dataAggregated, dataCombined):
+            interval = dataAggregated[1]
+            woi = next(reversed(interval['WOI_0'].values()))['WOI']
+            metric = next(reversed(dataRaw['metric'].values()))[2]
+            return {'value': None if woi is None else woi + metric}
+        analyzers.registerCombinedAnalysisModule(SimpleNamespace(
+            ANALYSIS_SCOPE = 'combined', ANALYSIS_CODE = 'TRAINMARKET', generate = generate))
+        self.addCleanup(analyzers.COMBINED_ANALYSES.pop, 'TRAINMARKET')
+        config = configuration()
+        for kind in ('WOI', 'NES', 'MST'):
+            config[1].update({kind + '_Master': True, kind + '_0_LineActive': True, kind + '_0_NSamples': 3})
+        config['combined'] = {'FINAL_0': {'analysisType': 'TRAINMARKET', 'minInterval': 120,
+            'dependencies': [{'source': 'analysis', 'target': 'WOI_0', 'intervalID': 1, 'referenceLength': 1},
+                             {'source': 'raw', 'target': 'metric', 'referenceLength': 1}]}}
+        inputs = [spec('analysis', kind + '_0', kind, intervalID = 1) for kind in ('WOI', 'NES', 'MST')]
+        inputs.append(spec('combined', 'FINAL_0', 'value'))
+        candles, markets = rows(50), marketRows(50)
+        features = TrainingFeatureData(metadata(inputs), candles, config, marketData = markets, precisions = _PRECISIONS)
+        # FINAL only directly names WOI and metric; WOI indirectly requires depth.
+        self.assertEqual(getTrainingTargets(metadata([inputs[-1]]), config), {'kline', 'depth', 'metric'})
+        self.assertEqual(getTrainingTargets(metadata(inputs), config), {'kline', 'depth', 'aggTrade', 'metric'})
+        parameters, invalid = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(config[1])
+        self.assertFalse(invalid)
+        parameters = {code: settings for code, settings in parameters.items() if code.startswith(('WOI_', 'NES_', 'MST_'))}
+        engine = CombinedAnalysis(config['combined'], {1: parameters}, {}, analyzers.COMBINED_ANALYSES)
+        raw = {target: {} for target in ('kline', 'depth', 'aggTrade', 'metric')}
+        aggregate = {target: {} for target in raw}
+        aggregate.update({code: {} for code in parameters})
+        closed, combined = {target: {} for target in raw}, {'FINAL_0': {}}
+        matched = 0
+        for now in candles:
+            tick = auxiliaries.getNextIntervalTickTimestamp(1, now, nTicks = 0)
+            for target in raw:
+                raw[target][now] = (candles if target == 'kline' else markets[target])[now]
+                getattr(aggregators, 'aggregator_' + target)(raw[target], aggregate[target], closed[target], now, tick, 1, _PRECISIONS)
+            for kind in analyzers.ANALYSIS_GENERATIONORDER:
+                for code, settings in parameters.items():
+                    if not code.startswith(kind + '_'):
+                        continue
+                    analyzers.analysisGenerator(kind, intervalID = 1, timestamp = tick, precisions = _PRECISIONS,
+                        klines = aggregate['kline'], depths = aggregate['depth'], aggTrades = aggregate['aggTrade'],
+                        metrics = aggregate['metric'], analysisResults = aggregate[code], **settings)
+            engine.advanceBefore(now + 60)
+            engine.update(now, now + 60, raw, {1: aggregate})
+            self.assertFalse(engine.errors)
+            combined['FINAL_0'].update(engine.results['FINAL_0'])
+            expected = buildInputTensor(inputs, 3, now, raw, {1: aggregate}, combined)
+            actual = features.build(now)
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                matched += 1
+                torch.testing.assert_close(actual, expected, rtol = 0, atol = 0)
+        self.assertGreater(matched, 10)
 
     def testNNAUsesFrozenCPUModelAndRejectsTrainingModelReference(self):
         inputs = [spec('analysis', 'NNA_0', 'NNA', intervalID = 0)]
@@ -228,3 +339,28 @@ class TrainingFeatureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'source or output model'):
                 TrainingFeatureData(metadata(inputs), rows(), config, precisions = _PRECISIONS,
                                     path_project = str(_PROJECT), sourceCode = 'SOURCE')
+
+    def testNNADependencyMarketsAreDiscoveredWithoutConstructingInference(self):
+        config = configuration(0)
+        config[0].update(NNA_Master = True, NNA_0_LineActive = True,
+                         NNA_0_NeuralNetworkCode = 'DEPENDENCY', NNA_0_Alpha = .5, NNA_0_Beta = 2,
+                         WOI_Master = True, WOI_0_LineActive = True, WOI_0_NSamples = 3)
+        inputs = [spec('analysis', 'NNA_0', 'NNA', intervalID = 0)]
+        dependencyInputs = [spec('analysis', 'WOI_0', 'WOI', intervalID = 0),
+                            spec(target = 'aggTrade', field = 'NOTIONALBUY'),
+                            spec(target = 'metric', field = 'OPENINTEREST')]
+        data = dict(metadata(dependencyInputs, length = 5, scope = 'interval'), neuralNetworkType = 'MLP',
+                    hiddenSize = 2, device = 'cpu', neuralNetworkCode = 'DEPENDENCY')
+        data['stateDict'] = createModel(data).state_dict()
+        from common.neural_networks.inference import createInferenceModel
+        with mock.patch('common.neural_networks.model_store.loadInferenceData', return_value = data), \
+             mock.patch('common.neural_networks.inference.createInferenceModel', wraps = createInferenceModel) as factory:
+            self.assertEqual(getTrainingTargets(metadata(inputs), config, path_project = str(_PROJECT), sourceCode = 'SOURCE'),
+                             {'kline', 'depth', 'aggTrade', 'metric'})
+            factory.assert_not_called()
+            features = TrainingFeatureData(metadata(inputs), rows(20), config, precisions = _PRECISIONS,
+                marketData = marketRows(20), path_project = str(_PROJECT), sourceCode = 'SOURCE', device = 'cpu')
+            self.assertEqual(factory.call_args.kwargs['device'], 'cpu')
+        self.assertIsNotNone(features.build(_BEGIN + 19 * 60))
+        self.assertEqual(features._models['DEPENDENCY'].getDevice(), 'cpu')
+        self.assertEqual(getTrainingTargets({'formatVersion': 1}), {'kline'})

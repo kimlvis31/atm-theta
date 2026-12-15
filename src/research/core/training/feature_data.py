@@ -7,7 +7,7 @@ from common.market_analysis import analyzers
 from common.market_analysis.combined_analysis import CombinedAnalysis
 from common.market_analysis.analysis_order import getHistoryTimestamp
 from common.market_analysis.configuration import decodeConfiguration
-from common.market_data.aggregators import aggregator_kline
+from common.market_data import aggregators
 from common.neural_networks.features import buildInputTensor, validateInputs
 
 
@@ -32,15 +32,9 @@ class _CapturedCombined(CombinedAnalysis):
         return result
 
 
-class TrainingFeatureData:
-    """Build CPU tensors using the live/simulator aggregators and analyzers.
-
-    Stored eleven-column training rows describe completed one-minute candles.
-    Every aggregate and indicator is replayed only through the requested minute;
-    the active larger candle is therefore included without later minute data.
-    """
-    def __init__(self, metadata, klines, analysisConfig = None, *, precisions = None,
-                 path_project = None, sourceCode = None):
+class _TrainingRequirements:
+    """Resolve the same feature dependencies for fetching and replay."""
+    def __init__(self, metadata, analysisConfig, path_project, sourceCode):
         if metadata.get('formatVersion') != 2:
             raise ValueError('TrainingFeatureData requires formatVersion 2')
         self.inputs = deepcopy(metadata.get('inputs'))
@@ -50,17 +44,9 @@ class TrainingFeatureData:
         self.nKlines = metadata.get('nKlines')
         if type(self.nKlines) is not int or self.nKlines < 1:
             raise ValueError('nKlines must be a positive integer')
-        if not isinstance(klines, dict):
-            raise ValueError('Training klines must be an openTime-to-row map')
-        self._source = {}
-        for timestamp, row in klines.items():
-            if type(timestamp) is not int or timestamp % 60 or not isinstance(row, (list, tuple)) or len(row) not in (11, 13) or row[0] != timestamp:
-                raise ValueError('Training klines require minute timestamps and 11 or 13 columns')
-            self._source[timestamp] = tuple(row) if len(row) == 13 else (*row, True, constants.FORMATTEDDATATYPE_FETCHED)
-        self._first = min(self._source) if self._source else None
-        self._precisions = deepcopy(precisions)
         self._configuration = decodeConfiguration(analysisConfig) if analysisConfig is not None else {}
-        self._parameters, self._models, self._combined = {}, {}, {}
+        self._parameters, self._modelData, self._combined = {}, {}, {}
+        self.targets = {'kline'}
         self._combinedLengths = {}
         self._required = {'base': {}, 'analysis': {}}
         blocked = {code for code in (sourceCode, metadata.get('neuralNetworkCode')) if code is not None}
@@ -77,11 +63,25 @@ class TrainingFeatureData:
             allParameters[interval] = parameters
 
         visiting, visited = set(), set()
+        def requireModel(code):
+            if code in blocked:
+                raise ValueError('Training NNA cannot reference the source or output model: ' + code)
+            if path_project is None:
+                raise ValueError('Training NNA dependencies require path_project: ' + code)
+            if code not in self._modelData:
+                from common.neural_networks.model_store import loadInferenceData
+                data = loadInferenceData(path_project, code)
+                if data is None:
+                    raise ValueError('Training NNA dependency model does not exist: ' + code)
+                self._modelData[code] = data
+            return self._modelData[code]
+
         def require(spec, length):
             source, target = spec['source'], spec['target']
             if source in ('raw', 'aggregated'):
-                if target != 'kline':
-                    raise ValueError('Training supplies only kline data; missing target: ' + target)
+                if target not in constants.DUMMYFRAMES:
+                    raise ValueError('Unknown training market data target: ' + str(target))
+                self.targets.add(target)
                 if source == 'aggregated':
                     interval = spec['intervalID']
                     self._parameters.setdefault(interval, {})
@@ -102,11 +102,16 @@ class TrainingFeatureData:
                 settings = self._configuration.get('combined', {}).get(target)
                 if settings is None:
                     raise ValueError('Missing training combined analysis: ' + target)
-                if settings['analysisType'] == 'NNA':
-                    raise ValueError('Training inputs cannot depend on a combined NNA: ' + target)
                 self._combined[target] = settings
-                for dependency in settings['dependencies']:
-                    require(dependency, dependency['referenceLength'])
+                if settings['analysisType'] == 'NNA':
+                    data = requireModel(settings['nnCode'])
+                    if data.get('analysisScope') != 'combined' or data.get('inputs') is None:
+                        raise ValueError('Combined NNA requires a combined version 2 model: ' + target)
+                    for dependency in data['inputs']:
+                        require(dependency, data['nKlines'])
+                else:
+                    for dependency in settings['dependencies']:
+                        require(dependency, dependency['referenceLength'])
             else:
                 interval = spec['intervalID']
                 settings = allParameters.get(interval, {}).get(target)
@@ -116,47 +121,74 @@ class TrainingFeatureData:
                 if kind is None:
                     raise ValueError('Unknown training interval analysis: ' + target)
                 function = analyzers.ANALYSES[kind]['FN_GENERATE']
-                unavailable = {'depths': 'depth', 'aggTrades': 'aggTrade', 'metrics': 'metric'}
-                for argument, marketTarget in unavailable.items():
+                marketArguments = {'klines': 'kline', 'depths': 'depth', 'aggTrades': 'aggTrade', 'metrics': 'metric'}
+                for argument, marketTarget in marketArguments.items():
                     parameter = inspect.signature(function).parameters.get(argument)
                     if parameter is not None and parameter.default is inspect.Parameter.empty:
-                        raise ValueError('Training supplies only kline data; ' + target + ' requires ' + marketTarget)
+                        self.targets.add(marketTarget)
                 self._parameters.setdefault(interval, {})[target] = (kind, settings)
                 if kind == 'NNA':
                     code = settings['nnCode']
-                    if code in blocked:
-                        raise ValueError('Training NNA cannot reference the source or output model: ' + code)
-                    if path_project is None:
-                        raise ValueError('Training NNA dependencies require path_project: ' + code)
-                    if code not in self._models:
-                        from common.neural_networks.model_store import loadInferenceData
-                        from common.neural_networks.inference import createInferenceModel
-                        data = loadInferenceData(path_project, code)
-                        if data is None:
-                            raise ValueError('Training NNA dependency model does not exist: ' + code)
-                        self._models[code] = createInferenceModel(data, device = 'cpu')
-                    model = self._models[code]
-                    if model.getInputs() is not None:
-                        if model.getAnalysisScope() != 'interval':
+                    data = requireModel(code)
+                    if data.get('inputs') is not None:
+                        if data.get('analysisScope') != 'interval':
                             raise ValueError('Interval NNA requires interval analysisScope: ' + code)
-                        for dependency in model.getInputs():
+                        for dependency in data['inputs']:
                             if dependency['source'] == 'combined' or dependency['source'] != 'raw' and dependency.get('intervalID') != interval:
                                 raise ValueError('Interval NNA dependencies must use its configured interval: ' + code)
-                            require(dependency, model.getNKlines())
+                            require(dependency, data['nKlines'])
             visiting.remove(key)
             visited.add(key)
         for spec in self.inputs:
             require(spec, self.nKlines)
+
+
+def getTrainingTargets(metadata, analysisConfig = None, *, path_project = None, sourceCode = None):
+    """Return required fetched markets, including indicator/model dependencies."""
+    if metadata.get('formatVersion') != 2:
+        return {'kline'}
+    return _TrainingRequirements(metadata, analysisConfig, path_project, sourceCode).targets.copy()
+
+
+class TrainingFeatureData(_TrainingRequirements):
+    """Replay canonical fetched rows through shared, causal analyzer features.
+
+    Histories contain only rows through the requested minute, including the
+    active larger candle. Missing observations follow the simulator dummy feed.
+    """
+    def __init__(self, metadata, klines, analysisConfig = None, *, precisions = None,
+                 path_project = None, sourceCode = None, marketData = None, device = 'cpu'):
+        super().__init__(metadata, analysisConfig, path_project, sourceCode)
+        if marketData is not None and (not isinstance(marketData, dict) or set(marketData) - {'depth', 'aggTrade', 'metric'}):
+            raise ValueError('Training marketData must map depth, aggTrade or metric to fetched rows')
+        self._sources = {}
+        for target in self.targets:
+            rows = klines if target == 'kline' else (marketData or {}).get(target, {})
+            if not isinstance(rows, dict):
+                raise ValueError('Training ' + target + ' must be an openTime-to-row map')
+            source = self._sources[target] = {}
+            size = len(constants.DUMMYFRAMES[target]) + 2
+            for timestamp, row in rows.items():
+                if type(timestamp) is not int or timestamp % 60 or not isinstance(row, (list, tuple)) or len(row) not in (size - 2, size) or row[0] != timestamp:
+                    raise ValueError('Training ' + target + ' requires minute timestamps and ' + str(size - 2) + ' or ' + str(size) + ' columns')
+                source[timestamp] = tuple(row) if len(row) == size else (*row, True, constants.FORMATTEDDATATYPE_FETCHED)
+        self._source = self._sources['kline']
+        self._first = min(self._source) if self._source else None
+        self._precisions = deepcopy(precisions)
+        self._models = {}
+        if self._modelData:
+            from common.neural_networks.inference import createInferenceModel
+            self._models = {code: createInferenceModel(data, device = device) for code, data in self._modelData.items()}
         if self._parameters:
             if not isinstance(self._precisions, dict) or any(type(self._precisions.get(key)) is not int or self._precisions[key] < 0 for key in ('price', 'quantity', 'quote')):
                 raise ValueError('Aggregated/analysis training features require actual symbol precisions: price, quantity, quote')
         self._reset()
 
     def _reset(self):
-        self._raw = {'kline': {}}
-        self._aggregated = {interval: {'kline': {}, **{code: {} for code in settings}}
+        self._raw = {target: {} for target in self.targets}
+        self._aggregated = {interval: {**{target: {} for target in self.targets}, **{code: {} for code in settings}}
                             for interval, settings in self._parameters.items()}
-        self._closed = {interval: {} for interval in self._parameters}
+        self._closed = {interval: {target: {} for target in self.targets} for interval in self._parameters}
         parameters = {interval: {code: settings for code, (_, settings) in values.items()}
                       for interval, values in self._parameters.items()}
         self._engine = _CapturedCombined(self._combined, parameters, self._models, self._combinedLengths) if self._combined else None
@@ -164,16 +196,16 @@ class TrainingFeatureData:
         self._timestamp = None
 
     def _advance(self, timestamp):
-        row = self._source.get(timestamp)
-        if row is not None:
-            self._raw['kline'][timestamp] = row
-        # Shared aggregators understand an explicit missing-data minute.
-        feed = {timestamp: row if row is not None else (timestamp, timestamp + 59, *constants.DUMMYFRAMES['kline'])}
+        # The simulator feeds explicit missing-data minutes to all aggregators.
+        for target, source in self._sources.items():
+            self._raw[target][timestamp] = source.get(timestamp, (timestamp, timestamp + 59, *constants.DUMMYFRAMES[target]))
         deferred, retention = [], {}
         for interval, parameters in self._parameters.items():
             tick = auxiliaries.getNextIntervalTickTimestamp(intervalID = interval, timestamp = timestamp, nTicks = 0)
             container = self._aggregated[interval]
-            aggregator_kline(feed, container['kline'], self._closed[interval], timestamp, tick, interval, self._precisions)
+            for target in self.targets:
+                aggregator = getattr(aggregators, 'aggregator_' + target)
+                aggregator(self._raw[target], container[target], self._closed[interval][target], timestamp, tick, interval, self._precisions)
             keep = {}
             baseKeep = self.nKlines + 1
             for kind in analyzers.ANALYSIS_GENERATIONORDER:
@@ -185,7 +217,8 @@ class TrainingFeatureData:
                         continue
                     try:
                         resultKeep, dataKeep = analyzers.analysisGenerator(kind, intervalID = interval, timestamp = tick,
-                            precisions = self._precisions, klines = container['kline'], depths = {}, aggTrades = {}, metrics = {},
+                            precisions = self._precisions, klines = container['kline'], depths = container.get('depth', {}),
+                            aggTrades = container.get('aggTrade', {}), metrics = container.get('metric', {}),
                             neuralNetworks = self._models, analysisResults = container[code], **settings)
                     except Exception as error:
                         raise ValueError('Training interval analysis failed: ' + str(interval) + '/' + code + ': ' + str(error)) from error
@@ -212,19 +245,20 @@ class TrainingFeatureData:
                 baseKeep = max(baseKeep, self._engine.retention['base'].get(interval, 0) + 1)
                 for code, length in self._engine.retention['analysis'].get(interval, {}).items():
                     keep[code] = max(keep.get(code, 0), length + 1)
-            for code, length in {'kline': baseKeep, **keep}.items():
+            for code, length in {**{target: baseKeep for target in self.targets}, **keep}.items():
                 history = self._aggregated[interval][code]
                 cutoff = getHistoryTimestamp(intervalID = interval, timestamp = timestamp, nTicks = -(length - 1))
                 while history and next(iter(history)) < cutoff:
                     del history[next(iter(history))]
-            closed = self._closed[interval]
-            while len(closed) > baseKeep:
-                del closed[next(iter(closed))]
+            for closed in self._closed[interval].values():
+                while len(closed) > baseKeep:
+                    del closed[next(iter(closed))]
         rawKeep = max([self.nKlines, *(model.getNKlines() for model in self._models.values()),
                        self._engine.retention['raw'] if self._engine is not None else 0])
         cutoff = timestamp - (rawKeep - 1) * 60
-        while self._raw['kline'] and next(iter(self._raw['kline'])) < cutoff:
-            del self._raw['kline'][next(iter(self._raw['kline']))]
+        for history in self._raw.values():
+            while history and next(iter(history)) < cutoff:
+                del history[next(iter(history))]
         self._timestamp = timestamp
 
     def build(self, timestamp):
