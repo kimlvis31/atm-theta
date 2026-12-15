@@ -1,0 +1,373 @@
+"""Offline replay of the unchanged simulator against pinned Git source.
+
+Run only through tests/run_tests.py.  No clock, simulator method, strategy,
+analyzer, sizing, margin, fee or slippage implementation is replaced.  Git
+source is compiled in memory; external fetch/save/export IO is in memory.
+"""
+import copy
+import importlib
+import io
+import json
+import os
+import statistics
+import subprocess
+import sys
+import gc
+import tracemalloc
+import time
+import types
+import unittest
+from collections import Counter
+from pathlib import Path
+from unittest import mock
+
+
+_PROJECT = Path(__file__).resolve().parents[2]
+_SOURCE = 'src/research/core/simulation/simulation.py'
+_REVISION = '7156ed7'
+_BEGIN = 1767225600
+_SYMBOL = 'BTCUSDT'
+
+
+def _originalModule():
+    source = subprocess.check_output(
+        ['git', '--no-replace-objects', 'show', _REVISION + ':' + _SOURCE],
+        cwd = _PROJECT).decode('utf-8-sig')
+    module = types.ModuleType('research.core.simulation._paths_original')
+    module.__file__ = str(_PROJECT / _SOURCE)
+    module.__package__ = 'research.core.simulation'
+    exec(compile(source, module.__file__, 'exec'), module.__dict__)
+    return module
+
+
+class _MemoryIPC:
+    """Transport boundary: production callbacks receive deterministic records."""
+    def __init__(self, rows):
+        self.rows = rows
+        self.requests = []
+        self.pending = []
+
+    def sendFAR(self, targetProcess, functionID, functionParams, farrHandler):
+        requestID = len(self.requests) + 1
+        self.requests.append((targetProcess, functionID, copy.deepcopy(functionParams)))
+        if farrHandler is not None:
+            self.pending.append((requestID, targetProcess, functionID,
+                                 copy.deepcopy(functionParams), farrHandler))
+        return requestID
+
+    def respond(self):
+        pending, self.pending = self.pending, []
+        for requestID, target, functionID, params, callback in pending:
+            if functionID == 'fetchMarketData':
+                begin, end = params['fetchRange']
+                data = [row for row in self.rows.get(params['target'], ()) if begin <= row[0] <= end]
+                result = {'result': 'SDF', 'data': copy.deepcopy(data), 'fetchRange': (begin, end)}
+            elif functionID == 'saveSimulationData':
+                result = {'simulationCode': params['simulationCode'], 'saveResult': True, 'errorMsg': None}
+            else:
+                raise AssertionError('Unexpected external callback: ' + functionID)
+            callback(responder = target, requestID = requestID, functionResult = result)
+
+
+def _configuration(*, ticks = 120, isolated = True, orderType = 'MARKET',
+                   slippage = False, stop = None, export = False):
+    from research.core.cli.simulation_input import validate
+    source = json.loads((_PROJECT / 'scripts/research/simulation/example.json').read_text(encoding = 'utf-8'))
+    source['simulationCode'] = 'offline_paths'
+    source['simulationRange'] = [_BEGIN, _BEGIN + ticks * 60]
+    source['considerSlippage'] = slippage
+    source['analysisExport'] = export
+    position = source['positions'][_SYMBOL]
+    position.update(isolated = isolated, leverage = 2, weightedAssumedRatio = 2)
+    position['dataRanges']['kline'] = [[_BEGIN, _BEGIN + ticks * 60]]
+    position['firstOpenTSs']['kline'] = _BEGIN
+    asset = source['assets']['USDT']
+    asset['weightedAssumedRatio'] = 2
+    asset['_positionSymbols_isolated'] = [_SYMBOL] if isolated else []
+    asset['_positionSymbols_crossed'] = [] if isolated else [_SYMBOL]
+    config = source['tradeConfigurations']['PASSIVE']
+    config.update(isolated = isolated, leverage = 2, orderType = orderType,
+                  fullStopLossImmediate = stop,
+                  orderOffset = None if orderType == 'MARKET' else 0.0005,
+                  teff_functionParams = [0, 0.15, 1, 0, 0.15, 1])
+    analysis = source['currencyAnalysisConfigurations']['SMA20']['0']
+    analysis.update(SMA_0_NSamples = 3, SWING_Master = True,
+                    SWING_0_LineActive = True, SWING_0_SwingRange = 0.005)
+    return validate(source)
+
+
+def _rows(ticks):
+    rows = []
+    for index in range(ticks + 1):
+        # Repeated rises and falls produce actual SWING/TEF position changes.
+        phase = index % 20
+        price = 100 + (phase if phase <= 10 else 20 - phase) * 0.5
+        timestamp = _BEGIN + index * 60
+        rows.append((timestamp, timestamp + 59, price, price + 0.4, price - 0.4,
+                     price + (0.1 if phase < 10 else -0.1), 10, 20.0,
+                     20 * price, 10.0, 10 * price, True, 0))
+    return {'kline': rows}
+
+
+def _fixture(module, **options):
+    ticks = options.get('ticks', 120)
+    params = _configuration(**options)
+    before = copy.deepcopy(params)
+    ipc = _MemoryIPC(_rows(ticks))
+    simulation = module.Simulation(path_project = str(_PROJECT), simulatorIndex = 0,
+                                   ipcA = ipc, creationTime = _BEGIN, **params)
+    simulation.start()
+    ipc.respond()
+    if simulation.getStatus() != 'PROCESSING':
+        raise AssertionError('Simulation startup failed: ' + str(simulation.__dict__))
+    return simulation, ipc, params, before
+
+
+def _complete(simulation, ipc):
+    for _ in range(10000):
+        if simulation.getStatus() == 'COMPLETED':
+            return
+        if simulation.getStatus() == 'ERROR':
+            raise AssertionError('Production simulation raised: ' + str(simulation.__dict__))
+        simulation.process()
+        ipc.respond()
+    raise AssertionError('Production simulation did not reach its save callback')
+
+
+def _snapshot(simulation, ipc):
+    # Order identifiers contain the real monotonic clock. Normalize only that
+    # identifier in observations, preserving symbol, references and all values.
+    orderIDs = {}
+    def canonical(value):
+        if isinstance(value, tuple) and len(value) == 2 and value[0] == _SYMBOL and isinstance(value[1], int):
+            if value not in orderIDs:
+                orderIDs[value] = (_SYMBOL, len(orderIDs) + 1)
+            return orderIDs[value]
+        if isinstance(value, dict):
+            return {canonical(key): canonical(item) for key, item in value.items()}
+        if isinstance(value, (tuple, list)):
+            return tuple(canonical(item) for item in value)
+        if isinstance(value, set):
+            return frozenset(canonical(item) for item in value)
+        from collections import deque
+        if isinstance(value, deque):
+            return tuple(canonical(item) for item in value)
+        return value
+    fields = ('assets', 'positions', 'orders', 'tradeLogs', 'periodicReports',
+              'simulationSummary', 'status', 'procStatus', 'completion',
+              'nextAnalysisTarget', 'errorMsg', 'data_raw', 'data_agg',
+              'data_timestamps', 'data_lastPrepared')
+    state = {name: getattr(simulation, '_Simulation__' + name) for name in fields}
+    # Completion updates occur at real 100 ms scheduling boundaries. Their final
+    # value is compared above; all non-progress transport requests are exact.
+    requests = [request for request in ipc.requests
+                if not (request[1] == 'onSimulationUpdate' and request[2]['updateType'] == 'COMPLETION')]
+    return canonical({'state': state, 'requests': requests})
+
+
+def _prepareDirect(module, case):
+    simulation, ipc, params, before = _fixture(module, ticks = 8, isolated = case != 'cross_account')
+    simulation._Simulation__prepareData(_BEGIN, _BEGIN + 8 * 60)
+    simulation._Simulation__updateAccount(_BEGIN)
+    def handler(action, side, quantity = 0.5, orderType = 'MARKET', strategyID = 'custom', price = 100):
+        return {'type': action, 'side': side, 'sizeType': 'QUANTITY', 'sizeValue': quantity,
+                'tefVal': quantity, 'orderType': orderType, 'price': price,
+                'reduceOnly': action in ('EXIT', 'CLEAR'), 'strategyID': strategyID,
+                'tradeConfigurationCode': 'PASSIVE', 'expiration': None, 'timestamp': _BEGIN}
+    position = simulation._Simulation__positions[_SYMBOL]
+    def execute(item, timestamp = _BEGIN):
+        position['_tradeHandlers'].append(item)
+        simulation._Simulation__processTradeHandlers(_SYMBOL, timestamp)
+        filled = simulation._Simulation__processTrades(_SYMBOL, timestamp)
+        simulation._Simulation__updateAccount(timestamp)
+        return filled
+    def operation():
+        results = []
+        if case == 'allocation':
+            results.append(simulation._Simulation__allocateBalance(_SYMBOL, False))
+            results.append(simulation._Simulation__allocateBalance(_SYMBOL, True))
+            results.append(simulation._Simulation__allocateBalance(_SYMBOL, True))
+            simulation._Simulation__releaseAllocatedBalance(_SYMBOL)
+        elif case == 'pending_cancel':
+            results.append(execute(handler('ENTRY', 'BUY', orderType = 'LIMIT', price = 50)))
+            results.append(bool(position['_orderCreationRequest']))
+            position['_tradeHandlers'].append(handler('CANCEL', 'BUY', 0))
+            simulation._Simulation__processTradeHandlers(_SYMBOL, _BEGIN + 60)
+            results.append(position['_orderCreationRequest'])
+        else:
+            results.append(execute(handler('ENTRY', 'BUY')))
+            results.append(execute(handler('ENTRY', 'BUY', 0.25)))
+            results.append(execute(handler('EXIT', 'SELL', 0.25), _BEGIN + 60))
+            if case == 'liquidation':
+                position['liquidationPrice'] = 101.0
+                results.append(simulation._Simulation__processTrades(_SYMBOL, _BEGIN + 120))
+                simulation._Simulation__updateAccount(_BEGIN + 120)
+            else:
+                results.append(execute(handler('CLEAR', 'SELL'), _BEGIN + 120))
+            simulation._Simulation__updateWalletBalanceTrendAnalysis(_BEGIN + 120)
+            simulation._Simulation__updatePeriodicReport(_BEGIN + 120)
+            simulation._Simulation__simulationSummary = simulation._Simulation__generateSimulationSummary()
+        return results
+    return operation, simulation, ipc, params, before
+
+
+class SimulationPathsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.original = _originalModule()
+        cls.current = importlib.import_module('research.core.simulation.simulation')
+
+    def testProcessActualAnalysisStrategyFillAccountAndSave(self):
+        cases = ({}, {'isolated': False}, {'orderType': 'LIMIT'},
+                 {'slippage': True}, {'stop': 0.002})
+        for options in cases:
+            outputs = []
+            for module in (self.original, self.current):
+                simulation, ipc, params, before = _fixture(module, **options)
+                calls = Counter()
+                def observe(frame, event, arg):
+                    if event == 'call':
+                        calls[frame.f_code.co_name] += 1
+                previous = sys.getprofile()
+                try:
+                    sys.setprofile(observe)
+                    _complete(simulation, ipc)
+                finally:
+                    sys.setprofile(previous)
+                self.assertEqual(params, before, 'Constructor inputs changed')
+                self.assertGreater(len(simulation._Simulation__tradeLogs), 0)
+                self.assertEqual(len([r for r in ipc.requests if r[1] == 'saveSimulationData']), 1)
+                for method in ('process', '__prepareData', '__handleKlines', '__processTradeHandlers',
+                               '__processTrades', '__processTrade', '__updateAccount',
+                               '__generateAnalysis', 'analysisGenerator', 'linearizeAnalysis',
+                               'evaluateTradingDecision', '__handleAnalysisResults',
+                               '__saveTradeLog', '__generateSimulationSummary'):
+                    self.assertGreater(calls[method], 0, (options, method))
+                outputs.append(_snapshot(simulation, ipc))
+            with self.subTest(options = options):
+                self.assertEqual(outputs[0], outputs[1])
+
+    def testTEFMinuteCancellationAndGenericPersistenceMatchPinnedSource(self):
+        for strategyID in ('tef', 'custom'):
+            outputs = []
+            for module in (self.original, self.current):
+                simulation, ipc, params, before = _fixture(module, ticks = 1)
+                simulation._Simulation__prepareData(_BEGIN, _BEGIN + 60)
+                simulation._Simulation__updateAccount(_BEGIN)
+                simulation._Simulation__orderCreationRequest_generate(
+                    _SYMBOL, 'ENTRY', 'LIMIT', 'BUY', 0.5, 50.0, strategyID = strategyID)
+                _complete(simulation, ipc)
+                self.assertEqual(params, before)
+                self.assertEqual(bool(simulation._Simulation__orders), strategyID == 'custom')
+                self.assertEqual(simulation._Simulation__positions[_SYMBOL]['_orderCreationRequest'] is not None,
+                                 strategyID == 'custom')
+                outputs.append(_snapshot(simulation, ipc))
+            with self.subTest(strategyID = strategyID):
+                self.assertEqual(outputs[0], outputs[1])
+
+    def testActualAnalysisExportUsesOnlyMemoryStorage(self):
+        outputs = []
+        for module in (self.original, self.current):
+            simulation, ipc, params, before = _fixture(module, ticks = 30, export = True)
+            arrays, descriptors, directories = {}, {}, []
+            class Writer(io.StringIO):
+                def __init__(self, path):
+                    super().__init__()
+                    self.path = path
+                def close(self):
+                    if not self.closed:
+                        descriptor = json.loads(self.getvalue())
+                        self.assertTimestamp(descriptor.pop('genTime_ns'))
+                        descriptors[Path(self.path).name] = descriptor
+                    super().close()
+                @staticmethod
+                def assertTimestamp(value):
+                    if not isinstance(value, int) or value <= 0:
+                        raise AssertionError('Invalid export generation timestamp')
+            path = types.SimpleNamespace(join = os.path.join, exists = lambda path: False)
+            storage = types.SimpleNamespace(path = path, makedirs = directories.append)
+            arraysAPI = types.SimpleNamespace(array = module.numpy.array, float64 = module.numpy.float64,
+                                              save = lambda file, arr: arrays.update({Path(file).name:
+                                                  [[None if value != value else value for value in row]
+                                                   for row in arr.tolist()]}))
+            with mock.patch.dict(module.__dict__, os = storage, numpy = arraysAPI,
+                                 open = lambda path, mode: Writer(path)):
+                _complete(simulation, ipc)
+            self.assertEqual(params, before)
+            self.assertEqual(len(arrays), 1)
+            self.assertEqual(len(descriptors), 1)
+            self.assertEqual(len(directories), 2)
+            outputs.append((_snapshot(simulation, ipc), arrays, descriptors, directories))
+        self.assertEqual(outputs[0], outputs[1])
+
+    def testPeakPythonAllocations(self):
+        if tracemalloc.is_tracing():
+            self.skipTest('Requires a private allocation tracing interval')
+        for orderType in ('MARKET', 'LIMIT'):
+            peaks = {'original': [], 'current': []}
+            for iteration in range(4):
+                implementations = [('original', self.original), ('current', self.current)]
+                if iteration % 2:
+                    implementations.reverse()
+                for name, module in implementations:
+                    simulation, ipc, params, before = _fixture(module, ticks = 240, orderType = orderType)
+                    gc.collect()
+                    tracemalloc.start()
+                    try:
+                        _complete(simulation, ipc)
+                        peaks[name].append(tracemalloc.get_traced_memory()[1])
+                    finally:
+                        tracemalloc.stop()
+                    self.assertEqual(params, before)
+                    self.assertTrue(simulation._Simulation__tradeLogs)
+            print('SIMULATION_PEAK_BYTES', orderType, peaks)
+
+    def testMajorOrderAccountAndLiquidationPathsMatchPinnedSource(self):
+        for case in ('allocation', 'isolated_account', 'cross_account', 'pending_cancel', 'liquidation'):
+            outputs = []
+            for module in (self.original, self.current):
+                operation, simulation, ipc, params, before = _prepareDirect(module, case)
+                result = operation()
+                self.assertEqual(params, before)
+                outputs.append((result, _snapshot(simulation, ipc)))
+            with self.subTest(case = case):
+                self.assertEqual(outputs[0], outputs[1])
+
+    def testAlternatingPinnedAndCurrentBenchmark(self):
+        rounds = int(os.environ.get('ATM_SIMULATION_BENCHMARK_ROUNDS', '7'))
+        self.assertGreaterEqual(rounds, 3)
+        cases = ('process_market', 'process_limit', 'allocation', 'isolated_account',
+                 'cross_account', 'pending_cancel', 'liquidation')
+        for case in cases:
+            samples = {'original': [], 'current': []}
+            expected = None
+            for iteration in range(rounds + 1):
+                # Discard one warmup pair; alternate the first implementation.
+                implementations = [('original', self.original), ('current', self.current)]
+                if iteration % 2:
+                    implementations.reverse()
+                for name, module in implementations:
+                    if case.startswith('process_'):
+                        options = {'ticks': 240, 'orderType': 'LIMIT' if case.endswith('limit') else 'MARKET'}
+                        simulation, ipc, params, before = _fixture(module, **options)
+                        operation = lambda: _complete(simulation, ipc)
+                    else:
+                        operation, simulation, ipc, params, before = _prepareDirect(module, case)
+                    begin = time.perf_counter_ns()
+                    result = operation()
+                    elapsed = time.perf_counter_ns() - begin
+                    output = (result, _snapshot(simulation, ipc))
+                    self.assertEqual(params, before)
+                    if expected is None:
+                        expected = output
+                    else:
+                        self.assertEqual(output, expected, (case, name, iteration))
+                    if iteration:
+                        samples[name].append(elapsed / 1e6)
+            report = {'case': case, 'rounds': rounds, 'unit': 'ms',
+                      'equalInputs': True, 'equalOutputs': True}
+            for name, values in samples.items():
+                report[name] = {'mean': statistics.mean(values), 'median': statistics.median(values),
+                                'minimum': min(values), 'maximum': max(values), 'samples': values}
+            report['currentOverOriginalMedian'] = report['current']['median'] / report['original']['median']
+            print('SIMULATION_PATH_BENCHMARK ' + json.dumps(report, sort_keys = True), flush = True)

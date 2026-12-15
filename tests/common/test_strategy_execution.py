@@ -40,7 +40,8 @@ class StrategyExecutionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.Account = _loadClass('src/live/core/trading/accounts/account.py', 'Account')
-        cls.Simulation = _loadClass('src/research/core/simulation/simulation.py', 'Simulation')
+        from research.core.simulation.simulation import Simulation
+        cls.Simulation = Simulation
 
     def fixture(self, live = True, quantity = 0.0):
         klass = self.Account if live else self.Simulation
@@ -140,6 +141,29 @@ class StrategyExecutionTests(unittest.TestCase):
                 self.assertEqual(request['orderParams']['quantity'], 0.5)
                 for key in ('strategyID', 'tradeConfigurationCode', 'expiration', 'sizeType', 'sizeValue'):
                     self.assertNotIn(key, request['orderParams'])
+
+    def testEquivalentOrderRequestsAcrossCores(self):
+        for orderType in ('MARKET', 'LIMIT'):
+            for side in ('BUY', 'SELL'):
+                for action, amount in (('ENTRY', .125), ('EXIT', .25), ('CLEAR', 0)):
+                    with self.subTest(orderType = orderType, side = side, action = action):
+                        requests = []
+                        for live in (True, False):
+                            quantity = 0 if action == 'ENTRY' else (-1 if side == 'BUY' else 1)
+                            instance, position = self.fixture(live, quantity = quantity)
+                            price = 99.5 if side == 'BUY' else 100.5
+                            position['_tradeHandlers'].append(self.handler(
+                                action, side, sizeValue = amount, orderType = orderType,
+                                price = price if orderType == 'LIMIT' else None,
+                                reduceOnly = action != 'ENTRY'))
+                            self.process(instance, live)
+                            request = position['_orderCreationRequest']
+                            self.assertIsNotNone(request)
+                            params = request['orderParams']
+                            requests.append((request['logicSource'], request['targetQuantity'],
+                                             params['symbol'], params['type'], params['side'],
+                                             params['quantity'], params.get('price')))
+                        self.assertEqual(*requests)
 
     def testBothExecutorsDiscardExpiredHandlerBeforeDispatch(self):
         for live in (True, False):

@@ -92,6 +92,22 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testEquivalentTEFDecisionsAcrossCores(self):
+        timestamp = int(time.time())//60*60
+        for values in product((-1, 0, 1), ('BOTH', 'SHORT', 'LONG'),
+                              (None, ('SHORT', timestamp-60), ('LONG', timestamp-60)),
+                              (None, 0, 1), (False,), ('SPDDEFAULT', 'MMACDDEFAULT')):
+            outcomes = []
+            for module in (account, simulation):
+                run, args, queue, tracker, output = decision(module, timestamp, *values)
+                run(*args)
+                self.assertFalse(output.errors, output.errors)
+                # Live resolves ADAPTIVE pricing only at dispatch.
+                fields = ('type', 'side', 'strategyID', 'tradeConfigurationCode', 'timestamp',
+                          'sizeType', 'sizeValue', 'tefVal', 'reduceOnly', 'expiration')
+                outcomes.append(([tuple(h[key] for key in fields) for h in queue], tracker))
+            self.assertEqual(*outcomes, msg = str(values))
+
     def testNamedStrategySeesDetachedDataInBothCores(self):
         timestamp = int(time.time())//60*60
         observed = []

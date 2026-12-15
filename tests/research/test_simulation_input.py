@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import copy
+import importlib
 import json
 import time
 import types
@@ -21,6 +22,13 @@ def loadNode(relativePath, name, **dependencies):
     tree = ast.parse(path.read_text(encoding = 'utf-8'))
     node = next(node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name)
     namespace = dict(dependencies, __name__ = 'simulation_input_test_runtime')
+    if relativePath == 'src/research/core/simulation/simulation.py' and name == 'Simulation':
+        # Startup still uses the supplied local boundaries; inherited methods
+        # come from their unchanged production component classes.
+        for suffix, part in (('Account', 'account'), ('Orders', 'orders'),
+                             ('Execution', 'execution'), ('Reporting', 'reporting')):
+            namespace['Simulation' + suffix] = importlib.import_module(
+                'research.core.simulation.' + part).Simulation
     exec(compile(ast.Module(body = [node], type_ignores = []), str(path), 'exec'), namespace)
     return namespace[name]
 

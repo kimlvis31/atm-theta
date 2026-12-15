@@ -29,6 +29,13 @@ def loadCoreClass(relativePath, className, **dependencies):
     tree = ast.parse(sourcePath.read_text(encoding = 'utf-8'))
     classNode = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == className)
     namespace = dict(dependencies, __name__ = 'research_core_test_runtime')
+    if relativePath == 'src/research/core/simulation/simulation.py' and className == 'Simulation':
+        # Preserve the production inheritance while retaining these tests' local
+        # analysis/model boundaries in the unchanged orchestration methods.
+        for suffix, part in (('Account', 'account'), ('Orders', 'orders'),
+                             ('Execution', 'execution'), ('Reporting', 'reporting')):
+            namespace['Simulation' + suffix] = importlib.import_module(
+                'research.core.simulation.' + part).Simulation
     exec(compile(ast.Module(body = [classNode], type_ignores = []), str(sourcePath), 'exec'), namespace)
     return namespace[className]
 
