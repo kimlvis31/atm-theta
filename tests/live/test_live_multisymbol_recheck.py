@@ -79,6 +79,9 @@ def boundary_comparison(saved, symbols, lower, upper):
             agg = saved['aggtrades'].get((symbol, minute))
             kvals = {'volume': None if kline is None else kline[3],
                      'ntrades': None if kline is None else kline[2]}
+            if agg is None and finite(kvals['volume']) and kvals['volume'] > 0:
+                emit('boundary_positive_without_agg', symbol=symbol, minute=minute,
+                     kline_volume=kvals['volume'], kline_ntrades=kvals['ntrades'])
             avals = {'volume': None, 'ntrades': None}
             if agg is not None:
                 for metric, parts in (('volume', agg[2:4]), ('ntrades', agg[4:6])):
@@ -191,6 +194,115 @@ def confirm(conn, symbols, lower, upper, boundaries=False):
          relative_tolerance=RTOL, absolute_tolerance=ATOL,
          limitation='Four separate autocommit reads; no atomic snapshot or proof of permanent loss. '
                     'Metric values are stored per minute; five-minute buckets describe observed coverage only.')
+
+
+def boundary_benchmark(conn, symbols, lower, upper):
+    """One read-only query pass, then replay identical rows for both implementations."""
+    import contextlib
+    import io
+    import statistics
+    import subprocess
+
+    revision = '28b93b45e781d9cfdde5743ad3f3f2fe64536a75'
+    source = subprocess.run(
+        ['git', 'show', revision+':tests/live/test_live_multisymbol_recheck.py'],
+        cwd=ROOT, check=True, capture_output=True, encoding='utf-8').stdout
+    names = ('boundary_comparison', 'confirm')
+    definitions = [node for node in ast.parse(source).body
+                   if isinstance(node, ast.FunctionDef) and node.name in names]
+    if len(definitions) != len(names):
+        raise ValueError('baseline functions missing')
+    baseline = dict(globals())
+    exec(compile(ast.Module(body=definitions, type_ignores=[]), '<boundary baseline>', 'exec'), baseline)
+    records = []
+
+    class RecordingCursor:
+        def __enter__(self):
+            self.cursor = conn.cursor()
+            return self
+
+        def __exit__(self, *args):
+            self.cursor.close()
+
+        def execute(self, query, params):
+            self.query, self.params = query, params
+            self.cursor.execute(query, params)
+
+        def fetchall(self):
+            rows = self.cursor.fetchall()
+            records.append((self.query, self.params, rows))
+            return rows
+
+    class RecordingConnection:
+        def cursor(self):
+            return RecordingCursor()
+
+    class ReplayCursor:
+        def __init__(self, record):
+            self.record = record
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def execute(self, query, params):
+            if (query, params) != self.record[:2]:
+                raise ValueError('replay query differs from recorded query')
+
+        def fetchall(self):
+            return self.record[2]
+
+    class ReplayConnection:
+        def __init__(self):
+            self.index = 0
+
+        def cursor(self):
+            record = records[self.index]
+            self.index += 1
+            return ReplayCursor(record)
+
+    # Preserve the normal output from the single database pass.
+    confirm(RecordingConnection(), symbols, lower, upper, boundaries=True)
+    tables = ('klines', 'depths', 'aggtrades', 'metrics')
+    if len(records) != len(tables):
+        raise ValueError('unexpected recorded query count')
+    saved = {table: {(row[0], int(row[1])): row[2:] for row in record[2]}
+             for table, record in zip(tables, records)}
+
+    def run(path, version):
+        output = io.StringIO()
+        comparison = baseline['boundary_comparison'] if version == 'baseline' else boundary_comparison
+        confirmation = baseline['confirm'] if version == 'baseline' else confirm
+        start = time.perf_counter()
+        with contextlib.redirect_stdout(output):
+            if path == 'boundary_comparison':
+                comparison(saved, symbols, lower, upper)
+            else:
+                replay = ReplayConnection()
+                confirmation(replay, symbols, lower, upper, boundaries=True)
+                if replay.index != len(records):
+                    raise ValueError('replay query count differs')
+        elapsed = time.perf_counter() - start
+        lines = output.getvalue().splitlines()
+        existing = [line for line in lines if json.loads(line)['event'] != 'boundary_positive_without_agg']
+        return elapsed, existing
+
+    for path in names:
+        samples = {'baseline': [], 'modified': []}
+        for pair in range(21):
+            outputs = {}
+            order = ('baseline', 'modified') if pair % 2 == 0 else ('modified', 'baseline')
+            for version in order:
+                elapsed, outputs[version] = run(path, version)
+                samples[version].append(elapsed)
+            if outputs['baseline'] != outputs['modified']:
+                raise ValueError('existing boundary output differs: '+path)
+        emit('boundary_benchmark', path=path, baseline_revision=revision, pairs=21,
+             existing_output_equal=True, input='one read-only query pass; identical rows replayed',
+             seconds={version: dict(mean=statistics.mean(values), median=statistics.median(values))
+                      for version, values in samples.items()})
 
 
 def metric_ranges(conn, symbols, lower, upper):
@@ -927,7 +1039,10 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                 elif mode == 'compressed_coverage':
                     compressed_coverage(conn, symbols)
                 elif mode in ('confirm', 'boundaries'):
-                    confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
+                    if mode == 'boundaries' and os.environ.get('ATM_MULTI_BOUNDARY_BENCH') == '1':
+                        boundary_benchmark(conn, symbols, lower, upper)
+                    else:
+                        confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
                 elif mode == 'archived_recent':
                     archived(conn, path, symbols, lower, upper, recent=True)
                 else:
