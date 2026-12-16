@@ -3,7 +3,7 @@
 실행: tests/run_tests.py test_inference_live_load
 ATM_NNA_LIVE_LOAD=1, ATM_NNA_LIVE_MONITOR=<paper_monitor_22.jsonl> 필수.
 선택: ATM_NNA_LIVE_MODES=local,service / ATM_NNA_LIVE_ROUNDS=5 (5..10),
-ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:100,10,50,200),
+ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:100,10,50,200 또는10,adaptive,100),
 ATM_NNA_LIVE_GPU_MIN_FREE_GB=1.25 / ATM_NNA_LIVE_TIMEOUT=180.
 별도 실행의 replay 고정에는 ATM_NNA_LIVE_REPLAY_END_BAR를 사용합니다.
 실제 CAC/모델 metadata/monitor는 읽기만 하며 주문, DB, Live 연결은 없습니다.
@@ -382,8 +382,10 @@ class InferenceLiveLoadTests(unittest.TestCase):
         modes = [mode for mode in ('local', 'service') if mode in modes]
         workloads = os.environ.get('ATM_NNA_LIVE_WORKLOADS', 'same_bar,replay').split(',')
         self.assertTrue(workloads and len(workloads) == len(set(workloads)) and set(workloads) <= {'same_bar', 'replay'})
-        periods = [float(value) for value in os.environ.get('ATM_NNA_LIVE_PERIODS', '100').split(',')]
-        self.assertTrue(periods and all(math.isfinite(value) and 0 <= value <= 1000 for value in periods))
+        periods = ['adaptive' if value.strip() == 'adaptive' else float(value)
+                   for value in os.environ.get('ATM_NNA_LIVE_PERIODS', '100').split(',')]
+        self.assertTrue(periods and all(value == 'adaptive' or math.isfinite(value) and 0 <= value <= 1000
+                                        for value in periods))
         reserve = max(1.0, float(os.environ.get('ATM_NNA_LIVE_GPU_MIN_FREE_GB', '1.25'))) * GIB
         endBar = os.environ.get('ATM_NNA_LIVE_REPLAY_END_BAR')
         schedule = loadSchedule(os.environ['ATM_NNA_LIVE_MONITOR'], rounds,
@@ -437,7 +439,12 @@ class InferenceLiveLoadTests(unittest.TestCase):
         latest, setup, workloadsResult, preflights = {}, [], {}, []
         primed = set()
         timeout = float(os.environ.get('ATM_NNA_LIVE_TIMEOUT', '180'))
-        result = {'mode': mode, 'period_ms': period, 'status': 'running'}
+        adaptive = period == 'adaptive'
+        effectivePeriod = 100 if adaptive else period
+        result = {'mode': mode, 'period_ms': effectivePeriod, 'adaptive': adaptive, 'status': 'running'}
+        if adaptive:
+            result['batch_policy'] = {'name': 'adaptive', 'first_request_max_wait_ms': 100,
+                                      'same_model_last_arrival_wait_ms': 10}
         began = time.perf_counter_ns()
         lastProbe = 0
         gpu = _gpuMemory()
@@ -538,7 +545,8 @@ class InferenceLiveLoadTests(unittest.TestCase):
             checkHeadroom(512 * MIB, 'Before adding the first process/context')
             if mode == 'service':
                 from common.neural_networks.inference_service import InferenceService
-                service = InferenceService(project, period_ms=period)
+                service = (InferenceService(project, period_ms=100, adaptive=True) if adaptive
+                           else InferenceService(project, period_ms=period))
                 service.start()
             # Serial startup permits a measured VRAM gate before each next model
             # and next CUDA context; this phase is never a throughput measurement.

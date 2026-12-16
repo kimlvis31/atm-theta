@@ -231,6 +231,61 @@ def _clientWorker(connection, project, code, endpoint, device, samples, referenc
 
 
 class InferenceServiceTests(unittest.TestCase):
+    def test_adaptive_batch_queue_deadlines_order_and_completeness(self):
+        from common.neural_networks.inference_service import AdaptiveBatchQueue
+
+        queue = AdaptiveBatchQueue()
+        queue.add('model-a', 'a0', 10.000)
+        self.assertAlmostEqual(queue.next_deadline(), 10.010)
+        queue.add('model-a', 'a1', 10.006)
+        self.assertAlmostEqual(queue.next_deadline(), 10.016)
+        queue.add('model-b', 'b0', 10.007)
+        # Another model's traffic cannot keep model-a's quiet window open.
+        self.assertAlmostEqual(queue.next_deadline(), 10.016)
+        self.assertIsNone(queue.pop_ready(10.015999))
+        self.assertEqual(queue.pop_ready(10.016001), ('model-a', ['a0', 'a1']))
+        self.assertEqual(queue.pop_ready(10.017001), ('model-b', ['b0']))
+        self.assertIsNone(queue.pop_ready(10.100))
+
+        # Repeated same-model arrivals extend the quiet window, but never past
+        # 100ms from that model's first arrival.
+        cappedItems = []
+        for index in range(13):
+            item = 'c' + str(index)
+            cappedItems.append(item)
+            queue.add('capped-model', item, 20.000 + index * 0.008)
+            self.assertAlmostEqual(queue.next_deadline(), min(20.100, 20.010 + index * 0.008))
+        queue.add('capped-model', 'c13', 20.099)
+        cappedItems.append('c13')
+        self.assertAlmostEqual(queue.next_deadline(), 20.100)
+        self.assertIsNone(queue.pop_ready(20.099999))
+        self.assertEqual(queue.pop_ready(20.100001), ('capped-model', cappedItems))
+
+        # Arrivals after a batch deadline start a fresh batch; every item is
+        # returned once and in arrival order.
+        queue.add('late-model', 'old', 30.000)
+        queue.add('late-model', 'new', 30.011)
+        self.assertEqual(queue.pop_ready(30.010001), ('late-model', ['old']))
+        self.assertEqual(queue.pop_ready(30.021001), ('late-model', ['new']))
+        self.assertIsNone(queue.pop_ready(30.100))
+
+    def test_adaptive_service_option_is_explicit_and_fixed_mode_default_is_compatible(self):
+        from common.neural_networks.inference_service import InferenceService
+
+        # Constructor compatibility is checked without starting any service process.
+        project = Path(__file__).resolve().parents[2]
+        fixed = InferenceService(project, period_ms=100)
+        adaptive = InferenceService(project, period_ms=100, adaptive=True)
+        try:
+            self.assertFalse(fixed.adaptive)
+            self.assertTrue(adaptive.adaptive)
+            self.assertEqual(fixed.period_ms, adaptive.period_ms)
+            self.assertFalse(fixed.stats()['alive'])
+            self.assertFalse(adaptive.stats()['alive'])
+        finally:
+            fixed.close()
+            adaptive.close()
+
     @unittest.skipIf(os.environ.get('ATM_SERVICE_BENCH') == '1', 'Lifecycle smoke runs separately from benchmark')
     def test_lifecycle_and_owner_isolation(self):
         from concurrent.futures import ThreadPoolExecutor

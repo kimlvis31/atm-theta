@@ -5,6 +5,7 @@ opened exclusively by the service. A client is local to one Analyzer process.
 """
 from copy import deepcopy
 from dataclasses import dataclass
+import heapq
 import multiprocessing
 from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
@@ -32,6 +33,91 @@ class InferenceServiceError(RuntimeError):
 
 class _ServiceRestart(InferenceServiceError):
     pass
+
+
+class AdaptiveBatchQueue:
+    """Arrival-time scheduler with a 10ms idle gap and a 100ms batch cap.
+
+    Add arrivals in queue-registration order before polling the current time.
+    Items are opaque; each ready result preserves their order within its model.
+    """
+    def __init__(self):
+        self._pending = {}
+        self._ready = []
+        self._order = 0
+        self._lastArrival = float('-inf')
+
+    def _expire(self, now):
+        expired = [(batch['deadline'], batch['order'], key)
+                   for key, batch in self._pending.items() if batch['deadline'] <= now]
+        for deadline, order, key in expired:
+            batch = self._pending.pop(key)
+            heapq.heappush(self._ready, (deadline, order, key, batch['items']))
+
+    def add(self, modelKey, item, arrived_at):
+        if type(arrived_at) not in (int, float) or not numpy.isfinite(arrived_at) or arrived_at < self._lastArrival:
+            raise ValueError('Adaptive arrivals must have finite nondecreasing timestamps')
+        self._expire(arrived_at)
+        self._lastArrival = arrived_at
+        batch = self._pending.get(modelKey)
+        if batch is None:
+            self._pending[modelKey] = {'first': arrived_at, 'deadline': arrived_at + 0.010,
+                                       'order': self._order, 'items': [item]}
+            self._order += 1
+        else:
+            batch['deadline'] = min(batch['first'] + 0.100, arrived_at + 0.010)
+            batch['items'].append(item)
+
+    def pop_ready(self, now):
+        self._expire(now)
+        if not self._ready:
+            return None
+        deadline, order, key, items = heapq.heappop(self._ready)
+        return key, items
+
+    def next_deadline(self):
+        deadlines = [batch['deadline'] for batch in self._pending.values()]
+        if self._ready:
+            deadlines.append(self._ready[0][0])
+        return min(deadlines) if deadlines else None
+
+
+class _ArrivalQueue(queue.Queue):
+    def _put(self, item):
+        # Queue._put runs under its mutex: timestamp the registration itself,
+        # so a preempted producer cannot backdate an already expired batch.
+        super()._put((time.monotonic(), item))
+
+
+def _collectAdaptive(channel, scheduler, stop):
+    while not stop.is_set():
+        drained = False
+        lastArrival = None
+        for _ in range(1024):
+            checkedAt = time.monotonic()
+            try:
+                arrived, item = channel.get_nowait()
+            except queue.Empty:
+                drained = True
+                break
+            scheduler.add(item[1]['modelKey'], item, arrived)
+            lastArrival = arrived
+        # If a backlog remains, advance only through processed arrival times.
+        # Earlier queued arrivals must get their chance to join/extend a batch
+        # before wall-clock expiry is considered. Expired batches go first.
+        ready = scheduler.pop_ready(checkedAt if drained else lastArrival)
+        if ready is not None:
+            return ready[1]
+        if not drained:
+            continue
+        deadline = scheduler.next_deadline()
+        timeout = 0.1 if deadline is None else min(0.1, max(0, deadline - time.monotonic()))
+        try:
+            arrived, item = channel.get(timeout = timeout)
+        except queue.Empty:
+            continue
+        scheduler.add(item[1]['modelKey'], item, arrived)
+    return []
 
 
 @dataclass
@@ -102,11 +188,14 @@ def _rssBytes():
 
 
 class InferenceService:
-    def __init__(self, path_project, period_ms = 100):
+    def __init__(self, path_project, period_ms = 100, adaptive = False):
         if type(period_ms) not in (int, float) or not numpy.isfinite(period_ms) or period_ms < 0:
             raise ValueError('period_ms must be finite and nonnegative')
+        if type(adaptive) is not bool:
+            raise ValueError('adaptive must be a boolean')
         self.path_project = os.fspath(path_project)
         self.period_ms = float(period_ms)
+        self.adaptive = adaptive
         self._context = multiprocessing.get_context('spawn')
         self._port = self._context.RawValue('i', 0)
         self._authkey = os.urandom(32)
@@ -139,7 +228,7 @@ class InferenceService:
         self._startup_deadline = time.monotonic() + _TIMEOUT
         self._failure_recorded = False
         self._process = self._context.Process(target = _serve,
-            args = (self.path_project, self.period_ms, self._port, self._authkey,
+            args = (self.path_project, self.period_ms, self.adaptive, self._port, self._authkey,
                     self._generation.value, self._active, self._stats, self._history, self._ready, os.getpid()),
             name = 'NNA-Inference-Service', daemon = True)
         try:
@@ -222,7 +311,7 @@ class InferenceService:
         result.update(pid = self._process.pid if self._process is not None else None,
                       generation = self._generation.value,
                       alive = self._process is not None and self._process.is_alive(),
-                      period_ms = self.period_ms, last_error = self._last_error)
+                      period_ms = self.period_ms, adaptive = self.adaptive, last_error = self._last_error)
         count = result['batches']
         indices = range(max(0, count - _HISTORY_SIZE), count)
         history = self._history[:]
@@ -495,7 +584,7 @@ class _ModelProxy:
                         raise TimeoutError('Inference recovery timed out')
 
 
-def _serve(path_project, period_ms, port, authkey, generation, active, stats, history, ready, parentPid):
+def _serve(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid):
     import torch
     from common.neural_networks.inference import _resolveDevice, createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
@@ -510,7 +599,8 @@ def _serve(path_project, period_ms, port, authkey, generation, active, stats, hi
     lock = threading.RLock()
     statsLock = threading.Lock()
     stop = threading.Event()
-    execution = {'cpu': queue.Queue(maxsize = 1024), 'cuda': queue.Queue(maxsize = 1024)}
+    queueType = _ArrivalQueue if adaptive else queue.Queue
+    execution = {'cpu': queueType(maxsize = 1024), 'cuda': queueType(maxsize = 1024)}
 
     def acceptConnections():
         def receive(connection, channel):
@@ -584,25 +674,31 @@ def _serve(path_project, period_ms, port, authkey, generation, active, stats, hi
 
     def worker(device):
         channel = execution[device]
+        scheduler = AdaptiveBatchQueue() if adaptive else None
         while not stop.is_set():
-            try:
-                pending = [channel.get(timeout = 0.1)]
-            except queue.Empty:
-                continue
-            period = period_ms / 1000.0
-            now = time.monotonic()
-            batchDeadline = (int(now / period) + 1) * period if period else now
-            while len(pending) < 1024:
+            if adaptive:
+                pending = _collectAdaptive(channel, scheduler, stop)
+                if not pending:
+                    continue
+            else:
                 try:
-                    if period_ms == 0:
-                        pending.append(channel.get_nowait())
-                    else:
-                        remaining = batchDeadline - time.monotonic()
-                        if remaining <= 0:
-                            break
-                        pending.append(channel.get(timeout = remaining))
+                    pending = [channel.get(timeout = 0.1)]
                 except queue.Empty:
-                    break
+                    continue
+                period = period_ms / 1000.0
+                now = time.monotonic()
+                batchDeadline = (int(now / period) + 1) * period if period else now
+                while len(pending) < 1024:
+                    try:
+                        if period_ms == 0:
+                            pending.append(channel.get_nowait())
+                        else:
+                            remaining = batchDeadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            pending.append(channel.get(timeout = remaining))
+                    except queue.Empty:
+                        break
             groups = {}
             for request, owner, model in pending:
                 try:
