@@ -8,6 +8,7 @@ samples per scope). Add ATM_FIRST_OPEN_MEMORY=1 in a separate invocation for
 one tracemalloc measurement per scope instead of timings. No network/DB used.
 ATM_MEMORY_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate diagnostic
 methods with fixed offline 50-symbol inputs; raw scan/full-format samples print.
+ATM_BINANCE_TIMEOUT_SPEED=1 compares unchanged 00da98e and candidate Binance timeout paths.
 ATM_CONNECTION_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate connection
 checks and initialized available/unavailable/recovery paths with offline inputs.
 """
@@ -222,6 +223,12 @@ class MetricHTTPCheckpoint(unittest.TestCase):
         from live.core.exchange.binance_api import BinanceAPIManager
         self.api = BinanceAPIManager.__new__(BinanceAPIManager)
         self.api._BinanceAPIManager__binance_fetchBlock = False
+        # Match the metric state created by __initializeStreamingDataForSymbol.
+        self.api._BinanceAPIManager__binance_TWM_StreamingData = {
+            'ONTUSDT': {'metrics': {'metrics': {}, 'waitingFetch': False, 'buffer': [],
+                                   'lastStream': None, 'lastInterval': None,
+                                   'pollingStandBy': None, 'pollingRetry': None},
+                        'updatedTypes': 0b0000}}
         self.rate = Mock(return_value=True)
         self.api._BinanceAPIManager__checkAPIRateLimit = self.rate
         self.logger = Mock()
@@ -1786,6 +1793,263 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
             sock.connect.side_effect = None
             self.invoke(api)
             self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+
+    def collecting(self, module, api, client):
+        # External client/socket responses only; production checks remain intact.
+        client.API_KEY = None
+        client.API_SECRET = None
+        manager = api._BinanceAPIManager__binance_TWM
+        manager.is_alive.return_value = True
+        api._BinanceAPIManager__binance_TWM_Connections = {
+            1: dict(status=module.TWMSTATUS_READY, connectionName_market='market-1',
+                    connectionName_public='public-1', buffer=deque([{'offline': True}]), symbols=set(f'SYMBOL{index:02d}' for index in range(50)))}
+        api._BinanceAPIManager__binance_TWM_StreamingData = {
+            f'SYMBOL{index:02d}': dict(subscriptions=[('offline', index)], depth=list(range(99)))
+            for index in range(50)}
+        manager.reset_mock()
+        return manager
+
+    def test_binance_read_timeout_single_preserves_then_resumes_and_rearms(self):
+        from live.core.exchange import binance_api as module
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            manager = self.collecting(module, api, client)
+            symbols = api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols
+            streams = api._BinanceAPIManager__binance_TWM_StreamingData
+            connections = api._BinanceAPIManager__binance_TWM_Connections
+            exchange_reads = client.futures_exchange_info.call_count
+            for _ in range(2):
+                client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('secret-timeout')
+                self.invoke(api)
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertTrue(api._BinanceAPIManager__loopSleepDeterminer())
+                self.assertEqual(api._BinanceAPIManager__connection_binance, -1)
+                self.assertIs(api._BinanceAPIManager__binance_client_default, client)
+                self.assertIs(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols, symbols)
+                self.assertIs(api._BinanceAPIManager__binance_TWM_StreamingData, streams)
+                self.assertIs(api._BinanceAPIManager__binance_TWM_Connections, connections)
+                self.assertEqual(len(streams), 50)
+                self.assertTrue(all(row['depth'] == list(range(99)) for row in streams.values()))
+                rejected = api._BinanceAPIManager__far_setPositionLeverage('TRADEMANAGER', 1, 'offline', 'SYMBOL00', 2)
+                self.assertEqual(rejected['failType'], 'SERVERUNAVAILABLE')
+                client.futures_change_leverage.assert_not_called()
+                manager.stop_socket.assert_not_called()
+                client.get_system_status.side_effect = None
+                self.invoke(api)
+                self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertFalse(api._BinanceAPIManager__loopSleepDeterminer())
+                self.assertIs(api._BinanceAPIManager__binance_TWM_StreamingData, streams)
+                self.assertEqual(client.futures_exchange_info.call_count, exchange_reads)
+                manager.stop_socket.assert_not_called()
+            self.assertNotIn('secret-timeout', str(output))
+
+    def test_binance_read_timeout_second_failure_cleans_once_and_recovers(self):
+        from live.core.exchange import binance_api as module
+        for failure in ('timeout', 'network', 'status', 'exception'):
+            with self.subTest(failure=failure), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                manager = self.collecting(module, api, client)
+                client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
+                self.invoke(api)
+                manager.stop_socket.assert_not_called()
+                if failure == 'network':
+                    sock.connect.side_effect = OSError('offline')
+                elif failure == 'status':
+                    client.get_system_status.side_effect = None
+                    client.get_system_status.return_value = {'status': 1}
+                elif failure == 'exception':
+                    client.get_system_status.side_effect = RuntimeError('offline')
+                self.invoke(api)
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertFalse(api._BinanceAPIManager__binance_TWM_Connections)
+                self.assertFalse(api._BinanceAPIManager__binance_TWM_StreamingData)
+                self.assertEqual(len(api._BinanceAPIManager__binance_TWM_StreamingData_SubscriptionsBackUp), 50)
+                self.assertEqual(manager.stop_socket.call_count, 2)
+                self.invoke(api)
+                self.assertEqual(manager.stop_socket.call_count, 2)
+                sock.connect.side_effect = None
+                client.get_system_status.side_effect = None
+                client.get_system_status.return_value = {'status': 0}
+                self.invoke(api)
+                self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertEqual(len(api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols), 50)
+
+    def test_binance_read_timeout_ineligible_paths_disconnect(self):
+        from live.core.exchange import binance_api as module
+        cases = ('user_client', 'active_account', 'created_order', 'fetch_block', 'retry_after',
+                 'not_ready', 'missing_market', 'missing_public',
+                 'dead_manager', 'google_timeout', 'google_failure', 'no_connections')
+        for case in cases:
+            with self.subTest(case=case), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                manager = self.collecting(module, api, client)
+                fields = {'user_client': ('binance_client_users', {'offline': {}}),
+                          'active_account': ('binance_activatedAccounts_LocalIDs', ['offline']),
+                          'created_order': ('binance_createdOrders', {'offline': {}}),
+                          'fetch_block': ('binance_fetchBlock', True),
+                          'retry_after': ('binance_fetchRetryAfter', START+60)}
+                if case in fields:
+                    field, value = fields[case]
+                    setattr(api, '_BinanceAPIManager__'+field, value)
+                elif case == 'dead_manager':
+                    manager.is_alive.return_value = False
+                elif case in ('google_timeout', 'google_failure'):
+                    sock.connect.side_effect = TimeoutError('offline') if case == 'google_timeout' else OSError('offline')
+                elif case == 'no_connections':
+                    api._BinanceAPIManager__binance_TWM_Connections.clear()
+                else:
+                    conn = api._BinanceAPIManager__binance_TWM_Connections[1]
+                    conn[{'not_ready': 'status', 'missing_market': 'connectionName_market',
+                          'missing_public': 'connectionName_public'}[case]] = None
+                client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
+                self.invoke(api)
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertIsNone(api._BinanceAPIManager__binance_client_default)
+                self.assertFalse(api._BinanceAPIManager__binance_TWM_StreamingData)
+
+    def test_binance_read_timeout_terminate_cleans_once(self):
+        from live.core.exchange import binance_api as module
+        with self.boundary(module) as (output, sock, client, ipcA):
+            api = self.initialized(module, ipcA)
+            self.invoke(api)
+            manager = self.collecting(module, api, client)
+            client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
+            self.invoke(api)
+            manager.stop_socket.assert_not_called()
+            api.terminate('offline')
+            self.assertFalse(api._BinanceAPIManager__processLoopContinue)
+            self.assertFalse(api._BinanceAPIManager__binance_TWM_StreamingData)
+            self.assertEqual(manager.stop_socket.call_count, 2)
+            api.terminate('offline')
+            self.assertEqual(manager.stop_socket.call_count, 2)
+
+    def test_binance_read_timeout_pending_safety_loss_cleans_before_resume(self):
+        from live.core.exchange import binance_api as module
+        for field, value in (('binance_client_users', {'offline': {}}),
+                             ('binance_activatedAccounts_LocalIDs', ['offline']),
+                             ('binance_createdOrders', {'offline': {}}),
+                             ('binance_fetchBlock', True), ('binance_fetchRetryAfter', START+60)):
+            with self.subTest(field=field), self.boundary(module) as (output, sock, client, ipcA):
+                api = self.initialized(module, ipcA)
+                self.invoke(api)
+                manager = self.collecting(module, api, client)
+                client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
+                self.invoke(api)
+                manager.stop_socket.assert_not_called()
+                setattr(api, '_BinanceAPIManager__'+field, value)
+                client.get_system_status.side_effect = None
+                self.invoke(api)
+                self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
+                self.assertIsNone(api._BinanceAPIManager__binance_client_default)
+                self.assertEqual(manager.stop_socket.call_count, 2)
+                result = api._BinanceAPIManager__far_setPositionLeverage('TRADEMANAGER', 1, 'offline', 'SYMBOL00', 2)
+                self.assertEqual(result['failType'], 'SERVERUNAVAILABLE')
+                client.futures_change_leverage.assert_not_called()
+
+    @unittest.skipUnless(os.environ.get('ATM_BINANCE_TIMEOUT_SPEED') == '1',
+                         'Explicit original/candidate Binance timeout benchmark required')
+    def test_binance_timeout_original_and_candidate_speed(self):
+        import gc
+        import hashlib
+        from contextlib import ExitStack
+        import statistics
+        import subprocess
+        import types
+        from pathlib import Path
+        from live.core.exchange import binance_api
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Benchmark must not enable network probes')
+        source = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        original = subprocess.check_output(['git', '-C', str(root), 'show', '00da98e:'+source.relative_to(root).as_posix()])
+        candidate = source.read_bytes()
+        variants = {}
+        for name, data in (('original', original), ('candidate', candidate)):
+            module = types.ModuleType('_binance_timeout_'+name)
+            module.__file__ = str(source)
+            exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module
+        class OfflineSocket:
+            def settimeout(self, timeout):
+                pass
+            def connect(self, address):
+                pass
+            def close(self):
+                pass
+
+        class OfflineStatus:
+            def __init__(self):
+                self.side_effect = None
+                self.response = {'status': 0}
+            def __call__(self):
+                if self.side_effect is not None:
+                    raise self.side_effect
+                return self.response
+
+        records, reproduction = [], {}
+        scopes = ('steady_market_checks', 'normal_timeout_normal')
+        for scope in scopes:
+            for iteration in range(20):
+                for name in (('original', 'candidate') if iteration % 2 == 0 else ('candidate', 'original')):
+                    module = variants[name]
+                    with self.boundary(module) as (output, sock, client, ipcA):
+                        api = self.initialized(module, ipcA)
+                        self.invoke(api)
+                        manager = self.collecting(module, api, client)
+                        streams = api._BinanceAPIManager__binance_TWM_StreamingData
+                        # Timed external IO substitutes do not retain unittest.mock call histories.
+                        # Both unchanged sources receive the same socket, clock and status responses.
+                        client.get_system_status = OfflineStatus()
+                        offline_socket = OfflineSocket()
+                        with ExitStack() as timing_io:
+                            timing_io.enter_context(patch.object(module.socket, 'socket', lambda *args, **kwargs: offline_socket))
+                            timing_io.enter_context(patch.object(module.time, 'time', lambda: START))
+                            collections_before = [row['collections'] for row in gc.get_stats()]
+                            started = time.perf_counter_ns()
+                            if scope == 'steady_market_checks':
+                                for _ in range(200):
+                                    self.invoke(api)
+                            else:
+                                self.invoke(api)
+                                client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
+                                self.invoke(api)
+                                unavailable = not api._BinanceAPIManager__connection_serverAvailable
+                                after_timeout = len(api._BinanceAPIManager__binance_TWM_StreamingData)
+                                client.get_system_status.side_effect = None
+                                self.invoke(api)
+                            elapsed = time.perf_counter_ns()-started
+                            collections = [row['collections']-before for row, before
+                                           in zip(gc.get_stats(), collections_before)]
+                        self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                        if scope == 'normal_timeout_normal':
+                            outcome = dict(unavailable_during_timeout=unavailable, streams_after_timeout=after_timeout,
+                                           same_streams_after_recovery=api._BinanceAPIManager__binance_TWM_StreamingData is streams,
+                                           stop_socket_calls=manager.stop_socket.call_count)
+                            reproduction[name] = outcome
+                            self.assertTrue(unavailable)
+                            self.assertEqual(after_timeout, 0 if name == 'original' else 50)
+                            self.assertEqual(manager.stop_socket.call_count, 2 if name == 'original' else 0)
+                        records.append(dict(scope=scope, variant=name, iteration=iteration, elapsed_ns=elapsed, gc_collections=collections))
+        summary, regressions = [], []
+        for scope in scopes:
+            means = {}
+            for name in variants:
+                values = [row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]
+                means[name] = statistics.mean(values)
+                summary.append(dict(scope=scope, variant=name, samples=len(values), mean_ns=means[name],
+                                    median_ns=statistics.median(values)))
+            regressions.append(dict(scope=scope, candidate_over_original=means['candidate']/means['original'],
+                                    slowdown_at_least_10_percent=means['candidate'] >= means['original']*1.10))
+        print(json.dumps(dict(event='binance_timeout_benchmark', baseline_revision='00da98e',
+            original_sha256=hashlib.sha256(original).hexdigest(), candidate_sha256=hashlib.sha256(candidate).hexdigest(),
+            symbols=50, synthetic_depth_entries_per_symbol=99, steady_checks_per_sample=200, samples=records, summary=summary,
+            regressions=regressions, original_timeout_reproduction=reproduction, external_requests=0,
+            limitation='Complete unchanged sources, identical offline input, alternating order, all 20 samples retained. No GC changes; GC collection deltas recorded. Timed socket/status/clock substitutes keep no mock call history. Timings include actual connection checks and normal-timeout-normal handlers; external IO uses memory responses only.')),
+            flush=True)
+        self.assertFalse(any(row['slowdown_at_least_10_percent'] for row in regressions),
+                         'Candidate mean runtime regressed by at least 10%; inspect raw samples and repeat equal-load comparison')
 
     @unittest.skipUnless(os.environ.get('ATM_CONNECTION_DIAGNOSTIC_SPEED') == '1',
                          'Explicit unchanged-HEAD connection diagnostic benchmark required')

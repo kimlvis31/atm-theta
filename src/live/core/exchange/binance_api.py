@@ -198,6 +198,7 @@ class BinanceAPIManager:
         self.__connection_network         = False
         self.__connection_binance         = -1 #[-1]: Disconnected, [0]: Available, [1]: Maintenance
         self.__connection_serverAvailable = False
+        self.__connection_binanceReadTimeoutDeferred = False
         self.__connection_lastConnectionsCheck_ns = 0
         #Binance
         self.__binance_client_default = None
@@ -348,6 +349,7 @@ class BinanceAPIManager:
         except: pass
 
     def __loopSleepDeterminer(self):
+        if self.__connection_binanceReadTimeoutDeferred: return True
         #[1]: Instances
         conns = self.__binance_TWM_Connections
 
@@ -359,6 +361,8 @@ class BinanceAPIManager:
 
     def terminate(self, requester):
         self.__processLoopContinue = False
+        if self.__connection_binanceReadTimeoutDeferred:
+            self.__onServerUnavailable()
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -423,6 +427,7 @@ class BinanceAPIManager:
     #---Market Connection & Management
     def __checkConnections(self):
         #[1]: Get new connection status
+        binancePreviousStatus = self.__connection_binance
         self.__connection_network = self.__checkNetworkConnection()
         if self.__connection_network and self.__connection_network_first: 
             self.__connection_network_first = False
@@ -458,9 +463,26 @@ class BinanceAPIManager:
                                   logType = 'Diagnostic', color = 'light_yellow')
             except: pass
         serverAvailable = self.__connection_network and self.__connection_binance == _CONNECTIONSTATUS_BINANCE_CONNECTED
+        if serverAvailable and self.__connection_serverAvailable:
+            return
 
         #[2]: Connection status update handling
-        if self.__connection_serverAvailable != serverAvailable:
+        wasDeferred = self.__connection_binanceReadTimeoutDeferred
+        deferCandidate = (not wasDeferred
+                            and self.__connection_serverAvailable
+                            and self.__connection_network
+                            and self.__connection_network_exception is None
+                            and self.__connection_binance_exception == 'ReadTimeout'
+                            and type(binancePreviousStatus) is int
+                            and binancePreviousStatus == _CONNECTIONSTATUS_BINANCE_CONNECTED)
+        preserveMarketConnection = ((wasDeferred or deferCandidate) and self.__canPreserveMarketConnection())
+        deferUnavailable = deferCandidate and preserveMarketConnection
+        unavailableEntering = ((self.__connection_serverAvailable and not serverAvailable and not deferUnavailable)
+                               or (wasDeferred and (not serverAvailable or not preserveMarketConnection)))
+        if wasDeferred and not preserveMarketConnection:
+            self.__connection_binance = _CONNECTIONSTATUS_BINANCE_DISCONNECTED
+            serverAvailable = False
+        if self.__connection_serverAvailable != serverAvailable or unavailableEntering:
             try:
                 binanceSkipped = not (self.__connection_network or networkTimeoutFallback)
                 binanceException = None if binanceSkipped else self.__connection_binance_exception
@@ -469,12 +491,36 @@ class BinanceAPIManager:
                                          f"available_before={self.__connection_serverAvailable} available_after={serverAvailable} "
                                          f"network={self.__connection_network} network_exception={self.__connection_network_exception} "
                                          f"binance_skipped={binanceSkipped} binance_status={binanceStatus} binance_exception={binanceException} "
-                                         f"onServerUnavailable_entering={self.__connection_serverAvailable and not serverAvailable}"),
+                                         f"onServerUnavailable_entering={unavailableEntering} "
+                                         f"market_cleanup_deferred={deferUnavailable} market_cleanup_was_deferred={wasDeferred}"),
                               logType = 'Diagnostic', color = 'light_yellow')
             except: pass
-        if   self.__connection_serverAvailable and not serverAvailable: self.__onServerUnavailable() #[1]: Available   -> Unavailable
-        elif not self.__connection_serverAvailable and serverAvailable: self.__onServerAvailable()   #[2]: Unavailable -> Available
+        if unavailableEntering: self.__onServerUnavailable()
+        if deferUnavailable:
+            self.__connection_binanceReadTimeoutDeferred = True
+        elif wasDeferred:
+            self.__connection_binanceReadTimeoutDeferred = False
+        elif not self.__connection_serverAvailable and serverAvailable:
+            self.__onServerAvailable()
         self.__connection_serverAvailable = serverAvailable
+
+    def __canPreserveMarketConnection(self):
+        if (self.__binance_client_default is None
+                or self.__binance_client_users
+                or self.__binance_activatedAccounts_LocalIDs
+                or self.__binance_createdOrders
+                or self.__binance_fetchBlock
+                or time.time() < self.__binance_fetchRetryAfter
+                or self.__binance_TWM is None):
+            return False
+        try:
+            return (self.__binance_TWM.is_alive()
+                    and any(conn['status'] == TWMSTATUS_READY
+                            and conn['connectionName_market'] is not None
+                            and conn['connectionName_public'] is not None
+                            for conn in self.__binance_TWM_Connections.values()))
+        except Exception:
+            return False
     
     def __checkNetworkConnection(self):
         self.__connection_network_exception = None
@@ -514,6 +560,7 @@ class BinanceAPIManager:
             self.__logger(message = "Binance Threaded WebSocket Manager Generated and Started", logType = 'Update', color = 'light_green')
     
     def __onServerUnavailable(self):
+        self.__connection_binanceReadTimeoutDeferred = False
         #[1]: Logging
         self.__logger(message = "BINANCE SERVER NOW UNAVAILABLE!", logType = 'Update', color = 'light_red')
 
