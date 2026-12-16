@@ -97,6 +97,80 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testRealAccountRestoresSharedMissingConfigurationAndPendingCommandsOffline(self):
+        """Real constructors and virtual snapshots; no database or transport."""
+        from live.core.trading.paper.account_virtual_server import VirtualAccount
+        from live.core.trading.trade_configurations import TradeConfigurations
+
+        symbols = ('BTCUSDT', 'ETHUSDT')
+        config = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
+        currencies = {symbol: {'quoteAsset': 'USDT', 'contractType': 'PERPETUAL',
+                               'precisions': {'price': 2, 'quantity': 3, 'quote': 8},
+                               'info_server': {'status': 'TRADING', 'filters': []}}
+                      for symbol in symbols}
+        with mock.patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            for account_type in (account.ACCOUNT_TYPE_VIRTUAL, account.ACCOUNT_TYPE_ACTUAL):
+                with self.subTest(account_type=account_type):
+                    output = mock.Mock(wraps=Output())
+                    analyses, virtual_boundary = mock.Mock(), mock.Mock()
+                    analyses.isAttached.return_value = True
+                    configurations = TradeConfigurations.__new__(TradeConfigurations)
+                    configurations._TradeConfigurations__configurations = {}
+                    configurations._TradeConfigurations__attachedAccounts = {}
+                    last_klines = {}
+                    arguments = dict(ipcA=output, tmConfig=config, accountStorage=output,
+                                     currencies=currencies, currencies_lastKline=last_klines,
+                                     virtualServer=virtual_boundary, currencyAnalyses=analyses,
+                                     tradeConfigurations=configurations, localID='offline-missing-restore',
+                                     accountType=account_type, buid=1 if account_type == account.ACCOUNT_TYPE_ACTUAL else None,
+                                     hashedPassword=b'offline')
+                    stored = deepcopy(account.Account(**arguments).getAccountDescription())
+                    for asset in stored['assets'].values():
+                        asset['crossWalletBalance'] = 1000.0
+                    for position in stored['positions'].values():
+                        position.update(tradeConfigurationCode='MISSING', currencyAnalysisCode=None,
+                                        quantity=0.0, entryPrice=None, isolated=False, leverage=2,
+                                        isolatedWalletBalance=0.0)
+                    restored = account.Account(**arguments, assets=deepcopy(stored['assets']),
+                                               positions=deepcopy(stored['positions']))
+                    server = VirtualAccount(config, currencies, 'offline-missing-restore',
+                                            deepcopy(stored['assets']), deepcopy(stored['positions']))
+                    for symbol in symbols:
+                        row = [1700000040, 1700000099, 100, 100, 100, 100, 1, 1, 100, 1, 100, True, 0]
+                        last_klines[symbol] = row
+                        server.onKlineStreamReceival(symbol, row)
+                    self.assertEqual(server.process(), [])
+                    restored.update(assets=server.getAssets(), positions=server.getPositions())
+                    self.assertEqual(restored._Account__tradeConfigurations_loaded, {})
+                    restored._Account__processTradeHandlers()
+                    tc = dict(orderType='MARKET', orderOffset=0, leverage=2, isolated=False,
+                              direction='BOTH', postStopLossReentry=False, fullStopLossImmediate=0,
+                              fullStopLossClose=0, teff_functionType='SPDDEFAULT',
+                              teff_functionParams=(0, 1, 1, 0, 1, 1))
+                    configurations._TradeConfigurations__configurations.update(MISSING=dict(tc), NEW=dict(tc))
+                    configurations._TradeConfigurations__attachedAccounts.update(MISSING=set(), NEW=set())
+                    restored.onTradeConfigurationAdd('MISSING')
+                    self.assertEqual(restored._Account__tradeConfigurations_attached['MISSING'], set(symbols))
+                    self.assertTrue(configurations.isAttached('MISSING', 'offline-missing-restore'))
+                    for symbol in symbols:
+                        restored._Account__checkPositionTradability(symbol)
+                        self.assertTrue(restored._Account__positions[symbol]['_tradabilityTests']['tradeConfiguration'])
+                    for next_code in ('NEW', None):
+                        position = restored._Account__positions[symbols[0]]
+                        old_code = position['tradeConfigurationCode']
+                        position['_tradeHandlers'].append(dict(id=1, type='ENTRY', side='BUY',
+                            tefVal=1, timestamp=time.time(), generationTime_ns=time.time_ns(),
+                            suspendedTime_ns=0, expiration=None, strategyID='tef',
+                            tradeConfigurationCode=old_code))
+                        restored._Account__registerPositionTradeConfiguration(symbols[0], next_code)
+                        restored._Account__processTradeHandlers()
+                        self.assertFalse(position['_tradeHandlers'])
+                        self.assertIsNone(position['_orderCreationRequest'])
+                        self.assertEqual(server.process(), [])
+                    self.assertFalse(virtual_boundary.mock_calls)
+                    self.assertFalse(any(call.kwargs.get('targetProcess') == 'BINANCEAPI'
+                                         for call in output.sendFAR.call_args_list))
+
     def testActualAPIResponsesReachAccountAndRecordOneFillOffline(self):
         import test_live_order_reconciliation as api_fixture
         import test_paper_cancel_race as account_fixture

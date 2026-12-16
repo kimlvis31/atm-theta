@@ -1261,6 +1261,13 @@ class Account:
         tcs_attached = self.__tradeConfigurations_attached
 
         #[2]: Unregister Position Trade Configuration
+        if position['tradeConfigurationCode'] != tcCode and position.get('_tradeHandlers'):
+            tradeHandlers = position['_tradeHandlers']
+            retained = [handler for handler in tradeHandlers
+                        if (handler['id'] is None or handler['type'] == 'CANCEL' or
+                            handler.get('tradeConfigurationCode', position['tradeConfigurationCode']) != position['tradeConfigurationCode'])]
+            tradeHandlers.clear()
+            tradeHandlers.extend(retained)
         self.__unregisterPositionTradeConfiguration(symbol = symbol, updateAnalysisHistorySize = False)
 
         #[3]: Trade Configuration Check & Update
@@ -1286,12 +1293,13 @@ class Account:
         #[2]: Trade Configuration Update
         if tcCode is None:
             return
-        tc_attached = tcs_attached[tcCode]
-        tc_attached.remove(symbol)
-        if not tc_attached:
-            tcs.detachAccount(code = tcCode, accountID = lID)
-            del tcs_loaded[tcCode]
-            del tcs_attached[tcCode]
+        tc_attached = tcs_attached.get(tcCode)
+        if tc_attached is not None and symbol in tc_attached:
+            tc_attached.remove(symbol)
+            if not tc_attached:
+                tcs.detachAccount(code = tcCode, accountID = lID)
+                del tcs_loaded[tcCode]
+                del tcs_attached[tcCode]
 
         #[3]: Position Update
         position['tradeConfigurationCode'] = None
@@ -1530,6 +1538,10 @@ class Account:
             now_s = time.time()
             retained = []
             for queued in tradeHandlers:
+                if (queued['id'] is not None and queued['type'] != 'CANCEL' and
+                    (queued.get('strategyID') not in (None, 'tef') or 'tradeConfigurationCode' in queued) and
+                    queued.get('tradeConfigurationCode') != position.get('tradeConfigurationCode')):
+                    continue
                 if (queued.get('strategyID') not in (None, 'tef') and
                     ((queued.get('expiration') is not None and queued['expiration'] <= now_s) or
                      _TRADE_TRADEHANDLER_LIFETIME_NS < now_ns-queued['generationTime_ns'])):
@@ -1591,7 +1603,9 @@ class Account:
             if position['_leverageControlRequest']   is not None: continue
 
             #[2-3]: Position Preparation Check
-            tc            = tcs_loaded[position['tradeConfigurationCode']]
+            tc            = tcs_loaded.get(position['tradeConfigurationCode'])
+            if tc is None:
+                continue
             serverFilters = currencies[symbol]['info_server']['filters']
             
             #[2-4]: Trade Handler Selection & Expiration Check
@@ -1602,9 +1616,6 @@ class Account:
             th_timestamp  = th['timestamp']
             th_id         = th['id']
             th_genTime_ns = th['generationTime_ns']
-            if (th.get('strategyID') not in (None, 'tef') and
-                th.get('tradeConfigurationCode') != position['tradeConfigurationCode']):
-                continue
             if ((th.get('expiration') is not None and th['expiration'] <= time.time()) or
                 _TRADE_TRADEHANDLER_LIFETIME_NS < time.time_ns()-th_genTime_ns-th['suspendedTime_ns']):
                 self.__logger(message = (f"A Trade Handler Is Expired And Will Be Discarded.\n"

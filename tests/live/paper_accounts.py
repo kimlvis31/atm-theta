@@ -309,7 +309,7 @@ def trade_configurations():
 
 
 def run_history_switch(client, emit, symbols, *, repository_root, log_dir, reconnect):
-    """Switch one flat paper03 symbol, prove a fresh evaluation, and restore safely.
+    """Switch one flat paper03 symbol, prove a fresh evaluation, detach, and restore safely.
 
     The encrypted existing vault journals the baseline before the first dispatch.
     A later invocation with a pending journal performs recovery only.
@@ -358,6 +358,7 @@ def run_history_switch(client, emit, symbols, *, repository_root, log_dir, recon
                     allowed = [expected]
                     if target:
                         allowed.append([expected[0], 'PAPER_T01', expected[2], expected[3]])
+                        allowed.append([expected[0], None, expected[2], expected[3]])
                     if values not in allowed and (target or not recovery):
                         raise PaperSafetyError('History switch found an unexpected position configuration')
                 if not recovery and not target and position.get('tradeStatus') is not True:
@@ -411,6 +412,7 @@ def run_history_switch(client, emit, symbols, *, repository_root, log_dir, recon
             raise PaperSafetyError('History switch strategy definitions differ from the authorized test')
     original = baseline[account_id][symbol]
     changed = [original[0], 'PAPER_T01', original[2], original[3]]
+    detached = [original[0], None, original[2], original[3]]
     verification = _call(active, 'verifyPassword', localID=account_id, password=password)
     if verification.get('result_detailed', {}).get('isPasswordCorrect') is not True:
         raise PaperSafetyError('History switch virtual account password was rejected')
@@ -566,6 +568,37 @@ def run_history_switch(client, emit, symbols, *, repository_root, log_dir, recon
                     target_evidence('paper_history_switch_timeout', current, items, 'fresh_evaluation')
                     raise PaperSafetyError('History switch fresh TEF evaluation was not proven')
                 time.sleep(2)
+            # Unbind only after the replacement strategy processed a fresh bar.
+            # The same durable baseline also recovers a process interrupted here.
+            vault.state['historySwitch']['stage'] = 'detach_pending'
+            vault.save()
+            change(detached)
+            detach_deadline = time.monotonic() + 45
+            while True:
+                current, items = snapshot()
+                position = items[account_id]['positions'][symbol]
+                decision = position.get('decisionState') or {}
+                storage = _read_database(repository_root)
+                stored_target = next((row for item in storage['accounts'] if item['id'] == account_id
+                                      for row in item['positions'] if row['symbol'] == symbol), {})
+                runtime_detached = (_position_matches(position, tuple(detached)) and
+                                    not any(decision.get(key) for key in
+                                            ('teff_model', 'strategyState', 'strategyObservations')))
+                stored_detached = (stored_target.get('currencyAnalysisCode') == original[0] and
+                                   'tradeConfigurationCode' in stored_target and
+                                   stored_target['tradeConfigurationCode'] is None)
+                if runtime_detached and stored_detached:
+                    target_evidence('paper_history_switch_detached', current, items, 'detached_verified')
+                    emit('paper_history_switch_detach_storage_verified', id=account_id, symbol=symbol,
+                         configuration=None, runtime_verified=True, storage_verified=True,
+                         orderRequestPending=position.get('orderRequestPending'),
+                         pendingHandlers=position.get('pendingHandlers'),
+                         other_enabled_positions=149, account_trade_status=False)
+                    break
+                if time.monotonic() >= detach_deadline:
+                    target_evidence('paper_history_switch_timeout', current, items, 'detach_confirmation')
+                    raise PaperSafetyError('History switch strategy detachment was not proven in runtime/storage')
+                time.sleep(1)
         finally:
             restore()
     except Exception:
