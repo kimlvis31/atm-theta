@@ -2,7 +2,7 @@
 
 Only invoke through tests/run_tests.py test_live_paper. ATM_PAPER=confirm is
 required, and ATM_PAPER_MODE selects status (default), scale, model_prepare,
-analysis_configure, analysis_status, accounts, account_status, history_inspect or monitor.
+analysis_configure, analysis_status, accounts, account_status, history_inspect, history_switch or monitor.
 ATM_PAPER_LIMIT=1..50 bounds incremental analysis creation (default 1).
 No shutdown, real-account activation, process launch, or automatic mutation retry.
 """
@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
 MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
          'analysis_status', 'accounts', 'account_status', 'monitor', 'preflight',
-         'history_inspect'}
+         'history_inspect', 'history_switch'}
 READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
 
 
@@ -483,6 +483,10 @@ class LivePaperTests(unittest.TestCase):
                 from paper_accounts import run_accounts
                 run_accounts(client, emit, symbols, 'start' if mode == 'accounts' else 'status',
                              repository_root=ROOT, log_dir=LOG_DIR)
+            elif mode == 'history_switch':
+                from paper_accounts import run_history_switch
+                run_history_switch(client, emit, symbols, repository_root=ROOT, log_dir=LOG_DIR,
+                                   reconnect=lambda: LiveClient(symbols))
             elif mode == 'history_inspect':
                 from paper_accounts import run_history_inspect
                 run_history_inspect(client, emit, symbols, repository_root=ROOT)

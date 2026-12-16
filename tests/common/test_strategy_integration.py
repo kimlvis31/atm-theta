@@ -36,9 +36,9 @@ class Output:
     sendFAR = queueWrite = sendPRDEDIT
 
 
-def original(module):
+def original(module, revision = BASELINE):
     path = Path(module.__file__).relative_to(ROOT)
-    source = subprocess.check_output(['git', '--no-replace-objects', 'show', BASELINE + ':' + path.as_posix()], cwd = ROOT)
+    source = subprocess.check_output(['git', '--no-replace-objects', 'show', revision + ':' + path.as_posix()], cwd = ROOT)
     baseline = ModuleType('original_' + module.__name__)
     baseline.__file__ = module.__file__
     exec(compile(source, str(path), 'exec'), baseline.__dict__)
@@ -46,7 +46,7 @@ def original(module):
 
 
 def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None, swing = 1, expired = False,
-             model = 'SPDDEFAULT'):
+             model = 'SPDDEFAULT', paper_diagnostic = False):
     """Use a real built-in TEF model and stop at the in-memory handler queue."""
     output = Output()
     tc = {'orderType': 'ADAPTIVE', 'orderOffset': 0.01, 'leverage': 2,
@@ -73,6 +73,9 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
         live._Account__tradeConfigurations_loaded = configuration
         live._Account__tradeStatus = True
         live._Account__localID = 'offline'
+        if paper_diagnostic:
+            live._Account__accountType = module.ACCOUNT_TYPE_VIRTUAL
+            live._Account__localID = 'ATM_PAPER_03'
         live._Account__logger = output.log
         live._Account__ipcA = live._Account__accountStorage = output
         evaluate = live._Account__handleAnalysisResult
@@ -382,18 +385,22 @@ class StrategyIntegrationTests(unittest.TestCase):
             self.assertEqual(tracker['teff_model']['tefVal_prev'], -0.909091)
             self.assertTrue(all(h['tefVal'] == -0.909091 for h in queue))
 
-    @unittest.skipUnless(os.environ.get('ATM_STRATEGY_BASELINE') == '1', 'requires local Git baseline')
+    @unittest.skipUnless(os.environ.get('ATM_STRATEGY_BASELINE') == '1' or
+                         os.environ.get('ATM_STRATEGY_PRE_SWITCH') == '1', 'requires local Git baseline')
     def testBaseline(self):
+        pre_switch = os.environ.get('ATM_STRATEGY_PRE_SWITCH') == '1'
+        revision = '68c2add' if pre_switch else BASELINE
         timestamp = int(time.time())//60*60
-        for module in (account, simulation):
-            sources = (original(module), module)
+        for module in ((account,) if pre_switch else (account, simulation)):
+            sources = (original(module, revision), module)
             flags = [None, ('SHORT', timestamp-60), ['LONG', timestamp-60]]
             cases = 0
             for values in product((-1, 0, 1), ('BOTH', 'SHORT', 'LONG'), flags, (None, 0, 1),
                                   (False, True) if module is account else (False,), ('SPDDEFAULT', 'MMACDDEFAULT')):
                 results = []
                 for source in sources:
-                    run, args, queue, tracker, output = decision(source, timestamp, *values)
+                    run, args, queue, tracker, output = decision(source, timestamp, *values,
+                                                                paper_diagnostic = pre_switch)
                     run(*args)
                     self.assertFalse(output.errors, output.errors)
                     results.append(([tuple(h.get(key) for key in ('type', 'side', 'tefVal', 'timestamp', 'id',
@@ -401,7 +408,7 @@ class StrategyIntegrationTests(unittest.TestCase):
                 self.assertEqual(*results, msg = str(values))
                 cases += 1
             timings = [[], []]
-            runners = [decision(source, timestamp) for source in sources]
+            runners = [decision(source, timestamp, paper_diagnostic = pre_switch) for source in sources]
             for sample in range(21):
                 for index in ((0, 1) if sample%2 == 0 else (1, 0)):
                     run, args, queue, tracker, output = runners[index]
@@ -415,3 +422,6 @@ class StrategyIntegrationTests(unittest.TestCase):
                         timings[index].append(elapsed/100000)
             print(module.__name__, cases, 'matching decisions, 20 x 100 evaluations, mean/median us',
                   [(round(mean(t), 3), round(median(t), 3)) for t in timings])
+            if pre_switch:
+                print('pre-switch comparison', revision, 'vs current;',
+                      'live identity=VIRTUAL/ATM_PAPER_03' if module is account else 'research fixture unchanged')

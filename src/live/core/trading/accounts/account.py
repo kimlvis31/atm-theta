@@ -1286,10 +1286,10 @@ class Account:
         #[2]: Trade Configuration Update
         if tcCode is None:
             return
-        tcs.detachAccount(code = tcCode, accountID = lID)
         tc_attached = tcs_attached[tcCode]
         tc_attached.remove(symbol)
         if not tc_attached:
+            tcs.detachAccount(code = tcCode, accountID = lID)
             del tcs_loaded[tcCode]
             del tcs_attached[tcCode]
 
@@ -1440,6 +1440,14 @@ class Account:
                           logType = 'Error',
                           color   = 'light_red')
             return
+
+        if (not ar_expired and getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
+            lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
+            if not hasattr(self, '_Account__paperStrategyEvaluations'):
+                self.__paperStrategyEvaluations = dict()
+            self.__paperStrategyEvaluations[symbol] = {'configuration': position['tradeConfigurationCode'],
+                                                       'timestamp':     la_openTime,
+                                                       'evaluatedAt':   time.time()}
 
         #[5]: Control Tracker Persistence
         #---[5-2]: Control Tracker Save (If Not Based On Expired Linearized Analysis Result)
@@ -2777,6 +2785,13 @@ class Account:
     #<Getters>
     def isVirtual(self):
         return (self.__accountType == ACCOUNT_TYPE_VIRTUAL)
+
+    def getPaperStrategyEvaluation(self, symbol):
+        if (getattr(self, '_Account__accountType', None) != ACCOUNT_TYPE_VIRTUAL or
+            getattr(self, '_Account__localID', None) not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
+            return None
+        evaluation = getattr(self, '_Account__paperStrategyEvaluations', {}).get(symbol)
+        return None if evaluation is None else evaluation.copy()
 
     def verifyPassword(self, password):
         #[1]: Password Check

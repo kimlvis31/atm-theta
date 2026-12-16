@@ -767,6 +767,9 @@ class Accounts:
                 tracker = position.get('tradeControlTracker', {})
                 positions[symbol]['decisionState'] = deepcopy({key: tracker.get(key) for key in
                                                               ('teff_model', 'strategyState', 'strategyObservations')})
+                positions[symbol]['strategyEvaluation'] = account.getPaperStrategyEvaluation(symbol)
+                positions[symbol]['orderRequestPending'] = position.get('_orderCreationRequest') is not None
+                positions[symbol]['pendingHandlers'] = len(position.get('_tradeHandlers', ()))
             asset = description['assets'].get('USDT', {})
             items.append({'id': localID, 'virtual': True, 'status': description['status'],
                           'tradeStatus': description['tradeStatus'],

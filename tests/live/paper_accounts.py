@@ -1,7 +1,7 @@
 """Isolated live paper account provisioning and read-only evidence.
 
-Importing this module performs no I/O. Only run_accounts(..., mode='start')
-changes the live paper test state. No exchange credentials are accepted.
+Importing this module performs no I/O. Explicit start and history-switch modes
+may change the named virtual accounts. No exchange credentials are accepted.
 """
 import ctypes
 from contextlib import closing
@@ -306,6 +306,222 @@ def trade_configurations():
                          teff_functionType = 'SPDDEFAULT', teff_functionParams = [0.0, 0.9, 0.025, 0.0, 0.95, 0.03]),
         'PAPER_T03': dict(common, leverage = 2, orderType = 'MARKET', strategyType = 'example_momentum',
                          strategyParams = {'threshold': 0.0005, 'quantity': 1000000.0})}
+
+
+def run_history_switch(client, emit, symbols, *, repository_root, log_dir, reconnect):
+    """Switch one flat paper03 symbol, prove a fresh evaluation, and restore safely.
+
+    The encrypted existing vault journals the baseline before the first dispatch.
+    A later invocation with a pending journal performs recovery only.
+    """
+    selected = _symbols(symbols)
+    account_id, symbol = 'ATM_PAPER_03', 'ETCUSDT'
+    vault = _Vault(log_dir, selected)
+    if set(vault.state['accounts']) != set(ACCOUNT_IDS):
+        raise PaperSafetyError('History switch requires the existing three-account vault')
+    entry = vault.state['accounts'][account_id]
+    password = entry.get('password')
+    if type(password) is not str or not 0 < len(password) <= 72 or entry.get('funding') != 'complete':
+        raise PaperSafetyError('History switch password vault entry is invalid')
+    active = client
+    identity = (client.pid, client.created)
+    journal = vault.state.get('historySwitch')
+    recovering = journal is not None
+    if isinstance(journal, dict):
+        symbol = journal.get('symbol')
+    baseline = journal.get('baseline') if isinstance(journal, dict) else None
+    fields = ('currencyAnalysisCode', 'tradeConfigurationCode', 'assumedRatio', 'maxAllocatedBalance')
+
+    def reconnect_failed():
+        nonlocal active
+        if active.failed:
+            active.close()
+            active = reconnect()
+        if (active.pid, active.created) != identity:
+            raise PaperSafetyError('History switch process identity changed; recovery requires inspection')
+
+    def snapshot(recovery = False):
+        reconnect_failed()
+        outer, state = _status(active, selected)
+        accounts = {item['id']: item for item in state['items']}
+        if set(accounts) != set(ACCOUNT_IDS):
+            raise PaperSafetyError('History switch requires exactly three runtime virtual accounts')
+        for code, item in accounts.items():
+            positions = item.get('positions', {})
+            if item['tradeStatus'] is not False or set(positions) != set(selected):
+                raise PaperSafetyError('History switch requires three globally stopped 50-symbol accounts')
+            for name, position in positions.items():
+                target = (code, name) == (account_id, symbol)
+                values = [position.get(key) for key in fields]
+                if baseline is not None:
+                    expected = baseline[code][name]
+                    allowed = [expected]
+                    if target:
+                        allowed.append([expected[0], 'PAPER_T01', expected[2], expected[3]])
+                    if values not in allowed and (target or not recovery):
+                        raise PaperSafetyError('History switch found an unexpected position configuration')
+                if not recovery and not target and position.get('tradeStatus') is not True:
+                    raise PaperSafetyError('History switch detected a change among the other 149 enabled positions')
+                if target and baseline is not None and (position.get('quantity') != 0 or
+                        position.get('openOrderInitialMargin') != 0 or
+                        position.get('orderRequestPending') is not False or position.get('pendingHandlers') != 0):
+                    raise PaperSafetyError('History switch target must remain flat and free of order margin')
+        return outer, accounts
+
+    storage = _read_database(repository_root)
+    if {item['id'] for item in storage['accounts']} != set(ACCOUNT_IDS):
+        raise PaperSafetyError('History switch requires exactly three stored virtual accounts')
+    if recovering:
+        if (not isinstance(journal, dict) or journal.get('version') != 1 or
+                journal.get('symbols') != list(selected) or symbol not in selected or not isinstance(baseline, dict) or
+                set(baseline) != set(ACCOUNT_IDS) or any(set(rows) != set(selected) for rows in baseline.values()) or
+                any(not isinstance(values, list) or len(values) != 4 or
+                    values[:2] != ['PAPER_' + name, TRADE_CODES[ACCOUNT_IDS.index(code)]]
+                    for code, rows in baseline.items() for name, values in rows.items())):
+            raise PaperSafetyError('History switch recovery journal is malformed')
+    else:
+        preflight_accounts(repository_root, selected)
+    outer, accounts = snapshot(recovery = recovering)
+    if not recovering:
+        if any(position.get('tradeStatus') is not True or position.get('tradable') is not True
+               for item in accounts.values() for position in item['positions'].values()):
+            raise PaperSafetyError('History switch requires the current 150 enabled tradable positions')
+        baseline = {code: {name: [position.get(key) for key in fields]
+                          for name, position in item['positions'].items()} for code, item in accounts.items()}
+        if any(values[:2] != ['PAPER_' + name, TRADE_CODES[ACCOUNT_IDS.index(code)]]
+               for code, rows in baseline.items() for name, values in rows.items()):
+            raise PaperSafetyError('History switch requires the original strategy assignments')
+        analyses = {item.get('symbol'): item for item in outer.get('analysis', [])}
+        candidates = sorted(selected, key = lambda name: (name != 'ETCUSDT', name))
+        symbol = next((name for name in candidates
+                       if accounts[account_id]['positions'][name].get('quantity') == 0 and
+                       accounts[account_id]['positions'][name].get('openOrderInitialMargin') == 0 and
+                       accounts[account_id]['positions'][name].get('orderRequestPending') is False and
+                       accounts[account_id]['positions'][name].get('pendingHandlers') == 0 and
+                       analyses.get(name, {}).get('chronologicalStatus') == 'current' and
+                       analyses.get(name, {}).get('strategyInputsReady', {}).get('MMACDDEFAULT') is True and
+                       _number(analyses.get(name, {}).get('lastReceived'))), None)
+        if symbol is None:
+            raise PaperSafetyError('No flat T03 symbol has current TEF-ready analysis')
+        configs = outer['accounts'].get('tradeConfigurations', {})
+        if (configs.get('PAPER_T01', {}).get('teff_functionType') != 'MMACDDEFAULT' or
+                configs.get('PAPER_T03', {}).get('strategyType') != 'example_momentum' or
+                configs.get('PAPER_T03', {}).get('leverage') != 2 or
+                configs.get('PAPER_T01', {}).get('leverage') != 3):
+            raise PaperSafetyError('History switch strategy definitions differ from the authorized test')
+    original = baseline[account_id][symbol]
+    changed = [original[0], 'PAPER_T01', original[2], original[3]]
+    verification = _call(active, 'verifyPassword', localID=account_id, password=password)
+    if verification.get('result_detailed', {}).get('isPasswordCorrect') is not True:
+        raise PaperSafetyError('History switch virtual account password was rejected')
+
+    def change(values, recovery = False):
+        snapshot(recovery = recovery)
+        _virtual_call(active, account_id, 'updatePositionTraderParams', password=password,
+                      positionSymbol=symbol, newCurrencyAnalysisCode=values[0],
+                      newTradeConfigurationCode=values[1], newAssumedRatio=values[2],
+                      newMaxAllocatedBalance=values[3])
+
+    def restore():
+        _, items = snapshot(recovery = True)
+        position = items[account_id]['positions'][symbol]
+        if not _position_matches(position, tuple(original)):
+            try:
+                change(original, recovery = True)
+            except PaperCallError:
+                reconnect_failed()
+                # Uncertain restoration is inspected, never blindly repeated.
+        deadline = time.monotonic() + 45
+        while True:
+            _, items = snapshot(recovery = True)
+            position = items[account_id]['positions'][symbol]
+            if not _position_matches(position, tuple(original)):
+                raise PaperSafetyError('History switch restoration is unconfirmed; journal retained')
+            if position.get('tradable') is True and position.get('leverage') == 2:
+                break
+            if time.monotonic() >= deadline:
+                raise PaperSafetyError('History switch original leverage did not synchronize; journal retained')
+            time.sleep(1)
+        if position.get('tradeStatus') is not True:
+            try:
+                _virtual_call(active, account_id, 'updatePositionTradeStatus', password=password,
+                              positionSymbol=symbol, newTradeStatus=True)
+            except PaperCallError:
+                reconnect_failed()
+        while True:
+            _, items = snapshot(recovery = True)
+            restored = items[account_id]['positions'][symbol]
+            stored = _read_database(repository_root)
+            stored_ok = {item['id'] for item in stored['accounts']} == set(ACCOUNT_IDS)
+            for item in stored['accounts']:
+                enabled = {row['symbol']: row for row in item['positions'] if row['tradeStatus']}
+                stored_ok = stored_ok and set(enabled) == set(selected) and all(
+                    [row['currencyAnalysisCode'], row['tradeConfigurationCode']] == baseline[item['id']][name][:2]
+                    for name, row in enabled.items())
+            other_ok = all(position.get('tradeStatus') is True and
+                           [position.get(key) for key in fields] == baseline[code][name]
+                           for code, item in items.items() for name, position in item['positions'].items()
+                           if (code, name) != (account_id, symbol))
+            if restored.get('tradeStatus') is True and stored_ok and other_ok:
+                break
+            if time.monotonic() >= deadline:
+                raise PaperSafetyError('History switch runtime/storage restoration unconfirmed; journal retained')
+            time.sleep(1)
+        vault.state.pop('historySwitch', None)
+        vault.save()
+        emit('paper_history_switch_restored', id=account_id, symbol=symbol,
+             configuration=original[1], accounts=3, enabled_symbols=50,
+             runtime_verified=True, storage_verified=True, leverage=restored.get('leverage'),
+             tradable=restored.get('tradable'), other_enabled_positions=149, account_trade_status=False)
+
+    try:
+        if recovering:
+            emit('paper_history_switch_recovery_started', id=account_id, symbol=symbol)
+            restore()
+            return
+        analysis = next((item for item in outer.get('analysis', []) if item.get('symbol') == symbol), {})
+        before_timestamp = analysis.get('lastReceived')
+        if (not _number(before_timestamp) or analysis.get('chronologicalStatus') != 'current' or
+                analysis.get('strategyInputsReady', {}).get('MMACDDEFAULT') is not True):
+            raise PaperSafetyError('History switch requires current TEF-ready selected analysis')
+        vault.state['historySwitch'] = {'version': 1, 'symbols': list(selected), 'symbol': symbol, 'baseline': baseline}
+        vault.save()
+        try:
+            switched_at = time.time()
+            emit('paper_history_switch_started', id=account_id, symbol=symbol,
+                 switched_at=switched_at, original_configuration=original[1],
+                 temporary_configuration='PAPER_T01', before_timestamp=before_timestamp,
+                 other_enabled_positions=149, account_trade_status=False)
+            change(changed)
+            deadline = time.monotonic() + 155
+            while True:
+                current, items = snapshot()
+                position = items[account_id]['positions'][symbol]
+                proof = position.get('strategyEvaluation') or {}
+                model = (position.get('decisionState') or {}).get('teff_model') or {}
+                if (_position_matches(position, tuple(changed)) and
+                        proof.get('configuration') == 'PAPER_T01' and
+                        _number(proof.get('timestamp')) and proof['timestamp'] > max(before_timestamp, switched_at) and
+                        _number(proof.get('evaluatedAt')) and proof['evaluatedAt'] >= switched_at and model):
+                    emit('paper_history_switch_new_bar_verified', id=account_id, symbol=symbol,
+                         strategy='MMACDDEFAULT', before_timestamp=before_timestamp,
+                         observed_timestamp=proof['timestamp'], switched_at=switched_at,
+                         evaluatedAt=proof['evaluatedAt'], leverage=position.get('leverage'),
+                         tradable=position.get('tradable'), other_enabled_positions=149,
+                         account_trade_status=False)
+                    break
+                if time.monotonic() >= deadline:
+                    raise PaperSafetyError('History switch fresh TEF evaluation was not proven')
+                time.sleep(2)
+        finally:
+            restore()
+    except Exception:
+        emit('paper_history_switch_failed', id=account_id, symbol=symbol,
+             recovery_pending='historySwitch' in vault.state, account_trade_status=False)
+        raise
+    finally:
+        if active is not client:
+            active.close()
 
 
 def run_history_inspect(client, emit, symbols, *, repository_root):
