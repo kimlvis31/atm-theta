@@ -49,6 +49,8 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_paper_handler_expiry': Path('live/test_paper_handler_expiry.py'),
                          'test_live_order_reconciliation': Path('live/test_live_order_reconciliation.py'),
                          'paper_models': Path('live/paper_models.py'),
+                         'paper_large_models': Path('live/paper_large_models.py'),
+                         'paper_large_switch': Path('live/paper_large_switch.py'),
                          'paper_statistics': Path('live/paper_statistics.py'),
                          'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
                          'test_inference_service': Path('common/test_inference_service.py'),
