@@ -8,6 +8,11 @@ Device migration through tests/run_tests.py paper_models is explicitly opt-in:
 ATM_PAPER_DEVICE_MODE=plan|check|apply|verify, ATM_PAPER_DEVICE_LAUNCH=<latest>,
 ATM_PAPER_DEVICE_TARGET=cpu5_gpu45 (default) or original. Apply requires stopped
 Live processes and holds Live MAIN's singleton throughout verification/writes.
+
+Execution migration uses the same runner and stopped-target guards:
+ATM_PAPER_EXECUTION_MODE=plan|check|apply|verify,
+ATM_PAPER_EXECUTION_LAUNCH=<latest>. Only the fifty existing PAPER_A*.cac files
+can gain nnaExecutionMode=DEDICATED; CPU5/CUDA45 and all other values stay intact.
 """
 import hashlib
 import json
@@ -247,8 +252,8 @@ def _configure(client, emit, plan, limit):
         name = item['configurationCode']
         path = ROOT / 'sys/data/live/core/tm/cac' / (name + '.cac')
         if path.exists():
-            stored = decodeConfiguration(json.loads(path.read_text(encoding = 'utf-8')))
-            if stored != item['configuration']:
+            stored = decodeConfiguration(json.loads(path.read_text(encoding = 'utf-8')), allowExecutionMode = True)
+            if {key: value for key, value in stored.items() if key != 'nnaExecutionMode'} != item['configuration']:
                 raise FileExistsError('Existing paper analysis configuration differs: ' + name)
         elif name in configurationCodes:
             raise RuntimeError('Registered analysis configuration has no verifiable saved file: ' + name)
@@ -424,9 +429,12 @@ def _migration_state(symbols):
     for item in originals:
         name = item['configurationCode']
         raw[name] = _read_bytes(directory / (name + '.cac'), 131072)
-        decoded[name] = decodeConfiguration(_decode_json(raw[name]))
+        decoded[name] = decodeConfiguration(_decode_json(raw[name]), allowExecutionMode = True)
+    execution_modes = {name: value.get('nnaExecutionMode', 'LOCAL') for name, value in decoded.items()}
+    base = {name: {key: settings for key, settings in value.items() if key != 'nnaExecutionMode'}
+            for name, value in decoded.items()}
     matches = [name for name, plan in (('original', originals), ('cpu5_gpu45', targets))
-               if all(decoded[item['configurationCode']] == item['configuration'] for item in plan)]
+               if all(base[item['configurationCode']] == item['configuration'] for item in plan)]
     if len(matches) != 1:
         raise ValueError('Paper configurations differ from both complete confirmed allocations')
     cal = _decode_json(_read_bytes(ROOT / 'sys/data/live/core/tm/cal.json'))
@@ -442,7 +450,8 @@ def _migration_state(symbols):
             raise ValueError('The confirmed fifty-symbol collection flags changed')
     return {'allocation': matches[0], 'plans': {'original': originals, 'cpu5_gpu45': targets},
             'raw': raw, 'models': {code: stored['revision'] for code, _, _, stored, _ in models},
-            'nonPaperAnalyses': sum(not code.startswith('PAPER_') for code in cal)}
+            'nonPaperAnalyses': sum(not code.startswith('PAPER_') for code in cal),
+            'executionModes': execution_modes}
 
 
 def _live_evidence(launch, directory, number):
@@ -526,7 +535,9 @@ def run_device_migration(emit, mode, target, number):
             raise ValueError('Expected exactly one unescaped model-code token in the original configuration')
         updated = original.replace(old_token, new_token, 1)
         from common.market_analysis.configuration import decodeConfiguration
-        if decodeConfiguration(_decode_json(updated)) != item['configuration']:
+        decoded_updated = decodeConfiguration(_decode_json(updated), allowExecutionMode = True)
+        if ({key: value for key, value in decoded_updated.items() if key != 'nnaExecutionMode'} != item['configuration']
+                or decoded_updated.get('nnaExecutionMode', 'LOCAL') != state['executionModes'][name]):
             raise ValueError('The byte-preserving model-code replacement changed another configuration value')
         changes.append({'name': name, 'symbol': item['symbol'], 'old': old, 'new': new,
                         'original': original, 'updated': updated})
@@ -611,10 +622,181 @@ def run_device_migration(emit, mode, target, number):
         singleton.unlink()
 
 
+def _execution_state(symbols):
+    """Read and validate the known allocation and dedicated inference settings."""
+    import torch
+    from common.neural_networks.inference_service import InferenceClient, InferenceService
+    from common.program_config import normalizeProgramConfig
+    state = _migration_state(symbols)
+    if state['allocation'] != 'cpu5_gpu45':
+        raise ValueError('Execution migration requires the complete confirmed CPU5/CUDA45 allocation')
+    modes = set(state['executionModes'].values())
+    if len(modes) != 1:
+        raise ValueError('Execution migration refuses a partially changed LOCAL/DEDICATED configuration set')
+    if not torch.cuda.is_available():
+        raise RuntimeError('The confirmed CUDA45 placement requires available CUDA; no device fallback is permitted')
+    # This deliberately avoids loadProgramConfig: that startup helper may persist
+    # defaults. Preflight must remain read-only and never start an IPC service.
+    shared = _decode_json(_read_bytes(ROOT / 'sys/configs/common/system.config'))
+    role = _decode_json(_read_bytes(ROOT / 'sys/configs/live/core/system.config'))
+    runtime = {**shared, **role, 'IPC': shared['IPC']}
+    normalized = normalizeProgramConfig(runtime, 'live-core', shared['IPC']['authKey'])
+    if normalized['nAnalyzers'] != 10 or role.get('nAnalyzers') != 10:
+        raise ValueError('Execution migration requires exactly the existing ten Analyzers')
+    if not all(callable(value) for value in (InferenceService, InferenceClient)):
+        raise RuntimeError('The dedicated inference service/client is unavailable')
+    state.update(executionMode = next(iter(modes)),
+                 dedicatedPreflight = {'nAnalyzers': 10, 'nnaBatchMode': normalized['nnaBatchMode'],
+                                       'nnaBatchSettings': normalized['nnaBatchSettings'],
+                                       'cudaAvailable': True, 'serviceStarted': False, 'connections': 0})
+    return state
+
+
+def _dedicated_bytes(original):
+    """Insert only the execution key, preserving every existing setting byte."""
+    import re
+    from common.market_analysis.configuration import decodeConfiguration
+    from live.core.cli.launch import validateConfiguration
+    decoded = decodeConfiguration(_decode_json(original), allowExecutionMode = True)
+    current = decoded.get('nnaExecutionMode', 'LOCAL')
+    if current == 'DEDICATED':
+        return original
+    if 'nnaExecutionMode' in decoded:
+        pattern = rb'("nnaExecutionMode"[ \t\r\n]*:[ \t\r\n]*)"LOCAL"'
+        matches = list(re.finditer(pattern, original))
+        if len(matches) != 1:
+            raise ValueError('Expected exactly one plain existing LOCAL execution-mode token')
+        match = matches[0]
+        updated = original[:match.start()] + match.group(1) + b'"DEDICATED"' + original[match.end():]
+    else:
+        closing = re.search(rb'}[ \t\r\n]*\Z', original)
+        if closing is None:
+            raise ValueError('Paper analysis configuration has no final object delimiter')
+        position = closing.start()
+        end_value = len(original[:position].rstrip(b' \t\r\n'))
+        whitespace = original[end_value:position]
+        if b'\n' in whitespace or b'\r' in whitespace:
+            newline = b'\r\n' if b'\r\n' in original else b'\n'
+            updated = (original[:end_value] + b',' + whitespace
+                       + b'    "nnaExecutionMode": "DEDICATED"' + newline + original[position:])
+        else:
+            updated = original[:end_value] + b', "nnaExecutionMode": "DEDICATED"' + original[end_value:]
+    expected = {**decoded, 'nnaExecutionMode': 'DEDICATED'}
+    actual = decodeConfiguration(_decode_json(updated), allowExecutionMode = True)
+    if actual != expected or validateConfiguration(actual) != expected:
+        raise ValueError('The execution-mode insertion changed another analysis setting')
+    return updated
+
+
+def run_execution_migration(emit, mode, number):
+    """Explicit, existing-file-only migration to the shared dedicated service."""
+    if mode not in ('plan', 'check', 'apply', 'verify'):
+        raise ValueError('Unknown paper execution migration operation')
+    symbols, launch, directory = _migration_context(number)
+    selection_bytes = _read_bytes(directory / 'selection.jsonl')
+    launch_bytes = _read_bytes(directory / f'launch_{number:02d}.json', 65536)
+    state = _execution_state(symbols)
+    changes = []
+    for item in state['plans']['cpu5_gpu45']:
+        name = item['configurationCode']
+        original = state['raw'][name]
+        updated = _dedicated_bytes(original)
+        if original != updated:
+            changes.append({'name': name, 'symbol': item['symbol'], 'original': original, 'updated': updated})
+    if len(changes) != (50 if state['executionMode'] == 'LOCAL' else 0):
+        raise ValueError('Execution migration must change all fifty LOCAL configurations or none of fifty DEDICATED configurations')
+    evidence = _live_evidence(launch, directory, number)
+    emit('paper_execution_before', mode = mode, target = 'DEDICATED', executionMode = state['executionMode'],
+         allocation = state['allocation'], cpu = 5, gpu = 45, launch = number, configurations = 50,
+         models = state['models'], nonPaperAnalyses = state['nonPaperAnalyses'],
+         dedicatedPreflight = state['dedicatedPreflight'], live = evidence,
+         selectionSha256 = _sha(selection_bytes), launchSha256 = _sha(launch_bytes),
+         changes = [{'configuration': item['name'], 'symbol': item['symbol'],
+                     'beforeSha256': _sha(item['original']), 'afterSha256': _sha(item['updated'])} for item in changes])
+    if mode in ('plan', 'check'):
+        emit('paper_execution_checked', executionMode = state['executionMode'], target = 'DEDICATED',
+             changes = len(changes), writes = 0, stopped = evidence['stopped'])
+        return
+    if mode == 'verify':
+        if state['executionMode'] != 'DEDICATED':
+            raise RuntimeError('All fifty paper configurations must explicitly use DEDICATED')
+        emit('paper_execution_verified', executionMode = 'DEDICATED', allocation = 'cpu5_gpu45',
+             cpu = 5, gpu = 45, configurations = 50, models = 12, writes = 0)
+        return
+    from multiprocessing.shared_memory import SharedMemory
+    try:
+        singleton = SharedMemory(name = 'ATMTHETA_live-core', create = True, size = 4096)
+    except FileExistsError:
+        raise RuntimeError('Live Core still owns its singleton; no execution configuration was changed') from None
+    written, manifest = [], None
+    try:
+        evidence = _live_evidence(launch, directory, number)
+        if not evidence['stopped'] or not evidence['processTreeEvidencePresent']:
+            raise RuntimeError('All recorded Live processes and its listener must stop before execution migration')
+        latest_symbols, latest_launch, _ = _migration_context(number)
+        if (latest_symbols != symbols or latest_launch != launch
+                or _read_bytes(directory / 'selection.jsonl') != selection_bytes
+                or _read_bytes(directory / f'launch_{number:02d}.json', 65536) != launch_bytes):
+            raise RuntimeError('The selected symbols or launch record changed during execution preflight')
+        checked = _execution_state(symbols)
+        if (checked['raw'] != state['raw'] or checked['models'] != state['models']
+                or checked['dedicatedPreflight'] != state['dedicatedPreflight']):
+            raise RuntimeError('Paper configuration, models or inference policy changed during execution preflight')
+        manifest = _manifest()
+        expected_manifest = dict(manifest)
+        for item in changes:
+            relative = 'sys/data/live/core/tm/cac/' + item['name'] + '.cac'
+            if manifest.get(relative) != _sha(item['original']):
+                raise RuntimeError('A configuration changed before execution-mode insertion')
+            expected_manifest[relative] = _sha(item['updated'])
+        for item in changes:
+            path = ROOT / 'sys/data/live/core/tm/cac' / (item['name'] + '.cac')
+            if _read_bytes(path) != item['original']:
+                raise RuntimeError('A configuration changed during execution migration')
+            written.append(item)
+            _write_existing(path, item['updated'])
+        after = _execution_state(symbols)
+        actual_manifest = _manifest()
+        final_symbols, final_launch, _ = _migration_context(number)
+        if (after['executionMode'] != 'DEDICATED' or after['models'] != state['models']
+                or after['dedicatedPreflight'] != state['dedicatedPreflight']
+                or actual_manifest != expected_manifest or final_symbols != symbols or final_launch != launch
+                or _read_bytes(directory / 'selection.jsonl') != selection_bytes
+                or _read_bytes(directory / f'launch_{number:02d}.json', 65536) != launch_bytes):
+            raise RuntimeError('Post-execution-migration full-state verification failed')
+        emit('paper_execution_applied', executionMode = 'DEDICATED', allocation = 'cpu5_gpu45',
+             cpu = 5, gpu = 45, changedFiles = len(changes), onlyExecutionModeChanged = True,
+             beforeManifestSha256 = _manifest_digest(manifest), afterManifestSha256 = _manifest_digest(actual_manifest),
+             otherFilesUnchanged = True, modelsUnchanged = True, singletonHeld = True)
+    except BaseException:
+        failures = []
+        for item in reversed(written):
+            try:
+                _write_existing(ROOT / 'sys/data/live/core/tm/cac' / (item['name'] + '.cac'), item['original'])
+            except BaseException:
+                failures.append(item['name'])
+        try:
+            restored = not failures and (manifest is None or _manifest() == manifest)
+        except BaseException:
+            restored = False
+        emit('paper_execution_rollback', attemptedFiles = len(written), restored = restored, failedConfigurations = failures)
+        if not restored:
+            raise RuntimeError('Paper execution migration rollback could not restore the complete original state') from None
+        raise
+    finally:
+        singleton.close()
+        singleton.unlink()
+
+
 class PaperModelPlanTests(unittest.TestCase):
     """Pure fixture checks plus one separately opted-in migration operation."""
 
     def setUp(self):
+        execution = os.environ.get('ATM_PAPER_EXECUTION_MODE')
+        if execution and os.environ.get('ATM_PAPER_DEVICE_MODE'):
+            self.fail('Select one explicit migration operation at a time')
+        if execution and self._testMethodName != 'test_explicit_execution_migration':
+            self.skipTest('Run pure fixture checks separately from execution migration')
         if os.environ.get('ATM_PAPER_DEVICE_MODE') and self._testMethodName != 'test_explicit_device_migration':
             self.skipTest('Run pure fixture checks separately from the explicit existing-file operation')
 
@@ -671,6 +853,16 @@ class PaperModelPlanTests(unittest.TestCase):
             print(json.dumps({'event': event, 'observerEpochSeconds': time.time(), **values},
                              allow_nan = False, separators = (',', ':')), flush = True)
         run_device_migration(emit, mode, target, number)
+
+    def test_explicit_execution_migration(self):
+        mode = os.environ.get('ATM_PAPER_EXECUTION_MODE')
+        if not mode:
+            self.skipTest('ATM_PAPER_EXECUTION_MODE required for the existing-file execution migration')
+        number = int(os.environ['ATM_PAPER_EXECUTION_LAUNCH'])
+        def emit(event, **values):
+            print(json.dumps({'event': event, 'observerEpochSeconds': time.time(), **values},
+                             allow_nan = False, separators = (',', ':')), flush = True)
+        run_execution_migration(emit, mode, number)
 
     def test_fixture_metadata_tensor_roundtrip_and_cpu_inference(self):
         import torch
