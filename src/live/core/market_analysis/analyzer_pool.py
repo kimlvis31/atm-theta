@@ -173,7 +173,7 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
 class AnalyzerPool:
     def __init__(self, ipcQueues, socketConfig, timeout_s = 60, stopTimeout_s = 3,
                  processTarget = analyzerProcess, logQueue = None, logDropped = None, logLevel = 'INFO',
-                 path_project = None, nnaBatchPeriod_ms = 100):
+                 path_project = None, nnaBatchPeriod_ms = 100, nnaBatchMode = 'FIXED', nnaBatchSettings = None):
         self.ipcQueues = ipcQueues
         self.socketConfig = socketConfig
         self.timeout_s = timeout_s
@@ -188,7 +188,12 @@ class AnalyzerPool:
         self.inferenceService = None
         if path_project is not None:
             from common.neural_networks.inference_service import InferenceService
-            self.inferenceService = InferenceService(path_project, period_ms = nnaBatchPeriod_ms)
+            if nnaBatchSettings is None and nnaBatchMode == 'FIXED':
+                self.inferenceService = InferenceService(path_project, period_ms = nnaBatchPeriod_ms)
+            else:
+                self.inferenceService = InferenceService(path_project, period_ms = nnaBatchPeriod_ms,
+                                                         batch_mode = nnaBatchMode,
+                                                         batch_settings = nnaBatchSettings)
 
     def setIPC(self, ipcA):
         self.ipcA = ipcA

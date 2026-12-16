@@ -19,12 +19,65 @@ _CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCritica
                               'queueSize': 10000, 'flushInterval_s': 1.0},
                   'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
 _LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
+_NNA_BATCH_MODES = ('IMMEDIATE', 'FIXED', 'ADAPTIVE', 'QUEUE')
+_NNA_BATCH_SETTINGS_DEFAULTS = {
+    'IMMEDIATE': {},
+    'FIXED': {'period_ms': 100},
+    'ADAPTIVE': {'idle_ms': 10, 'maxWait_ms': 100},
+    'QUEUE': {'queueWindow': 32, 'batchWindow': 8, 'batchWeight': 10, 'maxWait_ms': 100},
+}
 
 
 #Configuration Validation -------------------------------------------------------------------------------
 def _validateAuthKey(authKey):
     if not isinstance(authKey, str) or len(authKey.encode('utf-8')) < 32:
         raise ValueError('IPC.authKey must contain at least 32 UTF-8 bytes')
+
+
+def _validateNnaBatchMode(mode):
+    if not isinstance(mode, str) or mode not in _NNA_BATCH_MODES:
+        raise ValueError('nnaBatchMode must be one of IMMEDIATE, FIXED, ADAPTIVE, QUEUE')
+    return mode
+
+
+def normalizeNnaBatchSettings(settings = None, period_ms = 100):
+    rawSettings = {} if settings is None else settings
+    if not isinstance(rawSettings, dict):
+        raise ValueError('nnaBatchSettings must be an object')
+    settings = {mode: defaults.copy() for mode, defaults in _NNA_BATCH_SETTINGS_DEFAULTS.items()}
+    for mode, values in rawSettings.items():
+        if mode not in settings:
+            raise ValueError(f'nnaBatchSettings contains unknown mode: {mode}')
+        if not isinstance(values, dict):
+            raise ValueError(f'nnaBatchSettings.{mode} must be an object')
+        for name in values:
+            if name not in _NNA_BATCH_SETTINGS_DEFAULTS[mode]:
+                raise ValueError(f'nnaBatchSettings.{mode}.{name} is not a supported setting')
+        settings[mode].update(values)
+
+    if type(period_ms) not in (int, float) or not 0 <= period_ms < math.inf:
+        raise ValueError('nnaBatchPeriod_ms must be a finite nonnegative number')
+    if not (isinstance(rawSettings.get('FIXED'), dict) and 'period_ms' in rawSettings['FIXED']):
+        settings['FIXED']['period_ms'] = period_ms
+
+    period = settings['FIXED'].get('period_ms')
+    if type(period) not in (int, float) or not 0 <= period < math.inf:
+        raise ValueError('nnaBatchSettings.FIXED.period_ms must be a finite nonnegative number')
+    settings['FIXED']['period_ms'] = period
+    adaptive = settings['ADAPTIVE']
+    idle, maximum = adaptive.get('idle_ms'), adaptive.get('maxWait_ms')
+    if (type(idle) not in (int, float) or not 0 <= idle < math.inf
+            or type(maximum) not in (int, float) or not 0 < maximum < math.inf or idle > maximum):
+        raise ValueError('nnaBatchSettings.ADAPTIVE requires finite idle_ms <= positive maxWait_ms')
+    queue = settings['QUEUE']
+    for name in ('queueWindow', 'batchWindow'):
+        if type(queue.get(name)) is not int or queue[name] <= 0:
+            raise ValueError(f'nnaBatchSettings.QUEUE.{name} must be a positive integer')
+    weight, maximum = queue.get('batchWeight'), queue.get('maxWait_ms')
+    if (type(weight) not in (int, float) or not 0 < weight < math.inf
+            or type(maximum) not in (int, float) or not 0 < maximum < math.inf):
+        raise ValueError('nnaBatchSettings.QUEUE.batchWeight and maxWait_ms must be finite positive numbers')
+    return settings
 
 
 def _validateEndpoint(endpoint, field):
@@ -128,12 +181,14 @@ def _normalizeCoreConfig(config):
 def _selectProgramConfig(shared, programID):
     config       = shared.copy()
     if programID == 'live-core':
+        if 'nnaBatchSettings' in config and config['nnaBatchSettings'] is None:
+            raise ValueError('nnaBatchSettings must be an object when specified')
         count = config.get('nAnalyzers', 1)
         config['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
-        period = config.get('nnaBatchPeriod_ms', 100)
-        if type(period) not in (int, float) or not 0 <= period < math.inf:
-            raise ValueError('nnaBatchPeriod_ms must be a finite nonnegative number')
-        config['nnaBatchPeriod_ms'] = period
+        config['nnaBatchMode'] = _validateNnaBatchMode(config.get('nnaBatchMode', 'FIXED'))
+        config['nnaBatchSettings'] = normalizeNnaBatchSettings(config.get('nnaBatchSettings'),
+                                                               config.get('nnaBatchPeriod_ms', 100))
+        config['nnaBatchPeriod_ms'] = config['nnaBatchSettings']['FIXED']['period_ms']
     socketConfig = shared['IPC'].copy()
     ports        = socketConfig['ports']
 
@@ -234,12 +289,14 @@ def loadProgramConfig(pathProject, programID):
         roles     = {roleID: _readConfig(path) for roleID, path in rolePaths.items()}
         roleExists = {roleID: path.exists() for roleID, path in rolePaths.items()}
         liveConfig = roles['live-core'].copy()
+        if 'nnaBatchSettings' in liveConfig and liveConfig['nnaBatchSettings'] is None:
+            raise ValueError('nnaBatchSettings must be an object when specified')
         count      = liveConfig.get('nAnalyzers', merged.get('nAnalyzers', 1))
         liveConfig['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
-        period = liveConfig.get('nnaBatchPeriod_ms', 100)
-        if type(period) not in (int, float) or not 0 <= period < math.inf:
-            raise ValueError('nnaBatchPeriod_ms must be a finite nonnegative number')
-        liveConfig['nnaBatchPeriod_ms'] = period
+        liveConfig['nnaBatchMode'] = _validateNnaBatchMode(liveConfig.get('nnaBatchMode', 'FIXED'))
+        liveConfig['nnaBatchSettings'] = normalizeNnaBatchSettings(
+            liveConfig.get('nnaBatchSettings'), liveConfig.get('nnaBatchPeriod_ms', 100))
+        liveConfig['nnaBatchPeriod_ms'] = liveConfig['nnaBatchSettings']['FIXED']['period_ms']
         updatedRoles = roles.copy()
         updatedRoles['live-core'] = liveConfig
         for roleID in ('live-core', 'research-core'):
@@ -255,8 +312,12 @@ def loadProgramConfig(pathProject, programID):
         #[2]: Validate everything before writing; commit roles before removing legacy.
         for roleID, path in rolePaths.items():
             invalidCountType = roleID == 'live-core' and type(roles[roleID].get('nAnalyzers')) is not int
-            if not roleExists[roleID] or invalidCountType or updatedRoles[roleID] != roles[roleID]:
-                _writeConfig(path, updatedRoles[roleID])
+            persistedRole = updatedRoles[roleID]
+            if roleID == 'live-core':
+                persistedRole = persistedRole.copy()
+                persistedRole.pop('nnaBatchPeriod_ms', None)
+            if not roleExists[roleID] or invalidCountType or persistedRole != roles[roleID]:
+                _writeConfig(path, persistedRole)
         if legacyExists or not commonExists or shared != common:
             _writeConfig(commonPath, shared)
         if legacyExists:

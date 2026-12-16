@@ -3,8 +3,9 @@
 실행: tests/run_tests.py test_inference_live_load
 ATM_NNA_LIVE_LOAD=1, ATM_NNA_LIVE_MONITOR=<paper_monitor_22.jsonl> 필수.
 선택: ATM_NNA_LIVE_MODES=local,service / ATM_NNA_LIVE_ROUNDS=5 (5..10),
-ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:100,10,50,200 또는10,adaptive,100),
+ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:10,adaptive,100 또는0,queue 또는immediate,queue),
 ATM_NNA_LIVE_GPU_MIN_FREE_GB=1.25 / ATM_NNA_LIVE_TIMEOUT=180.
+ATM_NNA_LIVE_SINGLE_GPU=MLP|CNN|RNN: 실제 배치 검증 후 시험 복사본만 단일 interval CUDA 모델로 변경합니다.
 별도 실행의 replay 고정에는 ATM_NNA_LIVE_REPLAY_END_BAR를 사용합니다.
 실제 CAC/모델 metadata/monitor는 읽기만 하며 주문, DB, Live 연결은 없습니다.
 """
@@ -370,6 +371,56 @@ def _newBatches(before, after):
             for device, size, elapsed in zip(devices[-count:], sizes[-count:], timings[-count:])]
 
 
+def _queueHistory(before, after, batches, maximumRequests):
+    """QUEUE 측정 후에만 정책 이력과 계획기한을 검증합니다."""
+    fields = ('batch_queue_q', 'batch_queue_b', 'batch_target_ms',
+              'batch_queue_deadline_ms', 'batch_queue_wait_ms', 'batch_queue_initial_zero')
+    for snapshot in (before, after):
+        if snapshot.get('batch_mode') != 'QUEUE':
+            raise AssertionError('Explicit QUEUE mode was not selected by the service')
+        length = len(snapshot['batch_sizes'])
+        if any(len(snapshot[name]) != length for name in
+               ('batch_devices', 'inference_samples_ms', *fields)):
+            raise AssertionError('All nine QUEUE batch histories must have identical ring lengths')
+    count = after['batches'] - before['batches']
+    if count != len(batches) or count < 1 or count > len(after['batch_sizes']):
+        raise AssertionError('QUEUE history must match the completed batch count')
+    settings = after['batch_settings']
+    maxWait, weight = float(settings['maxWait_ms']), float(settings['batchWeight'])
+    if (not math.isfinite(maxWait) or not 0 < maxWait <= 100
+            or not math.isfinite(weight) or weight <= 0
+            or settings['queueWindow'] < 1 or settings['batchWindow'] < 1):
+        raise AssertionError('Invalid QUEUE settings or first-request plan cap above 100ms')
+    records = []
+    for batch, values in zip(batches, zip(*(after[name][-count:] for name in fields))):
+        q, b, target, deadline, observed, initialZero = values
+        if (not all(math.isfinite(value) for value in (q, b, target, deadline, observed))
+                or not 1 <= q <= maximumRequests or not 1 <= b <= maximumRequests
+                or not 0 <= target <= maxWait or observed < 0):
+            raise AssertionError('QUEUE Q/B/target/wait history is outside the workload bounds')
+        expected = maxWait * (q - 1) / (q - 1 + weight * b)
+        if not math.isclose(target, expected, rel_tol=1e-9, abs_tol=1e-6):
+            raise AssertionError('QUEUE target does not match the selected Q/B formula')
+        # Only floating-point timestamp roundoff is tolerated here. Observed
+        # OS/backlog delays are retained separately and never hidden by a bound.
+        if deadline < -1e-6 or deadline > maxWait + 1e-6:
+            raise AssertionError('QUEUE planned first-request deadline exceeded its 100ms cap')
+        if not isinstance(initialZero, bool):
+            raise AssertionError('QUEUE initial-zero history must contain booleans')
+        if initialZero and abs(deadline) > 1e-6:
+            raise AssertionError('A QUEUE batch initially targeting zero must keep a zero collection deadline')
+        records.append({**batch, 'Q': q, 'B': b, 'target_ms': target,
+                        'planned_first_request_deadline_ms': deadline,
+                        'observed_queue_wait_ms': observed, 'initial_zero': initialZero})
+    return {'records': records, 'ring_length': len(after['batch_sizes']),
+            'batch_settings': settings, 'aligned_history_fields': 9,
+            'target_formula_validated': True, 'planned_first_request_cap_validated': True,
+            'planned_cap_ms': maxWait, 'deadline_roundoff_tolerance_ms': 1e-6,
+            'observed_wait_over_cap_count': sum(record['observed_queue_wait_ms'] > maxWait for record in records),
+            'observed_wait_cap_asserted': False,
+            'observed_wait_note': 'Actual wait includes OS scheduling and preceding work; the policy deadline alone is capped'}
+
+
 class InferenceLiveLoadTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_NNA_LIVE_LOAD') == '1', 'ATM_NNA_LIVE_LOAD=1 required')
     def test_actual_ten_analyzer_load(self):
@@ -382,9 +433,9 @@ class InferenceLiveLoadTests(unittest.TestCase):
         modes = [mode for mode in ('local', 'service') if mode in modes]
         workloads = os.environ.get('ATM_NNA_LIVE_WORKLOADS', 'same_bar,replay').split(',')
         self.assertTrue(workloads and len(workloads) == len(set(workloads)) and set(workloads) <= {'same_bar', 'replay'})
-        periods = ['adaptive' if value.strip() == 'adaptive' else float(value)
+        periods = [value.strip() if value.strip() in ('adaptive', 'queue', 'immediate') else float(value)
                    for value in os.environ.get('ATM_NNA_LIVE_PERIODS', '100').split(',')]
-        self.assertTrue(periods and all(value == 'adaptive' or math.isfinite(value) and 0 <= value <= 1000
+        self.assertTrue(periods and all(value in ('adaptive', 'queue', 'immediate') or math.isfinite(value) and 0 <= value <= 1000
                                         for value in periods))
         reserve = max(1.0, float(os.environ.get('ATM_NNA_LIVE_GPU_MIN_FREE_GB', '1.25'))) * GIB
         endBar = os.environ.get('ATM_NNA_LIVE_REPLAY_END_BAR')
@@ -393,6 +444,7 @@ class InferenceLiveLoadTests(unittest.TestCase):
         assignments = schedule['assignments']
         self.assertEqual(len(assignments), 50)
         self.assertEqual({item['analyzer'] for item in assignments}, set(range(10)))
+        self.assertEqual(Counter(item['analyzer'] for item in assignments), {index: 5 for index in range(10)})
         self.assertEqual(len({item['symbol'] for item in assignments}), 50)
         self.assertEqual(len(schedule['frames']), rounds)
         for index, item in enumerate(sorted(assignments, key=lambda value: value['symbol'])):
@@ -403,6 +455,18 @@ class InferenceLiveLoadTests(unittest.TestCase):
             self.assertEqual(_specification(item), specifications[item['modelCode']])
         self.assertEqual(Counter(specifications[item['modelCode']]['device'] for item in assignments),
                          {'cpu': 5, 'cuda': 45})
+        actualAssignments = [dict(item) for item in assignments]
+        singleGpu = os.environ.get('ATM_NNA_LIVE_SINGLE_GPU', '').upper()
+        if singleGpu:
+            self.assertIn(singleGpu, ('MLP', 'CNN', 'RNN'))
+            candidates = [code for code, spec in specifications.items()
+                          if spec['type'] == singleGpu and spec['scope'] == 'interval' and spec['device'] == 'cuda']
+            self.assertEqual(len(candidates), 1, 'Exactly one existing interval CUDA model of the requested type is required')
+            singleCode = candidates[0]
+            assignments = [dict(item, modelCode=singleCode) for item in actualAssignments]
+            specifications = {singleCode: specifications[singleCode]}
+        expectedDevices = {device: sum(specifications[item['modelCode']]['device'] == device for item in assignments)
+                           for device in ('cpu', 'cuda')}
         groups = Counter(item['modelCode'] for item in assignments)
         initialGpu = _gpuMemory()
         self.assertGreaterEqual(initialGpu['free_bytes'], reserve, 'Initial GPU headroom is below the requested reserve')
@@ -414,7 +478,8 @@ class InferenceLiveLoadTests(unittest.TestCase):
                     result = self._runMode(project, assignments, specifications, models, references,
                                            schedule, mode, period, workloads, rounds, reserve, groups)
                     result.update(schedule=schedule, model_fixtures=models, assignments=assignments,
-                                  seed=1729, analyzer_count=10, ca_count=50, cpu_ca_count=5, cuda_ca_count=45,
+                                  seed=1729, analyzer_count=10, ca_count=50,
+                                  cpu_ca_count=expectedDevices['cpu'], cuda_ca_count=expectedDevices['cuda'],
                                   input_shape=[100, 300], target_parameter_bytes_per_model=100000000,
                                   distinct_model_codes=len(groups), ca_count_by_model=dict(groups),
                                   initial_gpu=initialGpu, cuda_minimum_free_bytes=reserve,
@@ -424,6 +489,10 @@ class InferenceLiveLoadTests(unittest.TestCase):
                                   latency_boundary='Scheduled frame arrival through CPU output, including Analyzer queue, IPC and batch wait',
                                   reference='Direct CPU source model output for every CA and round, rtol=2e-4 atol=2e-5',
                                   scope='Offline inference only; indicators, market access, orders, DB and Live changes excluded')
+                    if singleGpu:
+                        result.update(single_gpu_model_type=singleGpu, single_gpu_model_code=singleCode,
+                                      actual_assignments_before_override=actualAssignments,
+                                      assignment_override_scope='Temporary test copy only; actual Analyzer/symbol/configuration placement preserved')
                     results.append(result)
                     print('NNA_LIVE_LOAD_JSON=' + json.dumps(result, sort_keys=True), flush=True)
                     if result['status'] != 'ok':
@@ -438,10 +507,26 @@ class InferenceLiveLoadTests(unittest.TestCase):
         processes, connections = {}, {}
         latest, setup, workloadsResult, preflights = {}, [], {}, []
         primed = set()
+        priming, waitingPreflights = set(), {}
+        singleGpu = bool(os.environ.get('ATM_NNA_LIVE_SINGLE_GPU'))
+        parallelSetup = singleGpu and mode == 'service'
+        expectedDevices = {device: sum(specifications[item['modelCode']]['device'] == device for item in assignments)
+                           for device in ('cpu', 'cuda')}
         timeout = float(os.environ.get('ATM_NNA_LIVE_TIMEOUT', '180'))
         adaptive = period == 'adaptive'
-        effectivePeriod = 100 if adaptive else period
-        result = {'mode': mode, 'period_ms': effectivePeriod, 'adaptive': adaptive, 'status': 'running'}
+        queueMode, immediate = period == 'queue', period == 'immediate'
+        effectivePeriod = 0 if immediate else (100 if adaptive or queueMode else period)
+        queueValidated = []
+        result = {'mode': mode, 'period_ms': effectivePeriod, 'adaptive': adaptive,
+                  'queue': queueMode, 'status': 'running'}
+        if queueMode or immediate:
+            result['batch_mode'] = 'QUEUE' if queueMode else 'IMMEDIATE'
+        if queueMode:
+            result['batch_policy'] = {'name': 'QUEUE', 'first_request_max_wait_ms': 100,
+                                      'target_formula': 'maxWait_ms*(Q-1)/(Q-1+batchWeight*B)',
+                                      'initial_zero': 'Keep zero planned collection wait; drain already queued compatible requests only'}
+        if singleGpu:
+            result['parallel_analyzer_setup'] = parallelSetup
         if adaptive:
             result['batch_policy'] = {'name': 'adaptive', 'first_request_max_wait_ms': 100,
                                       'same_model_last_arrival_wait_ms': 10}
@@ -501,8 +586,11 @@ class InferenceLiveLoadTests(unittest.TestCase):
                     if index in found:
                         continue
                     connection = connections[index]
-                    if connection.poll():
-                        message = connection.recv()
+                    waiting = waitingPreflights.get(index)
+                    if waiting is not None and waiting['code'] not in primed:
+                        continue
+                    if waiting is not None or connection.poll():
+                        message = waitingPreflights.pop(index) if waiting is not None else connection.recv()
                         stage = message['stage']
                         latest[index] = {**latest.get(index, {}), **message}
                         if stage == 'error':
@@ -511,14 +599,29 @@ class InferenceLiveLoadTests(unittest.TestCase):
                             raise ResourceBlocked(message['reason'])
                         if stage == 'preflight':
                             code = message['code']
+                            if parallelSetup and code in priming and code not in primed:
+                                # Hold other owners until the first maximal-shape
+                                # prime completes: concurrent 50-sample primes
+                                # could otherwise inflate one service batch.
+                                waitingPreflights[index] = message
+                                continue
                             newModel = message['new_local_model'] if mode == 'local' else code not in primed
                             extra = (models[code]['parameter_bytes'] if newModel else 0) + (512 * MIB if newModel else 32 * MIB)
+                            if parallelSetup and newModel:
+                                hidden = HIDDEN[specifications[code]['type']]
+                                # Include full possible CNN/RNN sequence storage
+                                # in addition to the existing allocator margin.
+                                activation = (2 * groups[code] * 100 * hidden * 4
+                                              if specifications[code]['type'] in ('CNN', 'RNN') else 0)
+                                extra += activation
                             evidence = {'analyzer': index, **message, 'required_extra_bytes': extra if message['device'] == 'cuda' else 0}
                             try:
                                 if message['device'] == 'cuda':
                                     evidence['gpu_before'] = checkHeadroom(extra, 'Before ' + message['symbol'] + '/' + code)
                                 evidence['decision'] = 'proceed'
                                 preflights.append(evidence)
+                                if parallelSetup and code not in primed:
+                                    priming.add(code)
                                 connection.send({'command': 'proceed', 'prime': mode == 'service' and code not in primed,
                                                  'prime_batch_size': groups[code]})
                             except ResourceBlocked as error:
@@ -528,6 +631,7 @@ class InferenceLiveLoadTests(unittest.TestCase):
                                 raise
                         elif stage == 'model_ready':
                             primed.add(message['code'])
+                            priming.discard(message['code'])
                             setup.append({'analyzer': index, **message})
                             checkHeadroom(0, 'After ' + message['symbol'] + ' load/prime')
                         else:
@@ -545,11 +649,16 @@ class InferenceLiveLoadTests(unittest.TestCase):
             checkHeadroom(512 * MIB, 'Before adding the first process/context')
             if mode == 'service':
                 from common.neural_networks.inference_service import InferenceService
-                service = (InferenceService(project, period_ms=100, adaptive=True) if adaptive
-                           else InferenceService(project, period_ms=period))
+                if queueMode:
+                    service = InferenceService(project, period_ms=100, batch_mode='QUEUE')
+                elif immediate:
+                    service = InferenceService(project, period_ms=0, batch_mode='IMMEDIATE')
+                else:
+                    service = (InferenceService(project, period_ms=100, adaptive=True) if adaptive
+                               else InferenceService(project, period_ms=period))
                 service.start()
-            # Serial startup permits a measured VRAM gate before each next model
-            # and next CUDA context; this phase is never a throughput measurement.
+            # Default startup remains serial. Single-model dedicated clients
+            # import Torch concurrently; model/prime grants remain supervised.
             for index in range(10):
                 items = [item for item in assignments if item['analyzer'] == index]
                 if mode == 'local' and any(specifications[item['modelCode']]['device'] == 'cuda' for item in items):
@@ -561,8 +670,15 @@ class InferenceLiveLoadTests(unittest.TestCase):
                 process.start()
                 child.close()
                 connections[index], processes[index] = parent, process
-                collect('ready', [index])
+                if not parallelSetup:
+                    collect('ready', [index])
+            if parallelSetup:
+                collect('ready', list(range(10)))
             loadedMemory, loadedStats = snapshot(forceGpu=True)
+            if singleGpu and service and loadedStats['models'] != 1:
+                raise AssertionError('The single-GPU test must preload exactly one service model')
+            if service and (queueMode or immediate) and loadedStats.get('batch_mode') != result['batch_mode']:
+                raise AssertionError('The service did not load the explicitly selected batch mode')
 
             def runRound(roundIndex, offsets):
                 checkHeadroom(32 * MIB, 'Before frame dispatch')
@@ -572,18 +688,19 @@ class InferenceLiveLoadTests(unittest.TestCase):
                     connection.send({'command': 'round', 'round': roundIndex, 'origin_ns': origin, 'offsets': offsets})
                 messages, (afterMemory, afterStats) = collect('round', list(range(10)))
                 records = [dict(item, analyzer=index) for index, message in messages.items() for item in message['records']]
-                if len(records) != 50 or Counter(item['device'] for item in records) != {'cpu': 5, 'cuda': 45}:
-                    raise AssertionError('A round must complete exactly 5 CPU and 45 GPU CAs')
+                if len(records) != 50 or {device: sum(item['device'] == device for item in records)
+                                         for device in ('cpu', 'cuda')} != expectedDevices:
+                    raise AssertionError('A round must complete the exact configured CPU/GPU CA counts: ' + str(expectedDevices))
                 if service:
                     batches = _newBatches(beforeStats, afterStats)
                 else:
                     batches = [{'device': item['device'], 'size': 1, 'inference_ms': item['forward_and_return_ms'],
                                 'model': item['code']} for item in records]
                 if {device: sum(item['size'] for item in batches if item['device'] == device)
-                        for device in ('cpu', 'cuda')} != {'cpu': 5, 'cuda': 45}:
-                    raise AssertionError('Batch history must account for exactly 5 CPU and 45 GPU samples per round')
+                        for device in ('cpu', 'cuda')} != expectedDevices:
+                    raise AssertionError('Batch history must account for the exact configured CPU/GPU samples: ' + str(expectedDevices))
                 elapsed = (max(item['finished_ns'] for item in records) - min(item['arrival_ns'] for item in records)) / 1e6
-                return {'round': roundIndex, 'records': records, 'latency_ms': _describe([item['latency_ms'] for item in records]),
+                roundResult = {'round': roundIndex, 'records': records, 'latency_ms': _describe([item['latency_ms'] for item in records]),
                         'latency_ms_by_device': {device: _describe([item['latency_ms'] for item in records if item['device'] == device])
                                                  for device in ('cpu', 'cuda')},
                         'whole_50_end_to_end_ms': elapsed, 'throughput_ca_per_second': 50000 / elapsed,
@@ -593,6 +710,11 @@ class InferenceLiveLoadTests(unittest.TestCase):
                         'batches': batches, 'batch_summary': _batchSummary(batches),
                         'memory_before': beforeMemory, 'memory_after': afterMemory,
                         'stats_before': beforeStats, 'stats_after': afterStats}
+                if queueMode:
+                    queueHistory = _queueHistory(beforeStats, afterStats, batches, len(assignments))
+                    roundResult['queue_history'] = queueHistory
+                    queueValidated.extend(queueHistory['records'])
+                return roundResult
 
             warm = runRound(0, {item['symbol']: 0 for item in assignments})
             result['warmup'] = warm
@@ -625,6 +747,17 @@ class InferenceLiveLoadTests(unittest.TestCase):
                           sampled_aggregate_peak=peak, memory_sample_interval_ms=10,
                           gpu_global_sample_interval_ms=250, cuda_metrics_note='Torch allocator totals exclude CUDA context/driver allocations; global free memory includes them',
                           coordinator_memory_excluded=_hostMemory(os.getpid()))
+            if queueMode:
+                result['queue_validation'] = {
+                    'validated_batch_count_including_warmup': len(queueValidated),
+                    'Q': _describe([record['Q'] for record in queueValidated]),
+                    'B': _describe([record['B'] for record in queueValidated]),
+                    'target_ms': _describe([record['target_ms'] for record in queueValidated]),
+                    'planned_first_request_deadline_ms': _describe([record['planned_first_request_deadline_ms'] for record in queueValidated]),
+                    'observed_queue_wait_ms': _describe([record['observed_queue_wait_ms'] for record in queueValidated]),
+                    'observed_wait_over_100ms_count': sum(record['observed_queue_wait_ms'] > 100 for record in queueValidated),
+                    'observed_wait_cap_asserted': False,
+                    'observed_wait_note': 'Actual OS/backlog overrun is reported; only the planned first-request deadline is bounded at 100ms'}
             try:
                 result['memory_before_cleanup'], result['service_stats_final'] = snapshot(forceGpu=True)
             except BaseException:

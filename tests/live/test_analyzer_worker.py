@@ -84,6 +84,20 @@ class AnalyzerWorkerTests(unittest.TestCase):
                            'currencyAnalysisConfigurationCode': 'CONFIG',
                            'currencyAnalysisConfiguration': {}, 'generationID': 1}
 
+    def testAnalyzerPoolForwardsInferenceBatchModeAndAllSettings(self):
+        from live.core.market_analysis.analyzer_pool import AnalyzerPool
+
+        settings = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 100},
+                    'ADAPTIVE': {'idle_ms': 10, 'maxWait_ms': 100},
+                    'QUEUE': {'queueWindow': 32, 'batchWindow': 8,
+                              'batchWeight': 10, 'maxWait_ms': 100}}
+        with patch('common.neural_networks.inference_service.InferenceService') as service:
+            pool = AnalyzerPool({}, None, path_project = 'project', nnaBatchPeriod_ms = 100,
+                                nnaBatchMode = 'QUEUE', nnaBatchSettings = settings)
+        service.assert_called_once_with('project', period_ms = 100,
+                                        batch_mode = 'QUEUE', batch_settings = settings)
+        self.assertIs(pool.inferenceService, service.return_value)
+
     @patch.object(analyzer.currency_analysis, 'CurrencyAnalysis', FakeAnalysis)
     def testPrepareCommitAndDuplicateCommit(self):
         result = self.worker._Analyzer__far_prepareAnalysisMoves('TRADEMANAGER', 1, 10, [self.parameters])

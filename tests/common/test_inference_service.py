@@ -231,6 +231,154 @@ def _clientWorker(connection, project, code, endpoint, device, samples, referenc
 
 
 class InferenceServiceTests(unittest.TestCase):
+    def test_queue_policy_measured_signals_zero_wait_and_executing_exclusion(self):
+        from common.neural_networks.inference_service import QueueBatchQueue
+        queue = QueueBatchQueue()
+        try:
+            queue.add('a', 'a0', 10.0)
+            queue.add('a', 'a1', 10.001)
+            self.assertEqual(queue.waiting_count('a'), 2)
+            key, items, decision = queue.pop_ready(10.002)
+            self.assertEqual((key, items), ('a', ['a0', 'a1']))
+            self.assertEqual(queue.waiting_count(), 0)
+            self.assertEqual(decision['q'], 1.5)
+            self.assertEqual(decision['b'], 1)
+            self.assertAlmostEqual(decision['target_ms'], 100 * .5 / (.5 + 10))
+            self.assertTrue(decision['initial_zero'])
+            self.assertEqual(decision['deadline_ms'], 0)
+            queue.record_success('a', 2)
+            queue.add('a', 'a2', 20.0)
+            # Requests already popped for execution no longer count as waiting.
+            self.assertEqual(queue.waiting_count('a'), 1)
+            self.assertIsNone(queue.pop_ready(20.0))
+            key, items, decision = queue.pop_ready(20.1)
+            self.assertEqual(items, ['a2'])
+            self.assertAlmostEqual(decision['q'], 4 / 3)
+            self.assertEqual(decision['b'], 2)
+            expected = 100 * (decision['q'] - 1) / (decision['q'] - 1 + 10 * decision['b'])
+            self.assertAlmostEqual(decision['target_ms'], expected)
+            self.assertAlmostEqual(decision['deadline_ms'], expected)
+            self.assertFalse(decision['initial_zero'])
+        finally:
+            queue.close()
+
+    def test_queue_policy_recent_windows_model_independence_and_cleanup(self):
+        from common.neural_networks.inference_service import QueueBatchQueue
+        queue = QueueBatchQueue()
+        try:
+            for index in range(40):
+                queue.add('a', index, 10.0 + index * .00001)
+            queue.add('b', 'independent', 10.001)
+            first = queue.pop_ready(10.002)
+            self.assertEqual(first[0], 'a')
+            self.assertEqual(first[1], list(range(40)))
+            self.assertEqual(first[2]['q'], statistics.mean(range(9, 41)))
+            self.assertEqual(queue.pop_ready(10.002)[:2], ('b', ['independent']))
+            for samples in range(1, 11):
+                queue.record_success('a', samples)
+            queue.add('a', 'new', 20.0)
+            nextBatch = queue.pop_ready(20.1)
+            self.assertEqual(nextBatch[1], ['new'])
+            self.assertEqual(nextBatch[2]['b'], statistics.mean(range(3, 11)))
+            self.assertEqual(nextBatch[2]['q'], statistics.mean([*range(10, 41), 1]))
+            queue.add('a', 'release', 30.0)
+            self.assertEqual(queue.cancel('a', forget=True), ['release'])
+            self.assertEqual(queue.waiting_count(), 0)
+            self.assertIsNone(queue.next_deadline())
+            queue.record_success('a', 100)  # Released models must not be recreated.
+            queue.add('a', 'reload', 40.0)
+            reloaded = queue.pop_ready(40.0)
+            self.assertEqual(reloaded[2]['q'], 1)
+            self.assertEqual(reloaded[2]['b'], 1)
+            with self.assertRaises(ValueError):
+                queue.add('a', 'out-of-order', 39.0)
+        finally:
+            queue.close()
+
+    def test_queue_policy_batch_growth_reduces_wait_and_bounds_backlog(self):
+        import queue as queues
+        from common.neural_networks.inference_service import QueueBatchQueue
+        queue = QueueBatchQueue(queueWindow=2, batchWindow=2, batchWeight=2, maxWait_ms=40, maxsize=3)
+        try:
+            queue.add('a', 'warm0', 1.0)
+            queue.add('a', 'warm1', 1.001)
+            queue.pop_ready(1.002)
+            queue.record_success('a', 1)
+            queue.add('a', 'pending', 2.0)
+            before = queue.next_deadline()
+            queue.record_success('a', 9)
+            after = queue.next_deadline()
+            self.assertLess(after, before)
+            self.assertLessEqual(after, 2.040)
+            queue.add('b', 'other', 2.001)
+            self.assertEqual(queue.pop_ready(2.001)[:2], ('b', ['other']))
+            self.assertEqual(queue.pop_ready(3.0)[1], ['pending'])
+            # Capacity failures cannot insert phantom waiting requests.
+            for index in range(3):
+                queue.add('a', index, 4.0 + index * .001)
+            with self.assertRaises(queues.Full):
+                queue.add('a', 'overflow', 4.003)
+            self.assertEqual(queue.waiting_count(), 3)
+            batch = queue.pop_ready(5.0)
+            self.assertEqual(batch[1], [0, 1, 2])
+            self.assertLessEqual(batch[2]['deadline_ms'], 40)
+            self.assertGreater(batch[2]['wait_ms'], 40)
+            queue.close()
+            self.assertEqual(queue.waiting_count(), 0)
+            self.assertIsNone(queue.pop_ready(6.0))
+        finally:
+            queue.close()
+
+    def test_batch_mode_aliases_and_nondefault_parameters(self):
+        from common.neural_networks.inference_service import AdaptiveBatchQueue, InferenceService, QueueBatchQueue
+        project = Path(__file__).resolve().parents[2]
+        settings = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 17},
+                    'ADAPTIVE': {'idle_ms': 3, 'maxWait_ms': 12},
+                    'QUEUE': {'queueWindow': 2, 'batchWindow': 2, 'batchWeight': 2, 'maxWait_ms': 40}}
+        services = []
+        try:
+            for mode in ('FIXED', 'IMMEDIATE', 'ADAPTIVE', 'QUEUE'):
+                service = InferenceService(project, period_ms=100, batch_mode=mode, batch_settings=settings)
+                services.append(service)
+                self.assertEqual(service.stats()['batch_mode'], mode)
+                self.assertEqual(service.stats()['batch_settings'], settings[mode])
+                self.assertEqual(service.period_ms, 0 if mode == 'IMMEDIATE' else 17)
+                self.assertEqual(service.adaptive, mode == 'ADAPTIVE')
+                self.assertFalse(service.stats()['alive'])
+                for field in ('batch_queue_q', 'batch_queue_b', 'batch_target_ms',
+                              'batch_queue_deadline_ms', 'batch_queue_wait_ms', 'batch_queue_initial_zero'):
+                    self.assertEqual(service.stats()[field], [])
+            for period, adaptive, expected in ((100, False, 'FIXED'), (0, False, 'IMMEDIATE'), (100, True, 'ADAPTIVE')):
+                service = InferenceService(project, period_ms=period, adaptive=adaptive)
+                services.append(service)
+                self.assertEqual(service.stats()['batch_mode'], expected)
+                self.assertEqual(service.period_ms, period)
+            with self.assertRaises(ValueError):
+                InferenceService(project, batch_mode='UNKNOWN')
+            adaptive = AdaptiveBatchQueue(**settings['ADAPTIVE'])
+            adaptive.add('a', 'a0', 10.0)
+            self.assertAlmostEqual(adaptive.next_deadline(), 10.003)
+            for index in range(1, 6):
+                adaptive.add('a', index, 10.0 + index * .002)
+            self.assertAlmostEqual(adaptive.next_deadline(), 10.012)
+            self.assertEqual(adaptive.pop_ready(10.013)[1], ['a0', 1, 2, 3, 4, 5])
+            queue = QueueBatchQueue(**settings['QUEUE'])
+            try:
+                queue.add('a', 'x', 20.0)
+                queue.add('a', 'y', 20.001)
+                queue.pop_ready(20.002)
+                queue.record_success('a', 4)
+                queue.add('a', 'z', 21.0)
+                result = queue.pop_ready(21.1)[2]
+                self.assertEqual(result['q'], 1.5)
+                self.assertEqual(result['b'], 4)
+                self.assertAlmostEqual(result['target_ms'], 40 * .5 / (.5 + 2 * 4))
+            finally:
+                queue.close()
+        finally:
+            for service in services:
+                service.close()
+
     def test_adaptive_batch_queue_deadlines_order_and_completeness(self):
         from common.neural_networks.inference_service import AdaptiveBatchQueue
 

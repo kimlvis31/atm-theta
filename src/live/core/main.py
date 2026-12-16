@@ -61,7 +61,9 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, log
         elif (processType == 'TRADEMANAGER'):
             programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
             analyzerPool = AnalyzerPool(ipc_Queues, socketConfig, logQueue = logQueue, logDropped = logDropped, logLevel = logLevel,
-                                        path_project = path_PROJECT, nnaBatchPeriod_ms = programConfig['nnaBatchPeriod_ms'])
+                                        path_project = path_PROJECT, nnaBatchPeriod_ms = programConfig['nnaBatchPeriod_ms'],
+                                        nnaBatchMode = programConfig['nnaBatchMode'],
+                                        nnaBatchSettings = programConfig['nnaBatchSettings'])
             analyzerPool.setIPC(ipcA)
             manager = loadTradeManager(_PROGRAM_ID)(path_PROJECT, ipcA, analyzerProcesses, analyzerPool = analyzerPool)
 

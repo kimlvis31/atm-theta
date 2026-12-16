@@ -4,6 +4,7 @@ Endpoints contain only spawn-safe IPC handles. Model files and device weights ar
 opened exclusively by the service. A client is local to one Analyzer process.
 """
 from copy import deepcopy
+from collections import deque
 from dataclasses import dataclass
 import heapq
 import multiprocessing
@@ -21,6 +22,8 @@ import numpy
 _TIMEOUT = 30.0
 _HISTORY_SIZE = 1024
 _HISTORY_FIELDS = 3
+_QUEUE_HISTORY_NAMES = ('batch_queue_q', 'batch_queue_b', 'batch_target_ms',
+                        'batch_queue_deadline_ms', 'batch_queue_wait_ms', 'batch_queue_initial_zero')
 _STAT_NAMES = ('batches', 'forwarded_samples', 'tensor_bytes_transferred',
                'inference_seconds', 'last_inference_seconds', 'last_batch_size',
                'max_batch_size', 'rss_bytes', 'vram_allocated_bytes',
@@ -41,7 +44,11 @@ class AdaptiveBatchQueue:
     Add arrivals in queue-registration order before polling the current time.
     Items are opaque; each ready result preserves their order within its model.
     """
-    def __init__(self):
+    def __init__(self, idle_ms = 10, maxWait_ms = 100):
+        from common.program_config import normalizeNnaBatchSettings
+        settings = normalizeNnaBatchSettings({'ADAPTIVE': {'idle_ms': idle_ms, 'maxWait_ms': maxWait_ms}})['ADAPTIVE']
+        self._idle = settings['idle_ms'] / 1000.0
+        self._maximum = settings['maxWait_ms'] / 1000.0
         self._pending = {}
         self._ready = []
         self._order = 0
@@ -61,11 +68,11 @@ class AdaptiveBatchQueue:
         self._lastArrival = arrived_at
         batch = self._pending.get(modelKey)
         if batch is None:
-            self._pending[modelKey] = {'first': arrived_at, 'deadline': arrived_at + 0.010,
+            self._pending[modelKey] = {'first': arrived_at, 'deadline': arrived_at + self._idle,
                                        'order': self._order, 'items': [item]}
             self._order += 1
         else:
-            batch['deadline'] = min(batch['first'] + 0.100, arrived_at + 0.010)
+            batch['deadline'] = min(batch['first'] + self._maximum, arrived_at + self._idle)
             batch['items'].append(item)
 
     def pop_ready(self, now):
@@ -87,6 +94,163 @@ class _ArrivalQueue(queue.Queue):
         # Queue._put runs under its mutex: timestamp the registration itself,
         # so a preempted producer cannot backdate an already expired batch.
         super()._put((time.monotonic(), item))
+
+
+class QueueBatchQueue:
+    """Measured per-model queue policy; registration and collection share a lock.
+
+    Q samples count requests still waiting, including collected requests, while
+    successful B samples count actual forwarded rows. Popping a batch removes
+    its requests from Q before its execution begins. No rate is predicted.
+    """
+    def __init__(self, queueWindow = 32, batchWindow = 8, batchWeight = 10, maxWait_ms = 100, maxsize = 1024):
+        from common.program_config import normalizeNnaBatchSettings
+        settings = normalizeNnaBatchSettings({'QUEUE': {'queueWindow': queueWindow, 'batchWindow': batchWindow,
+            'batchWeight': batchWeight, 'maxWait_ms': maxWait_ms}})['QUEUE']
+        if type(maxsize) is not int or maxsize < 1:
+            raise ValueError('Queue capacity must be a positive integer')
+        self._settings = settings
+        self._maxsize = maxsize
+        self._states = {}
+        self._total = 0
+        self._order = 0
+        self._lastArrival = float('-inf')
+        self._condition = threading.Condition(threading.RLock())
+        self._closed = False
+
+    def _refresh(self, state):
+        q = sum(state['q']) / len(state['q'])
+        b = sum(state['b']) / len(state['b']) if state['b'] else 1.0
+        excess = q - 1.0
+        target = self._settings['maxWait_ms'] * (excess / (excess + self._settings['batchWeight'] * b))
+        planned = 0.0 if state['initial_zero'] else target
+        state['decision'] = {'q': q, 'b': b, 'target_ms': target, 'deadline_ms': planned,
+                             'initial_zero': state['initial_zero']}
+        state['deadline'] = state['items'][0][0] + planned / 1000.0
+
+    def _add(self, modelKey, item, arrived_at):
+        if self._closed:
+            raise InferenceServiceError('Execution queue is closed')
+        if type(arrived_at) not in (int, float) or not numpy.isfinite(arrived_at) or arrived_at < self._lastArrival:
+            raise ValueError('Queue arrivals must have finite nondecreasing timestamps')
+        if self._total >= self._maxsize:
+            raise queue.Full
+        state = self._states.get(modelKey)
+        if state is None:
+            state = {'items': deque(), 'q': deque(maxlen = self._settings['queueWindow']),
+                     'b': deque(maxlen = self._settings['batchWindow']), 'initial_zero': False,
+                     'deadline': None, 'decision': None, 'order': 0}
+            self._states[modelKey] = state
+        first = not state['items']
+        state['items'].append((arrived_at, item))
+        state['q'].append(len(state['items']))
+        if first:
+            state['initial_zero'] = sum(state['q']) == len(state['q'])
+            state['order'] = self._order
+            self._order += 1
+        self._refresh(state)
+        self._lastArrival = arrived_at
+        self._total += 1
+        self._condition.notify_all()
+
+    def add(self, modelKey, item, arrived_at):
+        """Deterministic registration API, with an explicitly supplied clock."""
+        with self._condition:
+            self._add(modelKey, item, arrived_at)
+
+    def put_nowait(self, item):
+        with self._condition:
+            # Timestamp while holding the same lock used to select due batches.
+            self._add(item[1]['modelKey'], item, time.monotonic())
+
+    def _nextDeadline(self):
+        deadlines = [state['deadline'] for state in self._states.values() if state['items']]
+        return min(deadlines) if deadlines else None
+
+    def next_deadline(self):
+        with self._condition:
+            return self._nextDeadline()
+
+    def _pop(self, now):
+        candidates = [(state['deadline'], state['order'], key)
+                      for key, state in self._states.items() if state['items']]
+        if not candidates:
+            return None
+        deadline, order, key = min(candidates)
+        if deadline > now:
+            return None
+        state = self._states[key]
+        decision = dict(state['decision'], wait_ms = max(0.0, now - state['items'][0][0]) * 1000.0)
+        items = [item for arrived, item in state['items']]
+        state['items'].clear()
+        state['deadline'] = state['decision'] = None
+        self._total -= len(items)
+        return key, items, decision
+
+    def pop_ready(self, now):
+        """Return (modelKey, ordered items, measured decision) or None."""
+        with self._condition:
+            return self._pop(now)
+
+    def get_batch(self, stop):
+        with self._condition:
+            while not self._closed and not stop.is_set():
+                now = time.monotonic()
+                ready = self._pop(now)
+                if ready is not None:
+                    return ready
+                deadline = self._nextDeadline()
+                timeout = 0.1 if deadline is None else min(0.1, max(0.0, deadline - now))
+                self._condition.wait(timeout = timeout)
+        return None
+
+    def record_success(self, modelKey, samples):
+        if type(samples) is not int or samples < 1:
+            raise ValueError('Successful batch samples must be a positive integer')
+        with self._condition:
+            state = self._states.get(modelKey)
+            if state is None:
+                return
+            state['b'].append(samples)
+            if state['items']:
+                self._refresh(state)
+            self._condition.notify_all()
+
+    def waiting_count(self, modelKey = None):
+        with self._condition:
+            if modelKey is None:
+                return self._total
+            state = self._states.get(modelKey)
+            return len(state['items']) if state is not None else 0
+
+    def cancel(self, modelKey, predicate = None, forget = False):
+        with self._condition:
+            state = self._states.get(modelKey)
+            if state is None:
+                return []
+            removed, kept = [], deque()
+            for arrived, item in state['items']:
+                if predicate is None or predicate(item):
+                    removed.append(item)
+                else:
+                    kept.append((arrived, item))
+            state['items'] = kept
+            self._total -= len(removed)
+            if not kept and forget:
+                self._states.pop(modelKey)
+            elif kept:
+                self._refresh(state)
+            else:
+                state['deadline'] = state['decision'] = None
+            self._condition.notify_all()
+            return removed
+
+    def close(self):
+        with self._condition:
+            self._closed = True
+            self._states.clear()
+            self._total = 0
+            self._condition.notify_all()
 
 
 def _collectAdaptive(channel, scheduler, stop):
@@ -188,14 +352,17 @@ def _rssBytes():
 
 
 class InferenceService:
-    def __init__(self, path_project, period_ms = 100, adaptive = False):
+    def __init__(self, path_project, period_ms = 100, adaptive = False, batch_mode = None, batch_settings = None):
         if type(period_ms) not in (int, float) or not numpy.isfinite(period_ms) or period_ms < 0:
             raise ValueError('period_ms must be finite and nonnegative')
         if type(adaptive) is not bool:
             raise ValueError('adaptive must be a boolean')
+        from common.program_config import normalizeNnaBatchSettings, _validateNnaBatchMode
+        self.batch_mode = _validateNnaBatchMode(batch_mode) if batch_mode is not None else ('ADAPTIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
+        self.batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
         self.path_project = os.fspath(path_project)
-        self.period_ms = float(period_ms)
-        self.adaptive = adaptive
+        self.period_ms = 0.0 if self.batch_mode == 'IMMEDIATE' else float(self.batch_settings['FIXED']['period_ms'])
+        self.adaptive = self.batch_mode == 'ADAPTIVE'
         self._context = multiprocessing.get_context('spawn')
         self._port = self._context.RawValue('i', 0)
         self._authkey = os.urandom(32)
@@ -206,6 +373,7 @@ class InferenceService:
         self._demand = self._context.RawValue('b', False)
         self._stats = self._context.RawArray('d', len(_STAT_NAMES))
         self._history = self._context.RawArray('d', _HISTORY_SIZE * _HISTORY_FIELDS)
+        self._queue_history = self._context.RawArray('d', _HISTORY_SIZE * len(_QUEUE_HISTORY_NAMES)) if self.batch_mode == 'QUEUE' else None
         self._process = None
         self._closed = False
         self._lock = threading.RLock()
@@ -229,7 +397,8 @@ class InferenceService:
         self._failure_recorded = False
         self._process = self._context.Process(target = _serve,
             args = (self.path_project, self.period_ms, self.adaptive, self._port, self._authkey,
-                    self._generation.value, self._active, self._stats, self._history, self._ready, os.getpid()),
+                    self._generation.value, self._active, self._stats, self._history, self._ready, os.getpid(),
+                    self.batch_mode, self.batch_settings, self._queue_history),
             name = 'NNA-Inference-Service', daemon = True)
         try:
             self._process.start()
@@ -311,13 +480,18 @@ class InferenceService:
         result.update(pid = self._process.pid if self._process is not None else None,
                       generation = self._generation.value,
                       alive = self._process is not None and self._process.is_alive(),
-                      period_ms = self.period_ms, adaptive = self.adaptive, last_error = self._last_error)
+                      period_ms = self.period_ms, adaptive = self.adaptive, batch_mode = self.batch_mode,
+                      batch_settings = deepcopy(self.batch_settings[self.batch_mode]), last_error = self._last_error)
         count = result['batches']
         indices = range(max(0, count - _HISTORY_SIZE), count)
         history = self._history[:]
         result['inference_samples_ms'] = [history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS] * 1000 for index in indices]
         result['batch_sizes'] = [int(history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS + 1]) for index in indices]
         result['batch_devices'] = ['cuda' if history[(index % _HISTORY_SIZE) * _HISTORY_FIELDS + 2] else 'cpu' for index in indices]
+        queueHistory = self._queue_history[:] if self._queue_history is not None else None
+        for field, name in enumerate(_QUEUE_HISTORY_NAMES):
+            result[name] = [queueHistory[(index % _HISTORY_SIZE) * len(_QUEUE_HISTORY_NAMES) + field] for index in indices] if queueHistory is not None else [0.0] * len(indices)
+        result['batch_queue_initial_zero'] = [bool(value) for value in result['batch_queue_initial_zero']]
         return result
 
     def close(self):
@@ -584,10 +758,18 @@ class _ModelProxy:
                         raise TimeoutError('Inference recovery timed out')
 
 
-def _serve(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid):
+def _serve(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid,
+           batch_mode = None, batch_settings = None, queue_history = None):
     import torch
     from common.neural_networks.inference import _resolveDevice, createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
+    from common.program_config import normalizeNnaBatchSettings
+
+    # Keep all original positional arguments and the original history stride:
+    # already running supervisors can spawn this version with their old handles.
+    batch_mode = batch_mode or ('ADAPTIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
+    batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
+    queueMode = batch_mode == 'QUEUE'
 
     torch.set_num_threads(1)
     requests = queue.Queue(maxsize = 1024)
@@ -600,7 +782,8 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
     statsLock = threading.Lock()
     stop = threading.Event()
     queueType = _ArrivalQueue if adaptive else queue.Queue
-    execution = {'cpu': queueType(maxsize = 1024), 'cuda': queueType(maxsize = 1024)}
+    execution = ({device: QueueBatchQueue(**batch_settings['QUEUE']) for device in ('cpu', 'cuda')} if queueMode
+                 else {'cpu': queueType(maxsize = 1024), 'cuda': queueType(maxsize = 1024)})
 
     def acceptConnections():
         def receive(connection, channel):
@@ -662,6 +845,12 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
         owner['active'] = False
         model = models[owner['modelKey']]
         model['references'] -= 1
+        if queueMode:
+            device = 'cuda' if model['device'].startswith('cuda') else 'cpu'
+            removed = execution[device].cancel(owner['modelKey'], lambda item: item[1] is owner,
+                                               forget = not model['references'])
+            for request, queuedOwner, queuedModel in removed:
+                reply(request, error = 'Inference owner was released')
         if not model['references']:
             models.pop(owner['modelKey'])
         updateStats(models = len(models))
@@ -674,9 +863,16 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
 
     def worker(device):
         channel = execution[device]
-        scheduler = AdaptiveBatchQueue() if adaptive else None
+        scheduler = AdaptiveBatchQueue(**batch_settings['ADAPTIVE']) if adaptive else None
         while not stop.is_set():
-            if adaptive:
+            queueDecision = None
+            if queueMode:
+                collected = channel.get_batch(stop)
+                if collected is None:
+                    continue
+                modelKey, pending, queueDecision = collected
+                collected = None
+            elif adaptive:
                 pending = _collectAdaptive(channel, scheduler, stop)
                 if not pending:
                     continue
@@ -755,12 +951,18 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                     started = time.perf_counter()
                     output = group[0][2]['model'].forward(inputs).detach().to(device = 'cpu').contiguous()
                     elapsed = time.perf_counter() - started
+                    if queueMode:
+                        channel.record_success(group[0][1]['modelKey'], int(inputs.shape[0]))
                     with statsLock:
                         historyIndex = int(stats[0]) % _HISTORY_SIZE
                         historyOffset = historyIndex * _HISTORY_FIELDS
                         history[historyOffset] = elapsed
                         history[historyOffset + 1] = inputs.shape[0]
                         history[historyOffset + 2] = 1 if device == 'cuda' else 0
+                        if queueMode and queue_history is not None:
+                            queueOffset = historyIndex * len(_QUEUE_HISTORY_NAMES)
+                            for field, name in enumerate(('q', 'b', 'target_ms', 'deadline_ms', 'wait_ms', 'initial_zero')):
+                                queue_history[queueOffset + field] = queueDecision[name]
                         stats[0] += 1
                         stats[1] += inputs.shape[0]
                         stats[3] += elapsed
@@ -841,6 +1043,13 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                             # Replace, rather than mutate, an owner whose previous
                             # timed-out request may still be executing.
                             existing['active'] = False
+                            if queueMode:
+                                oldModel = models[existing['modelKey']]
+                                device = 'cuda' if oldModel['device'].startswith('cuda') else 'cpu'
+                                removed = execution[device].cancel(existing['modelKey'], lambda item: item[1] is existing)
+                                for queuedRequest, queuedOwner, queuedModel in removed:
+                                    reply(queuedRequest, error = 'Inference owner was resynchronized')
+                                oldModel = removed = queuedRequest = queuedOwner = queuedModel = None
                             owners[key] = {'modelKey': existing['modelKey'], 'pid': request['pid'],
                                            'active': True, 'channel': request['_channel'],
                                            'tensor': None, 'sequence': 0}
@@ -904,6 +1113,9 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                 data = model = owner = existing = metadata = request = None
     finally:
         stop.set()
+        if queueMode:
+            for channel in execution.values():
+                channel.close()
         listener.close()
         for thread in threads:
             thread.join(timeout = 1)
