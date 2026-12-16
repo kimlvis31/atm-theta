@@ -493,6 +493,55 @@ def run_history_switch(client, emit, symbols, *, repository_root, log_dir, recon
                  temporary_configuration='PAPER_T01', before_timestamp=before_timestamp,
                  other_enabled_positions=149, account_trade_status=False)
             change(changed)
+
+            def target_evidence(event, current, items, stage):
+                position = items[account_id]['positions'][symbol]
+                proof = position.get('strategyEvaluation') or {}
+                analysis = next((item for item in current.get('analysis', [])
+                                 if item.get('symbol') == symbol), {})
+                emit(event, id=account_id, symbol=symbol, stage=stage,
+                     configuration=position.get('tradeConfigurationCode'),
+                     positionTrading=position.get('tradeStatus'),
+                     leverage=position.get('leverage'), tradable=position.get('tradable'),
+                     evaluationConfiguration=proof.get('configuration'),
+                     evaluationTimestamp=proof.get('timestamp'), evaluatedAt=proof.get('evaluatedAt'),
+                     lastReceived=analysis.get('lastReceived'),
+                     model_present=bool((position.get('decisionState') or {}).get('teff_model')),
+                     switched_at=switched_at, other_enabled_positions=149, account_trade_status=False)
+
+            sync_deadline = time.monotonic() + 45
+            while True:
+                current, items = snapshot()
+                position = items[account_id]['positions'][symbol]
+                if (_position_matches(position, tuple(changed)) and
+                        position.get('leverage') == 3 and position.get('tradable') is True):
+                    target_evidence('paper_history_switch_synchronized', current, items, 'temporary_leverage')
+                    break
+                if time.monotonic() >= sync_deadline:
+                    target_evidence('paper_history_switch_timeout', current, items, 'temporary_leverage')
+                    raise PaperSafetyError('History switch temporary configuration/leverage did not synchronize')
+                time.sleep(1)
+            if position.get('tradeStatus') is not True:
+                # A synchronized leverage change normally disables this one symbol.
+                # Global trading stays OFF; dispatch activation only once.
+                try:
+                    _virtual_call(active, account_id, 'updatePositionTradeStatus', password=password,
+                                  positionSymbol=symbol, newTradeStatus=True)
+                except PaperCallError:
+                    reconnect_failed()
+            while True:
+                current, items = snapshot()
+                position = items[account_id]['positions'][symbol]
+                if (_position_matches(position, tuple(changed)) and
+                        position.get('leverage') == 3 and position.get('tradable') is True and
+                        position.get('tradeStatus') is True):
+                    target_evidence('paper_history_switch_target_enabled', current, items, 'temporary_enabled')
+                    break
+                if time.monotonic() >= sync_deadline:
+                    target_evidence('paper_history_switch_timeout', current, items, 'temporary_enabled')
+                    raise PaperSafetyError('History switch temporary symbol activation was not confirmed')
+                time.sleep(1)
+            observation_after = time.time()
             deadline = time.monotonic() + 155
             while True:
                 current, items = snapshot()
@@ -501,16 +550,20 @@ def run_history_switch(client, emit, symbols, *, repository_root, log_dir, recon
                 model = (position.get('decisionState') or {}).get('teff_model') or {}
                 if (_position_matches(position, tuple(changed)) and
                         proof.get('configuration') == 'PAPER_T01' and
-                        _number(proof.get('timestamp')) and proof['timestamp'] > max(before_timestamp, switched_at) and
-                        _number(proof.get('evaluatedAt')) and proof['evaluatedAt'] >= switched_at and model):
+                        _number(proof.get('timestamp')) and proof['timestamp'] > max(before_timestamp, observation_after) and
+                        _number(proof.get('evaluatedAt')) and proof['evaluatedAt'] >= observation_after and
+                        position.get('tradeStatus') is True and position.get('leverage') == 3 and
+                        position.get('tradable') is True and model):
                     emit('paper_history_switch_new_bar_verified', id=account_id, symbol=symbol,
                          strategy='MMACDDEFAULT', before_timestamp=before_timestamp,
                          observed_timestamp=proof['timestamp'], switched_at=switched_at,
                          evaluatedAt=proof['evaluatedAt'], leverage=position.get('leverage'),
-                         tradable=position.get('tradable'), other_enabled_positions=149,
+                         tradable=position.get('tradable'), positionTrading=position.get('tradeStatus'),
+                         observation_after=observation_after, other_enabled_positions=149,
                          account_trade_status=False)
                     break
                 if time.monotonic() >= deadline:
+                    target_evidence('paper_history_switch_timeout', current, items, 'fresh_evaluation')
                     raise PaperSafetyError('History switch fresh TEF evaluation was not proven')
                 time.sleep(2)
         finally:
