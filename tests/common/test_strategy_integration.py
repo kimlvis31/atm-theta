@@ -4,7 +4,7 @@ from copy import deepcopy
 from itertools import product
 from pathlib import Path
 from statistics import mean, median
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest import mock
 import os
 import math
@@ -94,6 +94,138 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testActualAPIResponsesReachAccountAndRecordOneFillOffline(self):
+        import test_live_order_reconciliation as api_fixture
+        import test_paper_cancel_race as account_fixture
+
+        api_class = api_fixture.load_class((ROOT / api_fixture.SOURCE).read_text(encoding='utf-8'))
+        with mock.patch('socket.socket', side_effect=AssertionError('Network forbidden')), \
+             mock.patch.multiple(api_fixture, LOCAL=account_fixture.LOCAL,
+                                 SYMBOL=account_fixture.SYMBOL, CLIENT=account_fixture.CLIENT):
+            for initial_status in ('PENDING_CANCEL', 'NEW', 'PARTIALLY_FILLED'):
+                with self.subTest(initial_status=initial_status):
+                    state = account_fixture.fixture(account.Account, (SimpleNamespace, SimpleNamespace), quantity=2)
+                    state.account._Account__accountType = account.ACCOUNT_TYPE_ACTUAL
+                    state.account._Account__ipcA = account_fixture.ActualIPC()
+                    state.ocr['dispatchID'] = 'CREATE_ID'
+                    manager, client, tracker = api_fixture.fixture(
+                        api_class, api_fixture.response(initial_status, 1 if initial_status == 'PARTIALLY_FILLED' else 0,
+                                                        price='0.1237'))
+
+                    def deliver_results():
+                        for event in manager.ipcA.results:
+                            state.account._Account__farr_onPositionControlResponse(
+                                responder='BINANCEAPI', requestID=event['requestID'],
+                                functionResult=event['functionResult'])
+                        manager.ipcA.results.clear()
+
+                    if initial_status == 'PENDING_CANCEL':
+                        state.account._Account__orderCreationRequest_cancel(account_fixture.SYMBOL)
+                        getattr(manager, api_fixture.PREFIX+'__far_cancelOrder')(
+                            'TRADEMANAGER', 'CANCEL_ACTUAL', account_fixture.LOCAL,
+                            account_fixture.SYMBOL, account_fixture.CLIENT)
+                        self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATUSPENDING')
+                    else:
+                        api_fixture.poll(manager)
+                    deliver_results()
+                    self.assertIs(state.position['_orderCreationRequest'], state.ocr)
+                    tracker['lastCheckTime'] = 0
+                    client.query = api_fixture.response(price='0.1237')
+                    api_fixture.poll(manager)
+                    self.assertEqual(manager.ipcA.results[-1]['requestID'], 'CREATE_ID')
+                    self.assertTrue(manager.ipcA.results[-1]['complete'])
+                    deliver_results()
+                    account_fixture.check(state)
+                    account_fixture.check(state)
+                    logs = [kwargs['functionParams']['tradeLog'] for _, kwargs in state.storage.calls
+                            if kwargs.get('functionID') == 'addAccountTradeLog']
+                    self.assertEqual(len(logs), 1)
+                    self.assertEqual((logs[0]['logicSource'], logs[0]['quantity']), ('ENTRY', 2))
+                    self.assertTrue(state.position['tradeStatus'])
+                    self.assertIsNone(state.position['_orderCreationRequest'])
+                    self.assertFalse(api_fixture.trackers(manager))
+                    self.assertNotIn('create', client.calls)
+                    requests = [kwargs['functionID'] for _, kwargs in state.account._Account__ipcA.calls
+                                if kwargs.get('functionID') in ('createOrder', 'cancelOrder')]
+                    self.assertEqual(requests, ['cancelOrder'] if initial_status == 'PENDING_CANCEL' else [])
+
+    def testActualRestoredCrossAccountWaitsForInputsAndRecoversOffline(self):
+        """Feed exchange-shaped snapshots without activating an actual account."""
+        symbols = ('BTCUSDT', 'ETHUSDT')
+        currencies = {symbol: {'quoteAsset': 'USDT', 'contractType': 'PERPETUAL',
+                               'precisions': {'price': 2, 'quantity': 3, 'quote': 8},
+                               'info_server': {'status': 'TRADING'}} for symbol in symbols}
+        output = mock.Mock(wraps = Output())
+        analyses, configurations, virtual_boundary = mock.Mock(), mock.Mock(), mock.Mock()
+        analyses.isAttached.return_value = False
+        configurations.getConfiguration.return_value = None
+        last_klines = {'BTCUSDT': [0, 0, 110, 110, 110, 110]}
+        arguments = dict(ipcA = output,
+                         tmConfig = {'print_Update': False, 'print_Warning': False, 'print_Error': False},
+                         accountStorage = output,
+                         currencies = currencies, currencies_lastKline = last_klines,
+                         virtualServer = virtual_boundary, currencyAnalyses = analyses,
+                         tradeConfigurations = configurations, localID = 'offline-actual',
+                         accountType = account.ACCOUNT_TYPE_ACTUAL, buid = 1, hashedPassword = b'offline')
+        stored = account.Account(**arguments).getAccountDescription()
+        restored = account.Account(**arguments, assets = deepcopy(stored['assets']),
+                                   positions = deepcopy(stored['positions']))
+        assets = [{'asset': 'USDT', 'marginBalance': None, 'walletBalance': None,
+                   'crossWalletBalance': 50, 'availableBalance': None}]
+        positions = [{'symbol': symbol, 'positionAmt': quantity, 'entryPrice': entry,
+                      'leverage': 5, 'isolated': False, 'isolatedWallet': 0,
+                      'openOrderInitialMargin': 0, 'positionInitialMargin': 22,
+                      'maintMargin': .55, 'unrealizedProfit': 10}
+                     for symbol, quantity, entry in (('BTCUSDT', 1, 100), ('ETHUSDT', 2, 50))]
+        restored.update(assets = assets, positions = positions)
+        partial = restored.getAccountDescription()
+        for symbol in symbols:
+            self.assertIsNone(partial['positions'][symbol]['liquidationPrice'])
+            self.assertIsNone(partial['positions'][symbol]['riskLevel'])
+        assets[0].update(marginBalance = 70, walletBalance = 50, availableBalance = 26)
+        # Ready account totals still do not supply a missing local symbol price.
+        restored.update(assets = assets, positions = positions)
+        partial = restored.getAccountDescription()
+        self.assertIsNotNone(partial['positions']['BTCUSDT']['liquidationPrice'])
+        self.assertIsNone(partial['positions']['ETHUSDT']['liquidationPrice'])
+        self.assertIsNone(partial['positions']['ETHUSDT']['riskLevel'])
+        last_klines['ETHUSDT'] = [0, 0, 55, 55, 55, 55]
+        restored.update(assets = assets, positions = positions)
+        ready = restored.getAccountDescription()
+        for symbol in symbols:
+            self.assertTrue(math.isfinite(ready['positions'][symbol]['liquidationPrice']))
+            self.assertTrue(math.isfinite(ready['positions'][symbol]['riskLevel']))
+        self.assertFalse(virtual_boundary.mock_calls)
+        self.assertFalse(any(call.kwargs.get('targetProcess') == 'BINANCEAPI'
+                             for call in output.sendFAR.call_args_list))
+
+    def testActualEntryExpiresWhileExitRequestIsPendingWithoutLifetimeExtension(self):
+        """The common queue ages during settlement; no order is dispatched."""
+        worker = account.Account.__new__(account.Account)
+        lifetime = account._TRADE_TRADEHANDLER_LIFETIME_NS
+        handler = {'id': 2, 'type': 'ENTRY', 'side': 'BUY', 'strategyID': 'named',
+                   'generationTime_ns': 0, 'suspendedTime_ns': 0, 'expiration': None}
+        pending = {'status': 'WAITING', 'tradeHandlerID': 1, 'logicSource': 'EXIT'}
+        position = {'quoteAsset': 'USDT', 'precisions': {},
+                    '_tradeHandlers': deque([handler]), '_orderCreationRequest': pending}
+        worker._Account__localID = 'offline-actual'
+        worker._Account__accountType = account.ACCOUNT_TYPE_ACTUAL
+        worker._Account__assets = {'USDT': {}}
+        worker._Account__positions = {SYMBOL: position}
+        worker._Account__tradeConfigurations_loaded = {}
+        worker._Account__currencies = {}
+        worker._Account__logger = mock.Mock()
+        with mock.patch.object(account.time, 'time', return_value = 1), \
+             mock.patch.object(account.time, 'time_ns', return_value = lifetime):
+            worker._Account__processTradeHandlers()
+        self.assertEqual(list(position['_tradeHandlers']), [handler])
+        with mock.patch.object(account.time, 'time', return_value = 1), \
+             mock.patch.object(account.time, 'time_ns', return_value = lifetime+1):
+            worker._Account__processTradeHandlers()
+        self.assertFalse(position['_tradeHandlers'])
+        self.assertIs(position['_orderCreationRequest'], pending)
+        self.assertEqual(handler['suspendedTime_ns'], 0)
+
     def testRestoredCrossAccountWaitsForMissingSymbolPriceAndRecovers(self):
         """Use the real virtual restart, stream, and public Account.update path."""
         from live.core.trading.paper.account_virtual_server import VirtualAccount

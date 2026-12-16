@@ -5,6 +5,7 @@ import constants
 
 #Python Modules
 import time
+import math
 import socket
 import binance
 import termcolor
@@ -4423,26 +4424,44 @@ class BinanceAPIManager:
                 self.__logger(message = f"An unexpected error occurred while attempting to check created order status for {createdOrder['localID']}-{createdOrder['positionSymbol']}. \n * {str(e)}", 
                               logType = 'Error', 
                               color   = 'light_red')
+
+            if order_fromServer is not None:
+                try:
+                    executed = float(order_fromServer['executedQty'])
+                    original = float(order_fromServer['origQty'])
+                    isComplete = _BINANCE_ORDERSTATUS_INTERPRETATION[order_fromServer['status']]
+                    if (order_fromServer['clientOrderId'] != coID
+                            or order_fromServer.get('symbol', createdOrder['positionSymbol']) != createdOrder['positionSymbol']
+                            or order_fromServer['side'] not in ('BUY', 'SELL') or not order_fromServer['type']
+                            or ('orderIdentity' in createdOrder and createdOrder['orderIdentity'] != (order_fromServer['side'], order_fromServer['type'], original))
+                            or not math.isfinite(original)
+                            or (order_fromServer['status'] == 'FILLED' and executed != original)
+                            or not (createdOrder.get('observedExecutedQuantity', createdOrder['lastExecutedQuantity']) <= executed <= original)):
+                        order_fromServer = None
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    order_fromServer = None
             
             #---[2-4-2]: Read Result Interpretation
             #------[2-4-2-1]: Result Received
             if order_fromServer is not None:
                 #[2-4-2-1-1]: Execution Progress Check
                 wasUnconfirmed   = createdOrder['unconfirmed']
-                isComplete       = _BINANCE_ORDERSTATUS_INTERPRETATION[order_fromServer['status']]
-                executedQuantity = float(order_fromServer['executedQty'])
+                executedQuantity = executed
                 isNewlyExecuted  = (createdOrder['lastExecutedQuantity'] < executedQuantity)
                 createdOrder['unconfirmed'] = False
                 createdOrder['nCheckFails'] = 0
-                if not (isComplete or isNewlyExecuted or wasUnconfirmed): #First Confirmation Of An Ambiguous Order Always Dispatches (Moves Account OCR Out Of DISPATCHED)
+                createdOrder['hadCheckError'] = False
+                createdOrder['observedExecutedQuantity'] = executedQuantity
+                cancellationPending = createdOrder.get('cancellationPending', False)
+                if order_fromServer['status'] == 'PENDING_CANCEL':
+                    createdOrder['cancellationPending'] = True
+                    continue
+                if not (isComplete or isNewlyExecuted or wasUnconfirmed or cancellationPending): #First Confirmation Of An Ambiguous Order Always Dispatches (Moves Account OCR Out Of DISPATCHED)
                     continue
 
                 #[2-4-2-1-2]: Average Price Completion (avgPrice Removed From Order Responses After CM Migration)
-                if 'avgPrice' in order_fromServer:
-                    averagePrice = float(order_fromServer['avgPrice'])
-                elif executedQuantity == 0:
-                    averagePrice = None #Not Needed Until Execution
-                else:
+                averagePrice = self.__getValidOrderAveragePrice(order_fromServer.get('avgPrice'))
+                if averagePrice is None and 0 < executedQuantity:
                     averagePrice = self.__fetchOrderAveragePrice(client         = self.__binance_client_users[createdOrder['localID']]['accountInstance'], 
                                                                  positionSymbol = createdOrder['positionSymbol'], 
                                                                  orderID        = order_fromServer['orderId'])
@@ -4454,6 +4473,7 @@ class BinanceAPIManager:
 
                 #[2-4-2-1-3]: Tracker Update
                 createdOrder['lastExecutedQuantity'] = executedQuantity
+                createdOrder['cancellationPending'] = False
 
                 #[2-4-2-1-4]: Confirmation Logging
                 if wasUnconfirmed:
@@ -4472,7 +4492,7 @@ class BinanceAPIManager:
                                                                         'type':             order_fromServer['type'],
                                                                         'side':             order_fromServer['side'],
                                                                         'averagePrice':     averagePrice,
-                                                                        'originalQuantity': float(order_fromServer['origQty']),
+                                                                        'originalQuantity': original,
                                                                         'executedQuantity': executedQuantity},
                                                      'failType':       None,
                                                      'errorMessage':   None}, 
@@ -4493,7 +4513,7 @@ class BinanceAPIManager:
                 #[2-4-2-2-2]: Fail Type Determination
                 #---Unconfirmed: Confirmed Not Placed (Safe To Regenerate)
                 #---Confirmed:   A Previously Seen Order Vanished (State Unknown, Must Not Regenerate)
-                if createdOrder['unconfirmed']: fr_failType = 'NOTPLACED'
+                if createdOrder['unconfirmed'] and not createdOrder.get('hadCheckError'): fr_failType = 'NOTPLACED'
                 else:                           fr_failType = 'ORDERSTATEUNKNOWN'
 
                 #[2-4-2-2-3]: Response Dispatch
@@ -4515,6 +4535,7 @@ class BinanceAPIManager:
             #------[2-4-2-3]: Unexpectancy
             else:
                 #[2-4-2-3-1]: Threshold Check
+                createdOrder['hadCheckError'] = True
                 createdOrder['nCheckFails'] += 1
                 if createdOrder['nCheckFails'] < _BINANCE_CREATEDORDERCANCELLATIONTHRESHOLD:
                     continue
@@ -4591,6 +4612,13 @@ class BinanceAPIManager:
             return (False, "; ".join(failures))
         return (True, None)
 
+    @staticmethod
+    def __getValidOrderAveragePrice(value):
+        if isinstance(value, bool): return None
+        try: value = float(value)
+        except (TypeError, ValueError, OverflowError): return None
+        return value if math.isfinite(value) and 0 < value else None
+
     def __fetchOrderAveragePrice(self, client, positionSymbol, orderID):
         #[1]: Trades Fetch (avgPrice Removed From Order Responses After CM Migration)
         if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_REQUESTWEIGHT, weight = 5, extraOnly = False, apply = True):
@@ -4614,7 +4642,7 @@ class BinanceAPIManager:
             quantity  += t_quantity
         if quantity == 0:
             return None
-        return notional/quantity
+        return self.__getValidOrderAveragePrice(notional/quantity)
 
     #---System
     def __logger(self, message, logType, color):
@@ -6238,6 +6266,7 @@ class BinanceAPIManager:
         #[6]: Order Creation Attempt
         client = self.__binance_client_users[localID]['accountInstance']
         coID   = orderParams['newClientOrderId']
+        orderIdentity = (orderParams['side'], orderParams['type'], float(orderParams['quantity']))
         #---[6-1]: Order Params Completion
         orderParams['newOrderRespType'] = "RESULT"
         #---[6-2]: Order Creation Request
@@ -6262,10 +6291,17 @@ class BinanceAPIManager:
                                'status':           response_createOrder['status'],
                                'type':             response_createOrder['type'],
                                'side':             response_createOrder['side'],
-                               'averagePrice':     float(response_createOrder['avgPrice']) if 'avgPrice' in response_createOrder else None,
+                               'averagePrice':     self.__getValidOrderAveragePrice(response_createOrder.get('avgPrice')),
                                'originalQuantity': float(response_createOrder['origQty']),
                                'executedQuantity': float(response_createOrder['executedQty'])}
                 isComplete = _BINANCE_ORDERSTATUS_INTERPRETATION[orderResult['status']]
+                if (orderResult['clientOrderId'] != coID
+                        or response_createOrder.get('symbol', positionSymbol) != positionSymbol
+                        or (orderResult['side'], orderResult['type'], orderResult['originalQuantity']) != orderIdentity
+                        or not math.isfinite(orderResult['originalQuantity'])
+                        or not (0 <= orderResult['executedQuantity'] <= orderResult['originalQuantity'])
+                        or (orderResult['status'] == 'FILLED' and orderResult['executedQuantity'] != orderResult['originalQuantity'])):
+                    raise ValueError('Order creation response does not match the requested order.')
             except Exception as e:
                 orderResult = None
                 isAmbiguous = True
@@ -6277,7 +6313,11 @@ class BinanceAPIManager:
                 try:
                     order_fromServer = client.futures_get_order(symbol            = positionSymbol,
                                                                 origClientOrderId = coID)
-                    orderResult['averagePrice'] = float(order_fromServer['avgPrice'])
+                    if (order_fromServer['clientOrderId'] == coID
+                            and order_fromServer.get('symbol', positionSymbol) == positionSymbol
+                            and (order_fromServer['side'], order_fromServer['type'], float(order_fromServer['origQty'])) == orderIdentity
+                            and float(order_fromServer['executedQty']) == orderResult['executedQuantity']):
+                        orderResult['averagePrice'] = self.__getValidOrderAveragePrice(order_fromServer.get('avgPrice'))
                 except Exception as e:
                     self.__logger(message = (f"Average Price Fetch Failed After Order Creation. The Order Will Be Tracked Via Status Check.\n"
                                              f" * Local ID:        {localID}\n"
@@ -6289,10 +6329,14 @@ class BinanceAPIManager:
 
         #[9]: Response Dispatch
         #---[9-1]: Parsed, But Average Price Unavailable Despite Execution - Defer To Status Check
-        if orderResult is not None and orderResult['averagePrice'] is None and 0 < orderResult['executedQuantity']:
+        if orderResult is not None and (orderResult['status'] == 'PENDING_CANCEL'
+                                       or (orderResult['averagePrice'] is None and 0 < orderResult['executedQuantity'])):
             self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
                                                   'localID':              localID, 
                                                   'positionSymbol':       positionSymbol, 
+                                                  'orderIdentity':        orderIdentity,
+                                                  'observedExecutedQuantity': orderResult['executedQuantity'],
+                                                  'cancellationPending':  orderResult['status'] == 'PENDING_CANCEL',
                                                   'lastCheckTime':        0,
                                                   'lastExecutedQuantity': 0.0,   #Forces Dispatch On The First Successful Check
                                                   'nCheckFails':          0,
@@ -6317,6 +6361,7 @@ class BinanceAPIManager:
                 self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
                                                       'localID':              localID, 
                                                       'positionSymbol':       positionSymbol, 
+                                                      'orderIdentity':        orderIdentity,
                                                       'lastCheckTime':        0,
                                                       'lastExecutedQuantity': orderResult['executedQuantity'],
                                                       'nCheckFails':          0,
@@ -6327,6 +6372,7 @@ class BinanceAPIManager:
             self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
                                                   'localID':              localID, 
                                                   'positionSymbol':       positionSymbol, 
+                                                  'orderIdentity':        orderIdentity,
                                                   'lastCheckTime':        0,
                                                   'lastExecutedQuantity': 0.0,
                                                   'nCheckFails':          0,
@@ -6393,6 +6439,9 @@ class BinanceAPIManager:
         orderResult   = None
         failType      = None
         errorMsg      = None
+        tracker       = self.__binance_createdOrders.get(clientOrderID)
+        matches       = (tracker is not None and tracker['localID'] == localID
+                         and tracker['positionSymbol'] == positionSymbol)
         try:
             orderResponse = client.futures_cancel_order(symbol            = positionSymbol,
                                                         origClientOrderId = clientOrderID)
@@ -6431,7 +6480,7 @@ class BinanceAPIManager:
             #[7-1]: Response Parsing
             try:
                 executedQuantity = float(orderResponse['executedQty'])
-                averagePrice     = float(orderResponse['avgPrice']) if 'avgPrice' in orderResponse else None
+                averagePrice     = self.__getValidOrderAveragePrice(orderResponse.get('avgPrice'))
                 if averagePrice is None and 0 < executedQuantity:
                     averagePrice = self.__fetchOrderAveragePrice(client         = client, 
                                                                  positionSymbol = positionSymbol, 
@@ -6445,16 +6494,53 @@ class BinanceAPIManager:
                                'executedQuantity': executedQuantity}
             except Exception as e:
                 orderResult = None
-                failType    = 'APIERROR'
+                failType    = 'ORDERSTATUSPENDING' if matches else 'ORDERSTATEUNKNOWN'
                 errorMsg    = f"Cancellation Response Parsing Failed: {e} / Raw: {orderResponse}"
 
         #[7-2]: Response
         if orderResponse is not None and orderResult is not None:
-            self.__binance_createdOrders.pop(clientOrderID, None)
+            status = orderResult['status']
+            executed = orderResult['executedQuantity']
+            original = orderResult['originalQuantity']
+            if (orderResult['clientOrderId'] != clientOrderID
+                    or orderResponse.get('symbol', positionSymbol) != positionSymbol
+                    or orderResult['side'] not in ('BUY', 'SELL') or not orderResult['type']
+                    or (matches and 'orderIdentity' in tracker and tracker['orderIdentity'] != (orderResult['side'], orderResult['type'], original))
+                    or status not in _BINANCE_ORDERSTATUS_INTERPRETATION):
+                failType = 'ORDERSTATUSPENDING' if matches else 'ORDERSTATEUNKNOWN'
+            elif (not math.isfinite(original)
+                  or not (0 <= executed <= original)
+                  or (status == 'FILLED' and executed != original)
+                  or (matches and executed < tracker.get('observedExecutedQuantity', tracker['lastExecutedQuantity']))):
+                failType = 'ORDERSTATUSPENDING' if matches else 'ORDERSTATEUNKNOWN'
+            elif status in ('NEW', 'PARTIALLY_FILLED'):
+                failType = 'APIERROR'
+            elif status == 'PENDING_CANCEL' or (0 < orderResult['executedQuantity'] and orderResult['averagePrice'] is None):
+                if matches:
+                    tracker['cancellationPending'] = True
+                    tracker['observedExecutedQuantity'] = max(executed, tracker.get('observedExecutedQuantity', 0.0))
+                    failType = 'ORDERSTATUSPENDING'
+                else:
+                    failType = 'ORDERSTATEUNKNOWN'
+            if failType is not None:
+                orderResult = None
+                errorMsg = 'Cancellation final state is not confirmed.'
+
+        if orderResult is None and failType == 'ORDERNOTFOUND':
+            failType = 'ORDERSTATUSPENDING' if matches else 'ORDERSTATEUNKNOWN'
+        if failType == 'ORDERSTATUSPENDING':
+            tracker['cancellationPending'] = True
+
+        if orderResponse is not None and orderResult is not None:
+            closedCreateRequestID = None
+            if matches:
+                self.__binance_createdOrders.pop(clientOrderID, None)
+                closedCreateRequestID = tracker['IPCRID']
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
                                functionResult = {'localID':        localID, 
                                                  'positionSymbol': positionSymbol, 
                                                  'responseOn':     'CANCELORDER', 
+                                                 'closedCreateRequestID': closedCreateRequestID,
                                                  'result':         True,
                                                  'orderResult':    orderResult,
                                                  'failType':       None,

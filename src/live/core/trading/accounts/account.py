@@ -806,8 +806,8 @@ class Account:
         asset['_positionSymbols'].add(symbol)
         asset['_positionSymbols_isolated'].add(symbol)
     
-    def __getMatchingVirtualOrderResult(self, functionResult, ocr, allowCanceled = False):
-        if self.__accountType != ACCOUNT_TYPE_VIRTUAL or not functionResult.get('result'):
+    def __getMatchingOrderResult(self, functionResult, ocr, allowCanceled = False, allowOpen = False):
+        if not functionResult.get('result'):
             return None
         params = ocr['orderParams']
         orderResult = functionResult.get('orderResult')
@@ -823,14 +823,17 @@ class Account:
         executed = orderResult.get('executedQuantity')
         price = orderResult.get('averagePrice')
         if any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
-               for value in (original, executed, price)):
+               for value in (original, executed)):
             return None
-        if original != params['quantity'] or not (0 < executed <= original) or price <= 0:
+        if original != params['quantity'] or not (0 <= executed <= original):
+            return None
+        if executed > 0 and (isinstance(price, bool) or not isinstance(price, (int, float)) or not math.isfinite(price) or price <= 0):
             return None
         status = orderResult.get('status')
-        if not ((status == 'FILLED' and executed == original)
-                or (status == 'PARTIALLY_FILLED' and executed < original)
-                or (allowCanceled and status == 'CANCELED')):
+        if not ((status == 'FILLED' and 0 < executed == original)
+                or (status == 'PARTIALLY_FILLED' and 0 < executed < original)
+                or (allowCanceled and status in ('CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'))
+                or (allowOpen and status == 'NEW' and executed == 0)):
             return None
         return orderResult
 
@@ -904,23 +907,41 @@ class Account:
                 return
 
             #[2-3-2]: Result Interpretation
-            virtualFill = None
-            if self.__accountType == ACCOUNT_TYPE_VIRTUAL and ocr.get('virtualCreateDispatchID') is not None:
-                virtualFill = self.__getMatchingVirtualOrderResult(functionResult = functionResult, ocr = ocr)
-            expectedResponse = (requestID is None or ocr['dispatchID'] == requestID)
-            if not expectedResponse:
-                # A virtual fill retains its create request ID while cancellation has its own ID.
-                if (virtualFill is None or requestID is None
-                        or requestID != ocr.get('virtualCreateDispatchID')):
+            if self.__accountType == ACCOUNT_TYPE_ACTUAL and requestID is None:
+                return
+            if result and functionResult['orderResult']['clientOrderId'] != ocr['clientOrderID']:
+                return
+            if result and functionResult['orderResult']['status'] == 'PENDING_CANCEL':
+                if requestID != ocr['dispatchID'] and requestID != ocr.get('createDispatchID'):
                     return
-            if virtualFill is not None:
+                if ocr.get('createDispatchID') is None:
+                    ocr['createDispatchID'] = ocr['dispatchID']
+                ocr['status'] = 'CANCELING'
+                ocr['orderStatusPending'] = True
+                return
+            matchedFill = None
+            if ocr.get('createDispatchID') is not None:
+                matchedFill = self.__getMatchingOrderResult(functionResult = functionResult, ocr = ocr, allowCanceled = True, allowOpen = ocr.get('orderStatusPending', False))
+                if result and matchedFill is None and (ocr.get('fillResult') is not None or ocr.get('orderStatusPending')):
+                    return
+            expectedResponse = (requestID is None or ocr['dispatchID'] == requestID
+                                or (ocr.get('orderStatusPending') and requestID == ocr.get('createDispatchID')))
+            if not expectedResponse:
+                # A fill retains its create request ID while cancellation has its own ID.
+                if (matchedFill is None or requestID is None
+                        or requestID != ocr.get('createDispatchID')):
+                    return
+            if matchedFill is not None:
                 knownExecuted = ocr['executedQuantity']
-                savedFill = ocr.get('virtualFillResult')
+                savedFill = ocr.get('fillResult')
                 if savedFill is not None:
                     knownExecuted = max(knownExecuted, savedFill['executedQuantity'])
-                if virtualFill['executedQuantity'] <= knownExecuted:
+                if (matchedFill['executedQuantity'] < knownExecuted
+                        or (matchedFill['executedQuantity'] == knownExecuted
+                            and matchedFill['status'] not in ('CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')
+                            and not ocr.get('orderStatusPending'))):
                     return
-            if expectedResponse or virtualFill is not None:
+            if expectedResponse or matchedFill is not None:
                 #[2-3-2-1]: Instances
                 fr_fType   = functionResult['failType']
                 fr_oResult = functionResult['orderResult']
@@ -941,12 +962,21 @@ class Account:
                 #[2-3-2-3]: Status Update
                 if not result:
                     ocr['status'] = 'SETTLED'
+                    savedFill = ocr.get('fillResult')
+                    if fr_fType == 'ORDERSTATEUNKNOWN' and savedFill is not None and ocr['executedQuantity'] < savedFill['executedQuantity']:
+                        ocr['status'] = 'CANCELLED'
+                        ocr['lastRequestReceived'] = True
+                        return
                 else:
                     or_status = fr_oResult['status']
-                    if virtualFill is not None and or_status == 'PARTIALLY_FILLED' and ocr['status'] in ('CANCELING', 'CANCELLED'):
+                    if ocr.get('orderStatusPending') and or_status in ('NEW', 'PARTIALLY_FILLED'):
+                        ocr['dispatchID'] = ocr['createDispatchID']
+                    if (matchedFill is not None and or_status == 'PARTIALLY_FILLED'
+                            and ocr['status'] in ('CANCELING', 'CANCELLED') and not ocr.get('orderStatusPending')):
                         pass # A fill update does not undo a pending or completed cancellation.
                     elif or_status in ('NEW', 'PARTIALLY_FILLED'): ocr['status'] = 'RESTING'
                     else:                                          ocr['status'] = 'SETTLED'
+                    ocr['orderStatusPending'] = False
 
                 #[2-3-2-4]: Result Recording & Flag Update
                 requestResult = {'resultReceivalTime': time.time(), 
@@ -956,8 +986,8 @@ class Account:
                                  'orderResult':        fr_oResult,
                                  'errorMessage':       fr_eMsg}
                 ocr['results'].append(requestResult)
-                if virtualFill is not None:
-                    ocr['virtualFillResult'] = virtualFill.copy()
+                if matchedFill is not None:
+                    ocr['fillResult'] = matchedFill.copy()
                 ocr['lastRequestReceived'] = True
 
         #---[2-4]: Order Cancellation Request Response
@@ -966,7 +996,18 @@ class Account:
             ocr = position['_orderCreationRequest']
             if ocr is None:
                 return
+            if self.__accountType == ACCOUNT_TYPE_ACTUAL and requestID is None:
+                return
             if requestID is not None and ocr['dispatchID'] != requestID:
+                return
+
+            if result and functionResult['orderResult']['clientOrderId'] != ocr['clientOrderID']:
+                return
+            cancelResult = self.__getMatchingOrderResult(functionResult = functionResult, ocr = ocr, allowCanceled = True) if result else None
+            if result and cancelResult is None:
+                return
+            if not result and functionResult['failType'] == 'ORDERSTATUSPENDING':
+                ocr['orderStatusPending'] = True
                 return
 
             #[2-4-2]: Failure Logging
@@ -980,24 +1021,28 @@ class Account:
                               color   = 'light_yellow')
 
             #[2-4-3]: Status Update
-            virtualFill = ocr.get('virtualFillResult') if self.__accountType == ACCOUNT_TYPE_VIRTUAL else None
-            if virtualFill is not None:
+            matchedFill = ocr.get('fillResult')
+            if matchedFill is not None:
                 # Do not replace an authoritative fill with a late cancellation failure or stale snapshot.
-                if virtualFill['executedQuantity'] == virtualFill['originalQuantity']:
+                if result and cancelResult['executedQuantity'] < matchedFill['executedQuantity']:
+                    return
+            if (result and self.__accountType == ACCOUNT_TYPE_ACTUAL
+                    and functionResult.get('closedCreateRequestID') is not None
+                    and functionResult['closedCreateRequestID'] == ocr.get('createDispatchID')):
+                self.__ipcA.cancelFAR(functionResult['closedCreateRequestID'])
+            if matchedFill is not None:
+                if matchedFill['executedQuantity'] == matchedFill['originalQuantity']:
                     return
                 if result:
-                    cancelResult = self.__getMatchingVirtualOrderResult(functionResult = functionResult, ocr = ocr, allowCanceled = True)
-                    if cancelResult is None or cancelResult['executedQuantity'] < virtualFill['executedQuantity']:
-                        return
-                    ocr['virtualFillResult'] = cancelResult.copy()
+                    ocr['fillResult'] = cancelResult.copy()
             if result:
                 if functionResult['orderResult']['status'] == 'FILLED': ocr['status'] = 'SETTLED'
                 else:                                                   ocr['status'] = 'CANCELLED'
             else:
-                if functionResult['failType'] == 'ORDERNOTFOUND': ocr['status'] = 'CANCELLED'
+                if functionResult['failType'] in ('ORDERNOTFOUND', 'ORDERSTATEUNKNOWN'): ocr['status'] = 'CANCELLED'
                 else:                                             ocr['status'] = 'RESTING'
 
-            if virtualFill is not None and not result and ocr['executedQuantity'] < virtualFill['executedQuantity']:
+            if matchedFill is not None and not result and ocr['executedQuantity'] < matchedFill['executedQuantity']:
                 # Keep the unrecorded partial fill as the result consumed by the account update.
                 ocr['lastRequestReceived'] = True
                 return
@@ -2028,10 +2073,11 @@ class Account:
         ocr['nAttempts']                      += 1
 
         #[3]: Request Dispatch
+        ocr['createDispatchID'] = None
+        ocr['fillResult'] = None
+        ocr['orderStatusPending'] = False
         #---[3-1]: Virtual
         if aType == ACCOUNT_TYPE_VIRTUAL:
-            ocr['virtualCreateDispatchID'] = None
-            ocr['virtualFillResult'] = None
             ocr['dispatchID'] = self.__virtualServer.createOrder(localID     = lID,
                                                                  symbol      = symbol,
                                                                  orderParams = ocr['orderParams'].copy())
@@ -2123,16 +2169,16 @@ class Account:
             return False
 
         #[3]: Cancellation Request Dispatch
+        if ocr.get('createDispatchID') is None:
+            ocr['createDispatchID'] = ocr['dispatchID']
+            lastResult = ocr['results'][-1] if ocr['results'] else None
+            previousFill = None
+            if lastResult is not None:
+                previousResponse = dict(lastResult, localID = lID, positionSymbol = symbol)
+                previousFill = self.__getMatchingOrderResult(functionResult = previousResponse, ocr = ocr)
+            ocr['fillResult'] = previousFill.copy() if previousFill is not None else None
         #---[3-1]: Virtual
         if aType == ACCOUNT_TYPE_VIRTUAL:
-            if ocr.get('virtualCreateDispatchID') is None:
-                ocr['virtualCreateDispatchID'] = ocr['dispatchID']
-                lastResult = ocr['results'][-1] if ocr['results'] else None
-                previousFill = None
-                if lastResult is not None:
-                    previousResponse = dict(lastResult, localID = lID, positionSymbol = symbol)
-                    previousFill = self.__getMatchingVirtualOrderResult(functionResult = previousResponse, ocr = ocr)
-                ocr['virtualFillResult'] = previousFill.copy() if previousFill is not None else None
             ocr['dispatchID'] = self.__virtualServer.cancelOrder(localID       = lID,
                                                                  symbol        = symbol,
                                                                  clientOrderID = ocr['clientOrderID'])
@@ -2306,7 +2352,7 @@ class Account:
                 else:                                                                ocrHandler = ('TERMINATE',  'UNKNOWNSTATE')
 
             #[3-1-3]: Cancellation Request Failed, Re-Attempt Cancellation
-            elif ocr_result['requestType'] == 'CANCEL':
+            elif ocr_result['requestType'] == 'CANCEL' and ocr_result['failType'] != 'ORDERSTATEUNKNOWN':
                 ocrHandler = ('TERMINATE', 'CANCEL_FAILED_RETRY')
 
             #[3-1-4]: Order State Unknown - Regeneration Could Duplicate A Live Order

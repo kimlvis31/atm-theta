@@ -18,6 +18,7 @@ import subprocess
 import time
 import types
 import unittest
+from unittest.mock import patch
 
 import auxiliaries
 from common import constants
@@ -57,6 +58,37 @@ class RandomInputs:
 
     def uniform(self, low, high):
         return 0.5
+
+
+class ActualIPC(Sink):
+    def sendFAR(self, *args, **kwargs):
+        self(*args, **kwargs)
+        return 'CANCEL_ACTUAL' if kwargs.get('functionID') == 'cancelOrder' else 'CREATE_ACTUAL'
+
+
+def actual_response(state, response_on='CREATEORDER', executed=None, status='FILLED', result=True):
+    return {'localID': LOCAL, 'positionSymbol': SYMBOL, 'responseOn': response_on,
+            'result': result, 'failType': None if result else 'APIERROR',
+            'errorMessage': None if result else 'Synthetic cancellation failure',
+            'orderResult': order_result(side=state.side, quantity=state.quantity,
+                                       executed=state.quantity if executed is None else executed,
+                                       status=status) if result else None}
+
+
+def actual_race(state, reverse_responses=False, prepared=None):
+    if prepared is None:
+        state.account._Account__orderCreationRequest_cancel(SYMBOL)
+        prepared = [(actual_response(state, 'CANCELORDER', result=False), 'CANCEL_ACTUAL'),
+                    (actual_response(state), 'CREATE_ORIGINAL')]
+    for response in reversed(prepared) if reverse_responses else prepared:
+        deliver(state, response)
+    check(state)
+    logs = [kwargs['functionParams']['tradeLog'] for _, kwargs in state.storage.calls
+            if kwargs.get('functionID') == 'addAccountTradeLog']
+    return {'known_quantity': sum(item['quantity'] for item in logs if item['logicSource'] == 'ENTRY'),
+            'unknown_quantity': sum(item['quantity'] for item in logs if item['logicSource'] == 'UNKNOWN'),
+            'trade_status': state.position['tradeStatus'],
+            'terminated': state.position['_orderCreationRequest'] is None}
 
 
 def load_class(source, name, random_inputs=None):
@@ -196,6 +228,9 @@ class PaperCancelRaceTests(unittest.TestCase):
         cls.baseline_source = result.stdout.decode('utf-8')
         cls.Account = load_class(cls.source, 'Account')
         cls.Before = load_class(cls.baseline_source, 'Account')
+        cls.actual_baseline_source = subprocess.run(['git', 'show', '33ba47c:'+ACCOUNT_PATH], cwd=ROOT,
+                                                     check=True, capture_output=True).stdout.decode('utf-8')
+        cls.ActualBefore = load_class(cls.actual_baseline_source, 'Account')
         cls.server_source = (ROOT / 'src/live/core/trading/paper/virtual_server.py').read_text(encoding='utf-8')
         cls.virtual_source = (ROOT / 'src/live/core/trading/paper/account_virtual_server.py').read_text(encoding='utf-8')
         cls.virtual_classes = (load_class(cls.server_source, 'VirtualServer'),
@@ -203,6 +238,12 @@ class PaperCancelRaceTests(unittest.TestCase):
 
     def make(self, account_class=None, **kwargs):
         return fixture(account_class or self.Account, self.virtual_classes, **kwargs)
+
+    def make_actual(self, account_class=None, **kwargs):
+        state = self.make(account_class, **kwargs)
+        state.account._Account__accountType = 'ACTUAL'
+        state.account._Account__ipcA = ActualIPC()
+        return state
 
     def test_baseline_reproduces_logged_cancel_fill_race(self):
         outcome = race(self.make(self.Before))
@@ -328,18 +369,179 @@ class PaperCancelRaceTests(unittest.TestCase):
         deliver(state, (other, 'CREATE_ORIGINAL'))
         self.assertEqual(len(state.ocr['results']), 1)
 
-    def test_actual_account_keeps_original_request_id_guard(self):
-        state = self.make()
-        state.account._Account__accountType = 'ACTUAL'
-        state.ocr['dispatchID'] = 'CANCEL_ACTUAL'
-        state.ocr['status'] = 'CANCELING'
-        state.ocr['virtualCreateDispatchID'] = 'CREATE_ORIGINAL'
-        response = {'localID': LOCAL, 'positionSymbol': SYMBOL, 'responseOn': 'CREATEORDER',
-                    'result': True, 'failType': None, 'errorMessage': None,
-                    'orderResult': order_result(executed=35505, status='FILLED')}
-        deliver(state, (response, 'CREATE_ORIGINAL'))
-        self.assertEqual(len(state.ocr['results']), 1)
-        self.assertEqual(state.ocr['status'], 'CANCELING')
+    def test_actual_cancel_fill_race_is_reproduced_before_and_fixed_after(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            before = actual_race(self.make_actual(self.ActualBefore))
+            self.assertEqual(before['known_quantity'], 0)
+            self.assertFalse(before['terminated'])
+            print(json.dumps({'event': 'actual_cancel_baseline_reproduction', 'revision': '33ba47c',
+                              'source_sha256': hashlib.sha256(self.actual_baseline_source.encode()).hexdigest(),
+                              **before}))
+            for side, quantity in [('BUY', 35505.0), ('SELL', 17.125), ('BUY', 0.001)]:
+                for reverse in (False, True):
+                    with self.subTest(side=side, quantity=quantity, reverse=reverse):
+                        after = actual_race(self.make_actual(side=side, quantity=quantity), reverse)
+                        self.assertEqual(after, {'known_quantity': quantity, 'unknown_quantity': 0,
+                                                 'trade_status': True, 'terminated': True})
+
+    def test_actual_partial_fill_rejects_stale_and_unrelated_responses(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            state = self.make_actual(quantity=20.0)
+            state.account._Account__orderCreationRequest_cancel(SYMBOL)
+            partial = actual_response(state, executed=10, status='PARTIALLY_FILLED')
+            deliver(state, (partial, 'CREATE_ORIGINAL'))
+            count = len(state.ocr['results'])
+            for executed, status in [(10, 'PARTIALLY_FILLED'), (9, 'PARTIALLY_FILLED'), (0, 'NEW')]:
+                deliver(state, (actual_response(state, executed=executed, status=status), None))
+            unrelated = actual_response(state)
+            unrelated['orderResult']['clientOrderId'] = 'OLD_ORDER'
+            deliver(state, (unrelated, None))
+            deliver(state, (actual_response(state, 'CANCELORDER', executed=9, status='CANCELED'), 'CANCEL_ACTUAL'))
+            self.assertEqual(len(state.ocr['results']), count)
+            self.assertEqual(state.ocr['status'], 'CANCELING')
+            deliver(state, (actual_response(state, 'CANCELORDER', executed=10, status='CANCELED'), 'CANCEL_ACTUAL'))
+            check(state, 10)
+            self.assertEqual(state.position['quantity'], 10)
+            self.assertTrue(state.position['tradeStatus'])
+            self.assertIsNone(state.position['_orderCreationRequest'])
+
+    def test_actual_regeneration_rejects_previous_order_with_unsolicited_id(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            state = self.make_actual(quantity=20)
+            state.account._Account__orderCreationRequest_cancel(SYMBOL)
+            old = actual_response(state, executed=10, status='PARTIALLY_FILLED')
+            deliver(state, (old, 'CREATE_ORIGINAL'))
+            state.account._Account__orderCreationRequest_regenerate(SYMBOL, 10)
+            count = len(state.ocr['results'])
+            deliver(state, (old, None))
+            self.assertEqual(len(state.ocr['results']), count)
+            self.assertIsNone(state.ocr.get('createDispatchID'))
+            self.assertIsNone(state.ocr.get('fillResult'))
+            self.assertEqual(state.ocr['status'], 'DISPATCHED')
+
+    def test_actual_pending_cancel_waits_for_terminal_create_response(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            for executed, status in [(0, 'CANCELED'), (0, 'REJECTED'), (10, 'EXPIRED'), (20, 'FILLED')]:
+                with self.subTest(executed=executed, status=status):
+                    state = self.make_actual(quantity=20)
+                    state.account._Account__orderCreationRequest_cancel(SYMBOL)
+                    pending = actual_response(state, 'CANCELORDER', result=False)
+                    pending['failType'] = 'ORDERSTATUSPENDING'
+                    deliver(state, (pending, 'CANCEL_ACTUAL'))
+                    for _ in range(3):
+                        check(state, 0)
+                    self.assertEqual(state.ocr['status'], 'CANCELING')
+                    self.assertEqual(len([kwargs for _, kwargs in state.account._Account__ipcA.calls
+                                          if kwargs.get('functionID') == 'cancelOrder']), 1)
+                    deliver(state, (actual_response(state, executed=executed, status=status), 'CREATE_ORIGINAL'))
+                    check(state, executed)
+                    self.assertEqual(state.position['quantity'], executed)
+                    self.assertTrue(state.position['tradeStatus'])
+                    self.assertIsNone(state.position['_orderCreationRequest'])
+
+    def test_actual_pending_cancel_open_confirmation_restores_resting_once(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            for executed, status in [(0, 'NEW'), (10, 'PARTIALLY_FILLED')]:
+                state = self.make_actual(quantity=20)
+                if executed:
+                    deliver(state, (actual_response(state, executed=executed, status=status), 'CREATE_ORIGINAL'))
+                    check(state, executed)
+                state.account._Account__orderCreationRequest_cancel(SYMBOL)
+                pending = actual_response(state, 'CANCELORDER', result=False)
+                pending['failType'] = 'ORDERSTATUSPENDING'
+                deliver(state, (pending, 'CANCEL_ACTUAL'))
+                deliver(state, (actual_response(state, executed=executed, status=status), 'CREATE_ORIGINAL'))
+                check(state, executed)
+                self.assertEqual(state.ocr['status'], 'RESTING')
+                self.assertEqual(state.ocr['dispatchID'], 'CREATE_ORIGINAL')
+                self.assertFalse(state.ocr['orderStatusPending'])
+                logs = [kwargs['functionParams']['tradeLog'] for _, kwargs in state.storage.calls
+                        if kwargs.get('functionID') == 'addAccountTradeLog']
+                self.assertEqual(sum(log['quantity'] for log in logs), executed)
+                unknown = actual_response(state, result=False)
+                unknown['failType'] = 'ORDERSTATEUNKNOWN'
+                deliver(state, (unknown, 'CREATE_ORIGINAL'))
+                check(state, executed)
+                self.assertIsNone(state.position['_orderCreationRequest'])
+
+    def test_actual_create_pending_cancel_does_not_settle_or_lose_partial_fill(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            state = self.make_actual(quantity=20)
+            state.account._Account__orderCreationRequest_cancel(SYMBOL)
+            deliver(state, (actual_response(state, executed=10, status='PARTIALLY_FILLED'), 'CREATE_ORIGINAL'))
+            deliver(state, (actual_response(state, executed=10, status='PENDING_CANCEL'), 'CREATE_ORIGINAL'))
+            self.assertEqual(state.ocr['status'], 'CANCELING')
+            unknown = actual_response(state, result=False)
+            unknown['failType'] = 'ORDERSTATEUNKNOWN'
+            deliver(state, (unknown, 'CREATE_ORIGINAL'))
+            check(state, 10)
+            logs = [kwargs['functionParams']['tradeLog'] for _, kwargs in state.storage.calls
+                    if kwargs.get('functionID') == 'addAccountTradeLog']
+            self.assertEqual(sum(log['quantity'] for log in logs), 10)
+            self.assertEqual({log['logicSource'] for log in logs}, {'ENTRY'})
+            self.assertIsNone(state.position['_orderCreationRequest'])
+
+    def test_actual_unknown_cancel_state_does_not_retry(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            state = self.make_actual(quantity=20)
+            state.account._Account__orderCreationRequest_cancel(SYMBOL)
+            unknown = actual_response(state, 'CANCELORDER', result=False)
+            unknown['failType'] = 'ORDERSTATEUNKNOWN'
+            deliver(state, (unknown, 'CANCEL_ACTUAL'))
+            check(state, 0)
+            self.assertIsNone(state.position['_orderCreationRequest'])
+            self.assertEqual(len([kwargs for _, kwargs in state.account._Account__ipcA.calls
+                                  if kwargs.get('functionID') in ('cancelOrder', 'createOrder')]), 1)
+
+    def test_actual_cancel_closes_only_matching_create_callback_including_zero(self):
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            for closed_id in (None, 'OTHER', 0):
+                state = self.make_actual(quantity=20)
+                state.ocr['dispatchID'] = 0
+                state.account._Account__orderCreationRequest_cancel(SYMBOL)
+                response = actual_response(state, 'CANCELORDER', executed=0, status='CANCELED')
+                response['closedCreateRequestID'] = closed_id
+                deliver(state, (response, 'CANCEL_ACTUAL'))
+                released = [args for args, kwargs in state.account._Account__ipcA.calls
+                            if args and isinstance(args[0], (int, str))]
+                self.assertEqual(released, [(0,)] if closed_id == 0 else [])
+
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_CANCEL_PERF') == '1', 'Explicit offline timing opt-in')
+    def test_actual_alternating_primary_and_full_path_timings(self):
+        batch, rounds = 16, 24
+        with patch('socket.socket', side_effect=AssertionError('Network forbidden')):
+            for scope in ('primary', 'full', 'normal', 'normal_repeated_ticks'):
+                samples, outcomes = {'before': [], 'after': []}, {}
+                for round_number in range(rounds+1):
+                    order = [('before', self.ActualBefore), ('after', self.Account)]
+                    if round_number % 2:
+                        order.reverse()
+                    for label, account_class in order:
+                        states = [self.make_actual(account_class) for _ in range(batch)]
+                        prepared = []
+                        if scope == 'primary':
+                            for state in states:
+                                state.account._Account__orderCreationRequest_cancel(SYMBOL)
+                                prepared.append([(actual_response(state, 'CANCELORDER', result=False), 'CANCEL_ACTUAL'),
+                                                 (actual_response(state), 'CREATE_ORIGINAL')])
+                        started = time.perf_counter_ns()
+                        for index, state in enumerate(states):
+                            if scope in ('primary', 'full'):
+                                outcomes[label] = actual_race(state, prepared=prepared[index] if prepared else None)
+                            else:
+                                normal_fill(state, repeated_ticks=8 if scope == 'normal_repeated_ticks' else 0)
+                        elapsed = (time.perf_counter_ns()-started)/batch
+                        if round_number:
+                            samples[label].append(elapsed)
+                means = {key: statistics.mean(value) for key, value in samples.items()}
+                medians = {key: statistics.median(value) for key, value in samples.items()}
+                print(json.dumps({'event': 'actual_cancel_offline_timing', 'scope': scope,
+                                  'baseline_revision': '33ba47c', 'batch': batch, 'paired_samples': rounds,
+                                  'samples_ns_per_case': samples, 'mean_ns_per_case': means,
+                                  'median_ns_per_case': medians,
+                                  'after_before_mean_ratio': means['after']/means['before'],
+                                  'after_before_median_ratio': medians['after']/medians['before'], 'outcomes': outcomes,
+                                  'scope_note': 'Network blocked. Actual account routing with synthetic normalized Binance replies; IPC/storage are sinks. Primary excludes initial cancel dispatch; full includes it. Fixture/compilation excluded.'}))
 
     def test_regeneration_rejects_previous_create_id_and_fill(self):
         state = self.make(quantity=20.0)
@@ -348,11 +550,11 @@ class PaperCancelRaceTests(unittest.TestCase):
                     'result': True, 'failType': None, 'errorMessage': None,
                     'orderResult': order_result(quantity=20, executed=10, status='PARTIALLY_FILLED')}
         deliver(state, (response, 'CREATE_ORIGINAL'))
-        self.assertIsNotNone(state.ocr.get('virtualFillResult'))
+        self.assertIsNotNone(state.ocr.get('fillResult'))
         state.account._Account__orderCreationRequest_regenerate(SYMBOL, 10.0)
         count = len(state.ocr['results'])
-        self.assertIsNone(state.ocr.get('virtualCreateDispatchID'))
-        self.assertIsNone(state.ocr.get('virtualFillResult'))
+        self.assertIsNone(state.ocr.get('createDispatchID'))
+        self.assertIsNone(state.ocr.get('fillResult'))
         deliver(state, (response, 'CREATE_ORIGINAL'))
         self.assertEqual(len(state.ocr['results']), count)
         self.assertEqual(state.ocr['executedQuantity'], 0)
