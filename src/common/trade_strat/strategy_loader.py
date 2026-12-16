@@ -2,15 +2,22 @@
 import importlib.util
 import re
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 
 STRATEGY_DIRECTORY = Path(__file__).resolve().parents[3] / 'sys' / 'data' / 'common' / 'trading_strategies'
+DEFAULT_INITIALIZATION_COUNT = 1440
 _STRATEGIES = {}
+_INITIALIZATION_COUNTS = {}
 _STRATEGY_TYPE_PATTERN = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
 _RESERVED_NAMES = frozenset(('CON', 'PRN', 'AUX', 'NUL',
                             *('COM' + str(i) for i in range(1, 10)),
                             *('LPT' + str(i) for i in range(1, 10))))
+
+
+class _UnresolvedStrategy(ValueError):
+    pass
 
 
 def normalizeStrategyType(strategyType):
@@ -25,40 +32,69 @@ def normalizeStrategyType(strategyType):
 
 
 def getStrategy(strategyType):
-    from common.trade_strat.strategy import TradingStrategy
-
     normalized = normalizeStrategyType(strategyType)
     key = (str(STRATEGY_DIRECTORY), normalized)
     strategyClass = _STRATEGIES.get(key)
     if strategyClass is not None:
         return strategyClass()
+    return _loadStrategy(normalized, key)()
+
+
+def _loadStrategy(normalized, key):
+    from common.trade_strat.strategy import TradingStrategy
+
     directory = STRATEGY_DIRECTORY.resolve()
     project = Path(__file__).resolve().parents[3]
     path = STRATEGY_DIRECTORY / normalized / 'strategy.py'
     if (not directory.is_relative_to(project) or STRATEGY_DIRECTORY.is_symlink() or
         path.parent.is_symlink() or path.is_symlink() or
         path.resolve().parent != directory / normalized):
-        raise ValueError('Trading strategy path escapes its storage directory')
+        raise _UnresolvedStrategy('Trading strategy path escapes its storage directory')
     if not path.is_file():
-        raise ValueError(f'Trading strategy does not exist: {normalized}')
-    if strategyClass is None:
-        name = f'data.common.trading_strategies.{normalized}.strategy'
-        spec = importlib.util.spec_from_file_location(name, path)
-        if spec is None or spec.loader is None:
-            raise ValueError(f'Cannot load trading strategy: {normalized}')
-        module = importlib.util.module_from_spec(spec)
-        previous = sys.modules.get(name)
-        sys.modules[name] = module
-        try:
-            spec.loader.exec_module(module)
-            strategyClass = getattr(module, 'Strategy', None)
-            if not isinstance(strategyClass, type) or not issubclass(strategyClass, TradingStrategy) or strategyClass is TradingStrategy:
-                raise TypeError('Strategy must inherit TradingStrategy')
-            _STRATEGIES[key] = strategyClass
-        except BaseException:
-            if previous is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = previous
-            raise
-    return strategyClass()
+        raise _UnresolvedStrategy(f'Trading strategy does not exist: {normalized}')
+    name = f'data.common.trading_strategies.{normalized}.strategy'
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise _UnresolvedStrategy(f'Cannot load trading strategy: {normalized}')
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+        strategyClass = getattr(module, 'Strategy', None)
+        if not isinstance(strategyClass, type) or not issubclass(strategyClass, TradingStrategy) or strategyClass is TradingStrategy:
+            raise TypeError('Strategy must inherit TradingStrategy')
+        _INITIALIZATION_COUNTS[key] = getattr(module, 'INITIALIZATION_COUNT', None)
+        _STRATEGIES[key] = strategyClass
+    except BaseException:
+        if previous is None:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
+        raise
+    return strategyClass
+
+
+def getInitializationCount(configuration):
+    """Resolve module metadata without constructing a strategy instance."""
+    if not isinstance(configuration, Mapping):
+        return DEFAULT_INITIALIZATION_COUNT
+    try:
+        normalized = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+    except ValueError:
+        return DEFAULT_INITIALIZATION_COUNT
+    if normalized == 'tef':
+        functionType = configuration.get('teff_functionType')
+        if type(functionType) is not str:
+            return DEFAULT_INITIALIZATION_COUNT
+        from common.trade_strat import teffunctions
+        count = teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS.get(functionType)
+    else:
+        key = (str(STRATEGY_DIRECTORY), normalized)
+        if key not in _STRATEGIES:
+            try:
+                _loadStrategy(normalized, key)
+            except _UnresolvedStrategy:
+                return DEFAULT_INITIALIZATION_COUNT
+        count = _INITIALIZATION_COUNTS.get(key)
+    return count if type(count) is int and 0 <= count else DEFAULT_INITIALIZATION_COUNT

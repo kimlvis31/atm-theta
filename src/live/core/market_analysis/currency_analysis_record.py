@@ -1,6 +1,7 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Optional
+from common.trade_strat.strategy_loader import DEFAULT_INITIALIZATION_COUNT
 
 
 class CurrencyAnalysisStatus(str, Enum):
@@ -28,6 +29,8 @@ class CurrencyAnalysisRecord:
     generationID: int = 0
     heldAccounts: set[str] = field(default_factory = set)
     accountReceivers: Optional[tuple] = field(default = None, init = False, repr = False, compare = False)
+    accountInitializationCounts: dict[str, int] = field(default_factory = dict, init = False, repr = False)
+    initializationCount: int = field(default = DEFAULT_INITIALIZATION_COUNT, init = False, repr = False)
 
     def setStatus(self, status):
         self.status = status if type(status) is CurrencyAnalysisStatus else CurrencyAnalysisStatus(status)

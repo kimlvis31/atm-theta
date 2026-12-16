@@ -5,6 +5,7 @@ import auxiliaries
 from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker, order_sizing
 import constants
 from common.trade_strat import strategy
+from common.trade_strat.strategy_loader import DEFAULT_INITIALIZATION_COUNT, getInitializationCount
 
 #Python Modules
 import time
@@ -298,8 +299,8 @@ class Account:
             position['reduceOnly']              = position_ip['reduceOnly']
             position['stopTradeOnFSL']          = position_ip['stopTradeOnFSL']
             position['stopTradeOnUnknownTrade'] = position_ip['stopTradeOnUnknownTrade']
-            func_rptca(symbol = symbol, currencyAnalysisCode   = position_ip['currencyAnalysisCode'])
             func_rptc(symbol  = symbol, tradeConfigurationCode = position_ip['tradeConfigurationCode'])
+            func_rptca(symbol = symbol, currencyAnalysisCode   = position_ip['currencyAnalysisCode'])
             func_cpt(symbol   = symbol)
             tcTracker = position_ip['tradeControlTracker']
             tcTracker['teff_model'] = dict()
@@ -798,6 +799,7 @@ class Account:
                     '_marginTypeControlRequest':  None,
                     '_leverageControlRequest':    None,
                     '_linearizedAnalyses':        None,
+                    '_analysisInitializationCount': DEFAULT_INITIALIZATION_COUNT,
                     '_tradeHandlers':             deque(),
                     '_tradeHandlers_genCounter':  0,
                     '_orderCreationRequest':      None,
@@ -1216,10 +1218,12 @@ class Account:
         cas      = self.__currencyAnalyses
 
         #[2]: Unregister Position From Currency Analysis
-        self.__unregisterPositionFromCurrencyAnalysis(symbol = symbol)
+        if position['currencyAnalysisCode'] != caCode:
+            self.__unregisterPositionFromCurrencyAnalysis(symbol = symbol)
 
         #[3]: Currency Analysis Check & Update
-        cas.attachAccount(code = caCode, accountID = lID, receiver = self.onAnalysisGeneration)
+        cas.attachAccount(code = caCode, accountID = lID, receiver = self.onAnalysisGeneration,
+                          initializationCount = position.get('_analysisInitializationCount', DEFAULT_INITIALIZATION_COUNT))
         if not cas.isAttached(code = caCode, accountID = lID):
             return
 
@@ -1248,7 +1252,7 @@ class Account:
 
 
     #<Trade Configuration>
-    def __registerPositionTradeConfiguration(self, symbol, tradeConfigurationCode):
+    def __registerPositionTradeConfiguration(self, symbol, tradeConfigurationCode, updateCurrencyAnalysis = True):
         #[1]: Instances
         lID          = self.__localID
         position     = self.__positions[symbol]
@@ -1257,7 +1261,7 @@ class Account:
         tcs_attached = self.__tradeConfigurations_attached
 
         #[2]: Unregister Position Trade Configuration
-        self.__unregisterPositionTradeConfiguration(symbol = symbol)
+        self.__unregisterPositionTradeConfiguration(symbol = symbol, updateInitializationCount = False)
 
         #[3]: Trade Configuration Check & Update
         loaded = self.__loadTradeConfiguration(tradeConfigurationCode = tcCode)
@@ -1268,8 +1272,9 @@ class Account:
         #[4]: Position Update
         position['tradeConfigurationCode'] = tcCode
         position['_linearizedAnalyses']    = None
+        self.__updatePositionAnalysisInitializationCount(symbol, updateCurrencyAnalysis)
     
-    def __unregisterPositionTradeConfiguration(self, symbol):
+    def __unregisterPositionTradeConfiguration(self, symbol, updateInitializationCount = True):
         #[1]: Instances
         lID          = self.__localID
         position     = self.__positions[symbol]
@@ -1291,6 +1296,16 @@ class Account:
         #[3]: Position Update
         position['tradeConfigurationCode'] = None
         position['_linearizedAnalyses']    = None
+        if updateInitializationCount:
+            self.__updatePositionAnalysisInitializationCount(symbol)
+
+    def __updatePositionAnalysisInitializationCount(self, symbol, updateCurrencyAnalysis = True):
+        position = self.__positions[symbol]
+        configuration = self.__tradeConfigurations_loaded.get(position['tradeConfigurationCode'])
+        count = getInitializationCount(configuration)
+        position['_analysisInitializationCount'] = count
+        if updateCurrencyAnalysis:
+            self.__currencyAnalyses.updateAccountInitializationCount(position['currencyAnalysisCode'], self.__localID, count)
     
     def __loadTradeConfiguration(self, tradeConfigurationCode):
         #[1]: Instances
@@ -2741,9 +2756,19 @@ class Account:
 
         #[3]: Update Linearized Analyses Buffer
         position_las = position['_linearizedAnalyses']
-        if   position_las is None:       position['_linearizedAnalyses'] = self.__currencyAnalyses.getLinearizedAnalysis(code = position['currencyAnalysisCode'])
-        elif linearizedAnalysis is None: position_las.clear()
-        else:                            position_las.append(linearizedAnalysis)
+        if linearizedAnalysis is None:
+            if position_las is None:
+                position['_linearizedAnalyses'] = deque()
+            else:
+                position_las.clear()
+        elif position_las is None:
+            count = position.get('_analysisInitializationCount', DEFAULT_INITIALIZATION_COUNT)
+            position_las = self.__currencyAnalyses.getLinearizedAnalysis(code = position['currencyAnalysisCode'], count = count)
+            if count == 0:
+                position_las.append(linearizedAnalysis)
+            position['_linearizedAnalyses'] = position_las
+        else:
+            position_las.append(linearizedAnalysis)
 
 
 
@@ -3249,20 +3274,22 @@ class Account:
         position_prev = {dKey: position[dKey] for dKey in _GUIANNOUCEMENT_POSITIONDATANAMES}
         asset_prev    = {dKey: asset[dKey]    for dKey in _GUIANNOUCEMENT_ASSETDATANAMES}
         db_uReqs      = []
+        changeCurrencyAnalysis = (position['currencyAnalysisCode'] != newCurrencyAnalysisCode and
+                                  (newCurrencyAnalysisCode is None or cas.exists(code = newCurrencyAnalysisCode)))
 
-        #---[4-1]: Currency Analysis Code
-        if position['currencyAnalysisCode'] != newCurrencyAnalysisCode:
-            if newCurrencyAnalysisCode is None or cas.exists(code = newCurrencyAnalysisCode):
-                self.__registerPositionToCurrencyAnalysis(symbol = symbol, currencyAnalysisCode = newCurrencyAnalysisCode)
-                db_uReqs.append(((lID, 'positions', symbol, 'currencyAnalysisCode'), position['currencyAnalysisCode']))
-
-        #---[4-2]: Trade Configuration Code
+        #---[4-1]: Trade Configuration Code
         if position['tradeConfigurationCode'] != newTradeConfigurationCode:
             if newTradeConfigurationCode is None or tcs.exists(code = newTradeConfigurationCode):
-                self.__registerPositionTradeConfiguration(symbol = symbol, tradeConfigurationCode = newTradeConfigurationCode)
+                self.__registerPositionTradeConfiguration(symbol = symbol, tradeConfigurationCode = newTradeConfigurationCode,
+                                                          updateCurrencyAnalysis = not changeCurrencyAnalysis)
                 position['tradeControlTracker'] = trade_control_tracker.getInitializedTradeControlTracker()
                 db_uReqs.append(((lID, 'positions', symbol, 'tradeConfigurationCode'), position['tradeConfigurationCode']))
                 db_uReqs.append(((lID, 'positions', symbol, 'tradeControlTracker'),    trade_control_tracker.copyTradeControlTracker(position['tradeControlTracker'])))
+
+        #---[4-2]: Currency Analysis Code
+        if changeCurrencyAnalysis:
+            self.__registerPositionToCurrencyAnalysis(symbol = symbol, currencyAnalysisCode = newCurrencyAnalysisCode)
+            db_uReqs.append(((lID, 'positions', symbol, 'currencyAnalysisCode'), position['currencyAnalysisCode']))
 
         #---[4-3]: Assumed Ratio
         if position['assumedRatio'] != newAssumedRatio:

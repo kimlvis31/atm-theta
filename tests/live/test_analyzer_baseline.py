@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import test_analyzer_integration as integration
+from paper_models import _defaults
 from live.core.market_analysis import currency_analyses as manager
 from live.core.market_analysis.analyzer import Analyzer
 from live.core.market_analysis.currency_analysis_configurations import CurrencyAnalysisConfigurations
@@ -117,7 +118,8 @@ class AnalyzerBaselineTests(unittest.TestCase):
             Analyzer('', self.endpoints[name], index)
         options = {'print_Update': False, 'print_Warning': False, 'print_Error': False}
         configs = CurrencyAnalysisConfigurations('', self.tm, options)
-        configs._CurrencyAnalysisConfigurations__addConfiguration('CFG', {}, True)
+        self.configuration = {0: _defaults()}
+        self.assertTrue(configs._CurrencyAnalysisConfigurations__addConfiguration('CFG', self.configuration, True)['result'])
         self.configs = configs
         currencies = {SYMBOL: {'info_server': {'status': 'TRADING'}}}
         self.ca = manager.CurrencyAnalyses('', self.tm, options, names, currencies, configs)
@@ -294,7 +296,7 @@ class AnalyzerBaselineTests(unittest.TestCase):
         completed = []
         self.ca.rebalanceAnalyzers(completed.append)
         self.assertTrue(self.ca.getAnalyzerMoveStatus()['busy'])
-        self.assertTrue(self.configs._CurrencyAnalysisConfigurations__addConfiguration('LATE', {}, True)['result'])
+        self.assertTrue(self.configs._CurrencyAnalysisConfigurations__addConfiguration('LATE', self.configuration, True)['result'])
         for update in self.configs.getUpdates():
             self.ca.onNewCurrencyAnalysisConfiguration(update['code'])
         self.assertTrue(self.configs._CurrencyAnalysisConfigurations__removeConfiguration('LATE')['result'])

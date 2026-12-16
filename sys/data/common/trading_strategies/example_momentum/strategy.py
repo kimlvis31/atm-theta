@@ -5,6 +5,9 @@ from numbers import Real
 from common.trade_strat.strategy import TradingStrategy, TradeHandler
 
 
+INITIALIZATION_COUNT = 1440
+
+
 class Strategy(TradingStrategy):
     """A small stateful strategy for illustrating strategy replacement."""
 

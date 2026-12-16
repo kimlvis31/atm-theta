@@ -11,6 +11,7 @@ import numpy
 from common.trade_core.trade_control_tracker import copyTradeControlTracker, getInitializedTradeControlTracker
 from common.trade_core.trade_handler import TradeHandler
 from common.trade_strat import strategy_loader, teffunctions
+from common.trade_strat.configuration import copyStrategySettings
 from common.trade_strat.strategy import TradingStrategy, _TEFResult, evaluateStrategy, evaluateTradingDecision
 from common.trade_strat.trading_context import createTradingContext
 
@@ -380,3 +381,58 @@ class TradingStrategyTests(unittest.TestCase):
              mock.patch.object(strategy_loader.importlib.util, 'spec_from_file_location', return_value = spec):
             with self.assertRaises(TypeError):
                 strategy_loader.getStrategy('wrong')
+
+    def testInitializationCountUsesActualLegacyAndNamedStrategySettings(self):
+        legacy = copyStrategySettings(configuration(teff_functionType = 'SPDDEFAULT'))
+        named = copyStrategySettings(configuration(strategyType = 'example_momentum',
+                                     strategyParams = {'threshold': .01, 'quantity': 1}))
+        explicitTEF = copyStrategySettings(configuration(strategyType = 'TEF', strategyParams = {},
+                                           teff_functionType = 'MMACDDEFAULT'))
+        self.assertNotIn('strategyType', legacy)
+        for settings in (legacy, named, explicitTEF, {}, None):
+            with self.subTest(settings = settings):
+                self.assertEqual(strategy_loader.getInitializationCount(settings), 1440)
+        self.assertEqual(teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS['SPDDEFAULT'], 1440)
+        self.assertEqual(teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS['MMACDDEFAULT'], 1440)
+
+    def testInitializationCountSeparatesTEFFunctionsAndAcceptsZero(self):
+        counts = {'COUNT_TWO': 2, 'COUNT_FIVE': 5, 'COUNT_ZERO': 0}
+        with mock.patch.dict(teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS, counts, clear = True):
+            for name, expected in (*counts.items(), ('UNDECLARED', 1440)):
+                for strategyFields in ({}, {'strategyType': 'TEF', 'strategyParams': {}}):
+                    settings = copyStrategySettings(configuration(teff_functionType = name, **strategyFields))
+                    with self.subTest(name = name, strategyFields = strategyFields):
+                        self.assertEqual(strategy_loader.getInitializationCount(settings), expected)
+        for invalid in (None, True, False, -1, 1.5, '20'):
+            with self.subTest(invalid = invalid), \
+                 mock.patch.dict(teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS, {'INVALID': invalid}):
+                self.assertEqual(strategy_loader.getInitializationCount(configuration(teff_functionType = 'INVALID')), 1440)
+
+    def testInitializationCountReadsStrategyModuleMetadataAndDefaultsWhenMissing(self):
+        class Custom(TradingStrategy):
+            def evaluate(self, context, configuration, state):
+                return ()
+        class Loader:
+            def __init__(self, count):
+                self.count = count
+            def create_module(self, spec):
+                return None
+            def exec_module(self, module):
+                module.Strategy = Custom
+                if self.count != 'missing':
+                    module.INITIALIZATION_COUNT = self.count
+        with mock.patch.dict(strategy_loader._STRATEGIES, {}, clear = True), \
+             mock.patch.dict(strategy_loader._INITIALIZATION_COUNTS, {}, clear = True), \
+             mock.patch.object(Path, 'is_file', return_value = True):
+            for index, (count, expected) in enumerate(((2, 2), (5, 5), (0, 0), ('missing', 1440),
+                                                       (True, 1440), (-1, 1440), (1.5, 1440))):
+                name = 'count_test_' + str(index)
+                spec = ModuleSpec('data.common.trading_strategies.' + name + '.strategy', Loader(count))
+                with self.subTest(count = count), \
+                     mock.patch.object(strategy_loader.importlib.util, 'spec_from_file_location', return_value = spec):
+                    settings = copyStrategySettings(configuration(strategyType = name, strategyParams = {}))
+                    self.assertEqual(strategy_loader.getInitializationCount(settings), expected)
+            # Previous strategies retain their own metadata after other modules load.
+            self.assertEqual(strategy_loader.getInitializationCount({'strategyType': 'COUNT_TEST_0'}), 2)
+            self.assertEqual(strategy_loader.getInitializationCount({'strategyType': 'count_test_1'}), 5)
+            self.assertEqual(strategy_loader.getInitializationCount({'strategyType': 'count_test_2'}), 0)

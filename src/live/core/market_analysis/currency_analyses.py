@@ -1,6 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.logs.logger import getLogger
+from common.trade_strat.strategy_loader import DEFAULT_INITIALIZATION_COUNT
 import auxiliaries
 import constants
 import live.core.market_analysis.currency_analysis as caWorker
@@ -15,11 +16,11 @@ import traceback
 from pathlib import Path
 from datetime import datetime
 from collections import deque
+from itertools import islice
 
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 KLINTERVAL = constants.KLINTERVAL
 KLINTERVAL_S = constants.KLINTERVAL_S
-ANALYSISRESULT_BUFFERSIZE = 1440*90
 _ANALYSIS_COMMAND_TIMEOUT_S = 15
 _LOGGER = getLogger(__name__)
 _CURRENCYANALYSIS_STATUSINTERPRETATIONS = {
@@ -167,6 +168,7 @@ class CurrencyAnalyses:
                               color   = 'light_red')
         las_ca['lastReceived'] = la_openTime
         if caCode.startswith('PAPER_'):
+            las_ca['paperLatestAnalysis'] = linearizedAnalysis
             if lr_klineTS is not None and la_openTime == lr_klineTS + 60:
                 previousTiming = las_ca.get('paperTiming')
                 previousReceived_ns = las_ca.get('paperReceived_ns')
@@ -190,8 +192,7 @@ class CurrencyAnalyses:
         las_ca_data[la_openTime] = linearizedAnalysis
 
         #[6]: Expired Analysis Results Handling
-        expiredTS_latest = func_gnitt(intervalID = KLINTERVAL, timestamp = la_openTime, nTicks = -ANALYSISRESULT_BUFFERSIZE)
-        while las_ca_timestamps[0] <= expiredTS_latest:
+        while ca.initializationCount < len(las_ca_timestamps):
             del las_ca_data[las_ca_timestamps.popleft()]
 
         #[7]: Announcement
@@ -281,6 +282,7 @@ class CurrencyAnalyses:
         result['lastReceived'] = None
         result.pop('paperTiming', None)
         result.pop('paperReceived_ns', None)
+        result.pop('paperLatestAnalysis', None)
         self.__deliverAnalysis(ca, None)
         self.__setStatus(code, status)
 
@@ -724,7 +726,7 @@ class CurrencyAnalyses:
                 continue
             state = self.__linearizedAnalyses.get(ca.code, {})
             timestamp = state.get('lastReceived')
-            latest = state.get('data', {}).get(timestamp, {})
+            latest = state.get('data', {}).get(timestamp, state.get('paperLatestAnalysis', {}))
             now_ns = time.time_ns()
             received_ns = state.get('paperReceived_ns') if timestamp is not None else None
             timing = state.get('paperTiming')
@@ -814,18 +816,22 @@ class CurrencyAnalyses:
         ca = self.__currencyAnalyses.get(code)
         return None if ca is None else ca.symbol
 
-    def getLinearizedAnalysis(self, code):
+    def getLinearizedAnalysis(self, code, count = None):
         las_ca = self.__linearizedAnalyses.get(code)
         if las_ca is None:
             return None
         las_ca_data = las_ca['data']
-        return deque(las_ca_data[ts] for ts in las_ca['timestamps'])
+        if count is None:
+            return deque(las_ca_data[ts] for ts in las_ca['timestamps'])
+        result = deque(las_ca_data[ts] for ts in islice(reversed(las_ca['timestamps']), count))
+        result.reverse()
+        return result
 
     def isAttached(self, code, accountID):
         ca = self.__currencyAnalyses.get(code)
         return ca is not None and accountID in ca.appliedAccounts
 
-    def attachAccount(self, code, accountID, receiver):
+    def attachAccount(self, code, accountID, receiver, initializationCount = DEFAULT_INITIALIZATION_COUNT):
         ca = self.__currencyAnalyses.get(code)
         if ca is not None:
             if self.__commands:
@@ -834,11 +840,29 @@ class CurrencyAnalyses:
                     self.__logger(f'Account {accountID} attachment refused while removing analysis {code}.', 'Warning', 'light_red')
                     return False
             ca.attachAccount(accountID, receiver)
+            self.updateAccountInitializationCount(code, accountID, initializationCount)
+
+    def updateAccountInitializationCount(self, code, accountID, initializationCount):
+        ca = self.__currencyAnalyses.get(code)
+        if ca is None or accountID not in ca.appliedAccounts:
+            return
+        ca.accountInitializationCounts[accountID] = initializationCount
+        self.__updateInitializationCount(ca)
+
+    def __updateInitializationCount(self, ca):
+        ca.initializationCount = max(ca.accountInitializationCounts.values(), default = DEFAULT_INITIALIZATION_COUNT)
+        result = self.__linearizedAnalyses[ca.code]
+        timestamps = result['timestamps']
+        data = result['data']
+        while ca.initializationCount < len(timestamps):
+            del data[timestamps.popleft()]
 
     def detachAccount(self, code, accountID):
         ca = self.__currencyAnalyses.get(code)
         if ca is not None:
             ca.detachAccount(accountID)
+            ca.accountInitializationCounts.pop(accountID, None)
+            self.__updateInitializationCount(ca)
 
     def __logger(self, message, logType, color):
         if logType != 'Error' and not self.__tmConfig[f'print_{logType}']:

@@ -78,6 +78,20 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_zero_history_still_reports_latest_paper_result(self):
+        code = 'PAPER_BTCUSDT'
+        manager = receiver(currency_analyses, code)
+        received = []
+        manager.attachAccount(code, 'A', lambda **event: received.append(event['linearizedAnalysis']),
+                              initializationCount = 0)
+        row = {'OPENTIME': 1767225600, 'KLINE_CLOSEPRICE': 100.0}
+        manager._CurrencyAnalyses__far_onAnalysisGeneration('ANALYZER0', code, row, generationID = 1)
+        self.assertEqual(received, [row])
+        self.assertEqual(list(manager.getLinearizedAnalysis(code)), [])
+        self.assertTrue(manager.getPaperTestStatus()[0]['strategyInputsReady']['example_momentum'])
+        manager._CurrencyAnalyses__resetAnalysis(code, CurrencyAnalysisStatus.ANALYZING)
+        self.assertFalse(manager.getPaperTestStatus()[0]['strategyInputsReady']['example_momentum'])
+
     def test_paper_earlier_receipts_burst_rejections_gaps_reset_and_move(self):
         code = 'PAPER_BTCUSDT'
         manager = receiver(currency_analyses, code)
@@ -499,7 +513,7 @@ class AnalysisLatencyTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('ATM_PAPER_RECEIPT_BENCHMARK') == '1', 'Opt-in receipt benchmark')
     def test_paper_receipt_interleaved_exact_baseline(self):
-        revision = 'aa6f3c1'
+        revision = 'b788514' if os.getenv('ATM_ANALYZER_ORIGINAL') == 'initialization_count' else 'aa6f3c1'
         baseline = {}
         for name in ('currency_analysis', 'currency_analyses'):
             source = subprocess.check_output(['git', '--no-replace-objects', 'show',
@@ -513,7 +527,7 @@ class AnalysisLatencyTests(unittest.TestCase):
             if isinstance(value, dict):
                 return {key: clean(item) for key, item in value.items() if key not in {
                     'paperPrevReceived_ns', 'paperEarlierReceived_ns', 'paperTiming', 'paperReceived_ns', 'barCloseToReceive_ms',
-                    'averageAnalysisGenerationTime_ns'}}
+                    'averageAnalysisGenerationTime_ns', 'paperLatestAnalysis'}}
             if isinstance(value, (tuple, list)):
                 return [clean(item) for item in value]
             return value
