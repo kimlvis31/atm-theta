@@ -3,7 +3,8 @@
 실행: tests/run_tests.py test_inference_live_load
 ATM_NNA_LIVE_LOAD=1, ATM_NNA_LIVE_MONITOR=<paper_monitor_22.jsonl> 필수.
 선택: ATM_NNA_LIVE_MODES=local,service / ATM_NNA_LIVE_ROUNDS=5 (5..10),
-ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:10,adaptive,100 또는0,queue 또는immediate,queue),
+ATM_NNA_LIVE_WORKLOADS=same_bar,replay / ATM_NNA_LIVE_PERIODS=100 (예:10,extensive,100 또는0,dynamic 또는immediate,dynamic),
+이전 adaptive/queue 선택값 및 JSON의 adaptive/queue 필드는 호환 별칭으로 유지합니다.
 ATM_NNA_LIVE_GPU_MIN_FREE_GB=1.25 / ATM_NNA_LIVE_TIMEOUT=180.
 ATM_NNA_LIVE_SINGLE_GPU=MLP|CNN|RNN: 실제 배치 검증 후 시험 복사본만 단일 interval CUDA 모델로 변경합니다.
 별도 실행의 replay 고정에는 ATM_NNA_LIVE_REPLAY_END_BAR를 사용합니다.
@@ -372,43 +373,43 @@ def _newBatches(before, after):
 
 
 def _queueHistory(before, after, batches, maximumRequests):
-    """QUEUE 측정 후에만 정책 이력과 계획기한을 검증합니다."""
+    """DYNAMIC 측정 후 정책을 검증하며 기존 QUEUE JSON 이력도 읽습니다."""
     fields = ('batch_queue_q', 'batch_queue_b', 'batch_target_ms',
               'batch_queue_deadline_ms', 'batch_queue_wait_ms', 'batch_queue_initial_zero')
     for snapshot in (before, after):
-        if snapshot.get('batch_mode') != 'QUEUE':
-            raise AssertionError('Explicit QUEUE mode was not selected by the service')
+        if snapshot.get('batch_mode') not in ('DYNAMIC', 'QUEUE'):
+            raise AssertionError('Explicit DYNAMIC mode was not selected by the service')
         length = len(snapshot['batch_sizes'])
         if any(len(snapshot[name]) != length for name in
                ('batch_devices', 'inference_samples_ms', *fields)):
-            raise AssertionError('All nine QUEUE batch histories must have identical ring lengths')
+            raise AssertionError('All nine DYNAMIC batch histories must have identical ring lengths')
     count = after['batches'] - before['batches']
     if count != len(batches) or count < 1 or count > len(after['batch_sizes']):
-        raise AssertionError('QUEUE history must match the completed batch count')
+        raise AssertionError('DYNAMIC history must match the completed batch count')
     settings = after['batch_settings']
     maxWait, weight = float(settings['maxWait_ms']), float(settings['batchWeight'])
     if (not math.isfinite(maxWait) or not 0 < maxWait <= 100
             or not math.isfinite(weight) or weight <= 0
             or settings['queueWindow'] < 1 or settings['batchWindow'] < 1):
-        raise AssertionError('Invalid QUEUE settings or first-request plan cap above 100ms')
+        raise AssertionError('Invalid DYNAMIC settings or first-request plan cap above 100ms')
     records = []
     for batch, values in zip(batches, zip(*(after[name][-count:] for name in fields))):
         q, b, target, deadline, observed, initialZero = values
         if (not all(math.isfinite(value) for value in (q, b, target, deadline, observed))
                 or not 1 <= q <= maximumRequests or not 1 <= b <= maximumRequests
                 or not 0 <= target <= maxWait or observed < 0):
-            raise AssertionError('QUEUE Q/B/target/wait history is outside the workload bounds')
+            raise AssertionError('DYNAMIC Q/B/target/wait history is outside the workload bounds')
         expected = maxWait * (q - 1) / (q - 1 + weight * b)
         if not math.isclose(target, expected, rel_tol=1e-9, abs_tol=1e-6):
-            raise AssertionError('QUEUE target does not match the selected Q/B formula')
+            raise AssertionError('DYNAMIC target does not match the selected Q/B formula')
         # Only floating-point timestamp roundoff is tolerated here. Observed
         # OS/backlog delays are retained separately and never hidden by a bound.
         if deadline < -1e-6 or deadline > maxWait + 1e-6:
-            raise AssertionError('QUEUE planned first-request deadline exceeded its 100ms cap')
+            raise AssertionError('DYNAMIC planned first-request deadline exceeded its 100ms cap')
         if not isinstance(initialZero, bool):
-            raise AssertionError('QUEUE initial-zero history must contain booleans')
+            raise AssertionError('DYNAMIC initial-zero history must contain booleans')
         if initialZero and abs(deadline) > 1e-6:
-            raise AssertionError('A QUEUE batch initially targeting zero must keep a zero collection deadline')
+            raise AssertionError('A DYNAMIC batch initially targeting zero must keep a zero collection deadline')
         records.append({**batch, 'Q': q, 'B': b, 'target_ms': target,
                         'planned_first_request_deadline_ms': deadline,
                         'observed_queue_wait_ms': observed, 'initial_zero': initialZero})
@@ -433,9 +434,11 @@ class InferenceLiveLoadTests(unittest.TestCase):
         modes = [mode for mode in ('local', 'service') if mode in modes]
         workloads = os.environ.get('ATM_NNA_LIVE_WORKLOADS', 'same_bar,replay').split(',')
         self.assertTrue(workloads and len(workloads) == len(set(workloads)) and set(workloads) <= {'same_bar', 'replay'})
-        periods = [value.strip() if value.strip() in ('adaptive', 'queue', 'immediate') else float(value)
+        aliases = {'adaptive': 'extensive', 'queue': 'dynamic'}
+        periodNames = ('extensive', 'dynamic', 'immediate', *aliases)
+        periods = [aliases.get(value.strip(), value.strip()) if value.strip() in periodNames else float(value)
                    for value in os.environ.get('ATM_NNA_LIVE_PERIODS', '100').split(',')]
-        self.assertTrue(periods and all(value in ('adaptive', 'queue', 'immediate') or math.isfinite(value) and 0 <= value <= 1000
+        self.assertTrue(periods and all(value in ('extensive', 'dynamic', 'immediate') or math.isfinite(value) and 0 <= value <= 1000
                                         for value in periods))
         reserve = max(1.0, float(os.environ.get('ATM_NNA_LIVE_GPU_MIN_FREE_GB', '1.25'))) * GIB
         endBar = os.environ.get('ATM_NNA_LIVE_REPLAY_END_BAR')
@@ -513,22 +516,24 @@ class InferenceLiveLoadTests(unittest.TestCase):
         expectedDevices = {device: sum(specifications[item['modelCode']]['device'] == device for item in assignments)
                            for device in ('cpu', 'cuda')}
         timeout = float(os.environ.get('ATM_NNA_LIVE_TIMEOUT', '180'))
-        adaptive = period == 'adaptive'
-        queueMode, immediate = period == 'queue', period == 'immediate'
+        adaptive = period in ('extensive', 'adaptive')
+        queueMode, immediate = period in ('dynamic', 'queue'), period == 'immediate'
         effectivePeriod = 0 if immediate else (100 if adaptive or queueMode else period)
         queueValidated = []
         result = {'mode': mode, 'period_ms': effectivePeriod, 'adaptive': adaptive,
-                  'queue': queueMode, 'status': 'running'}
-        if queueMode or immediate:
-            result['batch_mode'] = 'QUEUE' if queueMode else 'IMMEDIATE'
+                  'queue': queueMode, 'extensive': adaptive, 'dynamic': queueMode, 'status': 'running'}
+        if queueMode or immediate or adaptive:
+            result['batch_mode'] = 'DYNAMIC' if queueMode else ('EXTENSIVE' if adaptive else 'IMMEDIATE')
+        if queueMode or adaptive:
+            result['batch_mode_legacy'] = 'QUEUE' if queueMode else 'ADAPTIVE'
         if queueMode:
-            result['batch_policy'] = {'name': 'QUEUE', 'first_request_max_wait_ms': 100,
+            result['batch_policy'] = {'name': 'DYNAMIC', 'legacy_name': 'QUEUE', 'first_request_max_wait_ms': 100,
                                       'target_formula': 'maxWait_ms*(Q-1)/(Q-1+batchWeight*B)',
                                       'initial_zero': 'Keep zero planned collection wait; drain already queued compatible requests only'}
         if singleGpu:
             result['parallel_analyzer_setup'] = parallelSetup
         if adaptive:
-            result['batch_policy'] = {'name': 'adaptive', 'first_request_max_wait_ms': 100,
+            result['batch_policy'] = {'name': 'EXTENSIVE', 'legacy_name': 'adaptive', 'first_request_max_wait_ms': 100,
                                       'same_model_last_arrival_wait_ms': 10}
         began = time.perf_counter_ns()
         lastProbe = 0
@@ -650,12 +655,13 @@ class InferenceLiveLoadTests(unittest.TestCase):
             if mode == 'service':
                 from common.neural_networks.inference_service import InferenceService
                 if queueMode:
-                    service = InferenceService(project, period_ms=100, batch_mode='QUEUE')
+                    service = InferenceService(project, period_ms=100, batch_mode='DYNAMIC')
                 elif immediate:
                     service = InferenceService(project, period_ms=0, batch_mode='IMMEDIATE')
+                elif adaptive:
+                    service = InferenceService(project, period_ms=100, batch_mode='EXTENSIVE')
                 else:
-                    service = (InferenceService(project, period_ms=100, adaptive=True) if adaptive
-                               else InferenceService(project, period_ms=period))
+                    service = InferenceService(project, period_ms=period)
                 service.start()
             # Default startup remains serial. Single-model dedicated clients
             # import Torch concurrently; model/prime grants remain supervised.
@@ -677,7 +683,7 @@ class InferenceLiveLoadTests(unittest.TestCase):
             loadedMemory, loadedStats = snapshot(forceGpu=True)
             if singleGpu and service and loadedStats['models'] != 1:
                 raise AssertionError('The single-GPU test must preload exactly one service model')
-            if service and (queueMode or immediate) and loadedStats.get('batch_mode') != result['batch_mode']:
+            if service and (queueMode or immediate or adaptive) and loadedStats.get('batch_mode') != result['batch_mode']:
                 raise AssertionError('The service did not load the explicitly selected batch mode')
 
             def runRound(roundIndex, offsets):

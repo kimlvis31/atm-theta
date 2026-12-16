@@ -333,36 +333,43 @@ class InferenceServiceTests(unittest.TestCase):
         from common.neural_networks.inference_service import AdaptiveBatchQueue, InferenceService, QueueBatchQueue
         project = Path(__file__).resolve().parents[2]
         settings = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 17},
-                    'ADAPTIVE': {'idle_ms': 3, 'maxWait_ms': 12},
-                    'QUEUE': {'queueWindow': 2, 'batchWindow': 2, 'batchWeight': 2, 'maxWait_ms': 40}}
+                    'EXTENSIVE': {'idle_ms': 3, 'maxWait_ms': 12},
+                    'DYNAMIC': {'queueWindow': 2, 'batchWindow': 2, 'batchWeight': 2, 'maxWait_ms': 40}}
         services = []
         try:
-            for mode in ('FIXED', 'IMMEDIATE', 'ADAPTIVE', 'QUEUE'):
+            for mode in ('FIXED', 'IMMEDIATE', 'EXTENSIVE', 'DYNAMIC'):
                 service = InferenceService(project, period_ms=100, batch_mode=mode, batch_settings=settings)
                 services.append(service)
                 self.assertEqual(service.stats()['batch_mode'], mode)
                 self.assertEqual(service.stats()['batch_settings'], settings[mode])
                 self.assertEqual(service.period_ms, 0 if mode == 'IMMEDIATE' else 17)
-                self.assertEqual(service.adaptive, mode == 'ADAPTIVE')
+                self.assertEqual(service.adaptive, mode == 'EXTENSIVE')
                 self.assertFalse(service.stats()['alive'])
                 for field in ('batch_queue_q', 'batch_queue_b', 'batch_target_ms',
                               'batch_queue_deadline_ms', 'batch_queue_wait_ms', 'batch_queue_initial_zero'):
                     self.assertEqual(service.stats()[field], [])
-            for period, adaptive, expected in ((100, False, 'FIXED'), (0, False, 'IMMEDIATE'), (100, True, 'ADAPTIVE')):
+            for period, adaptive, expected in ((100, False, 'FIXED'), (0, False, 'IMMEDIATE'), (100, True, 'EXTENSIVE')):
                 service = InferenceService(project, period_ms=period, adaptive=adaptive)
                 services.append(service)
                 self.assertEqual(service.stats()['batch_mode'], expected)
                 self.assertEqual(service.period_ms, period)
+            legacySettings = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 17},
+                              'ADAPTIVE': settings['EXTENSIVE'], 'QUEUE': settings['DYNAMIC']}
+            for legacy, canonical in (('ADAPTIVE', 'EXTENSIVE'), ('QUEUE', 'DYNAMIC')):
+                service = InferenceService(project, batch_mode=legacy, batch_settings=legacySettings)
+                services.append(service)
+                self.assertEqual(service.stats()['batch_mode'], canonical)
+                self.assertEqual(service.batch_settings, settings)
             with self.assertRaises(ValueError):
                 InferenceService(project, batch_mode='UNKNOWN')
-            adaptive = AdaptiveBatchQueue(**settings['ADAPTIVE'])
+            adaptive = AdaptiveBatchQueue(**settings['EXTENSIVE'])
             adaptive.add('a', 'a0', 10.0)
             self.assertAlmostEqual(adaptive.next_deadline(), 10.003)
             for index in range(1, 6):
                 adaptive.add('a', index, 10.0 + index * .002)
             self.assertAlmostEqual(adaptive.next_deadline(), 10.012)
             self.assertEqual(adaptive.pop_ready(10.013)[1], ['a0', 1, 2, 3, 4, 5])
-            queue = QueueBatchQueue(**settings['QUEUE'])
+            queue = QueueBatchQueue(**settings['DYNAMIC'])
             try:
                 queue.add('a', 'x', 20.0)
                 queue.add('a', 'y', 20.001)

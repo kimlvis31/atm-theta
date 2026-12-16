@@ -46,7 +46,7 @@ class AdaptiveBatchQueue:
     """
     def __init__(self, idle_ms = 10, maxWait_ms = 100):
         from common.program_config import normalizeNnaBatchSettings
-        settings = normalizeNnaBatchSettings({'ADAPTIVE': {'idle_ms': idle_ms, 'maxWait_ms': maxWait_ms}})['ADAPTIVE']
+        settings = normalizeNnaBatchSettings({'EXTENSIVE': {'idle_ms': idle_ms, 'maxWait_ms': maxWait_ms}})['EXTENSIVE']
         self._idle = settings['idle_ms'] / 1000.0
         self._maximum = settings['maxWait_ms'] / 1000.0
         self._pending = {}
@@ -105,8 +105,8 @@ class QueueBatchQueue:
     """
     def __init__(self, queueWindow = 32, batchWindow = 8, batchWeight = 10, maxWait_ms = 100, maxsize = 1024):
         from common.program_config import normalizeNnaBatchSettings
-        settings = normalizeNnaBatchSettings({'QUEUE': {'queueWindow': queueWindow, 'batchWindow': batchWindow,
-            'batchWeight': batchWeight, 'maxWait_ms': maxWait_ms}})['QUEUE']
+        settings = normalizeNnaBatchSettings({'DYNAMIC': {'queueWindow': queueWindow, 'batchWindow': batchWindow,
+            'batchWeight': batchWeight, 'maxWait_ms': maxWait_ms}})['DYNAMIC']
         if type(maxsize) is not int or maxsize < 1:
             raise ValueError('Queue capacity must be a positive integer')
         self._settings = settings
@@ -358,11 +358,11 @@ class InferenceService:
         if type(adaptive) is not bool:
             raise ValueError('adaptive must be a boolean')
         from common.program_config import normalizeNnaBatchSettings, _validateNnaBatchMode
-        self.batch_mode = _validateNnaBatchMode(batch_mode) if batch_mode is not None else ('ADAPTIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
+        self.batch_mode = _validateNnaBatchMode(batch_mode) if batch_mode is not None else ('EXTENSIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
         self.batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
         self.path_project = os.fspath(path_project)
         self.period_ms = 0.0 if self.batch_mode == 'IMMEDIATE' else float(self.batch_settings['FIXED']['period_ms'])
-        self.adaptive = self.batch_mode == 'ADAPTIVE'
+        self.adaptive = self.batch_mode == 'EXTENSIVE'
         self._context = multiprocessing.get_context('spawn')
         self._port = self._context.RawValue('i', 0)
         self._authkey = os.urandom(32)
@@ -373,7 +373,7 @@ class InferenceService:
         self._demand = self._context.RawValue('b', False)
         self._stats = self._context.RawArray('d', len(_STAT_NAMES))
         self._history = self._context.RawArray('d', _HISTORY_SIZE * _HISTORY_FIELDS)
-        self._queue_history = self._context.RawArray('d', _HISTORY_SIZE * len(_QUEUE_HISTORY_NAMES)) if self.batch_mode == 'QUEUE' else None
+        self._queue_history = self._context.RawArray('d', _HISTORY_SIZE * len(_QUEUE_HISTORY_NAMES)) if self.batch_mode == 'DYNAMIC' else None
         self._process = None
         self._closed = False
         self._lock = threading.RLock()
@@ -763,13 +763,13 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
     import torch
     from common.neural_networks.inference import _resolveDevice, createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
-    from common.program_config import normalizeNnaBatchSettings
+    from common.program_config import normalizeNnaBatchSettings, _validateNnaBatchMode
 
     # Keep all original positional arguments and the original history stride:
     # already running supervisors can spawn this version with their old handles.
-    batch_mode = batch_mode or ('ADAPTIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
+    batch_mode = _validateNnaBatchMode(batch_mode) if batch_mode is not None else ('EXTENSIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
     batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
-    queueMode = batch_mode == 'QUEUE'
+    queueMode = batch_mode == 'DYNAMIC'
 
     torch.set_num_threads(1)
     requests = queue.Queue(maxsize = 1024)
@@ -782,7 +782,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
     statsLock = threading.Lock()
     stop = threading.Event()
     queueType = _ArrivalQueue if adaptive else queue.Queue
-    execution = ({device: QueueBatchQueue(**batch_settings['QUEUE']) for device in ('cpu', 'cuda')} if queueMode
+    execution = ({device: QueueBatchQueue(**batch_settings['DYNAMIC']) for device in ('cpu', 'cuda')} if queueMode
                  else {'cpu': queueType(maxsize = 1024), 'cuda': queueType(maxsize = 1024)})
 
     def acceptConnections():
@@ -863,7 +863,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
 
     def worker(device):
         channel = execution[device]
-        scheduler = AdaptiveBatchQueue(**batch_settings['ADAPTIVE']) if adaptive else None
+        scheduler = AdaptiveBatchQueue(**batch_settings['EXTENSIVE']) if adaptive else None
         while not stop.is_set():
             queueDecision = None
             if queueMode:

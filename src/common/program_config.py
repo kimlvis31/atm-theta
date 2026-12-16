@@ -19,12 +19,13 @@ _CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCritica
                               'queueSize': 10000, 'flushInterval_s': 1.0},
                   'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
 _LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
-_NNA_BATCH_MODES = ('IMMEDIATE', 'FIXED', 'ADAPTIVE', 'QUEUE')
+_NNA_BATCH_MODES = ('IMMEDIATE', 'FIXED', 'EXTENSIVE', 'DYNAMIC')
+_NNA_BATCH_MODE_ALIASES = {'ADAPTIVE': 'EXTENSIVE', 'QUEUE': 'DYNAMIC'}
 _NNA_BATCH_SETTINGS_DEFAULTS = {
     'IMMEDIATE': {},
     'FIXED': {'period_ms': 100},
-    'ADAPTIVE': {'idle_ms': 10, 'maxWait_ms': 100},
-    'QUEUE': {'queueWindow': 32, 'batchWindow': 8, 'batchWeight': 10, 'maxWait_ms': 100},
+    'EXTENSIVE': {'idle_ms': 10, 'maxWait_ms': 100},
+    'DYNAMIC': {'queueWindow': 32, 'batchWindow': 8, 'batchWeight': 10, 'maxWait_ms': 100},
 }
 
 
@@ -35,9 +36,18 @@ def _validateAuthKey(authKey):
 
 
 def _validateNnaBatchMode(mode):
-    if not isinstance(mode, str) or mode not in _NNA_BATCH_MODES:
-        raise ValueError('nnaBatchMode must be one of IMMEDIATE, FIXED, ADAPTIVE, QUEUE')
+    if not isinstance(mode, str):
+        raise ValueError('nnaBatchMode must be one of IMMEDIATE, FIXED, EXTENSIVE, DYNAMIC')
+    mode = _NNA_BATCH_MODE_ALIASES.get(mode, mode)
+    if mode not in _NNA_BATCH_MODES:
+        raise ValueError('nnaBatchMode must be one of IMMEDIATE, FIXED, EXTENSIVE, DYNAMIC')
     return mode
+
+
+def _defaultNnaBatchMode(config):
+    if 'nnaBatchMode' in config:
+        return _validateNnaBatchMode(config['nnaBatchMode'])
+    return 'FIXED' if 'nnaBatchPeriod_ms' in config else 'IMMEDIATE'
 
 
 def normalizeNnaBatchSettings(settings = None, period_ms = 100):
@@ -45,9 +55,22 @@ def normalizeNnaBatchSettings(settings = None, period_ms = 100):
     if not isinstance(rawSettings, dict):
         raise ValueError('nnaBatchSettings must be an object')
     settings = {mode: defaults.copy() for mode, defaults in _NNA_BATCH_SETTINGS_DEFAULTS.items()}
+    canonicalSettings = {}
+    for oldMode, canonicalMode in _NNA_BATCH_MODE_ALIASES.items():
+        if oldMode in rawSettings:
+            if not isinstance(rawSettings[oldMode], dict):
+                raise ValueError(f'nnaBatchSettings.{oldMode} must be an object')
+            canonicalSettings[canonicalMode] = rawSettings[oldMode]
+    for mode in _NNA_BATCH_MODES:
+        if mode in rawSettings:
+            values = rawSettings[mode]
+            if not isinstance(values, dict):
+                raise ValueError(f'nnaBatchSettings.{mode} must be an object')
+            canonicalSettings[mode] = {**canonicalSettings.get(mode, {}), **values}
     for mode, values in rawSettings.items():
-        if mode not in settings:
+        if mode not in settings and mode not in _NNA_BATCH_MODE_ALIASES:
             raise ValueError(f'nnaBatchSettings contains unknown mode: {mode}')
+    for mode, values in canonicalSettings.items():
         if not isinstance(values, dict):
             raise ValueError(f'nnaBatchSettings.{mode} must be an object')
         for name in values:
@@ -64,19 +87,19 @@ def normalizeNnaBatchSettings(settings = None, period_ms = 100):
     if type(period) not in (int, float) or not 0 <= period < math.inf:
         raise ValueError('nnaBatchSettings.FIXED.period_ms must be a finite nonnegative number')
     settings['FIXED']['period_ms'] = period
-    adaptive = settings['ADAPTIVE']
-    idle, maximum = adaptive.get('idle_ms'), adaptive.get('maxWait_ms')
+    extensive = settings['EXTENSIVE']
+    idle, maximum = extensive.get('idle_ms'), extensive.get('maxWait_ms')
     if (type(idle) not in (int, float) or not 0 <= idle < math.inf
             or type(maximum) not in (int, float) or not 0 < maximum < math.inf or idle > maximum):
-        raise ValueError('nnaBatchSettings.ADAPTIVE requires finite idle_ms <= positive maxWait_ms')
-    queue = settings['QUEUE']
+        raise ValueError('nnaBatchSettings.EXTENSIVE requires finite idle_ms <= positive maxWait_ms')
+    queue = settings['DYNAMIC']
     for name in ('queueWindow', 'batchWindow'):
         if type(queue.get(name)) is not int or queue[name] <= 0:
-            raise ValueError(f'nnaBatchSettings.QUEUE.{name} must be a positive integer')
+            raise ValueError(f'nnaBatchSettings.DYNAMIC.{name} must be a positive integer')
     weight, maximum = queue.get('batchWeight'), queue.get('maxWait_ms')
     if (type(weight) not in (int, float) or not 0 < weight < math.inf
             or type(maximum) not in (int, float) or not 0 < maximum < math.inf):
-        raise ValueError('nnaBatchSettings.QUEUE.batchWeight and maxWait_ms must be finite positive numbers')
+        raise ValueError('nnaBatchSettings.DYNAMIC.batchWeight and maxWait_ms must be finite positive numbers')
     return settings
 
 
@@ -185,7 +208,7 @@ def _selectProgramConfig(shared, programID):
             raise ValueError('nnaBatchSettings must be an object when specified')
         count = config.get('nAnalyzers', 1)
         config['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
-        config['nnaBatchMode'] = _validateNnaBatchMode(config.get('nnaBatchMode', 'FIXED'))
+        config['nnaBatchMode'] = _defaultNnaBatchMode(config)
         config['nnaBatchSettings'] = normalizeNnaBatchSettings(config.get('nnaBatchSettings'),
                                                                config.get('nnaBatchPeriod_ms', 100))
         config['nnaBatchPeriod_ms'] = config['nnaBatchSettings']['FIXED']['period_ms']
@@ -293,7 +316,7 @@ def loadProgramConfig(pathProject, programID):
             raise ValueError('nnaBatchSettings must be an object when specified')
         count      = liveConfig.get('nAnalyzers', merged.get('nAnalyzers', 1))
         liveConfig['nAnalyzers'] = max(1, min(20, count)) if type(count) is int else 1
-        liveConfig['nnaBatchMode'] = _validateNnaBatchMode(liveConfig.get('nnaBatchMode', 'FIXED'))
+        liveConfig['nnaBatchMode'] = _defaultNnaBatchMode(liveConfig)
         liveConfig['nnaBatchSettings'] = normalizeNnaBatchSettings(
             liveConfig.get('nnaBatchSettings'), liveConfig.get('nnaBatchPeriod_ms', 100))
         liveConfig['nnaBatchPeriod_ms'] = liveConfig['nnaBatchSettings']['FIXED']['period_ms']

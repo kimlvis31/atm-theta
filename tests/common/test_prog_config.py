@@ -13,10 +13,10 @@ CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCritical
                              'queueSize': 10000, 'flushInterval_s': 1.0},
                  'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
 NNA_BATCH_SETTINGS_DEFAULTS = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 100},
-                               'ADAPTIVE': {'idle_ms': 10, 'maxWait_ms': 100},
-                               'QUEUE': {'queueWindow': 32, 'batchWindow': 8,
-                                         'batchWeight': 10, 'maxWait_ms': 100}}
-LIVE_BATCH_DEFAULTS = {'nnaBatchMode': 'FIXED', 'nnaBatchSettings': NNA_BATCH_SETTINGS_DEFAULTS}
+                               'EXTENSIVE': {'idle_ms': 10, 'maxWait_ms': 100},
+                               'DYNAMIC': {'queueWindow': 32, 'batchWindow': 8,
+                                           'batchWeight': 10, 'maxWait_ms': 100}}
+LIVE_BATCH_DEFAULTS = {'nnaBatchMode': 'IMMEDIATE', 'nnaBatchSettings': NNA_BATCH_SETTINGS_DEFAULTS}
 
 
 class ProgramConfigTests(unittest.TestCase):
@@ -362,39 +362,65 @@ class ProgramConfigTests(unittest.TestCase):
                     self.assertNotIn('nnaBatchPeriod_ms', json.loads(self.files[self.rolePaths[programID]]))
         normalized = program_config.normalizeProgramConfig({}, 'live-core', 'a' * 32)
         self.assertEqual(normalized['nnaBatchPeriod_ms'], 100)
-        self.assertEqual(normalized['nnaBatchMode'], 'FIXED')
+        self.assertEqual(normalized['nnaBatchMode'], 'IMMEDIATE')
         self.assertEqual(normalized['nnaBatchSettings'], NNA_BATCH_SETTINGS_DEFAULTS)
 
     def testInferenceBatchModeAndAllModeSettingsArePreserved(self):
         livePath = self.rolePaths['live-core']
         settings = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 42},
-                    'ADAPTIVE': {'idle_ms': 7, 'maxWait_ms': 80},
-                    'QUEUE': {'queueWindow': 16, 'batchWindow': 4, 'batchWeight': 5, 'maxWait_ms': 90}}
-        self.files[livePath] = json.dumps({'nnaBatchMode': 'QUEUE', 'nnaBatchSettings': settings, 'keep': True})
+                    'EXTENSIVE': {'idle_ms': 7, 'maxWait_ms': 80},
+                    'DYNAMIC': {'queueWindow': 16, 'batchWindow': 4, 'batchWeight': 5, 'maxWait_ms': 90}}
+        self.files[livePath] = json.dumps({'nnaBatchMode': 'DYNAMIC', 'nnaBatchSettings': settings, 'keep': True})
         loaded = program_config.loadProgramConfig(self.project, 'live-core')
         saved = json.loads(self.files[livePath])
-        self.assertEqual(loaded['nnaBatchMode'], 'QUEUE')
+        self.assertEqual(loaded['nnaBatchMode'], 'DYNAMIC')
         self.assertEqual(loaded['nnaBatchSettings'], settings)
         self.assertEqual(saved['nnaBatchSettings'], settings)
-        self.assertEqual(saved['nnaBatchMode'], 'QUEUE')
+        self.assertEqual(saved['nnaBatchMode'], 'DYNAMIC')
         self.assertEqual(loaded['nnaBatchPeriod_ms'], 42)
         self.assertTrue(saved['keep'])
-        for mode in ('IMMEDIATE', 'FIXED', 'ADAPTIVE', 'QUEUE'):
+        for mode in ('IMMEDIATE', 'FIXED', 'EXTENSIVE', 'DYNAMIC'):
             self.files[livePath] = json.dumps({'nnaBatchMode': mode})
             self.assertEqual(program_config.loadProgramConfig(self.project, 'live-core')['nnaBatchMode'], mode)
+
+    def testLegacyAdaptiveAndQueueModesMigrateToCanonicalNames(self):
+        livePath = self.rolePaths['live-core']
+        legacySettings = {'FIXED': {'period_ms': 75},
+                          'ADAPTIVE': {'idle_ms': 6, 'maxWait_ms': 90},
+                          'QUEUE': {'queueWindow': 20, 'batchWindow': 5,
+                                    'batchWeight': 7, 'maxWait_ms': 95}}
+        for oldMode, newMode, oldSettings, newSettings in (
+                ('ADAPTIVE', 'EXTENSIVE', 'ADAPTIVE', 'EXTENSIVE'),
+                ('QUEUE', 'DYNAMIC', 'QUEUE', 'DYNAMIC')):
+            with self.subTest(oldMode=oldMode):
+                self.files[livePath] = json.dumps({'nnaBatchMode': oldMode, 'nnaBatchSettings': legacySettings})
+                loaded = program_config.loadProgramConfig(self.project, 'live-core')
+                saved = json.loads(self.files[livePath])
+                self.assertEqual(loaded['nnaBatchMode'], newMode)
+                self.assertEqual(saved['nnaBatchMode'], newMode)
+                self.assertNotIn(oldSettings, saved['nnaBatchSettings'])
+                self.assertEqual(saved['nnaBatchSettings'][newSettings], legacySettings[oldSettings])
+                self.assertEqual(saved['nnaBatchSettings']['FIXED']['period_ms'], 75)
+
+        self.files[livePath] = json.dumps({'nnaBatchPeriod_ms': 63})
+        loaded = program_config.loadProgramConfig(self.project, 'live-core')
+        saved = json.loads(self.files[livePath])
+        self.assertEqual(loaded['nnaBatchMode'], 'FIXED')
+        self.assertEqual(saved['nnaBatchSettings']['FIXED']['period_ms'], 63)
+        self.assertNotIn('nnaBatchPeriod_ms', saved)
 
     def testInvalidInferenceBatchModesAndSettingsFailBeforeWriting(self):
         livePath = self.rolePaths['live-core']
         for config, expected in (({'nnaBatchMode': 'UNKNOWN'}, 'nnaBatchMode'),
                                  ({'nnaBatchMode': None}, 'nnaBatchMode'),
-                                 ({'nnaBatchSettings': {'ADAPTIVE': {'idle_ms': 101}}}, 'ADAPTIVE'),
-                                 ({'nnaBatchSettings': {'QUEUE': {'queueWindow': 0}}}, 'queueWindow'),
+                                 ({'nnaBatchSettings': {'EXTENSIVE': {'idle_ms': 101}}}, 'EXTENSIVE'),
+                                 ({'nnaBatchSettings': {'DYNAMIC': {'queueWindow': 0}}}, 'queueWindow'),
                                  ({'nnaBatchSettings': None}, 'nnaBatchSettings'),
-                                 ({'nnaBatchSettings': {'ADAPTIVE': {'idle_ms': 10, 'maxWait_ms': 100,
-                                                                    'unrecognized': 1}}},
-                                  'nnaBatchSettings.ADAPTIVE.unrecognized'),
-                                 ({'nnaBatchSettings': {'QUEUE': {'maxsize': 256}}},
-                                  'nnaBatchSettings.QUEUE.maxsize'),
+                                 ({'nnaBatchSettings': {'EXTENSIVE': {'idle_ms': 10, 'maxWait_ms': 100,
+                                                                      'unrecognized': 1}}},
+                                  'nnaBatchSettings.EXTENSIVE.unrecognized'),
+                                 ({'nnaBatchSettings': {'DYNAMIC': {'maxsize': 256}}},
+                                  'nnaBatchSettings.DYNAMIC.maxsize'),
                                  ({'nnaBatchPeriod_ms': None}, 'nnaBatchPeriod_ms')):
             with self.subTest(config=config):
                 self.files[livePath] = json.dumps(config)
