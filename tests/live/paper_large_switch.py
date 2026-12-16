@@ -1,7 +1,8 @@
 """Explicit reversible model-token switch; never starts Live or sends orders.
 
 ATM_PAPER_LARGE_SWITCH=check|apply|restore|verify, ATM_PAPER_LAUNCH=<latest>.
-Only apply/restore write, and only the fifty existing PAPER_A*.cac files.
+Reduction: check_reduce|apply_reduce|verify_reduce|restore_reduce, same launch.
+Only apply/restore (including reduction) write existing PAPER_A*.cac files.
 """
 import json
 import os
@@ -44,12 +45,60 @@ def _metadata(specs):
     return result
 
 
-def _state(symbols):
+def _reduction_selection(plan):
+    """Five of each CUDA architecture, with the closest possible scope balance."""
+    selected = []
+    for network, intervals in (('MLP', 3), ('CNN', 2), ('RNN', 3)):
+        for scope, count in (('interval', intervals), ('combined', 5 - intervals)):
+            candidates = sorted((item for item in plan if item['nna']['device'] == 'cuda'
+                                 and item['nna']['type'] == network and item['nna']['scope'] == scope),
+                                key=lambda item: item['configurationCode'])
+            if len(candidates) < count:
+                raise ValueError('Insufficient CUDA models for balanced reduction')
+            selected.extend(item['configurationCode'] for item in candidates[:count])
+    return set(selected)
+
+
+def _without_nna(configuration, item):
+    result = deepcopy(configuration)
+    interval = item['nna']['intervalID']
+    if interval is None:
+        del result['combined']['NNA_0']
+        if not result['combined']:
+            del result['combined']
+    else:
+        result[interval].update(NNA_Master=False, NNA_0_LineActive=False,
+                                NNA_0_NeuralNetworkCode=None)
+    return result
+
+
+def _validate_reduction(configuration, nna_count):
+    from common.market_analysis import analyzers
+    from common.market_analysis.configuration import decodeConfiguration
+    from live.core.cli.launch import validateConfiguration
+    if (validateConfiguration(deepcopy(configuration)) != configuration or
+            decodeConfiguration(json.loads(json.dumps(configuration)), allowExecutionMode=True) != configuration):
+        raise ValueError('Reduction configuration validation or JSON roundtrip failed')
+    general = nna = 0
+    for key, settings in configuration.items():
+        if type(key) is int:
+            parameters, invalid = analyzers.constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(settings)
+            if invalid:
+                raise ValueError('Reduction contains invalid analysis parameters')
+            general += sum(not name.startswith('NNA_') for name in parameters)
+            nna += sum(name.startswith('NNA_') for name in parameters)
+    nna += len(configuration.get('combined', {}))
+    if (general, nna) != (10, nna_count) or configuration.get('nnaExecutionMode') != 'DEDICATED':
+        raise ValueError('Reduction must preserve ten indicators and the exact NNA count')
+
+
+def _state(symbols, reduction=False):
     from common.market_analysis.configuration import decodeConfiguration
     from common.program_config import normalizeProgramConfig
     from paper_accounts import preflight_accounts
     from paper_large_models import large_code
     plan = build_plan(symbols, allocation='cpu5_gpu45')
+    selected = _reduction_selection(plan) if reduction else set()
     directory = ROOT / 'sys/data/live/core/tm/cac'
     if {p.name for p in directory.glob('PAPER_*.cac')} != {i['configurationCode'] + '.cac' for i in plan}:
         raise ValueError('Exactly PAPER_A01 through PAPER_A50 are required')
@@ -65,10 +114,17 @@ def _state(symbols):
             large['combined']['NNA_0']['nnCode'] = large_code(item['nna']['code'])
         else:
             large[interval]['NNA_0_NeuralNetworkCode'] = large_code(item['nna']['code'])
-        matches = [kind for kind, expected in (('small', small), ('large', large)) if actual == expected]
+        expected_states = [('small', small), ('large', large)]
+        if reduction:
+            expected_states = [('large', large)]
+            if name in selected:
+                expected_states.append(('reduced', _without_nna(large, item)))
+            _validate_reduction(actual, 0 if name in selected and actual == _without_nna(large, item) else 1)
+        matches = [kind for kind, expected in expected_states if actual == expected]
         if len(matches) != 1:
             raise ValueError('Configuration differs from confirmed DEDICATED CPU5/CUDA45 plan: ' + name)
-        variants.add(matches[0])
+        if not reduction or name in selected:
+            variants.add(matches[0])
         raw[name] = original
     if len(variants) != 1:
         raise ValueError('Partial small/large configuration sets are refused')
@@ -121,32 +177,99 @@ def _changes(state, target):
     return result
 
 
+def _reduction_changes(state, target):
+    from common.market_analysis.configuration import decodeConfiguration
+    from paper_large_models import large_code
+    selected = _reduction_selection(state['plan'])
+    changes = []
+    for item in state['plan']:
+        name = item['configurationCode']
+        if name not in selected:
+            continue
+        large = deepcopy(item['configuration'])
+        large['nnaExecutionMode'] = 'DEDICATED'
+        interval = item['nna']['intervalID']
+        if interval is None:
+            large['combined']['NNA_0']['nnCode'] = large_code(item['nna']['code'])
+        else:
+            large[interval]['NNA_0_NeuralNetworkCode'] = large_code(item['nna']['code'])
+        expected = _without_nna(large, item) if target == 'reduced' else large
+        original = state['raw'][name]
+        actual = decodeConfiguration(_decode_json(original), allowExecutionMode=True)
+        _validate_reduction(expected, int(target == 'large'))
+        if actual == expected:
+            continue
+        # Keep UTF-8/BOM encoding and all unrelated JSON values, including execution policy.
+        document = _decode_json(original)
+        if interval is None:
+            if target == 'reduced':
+                del document['combined']['NNA_0']
+                if not document['combined']:
+                    del document['combined']
+            else:
+                document['combined'] = deepcopy(large['combined'])
+        else:
+            settings = document[str(interval)]
+            for field in ('NNA_Master', 'NNA_0_LineActive', 'NNA_0_NeuralNetworkCode'):
+                settings[field] = expected[interval][field]
+        updated = json.dumps(document, ensure_ascii=False, allow_nan=False, indent=4).encode('utf-8')
+        if b'\r\n' in original:
+            updated = updated.replace(b'\n', b'\r\n')
+        if original.startswith(b'\xef\xbb\xbf'):
+            updated = b'\xef\xbb\xbf' + updated
+        decoded = decodeConfiguration(_decode_json(updated), allowExecutionMode=True)
+        if decoded != expected:
+            raise ValueError('Reduction changed unrelated configuration data: ' + name)
+        restored = deepcopy(decoded)
+        if interval is None:
+            if state['variant'] == 'large':
+                restored['combined'] = deepcopy(large['combined'])
+            else:
+                restored = _without_nna(restored, item)
+        else:
+            for field in ('NNA_Master', 'NNA_0_LineActive', 'NNA_0_NeuralNetworkCode'):
+                restored[interval][field] = actual[interval][field]
+        if restored != actual:
+            raise ValueError('Reduction semantic reversal failed: ' + name)
+        changes.append((name, original, updated))
+    return changes
+
+
 def run_large_switch(emit, mode, number):
-    if mode not in ('check', 'apply', 'restore', 'verify'):
+    reduction = mode in ('check_reduce', 'apply_reduce', 'verify_reduce', 'restore_reduce')
+    if mode not in ('check', 'apply', 'restore', 'verify') and not reduction:
         raise ValueError('Unknown large-model switch operation')
-    from paper_large_models import large_specs
+    operation = mode.removesuffix('_reduce') if reduction else mode
+    from paper_large_models import large_code, large_specs
     symbols, launch, directory = _migration_context(number)
     selection = _read_bytes(directory / 'selection.jsonl')
     launch_bytes = _read_bytes(directory / f'launch_{number:02d}.json', 65536)
-    state = _state(symbols)
-    target = 'small' if mode == 'restore' else 'large'
-    changes = _changes(state, target)
+    state = _state(symbols, reduction)
+    target = ('large' if operation == 'restore' else 'reduced') if reduction else ('small' if mode == 'restore' else 'large')
+    changes = _reduction_changes(state, target) if reduction else _changes(state, target)
     # check deliberately permits models not yet prepared.
-    specs = large_specs(symbols) if (target == 'large' and mode != 'check') or state['variant'] == 'large' else model_specs()
+    specs = large_specs(symbols) if reduction or (target == 'large' and mode != 'check') or state['variant'] == 'large' else model_specs()
     models = _metadata(specs)
     evidence = _live_evidence(launch, directory, number)
     emit('paper_large_switch_preflight', mode=mode, launch=number, current=state['variant'], target=target,
-         configurations=50, cpu=5, cuda=45, executionMode='DEDICATED', batchMode='IMMEDIATE',
+         configurations=50, cpu=5, cuda=30 if target == 'reduced' else 45,
+         executionMode='DEDICATED', batchMode='IMMEDIATE',
          accounts=sorted(ALLOWED_ACCOUNTS), modelMetadataChecked=len(models), live=evidence,
          changes=[{'configuration': n, 'beforeSha256': _sha(a), 'afterSha256': _sha(b)} for n, a, b in changes])
-    if mode == 'verify' and state['variant'] != 'large':
-        raise RuntimeError('All fifty configurations must reference the large models')
-    if mode in ('check', 'verify'):
-        emit('paper_large_switch_verified' if mode == 'verify' else 'paper_large_switch_checked', writes=0,
+    if reduction:
+        emit('paper_large_reduction_selection', withoutNNA=15, indicatorsPerConfiguration=10,
+             selected=[{'configuration': i['configurationCode'], 'symbol': i['symbol'], **i['nna'],
+                        'code': large_code(i['nna']['code'])}
+                       for i in state['plan'] if i['configurationCode'] in _reduction_selection(state['plan'])])
+    if operation == 'verify' and state['variant'] != target:
+        raise RuntimeError('Expected the complete reduced state' if reduction else
+                           'All fifty configurations must reference the large models')
+    if operation in ('check', 'verify'):
+        emit('paper_large_switch_verified' if operation == 'verify' else 'paper_large_switch_checked', writes=0,
              current=state['variant'], changes=len(changes))
         return
     # Both endpoints must be available before a reversible offline switch.
-    specs = {**model_specs(), **large_specs(symbols)}
+    specs = large_specs(symbols) if reduction else {**model_specs(), **large_specs(symbols)}
     models = _metadata(specs)
     from multiprocessing.shared_memory import SharedMemory
     try:
@@ -165,7 +288,7 @@ def run_large_switch(emit, mode, number):
         if not evidence['stopped'] or not evidence['processTreeEvidencePresent']:
             raise RuntimeError('All recorded Live processes and listener must stop before switching')
         context_unchanged()
-        if _state(symbols) != state or _metadata(specs) != models:
+        if _state(symbols, reduction) != state or _metadata(specs) != models:
             raise RuntimeError('Paper state or model metadata changed during preflight')
         for name, original, updated in changes:
             path = ROOT / 'sys/data/live/core/tm/cac' / (name + '.cac')
@@ -173,7 +296,7 @@ def run_large_switch(emit, mode, number):
                 raise RuntimeError('CAC changed during switch: ' + name)
             written.append((name, original, updated))
             _write_existing(path, updated)
-        after = _state(symbols)
+        after = _state(symbols, reduction)
         context_unchanged()
         expected_raw = dict(state['raw'])
         expected_raw.update({n: b for n, _, b in changes})
@@ -181,7 +304,7 @@ def run_large_switch(emit, mode, number):
                 or after['accounts'] != state['accounts'] or _metadata(specs) != models):
             raise RuntimeError('Post-switch verification failed')
         emit('paper_large_switch_applied', target=target, changedFiles=len(changes), singletonHeld=True,
-             onlyModelTokensChanged=True)
+             **({'onlyNNASettingsChanged': True} if reduction else {'onlyModelTokensChanged': True}))
     except BaseException:
         failures = []
         for name, original, _ in reversed(written):
