@@ -10,6 +10,10 @@ exclusive upper bound, <=7 days). Only matching dm warnings are compared; no
 fallback to a broader window. Log reads are capped at 128 MiB/8 MiB per line.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
+metric_latency requires 50 ATM_MULTI_SYMBOLS, minute-aligned ATM_MULTI_START
+(within the past four hours), and ATM_METRIC_LATENCY_SECONDS (60-14400).
+It reads public.metrics once per 15 seconds, including initial/final samples,
+and emits missing rows separately from field NULLs, without creating files.
 restart_ranges uses the same inputs/window for six descriptor range fields:
 aggtrades, depths and metrics available/dummy ranges, in one bounded SELECT.
 compressed_coverage checks every compressed public market chunk against the
@@ -320,6 +324,62 @@ def metric_ranges(conn, symbols, lower, upper):
         rows = cur.fetchall()
     descriptor_ranges(rows, symbols, ('metrics_availableranges', 'metrics_dummyranges'),
                       lower, upper, 'metric')
+
+
+def metric_latency(conn, symbols, lower, duration):
+    """One read-only aggregate per sample; fixed start through each closed minute."""
+    started = time.monotonic()
+    deadline = started+duration
+    next_sample, sequence = started, 0
+    expected_symbols = set(symbols)
+    while True:
+        wait = min(next_sample, deadline)-time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        final = time.monotonic() >= deadline
+        observed_at = time.time()
+        upper = int(observed_at)//60*60
+        query_started = time.monotonic()
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT EXTRACT(EPOCH FROM time)::bigint, count(*), array_agg(symbol), '
+                            'array_agg(symbol) FILTER (WHERE open_interest IS NULL), '
+                            'array_agg(symbol) FILTER (WHERE open_interest_value IS NULL), '
+                            'array_agg(symbol) FILTER (WHERE long_short_ratio IS NULL) '
+                            'FROM public.metrics WHERE symbol = ANY(%s) '
+                            'AND time >= to_timestamp(%s) AND time < to_timestamp(%s) '
+                            'GROUP BY time ORDER BY time', (symbols, lower, upper))
+                rows = cur.fetchall()
+        except Exception as error:
+            emit('metric_latency_error', sequence=sequence, epoch=observed_at,
+                 elapsed_seconds=round(time.monotonic()-started, 3),
+                 error_type=type(error).__name__, reason='read failed; stopped; sensitive text omitted')
+            raise
+        query_ms = round((time.monotonic()-query_started)*1000, 3)
+        saved = {int(row[0]): row[1:] for row in rows}
+        missing_count, null_counts, minutes = 0, Counter(), []
+        for minute in range(lower, upper, 60):
+            row = saved.get(minute)
+            present = set(row[1]) if row is not None else set()
+            missing = sorted(expected_symbols-present)
+            nulls = {field: sorted(row[index+2] or []) if row is not None else []
+                     for index, field in enumerate(FIELDS)}
+            missing_count += len(missing)
+            null_counts.update({field: len(values) for field, values in nulls.items()})
+            if missing or any(nulls.values()):
+                minutes.append(dict(minute=minute, missing_rows=missing, null_symbols=nulls))
+        emit('metric_latency', sequence=sequence,
+             phase='final' if final else 'initial' if sequence == 0 else 'sample',
+             epoch=observed_at, elapsed_seconds=round(time.monotonic()-started, 3),
+             lower=lower, upper_exclusive=upper, symbols=len(symbols),
+             returned_rows=sum(row[1] for row in rows), expected_rows=len(symbols)*(upper-lower)//60,
+             missing_rows=missing_count, null_fields={field: null_counts[field] for field in FIELDS},
+             query_ms=query_ms, minutes=minutes)
+        if final:
+            return
+        sequence += 1
+        # Skip missed sample slots instead of issuing a catch-up burst.
+        next_sample = started+(int((time.monotonic()-started)//15)+1)*15
 
 
 def restart_ranges(conn, symbols, lower, upper):
@@ -950,15 +1010,26 @@ class LiveMultisymbolRecheck(unittest.TestCase):
 
     def test_read_only_recheck(self):
         mode = os.environ.get('ATM_MULTI_RECHECK')
-        if mode not in ('confirm', 'boundaries', 'archived', 'archived_recent', 'metric_ranges', 'restart_ranges', 'chunk_eof', 'compression_jobs', 'compressed_coverage'):
+        if mode not in ('confirm', 'boundaries', 'archived', 'archived_recent', 'metric_ranges', 'metric_latency', 'restart_ranges', 'chunk_eof', 'compression_jobs', 'compressed_coverage'):
             self.skipTest('explicit ATM_MULTI_RECHECK required')
         try:
-            if mode in ('confirm', 'boundaries', 'metric_ranges', 'restart_ranges', 'compressed_coverage'):
+            if mode in ('confirm', 'boundaries', 'metric_ranges', 'metric_latency', 'restart_ranges', 'compressed_coverage'):
                 from test_live_multisymbol import valid_symbol
                 symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
                 if len(symbols) != 50 or len(set(symbols)) != 50 or not all(map(valid_symbol, symbols)):
                     raise ValueError('exactly 50 explicit symbols required')
-                if mode == 'compressed_coverage':
+                if mode == 'metric_latency':
+                    lower = int(os.environ['ATM_MULTI_START'])
+                    duration = int(os.environ['ATM_METRIC_LATENCY_SECONDS'])
+                    now = int(time.time())
+                    if not (0 < lower < now//60*60 and lower % 60 == 0 and 0 < now-lower <= 14400):
+                        raise ValueError('closed aligned start within the past four hours required')
+                    if not 60 <= duration <= 14400:
+                        raise ValueError('metric latency duration must be 60-14400 seconds')
+                    emit('recheck_start', mode=mode, lower=lower, symbols=symbols,
+                         duration_seconds=duration, sample_interval_seconds=15, queries_per_sample=1,
+                         limitation='Fixed start through each currently closed minute; NULL fields exclude absent rows.')
+                elif mode == 'compressed_coverage':
                     emit('recheck_start', mode=mode, symbols=symbols, chunk_limit=100000,
                          range_limit_per_field=4096, database_queries=2,
                          limitation='Compressed chunk catalog and target descriptors only; no market data rows.')
@@ -1034,6 +1105,8 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     chunk_eof(conn)
                 elif mode == 'metric_ranges':
                     metric_ranges(conn, symbols, lower, upper)
+                elif mode == 'metric_latency':
+                    metric_latency(conn, symbols, lower, duration)
                 elif mode == 'restart_ranges':
                     restart_ranges(conn, symbols, lower, upper)
                 elif mode == 'compressed_coverage':

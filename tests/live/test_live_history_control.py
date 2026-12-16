@@ -384,6 +384,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
                 self.assertFalse(calls)
 
     def test_recent_retry_allows_historical_rotation(self):
+        from unittest.mock import patch
         old = self.T-100*86400
         market, worker, requests, state, calls, logs = self.fixture(
             [[old, old+59], [self.T-60, self.T-1]], [[old, old+59], [self.T-60, self.T-1]])
@@ -393,9 +394,9 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertIs(calls[0]['functionParams'].get('recentRecovery'), True)
         # The first request finished without repairing either range.
         requests['active']['metric'].clear()
-        deadline, serial, symbol, target = requests['recoveryQueue'][0]
-        requests['recoveryQueue'][0] = (0, serial, symbol, target)
-        self.assertTrue(self.dispatch(worker))
+        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+        with patch('live.core.market_data.market.time.time', return_value=deadline):
+            self.assertTrue(self.dispatch(worker))
         params = calls[1]['functionParams']
         self.assertNotIn('recentRecovery', params)
         self.assertTrue(any(begin <= old <= end for begin, end in params['fetchTargetRanges']))
@@ -415,6 +416,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
             self.assertLessEqual(sum(end-begin+1 for begin, end in ranges), 86400)
 
     def test_recent_cursor_advances_past_an_unrepaired_day(self):
+        from unittest.mock import patch
         begin = self.T-3*86400
         market, worker, requests, state, calls, logs = self.fixture(
             [[begin, self.T-1]], [[begin, self.T-1]])
@@ -423,9 +425,9 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertTrue(self.dispatch(worker))
         first = calls[0]['functionParams']['fetchTargetRanges']
         requests['active']['metric'].clear()
-        deadline, serial, symbol, target = requests['recoveryQueue'][0]
-        requests['recoveryQueue'][0] = (0, serial, symbol, target)
-        self.assertTrue(self.dispatch(worker))
+        deadline = requests['recovery'][('BTCUSDT', 'metric')]['lanes']['recent']['deadline']
+        with patch('live.core.market_data.market.time.time', return_value=deadline):
+            self.assertTrue(self.dispatch(worker))
         second = calls[1]['functionParams']['fetchTargetRanges']
         self.assertGreater(second[0][0], first[-1][1])
         self.assertIs(calls[1]['functionParams'].get('recentRecovery'), True)
@@ -467,7 +469,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
                         added = [[newBegin, newBegin+59]]
                         state['metrics_dummyRanges'] = state['metrics_dummyRanges']+added
                         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
-                        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+                        deadline = requests['recovery'][('BTCUSDT', 'metric')]['lanes']['recent']['deadline']
                         self.assertGreater(deadline, now)
                     with patch('live.core.market_data.market.time.time', return_value=deadline-1):
                         count = len(calls)
@@ -484,15 +486,16 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         self.assertTrue(self.dispatch(worker))
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
-        cursor, ceiling = recovery['recentNextTS'], recovery['recentCycleEndTS']
-        deadline = recovery['deadline']
+        lane = recovery['lanes']['recent']
+        cursor, ceiling = lane['nextTS'], lane['cycleEndTS']
+        deadline = lane['deadline']
         requests['active']['metric'].clear()
         worker._Worker__ipcA.sendFAR = lambda **unused: None
         with patch('live.core.market_data.market.time.time', return_value=deadline):
             self.assertFalse(self.dispatch(worker))
-        self.assertEqual(recovery['recentNextTS'], cursor)
-        self.assertEqual(recovery['recentCycleEndTS'], ceiling)
-        self.assertGreater(recovery['deadline'], deadline)
+        self.assertEqual(lane['nextTS'], cursor)
+        self.assertEqual(lane['cycleEndTS'], ceiling)
+        self.assertGreater(lane['deadline'], deadline)
 
     def test_active_buffer_pause_and_shutdown_preserve_dispatch_guards(self):
         for blocked in ('active', 'buffer', 'pause', 'shutdown'):
@@ -578,7 +581,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertIn(91, requests['active']['metric'])
         self.assertEqual(requests['pending']['metric'], {'BTCUSDT'})
         self.assertEqual(requests['recovery'][('BTCUSDT', 'metric')]['ranges'], [[self.T, self.T+59]])
-        self.assertGreaterEqual(requests['recovery'][('BTCUSDT', 'metric')]['deadline'], self.T+720)
+        self.assertGreaterEqual(requests['recovery'][('BTCUSDT', 'metric')]['lanes']['recent']['deadline'], self.T+660)
 
     def test_manual_or_refetch_request_still_blocks_parallel_recovery(self):
         for kind, automatic in (('FILL', False), ('REFETCH', True), ('REFETCH', False)):
@@ -597,11 +600,11 @@ class MetricRecentRecoveryTests(unittest.TestCase):
             [[self.T, self.T+59]], [[self.T, self.T+59]])
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
-        recovery['attempts'] = 6
+        recovery['lanes']['recent']['attempts'] = 6
         requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'REFETCH',
             'fetchedRanges': [], 'fetchTargetRanges': [[self.T, self.T+59]]}
         self.assertFalse(self.dispatch(worker))
-        self.assertEqual(recovery['attempts'], 6)
+        self.assertEqual(recovery['lanes']['recent']['attempts'], 6)
         self.assertLessEqual(recovery['deadline'], self.T+601)
         requests['active']['metric'].clear()
         with patch('live.core.market_data.market.time.time', return_value=self.T+601):
@@ -617,11 +620,259 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         self.assertTrue(self.dispatch(worker))
         worker._Worker__handleDataFetchFailure(1, 'test failure')
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
-        self.assertGreaterEqual(recovery['deadline'], self.T+720)
+        self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], self.T+660)
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T+60, self.T+119]], immediate=True)
         with patch('live.core.market_data.market.time.time', return_value=self.T+601):
             self.assertFalse(self.dispatch(worker))
         self.assertEqual(len(calls), 1)
+
+
+class MetricIndependentRetryTests(unittest.TestCase):
+    T = MetricRecentRecoveryTests.T
+    setUp = MetricRecentRecoveryTests.setUp
+
+    def fixture(self, ranges=None):
+        values = MetricRecentRecoveryTests.fixture(self, ranges, ranges)
+        values[1]._Worker__updateFetchStatus = lambda **unused: None
+        return values
+
+    def dispatch_at(self, worker, now):
+        from unittest.mock import patch
+        with patch('live.core.market_data.market.time.time', return_value=now):
+            return worker._Worker__dispatchMarketRecoveries()
+
+    def complete_empty(self, worker, requestID):
+        worker._Worker__th_saveDataFetchResult({'params': {'requestID': requestID, 'target': 'metric',
+            'fetchedRange': None, 'status': 'complete', 'data': []}})
+
+    def test_each_lane_uses_its_own_retry_sequence_and_cap(self):
+        for mode, begin, delays in (
+                ('recent', self.T, (60, 120, 240, 480, 600, 600, 600)),
+                ('historical', self.T-100*86400, (120, 240, 480, 960, 1800, 1800, 1800))):
+            with self.subTest(mode=mode):
+                market, worker, requests, state, calls, logs = self.fixture([[begin, begin+59]])
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[begin, begin+59]], immediate=True)
+                now = self.T+600
+                for turn, delay in enumerate(delays, 1):
+                    self.assertTrue(self.dispatch_at(worker, now))
+                    recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                    lane = recovery['lanes'][mode]
+                    self.assertEqual(lane['attempts'], min(turn, 6))
+                    self.assertEqual(lane['deadline'], now+delay)
+                    self.assertEqual(calls[-1]['functionParams'].get('recentRecovery', False), mode == 'recent')
+                    self.assertEqual(len(requests['active']['metric']), 1)
+                    self.complete_empty(worker, next(iter(requests['active']['metric'])))
+                    self.assertFalse(self.dispatch_at(worker, now+delay-1))
+                    self.assertEqual(len(calls), turn)
+                    now += delay
+
+    def test_new_opposite_lane_starts_without_inheriting_old_attempts_or_deadline(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        old = self.T-100*86400
+        for original, begin, added in (('historical', old, self.T), ('recent', self.T, old)):
+            with self.subTest(original=original):
+                market, worker, requests, state, calls, logs = self.fixture([[begin, begin+59]])
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[begin, begin+59]], immediate=True)
+                now = self.T+600
+                for unused in range(4):
+                    self.assertTrue(self.dispatch_at(worker, now))
+                    self.complete_empty(worker, next(iter(requests['active']['metric'])))
+                    lane = requests['recovery'][('BTCUSDT', 'metric')]['lanes'][original]
+                    now = lane['deadline']
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                before = deepcopy(recovery['lanes'][original])
+                other = 'recent' if original == 'historical' else 'historical'
+                registered = now-1
+                with patch('live.core.market_data.market.time.time', return_value=registered):
+                    worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[added, added+59]])
+                self.assertEqual(recovery['lanes'][original], before)
+                self.assertEqual(recovery['lanes'][other]['attempts'], 0)
+                self.assertEqual(recovery['lanes'][other]['deadline'], registered+60)
+
+    def test_duplicate_registration_preserves_each_attempt_and_deadline(self):
+        from copy import deepcopy
+        old = self.T-100*86400
+        ranges = [[old, old+59], [self.T, self.T+59]]
+        market, worker, requests, state, calls, logs = self.fixture(ranges)
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', ranges, immediate=True)
+        self.assertTrue(self.dispatch_at(worker, self.T+600))
+        recovery = requests['recovery'][('BTCUSDT', 'metric')]
+        before = deepcopy(recovery['lanes'])
+        for unused in range(5):
+            worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', ranges, immediate=True)
+        self.assertEqual(recovery['lanes'], before)
+        self.assertFalse(self.dispatch_at(worker, self.T+600))
+        self.assertEqual(len(calls), 1)
+
+    def test_pause_and_active_request_poll_without_changing_lane_backoff(self):
+        from copy import deepcopy
+        for blocked in ('pause', 'refetch'):
+            with self.subTest(blocked=blocked):
+                market, worker, requests, state, calls, logs = self.fixture([[self.T, self.T+59]])
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
+                self.assertTrue(self.dispatch_at(worker, self.T+600))
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                before = deepcopy(recovery['lanes']['recent'])
+                if blocked == 'pause':
+                    self.complete_empty(worker, 1)
+                    requests['pauseRequested'] = True
+                now = before['deadline']
+                self.assertFalse(self.dispatch_at(worker, now))
+                self.assertEqual(recovery['lanes']['recent'], before)
+                self.assertLessEqual(recovery['deadline'], now+1)
+                requests['pauseRequested'] = False
+                if blocked == 'refetch':
+                    self.complete_empty(worker, 1)
+                self.assertTrue(self.dispatch_at(worker, now+1))
+                self.assertEqual(recovery['lanes']['recent']['attempts'], 2)
+                self.assertEqual(recovery['lanes']['recent']['deadline'], now+121)
+
+    def test_recent_lane_restarts_after_repair_while_history_keeps_its_backoff(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        old = self.T-100*86400
+        ranges = [[old, old+59], [self.T, self.T+59]]
+        market, worker, requests, state, calls, logs = self.fixture(ranges)
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', ranges, immediate=True)
+        self.assertTrue(self.dispatch_at(worker, self.T+600))
+        self.complete_empty(worker, 1)
+        recovery = requests['recovery'][('BTCUSDT', 'metric')]
+        state['metrics_dummyRanges'] = [[old, old+59]]
+        self.assertTrue(self.dispatch_at(worker, recovery['deadline']))
+        self.complete_empty(worker, next(iter(requests['active']['metric'])))
+        self.assertNotIn('recent', recovery['lanes'])
+        before = deepcopy(recovery['lanes']['historical'])
+        with patch('live.core.market_data.market.time.time', return_value=self.T+610):
+            worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T+60, self.T+119]])
+        self.assertEqual(recovery['lanes']['historical'], before)
+        self.assertEqual(recovery['lanes']['recent']['attempts'], 0)
+        self.assertEqual(recovery['lanes']['recent']['deadline'], self.T+670)
+
+    def test_crossing_twenty_eight_day_boundary_splits_ranges_without_overlap(self):
+        market, worker, requests, state, calls, logs = self.fixture()
+        now = self.T+600
+        cutoff = market.auxiliaries.getNextIntervalTickTimestamp(intervalID=market.constants.KLINTERVAL_METRICS,
+                    timestamp=now-28*86400, mrktReg=None, nTicks=0)
+        crossing = [[cutoff-60, cutoff+59]]
+        state['metrics_availableRanges'] = crossing
+        state['metrics_dummyRanges'] = crossing
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', crossing, immediate=True)
+        recovery = requests['recovery'][('BTCUSDT', 'metric')]
+        self.assertEqual(recovery['ranges'], crossing)
+        for lane in recovery['lanes'].values():
+            self.assertEqual((lane['attempts'], lane['deadline']), (0, now))
+        self.assertTrue(self.dispatch_at(worker, now))
+        self.assertEqual(calls[0]['functionParams']['fetchTargetRanges'], [[cutoff, cutoff+59]])
+        self.assertEqual(recovery['lanes']['recent']['deadline'], now+60)
+        self.assertEqual(recovery['lanes']['historical']['deadline'], now)
+        self.assertFalse(self.dispatch_at(worker, now))
+        self.assertEqual(len(calls), 1, 'An active recent recovery must still block history')
+        self.complete_empty(worker, 1)
+        self.assertTrue(self.dispatch_at(worker, now+1))
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[cutoff-60, cutoff-1]])
+        self.assertNotIn('recentRecovery', calls[-1]['functionParams'])
+        self.assertEqual(recovery['lanes']['recent']['deadline'], now+60)
+        self.assertEqual(recovery['lanes']['historical']['deadline'], now+121)
+
+    def test_restarted_recent_lane_keeps_pause_fill_overlap_and_failure_guards(self):
+        from unittest.mock import patch
+        old = self.T-100*86400
+        ranges = [[old, old+59], [self.T, self.T+59]]
+        for blocked in ('pause', 'fill_overlap', 'refetch', 'send_failure'):
+            with self.subTest(blocked=blocked):
+                market, worker, requests, state, calls, logs = self.fixture(ranges)
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', ranges, immediate=True)
+                self.assertTrue(self.dispatch_at(worker, self.T+600))
+                self.complete_empty(worker, 1)
+                state['metrics_dummyRanges'] = [[old, old+59]]
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                self.assertTrue(self.dispatch_at(worker, recovery['deadline']))
+                self.complete_empty(worker, next(iter(requests['active']['metric'])))
+                added = [[self.T+60, self.T+119]]
+                with patch('live.core.market_data.market.time.time', return_value=self.T+610):
+                    worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+                lane = recovery['lanes']['recent']
+                self.assertEqual((lane['attempts'], lane['deadline']), (0, self.T+670))
+                send = worker._Worker__ipcA.sendFAR
+                if blocked == 'pause':
+                    requests['pauseRequested'] = True
+                elif blocked == 'send_failure':
+                    worker._Worker__ipcA.sendFAR = lambda **unused: None
+                else:
+                    requests['active']['metric'][91] = {'symbol': 'BTCUSDT',
+                        'type': 'FILL' if blocked == 'fill_overlap' else 'REFETCH', 'automatic': True,
+                        'fetchedRanges': [], 'fetchTargetRanges': added}
+                self.assertFalse(self.dispatch_at(worker, self.T+670))
+                self.assertNotIn(None, requests['active']['metric'])
+                self.assertEqual(lane['attempts'], 1 if blocked == 'send_failure' else 0)
+                self.assertEqual(lane['deadline'], self.T+(730 if blocked == 'send_failure' else 670))
+                requests['pauseRequested'] = False
+                requests['active']['metric'].clear()
+                requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'FILL', 'automatic': True,
+                    'fetchedRanges': [], 'fetchTargetRanges': [[old, old+59]]}
+                worker._Worker__ipcA.sendFAR = send
+                if blocked == 'send_failure':
+                    self.assertFalse(self.dispatch_at(worker, self.T+729))
+                    due = self.T+730
+                else:
+                    due = self.T+671
+                self.assertTrue(self.dispatch_at(worker, due))
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
+                self.assertIs(calls[-1]['functionParams'].get('recentRecovery'), True)
+
+    def test_failure_extends_only_the_failed_lane_and_keeps_the_other_request(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        old = self.T-100*86400
+        for mode in ('recent', 'historical'):
+            with self.subTest(failed=mode):
+                market, worker, requests, state, calls, logs = self.fixture([[old, old+59]])
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[old, old+59]], immediate=True)
+                self.assertTrue(self.dispatch_at(worker, self.T+600))
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T, self.T+59]])
+                self.assertTrue(self.dispatch_at(worker, self.T+660))
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                other = 'historical' if mode == 'recent' else 'recent'
+                failed = next(key for key, request in requests['active']['metric'].items()
+                              if request['recoveryMode'] == mode)
+                retained = {key: deepcopy(request) for key, request in requests['active']['metric'].items()
+                            if key != failed}
+                before = deepcopy(recovery['lanes'][other])
+                attempts = recovery['lanes'][mode]['attempts']
+                requests['pending']['metric'].add('BTCUSDT')
+                state['metric_firstOpenTS'] = old
+                state['_stream_metrics']['firstOpenTS'] = self.T
+                with patch('live.core.market_data.market.time.time', return_value=self.T+670):
+                    worker._Worker__handleDataFetchFailure(failed, 'test failure')
+                self.assertEqual(requests['active']['metric'], retained)
+                self.assertEqual(requests['pending']['metric'], {'BTCUSDT'})
+                self.assertEqual(recovery['lanes'][other], before)
+                self.assertEqual(recovery['lanes'][mode]['attempts'], attempts)
+                self.assertEqual(recovery['lanes'][mode]['deadline'], self.T+670+(60 if mode == 'recent' else 120))
+
+    def test_aged_recent_range_enters_history_without_postponing_existing_history(self):
+        from copy import deepcopy
+        market, worker, requests, state, calls, logs = self.fixture()
+        now = self.T+600
+        cutoff = market.auxiliaries.getNextIntervalTickTimestamp(intervalID=market.constants.KLINTERVAL_METRICS,
+                    timestamp=now-28*86400, mrktReg=None, nTicks=0)
+        ranges = [[cutoff-600, cutoff-541], [cutoff, cutoff+59]]
+        state['metrics_availableRanges'] = ranges
+        state['metrics_dummyRanges'] = ranges
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', ranges, immediate=True)
+        self.assertTrue(self.dispatch_at(worker, now))
+        self.complete_empty(worker, 1)
+        recovery = requests['recovery'][('BTCUSDT', 'metric')]
+        history = deepcopy(recovery['lanes']['historical'])
+        self.assertTrue(self.dispatch_at(worker, now+300))
+        self.assertNotIn('recent', recovery['lanes'])
+        lane = recovery['lanes']['historical']
+        self.assertEqual(recovery['ranges'], ranges)
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], ranges)
+        self.assertEqual(lane['attempts'], history['attempts']+1)
+        self.assertEqual(lane['deadline'], now+420)
+        self.assertNotIn('recentRecovery', calls[-1]['functionParams'])
 
 
 class HistoricalMetricParallelTests(unittest.TestCase):
@@ -734,15 +985,17 @@ class FreshMetricSuccessTests(unittest.TestCase):
 
     def prepared(self, complete=True, committed=True, newRanges=None):
         market, worker, requests, state, calls, logs = MetricRecentRecoveryTests.fixture(
-            self, [[self.T-60, self.T-1]], [[self.T-60, self.T-1]])
+            self, [[self.T-180, self.T-1]], [[self.T-180, self.T-121], [self.T-60, self.T-1]])
         worker._Worker__updateFetchStatus = lambda **unused: None
         requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'FILL', 'automatic': True,
             'fetchedRanges': [], 'fetchTargetRanges': [[self.T-100*86400, self.T-61]]}
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
-        recovery['attempts'] = 4
+        recovery['lanes']['recent']['attempts'] = 4
         self.assertTrue(worker._Worker__dispatchMarketRecoveries())
-        original = (recovery['attempts'], recovery['deadline'], recovery.get('nextTS'), recovery.get('recentNextTS'))
+        lane = recovery['lanes']['recent']
+        original = (lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS'))
+        self.assertEqual(original[:2], (5, self.T+1200))
         row = (self.T-60, self.T-1, 1, 2, 3 if complete else None, True,
                market.FORMATTEDDATATYPE_FETCHED if complete else market.FORMATTEDDATATYPE_INCOMPLETE)
         worker._Worker__th_saveDataFetchResult({'params': {'requestID': 1, 'target': 'metric',
@@ -751,7 +1004,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
             state['_fetch_metrics_refetch']['data'].clear()
             state['_fetch_metrics_refetch']['availableRanges'] = None
             if complete:
-                state['metrics_dummyRanges'] = None
+                state['metrics_dummyRanges'] = [[self.T-180, self.T-121]]
             worker._Worker__confirmParallelMetricCommit('BTCUSDT')
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric',
             [[self.T, self.T+59]] if newRanges is None else newRanges)
@@ -766,7 +1019,8 @@ class FreshMetricSuccessTests(unittest.TestCase):
             self.assertTrue(worker._Worker__dispatchMarketRecoveries())
         self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T, self.T+59]])
         self.assertIs(calls[-1]['functionParams']['recentRecovery'], True)
-        self.assertEqual((recovery['attempts'], recovery['deadline'], recovery.get('nextTS'), recovery.get('recentNextTS')), original)
+        lane = recovery['lanes']['recent']
+        self.assertEqual((lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS')), original)
         self.assertIn(91, requests['active']['metric'])
         self.assertNotIn('freshAfterTS', recovery, 'A new response must commit before granting another opportunity')
         self.assertEqual(sum(entry[1] == recovery['serial'] for entry in requests['recoveryQueue']), 1)
@@ -780,7 +1034,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
                     self.assertFalse(worker._Worker__dispatchMarketRecoveries())
                 self.assertEqual(len(calls), 1)
                 self.assertNotIn('freshAfterTS', recovery)
-                self.assertEqual(recovery['deadline'], original[1])
+                self.assertEqual(recovery['lanes']['recent']['deadline'], original[1])
 
     def test_pause_preserves_opportunity_but_send_failure_rejoins_backoff(self):
         from unittest.mock import patch
@@ -794,7 +1048,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
         with patch('live.core.market_data.market.time.time', return_value=self.T+661):
             self.assertFalse(worker._Worker__dispatchMarketRecoveries())
         self.assertNotIn('freshAfterTS', recovery)
-        self.assertGreaterEqual(recovery['deadline'], original[1])
+        self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], original[1])
         self.assertEqual(set(requests['active']['metric']), {91})
 
     def test_old_or_fill_overlapping_ranges_do_not_gain_early_dispatch(self):
@@ -808,7 +1062,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
                 with patch('live.core.market_data.market.time.time', return_value=self.T+660):
                     self.assertFalse(worker._Worker__dispatchMarketRecoveries())
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(recovery['deadline'], original[1])
+                self.assertEqual(recovery['lanes']['recent']['deadline'], original[1])
                 self.assertNotIn('freshDeadline', recovery)
 
     def test_new_request_failure_blocks_further_new_opportunities(self):
@@ -819,7 +1073,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
             worker._Worker__handleDataFetchFailure(2, 'test failure')
             worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T+60, self.T+119]])
         self.assertNotIn('freshAfterTS', recovery)
-        self.assertGreaterEqual(recovery['deadline'], original[1])
+        self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], original[1])
         with patch('live.core.market_data.market.time.time', return_value=self.T+720):
             self.assertFalse(worker._Worker__dispatchMarketRecoveries())
         self.assertEqual(len(calls), 2)

@@ -2,17 +2,20 @@
 
 ATM_RECOVERY_SCHEDULER_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_VISION_SWITCH_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
+ATM_METRIC_LANES_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_RECOVERY_HOL_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed
 Use ATM_RECOVERY_HOL_REGRESSION=before before applying the production correction.
 ATM_SCHEDULER_SAMPLES selects measured samples for either mode (default 10; 10-60).
 Complete source files execute unchanged in memory. Only executor and IPC edges
 are memory-only fixtures; no real executor, network, database or temporary files.
 The saturated-19 correctness case is never counted as a speed comparison.
+Metric lanes use ATM_METRIC_LANES_SAMPLES (default 40; 40-200 paired trials).
 """
 from collections import defaultdict
 from concurrent.futures import Future
 from datetime import datetime, timezone
 import hashlib
+import gc
 import io
 import json
 import os
@@ -771,3 +774,428 @@ class RecoverySchedulerSpeed(unittest.TestCase):
         for report in reports:
             self.assertFalse(report['rollback_required'],
                              report['scope']+': candidate is at least 10% slower by mean or median; rollback required')
+
+
+METRIC_LANES_BASELINE = '1d63096'
+METRIC_LANES_NOW = 1797228000
+METRIC_LANES_RECENT = METRIC_LANES_NOW-600
+METRIC_LANES_OLD = METRIC_LANES_RECENT-40*86400
+
+
+class MetricLanesGCDiagnostics:
+    """Observe the default collector, without collection, filtering or threshold changes."""
+    def __init__(self):
+        self.context = ('setup', 'both', -1)
+        self.phase = 'setup'
+        self.events = []
+        self.pending = {}
+        self.enabled = gc.isenabled()
+        self.thresholds = gc.get_threshold()
+
+    def begin(self, scope, variant, iteration):
+        self.context = (scope, variant, iteration)
+        self.phase = 'fixture_preparation'
+
+    def callback(self, phase, info):
+        stamp = time.perf_counter_ns()
+        generation = info['generation']
+        if phase == 'start':
+            self.pending[generation] = (stamp, self.context, self.phase)
+        elif phase == 'stop':
+            started = self.pending.pop(generation, None)
+            if started is not None:
+                begin, (scope, variant, iteration), stage = started
+                self.events.append(dict(scope=scope, variant=variant, iteration=iteration,
+                    warmup=iteration == 0, phase=stage, generation=generation,
+                    elapsed_ns=stamp-begin, collected=info['collected'],
+                    uncollectable=info['uncollectable']))
+
+    def report(self):
+        grouped = defaultdict(list)
+        for event in self.events:
+            grouped[(event['scope'], event['variant'], event['phase'], event['generation'])].append(event['elapsed_ns'])
+        summary = [dict(scope=scope, variant=variant, phase=phase, generation=generation,
+                        count=len(values), total_ns=sum(values), mean_ns=statistics.mean(values),
+                        median_ns=statistics.median(values), max_ns=max(values))
+                   for (scope, variant, phase, generation), values in sorted(grouped.items())]
+        return dict(enabled_at_start=self.enabled, enabled_at_end=gc.isenabled(),
+            thresholds_at_start=self.thresholds, thresholds_at_end=gc.get_threshold(),
+            collector_settings_changed=False, raw_samples_filtered=False,
+            missing_summary_groups_have_zero_collections=True,
+            timing='Real perf_counter_ns between this callback start/stop; includes collector and callback overhead; measured pauses remain in raw benchmark timings',
+            generation_summary=summary, events=self.events)
+
+
+def metric_lanes_variants():
+    """Execute both complete, unmodified Worker sources; replace only their clock edge."""
+    root = Path(__file__).resolve().parents[2]
+    source_path = root/'src/live/core/market_data/market.py'
+    baseline = subprocess.check_output(['git', '-C', str(root), 'show',
+                                       METRIC_LANES_BASELINE+':src/live/core/market_data/market.py'])
+    candidate = source_path.read_bytes()
+    variants = {}
+    for name, source in (('head', baseline), ('candidate', candidate)):
+        module = types.ModuleType('_metric_lanes_'+name)
+        module.__file__ = str(source_path)
+        exec(compile(source, str(source_path)+'@'+name, 'exec'), module.__dict__)
+        # Preserve every other time API, including the real performance clock.
+        # Assigning a module-local clock does not patch Python's shared time module.
+        clock = types.SimpleNamespace(now=METRIC_LANES_NOW)
+        module.time = types.SimpleNamespace(**vars(time))
+        module.time.time = lambda clock=clock: clock.now
+        variants[name] = (module, clock)
+    return variants, dict(
+        baseline_commit=subprocess.check_output(['git', '-C', str(root), 'rev-parse',
+                                                METRIC_LANES_BASELINE], text=True).strip(),
+        head_sha256=hashlib.sha256(baseline).hexdigest(),
+        candidate_sha256=hashlib.sha256(candidate).hexdigest())
+
+
+class MetricLanesIPC:
+    """Record the IPC edge without starting a transport, process or thread."""
+    def __init__(self):
+        self.fetches = []
+        self.messages = []
+        self.statuses = []
+        self.logs = []
+
+    def sendFAR(self, **params):
+        if params['functionID'] == 'fetchData':
+            if params['targetProcess'] != 'BINANCEAPI':
+                raise AssertionError('Unexpected fetch destination')
+            request_id = len(self.fetches)+1
+            self.fetches.append((request_id, params))
+            return request_id
+        if (params['targetProcess'], params['functionID']) not in (
+                ('GUI', 'onFetchStatusUpdate'), ('BINANCEAPI', 'acknowledgeMarketDataFetch')):
+            raise AssertionError('Unexpected IPC edge: '+repr(params))
+        self.messages.append({key: value for key, value in params.items() if key != 'farrHandler'})
+        return None
+
+    def sendPRDEDIT(self, **params):
+        if (params['targetProcess'], params['prdAddress']) != ('GUI', 'FETCHSTATUS'):
+            raise AssertionError('Unexpected property update')
+        self.statuses.append(params)
+
+    def release_handlers(self):
+        # The test recorder owns these references after delivery. Keeping bound
+        # handlers creates Worker -> IPC -> fetch record -> Worker cycles across
+        # trials. Release only recorder-owned references, outside measured work.
+        for _, params in self.fetches:
+            params.pop('farrHandler', None)
+
+
+def metric_lanes_fixture(module, symbols=50):
+    """Same in-memory Worker state shape as MetricRecentRecoveryTests.fixture."""
+    worker = module.Worker.__new__(module.Worker)
+    targets = ('kline', 'depth', 'aggTrade', 'metric')
+    requests = dict(active={target: {} for target in targets},
+                    pending={target: set() for target in targets},
+                    validBufferLength=0, pauseRequested=False)
+    worker._Worker__fetchRequests = requests
+    worker._Worker__initializeFetchDispatchState()
+    worker._Worker__fetchStatus = dict(lastFetched=None,
+        **{'fetchSpeed_'+target: None for target in targets})
+    worker._Worker__marketData = {}
+    for index in range(symbols):
+        state = dict(collecting=(True, True), metric_firstOpenTS=None,
+                     metrics_availableRanges=None,
+                     metrics_dummyRanges=[[METRIC_LANES_OLD, METRIC_LANES_OLD+59],
+                                          [METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]],
+                     _stream_metrics=dict(metrics=[], ranges=[], firstOpenTS=None, lastOpenTS=None))
+        for kind in ('fill', 'refetch', 'import'):
+            state['_fetch_metrics_'+kind] = dict(data=[], availableRanges=None, dummyRanges=None)
+        worker._Worker__marketData[f'METRIC{index:02d}'] = state
+    worker._Worker__ipcA = MetricLanesIPC()
+    logs = worker._Worker__ipcA.logs
+    worker._Worker__logger = lambda **params: logs.append(params)
+    return worker, requests, worker._Worker__ipcA
+
+
+def metric_lanes_register(worker, immediate):
+    for symbol, state in worker._Worker__marketData.items():
+        worker._Worker__scheduleMarketRecovery(symbol, 'metric', state['metrics_dummyRanges'], immediate=immediate)
+
+
+def metric_lanes_dispatch_all(worker, ipc, count=50):
+    ticks = 0
+    while len(ipc.fetches) < count and ticks < count:
+        worker._Worker__dispatchMarketRecoveries()
+        ticks += 1
+    return ticks
+
+
+def metric_lanes_sample(test, module, clock, scope, diagnostics):
+    diagnostics.phase = 'fixture_preparation'
+    clock.now = METRIC_LANES_NOW
+    worker, requests, ipc = metric_lanes_fixture(module)
+    # Identical complete response payloads are prepared outside measured work.
+    responses = [dict(target='metric', fetchedRange=[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59],
+                      status='complete', dispatchID=index+1,
+                      data=[(METRIC_LANES_RECENT, METRIC_LANES_RECENT+59,
+                             10., 1000., 1.2, True, module.FORMATTEDDATATYPE_FETCHED)])
+                 for index in range(50)]
+    if scope != 'registration_to_response_completion':
+        metric_lanes_register(worker, immediate=scope != 'not_due_2000_ticks')
+    diagnostics.phase = 'measured'
+    started = time.perf_counter_ns()
+    if scope == 'not_due_2000_ticks':
+        for _ in range(2000):
+            worker._Worker__dispatchMarketRecoveries()
+        ticks = 2000
+    else:
+        if scope == 'registration_to_response_completion':
+            metric_lanes_register(worker, immediate=True)
+        ticks = metric_lanes_dispatch_all(worker, ipc)
+        if scope == 'registration_to_response_completion':
+            for (request_id, params), response in zip(ipc.fetches, responses):
+                params['farrHandler']('BINANCEAPI', request_id, response)
+            while not worker._Worker__taskQueue_fetch.empty():
+                worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+    elapsed = time.perf_counter_ns()-started
+    diagnostics.phase = 'validation_and_release'
+    ipc.release_handlers()
+    symbols = sorted(worker._Worker__marketData)
+    if scope == 'not_due_2000_ticks':
+        test.assertFalse(ipc.fetches)
+        test.assertFalse(ipc.messages)
+        test.assertEqual(len(requests['recovery']), 50)
+        test.assertFalse(requests['active']['metric'])
+    else:
+        test.assertEqual(sorted(params['functionParams']['symbol'] for _, params in ipc.fetches), symbols)
+        for _, params in ipc.fetches:
+            test.assertEqual(params['functionParams'], dict(symbol=params['functionParams']['symbol'],
+                target='metric', fetchTargetRanges=[[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]], recentRecovery=True))
+        if scope == 'registration_to_response_completion':
+            test.assertFalse(requests['active']['metric'])
+            test.assertEqual((requests['queuedRows'], requests['bufferedRows'], requests['validBufferLength']), (0, 50, 50))
+            test.assertEqual(sum(message['functionID'] == 'acknowledgeMarketDataFetch' for message in ipc.messages), 50)
+        else:
+            test.assertEqual(len(requests['active']['metric']), 50)
+    signature = dict(inputs=[(symbol, state['metrics_dummyRanges']) for symbol, state in sorted(worker._Worker__marketData.items())],
+        requests=[(request_id, params['functionParams']) for request_id, params in ipc.fetches],
+        messages=ipc.messages, statuses=ipc.statuses,
+        buffered=[(symbol, state['_fetch_metrics_refetch']['data'])
+                  for symbol, state in sorted(worker._Worker__marketData.items())],
+        active_count=len(requests['active']['metric']), queued_rows=requests['queuedRows'],
+        valid_rows=requests['validBufferLength'])
+    return elapsed, ticks, signature
+
+
+def metric_lanes_wait_trace(test, module, clock):
+    """Follow actual heap wakeups and actual empty-response handling; never edit deadlines."""
+    clock.now = METRIC_LANES_NOW
+    worker, requests, ipc = metric_lanes_fixture(module, symbols=1)
+    metric_lanes_register(worker, immediate=True)
+    times = dict(recent=[], historical=[])
+    trace = []
+    offset = 0
+    for tick in range(256):
+        heap = requests['recoveryQueue']
+        test.assertTrue(heap, 'Persistent unresolved input lost its recovery wakeup')
+        clock.now = max(clock.now, heap[0][0])
+        worker._Worker__dispatchMarketRecoveries()
+        for request_id, params in ipc.fetches[offset:]:
+            selected = params['functionParams']['fetchTargetRanges']
+            mode = 'recent' if params['functionParams'].get('recentRecovery') else 'historical'
+            test.assertEqual(selected, [[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]] if mode == 'recent'
+                             else [[METRIC_LANES_OLD, METRIC_LANES_OLD+59]])
+            times[mode].append(clock.now)
+            trace.append(dict(at_seconds=clock.now-METRIC_LANES_NOW, mode=mode, ranges=selected))
+            params['farrHandler']('BINANCEAPI', request_id,
+                                 dict(target='metric', fetchedRange=None, status='complete', data=[]))
+        offset = len(ipc.fetches)
+        while not worker._Worker__taskQueue_fetch.empty():
+            worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+        test.assertFalse(requests['active']['metric'])
+        if all(len(values) >= 7 for values in times.values()):
+            break
+    test.assertTrue(all(len(values) >= 7 for values in times.values()), 'Retry trace did not cover both caps')
+    test.assertEqual(worker._Worker__marketData['METRIC00']['metrics_dummyRanges'],
+                     [[METRIC_LANES_OLD, METRIC_LANES_OLD+59],
+                      [METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]])
+    test.assertFalse(worker._Worker__marketData['METRIC00']['_fetch_metrics_refetch']['data'])
+    intervals = {mode: [right-left for left, right in zip(values, values[1:])]
+                 for mode, values in times.items()}
+    ipc.release_handlers()
+    return dict(trace=trace, intervals_seconds=intervals,
+                mean_intervals_seconds={mode: statistics.mean(values) for mode, values in intervals.items()},
+                median_intervals_seconds={mode: statistics.median(values) for mode, values in intervals.items()},
+                interval_sample_count={mode: len(values) for mode, values in intervals.items()},
+                empty_responses=len(trace), unresolved_ranges_unchanged=True,
+                boundary='Virtual response/clock only; real registration, heap deadlines, IPC callback, queue and completion handler')
+
+
+def metric_lanes_steady_sample(test, module, clock, worker, requests, ipc, diagnostics):
+    """Reuse each actual recovery, with empty complete responses preserving its gap."""
+    diagnostics.phase = 'fixture_preparation'
+    # Recorder storage is test-owned. No production active/buffer/cache/deadline
+    # is cleared or rewritten; the real completion handler empties active work.
+    ipc.fetches.clear()
+    ipc.messages.clear()
+    ipc.statuses.clear()
+    ipc.logs.clear()
+    if requests.get('recoveryQueue'):
+        clock.now = max(clock.now, requests['recoveryQueue'][0][0])
+    response = dict(target='metric', fetchedRange=None, status='complete', data=[])
+    diagnostics.phase = 'measured'
+    started = time.perf_counter_ns()
+    metric_lanes_register(worker, immediate=True)
+    ticks = metric_lanes_dispatch_all(worker, ipc)
+    for request_id, params in ipc.fetches:
+        params['farrHandler']('BINANCEAPI', request_id, response)
+    while not worker._Worker__taskQueue_fetch.empty():
+        worker._Worker__th_saveDataFetchResult(worker._Worker__taskQueue_fetch.get_nowait())
+    elapsed = time.perf_counter_ns()-started
+    diagnostics.phase = 'validation_and_release'
+    ipc.release_handlers()
+    test.assertEqual(len(ipc.fetches), 50)
+    test.assertFalse(requests['active']['metric'])
+    test.assertEqual((requests['queuedRows'], requests['bufferedRows'], requests['validBufferLength']), (0, 0, 0))
+    test.assertEqual(len(requests['recovery']), 50)
+    signature = []
+    for request_id, params in ipc.fetches:
+        selected = params['functionParams']
+        symbol = selected['symbol']
+        test.assertEqual(selected, dict(symbol=symbol, target='metric', recentRecovery=True,
+            fetchTargetRanges=[[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]]))
+        state = worker._Worker__marketData[symbol]
+        test.assertEqual(state['metrics_dummyRanges'], [[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]])
+        test.assertEqual(requests['recovery'][(symbol, 'metric')]['ranges'], state['metrics_dummyRanges'])
+        test.assertFalse(state['_fetch_metrics_refetch']['data'])
+        signature.append((request_id, selected, state['metrics_dummyRanges']))
+    return elapsed, ticks, signature
+
+
+class MetricLanesSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_METRIC_LANES_SPEED') == '1',
+                         'Explicit offline Metric retry-lane A/B benchmark required')
+    def test_metric_lanes_speed_and_actual_retry_wait(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        count = int(os.environ.get('ATM_METRIC_LANES_SAMPLES', '40'))
+        self.assertTrue(40 <= count <= 200, 'ATM_METRIC_LANES_SAMPLES must be 40-200')
+        diagnostics = MetricLanesGCDiagnostics()
+        callback = diagnostics.callback
+        gc.callbacks.append(callback)
+        try:
+            self._run_metric_lanes_benchmark(count, diagnostics)
+        finally:
+            gc.callbacks.remove(callback)
+            print('ATM_METRIC_LANES_GC_JSON '+json.dumps(diagnostics.report(), sort_keys=True), flush=True)
+
+    def _run_metric_lanes_benchmark(self, count, diagnostics):
+        variants, sources = metric_lanes_variants()
+        print('ATM_METRIC_LANES_SOURCES_JSON '+json.dumps(dict(**sources,
+            symbols=50, paired_samples=count, alternating_order=True, gc_enabled=gc.isenabled(),
+            gc_diagnostics='Default gc.callbacks observed by scope, variant, iteration, phase and generation; removed in finally',
+            fixture_cleanup='Recorded bound handlers released after each timed trial; GC behavior and raw samples unchanged',
+            scope='Complete unchanged market.py; module-local wall clock and recording IPC edges; no DB/network/threads/program connection',
+            limitations='Full path ends after real response completion and in-memory buffer acceptance; DB commit and network/exchange latency excluded; fixture, payload setup and validation excluded'),
+            sort_keys=True), flush=True)
+        reports = []
+        for scope in ('due_50_symbols_schedule_and_send', 'registration_to_response_completion', 'not_due_2000_ticks'):
+            samples, ticks = defaultdict(list), defaultdict(list)
+            expected = None
+            for iteration in range(count+1):
+                order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
+                for name in order:
+                    diagnostics.begin(scope, name, iteration)
+                    module, clock = variants[name]
+                    elapsed, calls, signature = metric_lanes_sample(self, module, clock, scope, diagnostics)
+                    diagnostics.phase = 'comparison_and_summary'
+                    if expected is None:
+                        expected = signature
+                    self.assertEqual(signature, expected, name+' input/output differs for '+scope)
+                    if iteration:
+                        samples[name].append(elapsed)
+                        ticks[name].append(calls)
+            summary = {name: dict(sample_count=len(values), mean_ns=statistics.mean(values),
+                median_ns=statistics.median(values), raw_ns=values, scheduler_ticks=ticks[name])
+                       for name, values in samples.items()}
+            mean_ratio = summary['candidate']['mean_ns']/summary['head']['mean_ns']
+            median_ratio = summary['candidate']['median_ns']/summary['head']['median_ns']
+            reports.append(dict(scope=scope, warmups_per_variant=1, paired_samples=count, samples=summary,
+                candidate_mean_change_pct=(mean_ratio-1)*100, candidate_median_change_pct=(median_ratio-1)*100,
+                identical_inputs_and_outputs=True, threshold_pct=10,
+                rollback_required=mean_ratio >= 1.1 or median_ratio >= 1.1))
+        reports.append(self._metric_lanes_steady_benchmark(count, variants, diagnostics))
+        diagnostics.context = ('reporting', 'both', -1)
+        diagnostics.phase = 'comparison_and_summary'
+        print('ATM_METRIC_LANES_SPEED_JSON '+json.dumps(reports, sort_keys=True), flush=True)
+        waits = {}
+        for name, (module, clock) in variants.items():
+            diagnostics.begin('retry_wait_trace', name, -1)
+            diagnostics.phase = 'unmeasured_wait_trace'
+            waits[name] = metric_lanes_wait_trace(self, module, clock)
+        wait_comparison = {}
+        for mode in ('recent', 'historical'):
+            first_six = {name: values['intervals_seconds'][mode][:6] for name, values in waits.items()}
+            summary = {name: dict(sample_count=len(values), mean_seconds=statistics.mean(values),
+                                  median_seconds=statistics.median(values), raw_seconds=values)
+                       for name, values in first_six.items()}
+            wait_comparison[mode] = dict(first_six_successive_retry_intervals=summary,
+                candidate_mean_change_pct=(summary['candidate']['mean_seconds']/summary['head']['mean_seconds']-1)*100,
+                candidate_median_change_pct=(summary['candidate']['median_seconds']/summary['head']['median_seconds']-1)*100)
+        print('ATM_METRIC_LANES_WAIT_JSON '+json.dumps(dict(variants=waits, comparison=wait_comparison),
+                                                      sort_keys=True), flush=True)
+        self.assertEqual(waits['candidate']['intervals_seconds']['recent'][:6], [60, 120, 240, 480, 600, 600])
+        self.assertEqual(waits['candidate']['intervals_seconds']['historical'][:6], [120, 240, 480, 960, 1800, 1800])
+        for report in reports:
+            self.assertFalse(report['rollback_required'], report['scope']+
+                ': candidate is at least 10% slower by mean or median; rollback required')
+
+    def _metric_lanes_steady_benchmark(self, count, variants, diagnostics):
+        scope = 'steady_recent_50_symbols_registration_to_empty_completion'
+        fixtures = {}
+        for name, (module, clock) in variants.items():
+            diagnostics.begin(scope, name, -1)
+            clock.now = METRIC_LANES_NOW
+            worker, requests, ipc = metric_lanes_fixture(module)
+            for state in worker._Worker__marketData.values():
+                state['metrics_dummyRanges'] = [[METRIC_LANES_RECENT, METRIC_LANES_RECENT+59]]
+            fixtures[name] = (worker, requests, ipc)
+        samples, ticks, wall_times = defaultdict(list), defaultdict(list), defaultdict(list)
+        references = {}
+        recent_lane_references = {}
+        expected = None
+        for iteration in range(count+1):
+            order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
+            for name in order:
+                diagnostics.begin(scope, name, iteration)
+                module, clock = variants[name]
+                worker, requests, ipc = fixtures[name]
+                elapsed, calls, signature = metric_lanes_steady_sample(
+                    self, module, clock, worker, requests, ipc, diagnostics)
+                diagnostics.phase = 'comparison_and_summary'
+                if expected is None:
+                    expected = signature
+                self.assertEqual(signature, expected, name+' steady input/output differs')
+                if name not in references:
+                    references[name] = dict(requests['recovery'])
+                for key, recovery in requests['recovery'].items():
+                    self.assertIs(recovery, references[name][key], 'Steady recovery object was replaced')
+                    self.assertEqual(recovery['attempts'], min(iteration+1, 6), 'Retry state did not persist')
+                    if name == 'candidate':
+                        self.assertEqual(set(recovery['lanes']), {'recent'})
+                        self.assertEqual(recovery['lanes']['recent']['attempts'], min(iteration+1, 6))
+                        self.assertIs(recovery['lanes']['recent'],
+                            recent_lane_references.setdefault(key, recovery['lanes']['recent']),
+                            'Steady recent lane object was replaced')
+                        self.assertIn('laneCutoff', recovery)
+                if iteration:
+                    samples[name].append(elapsed)
+                    ticks[name].append(calls)
+                    wall_times[name].append(clock.now-METRIC_LANES_NOW)
+        summary = {name: dict(sample_count=len(values), mean_ns=statistics.mean(values),
+            median_ns=statistics.median(values), raw_ns=values, scheduler_ticks=ticks[name],
+            real_heap_wakeup_seconds=wall_times[name]) for name, values in samples.items()}
+        mean_ratio = summary['candidate']['mean_ns']/summary['head']['mean_ns']
+        median_ratio = summary['candidate']['median_ns']/summary['head']['median_ns']
+        return dict(scope=scope, warmups_per_variant=1, paired_samples=count, samples=summary,
+            persistent_workers_per_variant=1, persistent_recoveries_per_variant=50,
+            identical_inputs_and_outputs=True, persistent_retry_state_verified=True,
+            unchanged_dummy_ranges_verified=True, empty_complete_responses_per_trial=50,
+            timing='Register same unresolved ranges, real due scheduler/send, real FARR callback/queue/completion; fixture cleanup/clock advance/validation excluded',
+            cache='Recovery/lane/cache state retained; actual heap time may change cutoff and production code alone decides invalidation',
+            candidate_mean_change_pct=(mean_ratio-1)*100, candidate_median_change_pct=(median_ratio-1)*100,
+            threshold_pct=10, rollback_required=mean_ratio >= 1.1 or median_ratio >= 1.1)
