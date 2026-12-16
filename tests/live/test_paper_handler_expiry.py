@@ -14,6 +14,9 @@ from pathlib import Path
 import re
 import time
 import unittest
+from io import BytesIO
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -161,16 +164,35 @@ def read_events(day, start, end):
     info = {'files_available': len(paths), 'files_scanned': [], 'bytes_read': 0,
             'lookback_seconds': LOOKBACK, 'limits': [], 'malformed_lines': 0,
             'window_start': start, 'window_end': end, 'observed_min': None, 'observed_max': None}
-    if len(paths) > MAX_FILES:
-        info['limits'].append('file_limit')
     decoder = Decoder()
     began = time.monotonic()
-    for path in paths[:MAX_FILES]:
+    selected = []
+    lower, upper = start - LOOKBACK, end + 2
+    boundary_covered = False
+    for path in paths:
+        # Edge inspection counts toward the same read/time budget as content.
+        if (info['bytes_read'] + 2 * MAX_LINE > MAX_BYTES
+                or time.monotonic() - began > MAX_SECONDS):
+            info['limits'].append('byte_time_or_event_limit')
+            break
         size = path.stat().st_size  # Snapshot: never follow a growing file.
         (first, last), edge_bytes = file_edges(path, size)
         info['bytes_read'] += edge_bytes
-        if first is not None and last is not None and first <= last and (last < start - LOOKBACK or first > end + 2):
+        if time.monotonic() - began > MAX_SECONDS:
+            info['limits'].append('byte_time_or_event_limit')
+            break
+        known = first is not None and last is not None and first <= last
+        if known and (last < lower or first > upper):
             continue
+        if known and first <= lower <= last:
+            boundary_covered = True
+        # Unknown bounds cannot safely be excluded from the evidence window.
+        selected.append((path, size))
+    if len(selected) > MAX_FILES:
+        info['limits'].append('file_limit')
+    if not boundary_covered:
+        info['limits'].append('lookback_boundary_uncovered')
+    for path, size in selected[:MAX_FILES]:
         info['files_scanned'].append(path.name)
         with path.open('rb') as stream:
             remaining = size
@@ -179,7 +201,7 @@ def read_events(day, start, end):
                         or len(decoder.events) >= MAX_EVENTS):
                     info['limits'].append('byte_time_or_event_limit')
                     break
-                line = stream.readline(min(MAX_LINE, remaining))
+                line = stream.readline(min(MAX_LINE, remaining, MAX_BYTES - info['bytes_read']))
                 if not line:
                     break
                 remaining -= len(line)
@@ -371,6 +393,61 @@ class TestPaperHandlerExpirySynthetic(unittest.TestCase):
         self.assertEqual(decoder.events[0]['fields'], {'type': 'ENTRY'})
         self.assertEqual(decoder.counts['continuation_timeout_or_limit'], 1)
         self.assertEqual(decoder.events[1]['fields'], {'type': 'CLEAR'})
+
+
+class TestPaperHandlerExpiryRotationWindow(unittest.TestCase):
+    def read_memory(self, ranges, start, end, **limits):
+        day = '2026-12-16'
+        files = []
+        for index, (first, last) in enumerate(ranges):
+            name = day + ('.' + str(index + 1) if index < len(ranges) - 1 else '') + '.log'
+            records = []
+            for ts in (first, last):
+                records.append(json.dumps({
+                    'timestamp': datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                    'process': 'TRADEMANAGER', 'module': ACCOUNT_MODULE, 'pid': 1,
+                    'message': '[TRADEMANAGER-x] [ATM_PAPER_01-BTCUSDT] A Trade Handler Generated.',
+                }).encode() + b'\n')
+            content = b''.join(records)
+            files.append(SimpleNamespace(name=name, stat=lambda n=len(content): SimpleNamespace(st_size=n),
+                                         open=lambda mode, data=content: BytesIO(data)))
+        directory = SimpleNamespace(glob=lambda pattern: files)
+        root = unittest.mock.MagicMock()
+        root.__truediv__.return_value.__truediv__.return_value.__truediv__.return_value = directory
+        with patch.dict(globals(), ROOT=root, **limits):
+            return read_events(day, start, end)
+
+    def test_recent_window_after_seventeen_rotations(self):
+        ranges = [(i * 100, (i + 1) * 100) for i in range(18)]
+        events, info = self.read_memory(ranges, 1750, 1790)
+        self.assertFalse(info['limits'])
+        self.assertIn('2026-12-16.log', info['files_scanned'])
+        self.assertEqual(len(info['files_scanned']), 4)
+        self.assertTrue(any(event['time'] == 1700 for event in events))
+
+    def test_old_window_keeps_previous_boundary_and_lookback(self):
+        ranges = [(i * 100, (i + 1) * 100) for i in range(18)]
+        events, info = self.read_memory(ranges, 550, 590)
+        self.assertFalse(info['limits'])
+        self.assertEqual(info['files_scanned'], ['2026-12-16.3.log', '2026-12-16.4.log',
+                                                  '2026-12-16.5.log', '2026-12-16.6.log'])
+        self.assertTrue(any(event['time'] == 300 for event in events))
+
+    def test_actual_overlap_limit_and_missing_boundary_are_reported(self):
+        _, info = self.read_memory([(0, 1000)] * 18, 500, 600)
+        self.assertIn('file_limit', info['limits'])
+        self.assertEqual(len(info['files_scanned']), MAX_FILES)
+        _, info = self.read_memory([(400, 1000)], 500, 600)
+        self.assertIn('lookback_boundary_uncovered', info['limits'])
+
+    def test_byte_and_time_budgets_remain_enforced(self):
+        _, info = self.read_memory([(0, 1000)], 500, 600, MAX_BYTES=1)
+        self.assertIn('byte_time_or_event_limit', info['limits'])
+        self.assertLessEqual(info['bytes_read'], 1)
+        with patch.object(time, 'monotonic', side_effect=[0, 51, 51]):
+            _, info = self.read_memory([(0, 1000)], 500, 600)
+        self.assertIn('byte_time_or_event_limit', info['limits'])
+        self.assertEqual(info['files_scanned'], [])
 
 
 class TestPaperHandlerExpiryLogs(unittest.TestCase):
