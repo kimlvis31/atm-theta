@@ -81,7 +81,7 @@ class StrategyExecutionTests(unittest.TestCase):
     def restingOrder(self, **updates):
         request = {'status': 'RESTING', 'tradeHandlerID': 1, 'strategyID': 'custom',
                    'tradeConfigurationCode': 'CONFIG', 'logicSource': 'ENTRY', 'result': None,
-                   'orderCode': 'ORDER', 'clientOrderID': 'CLIENT',
+                   'orderCode': 'ORDER', 'clientOrderID': 'CLIENT', 'dispatchID': 'DISPATCH', 'results': [],
                    'orderParams': {'symbol': 'BTCUSDT', 'side': 'BUY'}}
         request.update(updates)
         return request
