@@ -159,6 +159,8 @@ def _requireMapping(value):
 
 
 def _scalar(value):
+    if value is None or type(value) in (str, bytes, bool, int, float, complex):
+        return value
     frozen = freezeValue(value)
     if frozen is not None and type(frozen) not in (str, bytes, bool, int, float, complex):
         raise TypeError('Strategy account fields require scalar values')
@@ -176,12 +178,12 @@ def _select(record, fields):
 
 
 def _position(record, definition):
-    result = _select(definition, _POSITION_FIELDS)
+    result = _select(definition, _POSITION_FIELDS) if _requireMapping(definition) else {}
     result.update(_select(record, _POSITION_FIELDS))
     precisions = record.get('precisions', definition.get('precisions'))
     if precisions is not None:
-        result['precisions'] = _select(precisions, frozenset(('price', 'quantity', 'quote')))
-    return freezeValue(result)
+        result['precisions'] = _mapping(_select(precisions, frozenset(('price', 'quantity', 'quote'))).items())
+    return _mapping(result.items())
 
 
 def createTradingContext(symbol, timestamp, analysis, assets, positions, orders = None,

@@ -1,9 +1,14 @@
 """Offline regressions for the strategy's detached current-time snapshot."""
 import ast
+import builtins
 import importlib.util
+import copy
+import os
+import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
-from types import MappingProxyType, SimpleNamespace
+from types import MappingProxyType, SimpleNamespace, ModuleType
 import unittest
 
 import numpy
@@ -25,6 +30,250 @@ def loadNode(relativePath, name, **dependencies):
 
 
 class TradingContextTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_CONTEXT_COMPARE') == '1', 'opt-in paired context comparison')
+    def testOfflinePairedContextComparison(self):
+        """Fixed 7ca79de/current AB/BA; unchanged source, isolated local imports.
+
+        Only trading_context differs. Strategy evaluation dependencies are shared;
+        account/decision definitions are compiled unchanged from current source.
+        No global imports, functions, files or production modules are replaced.
+        """
+        from live.core.trading.accounts import account as accountModule
+        from common.trade_strat import strategy as strategyModule
+        from common.trade_core.trade_control_tracker import getInitializedTradeControlTracker
+
+        path = 'src/common/trade_strat/trading_context.py'
+        baseline = subprocess.run(['git', 'show', '7ca79de:' + path], cwd = _PROJECT,
+                                  check = True, capture_output = True, encoding = 'utf-8').stdout
+        sources = {'7ca79de': baseline, 'current': (_PROJECT / path).read_text(encoding = 'utf-8')}
+        accountTree = ast.parse((_PROJECT / 'src/live/core/trading/accounts/account.py').read_text(encoding = 'utf-8'))
+        accountNode = next(node for node in accountTree.body if isinstance(node, ast.ClassDef) and node.name == 'Account')
+        strategyTree = ast.parse((_PROJECT / 'src/common/trade_strat/strategy.py').read_text(encoding = 'utf-8'))
+        decisionNode = next(node for node in strategyTree.body
+                            if isinstance(node, ast.FunctionDef) and node.name == 'evaluateTradingDecision')
+        runtimes = {}
+        for label, source in sources.items():
+            contextModule = ModuleType('context_compare_' + label)
+            exec(compile(source, '<' + label + ' trading_context>', 'exec'), contextModule.__dict__)
+
+            def isolatedImport(name, globals = None, locals = None, fromlist = (), level = 0,
+                               contextModule = contextModule):
+                if name == 'common.trade_strat.trading_context' and level == 0:
+                    return contextModule
+                return builtins.__import__(name, globals, locals, fromlist, level)
+
+            strategyNamespace = dict(vars(strategyModule))
+            strategyNamespace['__builtins__'] = dict(vars(builtins), __import__ = isolatedImport)
+            exec(compile(ast.Module(body = [decisionNode], type_ignores = []),
+                         '<unchanged evaluateTradingDecision>', 'exec'), strategyNamespace)
+            accountNamespace = dict(vars(accountModule))
+            accountNamespace['strategy'] = SimpleNamespace(
+                evaluateTradingDecision = strategyNamespace['evaluateTradingDecision'])
+            exec(compile(ast.Module(body = [accountNode], type_ignores = []),
+                         '<unchanged Account>', 'exec'), accountNamespace)
+            runtimes[label] = (contextModule, accountNamespace['Account'])
+
+        class Output:
+            def __init__(self):
+                self.errors, self.events = [], []
+            def log(self, **event):
+                if event['logType'] == 'Error': self.errors.append(event['message'])
+            def sendPRDEDIT(self, **event): self.events.append(event)
+            sendFAR = queueWrite = sendPRDEDIT
+
+        def plain(value):
+            if isinstance(value, Mapping): return {key: plain(item) for key, item in value.items()}
+            if isinstance(value, tuple): return tuple(plain(item) for item in value)
+            return value
+
+        configuration = {'orderType': 'MARKET', 'orderOffset': 0.01, 'leverage': 2,
+                         'direction': 'BOTH', 'postStopLossReentry': False,
+                         'strategyType': 'example_momentum',
+                         'strategyParams': {'threshold': 0.01, 'quantity': 0.125}}
+        for count in (50, 958):
+            assets, seed = self.liveAccount()
+            template = copy.deepcopy(seed['BTCUSDT'])
+            template.update(quantity = 0, entryPrice = None, currentPrice = 100,
+                            tradeConfigurationCode = 'TEST', reduceOnly = False,
+                            tradeControlTracker = getInitializedTradeControlTracker())
+            symbols = ['BTCUSDT'] + ['SYNTH{}USDT'.format(index) for index in range(1, count)]
+            positions = {symbol: copy.deepcopy(template) for symbol in symbols}
+            for symbol in symbols[50:]: positions[symbol]['tradeStatus'] = False
+            timestamp = accountModule.auxiliaries.getNextIntervalTickTimestamp(
+                intervalID = accountModule.KLINTERVAL, timestamp = time.time(), nTicks = 0)
+            analysis = {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 100, 'nested': [{'values': [2, 3]}]}
+            original = copy.deepcopy((assets, positions, analysis, configuration))
+
+            # Validate values, source detachment, nested sealing and rejection
+            # before timings, so benchmark results cannot conceal regressions.
+            contexts = []
+            for contextModule, _ in runtimes.values():
+                detached = copy.deepcopy((assets, positions, analysis))
+                context = contextModule.createTradingContext('BTCUSDT', timestamp, detached[2], detached[0], detached[1])
+                contexts.append(plain(context))
+                detached[1]['BTCUSDT']['precisions']['price'] = 999
+                detached[2]['nested'][0]['values'][0] = 999
+                self.assertEqual(context.position.precisions.price, template['precisions']['price'])
+                self.assertEqual(context.analysis.nested[0]['values'], (2, 3))
+                with self.assertRaises((TypeError, AttributeError)):
+                    context.analysis.nested[0]['values'][0] = 999
+                with self.assertRaises((TypeError, AttributeError)):
+                    context.position.precisions.price = 999
+                with self.assertRaises((TypeError, AttributeError)):
+                    context.account.assets.USDT.walletBalance = 999
+                for invalid in (object(), {'invalid': [1]}):
+                    bad = copy.deepcopy(positions)
+                    bad['BTCUSDT']['quantity'] = invalid
+                    with self.assertRaises(TypeError):
+                        contextModule.createTradingContext('BTCUSDT', timestamp, analysis, assets, bad)
+                with self.assertRaises(TypeError): contextModule.freezeValue(object())
+            self.assertEqual(contexts[0], contexts[1])
+
+            for mode, batch, pairs in (('snapshot', 1, 16), ('account', 1, 16), ('account', 10, 8)):
+                samples = {label: [] for label in runtimes}
+                for pair in range(pairs):
+                    outcomes = {}
+                    order = tuple(runtimes) if pair % 2 == 0 else tuple(reversed(runtimes))
+                    for label in order:
+                        contextModule, accountType = runtimes[label]
+                        output = Output()
+                        worker = accountType.__new__(accountType)
+                        worker._Account__assets = assets
+                        worker._Account__positions = copy.deepcopy(positions)
+                        worker._Account__tradeConfigurations_loaded = {'TEST': configuration}
+                        worker._Account__tradeStatus = True
+                        worker._Account__localID = 'synthetic-context-compare'
+                        worker._Account__logger = output.log
+                        worker._Account__ipcA = worker._Account__accountStorage = output
+                        start = time.perf_counter()
+                        if mode == 'snapshot':
+                            result = contextModule.createTradingContext('BTCUSDT', timestamp, analysis, assets, positions)
+                        else:
+                            for index in range(batch):
+                                worker._Account__handleAnalysisResult(symbols[index], analysis)
+                        samples[label].append((time.perf_counter() - start) * 1000)
+                        if mode == 'snapshot':
+                            outcomes[label] = plain(result)
+                        else:
+                            self.assertFalse(output.errors)
+                            self.assertEqual(len(output.events), batch * 3)
+                            for index in range(batch):
+                                state = worker._Account__positions[symbols[index]]['tradeControlTracker']['strategyState']['example_momentum']
+                                self.assertEqual(state['lastReason'], 'baseline')
+                                self.assertIsNone(state['lastSignal'])
+                                self.assertFalse(worker._Account__positions[symbols[index]]['_tradeHandlers'])
+                            self.assertEqual(
+                                {symbol: {key: value for key, value in record.items() if key != 'tradeControlTracker'}
+                                 for symbol, record in worker._Account__positions.items()},
+                                {symbol: {key: value for key, value in record.items() if key != 'tradeControlTracker'}
+                                 for symbol, record in positions.items()})
+                            outcomes[label] = (worker._Account__positions, output.events)
+                        self.assertEqual((assets, positions, analysis, configuration), original)
+                    self.assertEqual(outcomes['7ca79de'], outcomes['current'])
+                for label, values in samples.items():
+                    print('[ATM_CONTEXT_COMPARE] positions={} active=50 mode={} batch={} '
+                          'version={} pairs={} mean={:.3f}ms p50={:.3f}ms p95={:.3f}ms max={:.3f}ms'.format(
+                              count, mode, batch, label, pairs, float(numpy.mean(values)),
+                              float(numpy.percentile(values, 50)), float(numpy.percentile(values, 95)),
+                              max(values)), flush = True)
+
+    @unittest.skipUnless(os.environ.get('ATM_CONTEXT_PERF') == '1', 'opt-in offline context timing')
+    def testOfflineContextAndLiveAnalysisTiming(self):
+        """Synthetic 1/50/958-position diagnostic; timings are observations, not limits.
+
+        Calls the real account -> decision -> context path without replacing any
+        measured function. Only IPC/storage output boundaries are in-memory sinks.
+        Tracker updates are expected; other source data must remain unchanged.
+        """
+        from live.core.trading.accounts import account as accountModule
+        from common.trade_core.trade_control_tracker import getInitializedTradeControlTracker
+
+        class Output:
+            def __init__(self):
+                self.errors = []
+                self.writes = 0
+
+            def log(self, **event):
+                if event['logType'] == 'Error':
+                    self.errors.append(event['message'])
+
+            def sendPRDEDIT(self, **event):
+                self.writes += 1
+
+            sendFAR = queueWrite = sendPRDEDIT
+
+        def report(label, samples, count, batch):
+            values = numpy.asarray(samples) * 1000
+            print('[ATM_CONTEXT_PERF] positions={} active={} {} batch={} repeats={} '
+                  'mean={:.3f}ms p50={:.3f}ms p95={:.3f}ms max={:.3f}ms'.format(
+                      count, min(count, 50), label, batch, len(samples), float(values.mean()),
+                      float(numpy.percentile(values, 50)), float(numpy.percentile(values, 95)),
+                      float(values.max())), flush = True)
+
+        configuration = {'orderType': 'MARKET', 'orderOffset': 0.01, 'leverage': 2,
+                         'direction': 'BOTH', 'postStopLossReentry': False,
+                         'strategyType': 'example_momentum',
+                         'strategyParams': {'threshold': 0.01, 'quantity': 0.125}}
+        for count in (1, 50, 958):
+            assets, seed = self.liveAccount()
+            template = copy.deepcopy(seed['BTCUSDT'])
+            template.update(quantity = 0, entryPrice = None, currentPrice = 100,
+                            tradeConfigurationCode = 'TEST', reduceOnly = False,
+                            tradeControlTracker = getInitializedTradeControlTracker())
+            symbols = ['BTCUSDT'] + ['SYNTH{}USDT'.format(index) for index in range(1, count)]
+            positions = {symbol: copy.deepcopy(template) for symbol in symbols}
+            activeSymbols = symbols[:50]
+            for symbol in symbols[50:]:
+                positions[symbol]['tradeStatus'] = False
+            timestamp = accountModule.auxiliaries.getNextIntervalTickTimestamp(
+                intervalID = accountModule.KLINTERVAL, timestamp = time.time(), nTicks = 0)
+            analysis = {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 100}
+            original = copy.deepcopy((assets, positions, analysis, configuration))
+            snapshots = []
+            for _ in range(7):
+                start = time.perf_counter()
+                context = createTradingContext('BTCUSDT', timestamp, analysis, assets, positions)
+                snapshots.append(time.perf_counter() - start)
+                self.assertEqual(len(context.positions), count)
+                self.assertEqual(context.position.currentPrice, 100)
+            self.assertEqual((assets, positions, analysis, configuration), original)
+            report('snapshot', snapshots, count, 1)
+
+            # Reset only synthetic inputs outside each timed batch. A baseline
+            # minute yields no order; later calls exercise duplicate suppression.
+            for batch in (10, 25):
+                batches = []
+                for _ in range(5):
+                    worker = accountModule.Account.__new__(accountModule.Account)
+                    output = Output()
+                    worker._Account__assets = assets
+                    worker._Account__positions = copy.deepcopy(positions)
+                    worker._Account__tradeConfigurations_loaded = {'TEST': configuration}
+                    worker._Account__tradeStatus = True
+                    worker._Account__localID = 'synthetic-context-perf'
+                    worker._Account__logger = output.log
+                    worker._Account__ipcA = worker._Account__accountStorage = output
+                    start = time.perf_counter()
+                    for index in range(batch):
+                        worker._Account__handleAnalysisResult(activeSymbols[index % len(activeSymbols)], analysis)
+                    batches.append(time.perf_counter() - start)
+                    self.assertEqual(output.errors, [])
+                    self.assertEqual(output.writes, batch * 3)
+                    for index, symbol in enumerate(symbols):
+                        actual = copy.deepcopy(worker._Account__positions[symbol])
+                        tracker = actual.pop('tradeControlTracker')
+                        expected = copy.deepcopy(positions[symbol])
+                        expected.pop('tradeControlTracker')
+                        self.assertEqual(actual, expected)
+                        if index < batch:
+                            state = tracker['strategyState']['example_momentum']
+                            self.assertEqual(state['lastReason'], 'duplicate_or_out_of_order_minute'
+                                             if batch > count else 'baseline')
+                            self.assertIsNone(state['lastSignal'])
+                    self.assertEqual((assets, positions, analysis, configuration), original)
+                report('account_analysis_total', batches, count, batch)
+                report('account_analysis_batch_mean_per_item', [value / batch for value in batches], count, batch)
+
     def liveAccount(self):
         tracker = SimpleNamespace(getInitializedTradeControlTracker = lambda: {'slExited': None, 'teff_model': {}})
         from collections import deque
