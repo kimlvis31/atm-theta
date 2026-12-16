@@ -7,9 +7,9 @@ from pathlib import Path
 
 
 STRATEGY_DIRECTORY = Path(__file__).resolve().parents[3] / 'sys' / 'data' / 'common' / 'trading_strategies'
-DEFAULT_INITIALIZATION_COUNT = 1440
+DEFAULT_ANALYSIS_HISTORY_SIZE = 1440
 _STRATEGIES = {}
-_INITIALIZATION_COUNTS = {}
+_ANALYSIS_HISTORY_SIZES = {}
 _STRATEGY_TYPE_PATTERN = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
 _RESERVED_NAMES = frozenset(('CON', 'PRN', 'AUX', 'NUL',
                             *('COM' + str(i) for i in range(1, 10)),
@@ -64,7 +64,7 @@ def _loadStrategy(normalized, key):
         strategyClass = getattr(module, 'Strategy', None)
         if not isinstance(strategyClass, type) or not issubclass(strategyClass, TradingStrategy) or strategyClass is TradingStrategy:
             raise TypeError('Strategy must inherit TradingStrategy')
-        _INITIALIZATION_COUNTS[key] = getattr(module, 'INITIALIZATION_COUNT', None)
+        _ANALYSIS_HISTORY_SIZES[key] = getattr(module, 'ANALYSIS_HISTORY_SIZE', None)
         _STRATEGIES[key] = strategyClass
     except BaseException:
         if previous is None:
@@ -75,26 +75,26 @@ def _loadStrategy(normalized, key):
     return strategyClass
 
 
-def getInitializationCount(configuration):
+def getAnalysisHistorySize(configuration):
     """Resolve module metadata without constructing a strategy instance."""
     if not isinstance(configuration, Mapping):
-        return DEFAULT_INITIALIZATION_COUNT
+        return DEFAULT_ANALYSIS_HISTORY_SIZE
     try:
         normalized = normalizeStrategyType(configuration.get('strategyType', 'tef'))
     except ValueError:
-        return DEFAULT_INITIALIZATION_COUNT
+        return DEFAULT_ANALYSIS_HISTORY_SIZE
     if normalized == 'tef':
         functionType = configuration.get('teff_functionType')
         if type(functionType) is not str:
-            return DEFAULT_INITIALIZATION_COUNT
+            return DEFAULT_ANALYSIS_HISTORY_SIZE
         from common.trade_strat import teffunctions
-        count = teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS.get(functionType)
+        count = teffunctions.TEFFUNCTIONS_ANALYSIS_HISTORY_SIZES.get(functionType)
     else:
         key = (str(STRATEGY_DIRECTORY), normalized)
         if key not in _STRATEGIES:
             try:
                 _loadStrategy(normalized, key)
             except _UnresolvedStrategy:
-                return DEFAULT_INITIALIZATION_COUNT
-        count = _INITIALIZATION_COUNTS.get(key)
-    return count if type(count) is int and 0 <= count else DEFAULT_INITIALIZATION_COUNT
+                return DEFAULT_ANALYSIS_HISTORY_SIZE
+        count = _ANALYSIS_HISTORY_SIZES.get(key)
+    return count if type(count) is int and 0 <= count else DEFAULT_ANALYSIS_HISTORY_SIZE

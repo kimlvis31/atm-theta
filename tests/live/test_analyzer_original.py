@@ -16,7 +16,7 @@ SOURCES.update({name: 'tests/live/' + name + '.py'
                 for name in ('test_analyzer_baseline', 'test_analyzer_integration')})
 
 # Compare the original result buffer with the same validation-compatible fixtures.
-if os.getenv('ATM_ANALYZER_ORIGINAL') == 'initialization_count':
+if os.getenv('ATM_ANALYZER_ORIGINAL') == 'analysis_history_size':
     REVISION = 'b7885147b74d061f685a316caa9657c37fc3ca8b'
     SOURCES = {'live.core.market_analysis.' + name: 'src/live/core/market_analysis/' + name + '.py'
                for name in ('currency_analysis_record', 'currency_analyses')}

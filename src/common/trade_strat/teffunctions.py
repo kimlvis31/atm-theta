@@ -9,7 +9,7 @@ files_teffunctions = os.listdir(path_tefFunctions)
 #Import Target Exposure Factor Function Files
 TEFFUNCTIONS_GET_TEF     = dict()
 TEFFUNCTIONS_DESCRIPTORS = dict()
-TEFFUNCTIONS_INITIALIZATION_COUNTS = dict()
+TEFFUNCTIONS_ANALYSIS_HISTORY_SIZES = dict()
 for name_file in files_teffunctions:
     if name_file.startswith('teff_') and name_file.endswith('.py'):
         name_module   = name_file[:-3]
@@ -20,6 +20,6 @@ for name_file in files_teffunctions:
             desc = getattr(module, 'DESCRIPTOR')
             TEFFUNCTIONS_GET_TEF[name_function]     = func
             TEFFUNCTIONS_DESCRIPTORS[name_function] = desc
-            TEFFUNCTIONS_INITIALIZATION_COUNTS[name_function] = getattr(module, 'INITIALIZATION_COUNT', None)
+            TEFFUNCTIONS_ANALYSIS_HISTORY_SIZES[name_function] = getattr(module, 'ANALYSIS_HISTORY_SIZE', None)
         except Exception as e:
             print(e)

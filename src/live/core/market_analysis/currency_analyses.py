@@ -1,7 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 from common.logs.logger import getLogger
-from common.trade_strat.strategy_loader import DEFAULT_INITIALIZATION_COUNT
+from common.trade_strat.strategy_loader import DEFAULT_ANALYSIS_HISTORY_SIZE
 import auxiliaries
 import constants
 import live.core.market_analysis.currency_analysis as caWorker
@@ -192,7 +192,7 @@ class CurrencyAnalyses:
         las_ca_data[la_openTime] = linearizedAnalysis
 
         #[6]: Expired Analysis Results Handling
-        while ca.initializationCount < len(las_ca_timestamps):
+        while ca.analysisHistorySize < len(las_ca_timestamps):
             del las_ca_data[las_ca_timestamps.popleft()]
 
         #[7]: Announcement
@@ -831,7 +831,7 @@ class CurrencyAnalyses:
         ca = self.__currencyAnalyses.get(code)
         return ca is not None and accountID in ca.appliedAccounts
 
-    def attachAccount(self, code, accountID, receiver, initializationCount = DEFAULT_INITIALIZATION_COUNT):
+    def attachAccount(self, code, accountID, receiver, analysisHistorySize = DEFAULT_ANALYSIS_HISTORY_SIZE):
         ca = self.__currencyAnalyses.get(code)
         if ca is not None:
             if self.__commands:
@@ -840,29 +840,29 @@ class CurrencyAnalyses:
                     self.__logger(f'Account {accountID} attachment refused while removing analysis {code}.', 'Warning', 'light_red')
                     return False
             ca.attachAccount(accountID, receiver)
-            self.updateAccountInitializationCount(code, accountID, initializationCount)
+            self.updateAccountAnalysisHistorySize(code, accountID, analysisHistorySize)
 
-    def updateAccountInitializationCount(self, code, accountID, initializationCount):
+    def updateAccountAnalysisHistorySize(self, code, accountID, analysisHistorySize):
         ca = self.__currencyAnalyses.get(code)
         if ca is None or accountID not in ca.appliedAccounts:
             return
-        ca.accountInitializationCounts[accountID] = initializationCount
-        self.__updateInitializationCount(ca)
+        ca.accountAnalysisHistorySizes[accountID] = analysisHistorySize
+        self.__updateAnalysisHistorySize(ca)
 
-    def __updateInitializationCount(self, ca):
-        ca.initializationCount = max(ca.accountInitializationCounts.values(), default = DEFAULT_INITIALIZATION_COUNT)
+    def __updateAnalysisHistorySize(self, ca):
+        ca.analysisHistorySize = max(ca.accountAnalysisHistorySizes.values(), default = DEFAULT_ANALYSIS_HISTORY_SIZE)
         result = self.__linearizedAnalyses[ca.code]
         timestamps = result['timestamps']
         data = result['data']
-        while ca.initializationCount < len(timestamps):
+        while ca.analysisHistorySize < len(timestamps):
             del data[timestamps.popleft()]
 
     def detachAccount(self, code, accountID):
         ca = self.__currencyAnalyses.get(code)
         if ca is not None:
             ca.detachAccount(accountID)
-            ca.accountInitializationCounts.pop(accountID, None)
-            self.__updateInitializationCount(ca)
+            ca.accountAnalysisHistorySizes.pop(accountID, None)
+            self.__updateAnalysisHistorySize(ca)
 
     def __logger(self, message, logType, color):
         if logType != 'Error' and not self.__tmConfig[f'print_{logType}']:

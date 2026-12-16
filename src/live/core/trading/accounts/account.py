@@ -5,7 +5,7 @@ import auxiliaries
 from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker, order_sizing
 import constants
 from common.trade_strat import strategy
-from common.trade_strat.strategy_loader import DEFAULT_INITIALIZATION_COUNT, getInitializationCount
+from common.trade_strat.strategy_loader import DEFAULT_ANALYSIS_HISTORY_SIZE, getAnalysisHistorySize
 
 #Python Modules
 import time
@@ -799,7 +799,7 @@ class Account:
                     '_marginTypeControlRequest':  None,
                     '_leverageControlRequest':    None,
                     '_linearizedAnalyses':        None,
-                    '_analysisInitializationCount': DEFAULT_INITIALIZATION_COUNT,
+                    '_analysisHistorySize': DEFAULT_ANALYSIS_HISTORY_SIZE,
                     '_tradeHandlers':             deque(),
                     '_tradeHandlers_genCounter':  0,
                     '_orderCreationRequest':      None,
@@ -1223,7 +1223,7 @@ class Account:
 
         #[3]: Currency Analysis Check & Update
         cas.attachAccount(code = caCode, accountID = lID, receiver = self.onAnalysisGeneration,
-                          initializationCount = position.get('_analysisInitializationCount', DEFAULT_INITIALIZATION_COUNT))
+                          analysisHistorySize = position.get('_analysisHistorySize', DEFAULT_ANALYSIS_HISTORY_SIZE))
         if not cas.isAttached(code = caCode, accountID = lID):
             return
 
@@ -1261,7 +1261,7 @@ class Account:
         tcs_attached = self.__tradeConfigurations_attached
 
         #[2]: Unregister Position Trade Configuration
-        self.__unregisterPositionTradeConfiguration(symbol = symbol, updateInitializationCount = False)
+        self.__unregisterPositionTradeConfiguration(symbol = symbol, updateAnalysisHistorySize = False)
 
         #[3]: Trade Configuration Check & Update
         loaded = self.__loadTradeConfiguration(tradeConfigurationCode = tcCode)
@@ -1272,9 +1272,9 @@ class Account:
         #[4]: Position Update
         position['tradeConfigurationCode'] = tcCode
         position['_linearizedAnalyses']    = None
-        self.__updatePositionAnalysisInitializationCount(symbol, updateCurrencyAnalysis)
+        self.__updatePositionAnalysisHistorySize(symbol, updateCurrencyAnalysis)
     
-    def __unregisterPositionTradeConfiguration(self, symbol, updateInitializationCount = True):
+    def __unregisterPositionTradeConfiguration(self, symbol, updateAnalysisHistorySize = True):
         #[1]: Instances
         lID          = self.__localID
         position     = self.__positions[symbol]
@@ -1296,16 +1296,16 @@ class Account:
         #[3]: Position Update
         position['tradeConfigurationCode'] = None
         position['_linearizedAnalyses']    = None
-        if updateInitializationCount:
-            self.__updatePositionAnalysisInitializationCount(symbol)
+        if updateAnalysisHistorySize:
+            self.__updatePositionAnalysisHistorySize(symbol)
 
-    def __updatePositionAnalysisInitializationCount(self, symbol, updateCurrencyAnalysis = True):
+    def __updatePositionAnalysisHistorySize(self, symbol, updateCurrencyAnalysis = True):
         position = self.__positions[symbol]
         configuration = self.__tradeConfigurations_loaded.get(position['tradeConfigurationCode'])
-        count = getInitializationCount(configuration)
-        position['_analysisInitializationCount'] = count
+        count = getAnalysisHistorySize(configuration)
+        position['_analysisHistorySize'] = count
         if updateCurrencyAnalysis:
-            self.__currencyAnalyses.updateAccountInitializationCount(position['currencyAnalysisCode'], self.__localID, count)
+            self.__currencyAnalyses.updateAccountAnalysisHistorySize(position['currencyAnalysisCode'], self.__localID, count)
     
     def __loadTradeConfiguration(self, tradeConfigurationCode):
         #[1]: Instances
@@ -2762,7 +2762,7 @@ class Account:
             else:
                 position_las.clear()
         elif position_las is None:
-            count = position.get('_analysisInitializationCount', DEFAULT_INITIALIZATION_COUNT)
+            count = position.get('_analysisHistorySize', DEFAULT_ANALYSIS_HISTORY_SIZE)
             position_las = self.__currencyAnalyses.getLinearizedAnalysis(code = position['currencyAnalysisCode'], count = count)
             if count == 0:
                 position_las.append(linearizedAnalysis)

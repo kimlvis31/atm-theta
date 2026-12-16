@@ -488,26 +488,26 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         return self.manager._CurrencyAnalyses__currencyAnalyses[self.code]
 
     def test_history_retention_uses_maximum_account_count_and_dynamic_changes(self):
-        self.manager.attachAccount(self.code, 'small', lambda **kwargs: None, initializationCount = 2)
-        self.manager.attachAccount(self.code, 'large', lambda **kwargs: None, initializationCount = 4)
+        self.manager.attachAccount(self.code, 'small', lambda **kwargs: None, analysisHistorySize = 2)
+        self.manager.attachAccount(self.code, 'large', lambda **kwargs: None, analysisHistorySize = 4)
         rows = self.generate(60, 120, 60000, 90000, 180000, 900000)
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), rows[-4:])
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code, count = 2)), rows[-2:])
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code, count = 20)), rows[-4:])
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code, count = 0)), [])
-        self.manager.updateAccountInitializationCount(self.code, 'large', 1)
+        self.manager.updateAccountAnalysisHistorySize(self.code, 'large', 1)
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), rows[-2:])
-        self.manager.updateAccountInitializationCount(self.code, 'small', 5)
+        self.manager.updateAccountAnalysisHistorySize(self.code, 'small', 5)
         more = self.generate(1000000, 2000000, 3000000)
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), rows[-2:] + more)
         self.manager.detachAccount(self.code, 'small')
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), more[-1:])
         self.manager.detachAccount(self.code, 'large')
-        self.assertEqual(self.record().initializationCount, 1440)
-        self.assertEqual(self.record().accountInitializationCounts, {})
-        self.manager.updateAccountInitializationCount(self.code, 'detached', 9000)
-        self.assertEqual(self.record().initializationCount, 1440)
-        self.assertNotIn('detached', self.record().accountInitializationCounts)
+        self.assertEqual(self.record().analysisHistorySize, 1440)
+        self.assertEqual(self.record().accountAnalysisHistorySizes, {})
+        self.manager.updateAccountAnalysisHistorySize(self.code, 'detached', 9000)
+        self.assertEqual(self.record().analysisHistorySize, 1440)
+        self.assertNotIn('detached', self.record().accountAnalysisHistorySizes)
 
     def test_unattached_default_retains_latest_1440_results(self):
         rows = self.generate(*(60 * index for index in range(1, 1443)))
@@ -515,7 +515,7 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         snapshot = self.manager.getLinearizedAnalysis(self.code)
         snapshot.clear()
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), rows[-1440:])
-        self.manager.attachAccount(self.code, 'long-history', lambda **kwargs: None, initializationCount = 1500)
+        self.manager.attachAccount(self.code, 'long-history', lambda **kwargs: None, analysisHistorySize = 1500)
         rows = rows[-1440:] + self.generate(*(60 * index for index in range(1443, 1505)))
         self.assertEqual(list(self.manager.getLinearizedAnalysis(self.code)), rows[-1500:])
         self.manager.detachAccount(self.code, 'long-history')
@@ -526,8 +526,8 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         positions = []
         for name, count in (('large', 4), ('small', 2), ('zero', 0)):
             account, position = self.realAccount(name)
-            position.update(currencyAnalysisCode = self.code, _analysisInitializationCount = count)
-            self.manager.attachAccount(self.code, name, account.onAnalysisGeneration, initializationCount = count)
+            position.update(currencyAnalysisCode = self.code, _analysisHistorySize = count)
+            self.manager.attachAccount(self.code, name, account.onAnalysisGeneration, analysisHistorySize = count)
             positions.append(position)
         current = self.generate(900000)[0]
         large, small, zero = positions
@@ -547,15 +547,15 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         self.restart('counted_account_queues_reset')
         for position in positions:
             self.assertEqual(list(position['_linearizedAnalyses']), [])
-        self.assertEqual(self.record().initializationCount, 4)
+        self.assertEqual(self.record().analysisHistorySize, 4)
         fresh = self.generate(1500000)[0]
         for position in positions:
             self.assertEqual(list(position['_linearizedAnalyses']), [fresh])
 
     def test_real_account_starts_immediately_with_available_results(self):
         account, position = self.realAccount('short-history')
-        position.update(currencyAnalysisCode = self.code, _analysisInitializationCount = 8)
-        self.manager.attachAccount(self.code, 'short-history', account.onAnalysisGeneration, initializationCount = 8)
+        position.update(currencyAnalysisCode = self.code, _analysisHistorySize = 8)
+        self.manager.attachAccount(self.code, 'short-history', account.onAnalysisGeneration, analysisHistorySize = 8)
         rows = self.generate(60)
         self.assertEqual(list(position['_linearizedAnalyses']), rows)
         rows += self.generate(900000)
@@ -566,7 +566,7 @@ class AnalyzerDeliveryTests(unittest.TestCase):
         configs = {'TWO': {'teff_functionType': 'COUNT_TWO'},
                    'FIVE': {'teff_functionType': 'COUNT_FIVE'},
                    'ZERO': {'teff_functionType': 'COUNT_ZERO'}}
-        with patch.dict(teffunctions.TEFFUNCTIONS_INITIALIZATION_COUNTS,
+        with patch.dict(teffunctions.TEFFUNCTIONS_ANALYSIS_HISTORY_SIZES,
                         {'COUNT_TWO': 2, 'COUNT_FIVE': 5, 'COUNT_ZERO': 0}):
             for order in ('analysis-first', 'configuration-first'):
                 with self.subTest(order = order):
@@ -575,26 +575,26 @@ class AnalyzerDeliveryTests(unittest.TestCase):
                     registerTC = account._Account__registerPositionTradeConfiguration
                     if order == 'analysis-first':
                         registerCA(self.symbol, self.code)
-                        self.assertEqual(self.record().accountInitializationCounts[order], 1440)
+                        self.assertEqual(self.record().accountAnalysisHistorySizes[order], 1440)
                         registerTC(self.symbol, 'TWO')
                     else:
                         registerTC(self.symbol, 'TWO')
                         registerCA(self.symbol, self.code)
-                    self.assertEqual(position['_analysisInitializationCount'], 2)
-                    self.assertEqual(self.record().accountInitializationCounts[order], 2)
+                    self.assertEqual(position['_analysisHistorySize'], 2)
+                    self.assertEqual(self.record().accountAnalysisHistorySizes[order], 2)
                     self.generate(60)
                     registerTC(self.symbol, 'FIVE')
                     self.assertIsNone(position['_linearizedAnalyses'])
-                    self.assertEqual(self.record().accountInitializationCounts[order], 5)
+                    self.assertEqual(self.record().accountAnalysisHistorySizes[order], 5)
                     registerTC(self.symbol, 'ZERO')
-                    self.assertEqual(position['_analysisInitializationCount'], 0)
-                    self.assertEqual(self.record().accountInitializationCounts[order], 0)
+                    self.assertEqual(position['_analysisHistorySize'], 0)
+                    self.assertEqual(self.record().accountAnalysisHistorySizes[order], 0)
                     current = self.generate(120)[0]
                     self.assertEqual(list(position['_linearizedAnalyses']), [current])
                     account._Account__unregisterPositionTradeConfiguration(self.symbol)
-                    self.assertEqual(self.record().accountInitializationCounts[order], 1440)
+                    self.assertEqual(self.record().accountAnalysisHistorySizes[order], 1440)
                     account._Account__unregisterPositionFromCurrencyAnalysis(self.symbol)
-                    self.assertNotIn(order, self.record().accountInitializationCounts)
+                    self.assertNotIn(order, self.record().accountAnalysisHistorySizes)
                     # Each order starts with a new generation, not duplicated timestamps.
                     self.ipc.messages.clear()
                     self.restart('registration_order_reset')

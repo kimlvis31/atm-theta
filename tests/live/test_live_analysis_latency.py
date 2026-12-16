@@ -83,7 +83,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         manager = receiver(currency_analyses, code)
         received = []
         manager.attachAccount(code, 'A', lambda **event: received.append(event['linearizedAnalysis']),
-                              initializationCount = 0)
+                              analysisHistorySize = 0)
         row = {'OPENTIME': 1767225600, 'KLINE_CLOSEPRICE': 100.0}
         manager._CurrencyAnalyses__far_onAnalysisGeneration('ANALYZER0', code, row, generationID = 1)
         self.assertEqual(received, [row])
@@ -513,7 +513,7 @@ class AnalysisLatencyTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('ATM_PAPER_RECEIPT_BENCHMARK') == '1', 'Opt-in receipt benchmark')
     def test_paper_receipt_interleaved_exact_baseline(self):
-        revision = 'b788514' if os.getenv('ATM_ANALYZER_ORIGINAL') == 'initialization_count' else 'aa6f3c1'
+        revision = 'b788514' if os.getenv('ATM_ANALYZER_ORIGINAL') == 'analysis_history_size' else 'aa6f3c1'
         baseline = {}
         for name in ('currency_analysis', 'currency_analyses'):
             source = subprocess.check_output(['git', '--no-replace-objects', 'show',

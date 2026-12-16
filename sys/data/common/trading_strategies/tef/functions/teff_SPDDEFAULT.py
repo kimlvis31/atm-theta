@@ -2,7 +2,7 @@
 FUNCTION MODEL: SPDDEFAULT (Swing Price Deviation Default)
 """
 
-INITIALIZATION_COUNT = 1440
+ANALYSIS_HISTORY_SIZE = 1440
 
 DESCRIPTOR = [{'name': 'shortDelta',    'defaultValue': 0.000000, 'isAcceptable': lambda x: ((-1.000000 <= x) and (x <= 1.000000)), 'str_to_val': lambda x: round(float(x), 4), 'val_to_str': lambda x: f"{x:.4f}"},
               {'name': 'shortStrength', 'defaultValue': 1.000000, 'isAcceptable': lambda x: (( 0.000000 <= x) and (x <= 1.000000)), 'str_to_val': lambda x: round(float(x), 6), 'val_to_str': lambda x: f"{x:.6f}"},
