@@ -21,6 +21,7 @@ import csv
 import hashlib
 import re
 import calendar
+from decimal import Decimal
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 from datetime import datetime, timezone, tzinfo, timedelta
@@ -4660,6 +4661,197 @@ class BinanceAPIManager:
             buffer_append(streamContents)
         return receiver
 
+    def __getPaperNoTradeState(self, sd):
+        # This Evidence Is Private To The Opt-In Paper Announcement Path.
+        state = sd.get('paperNoTrade')
+        if not any(sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
+            return None
+        connectionID = sd.get('connectionID_MAIN')
+        connection = self.__binance_TWM_Connections.get(connectionID)
+        healthy = (getattr(self, '_BinanceAPIManager__connection_serverAvailable', False)
+                   and getattr(self, '_BinanceAPIManager__binance_TWM_Restart', None) is None
+                   and connection is not None and connection.get('status') == TWMSTATUS_READY
+                   and connection.get('connectionName_market') is not None
+                   and connection.get('connectionName_public') is not None
+                   and sd.get('connectionID_EXPIRED') is None
+                   and not sd['klines']['waitingFetch'] and not sd['klines']['buffer']
+                   and not sd['aggTrades']['waitingFetch'] and not sd['aggTrades']['buffer'])
+        if not healthy:
+            if state is not None:
+                state['warmup'] = True
+            return None
+        if state is None or state['connectionID'] != connectionID or state['warmup']:
+            # Keep Unresolved Positive Minutes Across Recovery; A Later Zero
+            # Must Never Bypass Them. The Partial Reconnection Minute Is Excluded.
+            state = {'connectionID': connectionID, 'startTS': int(time.time()//60)*60,
+                     'token': time.monotonic_ns(), 'warmup': False, 'minutes': {},
+                     'required': set() if state is None else state['required'],
+                     'lastEvent': -1, 'lastOpen': -1, 'lastTradeTS': None, 'hasZero': False}
+            sd['paperNoTrade'] = state
+        return state
+
+    def __observePaperNoTrade(self, connection, data, event):
+        if event != _BINANCE_TWM_STREAMDATATYPE_KLINE:
+            return
+        symbol = data.get('ps')
+        sd = self.__binance_TWM_StreamingData.get(symbol)
+        if sd is None:
+            return
+        kline = data.get('k', {})
+        existing = sd.get('paperNoTrade')
+        if type(kline) is not dict:
+            if existing is not None:
+                existing['warmup'] = True
+            return
+        # In-Progress Positive Klines Need Only A Minute Barrier, Without
+        # Connection Or Decimal Checks.
+        rawOpen = kline.get('t')
+        if (existing is not None and kline.get('x') is False
+                and type(kline.get('n')) is int and kline['n'] > 0 and type(rawOpen) is int):
+            opened = rawOpen//1000
+            if opened in existing['minutes']:
+                existing['minutes'][opened]['blocked'] = True
+            if (opened >= existing['startTS'] and opened >= existing['lastOpen']
+                    and type(data.get('E')) is int and data['E'] > existing['lastEvent']):
+                existing['required'].add(opened)
+            return
+        state = self.__getPaperNoTradeState(sd)
+        if state is None:
+            return
+        if connection.get('connectionID') != state['connectionID']:
+            state['warmup'] = True
+            return
+        try:
+            kline = data['k']
+            opened, closed, eventTime = kline['t'], kline['T'], data['E']
+            if (type(opened) is not int or type(closed) is not int or type(eventTime) is not int
+                    or opened < 0 or opened % 60000 or closed != opened+59999
+                    or kline.get('i') != '1m' or type(kline['x']) is not bool
+                    or type(kline['n']) is not int or kline['n'] < 0
+                    or (kline['x'] and eventTime < closed+1)
+                    or any(type(kline[key]) is not str for key in ('v', 'q', 'V', 'Q'))):
+                raise ValueError('Invalid one-minute Kline boundary or fields')
+            opened //= 1000
+            zero = False
+            if kline['n'] == 0:
+                values = [Decimal(kline[key]) for key in ('v', 'q', 'V', 'Q')]
+                if any(not value.is_finite() or value < 0 for value in values):
+                    raise ValueError('Invalid Kline volumes')
+                zero = all(value == 0 for value in values)
+            previous = state['minutes'].get(opened)
+            if not zero and ((opened >= state['startTS'] and opened >= state['lastOpen']) or previous is not None):
+                state['required'].add(opened)
+                if previous is not None:
+                    previous['blocked'] = True
+            # Duplicates And Reversed Messages Cannot Create Or Refresh Proof.
+            if eventTime <= state['lastEvent'] or opened < state['lastOpen']:
+                return
+            state['lastEvent'], state['lastOpen'] = eventTime, opened
+            if opened < state['startTS']:
+                return
+            if kline['x'] and zero and previous is None:
+                state['minutes'][opened] = {'zero': zero, 'blocked': opened in state['required'],
+                                             'received': time.monotonic()}
+                state['hasZero'] = True
+            elif previous is not None and not kline['x']:
+                previous['blocked'] = True
+        except Exception as e:
+            state['warmup'] = True
+            self.__logger(message = f"Paper No-Trade Evidence Rejected. symbol={symbol} error={e}",
+                          logType = 'Warning', color = 'light_magenta')
+
+    def __recordPaperAggTradeClose(self, sd, sub, interval):
+        if ('paperNoTrade' not in sd or not sub.get('earlyAggTradeClose', False)
+                or not sub['subscriber'].startswith('ANALYZER') or not interval[ATINDEX_CLOSED]):
+            return
+        state = sd['paperNoTrade']
+        if sub.get('paperNoTradeToken') != state['token']:
+            sub['paperNoTradeToken'] = state['token']
+            sub['paperNoTradeNextTS'] = max(state['startTS'], sub.get('paperNoTradeRegisteredTS', state['startTS']))+60
+        resolved = sub.setdefault('paperNoTradeResolved', set())
+        resolved.add(interval[0])
+        while sub['paperNoTradeNextTS'] in resolved:
+            sub['paperNoTradeNextTS'] += 60
+        if state['lastTradeTS'] == interval[0]:
+            state['lastTradeTS'] = None
+        if not state['hasZero']:
+            if all(not other.get('earlyAggTradeClose', False) or not other['subscriber'].startswith('ANALYZER')
+                   or interval[0] in other.get('paperNoTradeResolved', ()) for other in sd['subscriptions']):
+                state['required'].discard(interval[0])
+            sub['paperNoTradeResolved'] = {ts for ts in resolved if ts >= interval[0] or ts in state['required']}
+
+    def __announcePaperNoTrade(self, symbol, sd, timingPhase):
+        if not sd.get('paperNoTrade', {}).get('hasZero', False):
+            return
+        state = self.__getPaperNoTradeState(sd)
+        if state is None:
+            return
+        # The Symbol's Main Multiplexed Queue Must Be Drained. An Unrelated
+        # Connection Does Not Block This Symbol's Confirmation.
+        connection = self.__binance_TWM_Connections[state['connectionID']]
+        if connection['buffer']:
+            return
+        trades = sd['aggTrades']
+        active = trades['lastInterval']
+        for sub in sd['subscriptions']:
+            if (not sub.get('earlyAggTradeClose', False) or not sub['subscriber'].startswith('ANALYZER')
+                    or sub['fID_aggTrade'] is None):
+                continue
+            if sub.get('paperNoTradeToken') != state['token']:
+                sub['paperNoTradeToken'] = state['token']
+                sub['paperNoTradeNextTS'] = max(state['startTS'], sub.get('paperNoTradeRegisteredTS', state['startTS']))+60
+            resolved = sub.setdefault('paperNoTradeResolved', set())
+            opened = sub['paperNoTradeNextTS']
+            while opened in resolved:
+                opened += 60
+            sub['paperNoTradeNextTS'] = opened
+            while opened in state['minutes']:
+                evidence = state['minutes'][opened]
+                if (not evidence['zero'] or evidence['blocked']
+                        or time.time() < opened+60+_BINANCE_TWM_AGGTRADECLOSEGRACE_S
+                        or time.monotonic()-evidence['received'] < _BINANCE_TWM_AGGTRADECLOSEGRACE_S
+                        or any(ts <= opened and ts not in resolved for ts in state['required'])
+                        or (active is not None and not active[ATINDEX_CLOSED]
+                            and active[0] <= opened and active[0] not in resolved)
+                        or opened in trades['aggTrades']
+                        or self.__getPaperNoTradeState(sd) is not state
+                        or connection['buffer']):
+                    break
+                # The Original Mutable AggTrade Interval, IDs And Storage Are
+                # Untouched. Real And Original Dummy Closures Still Follow Later.
+                interval = (opened, opened+59, None, None, None, None, None, None,
+                            True, FORMATTEDDATATYPE_DUMMY)
+                params = {'symbol': symbol, 'aggTrade': interval,
+                          'paperEarlyClose': True, 'confirmedNoTrade': True}
+                if sub.get('paperTiming', False) and opened % 300 == timingPhase*60:
+                    params['apiSent_ns'] = time.perf_counter_ns()
+                try:
+                    self.ipcA.sendFAR(targetProcess = sub['subscriber'], functionID = sub['fID_aggTrade'],
+                                      functionParams = params, farrHandler = None)
+                except Exception as e:
+                    self.__logger(message = f"Paper Confirmed No-Trade Close Failed. symbol={symbol} openTS={opened} error={e}",
+                                  logType = 'Error', color = 'light_red')
+                    break
+                resolved.add(opened)
+                sub['lastEarlyAggTradeCloseTS'] = opened
+                self.__logger(message = f"Paper Confirmed No-Trade Close Sent. symbol={symbol} openTS={opened} subscriber={sub['subscriber']}",
+                              logType = 'Diagnostic', color = 'light_cyan')
+                opened += 60
+                while opened in resolved:
+                    opened += 60
+                sub['paperNoTradeNextTS'] = opened
+        subscribers = [sub for sub in sd['subscriptions'] if sub.get('paperNoTradeToken') == state['token']]
+        if subscribers:
+            cutoff = min(sub['paperNoTradeNextTS'] for sub in subscribers)
+            state['minutes'] = {ts: evidence for ts, evidence in state['minutes'].items() if cutoff <= ts}
+            state['hasZero'] = bool(state['minutes'])
+            state['required'] = {ts for ts in state['required']
+                                 if any(ts not in sub['paperNoTradeResolved'] for sub in subscribers)}
+            for sub in subscribers:
+                sub['paperNoTradeResolved'] = {ts for ts in sub['paperNoTradeResolved']
+                                              if cutoff <= ts or ts in state['required']
+                                              or (active is not None and ts == active[0])}
+
     def __generateInternalStreamMessages(self):
         #[1]: Instances
         t_current = time.time()
@@ -4672,6 +4864,8 @@ class BinanceAPIManager:
 
         #[2]: Minute Closures Are Local Work; Pending REST Requests Must Not Stall Them.
         for symbol, sd_symbol in self.__binance_TWM_StreamingData.items():
+            if sd_symbol.get('paperNoTrade', {}).get('hasZero', False):
+                sd_symbol['updatedTypes'] |= _BINANCE_TWM_STREAMDATATYPE_FLAGS['aggTrade']
             # A Matching Exchange-Closed Kline Confirms The Minute Boundary And Volumes.
             # Only Explicit Paper Subscribers Receive This Snapshot; Storage Keeps Its
             # Existing ID-Continuous Finalization Path And The Mutable Original.
@@ -4799,6 +4993,8 @@ class BinanceAPIManager:
                                      functionParams = (dict(far_fParams, apiSent_ns = time.perf_counter_ns())
                                                        if sub.get('paperTiming', False) and item[meta['closedIdx']] and ts % 300 == timingPhase*60 else far_fParams),
                                      farrHandler    = None)
+                        if dataType == 'aggTrade':
+                            self.__recordPaperAggTradeClose(sd, sub, item)
                 if dataType == 'aggTrade':
                     early = sd['aggTrades'].pop('paperClose', None)
                     active = sd['aggTrades']['lastInterval']
@@ -4815,6 +5011,8 @@ class BinanceAPIManager:
                             ipca_sendFAR(targetProcess = sub['subscriber'], functionID = fID,
                                          functionParams = params, farrHandler = None)
                             sub['lastEarlyAggTradeCloseTS'] = early[0]
+                            self.__recordPaperAggTradeClose(sd, sub, early)
+                    self.__announcePaperNoTrade(symbol, sd, timingPhase)
                 sd_container.clear()
                 
 
@@ -4833,8 +5031,14 @@ class BinanceAPIManager:
             #[2-1]: Expected Data Type Received
             if sm_data_event in self.__binance_TWM_StreamHandlers:
                 #[2-1-1]: Process Attempt
+                if sm_data_event == _BINANCE_TWM_STREAMDATATYPE_KLINE:
+                    self.__observePaperNoTrade(connection, sm_data, sm_data_event)
                 symbol, dType, raiseUFlag = self.__binance_TWM_StreamHandlers[sm_data_event](streamData = sm_data)
-                if symbol is None: return
+                if symbol is None:
+                    sd_observed = self.__binance_TWM_StreamingData.get(sm_data.get('ps', sm_data.get('s')))
+                    if sd_observed is not None and 'paperNoTrade' in sd_observed:
+                        sd_observed['paperNoTrade']['warmup'] = True
+                    return
                 sd = self.__binance_TWM_StreamingData[symbol]
                 #[2-1-2]: Update Flag Raise
                 if raiseUFlag:
@@ -5420,6 +5624,8 @@ class BinanceAPIManager:
             state = sd_symbol['aggTrades'] if sd_symbol is not None else None
             if (not self.__isValidTradeIDRange(streamData.get('a'), streamData.get('f'), streamData.get('l'))
                     or 'p' not in streamData or 'q' not in streamData or 'm' not in streamData or 'T' not in streamData):
+                if sd_symbol is not None and 'paperNoTrade' in sd_symbol:
+                    sd_symbol['paperNoTrade']['warmup'] = True
                 if state is not None and type(streamData.get('a')) is int and 0 <= streamData['a'] and not state['waitingFetch']:
                     firstID = state['lastStream']+1 if state['lastStream'] is not None else streamData['a']
                     if firstID <= streamData['a']:
@@ -5467,6 +5673,21 @@ class BinanceAPIManager:
                     fetchRequest = ('aggTID', 
                                     (sData_aggTID_prev+1, 
                                      sData_aggTID-1))
+
+            # Only The First Accepted Trade Per Minute (Or A Trade After A
+            # Paper Close) Adds Evidence. Reuse The Existing Parsed Timestamp.
+            paperState = sd_symbol.get('paperNoTrade')
+            if paperState is not None:
+                previousTS = paperState['lastTradeTS']
+                if previousTS is None or not previousTS <= sData_tradeTime_int < previousTS+60:
+                    opened = sData_tradeTime_int//60*60
+                    paperState['lastTradeTS'] = opened
+                    if paperState['startTS'] <= opened or opened in paperState['minutes']:
+                        paperState['required'].add(opened)
+                    if opened in paperState['minutes']:
+                        paperState['minutes'][opened]['blocked'] = True
+                    for sub in sd_symbol['subscriptions']:
+                        sub.get('paperNoTradeResolved', set()).discard(opened)
 
             #[1-3]: If Need Fetch, Request It
             if fetchRequest is not None:
@@ -5602,6 +5823,8 @@ class BinanceAPIManager:
         
         #[2]: Exception Handling
         except Exception as e:
+            if 'sd_symbol' in locals() and sd_symbol is not None and 'paperNoTrade' in sd_symbol:
+                sd_symbol['paperNoTrade']['warmup'] = True
             self.__logger(message = (f"Unexpected Error Occurred While Attempting To Process AggTrade Stream Data\n"
                                      f" * Stream Data:    {streamData}\n"
                                      f" * Error:          {e}\n"
@@ -6569,6 +6792,8 @@ class BinanceAPIManager:
                 if paperTiming:
                     existing['paperTiming'] = True
                 if earlyAggTradeClose:
+                    if not existing.get('earlyAggTradeClose', False):
+                        existing['paperNoTradeRegisteredTS'] = int(time.time()//60)*60
                     existing['earlyAggTradeClose'] = True
                 return
 
@@ -6592,6 +6817,8 @@ class BinanceAPIManager:
                         'closedOnly':     False,
                         'paperTiming':    bool(paperTiming),
                         'earlyAggTradeClose': bool(earlyAggTradeClose)}
+        if earlyAggTradeClose:
+            subscription['paperNoTradeRegisteredTS'] = int(time.time()//60)*60
         
         #[3]: Fetch Priority
         subscribers = set(_subscription['subscriber'] for _subscription in sd['subscriptions']) | {requester,}
@@ -6624,6 +6851,8 @@ class BinanceAPIManager:
                          functionID     = subscription[meta['fID']], 
                          functionParams = far_fParams, 
                          farrHandler    = None)
+            if dataType == 'aggTrade':
+                self.__recordPaperAggTradeClose(sd, subscription, li)
     
     def __far_unregisterStreamSubscription(self, requester, subscriptionID, currencySymbol):
         #[1]: Subscription Check

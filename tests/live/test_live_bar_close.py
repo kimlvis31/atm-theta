@@ -73,6 +73,189 @@ def reconcile(data, closed=True):
     data['klines']['lastExchangeClosedReceived'] = time.monotonic()-3
 
 
+class ConfirmedNoTradeClosureTests(unittest.TestCase):
+    def setup_stream(self):
+        api, data, sent, logs, requests = fixture()
+        connection = {'connectionID': 1, 'status': production.TWMSTATUS_READY,
+                      'connectionName_market': 'market', 'connectionName_public': 'public',
+                      'buffer': deque(), 'terminationCheckList': set()}
+        getattr(api, PREFIX+'binance_TWM_Connections')[1] = connection
+        setattr(api, PREFIX+'connection_serverAvailable', True)
+        setattr(api, PREFIX+'binance_TWM_Restart', None)
+        data.update(connectionID_MAIN=1, connectionID_EXPIRED=None)
+        getattr(api, PREFIX+'binance_TWM_StreamHandlers')[production._BINANCE_TWM_STREAMDATATYPE_KLINE] = getattr(api, PREFIX+'processTWMStreamMessages_Kline')
+        with patch.object(production.time, 'time', return_value=T-60):
+            subscribe(api)
+            subscribe(api, 'DATAMANAGER', False)
+        self.kline(api, connection, T-60, False, monotonic=1.)
+        self.kline(api, connection, T-60, True, monotonic=2.)
+        return api, data, sent, logs, requests, connection
+
+    def kline(self, api, connection, opened, closed=True, monotonic=100., **values):
+        content = {'t': opened*1000, 'T': (opened+60)*1000-1, 'i': '1m',
+                   'o': '10', 'h': '10', 'l': '10', 'c': '10', 'n': 0,
+                   'v': '0', 'q': '0', 'V': '0', 'Q': '0', 'x': closed}
+        content.update(values)
+        wall = opened+60 if closed else opened+1
+        with patch.object(production.time, 'time', return_value=wall), patch.object(production.time, 'monotonic', return_value=monotonic):
+            call(api, 'processTWMStreamMessages_InterpretMessage', connection,
+                 {'data': {'e': production._BINANCE_TWM_STREAMDATATYPE_KLINE,
+                           'ps': 'TESTUSDT', 'E': wall*1000, 'k': content}})
+
+    def announce(self, api, data, wall=T+62, monotonic=102.):
+        data['lastAnnounced_ns'] = 0
+        with patch.object(production.time, 'time', return_value=wall), patch.object(production.time, 'monotonic', return_value=monotonic):
+            call(api, 'generateInternalStreamMessages')
+            call(api, 'processTWMStreamMessages')
+
+    @staticmethod
+    def early(sent):
+        return [row for row in sent if row['functionParams'].get('confirmedNoTrade')]
+
+    def test_exact_dummy_consecutive_minutes_and_storage_isolation(self):
+        api, data, sent, logs, _, connection = self.setup_stream()
+        self.kline(api, connection, T)
+        self.announce(api, data, T+61, 101.)
+        self.assertFalse(self.early(sent))
+        self.announce(api, data)
+        rows = self.early(sent)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]['targetProcess'], 'ANALYZER0')
+        self.assertTrue(rows[0]['functionParams']['paperEarlyClose'])
+        self.assertEqual(rows[0]['functionParams']['aggTrade'],
+                         (T, T+59, None, None, None, None, None, None, True, production.FORMATTEDDATATYPE_DUMMY))
+        self.assertIsNone(data['aggTrades']['lastInterval'])
+        self.assertIsNone(data['aggTrades']['lastStream'])
+        self.assertFalse(data['aggTrades']['aggTrades'])
+        self.assertTrue(any(f'openTS={T}' in row['message'] for row in logs))
+        self.kline(api, connection, T+60, monotonic=110.)
+        self.announce(api, data, T+122, 112.)
+        self.announce(api, data, T+123, 113.)
+        self.assertEqual([row['functionParams']['aggTrade'][0] for row in self.early(sent)], [T, T+60])
+
+    def test_raw_exact_zero_rejects_positive_underflow_and_invalid_fields(self):
+        for field, value in [('n', 1), ('n', .1), ('n', False), ('v', '1e-1000'),
+                             ('q', '0.00000000000000000001'), ('V', '1e-1000'),
+                             ('Q', '1e-1000'), ('v', 'NaN'), ('q', False), ('i', '5m'),
+                             ('T', (T+60)*1000), ('x', 1)]:
+            with self.subTest(field=field, value=value):
+                api, data, sent, _, _, connection = self.setup_stream()
+                self.kline(api, connection, T, **{field: value})
+                self.announce(api, data)
+                self.assertFalse(self.early(sent))
+
+    def test_recovery_connection_and_unprocessed_buffers_block(self):
+        for condition in ('kline_fetch', 'trade_fetch', 'kline_buffer', 'trade_buffer',
+                          'connection_buffer', 'restart', 'disconnected', 'expired', 'preparing'):
+            with self.subTest(condition=condition):
+                api, data, sent, _, _, connection = self.setup_stream()
+                self.kline(api, connection, T)
+                if condition == 'kline_fetch': data['klines']['waitingFetch'] = True
+                if condition == 'trade_fetch': data['aggTrades']['waitingFetch'] = True
+                if condition == 'kline_buffer': data['klines']['buffer'].append(())
+                if condition == 'trade_buffer': data['aggTrades']['buffer'].append(())
+                if condition == 'connection_buffer': connection['buffer'].extend([{'stream': 'test', 'data': {'e': 'ignored'}}]*1001)
+                if condition == 'restart': setattr(api, PREFIX+'binance_TWM_Restart', 'OVERFLOW')
+                if condition == 'disconnected': setattr(api, PREFIX+'connection_serverAvailable', False)
+                if condition == 'expired': data['connectionID_EXPIRED'] = 2
+                if condition == 'preparing': connection['status'] = production.TWMSTATUS_PREPARING
+                self.announce(api, data)
+                self.assertFalse(self.early(sent))
+
+    def test_receive_grace_is_independent_from_wall_boundary(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        self.kline(api, connection, T)
+        self.announce(api, data, T+100, 101.999)
+        self.assertFalse(self.early(sent))
+        self.announce(api, data, T+101, 102.)
+        self.assertEqual(len(self.early(sent)), 1)
+
+    def test_positive_open_kline_cannot_be_overwritten_by_zero_close(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        self.kline(api, connection, T, False, monotonic=90., n=1, v='1', q='10', V='1', Q='10')
+        self.kline(api, connection, T)
+        self.announce(api, data)
+        self.assertFalse(self.early(sent))
+
+    def test_startup_reconnect_and_new_subscriber_partial_minutes_are_excluded(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        self.kline(api, connection, T)
+        with patch.object(production.time, 'time', return_value=T+61):
+            subscribe(api, 'ANALYZER1')
+        self.announce(api, data)
+        self.assertEqual([row['targetProcess'] for row in self.early(sent)], ['ANALYZER0'])
+        data['paperNoTrade']['warmup'] = True
+        self.kline(api, connection, T+60)
+        self.announce(api, data, T+122, 102.)
+        self.assertEqual(len(self.early(sent)), 1)
+
+    def test_duplicate_reversed_conflicting_and_real_trade_race_cannot_fake_close(self):
+        for conflict in ('positive', 'real', 'duplicate'):
+            with self.subTest(conflict=conflict):
+                api, data, sent, _, _, connection = self.setup_stream()
+                self.kline(api, connection, T)
+                if conflict == 'positive': self.kline(api, connection, T, n=1)
+                if conflict == 'real': connection['buffer'].append({'data': trade(0, T+1)})
+                if conflict == 'duplicate': self.kline(api, connection, T, monotonic=101.)
+                self.announce(api, data)
+                self.assertEqual(len(self.early(sent)), int(conflict == 'duplicate'))
+
+    def test_old_positive_unresolved_minute_cannot_be_skipped(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        # The New Zero Must Not Bypass The Earlier Exchange-Confirmed Positive.
+        self.kline(api, connection, T, n=3, v='1', q='10', V='1', Q='10')
+        self.kline(api, connection, T+60, monotonic=110.)
+        self.announce(api, data, T+122, 112.)
+        self.assertFalse(self.early(sent))
+        self.assertEqual(data['subscriptions'][0]['paperNoTradeNextTS'], T)
+
+    def test_original_positive_recovery_and_early_close_resume_zero_sequence(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        self.kline(api, connection, T, n=3, v='1', q='10', V='1', Q='10')
+        self.kline(api, connection, T+60, monotonic=110.)
+        self.announce(api, data, T+122, 112.)
+        self.assertFalse(self.early(sent))
+        for content in (trade(0, T+1), trade(1, T+120)):
+            call(api, 'processTWMStreamMessages_InterpretMessage', connection, {'data': content})
+        self.kline(api, connection, T+120, monotonic=120., n=3, v='1', q='10', V='1', Q='10')
+        self.announce(api, data, T+182, 122.)
+        self.kline(api, connection, T+180, monotonic=130.)
+        self.announce(api, data, T+242, 132.)
+        self.assertEqual([row['functionParams']['aggTrade'][0] for row in self.early(sent)], [T+180])
+
+    def test_first_zero_after_five_real_minutes_keeps_frontier_and_state_bounded(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        for index in range(5):
+            opened = T+index*60
+            call(api, 'processTWMStreamMessages_InterpretMessage', connection,
+                 {'data': trade(index, opened+1)})
+            self.kline(api, connection, opened, monotonic=100.+index*10,
+                       n=3, v='1', q='10', V='1', Q='10')
+            self.announce(api, data, opened+62, 102.+index*10)
+        self.assertFalse(self.early(sent))
+        self.assertEqual(data['subscriptions'][0]['paperNoTradeNextTS'], T+300)
+        self.assertLessEqual(len(data['subscriptions'][0]['paperNoTradeResolved']), 1)
+        self.assertFalse(data['paperNoTrade']['required'])
+        self.kline(api, connection, T+300, monotonic=200.)
+        self.announce(api, data, T+362, 202.)
+        self.assertEqual([row['functionParams']['aggTrade'][0] for row in self.early(sent)], [T+300])
+
+    def test_later_real_and_original_dummy_still_reach_all_subscribers(self):
+        api, data, sent, _, _, connection = self.setup_stream()
+        self.kline(api, connection, T)
+        self.announce(api, data)
+        for content in (trade(0, T+1), trade(1, T+120)):
+            call(api, 'processTWMStreamMessages_InterpretMessage', connection, {'data': content})
+        self.announce(api, data, T+182, 200.)
+        for subscriber in ('ANALYZER0', 'DATAMANAGER'):
+            originals = [row['functionParams']['aggTrade'] for row in sent
+                         if row['targetProcess'] == subscriber and 'aggTrade' in row['functionParams']
+                         and not row['functionParams'].get('paperEarlyClose')]
+            self.assertTrue(any(row[0] == T and row[8] and row[9] == production.FORMATTEDDATATYPE_STREAMED for row in originals))
+            self.assertTrue(any(row[0] == T+60 and row[9] == production.FORMATTEDDATATYPE_DUMMY for row in originals))
+        self.assertEqual(data['aggTrades']['lastStream'], 1)
+
+
 class MinuteClosureTests(unittest.TestCase):
     def tick(self, api, timestamp):
         with patch.object(production.time, 'time', return_value=timestamp):

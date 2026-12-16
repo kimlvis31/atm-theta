@@ -676,9 +676,11 @@ class Analyzer:
             else:
                 cas[caCode].onDataStreamReceival(target = 'depth', stream = depth)
 
-    def __far_onAggTradeStreamReceival(self, requester, symbol, aggTrade, apiSent_ns = None, paperEarlyClose = False):
+    def __far_onAggTradeStreamReceival(self, requester, symbol, aggTrade, apiSent_ns = None, paperEarlyClose = False, confirmedNoTrade = False):
         #[1]: Source Check
         if requester != 'BINANCEAPI':
+            return
+        if confirmedNoTrade and not paperEarlyClose:
             return
 
         #[2]: Instances
@@ -696,7 +698,7 @@ class Analyzer:
                 if caCode.startswith('PAPER_'):
                     cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
                                                     apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns,
-                                                    paperEarlyClose = True)
+                                                    paperEarlyClose = True, confirmedNoTrade = confirmedNoTrade)
                 continue
             if apiSent_ns is not None and caCode.startswith('PAPER_'):
                 cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,

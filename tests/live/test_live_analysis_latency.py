@@ -294,6 +294,209 @@ class AnalysisLatencyTests(unittest.TestCase):
         self.assertEqual(item._CurrencyAnalysis__paperTimings, {})
         self.assertIsNone(item._CurrencyAnalysis__paperEarlyAggTradeCloseTS)
 
+    def test_confirmed_no_trade_paper_routing_and_original_dummy_deduplication(self):
+        worker = analyzer.Analyzer('', MarketSnapshotIPC(), 0)
+        paper, paperIPC = ready(currency_analysis, 'PAPER_BTCUSDT')
+        normal, _ = ready(currency_analysis, 'NORMAL')
+        worker._Analyzer__currencyAnalysis = {'PAPER_BTCUSDT': paper, 'NORMAL': normal}
+        worker._Analyzer__marketDataSubscription = {'BTCUSDT': {'PAPER_BTCUSDT', 'NORMAL'}}
+        start = 1767225600
+        for target, row in rows(start).items():
+            paper.onDataStreamReceival(target, row)
+        paper.process(False)
+        timestamp = start + 60
+        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        receive = worker._Analyzer__far_onAggTradeStreamReceival
+        receive('OTHER', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+        receive('BINANCEAPI', 'BTCUSDT', dummy, confirmedNoTrade = True)
+        self.assertNotIn(timestamp, paper._CurrencyAnalysis__data_raw['aggTrade'])
+        receive('BINANCEAPI', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+        self.assertEqual(paper._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
+        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'], {})
+        for target, row in rows(timestamp).items():
+            if target != 'aggTrade':
+                paper.onDataStreamReceival(target, row)
+        paper.process(False)
+        accepted = len(paperIPC.outputs)
+        receive('BINANCEAPI', 'BTCUSDT', dummy)
+        receive('BINANCEAPI', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+        paper.process(False)
+        self.assertEqual(len(paperIPC.outputs), accepted)
+        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
+        self.assertIsNone(paper._CurrencyAnalysis__paperEarlyAggTradeCloseTS)
+
+    def test_confirmed_no_trade_rejects_startup_gaps_partial_previous_and_malformed_rows(self):
+        start = 1767225600
+        dummy = lambda ts: (ts, ts + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        for code in ('PAPER_BTCUSDT', 'NORMAL'):
+            item, _ = ready(currency_analysis, code)
+            item.onDataStreamReceival('aggTrade', dummy(start), paperEarlyClose = True, confirmedNoTrade = True)
+            self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'], {})
+        item, _ = ready(currency_analysis, 'PAPER_BTCUSDT')
+        item.onDataStreamReceival('aggTrade', rows(start, False)['aggTrade'])
+        item.onDataStreamReceival('aggTrade', dummy(start + 60), paperEarlyClose = True, confirmedNoTrade = True)
+        self.assertNotIn(start + 60, item._CurrencyAnalysis__data_raw['aggTrade'])
+        item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
+        invalid = [dummy(start + 120), rows(start + 60)['aggTrade'],
+                   dummy(start + 60)[:-2] + (False, currency_analysis.FORMATTEDDATATYPE_DUMMY)]
+        for row in invalid:
+            item.onDataStreamReceival('aggTrade', row, paperEarlyClose = True, confirmedNoTrade = True)
+        self.assertEqual(set(item._CurrencyAnalysis__data_raw['aggTrade']), {start})
+        item._CurrencyAnalysis__status = currency_analysis.STATUS_WAITINGDATAAVAILABLE
+        item.onDataStreamReceival('aggTrade', dummy(start + 60), paperEarlyClose = True, confirmedNoTrade = True)
+        self.assertNotIn(start + 60, item._CurrencyAnalysis__data_raw['aggTrade'])
+
+    def test_confirmed_no_trade_ranges_are_compressed_bounded_and_restart_cleared(self):
+        item, _ = ready(currency_analysis, 'PAPER_BTCUSDT')
+        start = 1767225600
+        item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
+        for index in range(1, 1600):
+            timestamp = start + index * 60
+            dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+            item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+        ranges = item._CurrencyAnalysis__paperNoTradeRanges
+        self.assertEqual(len(ranges), 1)
+        self.assertEqual(ranges[0], (start + 159 * 60, start + 1599 * 60))
+        # Separate quiet ranges have a count bound as well as a time bound.
+        for index in range(1600, 1800):
+            timestamp = start + index * 60
+            if index % 2:
+                dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+                item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+            else:
+                item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
+        self.assertLessEqual(len(ranges), 64)
+        item.restart({})
+        self.assertFalse(item._CurrencyAnalysis__paperNoTradeRanges)
+        self.assertFalse(item._CurrencyAnalysis__paperNoTradeCorrections)
+        self.assertFalse(item._CurrencyAnalysis__paperNoTradeQuarantined)
+
+    def test_confirmed_no_trade_matches_original_dummy_with_general_combined_and_nna(self):
+        from common.neural_networks.inference import createInferenceModel, createModel
+        settings = {key + '_Master': False for key in currency_analysis.analyzers.ANALYSES}
+        settings.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 2,
+                        NNA_Master = True, NNA_0_LineActive = True, NNA_0_NeuralNetworkCode = 'INTERVAL',
+                        NNA_0_Alpha = .5, NNA_0_Beta = 2, NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        config = {0: settings, 'combined': {'NNA_0': {'analysisType': 'NNA', 'nnCode': 'COMBINED'}}}
+        metadata, models = {}, {}
+        for code, scope in (('INTERVAL', 'interval'), ('COMBINED', 'combined')):
+            value = {'formatVersion': 2, 'analysisScope': scope, 'neuralNetworkType': 'MLP',
+                     'nKlines': 2, 'hiddenSize': 2, 'device': 'cpu',
+                     'inputs': [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]}
+            metadata[code] = value
+            models[code] = createInferenceModel(dict(value, stateDict = createModel(value).state_dict()))
+        analyses = []
+        with patch.object(currency_analysis, 'loadInferenceData', side_effect = lambda path, code: metadata[code]), \
+             patch.object(currency_analysis, 'getInferenceModel', side_effect = lambda path, code, data: models[code]):
+            for _ in range(2):
+                ipc = OutputIPC()
+                for target in TARGETS:
+                    ipc.currencies['BTCUSDT'][target + 's_availableRanges'] = [[0, 2000000000]]
+                item = currency_analysis.CurrencyAnalysis(ipc, 'PAPER_BTCUSDT', 'BTCUSDT', 'CONFIG', config, '', generationID = 1)
+                item._CurrencyAnalysis__checkDataAvailable()
+                item._CurrencyAnalysis__status = currency_analysis.STATUS_ANALYZING
+                analyses.append((item, ipc))
+        self.assertTrue(all(item.isPreparationValid() for item, _ in analyses))
+        start = 1767225600
+        for index in range(6):
+            timestamp = start + index * 60
+            batch = rows(timestamp)
+            if index:
+                batch['aggTrade'] = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+            for mode, (item, ipc) in enumerate(analyses):
+                for target, row in batch.items():
+                    flags = {'paperEarlyClose': True, 'confirmedNoTrade': True} if mode == 0 and index and target == 'aggTrade' else {}
+                    item.onDataStreamReceival(target, row, **flags)
+                item.process(False)
+        expected = [value['linearizedAnalysis'] for value in analyses[1][1].outputs]
+        actual = [value['linearizedAnalysis'] for value in analyses[0][1].outputs]
+        self.assertEqual(actual, expected)
+        self.assertTrue(actual)
+        self.assertIsNotNone(actual[-1]['0_NNA_0_NNA'])
+        self.assertIsNotNone(actual[-1]['combined_NNA_0_NNA'])
+        # A closed actual row arriving before causal replay replaces the provisional
+        # input without discarding previously generated ordinary/NNA/combined state.
+        item = analyses[0][0]
+        timestamp = start + 6 * 60
+        item.onDataStreamReceival('aggTrade', (timestamp, timestamp + 59) + (None,) * 6 +
+            (True, currency_analysis.FORMATTEDDATATYPE_DUMMY), paperEarlyClose = True, confirmedNoTrade = True)
+        engine = item._CurrencyAnalysis__combinedEngine
+        with patch('builtins.print'):
+            item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
+        self.assertIs(item._CurrencyAnalysis__combinedEngine, engine)
+        self.assertFalse(item._CurrencyAnalysis__paperNoTradeQuarantined)
+        self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], rows(timestamp)['aggTrade'])
+
+    def test_confirmed_no_trade_contradiction_rebuilds_without_republishing_history(self):
+        item, ipc = ready(currency_analysis, 'PAPER_BTCUSDT')
+        start = 1767225600
+        for target, row in rows(start).items():
+            item.onDataStreamReceival(target, row)
+        item.process(False)
+        timestamp = start + 60
+        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        for target, row in rows(timestamp).items():
+            if target == 'aggTrade':
+                item.onDataStreamReceival(target, dummy, paperEarlyClose = True, confirmedNoTrade = True)
+            else:
+                item.onDataStreamReceival(target, row)
+        item.process(False)
+        count = len(ipc.outputs)
+        # Even a partial actual row must be detected before reverse-order rejection.
+        actual = rows(timestamp, False)['aggTrade']
+        with patch('builtins.print') as report:
+            item.onDataStreamReceival('aggTrade', actual)
+        self.assertTrue(report.called)
+        self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
+        self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
+        self.assertEqual(item.getGenerationID(), 1)
+        item.process(True)
+        item.process(True)
+        self.assertTrue(item.isRunning())
+        self.assertFalse(item._CurrencyAnalysis__paperNoTradeQuarantined)
+        for target, row in rows(timestamp).items():
+            item.onDataStreamReceival(target, row)
+        item.process(False)
+        self.assertEqual(len(ipc.outputs), count)
+        self.assertTrue(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp][currency_analysis.ATINDEX_CLOSED])
+        for target, row in rows(timestamp + 60).items():
+            item.onDataStreamReceival(target, row)
+        item.process(False)
+        self.assertEqual(len(ipc.outputs), count + 1)
+        self.assertEqual(ipc.outputs[-1]['linearizedAnalysis']['OPENTIME'], timestamp + 60)
+
+    def test_confirmed_no_trade_worker_blocks_dispatch_before_deferred_recovery(self):
+        item, ipc = ready(currency_analysis, 'PAPER_BTCUSDT')
+        start = 1767225600
+        item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
+        timestamp = start + 60
+        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+        item._CurrencyAnalysis__analysisWorker = object()
+        item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
+        self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
+        item._CurrencyAnalysis__sendAnalysisFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalysisGeneration',
+            functionParams = {'linearizedAnalysis': {'OPENTIME': timestamp}})
+        self.assertEqual(ipc.outputs, [])
+        self.assertEqual(len(item._CurrencyAnalysis__deferredCalls), 1)
+        item._CurrencyAnalysis__analysisWorker = None
+        function, args = item._CurrencyAnalysis__deferredCalls.popleft()
+        with patch('builtins.print'):
+            function(*args)
+        self.assertEqual(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp], rows(timestamp)['aggTrade'])
+
+    def test_confirmed_no_trade_correction_overrides_delayed_dummy_history(self):
+        item, _ = ready(currency_analysis, 'PAPER_BTCUSDT')
+        timestamp = 1767225600
+        actual = rows(timestamp)['aggTrade']
+        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        item._CurrencyAnalysis__paperNoTradeCorrections[timestamp] = actual
+        item._CurrencyAnalysis__fetchRequests[1] = {'target': 'aggTrade', 'complete': False}
+        item._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 1,
+            {'result': 'SDF', 'data': [dummy], 'fetchRange': (timestamp, timestamp + 59)})
+        self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
+        self.assertEqual(item._CurrencyAnalysis__status, currency_analysis.STATUS_INITIALANALYZING)
+
     @unittest.skipUnless(os.environ.get('ATM_PAPER_RECEIPT_BENCHMARK') == '1', 'Opt-in receipt benchmark')
     def test_paper_receipt_interleaved_exact_baseline(self):
         revision = 'aa6f3c1'

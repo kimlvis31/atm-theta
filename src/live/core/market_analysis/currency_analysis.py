@@ -152,6 +152,11 @@ class CurrencyAnalysis:
         self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') else None
         self.__paperTimingPhase                  = sum(currencySymbol.encode('utf-8')) % 5
         self.__paperEarlyAggTradeCloseTS          = None
+        self.__paperNoTradeRanges                = deque()
+        self.__paperNoTradeCorrections           = {}
+        self.__paperNoTradeQuarantined           = False
+        self.__paperLastPublishedTS              = None
+        self.__paperReplaySuppressThroughTS      = None
         self.__status                            = STATUS_WAITINGSTREAM
         self.__needQueueAppend                   = False
         self.__inferenceClient                   = inferenceClient
@@ -345,6 +350,11 @@ class CurrencyAnalysis:
         if self.__paperTimings is not None:
             self.__paperTimings.clear()
         self.__paperEarlyAggTradeCloseTS = None
+        self.__paperNoTradeRanges.clear()
+        self.__paperNoTradeCorrections.clear()
+        self.__paperNoTradeQuarantined = False
+        self.__paperLastPublishedTS = None
+        self.__paperReplaySuppressThroughTS = None
         self.__cancelFetchRequests()
         self.__analysisQueue.clear()
         self.__needQueueAppend = False
@@ -521,11 +531,22 @@ class CurrencyAnalysis:
         return False
 
     def __sendAnalysisFAR(self, **parameters):
-        if not getattr(self, '_CurrencyAnalysis__dedicatedInference', False):
+        if getattr(self, '_CurrencyAnalysis__paperTimings', None) is None and not getattr(self, '_CurrencyAnalysis__dedicatedInference', False):
             return self.ipcA.sendFAR(**parameters)
         # Disposal and dispatch share one short lock; inference never owns it.
         with self.__analysisWorkerLock:
             if not self.__disposed:
+                if self.__paperTimings is not None:
+                    params = parameters.get('functionParams', {})
+                    isAnalysis = parameters.get('functionID') == 'onAnalysisGeneration'
+                    if self.__paperNoTradeQuarantined and (isAnalysis or 'data_agg' in params):
+                        return
+                    if isAnalysis:
+                        timestamp = params['linearizedAnalysis']['OPENTIME']
+                        suppressThrough = self.__paperReplaySuppressThroughTS
+                        if suppressThrough is not None and timestamp <= suppressThrough:
+                            return
+                        self.__paperLastPublishedTS = timestamp
                 return self.ipcA.sendFAR(**parameters)
 
     def __runAnalysisWorker(self, allowPrep):
@@ -644,13 +665,100 @@ class CurrencyAnalysis:
         self.__currencyAnalysisConfiguration = deepcopy(currencyAnalysisConfiguration)
         self.__initializeAnalysisControl(currencyAnalysisConfiguration = self.__currencyAnalysisConfiguration)
 
-    def onDataStreamReceival(self, target, stream, apiSent_ns = None, analyzerReceived_ns = None, paperEarlyClose = False):
+    def __paperNoTradeContains(self, timestamp):
+        return (timestamp not in self.__paperNoTradeCorrections
+                and any(begin <= timestamp <= end for begin, end in self.__paperNoTradeRanges))
+
+    def __recordPaperNoTrade(self, timestamp):
+        ranges = self.__paperNoTradeRanges
+        if ranges and ranges[-1][1] + KLINTERVAL_S == timestamp:
+            ranges[-1] = (ranges[-1][0], timestamp)
+        else:
+            ranges.append((timestamp, timestamp))
+        # Consecutive quiet minutes occupy one range; both range count and age are bounded.
+        cutoff = timestamp - 1440 * KLINTERVAL_S
+        while ranges and (len(ranges) > 64 or ranges[0][1] < cutoff):
+            ranges.popleft()
+        if ranges and ranges[0][0] < cutoff:
+            ranges[0] = (cutoff, ranges[0][1])
+
+    def __recoverPaperNoTrade(self, stream):
+        timestamp = stream[ATINDEX_OPENTIME]
+        print(termcolor.colored(f'[ANALYZER] Confirmed no-trade contradicted for {self.__currencyAnalysisCode}, generation {self.__generationID}, aggTrade {timestamp}; reconciling actual data', 'light_red'))
+        corrections = dict(self.__paperNoTradeCorrections)
+        corrections[timestamp] = _snapshotMarketRow(stream)
+        if len(corrections) > 64:
+            # Never silently forget a contradiction while history is being rebuilt.
+            self.__updateStatus(status = STATUS_ERROR)
+            return
+        if (self.__status == STATUS_ANALYZING and self.__combinedEngine is not None
+                and stream[ATINDEX_CLOSED]
+                and (self.__causalProcessed['aggTrade'] is None or self.__causalProcessed['aggTrade'][0] < timestamp)):
+            # Causal aggregation does not consume rows until replay. Its queued row can
+            # be replaced without rolling back ordinary/combined/NNA analysis state.
+            self.__paperNoTradeCorrections = corrections
+            self.__data_raw['aggTrade'][timestamp] = _snapshotMarketRow(stream)
+            if self.__stream['aggTrade']['lastStream'][0] == timestamp:
+                self.__stream['aggTrade']['lastStream'] = (timestamp, stream[ATINDEX_CLOSED])
+            self.__paperNoTradeQuarantined = False
+            return
+        seeds = {}
+        for target, control in self.__stream.items():
+            if control['lastStream'] is not None:
+                row = self.__data_raw[target].get(control['lastStream'][0])
+                if row is not None:
+                    seeds[target] = _snapshotMarketRow(row)
+        seeds['aggTrade'] = _snapshotMarketRow(stream)
+        ranges = deque(self.__paperNoTradeRanges)
+        published = self.__paperLastPublishedTS
+        suppressThrough = self.__paperReplaySuppressThroughTS
+        if published is not None:
+            suppressThrough = published if suppressThrough is None else max(suppressThrough, published)
+        subscribers, targets = dict(self.__subscribers), dict(self.__subscriberTargets)
+        self.__subscribers.clear()
+        self.__subscriberTargets.clear()
+        self.restart(self.__currencyAnalysisConfiguration)
+        self.__subscribers.update(subscribers)
+        self.__subscriberTargets.update(targets)
+        self.__paperNoTradeRanges = ranges
+        self.__paperNoTradeCorrections = corrections
+        self.__paperNoTradeQuarantined = True
+        self.__paperLastPublishedTS = published
+        self.__paperReplaySuppressThroughTS = suppressThrough
+        for target, row in seeds.items():
+            # Reuse the normal availability/fetch preparation without provisional startup data.
+            self.onDataStreamReceival(target, row)
+
+    def onDataStreamReceival(self, target, stream, apiSent_ns = None, analyzerReceived_ns = None, paperEarlyClose = False, confirmedNoTrade = False):
         #[1]: Error Raised Check
         if self.__disposed or self.__status == STATUS_ERROR:
             return
+        # Detect before worker deferral and reverse/early-close rejection. The same lock
+        # prevents a worker dispatch from escaping after the contradiction is observed.
+        contradiction = False
+        if self.__paperTimings is not None and target == 'aggTrade' and not confirmedNoTrade:
+            timestamp = stream[ATINDEX_OPENTIME]
+            if timestamp in self.__paperNoTradeCorrections and stream[ATINDEX_SOURCE] == FORMATTEDDATATYPE_DUMMY:
+                return
+            if self.__paperNoTradeContains(timestamp):
+                if stream[ATINDEX_SOURCE] == FORMATTEDDATATYPE_DUMMY:
+                    if not self.__paperNoTradeQuarantined:
+                        return
+                if any(value is not None and value != 0 for value in stream[ATINDEX_QUANTITYBUY:ATINDEX_CLOSED]):
+                    contradiction = True
+                    with self.__analysisWorkerLock:
+                        self.__paperNoTradeQuarantined = True
         if self.__analysisWorker is not None:
-            self.__deferMutation(self.onDataStreamReceival, target, _snapshotMarketRow(stream), apiSent_ns, analyzerReceived_ns, paperEarlyClose)
+            self.__deferMutation(self.onDataStreamReceival, target, _snapshotMarketRow(stream), apiSent_ns, analyzerReceived_ns, paperEarlyClose, confirmedNoTrade)
             return
+        if contradiction:
+            self.__recoverPaperNoTrade(stream)
+            return
+        if (self.__paperTimings is not None and target == 'aggTrade'
+                and stream[ATINDEX_OPENTIME] in self.__paperNoTradeCorrections):
+            previousCorrection = self.__paperNoTradeCorrections[stream[ATINDEX_OPENTIME]]
+            if not previousCorrection[ATINDEX_CLOSED] or stream[ATINDEX_CLOSED]:
+                self.__paperNoTradeCorrections[stream[ATINDEX_OPENTIME]] = _snapshotMarketRow(stream)
         
         #[2]: Instances
         sControl    = self.__stream
@@ -660,6 +768,16 @@ class CurrencyAnalysis:
         paperTimings = self.__paperTimings
         if paperEarlyClose and (paperTimings is None or target != 'aggTrade' or not stream_closed):
             return
+        if confirmedNoTrade:
+            previous = sControl_dt['lastStream']
+            if (not paperEarlyClose or paperTimings is None or target != 'aggTrade'
+                    or self.__status != STATUS_ANALYZING or self.__paperNoTradeQuarantined
+                    or not stream_closed or len(stream) != ATINDEX_SOURCE + 1
+                    or stream[ATINDEX_SOURCE] != FORMATTEDDATATYPE_DUMMY
+                    or any(value is not None for value in stream[ATINDEX_QUANTITYBUY:ATINDEX_CLOSED])
+                    or stream[ATINDEX_CLOSETIME] != stream_openTime + KLINTERVAL_S - 1
+                    or previous is None or not previous[1] or previous[0] + KLINTERVAL_S != stream_openTime):
+                return
         if paperTimings is not None and target == 'aggTrade' and stream_openTime == self.__paperEarlyAggTradeCloseTS:
             return
         arrival_ns = ((analyzerReceived_ns if type(analyzerReceived_ns) is int else time.perf_counter_ns())
@@ -720,7 +838,9 @@ class CurrencyAnalysis:
                         
         #[5]: Data Record
         if discontinuity != _STREAMCONTINUITY_REVERSE:
-            if paperEarlyClose:
+            if confirmedNoTrade:
+                self.__recordPaperNoTrade(stream_openTime)
+            elif paperEarlyClose:
                 self.__paperEarlyAggTradeCloseTS = stream_openTime
             #[5-1]: Last Stream Record
             sControl_dt['lastStream'] = (stream_openTime, stream_closed)
@@ -808,7 +928,8 @@ class CurrencyAnalysis:
                 dl_openTime = dl[dIdx_openTime]
                 if dl_openTime not in dRaw_target:
                     dTSs_raw[target].append(dl_openTime)
-                dRaw_target[dl_openTime] = _snapshotMarketRow(dl)
+                correction = self.__paperNoTradeCorrections.get(dl_openTime) if target == 'aggTrade' else None
+                dRaw_target[dl_openTime] = _snapshotMarketRow(correction if correction is not None else dl)
         except (TypeError, ValueError, IndexError, KeyError):
             self.__updateStatus(status = STATUS_ERROR)
             return
@@ -1194,6 +1315,8 @@ class CurrencyAnalysis:
 
     def __updateStatus(self, status):
         self.__status = status
+        if status == STATUS_ANALYZING and self.__paperTimings is not None:
+            self.__paperNoTradeQuarantined = False
         if status == STATUS_ERROR:
             self.__resetSubscribers()
             self.__releaseWork()
