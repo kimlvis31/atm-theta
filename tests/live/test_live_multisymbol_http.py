@@ -11,6 +11,8 @@ methods with fixed offline 50-symbol inputs; raw scan/full-format samples print.
 ATM_BINANCE_TIMEOUT_SPEED=1 compares unchanged 00da98e and candidate Binance timeout paths.
 ATM_CONNECTION_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate connection
 checks and initialized available/unavailable/recovery paths with offline inputs.
+ATM_FIRST_OPEN_1122_SPEED=1 compares unchanged c70ec9f and candidate first-open
+search and full queue paths with offline normal and structured -1122 responses.
 """
 import json
 import io
@@ -2163,6 +2165,256 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
             diagnostic_present=diagnostics,
             original_timeout_reproduction=reproduction,
             limitation='Complete unchanged sources; baseline is HEAD when it reproduces the original teardown, otherwise the specified pre-fix revision. Alternating order, fixed wall-clock input. gc.collect runs before each timed sample; GC remains enabled and generation collection deltas are recorded per sample. Steady scope includes actual checks; full scope includes actual initialization/config/logger, available/unavailable/recovery handlers and 50 subscription backup entries. External sockets, clients, websocket manager, executor, files, IPC and print are memory substitutes; startup sleep is suppressed. No real network/terminal latency.')), flush=True)
+
+
+class FirstOpen1122Checkpoint(unittest.TestCase):
+    """Actual first-open methods with structured Binance errors and offline clients."""
+    def error(self, code=-1122, status=400, headers=None, api_error=True):
+        import requests
+        from binance.exceptions import BinanceAPIException
+        response = requests.Response()
+        response.status_code = status
+        response.headers.update(headers or {})
+        response._content = json.dumps({'code': code, 'msg': 'offline symbol failure'}).encode()
+        error = BinanceAPIException(response, status, response.text)
+        if not api_error:
+            other = RuntimeError('offline error mentioning -1122')
+            other.code, other.status_code, other.response = code, status, response
+            return other
+        return error
+
+    def api(self, module, failure_stage=None, error=None):
+        from types import SimpleNamespace
+        api = module.BinanceAPIManager.__new__(module.BinanceAPIManager)
+        api._BinanceAPIManager__binance_fetchBlock = False
+        api._BinanceAPIManager__logger = lambda **kwargs: None
+        api._BinanceAPIManager__checkAPIRateLimit = lambda **kwargs: True
+        calls = []
+        def fetch(**kwargs):
+            calls.append(kwargs)
+            if kwargs['symbol'] == 'ONTUSDT' and kwargs['interval'] == failure_stage:
+                raise error
+            # Valid nesting boundaries for month/day/hour/minute search.
+            return [[int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp())*1000]]
+        client = SimpleNamespace(futures_historical_klines=fetch,
+                                 futures_open_interest_hist=lambda **kwargs: [dict(
+                                     timestamp=START*1000, sumOpenInterest='1', sumOpenInterestValue='2')],
+                                 futures_global_longshort_ratio=lambda **kwargs: [dict(
+                                     timestamp=START*1000, longShortRatio='3')])
+        api._BinanceAPIManager__binance_client_default = client
+        api._BinanceAPIManager__binance_firstOpenTSSearchRequests = {}
+        api._BinanceAPIManager__binance_firstOpenTSSearchQueue = {}
+        api._BinanceAPIManager__binance_firstOpenTSSearchQueue_lastUpdated_ns = 0
+        api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols = {
+            symbol: {'status': 'TRADING'} for symbol in ('ONTUSDT', 'THETAUSDT')}
+        api._BinanceAPIManager__binance_visionExecutor = None
+        api._BinanceAPIManager__binance_fetchRequests_currentTarget = None
+        api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+        api._BinanceAPIManager__fetchDispatches = {}
+        api._BinanceAPIManager__fetchDispatchRows = 0
+        api._BinanceAPIManager__fetchDispatchID = 0
+        api._BinanceAPIManager__fetchDispatchLastProbe = 0
+        api._BinanceAPIManager__interruptedDMFetchRequest = None
+        messages = []
+        api.ipcA = SimpleNamespace(sendFARR=lambda **kwargs: messages.append(kwargs))
+        return api, calls, messages
+
+    def queued(self, module, failure_stage=None, error=None, symbols=('ONTUSDT', 'THETAUSDT')):
+        api, calls, messages = self.api(module, failure_stage, error)
+        for index, symbol in enumerate(symbols):
+            api._BinanceAPIManager__far_addFirstOpenTSSearchRequest('DATAMANAGER', index, symbol, 'kline')
+        return api, calls, messages
+
+    def process(self, api):
+        api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+        api._BinanceAPIManager__processFirstOpenTSSearchRequests()
+
+    def metric(self, api):
+        task = {'status': 'pending', 'fetchTarget': (START, START+59)}
+        api._BinanceAPIManager__handleFetchTask_REST_metric('THETAUSDT', 'dm', task, True, 9)
+        return task
+
+    def test_all_four_stages_only_structured_nonlimit_1122_is_local(self):
+        from live.core.exchange import binance_api
+        cases = [(-1122, 400, {}, True, False), (-1122, 404, {}, True, False),
+                 (-1122, 418, {}, True, True), (-1122, 429, {}, True, True),
+                 (-1122, 503, {}, True, True), (-1122, 200, {}, True, True),
+                 (-1122, 400, {'Retry-After': '0'}, True, True),
+                 (-1122, 400, {'retry-after': ''}, True, True),
+                 (-1121, 400, {}, True, True), ('-1122', 400, {}, True, True),
+                 (-1122, 400, {}, False, True)]
+        for stage in ('1M', '1d', '1h', '1m'):
+            for code, status, headers, api_error, blocked in cases:
+                with self.subTest(stage=stage, code=code, status=status, headers=headers, api_error=api_error):
+                    api, calls, messages = self.api(binance_api, stage, self.error(code, status, headers, api_error))
+                    self.assertIsNone(api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT'))
+                    self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, blocked)
+                    self.assertEqual(len(calls), ('1M', '1d', '1h', '1m').index(stage)+1)
+                    self.assertFalse(messages)
+            api, calls, _ = self.api(binance_api, stage, TimeoutError('offline timeout'))
+            self.assertIsNone(api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT'))
+            self.assertTrue(api._BinanceAPIManager__binance_fetchBlock)
+
+    def test_existing_block_and_next_minute_retry_other_symbol_and_metric(self):
+        from live.core.exchange import binance_api
+        api, calls, _ = self.api(binance_api, '1M', self.error())
+        api._BinanceAPIManager__binance_fetchBlock = True
+        self.assertIsNone(api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT'))
+        self.assertTrue(api._BinanceAPIManager__binance_fetchBlock)
+        self.assertFalse(calls)
+        for stage in ('1M', '1d', '1h', '1m'):
+            with self.subTest(stage=stage):
+                api, calls, messages = self.queued(binance_api, stage, self.error())
+                clock = [START+7]
+                with patch.object(binance_api.time, 'time_ns', side_effect=lambda: clock[0]*10**9):
+                    self.process(api)
+                    request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']
+                    self.assertEqual(request['_status'], 'pending')
+                    self.assertEqual(request['_waitUntil'], START+60)
+                    self.assertEqual([row['functionResult']['symbol'] for row in messages], ['THETAUSDT'])
+                    self.assertEqual(self.metric(api)['status'], 'complete')
+                    before = len(calls)
+                    clock[0] = START+59
+                    self.process(api)
+                    self.assertEqual(len(calls), before)
+                    clock[0] = START+60
+                    self.process(api)
+                    self.assertGreater(len(calls), before)
+                    self.assertEqual(request['_waitUntil'], START+120)
+                    self.assertFalse(api._BinanceAPIManager__binance_fetchBlock)
+
+    def test_1122_diagnostic_metadata_and_unknown_response_fields(self):
+        from live.core.exchange import binance_api
+        marker = 'private-retry-header-marker'
+        cases = [(400, {}, '400', 'False', True),
+                 (400, {'Retry-After': marker}, '400', 'True', False),
+                 (429, {'retry-after': marker}, '429', 'True', False),
+                 (400, None, '400', 'unknown', False),
+                 ('400', {}, 'unknown', 'False', False),
+                 (400.0, {}, 'unknown', 'False', False),
+                 (True, {}, 'unknown', 'False', False),
+                 (None, {}, 'unknown', 'False', False)]
+        for status, headers, logged_status, logged_retry, skipped in cases:
+            with self.subTest(status=status, status_type=type(status).__name__, headers=headers):
+                error = self.error()
+                error.status_code = status
+                error.response.headers = headers
+                api, calls, _ = self.api(binance_api, '1M', error)
+                logger = Mock()
+                api._BinanceAPIManager__logger = logger
+                self.assertIsNone(api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT'))
+                self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, not skipped)
+                self.assertEqual(len(calls), 1)
+                diagnostics = [call.kwargs['message'] for call in logger.call_args_list
+                               if call.kwargs.get('logType') == 'Diagnostic']
+                self.assertEqual(len(diagnostics), 1)
+                message = diagnostics[0]
+                self.assertIn('First Open TS Invalid Symbol Status Error Classification', message)
+                self.assertRegex(message, r'Symbol:\s+ONTUSDT\b')
+                self.assertRegex(message, rf'HTTP Status:\s+{logged_status}\b')
+                self.assertRegex(message, rf'Retry-After Present:\s+{logged_retry}\b')
+                self.assertRegex(message, rf'Global Fetch Block Skipped:\s+{skipped}\b')
+                for call in logger.call_args_list:
+                    self.assertNotIn(marker, call.kwargs['message'])
+
+    def variants(self):
+        import subprocess
+        import types
+        from pathlib import Path
+        from live.core.exchange import binance_api
+        source = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        original = subprocess.check_output(['git', '-C', str(root), 'show', 'c70ec9f:'+source.relative_to(root).as_posix()])
+        candidate = source.read_bytes()
+        variants = {}
+        for name, data in (('original', original), ('candidate', candidate)):
+            module = types.ModuleType('_first_open_1122_'+name)
+            module.__file__ = str(source)
+            exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module
+        return original, candidate, variants
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_1122_SPEED') == '1',
+                         'Explicit offline historical first-open -1122 comparison required')
+    def test_original_global_block_and_candidate_other_symbol_progress(self):
+        _, _, variants = self.variants()
+        for name, module in variants.items():
+            with self.subTest(variant=name):
+                api, calls, messages = self.queued(module, '1M', self.error())
+                with patch.object(module.time, 'time_ns', return_value=(START+7)*10**9):
+                    self.process(api)
+                    task = self.metric(api)
+                blocked = name == 'original'
+                self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, blocked)
+                self.assertEqual(task['status'], 'pending' if blocked else 'complete')
+                symbols = [row['functionResult']['symbol'] for row in messages
+                           if 'firstOpenTS' in row['functionResult']]
+                self.assertEqual(symbols, [] if blocked else ['THETAUSDT'])
+                self.assertEqual(len(calls), 1 if blocked else 5)
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_1122_SPEED') == '1',
+                         'Explicit offline first-open -1122 benchmark required')
+    def test_first_open_1122_original_and_candidate_speed(self):
+        import hashlib
+        import statistics
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Benchmark must not enable network probes')
+        original, candidate, variants = self.variants()
+        records, outcomes = [], {}
+        for scope in ('search_normal', 'search_1122', 'full_queue_normal', 'full_queue_1122'):
+            for iteration in range(105):
+                pair_work = {}
+                for name in (('original', 'candidate') if iteration % 2 == 0 else ('candidate', 'original')):
+                    module = variants[name]
+                    failed = scope.endswith('1122')
+                    stage = '1M' if failed else None
+                    if scope == 'full_queue_1122':
+                        api, calls, messages = self.queued(module, stage, self.error(), symbols=('ONTUSDT',))
+                    else:
+                        api, calls, messages = (self.queued if scope.startswith('full_queue') else self.api)(
+                            module, stage, self.error() if failed else None)
+                    with patch.object(module.time, 'time_ns', return_value=(START+7)*10**9):
+                        started = time.perf_counter_ns()
+                        if scope.startswith('full_queue'):
+                            self.process(api)
+                            if failed:
+                                result = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']['_status']
+                            else:
+                                result = self.metric(api)['status']
+                        else:
+                            result = api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT')
+                        elapsed = time.perf_counter_ns()-started
+                    blocked = failed and name == 'original'
+                    self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, blocked)
+                    if scope.startswith('full_queue'):
+                        self.assertEqual(result, 'pending' if failed else 'complete')
+                        symbols = [row['functionResult'].get('symbol') for row in messages
+                                   if 'firstOpenTS' in row['functionResult']]
+                        self.assertEqual(symbols, [] if failed else ['ONTUSDT', 'THETAUSDT'])
+                        self.assertEqual(len(calls), 1 if failed else 8)
+                        self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchQueue)
+                        if failed:
+                            request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']
+                            self.assertEqual(request['_waitUntil'], START+60)
+                            self.assertFalse(messages)
+                    else:
+                        self.assertEqual(result, None if failed else int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()))
+                        self.assertEqual(len(calls), 1 if failed else 4)
+                    outcomes[scope+'_'+name] = dict(blocked=bool(blocked), result=result, requests=len(calls))
+                    pair_work[name] = dict(requests=calls, responses=messages, result=result)
+                    if iteration >= 5:
+                        records.append(dict(scope=scope, variant=name, iteration=iteration, elapsed_ns=elapsed))
+                self.assertEqual(pair_work['original'], pair_work['candidate'], 'Timed variants must perform identical work')
+        summary = []
+        for scope in ('search_normal', 'search_1122', 'full_queue_normal', 'full_queue_1122'):
+            for name in variants:
+                values = [row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]
+                summary.append(dict(scope=scope, variant=name, n=len(values), mean_ns=statistics.mean(values), p50_ns=statistics.median(values)))
+        print(json.dumps(dict(event='first_open_1122_benchmark', baseline_revision='c70ec9f',
+            original_sha256=hashlib.sha256(original).hexdigest(), candidate_sha256=hashlib.sha256(candidate).hexdigest(),
+            summary=summary, samples=records, outcomes=outcomes, warmups_per_variant_scope=5,
+            external_requests=0, database_access=False,
+            limitation='Complete unchanged sources; 100 alternating measured pairs after five warmup pairs per scope. Identical offline input and per-pair request/response/result equality asserted. Instance initialization and request registration excluded. Search scope executes actual search. Normal full queue includes two kline requests and another-symbol pending Metric handler through FARR enqueue; error full queue contains only one failing kline request, queue update, processing and next-minute scheduling in both variants. Fixed clock. Global-block impact on other pending work is checked separately as regression, outside timings.')),
+            flush=True)
 
 
 class OfflineRetryWindow(unittest.TestCase):

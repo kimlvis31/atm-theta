@@ -1475,6 +1475,30 @@ class BinanceAPIManager:
         #[3]: Processed Symbols Handling
         self.__handleProcessedFirstOpenTSRequestsAndQueues(symbols_processed = symbols_processed)
 
+    def __applyFirstOpenTSErrorFetchBlock(self, symbol, error):
+        if not (isinstance(error, binance.exceptions.BinanceAPIException)
+                and type(getattr(error, 'code', None)) is int and error.code == -1122):
+            self.__binance_fetchBlock = True
+            return
+
+        statusCode        = getattr(error, 'status_code', None)
+        responseHeaders   = getattr(getattr(error, 'response', None), 'headers', None)
+        retryAfterPresent = None
+        if (isinstance(responseHeaders, (dict, requests.structures.CaseInsensitiveDict))
+                and all(isinstance(header, str) for header in responseHeaders)):
+            retryAfterPresent = any(header.lower() == 'retry-after' for header in responseHeaders)
+        skipGlobalBlock = (type(statusCode) is int and 400 <= statusCode < 500
+                           and statusCode not in (418, 429) and retryAfterPresent is False)
+        if not skipGlobalBlock:
+            self.__binance_fetchBlock = True
+        self.__logger(message = (f"First Open TS Invalid Symbol Status Error Classification\n"
+                                 f" * Symbol:                    {symbol}\n"
+                                 f" * HTTP Status:               {statusCode if type(statusCode) is int else 'unknown'}\n"
+                                 f" * Retry-After Present:       {retryAfterPresent if retryAfterPresent is not None else 'unknown'}\n"
+                                 f" * Global Fetch Block Skipped: {skipGlobalBlock}"),
+                      logType = 'Diagnostic',
+                      color   = 'light_yellow')
+
     def __searchKlineFirstOpenTS(self, symbol):
         #[1]: Fetch Block Check
         if self.__binance_fetchBlock: return None
@@ -1517,7 +1541,7 @@ class BinanceAPIManager:
                                        f" * Detailed Trace: {traceback.format_exc()}"),
                             logType = 'Error', 
                             color   = 'light_red')
-                self.__binance_fetchBlock = True
+                self.__applyFirstOpenTSErrorFetchBlock(symbol, e)
                 return None
             #[3-1-3]: Check Fetch Result
             if fetchedKlines is None:
@@ -1556,7 +1580,7 @@ class BinanceAPIManager:
                                    f" * Detailed Trace: {traceback.format_exc()}"),
                         logType = 'Error', 
                         color   = 'light_red')
-            self.__binance_fetchBlock = True
+            self.__applyFirstOpenTSErrorFetchBlock(symbol, e)
             return None
         #------[3-2-3]: Check Fetch Result
         if not fetchedKlines:
@@ -1580,7 +1604,7 @@ class BinanceAPIManager:
                                       verifyFirstTS = False)
         except Exception as e:
             fetchedKlines = None
-            self.__binance_fetchBlock = True
+            self.__applyFirstOpenTSErrorFetchBlock(symbol, e)
             func_logger(message = (f"An Unexpected Error Occurred While Attempting To Fetch Klines For A First Open TS Search\n"
                                    f" * Symbol:         {symbol}\n"
                                    f" * Error:          {e}\n"
@@ -1610,7 +1634,7 @@ class BinanceAPIManager:
                                       verifyFirstTS = False)
         except Exception as e:
             fetchedKlines = None
-            self.__binance_fetchBlock = True
+            self.__applyFirstOpenTSErrorFetchBlock(symbol, e)
             func_logger(message = (f"An Unexpected Error Occurred While Attempting To Fetch Klines For A First Open TS Search\n"
                                    f" * Symbol:         {symbol}\n"
                                    f" * Error:          {e}\n"
