@@ -5,8 +5,10 @@ is needed; constructor/startup are never invoked on the production manager.
 """
 import ast
 from copy import deepcopy
+from contextlib import ExitStack
 import json
 from pathlib import Path
+import pickle
 import statistics
 import subprocess
 import threading
@@ -14,6 +16,8 @@ import time
 import types
 import unittest
 from unittest.mock import Mock, patch
+
+import requests
 
 from live.core.exchange.account_shadow_stream import AccountShadowStream
 
@@ -38,11 +42,15 @@ def manager_class(revision='current'):
     # Production methods compiled unchanged; their constructor has network and
     # IPC ownership and deliberately is not part of these offline fixtures.
     names = {'__readActivatedAccountsData', 'enableAccountShadow',
-             'getAccountShadowDiagnostics', '__processAccountShadowStreams'}
+             'getAccountShadowDiagnostics', '__processAccountShadowStreams',
+             '__far_generateAccountInstance', '__far_removeAccountInstance',
+             '__accountShadowLog', '__activationError', '__closeAccountClient',
+             '__far_getAccountStreamDiagnostics'}
     definition.body = [node for node in definition.body
                        if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {'time': time, '_BINANCE_RATELIMITTYPE_REQUESTWEIGHT': 'REQUEST_WEIGHT',
-                 '_BINANCE_ACCOUNTDATAREADTOLERATEDCONSECUTIVEFAILS': 3}
+                 '_BINANCE_ACCOUNTDATAREADTOLERATEDCONSECUTIVEFAILS': 3,
+                 'binance': types.SimpleNamespace(Client=Mock()), 'requests': requests}
     exec(compile(ast.Module(body=[definition], type_ignores=[]), SOURCE, 'exec'), namespace)
     return namespace['BinanceAPIManager']
 
@@ -57,13 +65,39 @@ def manager_fixture(cls):
               'binance_client_users': {'offline': {'accountInstance': client,
                                                  'nConsecutiveDataReadFails': 0}},
               'accountShadowStreams': {}, 'checkAPIRateLimit': Mock(return_value=True)}
+    values.update(connection_serverAvailable=True, binance_createdOrders={},
+                  binance_activatedAccounts_maxActivation=10,
+                  computeActivatedAccountsDataReadInterval=Mock(), logger=Mock())
     for key, value in values.items():
         setattr(manager, PREFIX + '__' + key, value)
     manager.ipcA = types.SimpleNamespace(sendFAR=Mock())
     return manager, client
 
 
+def baseline_stream_class():
+    """Load original observer and comparison engine without changing either."""
+    modules = {}
+    for name, path in (('engine', 'src/live/core/trading/accounts/account_shadow.py'),
+                       ('stream', 'src/live/core/exchange/account_shadow_stream.py')):
+        source = subprocess.run(['git', '--no-replace-objects', 'show', 'd6a40d2:' + path],
+                                cwd=ROOT, check=True, capture_output=True, text=True,
+                                encoding='utf-8').stdout
+        namespace = {'__name__': 'offline_baseline_' + name}
+        exec(compile(source, 'd6a40d2:' + path, 'exec'), namespace)
+        modules[name] = namespace
+    modules['stream']['AccountShadow'] = modules['engine']['AccountShadow']
+    return modules['stream']['AccountShadowStream']
+
+
 class AccountStreamTests(unittest.TestCase):
+    def setUp(self):
+        # Neither lifecycle tests nor timing measurements may reach an endpoint.
+        self.offline = ExitStack()
+        self.addCleanup(self.offline.close)
+        for target in ('socket.socket', 'socket.create_connection',
+                       'requests.sessions.Session.request'):
+            self.offline.enter_context(patch(target, side_effect=AssertionError('network forbidden')))
+
     def observer(self, **kwargs):
         shadow = kwargs.pop('shadow', Mock())
         shadow.compare.return_value = {'mismatches': 0}
@@ -74,7 +108,7 @@ class AccountStreamTests(unittest.TestCase):
         with patch.object(AccountShadowStream, 'start') as start:
             self.assertTrue(manager.enableAccountShadow('offline'))
             self.assertFalse(manager.enableAccountShadow('unknown', enabled=True))
-            self.assertEqual(manager.getAccountShadowDiagnostics('offline'), {'status': 'disabled'})
+            self.assertEqual(manager.getAccountShadowDiagnostics('offline')['status'], 'disabled')
             start.assert_not_called()
         client.futures_account.assert_not_called()
 
@@ -85,10 +119,136 @@ class AccountStreamTests(unittest.TestCase):
             self.assertTrue(manager.enableAccountShadow('offline', enabled=True))
             start.assert_called_once()
         stream = getattr(manager, PREFIX + '__accountShadowStreams')['offline']
-        with patch.object(stream, 'stop') as stop:
+        with patch.object(stream, 'stop', wraps=stream.stop) as stop:
             manager.enableAccountShadow('offline', enabled=False)
             stop.assert_called_once()
-        self.assertEqual(manager.getAccountShadowDiagnostics('offline'), {'status': 'disabled'})
+        self.assertEqual(manager.getAccountShadowDiagnostics('offline')['status'], 'stopped')
+
+    def activation(self, manager, client=None):
+        client = client or Mock(API_KEY='OFFLINEKEY')
+        client.get_account.return_value = {'uid': 'OFFLINE_UID'}
+        client.get_account_api_permissions.return_value = {'enableFutures': True}
+        namespace = getattr(manager, PREFIX + '__far_generateAccountInstance').__globals__
+        namespace['binance'].Client = Mock(return_value=client)
+        return namespace['binance'].Client, client
+
+    def activate(self, manager):
+        return getattr(manager, PREFIX + '__far_generateAccountInstance')(
+            'TRADEMANAGER', 'OFFLINE_REQUEST', 'offline', 'OFFLINE_UID',
+            'OFFLINEKEY', 'OFFLINESECRET')
+
+    def test_successful_activation_starts_observer_once_and_removal_stops(self):
+        manager, _ = manager_fixture(manager_class())
+        _, client = self.activation(manager)
+        with patch.object(AccountShadowStream, 'start') as start:
+            self.assertEqual(self.activate(manager), {'result': True, 'failType': None})
+            start.assert_called_once()
+            self.assertTrue(manager.enableAccountShadow('offline', enabled=True))
+            start.assert_called_once()
+        stream = getattr(manager, PREFIX + '__accountShadowStreams')['offline']
+        with patch.object(stream, 'stop') as stop:
+            result = getattr(manager, PREFIX + '__far_removeAccountInstance')(
+                'TRADEMANAGER', localID='offline')
+            self.assertTrue(result['result'])
+            stop.assert_called_once()
+        client.futures_create_order.assert_not_called()
+        client.futures_cancel_order.assert_not_called()
+        client.futures_account.assert_not_called()
+
+    def test_observer_start_failure_keeps_authenticated_account_and_rest(self):
+        manager, _ = manager_fixture(manager_class())
+        _, client = self.activation(manager)
+        client.futures_account.return_value = deepcopy(SNAPSHOT)
+        with patch.object(AccountShadowStream, 'start', side_effect=RuntimeError('OFFLINEKEY OFFLINESECRET')):
+            result = self.activate(manager)
+        self.assertTrue(result['result'])
+        self.assertIn('offline', getattr(manager, PREFIX + '__binance_activatedAccounts_LocalIDs'))
+        getattr(manager, PREFIX + '__readActivatedAccountsData')()
+        self.assertEqual(manager.ipcA.sendFAR.call_count, 1)
+        self.assertNotIn('OFFLINEKEY', json.dumps(manager.getAccountShadowDiagnostics('offline')))
+        self.assertNotIn('OFFLINESECRET', json.dumps(manager.getAccountShadowDiagnostics('offline')))
+        client.futures_create_order.assert_not_called()
+
+    def test_activation_errors_identify_stage_without_exception_or_credentials(self):
+        stages = ('CLIENT_SETUP', 'GET_ACCOUNT', 'GET_API_PERMISSIONS')
+        for stage in stages:
+            with self.subTest(stage=stage):
+                manager, _ = manager_fixture(manager_class())
+                factory, client = self.activation(manager)
+                sensitive = RuntimeError('OFFLINEKEY OFFLINESECRET https://secret.invalid/body')
+                if stage == 'CLIENT_SETUP':
+                    factory.side_effect = sensitive
+                elif stage == 'GET_ACCOUNT':
+                    client.get_account.side_effect = sensitive
+                else:
+                    client.get_account_api_permissions.side_effect = sensitive
+                with patch.object(AccountShadowStream, 'start') as start:
+                    result = self.activate(manager)
+                    start.assert_not_called()
+                self.assertFalse(result['result'])
+                self.assertEqual(result['failType'], 'ACTIVATIONERROR')
+                self.assertEqual(result['errorStage'], stage)
+                self.assertIsInstance(result['errorCode'], str)
+                encoded = json.dumps(result)
+                for token in ('OFFLINEKEY', 'OFFLINESECRET', 'secret.invalid'):
+                    self.assertNotIn(token, encoded)
+                self.assertEqual(result.get('errorMessage', result['errorCode']), result['errorCode'])
+                client.futures_create_order.assert_not_called()
+
+    def test_failed_rest_never_publishes_snapshot_or_changes_order_state(self):
+        manager, client = manager_fixture(manager_class())
+        stream = Mock()
+        getattr(manager, PREFIX + '__accountShadowStreams')['offline'] = stream
+        orders = {'ATMTHETA_OFFLINE': {'localID': 'offline', 'status': 'NEW'}}
+        setattr(manager, PREFIX + '__binance_createdOrders', orders)
+        client.futures_account.side_effect = RuntimeError('OFFLINEKEY OFFLINESECRET')
+        getattr(manager, PREFIX + '__readActivatedAccountsData')()
+        manager.ipcA.sendFAR.assert_not_called()
+        stream.submitSnapshot.assert_not_called()
+        stream.recordRESTFailure.assert_called_once()
+        self.assertEqual(orders, {'ATMTHETA_OFFLINE': {'localID': 'offline', 'status': 'NEW'}})
+
+    def test_failed_reauthentication_preserves_existing_observer_and_client(self):
+        manager, existing_client = manager_fixture(manager_class())
+        existing_stream = Mock()
+        getattr(manager, PREFIX + '__accountShadowStreams')['offline'] = existing_stream
+        _, rejected_client = self.activation(manager)
+        rejected_client.get_account.side_effect = RuntimeError('OFFLINESECRET')
+        result = self.activate(manager)
+        self.assertFalse(result['result'])
+        self.assertIs(getattr(manager, PREFIX + '__accountShadowStreams')['offline'], existing_stream)
+        self.assertIs(getattr(manager, PREFIX + '__binance_client_users')['offline']['accountInstance'],
+                      existing_client)
+        existing_stream.stop.assert_not_called()
+        rejected_client.close_connection.assert_called_once()
+
+    def test_observer_stop_error_cannot_block_account_removal(self):
+        manager, _ = manager_fixture(manager_class())
+        stream = Mock()
+        stream.stop.side_effect = RuntimeError('OFFLINESECRET')
+        stream.diagnostics.return_value = {'status': 'stopping', 'accountID': 'account-1'}
+        getattr(manager, PREFIX + '__accountShadowStreams')['offline'] = stream
+        result = getattr(manager, PREFIX + '__far_removeAccountInstance')('TRADEMANAGER', localID='offline')
+        self.assertTrue(result['result'])
+        self.assertNotIn('offline', getattr(manager, PREFIX + '__binance_client_users'))
+        self.assertNotIn('offline', getattr(manager, PREFIX + '__accountShadowStreams'))
+        self.assertNotIn('OFFLINESECRET', json.dumps(manager.getAccountShadowDiagnostics('offline')))
+
+    def test_diagnostics_ipc_accepts_dispatcher_request_id_and_redacts_account_identity(self):
+        manager, _ = manager_fixture(manager_class())
+        with patch.object(AccountShadowStream, 'start') as start:
+            manager.enableAccountShadow('offline', enabled=True)
+            start.assert_called_once()
+        handler = getattr(manager, PREFIX + '__far_getAccountStreamDiagnostics')
+        result = handler('MAIN', 'REQ1', localID='offline')
+        self.assertTrue(result['result'])
+        self.assertEqual(result['diagnostics']['accountID'], 'account-1')
+        self.assertNotIn('OFFLINEKEY', json.dumps(result))
+        self.assertNotIn('offline', json.dumps(result))
+        unspecified = handler('MAIN', 'REQ2')
+        self.assertEqual(unspecified, {'result': False})
+        self.assertFalse(handler('TRADEMANAGER', 'REQ3', localID='offline')['result'])
+        self.assertFalse(handler('MAIN', 'REQ4', localID=[])['result'])
 
     def test_snapshot_is_copied_and_scoped(self):
         first, shadow = self.observer(wallClock=lambda: 1)
@@ -102,7 +262,104 @@ class AccountStreamTests(unittest.TestCase):
         self.assertEqual(shadow.compare.call_args.args[0][0]['walletBalance'], '100')
         other.compare.assert_not_called()
         self.assertEqual(first.diagnostics()['comparison'], {'mismatches': 0})
-        self.assertEqual(second.diagnostics(), {'status': 'disabled'})
+        self.assertEqual(second.diagnostics()['status'], 'disabled')
+
+    def test_disabled_observer_restart_uses_fresh_listener_and_engine(self):
+        manager, _ = manager_fixture(manager_class())
+        with patch.object(AccountShadowStream, 'start') as start:
+            self.assertTrue(manager.enableAccountShadow('offline', enabled=True))
+            first = getattr(manager, PREFIX + '__accountShadowStreams')['offline']
+            first._connected = True
+            first._gap('connected')
+            first.submitSnapshot(SNAPSHOT, int(time.time() * 1000) + 1,
+                                 int(time.time() * 1000) + 2)
+            first._drain()
+            self.assertFalse(first.diagnostics()['awaitingFreshBaseline'])
+            self.assertEqual(first.diagnostics()['total']['comparisons'], 1)
+            manager.enableAccountShadow('offline', enabled=False)
+            self.assertEqual(first.diagnostics()['status'], 'stopped')
+            self.assertTrue(manager.enableAccountShadow('offline', enabled=True))
+            second = getattr(manager, PREFIX + '__accountShadowStreams')['offline']
+            self.assertEqual(start.call_count, 2)
+        self.assertIsNot(first, second)
+        self.assertIsNot(first._shadow, second._shadow)
+        self.assertNotIn('comparison', second.diagnostics())
+        self.assertEqual(len(second._queue), 0)
+
+    def test_real_engine_listener_summary_never_includes_values_or_symbols(self):
+        stream = AccountShadowStream('OFFLINEKEY', wallClock=lambda: 1)
+        stream._connected = True
+        stream._gap('connected')
+        stream.submitSnapshot(SNAPSHOT, 1001, 1002)
+        stream._drain()
+        event = {'e': 'ACCOUNT_UPDATE', 'E': 1003, 'T': 1003,
+                 'a': {'B': [{'a': 'PRIVATE_ASSET', 'wb': '987654321', 'cw': '987654321'}],
+                       'P': [{'s': 'PRIVATE_POSITION', 'pa': '456789', 'ep': '100',
+                              'iw': '0', 'ps': 'BOTH', 'mt': 'cross'}]}}
+        stream._receive(types.SimpleNamespace(recv=lambda **kwargs: json.dumps(event)))
+        stream._drain()
+        stream.submitSnapshot(SNAPSHOT, 1004, 1005)
+        stream._drain()
+        report = stream.diagnostics()
+        self.assertEqual(report['status'], 'observing')
+        encoded = json.dumps(report)
+        for token in ('OFFLINEKEY', 'PRIVATE_ASSET', 'PRIVATE_POSITION', '987654321', '456789'):
+            self.assertNotIn(token, encoded)
+
+    def test_summary_interval_counters_and_failing_logger_are_isolated(self):
+        now = [0]
+        logger = Mock()
+        stream = AccountShadowStream('OFFLINEKEY', clock=lambda: now[0],
+            wallClock=lambda: 1, accountID='OFFLINEKEY', logger=logger)
+        stream._connected = True
+        stream._gap('connected')
+        stream.submitSnapshot(SNAPSHOT, 1001, 1003)
+        stream._drain()
+        stream.recordRESTFailure(1004, 1007)
+        before = stream.diagnostics()
+        self.assertEqual(before['total']['restSuccesses'], 1)
+        self.assertEqual(before['total']['restFailures'], 1)
+        self.assertEqual(before['total']['comparisons'], 1)
+        self.assertEqual(before['timings']['rest']['samples'], 2)
+        now[0] = stream.SUMMARY_SECONDS
+        stream._emit()
+        logger.assert_called_once()
+        self.assertNotIn('OFFLINEKEY', logger.call_args.args[0])
+        after = stream.diagnostics()
+        self.assertEqual(after['total']['comparisons'], 1)
+        self.assertEqual(after['interval']['comparisons'], 0)
+        logger.side_effect = RuntimeError('OFFLINEKEY')
+        stream._emit(summary=True)
+        self.assertEqual(stream.diagnostics()['total']['loggerErrors'], 1)
+        self.assertFalse(stream.diagnostics()['awaitingFreshBaseline'])
+
+    def test_event_to_first_later_rest_timing_ignores_inflight_failure_and_repeats(self):
+        now, wall = [10.0], [1.0]
+        stream = AccountShadowStream('OFFLINEKEY', clock=lambda: now[0], wallClock=lambda: wall[0])
+        event = json.dumps({'e': 'ACCOUNT_UPDATE', 'E': 1000, 'T': 1000,
+                            'a': {'B': [{'a': 'USDT', 'wb': '100', 'cw': '100'}], 'P': []}})
+        stream._receive(types.SimpleNamespace(recv=lambda **kwargs: event))
+        stream._drain()
+        now[0] = 10.1
+        stream.recordRESTFailure(1001, 1100)
+        now[0] = 10.25
+        stream.submitSnapshot(SNAPSHOT, 1000, 1250)
+        self.assertEqual(stream.diagnostics()['timings']['eventToRest']['samples'], 0)
+        now[0] = 10.5
+        stream.submitSnapshot(SNAPSHOT, 1001, 1500)
+        timing = stream.diagnostics()['timings']['eventToRest']
+        self.assertEqual(timing['samples'], 1)
+        self.assertEqual(timing['mean_ms'], 500)
+        now[0] = 11.0
+        stream.submitSnapshot(SNAPSHOT, 1002, 2000)
+        self.assertEqual(stream.diagnostics()['timings']['eventToRest']['samples'], 1)
+        wall[0] = 2.0
+        stream._receive(types.SimpleNamespace(recv=lambda **kwargs: event))
+        stream._drain()
+        stream._gap('stream_interrupted')
+        now[0] = 12.0
+        stream.submitSnapshot(SNAPSHOT, 2001, 3000)
+        self.assertEqual(stream.diagnostics()['timings']['eventToRest']['samples'], 1)
 
     def test_overflow_requires_fresh_snapshot_after_gap(self):
         stream, shadow = self.observer(queueSize=1, wallClock=lambda: 2)
@@ -123,6 +380,27 @@ class AccountStreamTests(unittest.TestCase):
         stream.submitSnapshot(SNAPSHOT, 1, 2)
         stream._drain()
         shadow.compare.assert_not_called()
+
+    def test_mode_change_invalidates_listener_until_a_new_rest_request(self):
+        wall = [1.0]
+        stream = AccountShadowStream('OFFLINEKEY', wallClock=lambda: wall[0])
+        stream._connected = True
+        stream._gap('connected')
+        stream.submitSnapshot(SNAPSHOT, 1001, 1002)
+        stream._drain()
+        wall[0] = 2.0
+        event = json.dumps({'e': 'ACCOUNT_CONFIG_UPDATE', 'E': 2000, 'T': 2000,
+                            'ai': {'j': True}})
+        stream._receive(types.SimpleNamespace(recv=lambda **kwargs: event))
+        stream.submitSnapshot(SNAPSHOT, 1999, 2001)
+        stream._drain()
+        self.assertTrue(stream.diagnostics()['awaitingFreshBaseline'])
+        self.assertEqual(stream.diagnostics()['reason'], 'event_state_invalidated')
+        self.assertNotIn('comparison', stream.diagnostics())
+        stream.submitSnapshot(SNAPSHOT, 2001, 2002)
+        stream._drain()
+        self.assertFalse(stream.diagnostics()['awaitingFreshBaseline'])
+        self.assertEqual(stream.diagnostics()['total']['freshBaselines'], 2)
 
     def test_reconnect_discards_old_generation_and_inflight_rest(self):
         now = [2]
@@ -151,10 +429,12 @@ class AccountStreamTests(unittest.TestCase):
         stream, shadow = self.observer(wallClock=lambda: 1)
         stream._connected = True
         stream._gap('connected')
-        shadow.compare.side_effect = lambda *args, **kwargs: stream._gap('queue_overflow')
+        shadow.compare.side_effect = lambda *args, **kwargs: (
+            stream._gap('queue_overflow'), {'mismatches': 0})[1]
         stream.submitSnapshot(SNAPSHOT, 1001, 1002)
         stream._drain()
-        self.assertEqual(stream.diagnostics(), {'status': 'resync', 'reason': 'queue_overflow'})
+        self.assertEqual(stream.diagnostics()['status'], 'resync')
+        self.assertEqual(stream.diagnostics()['reason'], 'queue_overflow')
         shadow.invalidate.assert_called_with('queue_overflow')
 
     def test_reconnect_backoff_is_bounded_and_errors_are_redacted(self):
@@ -245,6 +525,7 @@ class AccountStreamTests(unittest.TestCase):
         self.assertTrue(stream._budget.is_set())
         stream._deferUntil = 20
         limiter.reset_mock()
+        setattr(manager, PREFIX + '__accountShadowNextBudget_ns', 0)
         getattr(manager, PREFIX + '__processAccountShadowStreams')()
         limiter.assert_not_called()
 
@@ -333,7 +614,7 @@ class AccountStreamTests(unittest.TestCase):
             return Connection()
         stream._connect = connect
         stream._run()
-        self.assertEqual(calls[0][0], 'wss://fstream.binance.com/private/ws/KEY123')
+        self.assertEqual(calls[0][0], stream.WS_URL + 'KEY123')
         self.assertEqual(calls[0][1]['max_queue'], 128)
         self.assertGreater(len(keys), 1)
         self.assertIsNone(keys[0])
@@ -369,62 +650,135 @@ class AccountStreamTests(unittest.TestCase):
         sent = manager.ipcA.sendFAR.call_args.kwargs['functionParams']
         self.assertIs(sent['accountData'], client.futures_account.return_value)
         stream._gap.assert_called_once_with('snapshot_rejected')
+        self.assertIs(stream.submitSnapshot.call_args.kwargs['owned'], True)
         self.assertLessEqual(stream.submitSnapshot.call_args.args[1], stream.submitSnapshot.call_args.args[2])
 
     def test_existing_read_path_offline_timing_and_behavior(self):
-        classes = {'baseline': manager_class('014689e'), 'disabled': manager_class()}
+        classes = {'baseline_d6a40d2': manager_class('d6a40d2'), 'current_disabled': manager_class()}
+        original_observer = baseline_stream_class()
         results = {}
-        # Deny all real network for every mode, including timing measurements.
-        with patch('requests.sessions.Session.request', side_effect=AssertionError('network forbidden')):
-            for size in (0, 1000):
+        # Same immutable synthetic response and unchanged production methods in
+        # every mode. Handoff measures REST return -> fake IPC completion; total
+        # includes all observer publication after sendFAR. Worker work is a
+        # separate measurement and is never subtracted from the manager time.
+        for workload, size in (('memory_lower_bound', 0), ('memory_lower_bound', 1000),
+                               ('json_rest_pickle_ipc', 1000)):
                 snapshot = deepcopy(SNAPSHOT)
                 snapshot['positions'] = [dict(symbol='OFFLINE%04dUSDT' % index,
                     positionAmt='0', entryPrice='0', leverage='10', isolated=False,
                     isolatedWallet='0', positionSide='BOTH', unrealizedProfit='0',
                     positionInitialMargin='0', openOrderInitialMargin='0')
                     for index in range(size)]
-                fixtures = {name: manager_fixture(classes['baseline' if name == 'baseline' else 'disabled'])
-                            for name in ('baseline', 'disabled', 'passive')}
-                passive, _ = self.observer()
-                getattr(fixtures['passive'][0], PREFIX + '__accountShadowStreams')['offline'] = passive
+                encoded_response = json.dumps(snapshot)
+                result_key = '%s_positions_%d' % (workload, size)
+                modes = ('baseline_d6a40d2', 'baseline_active', 'current_disabled',
+                         'current_passive', 'current_active')
+                fixtures = {name: manager_fixture(classes['baseline_d6a40d2' if name.startswith('baseline')
+                                                         else 'current_disabled']) for name in modes}
+                passive = AccountShadowStream('OFFLINEKEY', wallClock=lambda: 0)
+                active = AccountShadowStream('OFFLINEKEY', wallClock=lambda: 0)
+                active._connected = True
+                active._gap('connected')
+                baseline_active = original_observer('OFFLINEKEY', wallClock=lambda: 0)
+                baseline_active._connected = True
+                baseline_active._gap('connected')
+                workers = {'baseline_active': baseline_active, 'current_active': active}
+                for name, observer in (('baseline_active', baseline_active),
+                                       ('current_passive', passive), ('current_active', active)):
+                    getattr(fixtures[name][0], PREFIX + '__accountShadowStreams')['offline'] = observer
                 counters = {}
                 # Lightweight fake endpoint/IPC avoids Mock call-recording and
                 # allocation noise; production read methods are unchanged.
                 for name, (manager, client) in fixtures.items():
-                    counters[name] = {'reads': 0, 'ipc': 0, 'same': True}
+                    counters[name] = {'reads': 0, 'ipc': 0, 'same': True,
+                                      'route': True, 'returned_ns': 0, 'handoff_ns': 0,
+                                      'snapshot': None}
                     counter = counters[name]
                     def read(counter=counter):
                         counter['reads'] += 1
-                        return snapshot
+                        value = json.loads(encoded_response) if workload == 'json_rest_pickle_ipc' else snapshot
+                        counter['snapshot'] = value
+                        counter['returned_ns'] = time.perf_counter_ns()
+                        return value
                     def send(counter=counter, **kwargs):
+                        if workload == 'json_rest_pickle_ipc':
+                            # Same local IPC message shape and pickle protocol;
+                            # memory-only serialization, no process or queue I/O.
+                            pickle.dumps(('BINANCEAPI', 2, (kwargs['functionID'],
+                                kwargs['functionParams'], None)), protocol=pickle.HIGHEST_PROTOCOL)
+                        handoff = time.perf_counter_ns()
                         counter['ipc'] += 1
-                        counter['same'] &= kwargs['functionParams']['accountData'] is snapshot
+                        counter['same'] &= kwargs['functionParams']['accountData'] is counter['snapshot']
+                        counter['route'] &= (kwargs['targetProcess'] == 'TRADEMANAGER'
+                                             and kwargs['functionID'] == 'onAccountDataReceival')
+                        counter['handoff_ns'] = handoff - counter['returned_ns']
                     client.futures_account = read
                     manager.ipcA.sendFAR = send
                     setattr(manager, PREFIX + '__checkAPIRateLimit', lambda **kwargs: True)
-                samples = {name: [] for name in fixtures}
-                repeatsByMode = {'baseline': 10000, 'disabled': 10000,
-                                 'passive': 2000 if size == 0 else 200}
-                for sweep in range(20):
-                    order = tuple(fixtures) if sweep % 2 == 0 else tuple(reversed(fixtures))
+                samples = {name: {'rest_to_tm_ipc_ns': [], 'total_method_ns': []}
+                           for name in modes}
+                worker_samples = {name: [] for name in workers}
+                warmups, repeats = 20, 200
+                for sweep in range(warmups + repeats):
+                    order = modes if sweep % 2 == 0 else tuple(reversed(modes))
+                    # Matching valid event input for both historical/current
+                    # active engines, outside the measured REST method. No
+                    # synthetic network delay or waiting is introduced.
+                    event_ms = int(time.time() * 1000)
+                    event_json = json.dumps({'e': 'ACCOUNT_UPDATE', 'E': event_ms, 'T': event_ms,
+                        'a': {'B': [{'a': 'USDT', 'wb': '100', 'cw': '100'}], 'P': []}})
                     for name in order:
                         manager, client = fixtures[name]
+                        if name in workers:
+                            workers[name]._receive(types.SimpleNamespace(
+                                recv=lambda **kwargs: event_json))
                         read = getattr(manager, PREFIX + '__readActivatedAccountsData')
-                        repeats = repeatsByMode[name]
                         started = time.perf_counter_ns()
-                        for _ in range(repeats):
-                            read()
-                        samples[name].append((time.perf_counter_ns() - started) / repeats)
+                        read()
+                        total = time.perf_counter_ns() - started
+                        if sweep >= warmups:
+                            samples[name]['rest_to_tm_ipc_ns'].append(counters[name]['handoff_ns'])
+                            samples[name]['total_method_ns'].append(total)
+                        if name in workers:
+                            started = time.perf_counter_ns()
+                            workers[name]._drain()
+                            worker = time.perf_counter_ns() - started
+                            if sweep >= warmups:
+                                worker_samples[name].append(worker)
                 for name, counter in counters.items():
-                    self.assertEqual(counter['reads'], 20 * repeatsByMode[name])
-                    self.assertEqual(counter['ipc'], 20 * repeatsByMode[name])
+                    self.assertEqual(counter['reads'], warmups + repeats)
+                    self.assertEqual(counter['ipc'], warmups + repeats)
                     self.assertTrue(counter['same'])
+                    self.assertTrue(counter['route'])
                 self.assertLessEqual(len(passive._queue), 1)
-                results[str(size)] = {name: round(statistics.median(times))
-                                      for name, times in samples.items()}
-                results[str(size)]['disabled_ratio'] = round(statistics.median(
-                    b / a for a, b in zip(samples['baseline'], samples['disabled'])), 3)
-        print('ACCOUNT_STREAM_READ_NS ' + json.dumps(results, sort_keys=True))
+                self.assertEqual(len(active._queue), 0)
+                self.assertIsNone(active._snapshot)
+                self.assertFalse(active.diagnostics()['awaitingFreshBaseline'])
+                self.assertEqual(active.diagnostics()['total']['comparisons'], warmups + repeats)
+                self.assertEqual(active.diagnostics()['status'], 'observing')
+                self.assertIn('comparison', active.diagnostics())
+                def summary(values):
+                    ordered = sorted(values)
+                    return {'n': len(values), 'mean': round(statistics.mean(values)),
+                            'median': round(statistics.median(values)),
+                            'p95': ordered[(95 * len(ordered) + 99) // 100 - 1]}
+                results[result_key] = {name: {metric: summary(values) for metric, values in metrics.items()}
+                                      for name, metrics in samples.items()}
+                results[result_key]['worker_event_and_compare_ns'] = {
+                    name: summary(values) for name, values in worker_samples.items()}
+                # Paired differences use matching synthetic calls, not ratios
+                # of unrelated runs. Timings are observations, never a gate.
+                results[result_key]['active_minus_baseline_ns'] = {
+                    metric: summary([active_ns - base_ns for active_ns, base_ns in
+                        zip(samples['current_active'][metric], samples['baseline_d6a40d2'][metric])])
+                    for metric in samples['current_active']}
+                results[result_key]['active_minus_baseline_active_ns'] = {
+                    metric: summary([active_ns - base_ns for active_ns, base_ns in
+                        zip(samples['current_active'][metric], samples['baseline_active'][metric])])
+                    for metric in samples['current_active']}
+        for workload, measurements in results.items():
+            print('ACCOUNT_STREAM_READ_TIMING ' + json.dumps(
+                {'workload': workload, 'measurements': measurements}, sort_keys=True))
 
 
 if __name__ == '__main__':

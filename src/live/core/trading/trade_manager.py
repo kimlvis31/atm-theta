@@ -258,9 +258,11 @@ class TradeManager:
             return {'result': False, 'message': 'Invalid requester'}
         return {'result': True, **self.__analyzerControl.status()}
 
-    def __far_getPaperTestStatus(self, requester, requestID = None, code = None, symbols = None):
+    def __far_getPaperTestStatus(self, requester, requestID = None, code = None, symbols = None, allowMixedReadOnly = False):
         """Bounded, read-only evidence for the explicitly named paper test."""
         rejected = {'result': False, 'message': 'PAPER_TEST_STATUS_REJECTED'}
+        if type(allowMixedReadOnly) is not bool:
+            return rejected
         if requester != 'live-gui/GUI' or not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             return rejected
         if code is not None and code not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
@@ -270,7 +272,7 @@ class TradeManager:
                     not symbol.isascii() or not symbol.isalnum() or not symbol.isupper() or
                     not symbol.endswith('USDT') for symbol in symbols) or len(set(symbols)) != len(symbols)):
             return rejected
-        accounts = self.__accounts.getPaperTestStatus(code = code, symbols = symbols)
+        accounts = self.__accounts.getPaperTestStatus(code = code, symbols = symbols, allowMixedReadOnly = allowMixedReadOnly)
         if accounts.get('result') is not True:
             return rejected
         analyses = self.__currencyAnalyses.getPaperTestStatus(symbols = symbols)

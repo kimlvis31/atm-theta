@@ -5,6 +5,11 @@ required, and ATM_PAPER_MODE selects status (default), scale, model_prepare,
 analysis_configure, analysis_status, accounts, resume_accounts, account_status, history_inspect, history_switch or monitor.
 ATM_PAPER_LIMIT=1..50 bounds incremental analysis creation (default 1).
 No shutdown, real-account activation, process launch, or automatic mutation retry.
+
+Only monitor/account_status may opt into ATM_PAPER_ALLOW_MIXED_READ_ONLY=confirm.
+Those two read-only modes may also select a manual target using the complete
+ATM_PAPER_TARGET_PID + ATM_PAPER_TARGET_CREATED pair. Path, loopback listener,
+process creation time and the fixed 50-symbol collection remain validated.
 """
 import copy
 import errno
@@ -25,6 +30,37 @@ MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
          'analysis_status', 'accounts', 'resume_accounts', 'account_status', 'monitor', 'preflight',
          'history_inspect', 'history_switch'}
 READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
+OBSERVATION_MODES = {'monitor', 'account_status'}
+
+
+def manual_target(mode, environment = None):
+    """An explicit PID/time pair can select only a read-only observer target."""
+    environment = os.environ if environment is None else environment
+    pid = environment.get('ATM_PAPER_TARGET_PID')
+    created = environment.get('ATM_PAPER_TARGET_CREATED')
+    if pid is None and created is None:
+        return None
+    if mode not in OBSERVATION_MODES or pid is None or created is None:
+        raise ValueError('Manual target requires both PID and creation time in an observation mode')
+    if not isinstance(pid, str) or not pid.isascii() or not pid.isdecimal() or int(pid) <= 0:
+        raise ValueError('Invalid manual target PID')
+    try:
+        created = float(created)
+    except (TypeError, ValueError):
+        raise ValueError('Invalid manual target creation time') from None
+    if not math.isfinite(created) or created <= 0:
+        raise ValueError('Invalid manual target creation time')
+    return {'main': int(pid), 'created': created, 'selection_count': 50}
+
+
+def mixed_observation(mode, environment = None):
+    environment = os.environ if environment is None else environment
+    flag = environment.get('ATM_PAPER_ALLOW_MIXED_READ_ONLY')
+    if flag is None:
+        return False
+    if flag != 'confirm' or mode not in OBSERVATION_MODES:
+        raise ValueError('Mixed account observation requires confirm in monitor or account_status mode')
+    return True
 
 
 class ReadOnlyQueryTimeout(RuntimeError):
@@ -168,13 +204,17 @@ def log_bytes():
 
 class LiveClient:
     """One request at a time; uncertain dispatch poisons further commands."""
-    def __init__(self, symbols, connect=True):
+    def __init__(self, symbols, connect=True, *, mode=None, allow_mixed_read_only=False):
         import psutil
         from common.comm import ipc
         from common.program_config import normalizeProgramConfig
 
         self.ipc = ipc
         self.psutil = psutil
+        if type(allow_mixed_read_only) is not bool or (allow_mixed_read_only and mode not in OBSERVATION_MODES):
+            raise ValueError('Mixed account observation requires an observation mode')
+        self.read_only = mode in OBSERVATION_MODES
+        self.allow_mixed_read_only = allow_mixed_read_only
         self.symbols = symbols
         self.assistants = []
         self.failed = False
@@ -182,13 +222,19 @@ class LiveClient:
         self.operation = 'connect'
         self.stage = 'launch identity validation'
         self.log_size = log_bytes()
-        candidates = [path for path in LOG_DIR.glob('launch_*.json')
-                      if path.stem.removeprefix('launch_').isdigit()]
-        if not candidates:
-            raise ValueError('No launch identity record')
-        launch_path = max(candidates, key=lambda path: int(path.stem.removeprefix('launch_')))
-        with launch_path.open(encoding='utf-8') as stream:
-            launch = json.load(stream)
+        launch = manual_target(mode)
+        launch_record = 'explicit_read_only_target'
+        if launch is None:
+            candidates = [path for path in LOG_DIR.glob('launch_*.json')
+                          if path.stem.removeprefix('launch_').isdigit()]
+            if not candidates:
+                raise ValueError('No launch identity record')
+            launch_path = max(candidates, key=lambda path: int(path.stem.removeprefix('launch_')))
+            with launch_path.open(encoding='utf-8') as stream:
+                launch = json.load(stream)
+            launch_record = launch_path.name
+        elif len(symbols) != 50 or len(set(symbols)) != 50:
+            raise ValueError('Manual observation requires the fixed 50-symbol selection')
         self.pid = int(launch['main'])
         self.created = float(launch['created'])
         if self.pid <= 0 or not math.isfinite(self.created) or self.created <= 0:
@@ -216,7 +262,7 @@ class LiveClient:
                 raise RuntimeError('GUI IPC endpoint unavailable')
             self.validate()
             emit('paper_target_validated', pid=self.pid, created=self.created,
-                 launch_record=launch_path.name, symbols=len(symbols),
+                 launch_record=launch_record, symbols=len(symbols),
                  log_bytes=self.log_size, shutdown=False, real_trading=False)
         except BaseException as error:
             error._paper_stage = self.stage
@@ -297,6 +343,12 @@ class LiveClient:
                    'updatePositionTraderParams', 'updatePositionTradeStatus', 'setAccountTradeStatus'}
         if functionID not in allowed:
             raise ValueError('Function is outside paper runner allowlist')
+        if getattr(self, 'read_only', False) and functionID not in READ_ONLY_QUERIES:
+            raise ValueError('Observation client permits read-only queries only')
+        if params.get('allowMixedReadOnly') is not None and (
+                functionID != 'getPaperTestStatus' or params['allowMixedReadOnly'] is not True or
+                not getattr(self, 'read_only', False) or not getattr(self, 'allow_mixed_read_only', False)):
+            raise ValueError('Mixed account query requires an explicitly enabled observation client')
         mutation = not functionID.startswith('get')
         if functionID == 'setAnalyzerCount' and params != {'nAnalyzers': 10}:
             raise ValueError('Only the authorized target of ten Analyzers is allowed')
@@ -400,8 +452,11 @@ def analyzer_status(client):
     return status
 
 
-def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_samples=0):
-    diagnostic = client.call('getPaperTestStatus', symbols=symbols)
+def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_samples=0, *, allow_mixed_read_only=False):
+    parameters = {'symbols': symbols}
+    if allow_mixed_read_only:
+        parameters['allowMixedReadOnly'] = True
+    diagnostic = client.call('getPaperTestStatus', **parameters)
     if diagnostic.get('result') is not True:
         raise RuntimeError('Paper diagnostic rejected')
     account_state = diagnostic.get('accounts')
@@ -411,6 +466,9 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
     if any(not isinstance(item, dict) or item.get('id') not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') or
            item.get('virtual') is not True or item.get('virtualServerConfirmed') is not True for item in accounts):
         raise RuntimeError('Paper monitor virtual account safety evidence was rejected')
+    ids = [item['id'] for item in accounts]
+    if len(ids) != len(set(ids)) or (allow_mixed_read_only and set(ids) != {'ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'}):
+        raise RuntimeError('Paper monitor account set is incomplete or duplicated')
     emit('paper_monitor_sample', sampleEpochSeconds=diagnostic.get('sampleEpochSeconds'),
          missing_samples=missing_samples, completed_samples=completed_samples + 1,
          nAnalyzers=analyzer.get('nAnalyzers'), nRunningAnalyzers=analyzer.get('nRunningAnalyzers'),
@@ -556,6 +614,8 @@ class LivePaperTests(unittest.TestCase):
         try:
             if mode not in MODES:
                 raise ValueError('Unknown ATM_PAPER_MODE')
+            manual_target(mode)
+            allow_mixed_read_only = mixed_observation(mode)
             symbols = selection()
             if mode == 'preflight':
                 from paper_accounts import run_accounts
@@ -564,7 +624,8 @@ class LivePaperTests(unittest.TestCase):
                 return
             operation = 'initial_connect'
             stage = 'initial target/config validation and IPC setup'
-            client = LiveClient(symbols, connect=mode != 'monitor')
+            client = LiveClient(symbols, connect=mode != 'monitor', mode=mode,
+                                allow_mixed_read_only=allow_mixed_read_only)
             if mode == 'scale':
                 scale(client)
             elif mode in ('model_prepare', 'analysis_configure', 'analysis_status'):
@@ -578,7 +639,8 @@ class LivePaperTests(unittest.TestCase):
             elif mode in ('accounts', 'account_status'):
                 from paper_accounts import run_accounts
                 run_accounts(client, emit, symbols, 'start' if mode == 'accounts' else 'status',
-                             repository_root=ROOT, log_dir=LOG_DIR)
+                             repository_root=ROOT, log_dir=LOG_DIR,
+                             allow_mixed_read_only=allow_mixed_read_only)
             elif mode == 'history_switch':
                 from paper_accounts import run_history_switch
                 run_history_switch(client, emit, symbols, repository_root=ROOT, log_dir=LOG_DIR,
@@ -612,7 +674,7 @@ class LivePaperTests(unittest.TestCase):
                         operation = 'monitor_reconnect'
                         stage = 'monitor reconnect target/config validation and IPC setup'
                         try:
-                            client = LiveClient(symbols)
+                            client = LiveClient(symbols, mode=mode, allow_mixed_read_only=allow_mixed_read_only)
                         except OSError as error:
                             if not checked_monitor_contention(error, client):
                                 raise
@@ -631,7 +693,8 @@ class LivePaperTests(unittest.TestCase):
                     sample_started = time.monotonic()
                     try:
                         analyzer = analyzer_status(client)
-                        monitor_sample(client, symbols, analyzer, missing_samples, completed_samples)
+                        monitor_sample(client, symbols, analyzer, missing_samples, completed_samples,
+                                       allow_mixed_read_only=allow_mixed_read_only)
                     except ReadOnlyQueryTimeout as error:
                         if client.attempted_mutations != 0:
                             raise

@@ -18,6 +18,20 @@ from live.core.cli.launch import identifier
 _MAX_BYTES = 16384
 _MAX_ENTRIES = 1024
 
+_ACTIVATION_ERROR_STAGES = frozenset(('CLIENT_SETUP', 'GET_ACCOUNT', 'GET_API_PERMISSIONS'))
+_ACTIVATION_ERROR_CODES = frozenset(('TIMESTAMP_REJECTED', 'SIGNATURE_REJECTED', 'API_KEY_REJECTED',
+                                    'API_ACCESS_DENIED', 'RATE_LIMITED', 'NETWORK_TIMEOUT',
+                                    'NETWORK_UNAVAILABLE', 'INVALID_RESPONSE', 'UNEXPECTED_ERROR'))
+
+
+def safeActivationError(result):
+    """Return only fixed activation diagnostics; never forward exchange messages."""
+    if (not isinstance(result, dict) or result.get('failType') != 'ACTIVATIONERROR' or
+            type(result.get('errorStage')) is not str or result['errorStage'] not in _ACTIVATION_ERROR_STAGES or
+            type(result.get('errorCode')) is not str or result['errorCode'] not in _ACTIVATION_ERROR_CODES):
+        return {}
+    return {name: result[name] for name in ('errorStage', 'errorCode')}
+
 
 def _checkedStat(path, directory = False):
     info = os.lstat(path)

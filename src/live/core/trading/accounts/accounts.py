@@ -3,7 +3,7 @@ from common.comm import ipc
 import constants
 from live.core import paper_timing
 from live.core.trading.accounts.account import Account
-from live.core.cli.aaf import decryptAAF
+from live.core.cli.aaf import decryptAAF, safeActivationError
 
 #Python Modules
 import time
@@ -24,7 +24,7 @@ _VIRTUALACCOUNTS_UPDATE_INTERVAL_NS = 200e6
 _AAF_ACTIVATION_TIMEOUT_S = 60.0
 _AAF_CLEANUP_TIMEOUT_S = 30.0
 _AAF_EXCHANGE_FAILURES = frozenset(('SERVERUNAVAILABLE', 'ORDERSTATUSPENDING', 'MAXACTIVATIONREACHED',
-                                    'UIDMISMATCH', 'FUTURESDISABLED', 'UNEXPECTEDERROR'))
+                                    'UIDMISMATCH', 'FUTURESDISABLED', 'UNEXPECTEDERROR', 'ACTIVATIONERROR'))
 
 class Accounts:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -672,13 +672,16 @@ class Accounts:
 
     
     #Internal Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __sendAAFResult(self, requestID, result, failType):
-        self.__ipcA.sendFARR(targetProcess = 'MAIN', functionResult = {'result': result, 'failType': failType},
+    def __sendAAFResult(self, requestID, result, failType, diagnostics = None):
+        response = {'result': result, 'failType': failType}
+        if not result and failType == 'ACTIVATIONERROR':
+            response.update(safeActivationError(dict(diagnostics or {}, failType = failType)))
+        self.__ipcA.sendFARR(targetProcess = 'MAIN', functionResult = response,
                              requestID = requestID, complete = True)
 
-    def __finishAAF(self, localID, result, failType):
+    def __finishAAF(self, localID, result, failType, diagnostics = None):
         pending = self.__aafActivating.pop(localID)
-        self.__sendAAFResult(pending['requestID'], result, failType)
+        self.__sendAAFResult(pending['requestID'], result, failType, diagnostics)
 
     def __hasAAFUIDConflict(self, localID, uid):
         return (any(otherID != localID and not account.isVirtual() and account.getAccountDescription()['buid'] == uid
@@ -713,7 +716,8 @@ class Accounts:
             if failure == 'INVALIDRESPONSE':
                 self.__beginAAFCleanup(localID, 'INVALIDRESPONSE')
                 return
-            self.__finishAAF(localID, False, failure if isinstance(failure, str) and failure in _AAF_EXCHANGE_FAILURES else 'ACTIVATIONFAILED')
+            self.__finishAAF(localID, False, failure if isinstance(failure, str) and failure in _AAF_EXCHANGE_FAILURES else 'ACTIVATIONFAILED',
+                             safeActivationError(result))
             return
         account = pending['account']
         if account is None:
@@ -900,11 +904,13 @@ class Accounts:
 
 
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def getPaperTestStatus(self, code = None, symbols = None):
+    def getPaperTestStatus(self, code = None, symbols = None, allowMixedReadOnly = False):
         """Read only, bounded diagnostics for the three isolated paper test accounts."""
         from copy import deepcopy
         allowed = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
         rejected = {'result': False, 'message': 'PAPER_ACCOUNT_GUARD_REJECTED'}
+        if type(allowMixedReadOnly) is not bool:
+            return rejected
         if code is not None and code not in allowed:
             return rejected
         if symbols is None:
@@ -913,8 +919,19 @@ class Accounts:
             any(type(symbol) is not str or not symbol.endswith('USDT') for symbol in symbols) or
             len(set(symbols)) != len(symbols)):
             return rejected
-        if any(localID not in allowed or not account.isVirtual()
-               for localID, account in self.__accounts.items()):
+        if allowMixedReadOnly:
+            # Classify unrelated accounts without reading real descriptions/UIDs.
+            for localID, account in self.__accounts.items():
+                if localID in allowed:
+                    if not account.isVirtual() or self.__virtualServer.getAccount(localID) is None:
+                        return rejected
+                elif (not isinstance(localID, str) or localID.casefold() in {name.casefold() for name in allowed}
+                      or account.isVirtual()):
+                    return rejected
+            if any(localID not in self.__accounts for localID in allowed):
+                return rejected
+        elif any(localID not in allowed or not account.isVirtual()
+                 for localID, account in self.__accounts.items()):
             return rejected
         items = []
         for localID in allowed:

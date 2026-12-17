@@ -14,6 +14,8 @@ import types
 import unittest
 from unittest.mock import Mock, call, patch
 
+from live.core.cli.aaf import safeActivationError
+
 
 ROOT = Path(__file__).resolve().parents[2]
 LOCAL = 'OFFLINE_MASTER'
@@ -35,7 +37,7 @@ def production_class(path, name, **extra):
     definition = next(node for node in tree.body
                       if isinstance(node, ast.ClassDef) and node.name == name)
     namespace = {'time': time, 'math': math, 'deque': deque,
-                 'lru_cache': lru_cache,
+                 'lru_cache': lru_cache, 'safeActivationError': safeActivationError,
                  'binance': types.SimpleNamespace(
                      exceptions=types.SimpleNamespace(BinanceAPIException=APIError))}
     for node in tree.body:
@@ -286,9 +288,11 @@ class MasterTradeExchangeTests(OfflineTests):
             result = manager._BinanceAPIManager__far_generateAccountInstance(
                 'TRADEMANAGER', 'GENERATE', LOCAL, 'OFFLINE_UID', 'OFFLINE_KEY', 'OFFLINE_SECRET')
         self.assertTrue(result['result'])
+        manager.enableAccountShadow.assert_any_call(LOCAL, enabled=True)
         new_client.futures_get_open_orders.assert_not_called()
         new_client.futures_cancel_order.assert_not_called()
         manager._BinanceAPIManager__far_removeAccountInstance('TRADEMANAGER', localID=LOCAL)
+        manager.enableAccountShadow.assert_called_with(LOCAL, enabled=False)
         new_client.futures_get_open_orders.assert_not_called()
         new_client.futures_cancel_order.assert_not_called()
         self.assertNotIn(LOCAL, manager._BinanceAPIManager__binance_client_users)

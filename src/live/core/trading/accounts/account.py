@@ -3,6 +3,7 @@ from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPR
 from common.comm import ipc
 import auxiliaries
 from live.core import paper_timing
+from live.core.cli.aaf import safeActivationError
 from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker, order_sizing
 import constants
 from common.trade_strat import strategy
@@ -227,7 +228,7 @@ class Account:
         #[3]: Result Handling
         fr_result   = functionResult['result']
         fr_failType = functionResult.get('failType',     None)
-        fr_eMsg     = functionResult.get('errorMessage', None)
+        diagnostics = safeActivationError(functionResult)
         if fr_result:
             #[3-1]: Status Update & Announcement
             self.__status = ACCOUNT_STATUS_ACTIVE
@@ -247,13 +248,16 @@ class Account:
         else:
             if   fr_failType == 'FUTURESDISABLED':      rb_msg = "Futures Disabled, Check API Permissions"
             elif fr_failType == 'UIDMISMATCH':          rb_msg = "BUID Mismatch"
-            elif fr_failType == 'UNEXPECTEDERROR':      rb_msg = f"Unexpected Error: {fr_eMsg}"
+            elif fr_failType == 'UNEXPECTEDERROR':      rb_msg = "Unexpected Activation Error"
             elif fr_failType == 'SERVERUNAVAILABLE':    rb_msg = "Server Unavailable"
-            elif fr_failType == 'OPENORDERCLEARFAILED': rb_msg = f"ATM Open Orders Clearing Failed: {fr_eMsg}"
-            else:                                       rb_msg = fr_failType
+            elif fr_failType == 'OPENORDERCLEARFAILED': rb_msg = "ATM Open Orders Clearing Failed"
+            elif fr_failType == 'ACTIVATIONERROR' and diagnostics:
+                rb_msg = diagnostics['errorStage'] + ': ' + diagnostics['errorCode']
+            else:                                       rb_msg = "Activation Failed"
         self.__binanceInstanceGeneration_result = {'result':  fr_result,
                                                    'message': rb_msg,
                                                    'failType': fr_failType}
+        self.__binanceInstanceGeneration_result.update(diagnostics)
     
     def __farr_onATMOpenOrdersCancellationResponse(self, responder, requestID, functionResult):
         control = self.__accountControlRequest

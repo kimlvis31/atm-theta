@@ -219,6 +219,100 @@ class LiveAAFCommandTests(OfflineAAFTests):
                 if isinstance(result, dict) and result.get('failType') == 'REGISTRATIONREQUIRED':
                     self.assertIn('account activate-aaf ID --register', str(console.notify.call_args_list))
 
+    def testSafeActivationDiagnosticsExplainFailureWithoutRetry(self):
+        for stage, code in (('GET_ACCOUNT', 'TIMESTAMP_REJECTED'),
+                             ('GET_API_PERMISSIONS', 'API_ACCESS_DENIED'),
+                             ('CLIENT_SETUP', 'NETWORK_TIMEOUT')):
+            with self.subTest(stage = stage, code = code):
+                console, role, _, payload = self.launch()
+                request = self.dispatch(console, role)
+                request.args[3]({'result': False, 'failType': 'ACTIVATIONERROR',
+                                 'errorStage': stage, 'errorCode': code})
+                output = str(console.notify.call_args_list)
+                self.assertIn(stage, output)
+                self.assertIn(code, output)
+                self.assertIn('No retry was sent', output)
+                self.assertEqual(console.request.call_count, 1)
+                self.assertPrivateOutput(console, payload)
+
+    def testUnsafeActivationDiagnosticsNeverReachConsole(self):
+        for extra in ({'errorStage': 'synthetic-password', 'errorCode': 'TIMESTAMP_REJECTED'},
+                      {'errorStage': 'GET_ACCOUNT', 'errorCode': 'synthetic-password'},
+                      {'errorStage': 'GET_ACCOUNT', 'errorCode': 'TIMESTAMP_REJECTED',
+                       'errorMessage': 'synthetic-password'}):
+            console, role, _, payload = self.launch()
+            request = self.dispatch(console, role)
+            request.args[3]({'result': False, 'failType': 'ACTIVATIONERROR', **extra})
+            self.assertIn('outcome unknown', str(console.notify.call_args_list))
+            self.assertPrivateOutput(console, payload)
+
+    def testAccountStreamIsReadOnlyAndFiltersUnexpectedAccountValues(self):
+        from live.core.cli.commands import LiveCommands
+        console = self.console()
+        role = LiveCommands(console)
+        self.assertTrue(role.execute('account', ['stream', 'synthetic']))
+        request = console.request.call_args
+        self.assertEqual(request.args[1:3], ('getAccountStreamDiagnostics', {'localID': 'synthetic'}))
+        self.assertEqual(request.kwargs, {'target': 'BINANCEAPI', 'sensitive': True})
+        request.args[3]({'result': True, 'diagnostics': {
+            'status': 'connected', 'accountID': 1, 'connected': True, 'awaitingFreshBaseline': False,
+            'lastEventAge_s': 1.5, 'lastComparisonAge_s': 0.5,
+            'total': {'events': 5, 'mismatches': 2, 'uid': 123456789, 'keyFailures': 'synthetic-password'},
+            'interval': {'comparisons': 3}, 'timings': {'rest': {'samples': 1, 'mean_ms': 2, 'max_ms': 2,
+                                                               'accountValue': 'synthetic-password'}},
+            'apiKey': 'synthetic-api', 'balances': {'USDT': 123456789}, 'localID': 'synthetic-secret'}})
+        report = console.show.call_args.args[0]
+        self.assertEqual(report['total'], {'events': 5, 'mismatches': 2})
+        self.assertEqual(report['timings'], {'rest': {'samples': 1, 'mean_ms': 2, 'max_ms': 2}})
+        self.assertEqual(console.request.call_count, 1)
+        self.assertPrivateOutput(console)
+        self.assertNotIn('synthetic-api', str(report))
+        self.assertNotIn('synthetic-secret', str(report))
+        with self.assertRaises(ValueError):
+            role.execute('account', ['stream', '../unsafe'])
+        self.assertEqual(console.request.call_count, 1)
+
+    def testAccountStreamAllowlistIsLiveOnlyAndNotMutation(self):
+        from common.cli.console import CoreConsole, _MUTATIONS
+        self.assertNotIn('getAccountStreamDiagnostics', _MUTATIONS)
+        for program, allowed in (('live-core', True), ('research-core', False)):
+            ipc = mock.Mock()
+            ipc.sendFAR.return_value = 'synthetic-request'
+            console = CoreConsole('synthetic-project', program, {}, ipc, {}, mock.Mock(),
+                                  output = io.StringIO(), input = io.StringIO(), logViewer = mock.Mock())
+            self.addCleanup(console.close)
+            if allowed:
+                self.assertTrue(console.request('Account stream diagnostics', 'getAccountStreamDiagnostics',
+                                                 {'localID': 'synthetic'}, mock.Mock(), target = 'BINANCEAPI', sensitive = True))
+                self.assertFalse(next(iter(console._pending.values()))['mutation'])
+            else:
+                with self.assertRaises(ValueError):
+                    console.request('Account stream diagnostics', 'getAccountStreamDiagnostics',
+                                    {'localID': 'synthetic'}, mock.Mock(), target = 'BINANCEAPI', sensitive = True)
+                ipc.sendFAR.assert_not_called()
+
+    def testActualStreamSnapshotKeepsComparisonDiagnosticsAndOmitsValues(self):
+        from live.core.cli.commands import _streamDiagnostics
+        from live.core.exchange.account_shadow_stream import AccountShadowStream
+        stream = AccountShadowStream('synthetic-api', wallClock = lambda: 1)
+        stream._connected = True
+        stream._gap('connected')
+        snapshot = {'assets': [{'asset': 'PRIVATE_ASSET', 'walletBalance': 987654321,
+                                'crossWalletBalance': 987654321}], 'positions': []}
+        stream.submitSnapshot(snapshot, 1001, 1002)
+        stream._drain()
+        first = _streamDiagnostics({'result': True, 'diagnostics': stream.diagnostics()})
+        self.assertEqual(first['status'], 'baseline_ready')
+        self.assertIs(first['comparison']['seeded'], True)
+        stream.submitSnapshot(snapshot, 1003, 1004)
+        stream._drain()
+        second = _streamDiagnostics({'result': True, 'diagnostics': stream.diagnostics()})
+        self.assertEqual(second['status'], 'idle_unverified')
+        self.assertEqual(second['comparison']['compared'], 2)
+        self.assertIn('eventToRest', second['timings'])
+        for token in ('PRIVATE_ASSET', '987654321', 'synthetic-api'):
+            self.assertNotIn(token, str((first, second)))
+
     def testConsoleTimeoutIgnoresLateReplyAndNeverRetries(self):
         from common.cli.console import CoreConsole
         output = io.StringIO()
@@ -601,6 +695,42 @@ class LiveAAFManagerTests(OfflineAAFTests):
                 self.assertEqual(manager._Accounts__accounts, {})
                 self.assertEqual(len(self.requests(ipc, 'generateAccountInstance')), 1)
                 self.assertNoOrders(ipc)
+
+    def testSafeExchangeDiagnosticsSurviveRegisteredAndFirstActivation(self):
+        for existing in (False, True):
+            with self.subTest(existing = existing):
+                manager, ipc = self.manager()
+                account = self.account(manager) if existing else None
+                self.activate(manager, uid = None if existing else 123456789)
+                request = self.requests(ipc, 'generateAccountInstance')[0]
+                self.respond(request, {'result': False, 'failType': 'ACTIVATIONERROR',
+                                       'errorStage': 'GET_ACCOUNT', 'errorCode': 'TIMESTAMP_REJECTED',
+                                       'errorMessage': 'synthetic-secret'}, ipc)
+                manager.process()
+                self.assertEqual(ipc.sendFARR.call_args.kwargs['functionResult'],
+                                 {'result': False, 'failType': 'ACTIVATIONERROR',
+                                  'errorStage': 'GET_ACCOUNT', 'errorCode': 'TIMESTAMP_REJECTED'})
+                self.assertNotIn('synthetic-secret', str(ipc.sendFARR.call_args_list))
+                self.assertEqual(manager._Accounts__accounts, {'synthetic': account} if existing else {})
+                manager._Accounts__accountStorage.queueWrite.assert_not_called()
+                self.assertEqual(len(self.requests(ipc, 'generateAccountInstance')), 1)
+                if existing:
+                    self.assertIs(account.getAccountDescription()['tradeStatus'], False)
+                    self.assertNotIn('synthetic-secret', str(account.getActivationResult()))
+                self.assertNoOrders(ipc)
+
+    def testMalformedExchangeDiagnosticsAreRemoved(self):
+        for existing in (False, True):
+            manager, ipc = self.manager()
+            if existing:
+                self.account(manager)
+            self.activate(manager, uid = None if existing else 123456789)
+            request = self.requests(ipc, 'generateAccountInstance')[0]
+            self.respond(request, {'result': False, 'failType': 'ACTIVATIONERROR',
+                                   'errorStage': 'synthetic-secret', 'errorCode': 'TIMESTAMP_REJECTED',
+                                   'errorMessage': 'synthetic-password'}, ipc)
+            manager.process()
+            self.assertResult(ipc, False, 'ACTIVATIONERROR')
 
     def testTimeoutAndLateSuccessNeverRegisterOrRetry(self):
         for existing in (False, True):

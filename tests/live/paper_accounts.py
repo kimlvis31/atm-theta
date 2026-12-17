@@ -54,7 +54,7 @@ def _database(repository_root):
     return Path(repository_root) / 'sys/data/live/core/tm/atmTheta_accounts.db'
 
 
-def _read_database(repository_root, include_evidence = False, symbol_evidence = None):
+def _read_database(repository_root, include_evidence = False, symbol_evidence = None, *, allow_mixed_read_only = False):
     """Read a consistent SQLite snapshot without creating a missing database."""
     path = _database(repository_root).resolve()
     if not path.is_file():
@@ -64,9 +64,25 @@ def _read_database(repository_root, include_evidence = False, symbol_evidence = 
             connection.row_factory = sqlite3.Row
             connection.execute('PRAGMA query_only=ON')
             connection.execute('BEGIN')
-            rows = connection.execute(
-                'SELECT localID, accountType, buid, assetsTableName, positionsTableName, '
-                'tradeLogsTableName FROM accountDescriptions').fetchall()
+            if type(allow_mixed_read_only) is not bool:
+                raise PaperSafetyError('Mixed account observation requires an explicit boolean flag')
+            if allow_mixed_read_only:
+                identities = connection.execute('SELECT localID,accountType FROM accountDescriptions').fetchall()
+                ids = [row['localID'] for row in identities]
+                if (len(ids) != len(set(ids)) or any(type(identity) is not str for identity in ids) or
+                    any(row['localID'] in ACCOUNT_IDS and row['accountType'] != 'VIRTUAL' for row in identities) or
+                    any(row['localID'] not in ACCOUNT_IDS and (row['accountType'] != 'ACTUAL' or
+                        row['localID'].casefold() in {name.casefold() for name in ACCOUNT_IDS}) for row in identities) or
+                    any(name not in ids for name in ACCOUNT_IDS)):
+                    raise PaperSafetyError('Mixed account observation identities are invalid')
+                # Only the three named virtual rows may supply UID/storage data.
+                rows = connection.execute(
+                    'SELECT localID, accountType, buid, assetsTableName, positionsTableName, '
+                    'tradeLogsTableName FROM accountDescriptions WHERE localID IN (?,?,?)', ACCOUNT_IDS).fetchall()
+            else:
+                rows = connection.execute(
+                    'SELECT localID, accountType, buid, assetsTableName, positionsTableName, '
+                    'tradeLogsTableName FROM accountDescriptions').fetchall()
             identifiers = [row['localID'] for row in rows]
             if len(identifiers) != len(set(identifiers)):
                 raise PaperSafetyError('Duplicate stored account identities')
@@ -158,8 +174,12 @@ def _call(client, function_id, **parameters):
     return result
 
 
-def _status(client, symbols, code = None):
+def _status(client, symbols, code = None, *, allow_mixed_read_only = False):
     parameters = {'symbols': list(symbols)}
+    if type(allow_mixed_read_only) is not bool:
+        raise PaperSafetyError('Mixed account observation requires an explicit boolean flag')
+    if allow_mixed_read_only:
+        parameters['allowMixedReadOnly'] = True
     if code is not None:
         if code not in ACCOUNT_IDS:
             raise PaperSafetyError('Paper status account identity is not permitted')
@@ -182,6 +202,8 @@ def _status(client, symbols, code = None):
             raise PaperSafetyError('Paper diagnostic returned a different requested account')
     if len(ids) != len(set(ids)):
         raise PaperSafetyError('Duplicate runtime paper account identities')
+    if allow_mixed_read_only and set(ids) != ({code} if code is not None else set(ACCOUNT_IDS)):
+        raise PaperSafetyError('Mixed account observation requires the complete requested paper account set')
     return reply, account_result
 
 
@@ -659,23 +681,29 @@ def run_history_inspect(client, emit, symbols, *, repository_root):
 
 
 
-def evidence(client, symbols, repository_root = _ROOT):
+def evidence(client, symbols, repository_root = _ROOT, *, allow_mixed_read_only = False):
     selected = _symbols(symbols)
     symbol_evidence = os.environ.get('ATM_PAPER_LOG_EVIDENCE_SYMBOL')
     if symbol_evidence is not None and symbol_evidence not in selected:
         raise PaperSafetyError('Trade-log evidence symbol must be one of the selected symbols')
-    _, state = _status(client, selected)
+    _, state = _status(client, selected, allow_mixed_read_only = allow_mixed_read_only)
     stored = _read_database(repository_root, include_evidence = True,
-                            symbol_evidence = symbol_evidence)
+                            symbol_evidence = symbol_evidence, allow_mixed_read_only = allow_mixed_read_only)
     return {'result': True, 'runtime': state, 'storage': stored,
             'note': 'Recent 200 persisted logs per account; enabled state alone does not prove a fill'}
 
 
 def run_accounts(client, emit, symbols, mode, *, repository_root = None, log_dir = None,
-                 trade_configurations = None):
+                 trade_configurations = None, allow_mixed_read_only = False):
     """Provision/start exactly three named virtual accounts, or read status only."""
     root = Path(repository_root) if repository_root is not None else _ROOT
     selected = _symbols(symbols)
+    if type(allow_mixed_read_only) is not bool or (allow_mixed_read_only and mode != 'status'):
+        raise PaperSafetyError('Mixed account observation is available only for read-only account status')
+    if mode == 'status' and allow_mixed_read_only:
+        result = evidence(client, selected, root, allow_mixed_read_only = True)
+        emit('paper_account_evidence', **result)
+        return result
     preflight = preflight_accounts(root, selected)
     if mode == 'preflight':
         emit('paper_account_preflight', **preflight)

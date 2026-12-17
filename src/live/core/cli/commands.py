@@ -1,9 +1,10 @@
 """Live CLI commands for explicitly allowed IPC operations and launch workflows."""
 import queue
+import math
 import shlex
 import threading
 from common.cli.console import _privateCommand, safeFields
-from live.core.cli.aaf import readAAF
+from live.core.cli.aaf import readAAF, safeActivationError
 from live.core.cli.generate_aaf import generatePrompt
 from live.core.cli.launch import identifier, readInput, validate
 
@@ -13,7 +14,94 @@ _AAF_FAILURES = {'REGISTRATIONREQUIRED', 'INVALIDPARAMETERS', 'UIDNOTALLOWED', '
                  'DECRYPTIONFAILED', 'DUPLICATEUID', 'REGISTRATIONFAILED', 'ACTIVATIONFAILED',
                  'INVALIDRESPONSE', 'REQUESTFAILED', 'CLEANUPFAILED', 'TIMEOUT',
                  'SERVERUNAVAILABLE', 'ORDERSTATUSPENDING', 'MAXACTIVATIONREACHED', 'UIDMISMATCH',
-                 'FUTURESDISABLED', 'UNEXPECTEDERROR'}
+                 'FUTURESDISABLED', 'UNEXPECTEDERROR', 'ACTIVATIONERROR'}
+
+_AAF_ERROR_HELP = {'TIMESTAMP_REJECTED': 'Check the computer clock and time synchronization.',
+                   'SIGNATURE_REJECTED': 'Check that the API key and secret belong together; regenerate the AAF if needed.',
+                   'API_KEY_REJECTED': 'Check the API key and regenerate the AAF if needed.',
+                   'API_ACCESS_DENIED': 'Check API permissions, the IP allowlist, and key validity.',
+                   'RATE_LIMITED': 'Wait for the exchange restriction to expire before retrying.',
+                   'NETWORK_TIMEOUT': 'Check network connectivity before retrying.',
+                   'NETWORK_UNAVAILABLE': 'Check network connectivity before retrying.',
+                   'INVALID_RESPONSE': 'Inspect local worker status before retrying.',
+                   'UNEXPECTED_ERROR': 'Inspect local worker status before retrying.'}
+
+_STREAM_COUNTERS = ('connections', 'gaps', 'retries', 'errors', 'freshBaselines', 'events',
+                    'accountEvents', 'orderEvents', 'configEvents', 'comparisons', 'compared',
+                    'mismatches', 'missing', 'notVerified', 'inFlight', 'restSuccesses', 'restFailures',
+                    'keySuccesses', 'keyFailures', 'budgetDenied', 'snapshotsSuperseded',
+                    'snapshotsRejected', 'loggerErrors', 'baselineRequests', 'rotations', 'eventToRestSuperseded')
+_STREAM_COMPARISON = ('compared', 'mismatches', 'missing', 'notVerified', 'inFlight', 'skipped',
+                      'events', 'orders', 'fills', 'duplicates', 'stale', 'malformed')
+_STREAM_FIELDS = ('walletBalance', 'crossWalletBalance', 'quantity', 'entryPrice',
+                  'isolatedWalletBalance', 'isolated', 'leverage', 'positionInitialMargin',
+                  'openOrderInitialMargin', 'unrealizedPNL', 'availableBalance', 'marginBalance')
+_STREAM_REASON_CODES = ('missing-account-update', 'event-in-flight', 'not-observable',
+                        'missing-stream-state', 'value-mismatch', 'missing-baseline-row')
+
+
+def _streamDiagnostics(result):
+    if type(result) is not dict or result.get('result') is not True or type(result.get('diagnostics')) is not dict:
+        return None
+    source = result['diagnostics']
+    report = {}
+    # Values remain bounded, typed diagnostics even if a malformed worker reply
+    # includes credential or account data in an unexpected field.
+    if source.get('status') in ('disabled', 'stopped', 'starting', 'connecting', 'connected', 'resync',
+                               'ready', 'error', 'backoff', 'baseline_ready', 'idle_unverified',
+                               'observing', 'worker_failed', 'stopping', 'observer_failed'):
+        report['status'] = source['status']
+    for name in ('connected', 'awaitingFreshBaseline'):
+        if type(source.get(name)) is bool:
+            report[name] = source[name]
+    if source.get('reason') in ('connected', 'queue_overflow', 'observer_failed', 'malformed_event',
+                                'rotation', 'stream_interrupted', 'event_state_invalidated'):
+        report['reason'] = source['reason']
+    if source.get('errorCode') in ('rate_limited', 'key_redirect_rejected', 'listen_key_changed',
+                                   'listen_key_expired', 'invalid_listen_key', 'transport_timeout', 'transport_unavailable'):
+        report['errorCode'] = source['errorCode']
+    for name in ('lastEventAge_s', 'lastComparisonAge_s', 'intervalSeconds'):
+        value = source.get(name)
+        if value is None or (type(value) in (int, float) and math.isfinite(value) and value >= 0):
+            report[name] = value
+    for name in ('total', 'interval'):
+        counters = source.get(name)
+        if type(counters) is dict:
+            report[name] = {key: counters[key] for key in _STREAM_COUNTERS
+                            if type(counters.get(key)) is int and counters[key] >= 0}
+    timings = source.get('timings')
+    if type(timings) is dict:
+        report['timings'] = {}
+        for name in ('rest', 'eventLatency', 'comparison', 'key', 'eventToRest'):
+            group = timings.get(name)
+            if type(group) is dict:
+                report['timings'][name] = {key: group[key] for key in ('samples', 'mean_ms', 'max_ms')
+                                            if key in group and (group[key] is None or
+                                            (type(group[key]) in (int, float) and math.isfinite(group[key]) and group[key] >= 0))}
+    comparison = source.get('comparison')
+    if type(comparison) is dict:
+        selected = {key: comparison[key] for key in _STREAM_COMPARISON
+                    if type(comparison.get(key)) is int and comparison[key] >= 0}
+        if type(comparison.get('seeded')) is bool:
+            selected['seeded'] = comparison['seeded']
+        if comparison.get('status') in ('seeded', 'matched', 'partial', 'in-flight', 'mismatch'):
+            selected['status'] = comparison['status']
+        counts = comparison.get('reasonCounts')
+        if type(counts) is dict:
+            reasons = {'state:initial-seed', 'state:stream-invalidated'} | {
+                field + ':' + reason for field in (*_STREAM_FIELDS, 'asset', 'position') for reason in _STREAM_REASON_CODES}
+            selected['reasonCounts'] = {key: counts[key] for key in reasons
+                                        if type(counts.get(key)) is int and counts[key] >= 0}
+        coverage = comparison.get('coverage')
+        if type(coverage) is dict:
+            selected['coverage'] = {}
+            for key in (group + '.' + field for group in ('asset', 'position') for field in _STREAM_FIELDS):
+                row = coverage.get(key)
+                if type(row) is dict:
+                    selected['coverage'][key] = {name: row[name] for name in ('compared', 'notVerified')
+                                                  if type(row.get(name)) is int and row[name] >= 0}
+        report['comparison'] = selected
+    return report
 
 
 class LiveCommands:
@@ -23,14 +111,14 @@ class LiveCommands:
             'config list analysis|trade | config detail analysis|trade CODE\n'
             'config add analysis CODE --file NAME.json\n'
             'market list|status | market info SYMBOL | market collection [SYMBOL]\n'
-            'account list | account status ID | account create-virtual ID\n'
+            'account list | account status ID | account stream ID | account create-virtual ID\n'
             'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
             'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
             'First activation: use --register; existing account: omit --register. Generation does not activate.')
     completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {name: None for name in ('list', 'status', 'info', 'collection')},
-                   'account': {name: None for name in ('list', 'status', 'create-virtual', 'generate-aaf', 'activate-aaf')},
+                   'account': {name: None for name in ('list', 'status', 'stream', 'create-virtual', 'generate-aaf', 'activate-aaf')},
                    'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
     def __init__(self, console):
@@ -177,7 +265,9 @@ class LiveCommands:
         self.console.request('Live mutation', function, params, completed, sensitive = True)
 
     def _aafCompleted(self, result):
-        valid = (type(result) is dict and set(result) == {'result', 'failType'} and
+        diagnostics = safeActivationError(result)
+        fields = {'result', 'failType', *diagnostics}
+        valid = (type(result) is dict and set(result) == fields and
                  type(result['result']) is bool and
                  (result['failType'] is None if result['result'] else
                   type(result['failType']) is str and result['failType'] in _AAF_FAILURES))
@@ -187,10 +277,26 @@ class LiveCommands:
             self.console.notify('AAF activation: manager confirmed success. Master Trade is OFF.')
         elif result['failType'] == 'REGISTRATIONREQUIRED':
             self.console.notify('AAF activation: account registration is required. Use account activate-aaf ID --register. No retry was sent.')
+        elif result['failType'] == 'ACTIVATIONERROR' and diagnostics:
+            self.console.notify('AAF activation: ' + diagnostics['errorStage'] + ' / ' + diagnostics['errorCode'] + '. '
+                                + _AAF_ERROR_HELP[diagnostics['errorCode']] + ' No retry was sent.')
         else:
             self.console.notify('AAF activation: manager rejected request (' + result['failType'] + '). No retry was sent.')
 
     def execute(self, command, args):
+        if command == 'account' and args[:1] == ['stream']:
+            if len(args) != 2:
+                raise ValueError('Use account stream ID.')
+            localID = identifier(args[1])
+            def showStream(result):
+                report = _streamDiagnostics(result)
+                if report is None:
+                    self.console.notify('Account stream diagnostics unavailable.')
+                else:
+                    self.console.show(report)
+            self.console.request('Account stream diagnostics', 'getAccountStreamDiagnostics',
+                                 {'localID': localID}, showStream, target = 'BINANCEAPI', sensitive = True)
+            return True
         if command == 'config' and args[:1] in (['list'], ['detail']):
             if not ((len(args) == 2 and args[0] == 'list') or (len(args) == 3 and args[0] == 'detail')) or args[1] not in ('analysis', 'trade'):
                 raise ValueError(self.help)

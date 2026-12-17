@@ -274,6 +274,108 @@ class PaperAccountSafetyTests(unittest.TestCase):
             _status(client, ())
         self.assertEqual(client.call.call_args.args, ('getPaperTestStatus',))
 
+    def testMixedPaperObservationRequiresOptInWithoutReadingActualDescription(self):
+        role = self.paper_accounts()
+        names = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
+        role._Accounts__accounts = {name: self.account() for name in names}
+        actual = self.account(False)
+        actual.getAccountDescription.side_effect = AssertionError('Actual description must never be read')
+        role._Accounts__accounts['actual'] = actual
+        self.assertFalse(role.getPaperTestStatus()['result'])
+        result = role.getPaperTestStatus(symbols = ['BTCUSDT'], allowMixedReadOnly = True)
+        self.assertTrue(result['result'])
+        self.assertEqual({item['id'] for item in result['items']}, set(names))
+        self.assertTrue(all(item['virtualServerConfirmed'] for item in result['items']))
+        actual.getAccountDescription.assert_not_called()
+        self.assertNotIn('actual', str(result))
+        self.assertFalse(role.getPaperTestStatus(allowMixedReadOnly = 1)['result'])
+
+    def testMixedPaperObservationRejectsCollisionsUnknownVirtualAndMissingServer(self):
+        names = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
+        for problem in ('collision', 'unknown_virtual', 'actual_paper', 'missing', 'server'):
+            with self.subTest(problem = problem):
+                role = self.paper_accounts()
+                role._Accounts__accounts = {name: self.account() for name in names}
+                if problem == 'collision':
+                    role._Accounts__accounts['atm_paper_01'] = self.account(False)
+                elif problem == 'unknown_virtual':
+                    role._Accounts__accounts['other'] = self.account()
+                elif problem == 'actual_paper':
+                    role._Accounts__accounts[names[0]] = self.account(False)
+                elif problem == 'missing':
+                    role._Accounts__accounts.pop(names[0])
+                else:
+                    role._Accounts__virtualServer.getAccount.return_value = None
+                self.assertFalse(role.getPaperTestStatus(allowMixedReadOnly = True)['result'])
+                for account in role._Accounts__accounts.values():
+                    account.getAccountDescription.assert_not_called()
+
+    def testPaperDiagnosticHandlerPreservesRequesterAndExplicitFlagGuard(self):
+        from live.core.trading.trade_manager import TradeManager
+        role = TradeManager.__new__(TradeManager)
+        role.ipcA = SimpleNamespace(requesterMatches = mock.Mock(return_value = True))
+        role._TradeManager__accounts = SimpleNamespace(getPaperTestStatus = mock.Mock(
+            return_value = {'result': True, 'items': []}))
+        role._TradeManager__currencyAnalyses = SimpleNamespace(getPaperTestStatus = mock.Mock(return_value = []))
+        role._TradeManager__currencyAnalysisConfigurations = SimpleNamespace(getCodes = lambda: [])
+        role._TradeManager__tradeConfigurations = SimpleNamespace(exists = lambda name: False)
+        handler = role._TradeManager__far_getPaperTestStatus
+        self.assertFalse(handler('MAIN', allowMixedReadOnly = True)['result'])
+        self.assertFalse(handler('live-gui/GUI', allowMixedReadOnly = 1)['result'])
+        self.assertFalse(handler('live-gui/GUI', code = 'actual', allowMixedReadOnly = True)['result'])
+        role._TradeManager__accounts.getPaperTestStatus.assert_not_called()
+        self.assertTrue(handler('live-gui/GUI', allowMixedReadOnly = True)['result'])
+        role._TradeManager__accounts.getPaperTestStatus.assert_called_once_with(
+            code = None, symbols = None, allowMixedReadOnly = True)
+
+    def testManualPaperTargetRequiresExactEnvironmentPairAndReadOnlyMode(self):
+        from test_live_paper import manual_target, mixed_observation
+        pair = {'ATM_PAPER_TARGET_PID': '123', 'ATM_PAPER_TARGET_CREATED': '456.5'}
+        for mode in ('monitor', 'account_status'):
+            self.assertEqual(manual_target(mode, pair), {'main': 123, 'created': 456.5, 'selection_count': 50})
+            self.assertTrue(mixed_observation(mode, {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'}))
+        for mode in ('accounts', 'resume_accounts', 'history_switch', 'preflight', 'scale', 'status'):
+            with self.assertRaises(ValueError):
+                manual_target(mode, pair)
+            with self.assertRaises(ValueError):
+                mixed_observation(mode, {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'})
+        for values in ({'ATM_PAPER_TARGET_PID': '123'}, {'ATM_PAPER_TARGET_CREATED': '456.5'},
+                       dict(pair, ATM_PAPER_TARGET_PID='0'), dict(pair, ATM_PAPER_TARGET_PID='１２３'),
+                       dict(pair, ATM_PAPER_TARGET_CREATED='nan'), dict(pair, ATM_PAPER_TARGET_CREATED='-1')):
+            with self.assertRaises(ValueError):
+                manual_target('monitor', values)
+        self.assertIsNone(manual_target('accounts', {}))
+        self.assertFalse(mixed_observation('accounts', {}))
+
+    def testReadOnlyPaperClientRejectsMutationsBeforeValidationOrDispatch(self):
+        from test_live_paper import LiveClient
+        client = LiveClient.__new__(LiveClient)
+        client.read_only = True
+        client.allow_mixed_read_only = True
+        client.failed = False
+        client.validate = mock.Mock()
+        client.gui = mock.Mock()
+        for function in ('setAnalyzerCount', 'addAccount', 'verifyPassword', 'transferBalance',
+                         'updateAllocationRatio', 'updatePositionTraderParams',
+                         'updatePositionTradeStatus', 'setAccountTradeStatus'):
+            with self.assertRaises(ValueError):
+                client._call(function)
+        client.validate.assert_not_called()
+        client.gui.sendFAR.assert_not_called()
+
+    def testMixedObservationCannotEnterProvisioningOrPreflight(self):
+        from paper_accounts import run_accounts, PaperSafetyError
+        symbols = ['TEST' + str(index) + 'USDT' for index in range(50)]
+        client = SimpleNamespace(call = mock.Mock())
+        for mode in ('start', 'preflight', 'history_switch'):
+            with mock.patch('paper_accounts.preflight_accounts') as preflight, \
+                 mock.patch('paper_accounts._Vault') as vault:
+                with self.assertRaises(PaperSafetyError):
+                    run_accounts(client, mock.Mock(), symbols, mode, allow_mixed_read_only = True)
+                preflight.assert_not_called()
+                vault.assert_not_called()
+        client.call.assert_not_called()
+
     def database(self, identity = 'ATM_PAPER_01', account_type = 'VIRTUAL', buid = None):
         import sqlite3
         connection = sqlite3.connect(':memory:')
@@ -297,6 +399,66 @@ class PaperAccountSafetyTests(unittest.TestCase):
         self.assertIn('?mode=ro', connect.call_args.args[0])
         self.assertTrue(connect.call_args.kwargs['uri'])
         self.assertEqual(result['accounts'][0]['positions'][0]['tradeStatus'], 1)
+
+    def testMixedDatabaseObservationNeverReadsActualUIDOrTables(self):
+        from paper_accounts import _read_database, ACCOUNT_IDS
+        connection = self.database()
+        for name in ACCOUNT_IDS[1:]:
+            connection.execute('INSERT INTO accountDescriptions VALUES (?,?,?,?,?,?)',
+                               (name, 'VIRTUAL', None, 'aat_' + name, 'apt_' + name, 'atlt_' + name))
+            connection.execute('CREATE TABLE apt_' + name + ' (symbol,tradeStatus,quantity,currencyAnalysisCode,tradeConfigurationCode)')
+        connection.execute('INSERT INTO accountDescriptions VALUES (?,?,?,?,?,?)',
+                           ('PRIVATE_REAL', 'ACTUAL', 123456789, 'private_assets', 'private_positions', 'private_logs'))
+        connection.execute('ALTER TABLE accountDescriptions RENAME TO accountDescriptions_source')
+        connection.execute('CREATE VIEW accountDescriptions AS SELECT localID,accountType, '
+                           "CASE WHEN accountType='ACTUAL' THEN forbidden_actual_uid() ELSE buid END AS buid, "
+                           'assetsTableName,positionsTableName,tradeLogsTableName FROM accountDescriptions_source')
+        forbidden = mock.Mock(side_effect = AssertionError('Actual UID must not be read'))
+        connection.create_function('forbidden_actual_uid', 0, forbidden)
+        connection.commit()
+        with mock.patch('paper_accounts.Path.is_file', return_value = True), \
+             mock.patch('paper_accounts.sqlite3.connect', return_value = connection):
+            result = _read_database('.', allow_mixed_read_only = True)
+        self.assertEqual({item['id'] for item in result['accounts']}, set(ACCOUNT_IDS))
+        forbidden.assert_not_called()
+        for value in ('PRIVATE_REAL', '123456789', 'private_assets'):
+            self.assertNotIn(value, str(result))
+
+    def testMixedAccountStatusIsExplicitAndSkipsStrictPreflightOnlyForObservation(self):
+        from paper_accounts import run_accounts, _status, ACCOUNT_IDS, PaperSafetyError
+        symbols = ['TEST' + str(index) + 'USDT' for index in range(50)]
+        expected = {'result': True, 'runtime': {}, 'storage': {}}
+        with mock.patch('paper_accounts.preflight_accounts') as preflight, \
+             mock.patch('paper_accounts.evidence', return_value = expected) as evidence, \
+             mock.patch('paper_accounts._Vault') as vault:
+            self.assertEqual(run_accounts(SimpleNamespace(), mock.Mock(), symbols, 'status',
+                                           allow_mixed_read_only = True), expected)
+        preflight.assert_not_called()
+        vault.assert_not_called()
+        self.assertIs(evidence.call_args.kwargs['allow_mixed_read_only'], True)
+        items = [{'id': name, 'virtual': True, 'virtualServerConfirmed': True, 'status': 'ACTIVE',
+                  'tradeStatus': False, 'enabledOutsideSelection': 0} for name in ACCOUNT_IDS]
+        client = SimpleNamespace(call = mock.Mock(return_value = {'result': True,
+                                  'accounts': {'result': True, 'items': items}}))
+        _status(client, symbols, allow_mixed_read_only = True)
+        self.assertIs(client.call.call_args.kwargs['allowMixedReadOnly'], True)
+        client.call.return_value['accounts']['items'] = items[:-1]
+        with self.assertRaises(PaperSafetyError):
+            _status(client, symbols, allow_mixed_read_only = True)
+
+    def testMixedMonitorRequiresThreeUniqueVerifiedVirtualAccounts(self):
+        from test_live_paper import monitor_sample
+        from paper_accounts import ACCOUNT_IDS
+        items = [{'id': name, 'virtual': True, 'virtualServerConfirmed': True,
+                  'positions': {}} for name in ACCOUNT_IDS]
+        for invalid in (items[:-1], items + [items[0]],
+                        [dict(items[0], virtualServerConfirmed=False), *items[1:]],
+                        [dict(items[0], id='actual'), *items[1:]]):
+            client = SimpleNamespace(log_size = 0, call = mock.Mock(return_value = {
+                'result': True, 'accounts': {'result': True, 'items': invalid}}))
+            with self.assertRaises(RuntimeError):
+                monitor_sample(client, [], {}, allow_mixed_read_only = True)
+            self.assertIs(client.call.call_args.kwargs['allowMixedReadOnly'], True)
 
     def testPaperPreflightRejectsRealUnknownAndUnselectedStoredTrading(self):
         from paper_accounts import preflight_accounts, PaperSafetyError

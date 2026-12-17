@@ -28,6 +28,7 @@ _PROGRAM_COMMANDS = {('live-core', 'TRADEMANAGER'): {'getLiveConfigurations',
                                                       'addVirtualAccount',
                                                       'addCurrencyAnalysisConfiguration',
                                                       'activateAccountAAF'},
+                     ('live-core', 'BINANCEAPI'): {'getAccountStreamDiagnostics'},
                      ('research-core', 'SIMULATIONMANAGER'): {'getSimulationResultPage'},
                      ('research-core', 'TRADEMANAGER'): {'getResearchTrainingResult'}}
 _LOCAL_IPC_FIELDS = ('processName', 'running', 'remoteReady', 'sentMessages', 'receivedMessages',
