@@ -218,7 +218,7 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
             # real minutes do, without replacing the getter or its guards.
             with self.subTest(reset_before_zero=reset_before_zero), \
                     patch.object(production.time, 'monotonic_ns', side_effect=iter(range(1, 100))):
-                api, data, sent, _, _, connection = self.setup_stream()
+                api, data, sent, logs, _, connection = self.setup_stream()
                 self.announce(api, data, T+2, 4.)
                 previous = data['paperNoTrade']
                 self.assertFalse(previous['hasZero'])
@@ -270,6 +270,13 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
                 sub = data['subscriptions'][0]
                 self.assertEqual(sub['paperNoTradeNextTS'], expected_start+60)
                 self.assertFalse(self.early(sent))
+                guards = [row['message'] for row in logs if row['message'].startswith('Paper No-Trade Guard.')]
+                self.assertTrue(any('event=unready' in row and 'reason=connection_handover' in row for row in guards))
+                self.assertTrue(any('event=recreated' in row and 'reason=warmup:connection_handover' in row
+                                    and f'startTS={expected_start}' in row for row in guards))
+                reason = 'unresolved_positive' if reset_before_zero else 'before_frontier'
+                self.assertTrue(any(f'reason={reason}' in row and f'opened={T+60}' in row
+                                    and f'nextTS={expected_start+60}' in row for row in guards))
                 # Resolve the preceding positive through the existing closure
                 # recorder; no transport or original aggTrade state is replaced.
                 interval = (T, T+59, 1., 0., 3, 0, 10., 0., True,
@@ -294,6 +301,38 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
                 self.assertIsNone(data['aggTrades']['lastInterval'])
                 self.assertIsNone(data['aggTrades']['lastStream'])
                 self.assertFalse(data['aggTrades']['aggTrades'])
+
+    def test_guard_diagnostics_are_bounded_and_logger_failure_preserves_protection(self):
+        api, data, sent, logs, _, connection = self.setup_stream()
+        self.kline(api, connection, T)
+        getattr(api, PREFIX+'binance_TWM_Connections')[2] = {
+            'connectionID': 2, 'status': production.TWMSTATUS_EXPIRED,
+            'connectionName_market': 'expired_market', 'connectionName_public': 'expired_public',
+            'buffer': deque(), 'symbols': {'TESTUSDT'}, 'terminationCheckList': set()}
+        data['connectionID_EXPIRED'] = 2
+        for _ in range(10):
+            self.kline(api, connection, T+60)
+            self.announce(api, data, T+122, 112.)
+        guards = [row['message'] for row in logs if row['message'].startswith('Paper No-Trade Guard.')]
+        self.assertTrue(any('event=skipped' in row and f'opened={T+60}' in row
+                            and 'reason=state_unavailable' in row for row in guards))
+        self.assertLessEqual(len(guards), 6)
+        self.assertFalse(self.early(sent))
+        self.assertTrue(data['paperNoTrade']['warmup'])
+        self.assertTrue(all('connectionID' not in row and 'subscriber=' not in row for row in guards))
+        def logger(**params):
+            if params['message'].startswith('Paper No-Trade Guard.'):
+                raise RuntimeError('offline diagnostic failure')
+            logs.append(params)
+        setattr(api, PREFIX+'logger', logger)
+        data['connectionID_EXPIRED'] = None
+        self.kline(api, connection, T+120, False, monotonic=120.)
+        self.kline(api, connection, T+120, monotonic=130.)
+        self.announce(api, data, T+182, 132.)
+        self.assertFalse(self.early(sent))
+        self.kline(api, connection, T+180, monotonic=140.)
+        self.announce(api, data, T+242, 142.)
+        self.assertEqual([row['functionParams']['aggTrade'][0] for row in self.early(sent)], [T+180])
 
     def test_original_positive_recovery_and_early_close_resume_zero_sequence(self):
         api, data, sent, _, _, connection = self.setup_stream()

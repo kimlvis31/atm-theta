@@ -25,6 +25,8 @@ from test_live_analysis_latency import OutputIPC, TARGETS, receiver, rows
 
 ROOT = Path(__file__).resolve().parents[2]
 REVISION = '252d6d4f530c303f400e3beaf39b66e662b70a50'
+if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1':
+    REVISION = '7437becce643b18b4dd9358769f3ed233ce7fe12'
 PAIRS = 31
 SYMBOLS = 50
 
@@ -341,7 +343,10 @@ class NoTradeSpeedTests(unittest.TestCase):
             old_times = [row['linearizedAnalysis']['OPENTIME'] for row in before_resume['baseline']['outputs'][code]]
             new_times = [row['linearizedAnalysis']['OPENTIME'] for row in before_resume['current']['outputs'][code]]
             self.assertEqual(new_times, [T+index*60 for index in range(gap+1)])
-            self.assertEqual(old_times, [T])
+            if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1':
+                self.assertEqual(old_times, new_times, 'Empty-minute outputs must advance in the same order')
+            else:
+                self.assertEqual(old_times, [T])
             all_times = [row['linearizedAnalysis']['OPENTIME'] for row in new['outputs'][code]]
             self.assertEqual(len(all_times), len(set(all_times)))
             early = [message['functionParams'] for message in pipelines['current'].sent
@@ -352,7 +357,9 @@ class NoTradeSpeedTests(unittest.TestCase):
                 self.assertEqual(params['aggTrade'][2:8], (None,)*6)
                 self.assertTrue(params['aggTrade'][8])
                 self.assertEqual(params['aggTrade'][9], binance_api.FORMATTEDDATATYPE_DUMMY)
-            reports.append({'gapMinutes': gap, 'baselineOutputsBeforeNextTrade': len(old_times),
+            reports.append({'gapMinutes': gap,
+                            **({'baselineRevision': REVISION} if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1' else {}),
+                            'baselineOutputsBeforeNextTrade': len(old_times),
                             'currentOutputsBeforeNextTrade': len(new_times),
                             'confirmedEmptyOutputsAdvanced': gap, 'databaseIPCParity': True,
                             'catchupOutputParity': True, 'duplicateOutputs': 0,

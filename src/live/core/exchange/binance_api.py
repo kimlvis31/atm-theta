@@ -4905,6 +4905,57 @@ class BinanceAPIManager:
             buffer_append(streamContents)
         return receiver
 
+    def __diagnosePaperNoTrade(self, sd, event, reason, symbol = None, opened = None, nextTS = None):
+        # Best-Effort Paper Diagnostics Only; Bound Logs And Retained Keys Per Symbol/Minute.
+        try:
+            if not any(sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
+                return
+            now = time.time()
+            minute = int(now//60)
+            diagnostic = sd.setdefault('paperNoTradeDiagnostic', {})
+            if event == 'unready':
+                if diagnostic.get('unreadyMinute') == minute:
+                    return
+                diagnostic['unreadyMinute'] = minute
+                connection = self.__binance_TWM_Connections.get(sd.get('connectionID_MAIN'))
+                reasons = []
+                if not getattr(self, '_BinanceAPIManager__connection_serverAvailable', False): reasons.append('disconnected')
+                if getattr(self, '_BinanceAPIManager__binance_TWM_Restart', None) is not None: reasons.append('restart')
+                if connection is None: reasons.append('connection_missing')
+                elif (connection.get('status') != TWMSTATUS_READY
+                      or connection.get('connectionName_market') is None
+                      or connection.get('connectionName_public') is None): reasons.append('connection_preparing')
+                if sd.get('connectionID_EXPIRED') is not None: reasons.append('connection_handover')
+                if sd['klines']['waitingFetch'] or sd['klines']['buffer']: reasons.append('kline_recovery')
+                if sd['aggTrades']['waitingFetch'] or sd['aggTrades']['buffer']: reasons.append('trade_recovery')
+                reason = ','.join(reasons) or reason
+                diagnostic['recoveryReason'] = reason
+            elif event == 'recreated':
+                reason += ':'+diagnostic.pop('recoveryReason', 'unspecified')
+                diagnostic.pop('unreadyMinute', None)
+            if diagnostic.get('minute') != minute:
+                diagnostic['minute'], diagnostic['sent'] = minute, set()
+            key = (event, reason)
+            if key in diagnostic['sent'] or len(diagnostic['sent']) >= 6:
+                return
+            diagnostic['sent'].add(key)
+            if symbol is None:
+                symbol = diagnostic.get('symbol')
+                if symbol is None:
+                    symbol = next(name for name, data in self.__binance_TWM_StreamingData.items() if data is sd)
+            diagnostic['symbol'] = symbol
+            if opened is None:
+                opened = min(sd.get('paperNoTrade', {}).get('minutes', {}), default = None)
+            if nextTS is None:
+                nextTS = min((sub['paperNoTradeNextTS'] for sub in sd['subscriptions']
+                              if sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER')
+                              and 'paperNoTradeNextTS' in sub), default = None)
+            self.__logger(message = (f"Paper No-Trade Guard. unix_s={now} symbol={symbol} event={event} "
+                                     f"opened={opened} nextTS={nextTS} startTS={sd.get('paperNoTrade', {}).get('startTS')} reason={reason}"),
+                          logType = 'Diagnostic', color = 'light_yellow')
+        except Exception:
+            pass
+
     def __getPaperNoTradeState(self, sd):
         # This Evidence Is Private To The Opt-In Paper Announcement Path.
         state = sd.get('paperNoTrade')
@@ -4923,8 +4974,10 @@ class BinanceAPIManager:
         if not healthy:
             if state is not None:
                 state['warmup'] = True
+                self.__diagnosePaperNoTrade(sd, 'unready', 'state_unavailable')
             return None
         if state is None or state['connectionID'] != connectionID or state['warmup']:
+            previous = state
             # Keep Unresolved Positive Minutes Across Recovery; A Later Zero
             # Must Never Bypass Them. The Partial Reconnection Minute Is Excluded.
             state = {'connectionID': connectionID, 'startTS': int(time.time()//60)*60,
@@ -4932,6 +4985,9 @@ class BinanceAPIManager:
                      'required': set() if state is None else state['required'],
                      'lastEvent': -1, 'lastOpen': -1, 'lastTradeTS': None, 'hasZero': False}
             sd['paperNoTrade'] = state
+            if previous is not None:
+                self.__diagnosePaperNoTrade(sd, 'recreated',
+                                           'connection_changed' if previous['connectionID'] != connectionID else 'warmup')
         return state
 
     def __observePaperNoTrade(self, connection, data, event):
@@ -4961,6 +5017,17 @@ class BinanceAPIManager:
             return
         state = self.__getPaperNoTradeState(sd)
         if state is None:
+            if existing is None:
+                return
+            try:
+                if (kline.get('x') is True and type(kline.get('n')) is int and kline['n'] == 0
+                        and type(rawOpen) is int and rawOpen % 60000 == 0
+                        and kline.get('i') == '1m' and kline.get('T') == rawOpen+59999
+                        and type(data.get('E')) is int and data['E'] >= rawOpen+60000
+                        and all(type(kline.get(key)) is str and Decimal(kline[key]) == 0 for key in ('v', 'q', 'V', 'Q'))):
+                    self.__diagnosePaperNoTrade(sd, 'skipped', 'state_unavailable', symbol, rawOpen//1000)
+            except Exception:
+                pass
             return
         if connection.get('connectionID') != state['connectionID']:
             state['warmup'] = True
@@ -4992,6 +5059,8 @@ class BinanceAPIManager:
                 return
             state['lastEvent'], state['lastOpen'] = eventTime, opened
             if opened < state['startTS']:
+                if kline['x'] and zero:
+                    self.__diagnosePaperNoTrade(sd, 'skipped', 'before_start', symbol, opened)
                 return
             if kline['x'] and zero and previous is None:
                 state['minutes'][opened] = {'zero': zero, 'blocked': opened in state['required'],
@@ -5034,6 +5103,7 @@ class BinanceAPIManager:
         # Connection Does Not Block This Symbol's Confirmation.
         connection = self.__binance_TWM_Connections[state['connectionID']]
         if connection['buffer']:
+            self.__diagnosePaperNoTrade(sd, 'deferred', 'connection_buffer', symbol)
             return
         trades = sd['aggTrades']
         active = trades['lastInterval']
@@ -5049,6 +5119,10 @@ class BinanceAPIManager:
             while opened in resolved:
                 opened += 60
             sub['paperNoTradeNextTS'] = opened
+            if opened not in state['minutes'] and state['minutes']:
+                self.__diagnosePaperNoTrade(sd, 'deferred',
+                                           'before_frontier' if min(state['minutes']) < opened else 'frontier_missing_evidence', symbol,
+                                           min(state['minutes']), opened)
             while opened in state['minutes']:
                 evidence = state['minutes'][opened]
                 if (not evidence['zero'] or evidence['blocked']
@@ -5060,6 +5134,21 @@ class BinanceAPIManager:
                         or opened in trades['aggTrades']
                         or self.__getPaperNoTradeState(sd) is not state
                         or connection['buffer']):
+                    # Keep The Original Guard And Its Short-Circuit Order Unchanged.
+                    # Routine Wall/Receive Grace Alone Does Not Need A Diagnostic.
+                    try:
+                        reason = None
+                        if not evidence['zero'] or evidence['blocked']: reason = 'conflicting_evidence'
+                        elif any(ts <= opened and ts not in resolved for ts in state['required']): reason = 'unresolved_positive'
+                        elif (active is not None and not active[ATINDEX_CLOSED]
+                              and active[0] <= opened and active[0] not in resolved): reason = 'active_trade'
+                        elif opened in trades['aggTrades']: reason = 'stored_trade'
+                        elif sd.get('paperNoTrade') is not state or state['warmup']: reason = 'state_changed'
+                        elif connection['buffer']: reason = 'connection_buffer'
+                        if reason is not None:
+                            self.__diagnosePaperNoTrade(sd, 'deferred', reason, symbol, opened, sub['paperNoTradeNextTS'])
+                    except Exception:
+                        pass
                     break
                 # The Original Mutable AggTrade Interval, IDs And Storage Are
                 # Untouched. Real And Original Dummy Closures Still Follow Later.
