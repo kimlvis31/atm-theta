@@ -179,13 +179,18 @@ class IPCTests(unittest.TestCase):
         secret = 'do-not-log-this-password'
         with mock.patch.object(source, '_IPCAssistant__logger') as logger:
             for functionID, params in (('addVirtualAccount', {'data': {'password': secret}}),
-                                       ('missing', {'controlKey': secret, 'value': 'visible'})):
+                                       ('missing', {'controlKey': secret, 'value': 'visible'}),
+                                       ('missing', {'secretKey': secret, 'secret_key': secret,
+                                                    'password': secret, 'apiKey': secret, 'value': 'visible'})):
                 source._IPCAssistant__messageInterpreter_FAR('MAIN', (functionID, params, None))
             def fail(*args, **kwargs):
                 raise ValueError(secret)
             for mode in (ipc._THREADTYPE_MT, ipc._THREADTYPE_AT):
                 source.addFARHandler('addVirtualAccount', fail, mode)
                 source._IPCAssistant__messageInterpreter_FAR('MAIN', ('addVirtualAccount', {'password': secret}, None))
+                source.processFARs()
+                source.addFARHandler('secretCall', fail, mode)
+                source._IPCAssistant__messageInterpreter_FAR('MAIN', ('secretCall', {'secretKey': secret}, None))
                 source.processFARs()
             messages = str(logger.call_args_list)
             self.assertNotIn(secret, messages)

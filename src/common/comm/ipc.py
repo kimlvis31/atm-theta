@@ -29,7 +29,7 @@ _FAR_DELIVERYFAILED    = '#DELIVERYFAILED#'
 _FAR_DELIVERYUNKNOWN   = '#DELIVERYUNKNOWN#'
 _FAR_TIMEOUT           = '#TIMEOUT#'
 
-_SECRET_PARAMETERS = {'password', 'passwd', 'secret', 'authkey', 'apikey', 'apisecret',
+_SECRET_PARAMETERS = {'password', 'passwd', 'secret', 'secretkey', 'authkey', 'apikey', 'apisecret',
                       'token', 'accesstoken', 'refreshtoken', 'controlkey', 'privatekey'}
 
 
