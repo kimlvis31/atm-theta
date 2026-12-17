@@ -39,6 +39,7 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_paper_delay_evidence': Path('live/test_paper_delay_evidence.py'),
                          'test_measurement_market': Path('live/test_measurement_market.py'),
                          'test_minimum_order_selection': Path('live/test_minimum_order_selection.py'),
                          'test_minimum_order_guard': Path('live/test_minimum_order_guard.py'),
