@@ -2,7 +2,8 @@
 
 Only invoke through tests/run_tests.py test_live_paper. ATM_PAPER=confirm is
 required, and ATM_PAPER_MODE selects status (default), scale, model_prepare,
-analysis_configure, analysis_status, accounts, resume_accounts, account_status, history_inspect, history_switch or monitor.
+analysis_configure, analysis_status, accounts, resume_accounts, resume_virtual_only,
+account_status, history_inspect, history_switch or monitor.
 ATM_PAPER_LIMIT=1..50 bounds incremental analysis creation (default 1).
 No shutdown, real-account activation, process launch, or automatic mutation retry.
 
@@ -10,6 +11,8 @@ Only monitor/account_status may opt into ATM_PAPER_ALLOW_MIXED_READ_ONLY=confirm
 Those two read-only modes may also select a manual target using the complete
 ATM_PAPER_TARGET_PID + ATM_PAPER_TARGET_CREATED pair. Path, loopback listener,
 process creation time and the fixed 50-symbol collection remain validated.
+resume_virtual_only separately requires that PID/time pair and
+ATM_PAPER_CONFIRM_VIRTUAL_RESUME=confirm; the mixed observation flag is forbidden.
 """
 import copy
 import errno
@@ -28,9 +31,23 @@ ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
 MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
          'analysis_status', 'accounts', 'resume_accounts', 'account_status', 'monitor', 'preflight',
-         'history_inspect', 'history_switch'}
+         'history_inspect', 'history_switch', 'resume_virtual_only'}
 READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
 OBSERVATION_MODES = {'monitor', 'account_status'}
+
+
+def virtual_resume_target(environment = None):
+    """Separate, explicit authorization; observation target rules stay unchanged."""
+    environment = os.environ if environment is None else environment
+    if environment.get('ATM_PAPER_CONFIRM_VIRTUAL_RESUME') != 'confirm':
+        raise ValueError('Virtual resume requires explicit confirmation')
+    if 'ATM_PAPER_ALLOW_MIXED_READ_ONLY' in environment:
+        raise ValueError('Virtual resume cannot use the mixed observation environment flag')
+    # Reuse the strict pair parser without granting mutation to observation modes.
+    target = manual_target('account_status', environment)
+    if target is None:
+        raise ValueError('Virtual resume requires an explicit PID and creation time')
+    return target
 
 
 def manual_target(mode, environment = None):
@@ -126,6 +143,88 @@ def resume_accounts(client, symbols, launch):
         raise PaperSafetyError('Unexpected position activation on resume')
 
 
+def resume_virtual_only(client, symbols):
+    """Resume existing virtual masters once, preserving every position switch."""
+    from paper_accounts import (ACCOUNT_IDS, TRADE_CODES, _Vault, _account_prepared,
+                                _expected_positions, _read_database, _status, _call,
+                                _symbols, _number, trade_configurations, PaperSafetyError)
+    target = virtual_resume_target()
+    if (not getattr(client, 'resume_virtual_only', False) or
+            (client.pid, client.created) != (target['main'], target['created'])):
+        raise PaperSafetyError('Virtual resume target does not match the explicit identity')
+    selected = _symbols(symbols)
+    baseline = None
+    resumed = set()
+    vault = _Vault(LOG_DIR, selected).state['accounts']
+    if set(vault) != set(ACCOUNT_IDS) or any(
+            not isinstance(vault[name], dict) or vault[name].get('funding') != 'complete' or
+            not isinstance(vault[name].get('password'), str) or
+            not 0 < len(vault[name]['password']) <= 72 for name in ACCOUNT_IDS):
+        raise PaperSafetyError('Complete protected virtual funding evidence is required')
+
+    def verify():
+        outer, state = _status(client, selected, allow_mixed_read_only=True)
+        storage = _read_database(ROOT, allow_mixed_read_only=True)
+        stored = {row['id']: row for row in storage['accounts']}
+        accounts = {row['id']: row for row in state['items']}
+        analyses = outer.get('analysis')
+        configs = state.get('tradeConfigurations')
+        if (set(accounts) != set(ACCOUNT_IDS) or set(stored) != set(ACCOUNT_IDS) or
+                len(storage['accounts']) != 3 or storage.get('result') is not True or
+                storage.get('databaseReadOnly') is not True or
+                not isinstance(analyses, list) or len(analyses) != 50 or
+                {(row.get('code'), row.get('symbol')) for row in analyses} !=
+                {('PAPER_'+s, s) for s in selected} or not isinstance(configs, dict) or
+                any(configs.get(code) != trade_configurations()[code] for code in TRADE_CODES)):
+            raise PaperSafetyError('Virtual resume selection or configuration evidence changed')
+        switches = {}
+        for index, name in enumerate(ACCOUNT_IDS):
+            account = accounts[name]
+            if (account['tradeStatus'] is not (name in resumed) or
+                    not _account_prepared(account, _expected_positions(index, selected))):
+                raise PaperSafetyError('Virtual resume requires the expected prepared account state')
+            balance = account['assets']['USDT']['crossWalletBalance']
+            rows = stored[name]['positions']
+            if (not _number(balance) or balance <= 0 or
+                    any(not isinstance(row.get('symbol'), str) or not row['symbol'].strip() or
+                        row.get('tradeStatus') not in (0, 1)
+                        for row in rows) or
+                    len({row['symbol'] for row in rows}) != len(rows) or
+                    not set(selected).issubset({row['symbol'] for row in rows}) or
+                    any(row['tradeStatus'] != 0 for row in rows if row['symbol'] not in selected)):
+                raise PaperSafetyError('Virtual balance or stored position evidence is invalid')
+            persisted = {row['symbol']: row for row in rows}
+            switches[name] = {}
+            for symbol in selected:
+                flag = account['positions'][symbol].get('tradeStatus')
+                row = persisted[symbol]
+                if (type(flag) is not bool or row.get('tradeStatus') not in (0, 1) or
+                        flag != bool(row['tradeStatus']) or
+                        row.get('currencyAnalysisCode') != 'PAPER_'+symbol or
+                        row.get('tradeConfigurationCode') != TRADE_CODES[index]):
+                    raise PaperSafetyError('Virtual runtime and stored position switches differ')
+                switches[name][symbol] = flag
+            protected = ('KAVAUSDT', 'EGLDUSDT') if index == 0 else ('EGLDUSDT',)
+            if any(switches[name].get(symbol) is not False for symbol in protected):
+                raise PaperSafetyError('Protected stopped virtual positions must remain disabled')
+        if baseline is not None and switches != baseline:
+            raise PaperSafetyError('Virtual position switches changed during resume')
+        return switches
+
+    try:
+        baseline = verify()  # All three masters must be OFF before any request.
+        for name in ACCOUNT_IDS:
+            verify()  # Full virtual-only evidence immediately before each request.
+            _call(client, 'setAccountTradeStatus', localID=name,
+                  password=vault[name]['password'], newStatus=True)
+            resumed.add(name)
+            verify()  # No polling, mutation retry, repair, or other command.
+            emit('paper_account_resumed', id=name, virtual=True, enabled=sum(baseline[name].values()))
+    except Exception:
+        client.failed = True
+        raise
+
+
 def safe_error(error):
     """Report only static local guard messages and numeric/location diagnostics."""
     trace = error.__traceback__
@@ -214,6 +313,8 @@ class LiveClient:
         if type(allow_mixed_read_only) is not bool or (allow_mixed_read_only and mode not in OBSERVATION_MODES):
             raise ValueError('Mixed account observation requires an observation mode')
         self.read_only = mode in OBSERVATION_MODES
+        self.resume_virtual_only = mode == 'resume_virtual_only'
+        self.resumed_requests = set()
         self.allow_mixed_read_only = allow_mixed_read_only
         self.symbols = symbols
         self.assistants = []
@@ -222,7 +323,7 @@ class LiveClient:
         self.operation = 'connect'
         self.stage = 'launch identity validation'
         self.log_size = log_bytes()
-        launch = manual_target(mode)
+        launch = virtual_resume_target() if self.resume_virtual_only else manual_target(mode)
         launch_record = 'explicit_read_only_target'
         if launch is None:
             candidates = [path for path in LOG_DIR.glob('launch_*.json')
@@ -235,6 +336,8 @@ class LiveClient:
             launch_record = launch_path.name
         elif len(symbols) != 50 or len(set(symbols)) != 50:
             raise ValueError('Manual observation requires the fixed 50-symbol selection')
+        if self.resume_virtual_only:
+            launch_record = 'explicit_virtual_resume_target'
         self.pid = int(launch['main'])
         self.created = float(launch['created'])
         if self.pid <= 0 or not math.isfinite(self.created) or self.created <= 0:
@@ -337,6 +440,20 @@ class LiveClient:
         self.operation = functionID
         if self.failed:
             raise RuntimeError('IPC client stopped after an uncertain request; no retry')
+        virtual_resume = getattr(self, 'resume_virtual_only', False)
+        if virtual_resume:
+            if functionID == 'getPaperTestStatus':
+                if params != {'symbols': list(self.symbols), 'allowMixedReadOnly': True}:
+                    raise ValueError('Virtual resume permits only the complete virtual diagnostic')
+            elif functionID == 'setAccountTradeStatus':
+                if (set(params) != {'localID', 'password', 'newStatus'} or
+                        params.get('localID') not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') or
+                        params.get('newStatus') is not True or
+                        not isinstance(params.get('password'), str) or not 0 < len(params['password']) <= 72 or
+                        params['localID'] in self.resumed_requests):
+                    raise ValueError('Virtual resume permits each fixed virtual master ON only once')
+            else:
+                raise ValueError('Function is outside the virtual resume allowlist')
         allowed = {'getAnalyzerStatus', 'setAnalyzerCount', 'getPaperTestStatus',
                    'addCurrencyAnalysisConfiguration', 'addCurrencyAnalysis', 'addTradeConfiguration',
                    'addAccount', 'verifyPassword', 'transferBalance', 'updateAllocationRatio',
@@ -347,7 +464,8 @@ class LiveClient:
             raise ValueError('Observation client permits read-only queries only')
         if params.get('allowMixedReadOnly') is not None and (
                 functionID != 'getPaperTestStatus' or params['allowMixedReadOnly'] is not True or
-                not getattr(self, 'read_only', False) or not getattr(self, 'allow_mixed_read_only', False)):
+                (not virtual_resume and (not getattr(self, 'read_only', False) or
+                                        not getattr(self, 'allow_mixed_read_only', False)))):
             raise ValueError('Mixed account query requires an explicitly enabled observation client')
         mutation = not functionID.startswith('get')
         if functionID == 'setAnalyzerCount' and params != {'nAnalyzers': 10}:
@@ -381,6 +499,8 @@ class LiveClient:
 
         if mutation:
             self.attempted_mutations += 1
+            if virtual_resume:
+                self.resumed_requests.add(params['localID'])
         request = self.gui.sendFAR(targetProcess='live-core/TRADEMANAGER',
                                    functionID=functionID, functionParams=params,
                                    farrHandler=receive)
@@ -424,10 +544,14 @@ class LiveClient:
             self.failed = True
             self._last_call_outcome = 'unexpected_response_shape'
             raise RuntimeError('Unexpected IPC response shape')
+        if virtual_resume and response[0].get('result') is not True:
+            self.failed = True
         return response[0]
 
     def read_prd(self, address):
         """Read authenticated snapshots only; absence is never an empty state."""
+        if getattr(self, 'resume_virtual_only', False):
+            raise ValueError('Virtual resume does not permit GUI snapshot reads')
         self.validate()
         deadline = time.monotonic() + self.config['requestTimeout_s']
         while time.monotonic() < deadline:
@@ -530,6 +654,120 @@ def scale(client):
 
 
 class LivePaperTests(unittest.TestCase):
+    def test_virtual_resume_explicit_target_and_request_limits(self):
+        environment = dict(ATM_PAPER_CONFIRM_VIRTUAL_RESUME='confirm',
+                           ATM_PAPER_TARGET_PID='20', ATM_PAPER_TARGET_CREATED='100')
+        self.assertEqual(virtual_resume_target(environment)['main'], 20)
+        for changes in ({'ATM_PAPER_CONFIRM_VIRTUAL_RESUME': ''},
+                        {'ATM_PAPER_TARGET_PID': '0'}, {'ATM_PAPER_TARGET_CREATED': 'nan'},
+                        {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                virtual_resume_target(dict(environment, **changes))
+        with self.assertRaises(ValueError):
+            virtual_resume_target({'ATM_PAPER_CONFIRM_VIRTUAL_RESUME': 'confirm'})
+        with self.assertRaises(ValueError):
+            manual_target('resume_virtual_only', environment)
+        with self.assertRaises(ValueError):
+            mixed_observation('resume_virtual_only', {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'})
+        client = LiveClient.__new__(LiveClient)
+        client.failed, client.resume_virtual_only = False, True
+        client.symbols, client.resumed_requests = ['TESTUSDT'], {'ATM_PAPER_01'}
+        for function, parameters in (
+                ('getAnalyzerStatus', {}), ('verifyPassword', {'localID': 'ATM_PAPER_02'}),
+                ('getPaperTestStatus', {'symbols': [], 'allowMixedReadOnly': True}),
+                ('setAccountTradeStatus', {'localID': 'ACTUAL', 'password': 'fixture', 'newStatus': True}),
+                ('setAccountTradeStatus', {'localID': 'ATM_PAPER_02', 'password': 'fixture', 'newStatus': False}),
+                ('setAccountTradeStatus', {'localID': 'ATM_PAPER_01', 'password': 'fixture', 'newStatus': True}),
+                ('setAccountTradeStatus', {'localID': 'ATM_PAPER_02', 'password': 'fixture', 'newStatus': True, 'extra': 1})):
+            with self.subTest(function=function, keys=sorted(parameters)), self.assertRaises(ValueError):
+                client._call(function, **parameters)
+        with self.assertRaises(ValueError):
+            client.read_prd('accounts')
+
+    def test_virtual_resume_preserves_stops_and_aborts_without_retry(self):
+        from types import SimpleNamespace
+        from paper_accounts import ACCOUNT_IDS, _expected_positions, trade_configurations, PaperCallError, PaperSafetyError
+        symbols = ['KAVAUSDT', 'EGLDUSDT'] + ['T%02dUSDT' % i for i in range(48)]
+        environment = dict(ATM_PAPER_CONFIRM_VIRTUAL_RESUME='confirm',
+                           ATM_PAPER_TARGET_PID='20', ATM_PAPER_TARGET_CREATED='100')
+        for outcome in ('accepted', 'rejected', 'uncertain', 'protected_enabled', 'switch_changed', 'outside_enabled'):
+            with self.subTest(outcome=outcome):
+                accounts, stored = [], []
+                for index, name in enumerate(ACCOUNT_IDS):
+                    positions = {s: dict(currencyAnalysisCode=c, tradeConfigurationCode=t, assumedRatio=r,
+                                         maxAllocatedBalance=b, tradable=True,
+                                         tradeStatus=s not in ('EGLDUSDT', 'T00USDT') and
+                                         not (index == 0 and s == 'KAVAUSDT'))
+                                 for s, (c, t, r, b) in _expected_positions(index, symbols).items()}
+                    accounts.append(dict(id=name, virtual=True, virtualServerConfirmed=True, status='ACTIVE',
+                                         enabledOutsideSelection=0, tradeStatus=False, positions=positions,
+                                         assets={'USDT': dict(crossWalletBalance=1000, allocationRatio=1.0)}))
+                    stored.append(dict(id=name, positions=[dict(symbol=s, tradeStatus=int(p['tradeStatus']),
+                                       currencyAnalysisCode=p['currencyAnalysisCode'],
+                                       tradeConfigurationCode=p['tradeConfigurationCode']) for s, p in positions.items()]))
+                    stored[-1]['positions'].extend(dict(symbol='EXTRA%03dUSDT' % n, tradeStatus=0,
+                                                       currencyAnalysisCode=None, tradeConfigurationCode=None)
+                                                   for n in range(913))
+                    stored[-1]['positions'][-2]['symbol'] = 'ETHBTC'
+                    stored[-1]['positions'][-1]['symbol'] = '\uac70\ub798\uc18c\uc885\ubaa9'
+                if outcome == 'protected_enabled':
+                    accounts[0]['positions']['KAVAUSDT']['tradeStatus'] = True
+                    stored[0]['positions'][0]['tradeStatus'] = 1
+                if outcome == 'outside_enabled':
+                    stored[0]['positions'][-1]['tradeStatus'] = 1
+                client = LiveClient.__new__(LiveClient)
+                client.pid, client.created = 20, 100.0
+                client.symbols, client.resume_virtual_only = symbols, True
+                client.failed, client.read_only, client.allow_mixed_read_only = False, False, False
+                client.resumed_requests, client.attempted_mutations = set(), 0
+                client.config = {'requestTimeout_s': 0.01}
+                client.validate = lambda: None
+                client.pump = lambda: None
+                client.ipc = SimpleNamespace(_FAR_TIMEOUT='timeout', _FAR_INVALIDFUNCTIONID='invalid',
+                                            _FAR_DELIVERYFAILED='failed', _FAR_DELIVERYUNKNOWN='unknown')
+                mutations = []
+                def send(**request):
+                    params = request['functionParams']
+                    if request['functionID'] == 'getPaperTestStatus':
+                        self.assertEqual(params, dict(symbols=symbols, allowMixedReadOnly=True))
+                        reply = dict(result=True, analysis=[dict(code='PAPER_'+s, symbol=s) for s in symbols],
+                                     accounts=dict(result=True, items=copy.deepcopy(accounts),
+                                                   tradeConfigurations=trade_configurations()))
+                    else:
+                        mutations.append((request['functionID'], params['localID'], params['newStatus']))
+                        if outcome == 'uncertain':
+                            return None
+                        reply = dict(result=outcome != 'rejected')
+                        if reply['result']:
+                            accounts[ACCOUNT_IDS.index(params['localID'])]['tradeStatus'] = True
+                            if outcome == 'switch_changed':
+                                accounts[0]['positions']['T00USDT']['tradeStatus'] = True
+                    request['farrHandler']('live-core/TRADEMANAGER', 1, reply)
+                    return 1
+                client.gui = SimpleNamespace(sendFAR=send)
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch('paper_accounts._read_database', return_value=dict(result=True, databaseReadOnly=True, accounts=stored)) as database, \
+                        patch('paper_accounts._Vault') as vault, patch(__name__+'.emit'):
+                    vault.return_value.state = dict(accounts={name: dict(password='fixture', funding='complete') for name in ACCOUNT_IDS})
+                    if outcome == 'accepted':
+                        resume_virtual_only(client, symbols)
+                        self.assertEqual(mutations, [('setAccountTradeStatus', name, True) for name in ACCOUNT_IDS])
+                        self.assertTrue(all(a['positions']['T00USDT']['tradeStatus'] is False for a in accounts))
+                        self.assertTrue(all(a['positions']['EGLDUSDT']['tradeStatus'] is False for a in accounts))
+                        self.assertIs(accounts[0]['positions']['KAVAUSDT']['tradeStatus'], False)
+                        with self.assertRaises(ValueError):
+                            client.call('setAccountTradeStatus', localID='ATM_PAPER_01', password='fixture', newStatus=True)
+                    else:
+                        with self.assertRaises((PaperCallError, PaperSafetyError)):
+                            resume_virtual_only(client, symbols)
+                        self.assertEqual(len(mutations), 0 if outcome in ('protected_enabled', 'outside_enabled') else 1)
+                        self.assertTrue(client.failed)
+                        with self.assertRaises(RuntimeError):
+                            client.call('getPaperTestStatus', symbols=symbols, allowMixedReadOnly=True)
+                    for call in database.call_args_list:
+                        self.assertEqual(call.args, (ROOT,))
+                        self.assertEqual(call.kwargs, {'allow_mixed_read_only': True})
+
     def test_resume_keeps_protected_paper_positions_disabled(self):
         from io import StringIO
         from types import SimpleNamespace
@@ -614,7 +852,10 @@ class LivePaperTests(unittest.TestCase):
         try:
             if mode not in MODES:
                 raise ValueError('Unknown ATM_PAPER_MODE')
-            manual_target(mode)
+            if mode == 'resume_virtual_only':
+                virtual_resume_target()
+            else:
+                manual_target(mode)
             allow_mixed_read_only = mixed_observation(mode)
             symbols = selection()
             if mode == 'preflight':
@@ -636,6 +877,8 @@ class LivePaperTests(unittest.TestCase):
                 run_models(client, emit, symbols, mode, limit)
             elif mode == 'resume_accounts':
                 resume_accounts(client, symbols, int(os.environ['ATM_PAPER_LAUNCH']))
+            elif mode == 'resume_virtual_only':
+                resume_virtual_only(client, symbols)
             elif mode in ('accounts', 'account_status'):
                 from paper_accounts import run_accounts
                 run_accounts(client, emit, symbols, 'start' if mode == 'accounts' else 'status',
