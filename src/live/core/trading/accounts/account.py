@@ -2,6 +2,7 @@
 from common.constants import KLINDEX_OPENTIME, KLINDEX_CLOSETIME, KLINDEX_OPENPRICE, KLINDEX_CLOSEPRICE, KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSED
 from common.comm import ipc
 import auxiliaries
+from live.core import paper_timing
 from common.trade_core import fees, margin, order_filters, order_formatting, trade_control_tracker, order_sizing
 import constants
 from common.trade_strat import strategy
@@ -510,6 +511,8 @@ class Account:
             asset['riskLevel'] = round(sum(rls)/len(rls), 5) if rls else None
 
         #[8]: Trade Handling
+        if self.__paperTimingEnabled():
+            paper_timing.handling(self.__localID)
         self.__handleAnalysisResults()
         paperTiming = self.__paperTimingEnabled()
         if paperTiming:
@@ -1379,7 +1382,15 @@ class Account:
                 symbolStarted_ns = time.perf_counter_ns() if las else 0
                 symbolResults = 0
             while las:
-                func_hAR(symbol = symbol, linearizedAnalysis = las.popleft())
+                analysis = las.popleft()
+                if paperTiming:
+                    self.__paperDecisionTiming = paper_timing.take(self.__localID, symbol, analysis)
+                    try:
+                        func_hAR(symbol = symbol, linearizedAnalysis = analysis)
+                    finally:
+                        self.__paperDecisionTiming = None
+                else:
+                    func_hAR(symbol = symbol, linearizedAnalysis = analysis)
                 if paperTiming:
                     symbolResults += 1
             if paperTiming and symbolResults:
@@ -1433,6 +1444,8 @@ class Account:
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
 
         #[4]: Strategy Evaluation
+        checkpoint = getattr(self, '_Account__paperDecisionTiming', None) if not ar_expired else None
+        strategyStarted_ns = time.perf_counter_ns() if checkpoint is not None else None
         try:
             tradeHandlers = strategy.evaluateTradingDecision(symbol        = symbol,
                                                               timestamp     = la_openTime,
@@ -1442,6 +1455,8 @@ class Account:
                                                               configuration = tc,
                                                               tracker       = tcTracker,
                                                               expired       = ar_expired)
+            if checkpoint is not None:
+                paper_timing.decision(checkpoint, strategyStarted_ns, time.perf_counter_ns())
         except Exception as e:
             self.__logger(message = (f"An Unexpected Error Occurred During Strategy Evaluation. User Attention Strongly Advised.\n"
                                      f" * Local ID:            {lID}\n"
@@ -2780,6 +2795,9 @@ class Account:
 
         #[3]: Update Linearized Analyses Buffer
         position_las = position['_linearizedAnalyses']
+        timing = self.__paperTimingEnabled()
+        if timing and linearizedAnalysis is None:
+            paper_timing.reset(self.__localID, symbol)
         if linearizedAnalysis is None:
             if position_las is None:
                 position['_linearizedAnalyses'] = deque()
@@ -2793,6 +2811,8 @@ class Account:
             position['_linearizedAnalyses'] = position_las
         else:
             position_las.append(linearizedAnalysis)
+            if timing:
+                paper_timing.enqueue(self.__localID, symbol, linearizedAnalysis)
 
 
 
@@ -2977,6 +2997,8 @@ class Account:
                 'message': None}
 
     def update(self, assets, positions):
+        if self.__paperTimingEnabled():
+            paper_timing.update(self.__localID)
         #[1]: Instances
         currencies = self.__currencies
 

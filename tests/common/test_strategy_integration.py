@@ -97,6 +97,256 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testPaperCheckpointTimerAttributionAndActualAccountExclusion(self):
+        import json
+        from live.core import paper_timing
+
+        row = dict(OPENTIME=120, KLINE_CLOSEPRICE=100)
+        with mock.patch.dict(paper_timing._received, clear=True), \
+             mock.patch.dict(paper_timing._queued, clear=True), \
+             mock.patch.dict(paper_timing._rounds, clear=True):
+            for deadline, expected_wait, expected_late in ((30, 10, 10), (10, 0, 20), (80, 20, 0)):
+                with self.subTest(deadline=deadline), \
+                     mock.patch.object(paper_timing.time, 'perf_counter_ns',
+                                       side_effect=[20_000_000, 50_000_000, 60_000_000, 70_000_000]):
+                    paper_timing.receive(row, SYMBOL, 10_000_000, True)
+                    paper_timing.enqueue('ATM_PAPER_01', SYMBOL, row)
+                    paper_timing.begin('ATM_PAPER_01', deadline*1_000_000,
+                                       40_000_000, 45_000_000, [])
+                    paper_timing.update('ATM_PAPER_01')
+                    paper_timing.handling('ATM_PAPER_01')
+                    checkpoint = paper_timing.take('ATM_PAPER_01', SYMBOL, row)
+                    paper_timing.decision(checkpoint, 80_000_000, 90_000_000)
+                    payload = json.loads(paper_timing.end('ATM_PAPER_01').split(' data=', 1)[1])
+                    self.assertEqual((payload['version'], payload['unit']), (1, 'ns'))
+                    result = payload['rows'][0]
+                    self.assertEqual((result[4], result[5]),
+                                     (expected_wait*1_000_000, expected_late*1_000_000))
+                    self.assertEqual(sum(result[3:12]), result[12])
+                    self.assertEqual(result[12], 80_000_000)
+            worker = account.Account.__new__(account.Account)
+            worker._Account__localID = 'ATM_PAPER_01'
+            worker._Account__accountType = account.ACCOUNT_TYPE_ACTUAL
+            worker._Account__tmConfig = dict(print_Warning=True, print_Update=True)
+            worker._Account__positions = {SYMBOL: dict(currencyAnalysisCode='TEST',
+                tradeStatus=True, _linearizedAnalyses=deque())}
+            worker.onAnalysisGeneration('TEST', SYMBOL, row)
+            self.assertFalse(paper_timing._queued)
+            self.assertIsNone(paper_timing.end('ATM_PAPER_01'))
+            self.assertEqual(list(worker._Account__positions[SYMBOL]['_linearizedAnalyses']), [row])
+
+    @unittest.skipUnless(os.environ.get('ATM_TM_CHECKPOINT_COMPARE') == '1',
+                         'opt-in offline TM checkpoint AB/BA comparison')
+    def testOfflineTMCheckpointComparison(self):
+        """Unmodified e49a88d/current methods; synthetic three-account loop.
+
+        No constructor, strategy, update method or performance clock is patched.
+        Fixtures and output comparisons are outside the measured interval.
+        This is account CPU/output-sink cost, not production transport latency.
+        """
+        import json
+        from common.trade_strat import strategy_loader
+        from live.core import paper_timing
+
+        revision, pairs, count, active, batch = 'e49a88d', 40, 963, 50, 25
+        sources = ((revision, original(account, revision)), ('current', account))
+        strategy_loader.getStrategy('example_momentum')
+        wall_time = time.time()
+        timestamp = account.auxiliaries.getNextIntervalTickTimestamp(
+            intervalID=account.KLINTERVAL, timestamp=wall_time, nTicks=0)
+        symbols = [SYMBOL] + ['SYNTH{}USDT'.format(i) for i in range(1, count)]
+        currencies = {symbol: dict(quoteAsset='USDT', contractType='PERPETUAL',
+            precisions=dict(price=2, quantity=3, quote=8),
+            info_server=dict(status='TRADING', filters=[])) for symbol in symbols}
+        klines = {symbol: [timestamp, timestamp + 59, 100, 100, 100, 100]
+                  for symbol in symbols}
+        asset_input = [dict(asset=name, marginBalance=1000, walletBalance=1000,
+                            crossWalletBalance=1000, availableBalance=1000)
+                       for name in ('USDT', 'USDC')]
+        position_input = [dict(symbol=symbol, positionAmt=0, entryPrice=0, leverage=2,
+            isolated=False, isolatedWallet=0, openOrderInitialMargin=0,
+            positionInitialMargin=0, maintMargin=0, unrealizedProfit=0) for symbol in symbols]
+        analysis = dict(OPENTIME=timestamp, KLINE_CLOSEPRICE=100)
+        configuration = dict(orderType='MARKET', orderOffset=.01, leverage=2,
+            isolated=False, direction='BOTH', postStopLossReentry=False,
+            fullStopLossImmediate=0, fullStopLossClose=0,
+            strategyType='example_momentum', strategyParams=dict(threshold=.01, quantity=.125))
+
+        class Sink:
+            def __init__(self):
+                self.events, self.logs = [], []
+            def log(self, **event): self.logs.append(deepcopy(event))
+            def sendPRDEDIT(self, **event): self.events.append(('gui', deepcopy(event)))
+            def sendFAR(self, **event):
+                if event.get('targetProcess') != 'GUI':
+                    raise AssertionError('External dispatch forbidden')
+                self.events.append(('far', deepcopy(event)))
+            def queueWrite(self, **event): self.events.append(('storage', deepcopy(event)))
+
+        def fixture(module):
+            workers = []
+            for local_id in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
+                output, analyses, configurations = Sink(), mock.Mock(), mock.Mock()
+                analyses.isAttached.return_value = configurations.isAttached.return_value = True
+                worker = module.Account(ipcA=output, tmConfig=dict(print_Warning=True,
+                    print_Update=True, print_Error=True), accountStorage=output,
+                    currencies=currencies, currencies_lastKline=klines,
+                    virtualServer=mock.Mock(), currencyAnalyses=analyses,
+                    tradeConfigurations=configurations, localID=local_id,
+                    accountType=module.ACCOUNT_TYPE_VIRTUAL, buid=None, hashedPassword=b'offline')
+                worker._Account__logger = output.log
+                worker._Account__tradeStatus = True
+                worker._Account__tradeConfigurations_loaded = {'TEST': deepcopy(configuration)}
+                for i, symbol in enumerate(symbols):
+                    position = worker._Account__positions[symbol]
+                    position.update(quantity=0, entryPrice=None, currentPrice=100,
+                        leverage=2, isolated=False, isolatedWalletBalance=0,
+                        openOrderInitialMargin=0, positionInitialMargin=0,
+                        maintenanceMargin=0, unrealizedPNL=0, tradeStatus=i < active,
+                        tradable=True, tradeConfigurationCode='TEST', currencyAnalysisCode='PAPER_TEST',
+                        _linearizedAnalyses=deque())
+                for asset in worker._Account__assets.values():
+                    asset.update(marginBalance=1000, walletBalance=1000,
+                                 crossWalletBalance=1000, availableBalance=1000)
+                for symbol in symbols[:batch]:
+                    row = deepcopy(analysis)
+                    if module is account:
+                        paper_timing.receive(row, symbol, time.perf_counter_ns(), False)
+                    worker.onAnalysisGeneration('PAPER_TEST', symbol, row)
+                # Constructors are deliberately real but their setup outputs are
+                # not part of the measured/update output comparison.
+                output.events.clear()
+                output.logs.clear()
+                workers.append((worker, output))
+            return workers
+
+        def outcome(workers):
+            result = []
+            for worker, output in workers:
+                self.assertFalse([e for e in output.logs if e['logType'] == 'Error'], output.logs)
+                self.assertFalse(worker._Account__virtualServer.mock_calls)
+                for i, position in enumerate(worker._Account__positions.values()):
+                    self.assertFalse(position['_linearizedAnalyses'])
+                    self.assertFalse(position['_tradeHandlers'])
+                    self.assertIsNone(position['_orderCreationRequest'])
+                    if i < batch:
+                        self.assertEqual(position['tradeControlTracker']['strategyState']
+                                         ['example_momentum']['lastReason'], 'baseline')
+                result.append((deepcopy(worker._Account__assets),
+                               deepcopy(worker._Account__positions), deepcopy(output.events),
+                               deepcopy(getattr(worker, '_Account__paperStrategyEvaluations', {}))))
+            return result
+
+        with mock.patch('socket.socket', side_effect=AssertionError('Network forbidden')), \
+             mock.patch.object(account.time, 'time', return_value=wall_time):
+            for mode in ('analysis', 'update'):
+                samples = {label: [] for label, _ in sources}
+                for pair in range(pairs):
+                    results = {}
+                    for label, module in (sources if pair % 2 == 0 else tuple(reversed(sources))):
+                        workers = fixture(module)
+                        messages = []
+                        started = time.perf_counter_ns()
+                        previous = []
+                        for worker, _ in workers:
+                            local_id = worker._Account__localID
+                            snapshot = time.perf_counter_ns()
+                            if module is account:
+                                paper_timing.begin(local_id, started, started, snapshot, previous)
+                                if mode == 'analysis':
+                                    paper_timing.update(local_id)
+                                    paper_timing.handling(local_id)
+                            if mode == 'analysis':
+                                worker._Account__handleAnalysisResults()
+                            else:
+                                worker.update(assets=asset_input, positions=position_input)
+                            if module is account:
+                                messages.append(paper_timing.end(local_id))
+                            previous.append((local_id, time.perf_counter_ns()-snapshot))
+                        samples[label].append((time.perf_counter_ns()-started)/1e6)
+                        if module is account:
+                            for index, message in enumerate(messages):
+                                self.assertIsNotNone(message)
+                                self.assertTrue(message.startswith('PaperDecisionTiming account=ATM_PAPER_0' +
+                                                                   str(index+1) + ' data='))
+                                payload = json.loads(message.split(' data=', 1)[1])
+                                self.assertEqual((payload['version'], payload['unit']), (1, 'ns'))
+                                rows = payload['rows']
+                                self.assertEqual([row[0] for row in rows], symbols[:batch])
+                                self.assertEqual([name for name, _ in payload['priorAccount_ns']],
+                                                 ['ATM_PAPER_0' + str(i+1) for i in range(index)])
+                                for row in rows:
+                                    self.assertEqual(len(row), 13)
+                                    self.assertEqual(row[1], timestamp)
+                                    self.assertFalse(row[2])
+                                    self.assertTrue(all(type(value) is int and value >= 0
+                                                        for value in row[3:]))
+                                    self.assertEqual(sum(row[3:12]), row[12])
+                                    self.assertEqual(sum(elapsed for _, elapsed in payload['priorAccount_ns']) +
+                                                     payload['priorAccountsOther_ns'], row[6])
+                        results[label] = outcome(workers)
+                    self.assertEqual(results[revision], results['current'])
+                print(json.dumps(dict(event='offline_tm_checkpoint_comparison', baseline=revision,
+                    mode=mode, accounts=3, account_order=['ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'],
+                    positions_per_account=count, active_positions_per_account=active,
+                    results_per_account=batch, pairs=pairs, measurement_order='AB/BA',
+                    outputs_trackers_positions_equal=True, performance_clock='unmodified perf_counter_ns',
+                    scope='sequential Account methods with memory GUI/storage sinks; excludes TM transport',
+                    timings={label: dict(samples=len(values), mean_ms=mean(values),
+                        median_ms=median(values), samples_ms=values) for label, values in samples.items()}),
+                    sort_keys=True), flush=True)
+
+            # Exercise the real TM receive/deliver and Accounts.process boundary
+            # once as well; timing samples above deliberately isolate Account cost.
+            from live.core.market_analysis.currency_analyses import CurrencyAnalyses
+            from live.core.trading.accounts.accounts import Accounts
+            workers = fixture(account)
+            for worker, _ in workers:
+                for symbol, position in worker._Account__positions.items():
+                    position['_linearizedAnalyses'].clear()
+                    paper_timing.reset(worker._Account__localID, symbol)
+            receiver = CurrencyAnalyses.__new__(CurrencyAnalyses)
+            receiver._CurrencyAnalyses__allocator = mock.Mock()
+            receiver._CurrencyAnalyses__allocator.isOwner.return_value = True
+            receiver._CurrencyAnalyses__uncertainAnalyses = set()
+            receiver._CurrencyAnalyses__commands = {}
+            receiver._CurrencyAnalyses__tmConfig = dict(print_Warning=True)
+            receiver._CurrencyAnalyses__logger = mock.Mock()
+            receiver._CurrencyAnalyses__currencyAnalyses = {'PAPER_TEST': SimpleNamespace(
+                code='PAPER_TEST', symbol=SYMBOL, analysisHistorySize=1, heldAccounts=set(), accountReceivers=None,
+                appliedAccounts={w._Account__localID: w.onAnalysisGeneration for w, _ in workers})}
+            receiver._CurrencyAnalyses__linearizedAnalyses = {'PAPER_TEST': dict(
+                lastReceived=None, data={}, timestamps=deque())}
+            receiver._CurrencyAnalyses__far_onAnalysisGeneration(
+                'OFFLINE', 'PAPER_TEST', deepcopy(analysis))
+            receiver._CurrencyAnalyses__logger.assert_not_called()
+            manager = Accounts.__new__(Accounts)
+            manager._Accounts__accounts = {w._Account__localID: w for w, _ in workers}
+            manager._Accounts__activating = {}
+            manager._Accounts__ipcA = mock.Mock()
+            manager._Accounts__tmConfig = dict(print_Warning=True)
+            manager._Accounts__logger = mock.Mock()
+            manager._Accounts__virtualAccounts_lastUpdated_ns = 0
+            server = manager._Accounts__virtualServer = mock.Mock()
+            server.getPositionControlRequestResponses.return_value = []
+            server.getAccount.return_value.getAssets.return_value = asset_input
+            server.getAccount.return_value.getPositions.return_value = position_input
+            manager.process()
+            timing_logs = [call.kwargs['message'] for call in manager._Accounts__logger.call_args_list]
+            self.assertEqual(len(timing_logs), 3)
+            for index, message in enumerate(timing_logs):
+                payload = json.loads(message.split(' data=', 1)[1])
+                self.assertEqual((payload['version'], payload['unit']), (1, 'ns'))
+                rows = payload['rows']
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0][0], SYMBOL)
+                self.assertFalse(rows[0][2])
+                self.assertEqual(len(payload['priorAccount_ns']), index)
+                self.assertGreaterEqual(payload['priorAccountsOther_ns'], 0)
+                self.assertEqual(sum(rows[0][3:12]), rows[0][12])
+                self.assertEqual(sum(elapsed for _, elapsed in payload['priorAccount_ns']) +
+                                 payload['priorAccountsOther_ns'], rows[0][6])
+
     @unittest.skipUnless(os.environ.get('ATM_PAPER_BATCH_COMPARE') == '1',
                          'opt-in offline paper batch diagnostic comparison')
     def testOfflinePaperBatchDiagnosticComparison(self):

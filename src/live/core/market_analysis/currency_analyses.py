@@ -3,6 +3,7 @@ from common.comm import ipc
 from common.logs.logger import getLogger
 from common.trade_strat.strategy_loader import DEFAULT_ANALYSIS_HISTORY_SIZE
 import auxiliaries
+from live.core import paper_timing
 import constants
 import live.core.market_analysis.currency_analysis as caWorker
 from live.core.market_analysis.currency_analysis_record import CurrencyAnalysisRecord, CurrencyAnalysisStatus
@@ -117,7 +118,8 @@ class CurrencyAnalyses:
         self.__setStatus(currencyAnalysisCode, status)
 
     def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None, paperTiming = None):
-        received_ns = time.perf_counter_ns() if paperTiming is not None else None
+        received_ns = (time.perf_counter_ns() if paperTiming is not None or
+                       (isinstance(currencyAnalysisCode, str) and currencyAnalysisCode.startswith('PAPER_')) else None)
         if not self.__allocator.isOwner(requester, currencyAnalysisCode, generationID):
             return
         if currencyAnalysisCode in self.__uncertainAnalyses:
@@ -196,7 +198,14 @@ class CurrencyAnalyses:
             del las_ca_data[las_ca_timestamps.popleft()]
 
         #[7]: Announcement
-        self.__deliverAnalysis(ca, linearizedAnalysis)
+        timingEnabled = (received_ns is not None and self.__tmConfig.get('print_Warning', False))
+        if timingEnabled:
+            paper_timing.receive(linearizedAnalysis, ca_symbol, received_ns, paperTiming is not None)
+        try:
+            self.__deliverAnalysis(ca, linearizedAnalysis)
+        finally:
+            if timingEnabled:
+                paper_timing.forget(linearizedAnalysis)
 
     @staticmethod
     def __paperTiming(timing, timestamp, received_ns):

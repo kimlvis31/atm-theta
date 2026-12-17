@@ -1,6 +1,7 @@
 #ATM Modules
 from common.comm import ipc
 import constants
+from live.core import paper_timing
 from live.core.trading.accounts.account import Account
 
 #Python Modules
@@ -832,6 +833,8 @@ class Accounts:
         #[3]: Virtual Accounts Update
         t_current_ns = time.perf_counter_ns()
         if _VIRTUALACCOUNTS_UPDATE_INTERVAL_NS <= t_current_ns-self.__virtualAccounts_lastUpdated_ns:
+            timingPrevious = []
+            timingDeadline_ns = self.__virtualAccounts_lastUpdated_ns + int(_VIRTUALACCOUNTS_UPDATE_INTERVAL_NS)
             #[3-1]: Position Control Request Responses
             for fr, rID in vs.getPositionControlRequestResponses():
                 account = accounts.get(fr['localID'], None)
@@ -849,8 +852,25 @@ class Accounts:
                 account_vs = vs.getAccount(localID = lID)
 
                 #[3-2-3]: Account Data Update
-                account.update(assets    = account_vs.getAssets(), 
-                               positions = account_vs.getPositions())
+                timingSnapshot_ns = time.perf_counter_ns()
+                timingEnabled = (lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
+                                 self.__tmConfig.get('print_Warning', False))
+                if timingEnabled:
+                    paper_timing.begin(lID, timingDeadline_ns, t_current_ns, timingSnapshot_ns, timingPrevious)
+                try:
+                    account.update(assets    = account_vs.getAssets(),
+                                   positions = account_vs.getPositions())
+                finally:
+                    timingElapsed_ns = time.perf_counter_ns() - timingSnapshot_ns
+                    timingPrevious.append((lID, timingElapsed_ns))
+                    if timingEnabled:
+                        timingMessage = paper_timing.end(lID)
+                        if timingMessage is not None:
+                            try:
+                                self.__logger(message = timingMessage, logType = 'Update', color = 'light_blue')
+                            except Exception:
+                                # Diagnostic output must not interrupt account updates.
+                                pass
                 
             #[3-3]: Timer Update
             self.__virtualAccounts_lastUpdated_ns = t_current_ns
