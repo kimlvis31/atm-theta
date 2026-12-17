@@ -256,6 +256,198 @@ class LiveAAFCommandTests(OfflineAAFTests):
         self.assertFalse(_privateCommand('account status synthetic'))
 
 
+class LiveAAFGenerationTests(OfflineAAFTests):
+    def testExistingAccountReadOnlyPasswordAndTypeCheck(self):
+        from pathlib import Path
+        hashed = accounts_module.bcrypt.hashpw(b'synthetic-password', accounts_module.bcrypt.gensalt(rounds = 4))
+        for rows, allowed in (([], True), ([('synthetic', 'ACTUAL', hashed)], True),
+                              ([('synthetic', 'VIRTUAL', hashed)], False),
+                              ([('synthetic', 'ACTUAL', b'invalid')], False),
+                              ([('synthetic', 'ACTUAL', hashed)] * 2, False)):
+            with self.subTest(allowed = allowed, count = len(rows)):
+                connection = mock.Mock()
+                connection.execute.return_value.fetchall.return_value = rows
+                database = Path('synthetic-project').absolute() / 'synthetic.db'
+                with mock.patch.object(aaf, '_projectDirectory', return_value = database.parent), \
+                        mock.patch.object(aaf, '_directory', return_value = database.parent), \
+                        mock.patch.object(aaf, '_checkedStat'), \
+                        mock.patch.object(aaf.sqlite3, 'connect', return_value = connection) as connect:
+                    if allowed:
+                        aaf._checkAccount('synthetic-project', 'synthetic', 'synthetic-password')
+                    else:
+                        with self.assertRaises(ValueError):
+                            aaf._checkAccount('synthetic-project', 'synthetic', 'synthetic-password')
+                self.assertTrue(connect.call_args.args[0].endswith('atmTheta_accounts.db?mode=ro'))
+                self.assertTrue(connect.call_args.kwargs['uri'])
+                self.assertEqual(connection.execute.call_args.args[1], ('synthetic',))
+                connection.close.assert_called_once()
+
+    def testSyntheticFilesRoundTripNoOverwriteAndLegacyFallback(self):
+        import json
+        from pathlib import Path
+        import shutil
+        import tempfile
+
+        api, secret, password = 'A' * 64, 'B' * 64, '합성-password'
+        with tempfile.TemporaryDirectory(prefix = 'aaf_', dir = Path(__file__).resolve().parent) as root:
+            project = Path(root)
+            first = aaf.generateAAF(project, 'synthetic', password, api, secret)
+            self.assertEqual(first.parent, project / 'sys' / 'data' / 'common' / 'aaf')
+            original = first.read_bytes()
+            for value in (api, secret, password):
+                self.assertNotIn(value.encode('utf-8'), original)
+            second = aaf.generateAAF(project, 'synthetic', password, 'C' * 64, 'D' * 64)
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.read_bytes(), original)
+            self.assertGreater(json.loads(second.read_text(encoding = 'utf-8'))['generationTime_ns'],
+                               json.loads(original)['generationTime_ns'])
+            self.assertEqual(aaf.decryptAAF(aaf.readAAF(project, 'synthetic'), password), ('C' * 64, 'D' * 64))
+            with self.assertRaises(ValueError):
+                aaf.decryptAAF(aaf.readAAF(project, 'synthetic'), 'wrong-password')
+            # A newer legacy file must not override a matching file in the new directory.
+            legacy = project / 'sys' / 'data' / 'legacy.aaf'
+            shutil.copyfile(first, legacy)
+            record = json.loads(legacy.read_text(encoding = 'utf-8'))
+            record['generationTime_ns'] = json.loads(second.read_text(encoding = 'utf-8'))['generationTime_ns'] + 1
+            legacy.write_text(json.dumps(record), encoding = 'utf-8')
+            self.assertEqual(aaf.decryptAAF(aaf.readAAF(project, 'synthetic'), password), ('C' * 64, 'D' * 64))
+            first.unlink()
+            other = json.loads(second.read_text(encoding = 'utf-8'))
+            other['localID'] = 'other'
+            second.write_text(json.dumps(other), encoding = 'utf-8')
+            self.assertEqual(aaf.decryptAAF(aaf.readAAF(project, 'synthetic'), password), (api, secret))
+
+    def testInvalidInputsAndAccountFailureNeverWrite(self):
+        valid = ('synthetic-project', 'synthetic', 'synthetic-password', 'A' * 64, 'B' * 64)
+        invalid = [(1, '../unsafe'), (2, ''), (2, 'p' * 73), (2, '한' * 25),
+                   (3, 'A' * 63), (3, 'é' * 64), (4, ' ' * 64)]
+        for index, value in invalid:
+            args = list(valid)
+            args[index] = value
+            with self.subTest(index = index, length = len(value)), \
+                    mock.patch.object(aaf, '_checkAccount') as account, self.assertRaises(ValueError):
+                aaf.generateAAF(*args)
+            account.assert_not_called()
+        with mock.patch.object(aaf, '_checkAccount', side_effect = ValueError('synthetic-password')) as account, \
+                self.assertRaises(ValueError):
+            aaf.generateAAF(*valid)
+        account.assert_called_once_with(*valid[:3])
+
+
+class LiveAAFGenerationPromptTests(OfflineAAFTests):
+    def setUp(self):
+        self.loop = asyncio.new_event_loop()
+        self.addCleanup(self.loop.close)
+        super().setUp()
+
+    def prompt(self, answers, error = None):
+        from live.core.cli import generate_aaf
+        from pathlib import Path
+        values = iter(answers)
+        prompts = []
+        notify = mock.Mock()
+        async def ask(label, **options):
+            prompts.append((label, options))
+            value = next(values)
+            if isinstance(value, BaseException):
+                raise value
+            return value
+        target = Path('synthetic-project/sys/data/common/aaf/synthetic.aaf')
+        with mock.patch.object(generate_aaf, 'generateAAF', return_value = target, side_effect = error) as generate:
+            result = self.loop.run_until_complete(generate_aaf.generatePrompt('synthetic-project', 'synthetic', ask, notify))
+        return result, target, prompts, notify, generate
+
+    def testPrivateGenerationAndConfirmation(self):
+        api, secret, password = 'A' * 64, 'B' * 64, 'synthetic-password'
+        result, target, prompts, notify, generate = self.prompt([api, secret, password, password, 'yes'])
+        self.assertEqual(result, target)
+        self.assertEqual([options.get('secret', False) for _, options in prompts], [True, True, True, True, False])
+        generate.assert_called_once_with('synthetic-project', 'synthetic', password, api, secret)
+        output = str(notify.call_args_list)
+        for value in (api, secret, password):
+            self.assertNotIn(value, output)
+
+    def testCancellationMismatchAndInterruptionNeverGenerate(self):
+        api, secret, password = 'A' * 64, 'B' * 64, 'synthetic-password'
+        for answers in ([api, secret, password, 'different-password'],
+                        [api, secret, password, password, 'no'],
+                        [EOFError()], [api, KeyboardInterrupt()]):
+            with self.subTest(answers = len(answers)):
+                result, _, _, notify, generate = self.prompt(answers)
+                self.assertIsNone(result)
+                generate.assert_not_called()
+                output = str(notify.call_args_list)
+                for value in (api, secret, password, 'different-password'):
+                    self.assertNotIn(value, output)
+
+    def testGenerationFailureDoesNotExposeException(self):
+        api, secret, password = 'A' * 64, 'B' * 64, 'synthetic-password'
+        result, _, _, notify, generate = self.prompt([api, secret, password, password, 'yes'],
+                                                     ValueError(password + api + secret))
+        self.assertIsNone(result)
+        generate.assert_called_once()
+        output = str(notify.call_args_list)
+        for value in (api, secret, password):
+            self.assertNotIn(value, output)
+
+    def testGenerateCommandExcludedFromHistory(self):
+        from common.cli.console import _privateCommand
+        for line in ('account generate-aaf synthetic', 'account "generate-aaf" synthetic',
+                     'account generate-aaf "synthetic-password', 'account generate-aaf synthetic extra'):
+            self.assertTrue(_privateCommand(line))
+        self.assertFalse(_privateCommand('account status synthetic'))
+
+    def testCLIUsesSharedWizardWithoutIPCAndRejectsExtraArguments(self):
+        from live.core.cli.commands import LiveCommands
+        console = SimpleNamespace(pathProject = 'synthetic-project', notify = mock.Mock(),
+                                  request = mock.Mock(), _commands = queue.Queue())
+        role = LiveCommands(console)
+        ask = mock.AsyncMock()
+        with mock.patch('live.core.cli.commands.generatePrompt', new_callable = mock.AsyncMock) as prompt:
+            self.assertTrue(self.loop.run_until_complete(role.readCommand('account generate-aaf synthetic', ask)))
+            prompt.assert_awaited_once_with('synthetic-project', 'synthetic', ask, console.notify)
+            self.assertTrue(self.loop.run_until_complete(role.readCommand('account generate-aaf synthetic secret', ask)))
+            self.assertEqual(prompt.await_count, 1)
+        ask.assert_not_called()
+        console.request.assert_not_called()
+        self.assertTrue(console._commands.empty())
+        self.assertNotIn('secret', str(console.notify.call_args_list))
+
+    def testStandaloneHelpInvalidAndRedirectedInputNeverGenerate(self):
+        from contextlib import redirect_stdout
+        from live.core.cli import generate_aaf
+        for args, expected in ((['--help'], 0), ([], 2), (['../unsafe'], 2), (['synthetic'], 2)):
+            output = io.StringIO()
+            with self.subTest(args = args), redirect_stdout(output), \
+                    mock.patch.object(generate_aaf, 'generatePrompt', new_callable = mock.AsyncMock) as prompt:
+                self.assertEqual(generate_aaf.main(args), expected)
+                prompt.assert_not_called()
+
+    def testStandaloneInteractiveGenerationUsesPrivatePrompts(self):
+        from pathlib import Path
+        from live.core.cli import generate_aaf
+        api, secret, password = 'A' * 64, 'B' * 64, 'synthetic-password'
+        terminal = mock.Mock()
+        terminal.isatty.return_value = True
+        terminal.fileno.return_value = 10
+        target = Path('synthetic.aaf')
+        with mock.patch.object(generate_aaf.sys, 'stdin', terminal), \
+                mock.patch.object(generate_aaf.sys, 'stdout', terminal), \
+                mock.patch('os.isatty', return_value = True), \
+                mock.patch('getpass.getpass', side_effect = [api, secret, password, password]) as private, \
+                mock.patch('builtins.input', return_value = 'yes') as confirm, \
+                mock.patch.object(generate_aaf, 'generateAAF', return_value = target) as generate, \
+                mock.patch.object(generate_aaf.asyncio, 'run', side_effect = self.loop.run_until_complete), \
+                mock.patch('builtins.print') as output:
+            self.assertEqual(generate_aaf.main(['synthetic']), 0)
+        self.assertEqual(private.call_count, 4)
+        confirm.assert_called_once()
+        generate.assert_called_once_with(Path(generate_aaf.__file__).resolve().parents[4],
+                                         'synthetic', password, api, secret)
+        for value in (api, secret, password):
+            self.assertNotIn(value, str(output.call_args_list))
+
+
 class LiveAAFManagerTests(OfflineAAFTests):
     def manager(self):
         manager = accounts_module.Accounts.__new__(accounts_module.Accounts)

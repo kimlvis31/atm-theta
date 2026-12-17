@@ -2,8 +2,9 @@
 import queue
 import shlex
 import threading
-from common.cli.console import safeFields
+from common.cli.console import _privateCommand, safeFields
 from live.core.cli.aaf import readAAF
+from live.core.cli.generate_aaf import generatePrompt
 from live.core.cli.launch import identifier, readInput, validate
 
 
@@ -23,11 +24,13 @@ class LiveCommands:
             'config add analysis CODE --file NAME.json\n'
             'market list|status | market info SYMBOL | market collection [SYMBOL]\n'
             'account list | account status ID | account create-virtual ID\n'
-            'account activate-aaf ID [--register] (UID and password are prompted privately)')
+            'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
+            'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
+            'First activation: use --register; existing account: omit --register. Generation does not activate.')
     completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {name: None for name in ('list', 'status', 'info', 'collection')},
-                   'account': {name: None for name in ('list', 'status', 'create-virtual', 'activate-aaf')},
+                   'account': {name: None for name in ('list', 'status', 'create-virtual', 'generate-aaf', 'activate-aaf')},
                    'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
     def __init__(self, console):
@@ -41,10 +44,19 @@ class LiveCommands:
         try:
             words = shlex.split(line)
         except ValueError:
+            if _privateCommand(line):
+                self.console.notify('Input rejected: close all quotes and enter credentials only at private prompts. No request was sent.')
+                return True
             return False
         if len(words) < 2 or not ((words[0] == 'analysis' and words[1] in ('add', 'remove', 'start')) or
-                                   (words[0] == 'account' and words[1] in ('create-virtual', 'activate-aaf')) or words[:3] == ['config', 'add', 'analysis']):
+                                   (words[0] == 'account' and words[1] in ('create-virtual', 'generate-aaf', 'activate-aaf')) or words[:3] == ['config', 'add', 'analysis']):
             return False
+        if words[:2] == ['account', 'generate-aaf']:
+            if len(words) != 3:
+                self.console.notify('Use account generate-aaf ID. Enter keys and password only at private prompts; no file was generated.')
+            else:
+                await generatePrompt(self.console.pathProject, words[2], ask, self.console.notify)
+            return True
         aafError = None
         if words[:2] == ['account', 'activate-aaf']:
             aafError = ('AAF input rejected. Use account activate-aaf ID [--register] with a valid account ID. '
@@ -66,7 +78,7 @@ class LiveCommands:
                 if len(words) not in (3, 4) or (len(words) == 4 and words[3] != '--register'):
                     raise ValueError('Use account activate-aaf ID [--register].')
                 localID = identifier(words[2])
-                aafError = ('AAF file rejected. Check that sys/data contains a readable, valid AAF for this exact account ID '
+                aafError = ('AAF file rejected. Check that sys/data/common/aaf (or legacy sys/data) contains a readable, valid AAF for this exact account ID '
                             'with one unambiguous latest generation; no request was sent.')
                 params = {'localID': localID, **readAAF(self.console.pathProject, localID)}
                 if len(words) == 4:
@@ -209,7 +221,7 @@ class LiveCommands:
             self.console.request('Collection status', 'getLiveStatus',
                                  {'section': 'collection', 'code': identifier(args[1]) if len(args) == 2 else None}, showCollection)
             return True
-        if (command == 'config' and args[:1] == ['add']) or (command == 'analysis' and args[:1] in (['add'], ['remove'], ['start'])) or (command == 'account' and args[:1] in (['create-virtual'], ['activate-aaf'])):
+        if (command == 'config' and args[:1] == ['add']) or (command == 'analysis' and args[:1] in (['add'], ['remove'], ['start'])) or (command == 'account' and args[:1] in (['create-virtual'], ['generate-aaf'], ['activate-aaf'])):
             raise ValueError('Use the interactive live console to collect input and confirm this mutation.')
         if command in ('analysis', 'market', 'account'):
             return self._liveStatus(command, args)

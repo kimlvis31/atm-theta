@@ -38,8 +38,19 @@ def _privateCommand(line):
     try:
         words = shlex.split(line)
     except ValueError:
-        words = [word.strip('\'"') for word in line.split(None, 2)]
-    return len(words) >= 2 and words[0].lower() == 'account' and words[1].lower() == 'activate-aaf'
+        # Recover partial tokens without retaining credential-bearing AAF input.
+        # Keep malformed, unrelated commands under the ordinary history policy.
+        lexer = shlex.shlex(line, posix = True)
+        lexer.whitespace_split = True
+        lexer.commenters = ''
+        words = []
+        try:
+            words.extend(lexer)
+        except ValueError:
+            words.append(lexer.token)
+        words = [part for word in words for part in word.split()]
+    return (len(words) >= 2 and words[0].lower() == 'account' and
+            words[1].lower() in ('activate-aaf', 'generate-aaf'))
 
 
 def safeFields(item, fields):
