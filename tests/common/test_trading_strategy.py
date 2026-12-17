@@ -4,10 +4,13 @@ from collections import deque
 from dataclasses import FrozenInstanceError, replace
 from importlib.machinery import ModuleSpec
 from pathlib import Path
+from types import ModuleType
 import json
 import math
 import os
 import statistics
+import subprocess
+import sys
 import time
 import unittest
 from unittest import mock
@@ -19,7 +22,7 @@ from common.trade_core.trade_handler import TradeHandler
 from common.trade_strat import strategy_loader, teffunctions
 from common.trade_strat.configuration import copyStrategySettings
 from common.trade_strat.strategy import TradingStrategy, _TEFResult, evaluateStrategy, evaluateTradingDecision
-from common.trade_strat.trading_context import createTradingContext
+from common.trade_strat.trading_context import createTradingContext, prepareTradingInputs
 
 
 def context(quantity = 0, timestamp = 200, **positionFields):
@@ -44,6 +47,294 @@ class ConstantStrategy(TradingStrategy):
 
 
 class TradingStrategyTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_READONLY_COMPARE') == '1',
+                         'Opt-in offline fixed-baseline/current readonly comparison')
+    def testPaperReadonlyBeforeAfterComparison(self):
+        """Run unchanged 5cc1394/current sources in isolated in-memory modules.
+
+        sys.modules selects each version before timing; measured imports use
+        the interpreter's ordinary import path with no custom import hook.
+        Production function bodies and source files are unchanged.
+        Preparation and complete decision timings overlap; do not add them.
+        TEF preparation compares its original two freeze operations with the
+        new shared boundary. Neither preparation timing includes model copies.
+        """
+        project = Path(__file__).resolve().parents[2]
+        paths = {
+            'common.trade_strat.trading_context': 'src/common/trade_strat/trading_context.py',
+            'common.trade_strat.strategy': 'src/common/trade_strat/strategy.py',
+            'common.trade_strat.strategy_loader': 'src/common/trade_strat/strategy_loader.py',
+            'common.trade_strat.strategy_state': 'src/common/trade_strat/strategy_state.py',
+            'data.common.trading_strategies.tef.strategy': 'sys/data/common/trading_strategies/tef/strategy.py',
+            'data.common.trading_strategies.example_momentum.strategy': 'sys/data/common/trading_strategies/example_momentum/strategy.py'}
+        baseline = '5cc1394'
+        runtimes = {}
+        for label in (baseline, 'current'):
+            modules = {name: ModuleType(name) for name in paths}
+            with mock.patch.dict(sys.modules, modules):
+                for name, path in paths.items():
+                    source = (subprocess.run(['git', 'show', baseline + ':' + path], cwd = project,
+                              check = True, capture_output = True, encoding = 'utf-8').stdout
+                              if label == baseline else (project / path).read_text(encoding = 'utf-8'))
+                    namespace = modules[name].__dict__
+                    namespace.update(__file__ = str(project / path), __package__ = name.rpartition('.')[0])
+                    exec(compile(source, '<' + label + ' ' + path + '>', 'exec'), namespace)
+            class AccountStrategy(modules['common.trade_strat.strategy'].TradingStrategy):
+                def evaluate(self, ctx, cfg, state):
+                    state['positionCount'] = len(ctx.positions)
+                    state['totalBalance'] = sum(asset.get('walletBalance', 0)
+                                                for asset in ctx.account.assets.values())
+                    return (TradeHandler('ENTRY', 'BUY', sizeValue = .25),)
+            loader = modules['common.trade_strat.strategy_loader']
+            for name, cls in (('tef', modules['data.common.trading_strategies.tef.strategy'].Strategy),
+                              ('example_momentum', modules['data.common.trading_strategies.example_momentum.strategy'].Strategy),
+                              ('account_test', AccountStrategy)):
+                loader._STRATEGIES[(str(loader.STRATEGY_DIRECTORY), name)] = cls
+            runtimes[label] = modules
+
+        assets = {'USDT': {'walletBalance': 100000.0, 'crossWalletBalance': 100000.0,
+                           'availableBalance': 100000.0, 'allocationRatio': 1.0},
+                  'BTC': {'walletBalance': 2.0}}
+        inactive = {'contractType': 'PERPETUAL', 'quoteAsset': 'USDT',
+                    'precisions': {'price': 2, 'quantity': 3, 'quote': 8},
+                    'tradeStatus': False, 'reduceOnly': False, 'stopTradeOnFSL': True,
+                    'stopTradeOnUnknownTrade': True, 'tradable': False,
+                    'currencyAnalysisCode': None, 'tradeConfigurationCode': None,
+                    'quantity': None, 'entryPrice': None, 'leverage': 1, 'isolated': True,
+                    'isolatedWalletBalance': None, 'positionInitialMargin': None,
+                    'openOrderInitialMargin': None, 'maintenanceMargin': None,
+                    'currentPrice': None, 'unrealizedPNL': None, 'liquidationPrice': None,
+                    'assumedRatio': 0, 'allocatedBalance': 0,
+                    'maxAllocatedBalance': float('inf'), 'weightedAssumedRatio': None,
+                    'commitmentRate': None, 'riskLevel': None}
+        symbols = tuple('SYNTH%03dUSDT' % index for index in range(50))
+        positions = {symbol: dict(inactive, quantity = 0, tradeStatus = True, tradable = True,
+                                 currentPrice = 101.0, leverage = 2, isolated = False,
+                                 currencyAnalysisCode = 'PAPER_' + symbol,
+                                 tradeConfigurationCode = 'PAPER_T03', assumedRatio = .02,
+                                 maxAllocatedBalance = 2000.0) for symbol in symbols}
+        positions.update(('INACTIVE%03dUSDT' % index, dict(inactive)) for index in range(913))
+        analyses = tuple({'OPENTIME': 200 + index * 60, 'KLINE_CLOSEPRICE': 101.0 + index,
+                          'KLINE_OPENPRICE': 100.0 + index} for index in range(25))
+        original = deepcopy((assets, positions, analyses))
+        extended = os.environ.get('ATM_PAPER_READONLY_EXTENDED') == '1'
+        started = time.perf_counter()
+        for strategyName in ('tef', 'account_test', 'example_momentum'):
+            cfg = configuration(strategyType = strategyName,
+                                strategyParams = {'threshold': .0005, 'quantity': 1000000.0}
+                                if strategyName == 'example_momentum' else {})
+            def getTEF(params, linearizedAnalysis, tcTracker_model):
+                tcTracker_model['calls'] = tcTracker_model.get('calls', 0) + 1
+                return 'LONG', .5
+            for batchSize in (1, 25):
+                selected = tuple(zip(symbols[:batchSize], analyses))
+                seeds = {}
+                with mock.patch.dict(teffunctions.TEFFUNCTIONS_GET_TEF, {'TEST': getTEF}):
+                    for label, modules in runtimes.items():
+                        decision = modules['common.trade_strat.strategy'].evaluateTradingDecision
+                        seeds[label] = {}
+                        with mock.patch.dict(sys.modules, modules):
+                            for symbol, _ in selected:
+                                tracker = getInitializedTradeControlTracker()
+                                decision(symbol, 140, {'OPENTIME': 140, 'KLINE_CLOSEPRICE': 100.0},
+                                         assets, positions, cfg, tracker)
+                                seeds[label][symbol] = tracker
+                    self.assertEqual(seeds[baseline], seeds['current'])
+                    modes = [('standard', 10, 1)]
+                    if extended:
+                        modes.append(('extended', 100 if strategyName == 'tef' else (150 if batchSize == 1 else 20),
+                                      (1000 if batchSize == 1 else 40) if strategyName == 'tef' else 1))
+                    for mode, repetitions, batchRepeats in modes:
+                        samples = {label: {'preparation': [], 'decision': []} for label in runtimes}
+                        for repetition in range(repetitions):
+                            outcomes = {}
+                            order = tuple(runtimes) if repetition % 2 == 0 else tuple(reversed(runtimes))
+                            for label in order:
+                                modules = runtimes[label]
+                                contextModule = modules['common.trade_strat.trading_context']
+                                strategyModule = modules['common.trade_strat.strategy']
+                                # Switch modules outside timing; ordinary interpreter imports remain intact.
+                                with mock.patch.dict(sys.modules, modules):
+                                    for path in (('preparation', 'decision') if repetition % 2 == 0
+                                                 else ('decision', 'preparation')):
+                                        trackers = [deepcopy(seeds[label]) for _ in range(batchRepeats)]
+                                        results = [None] * (batchSize * batchRepeats)
+                                        result = None
+                                        resultIndex = 0
+                                        tick = time.perf_counter_ns()
+                                        for batchIndex in range(batchRepeats):
+                                            for symbol, analysis in selected:
+                                                if path == 'decision':
+                                                    result = strategyModule.evaluateTradingDecision(symbol,
+                                                        analysis['OPENTIME'], analysis, assets, positions, cfg,
+                                                        trackers[batchIndex][symbol])
+                                                elif label == 'current':
+                                                    result = contextModule.prepareTradingInputs(symbol,
+                                                        analysis['OPENTIME'], analysis, assets, positions,
+                                                        scope = 'SYMBOL' if strategyName == 'example_momentum' else 'ACCOUNT',
+                                                        tef = strategyName == 'tef', params = cfg['teff_functionParams'])
+                                                elif strategyName == 'tef':
+                                                    result = (strategyModule._freezeTEFAnalysis(analysis),
+                                                              strategyModule._freezeTEFParams(cfg['teff_functionParams']))
+                                                else:
+                                                    result = contextModule.createTradingContext(symbol,
+                                                        analysis['OPENTIME'], analysis, assets, positions)
+                                                if path == 'decision':
+                                                    results[resultIndex] = result
+                                                resultIndex += 1
+                                        samples[label][path].append((time.perf_counter_ns() - tick) / 1000000)
+                                        # Account snapshots are released sequentially, keeping only the last.
+                                        outcomes[label, path] = ((results, trackers) if path == 'decision' else
+                                                                 result)
+                            self.assertEqual(outcomes[baseline, 'decision'], outcomes['current', 'decision'])
+                            # Every repeated batch must also reproduce the first batch's decisions and state.
+                            for label in runtimes:
+                                results, trackers = outcomes[label, 'decision']
+                                for batchIndex in range(batchRepeats):
+                                    self.assertEqual(results[batchIndex * batchSize:(batchIndex + 1) * batchSize],
+                                                     results[:batchSize])
+                                    self.assertEqual(trackers[batchIndex], trackers[0])
+                            old, new = outcomes[baseline, 'preparation'], outcomes['current', 'preparation']
+                            if strategyName == 'example_momentum':
+                                self.assertEqual((old.analysis, old.market, old.position, old.orders,
+                                                  old.account.balance, old.account.assets.USDT),
+                                                 (new.analysis, new.market, new.position, new.orders,
+                                                  new.account.balance, new.account.assets.USDT))
+                                self.assertEqual((len(old.positions), len(new.positions)), (963, 1))
+                            else:
+                                self.assertEqual(old, new)
+                            self.assertEqual((assets, positions, analyses), original)
+                            self.assertLess(time.perf_counter() - started, 300 if extended else 60,
+                                            'Readonly comparison exceeded its soft budget')
+                        def summary(values):
+                            return {'samples': len(values), 'mean_ms': statistics.mean(values),
+                                    'median_ms': statistics.median(values), 'batch_ms_in_order': values,
+                                    'mean_per_decision_ms': statistics.mean(values) / (batchSize * batchRepeats),
+                                    'median_per_decision_ms': statistics.median(values) / (batchSize * batchRepeats)}
+                        print(json.dumps({'event': 'paper_readonly_before_after', 'baseline': baseline,
+                              'strategy': strategyName, 'positions': 963, 'active_positions': 50,
+                              'batch_size': batchSize, 'synthetic': True, 'warm_loader': True,
+                              'mode': mode, 'batches_per_sample': batchRepeats,
+                              'decisions_per_sample': batchSize * batchRepeats,
+                              'total_decisions_per_path_and_version': repetitions * batchSize * batchRepeats,
+                              'measurement_order': 'AB/BA; preparation/decision order also alternates',
+                              'import_mode': 'ordinary interpreter imports; sys.modules switched before timing',
+                              'gc_policy': 'unchanged; collection time included; no sample exclusions',
+                              'timings': {label: {path: summary(values) for path, values in paths.items()}
+                                          for label, paths in samples.items()},
+                              'decision_and_tracker_equal': True, 'inputs_unchanged': True,
+                              'preparation_scope': 'TEF analysis/params freezing; otherwise context construction',
+                              'scope': 'common functions; excludes queue, persistence and handler execution'},
+                              sort_keys = True), flush = True)
+
+    def testSymbolContextIsDetachedAndReflectsLiveAndResearchUpdates(self):
+        assets = {'USDT': {'walletBalance': 1000}, 'BTC': {'walletBalance': 2}}
+        analysis = {'OPENTIME': 200, 'nested': {'values': [1, 2]}}
+        order = {'type': 'LIMIT', 'side': 'BUY', 'quantity': 3, 'price': 99}
+        request = {'status': 'RESTING', 'orderParams': order, 'executedQuantity': 1,
+                   'strategyID': 'example_momentum', 'tradeConfigurationCode': 'TEST'}
+        positions = {'BTCUSDT': {'quantity': 0, 'quoteAsset': 'USDT', 'tradeStatus': True,
+                                'precisions': {'price': 2}, '_orderCreationRequest': request},
+                     'ETHUSDT': {'quantity': 4, 'quoteAsset': 'USDT'}}
+        old = createTradingContext('BTCUSDT', 200, analysis, assets, positions, scope = 'SYMBOL')
+        self.assertEqual(set(old.positions), {'BTCUSDT'})
+        self.assertEqual(set(old.account.assets), {'USDT'})
+        self.assertEqual(old.orders.BTCUSDT.remainingQuantity, 2)
+        for record, field in ((old.position, 'quantity'), (old.position.precisions, 'price'),
+                              (old.account.assets.USDT, 'walletBalance'),
+                              (old.orders.BTCUSDT, 'quantity')):
+            with self.assertRaises(TypeError):
+                record[field] = 99
+        with self.assertRaises(TypeError):
+            old.analysis.nested['values'][0] = 99
+        positions['BTCUSDT']['quantity'] = 2
+        positions['BTCUSDT']['precisions']['price'] = 3
+        assets['USDT']['walletBalance'] = 800
+        request['executedQuantity'] = 2
+        order['price'] = 98
+        analysis['nested']['values'][0] = 3
+        current = prepareTradingInputs('BTCUSDT', 260, analysis, assets, positions, scope = 'SYMBOL')
+        self.assertEqual((old.position.quantity, old.position.precisions.price,
+                          old.account.balance, old.orders.BTCUSDT.price,
+                          old.orders.BTCUSDT.remainingQuantity, old.analysis.nested['values']),
+                         (0, 2, 1000, 99, 2, (1, 2)))
+        self.assertEqual((current.position.quantity, current.position.precisions.price,
+                          current.account.balance, current.orders.BTCUSDT.price,
+                          current.orders.BTCUSDT.remainingQuantity, current.analysis.nested['values']),
+                         (2, 3, 800, 98, 1, (3, 2)))
+        # Research keeps static fields in definitions and orders in a separate store.
+        definitions = {'BTCUSDT': {'quoteAsset': 'USDT', 'tradeStatus': True,
+                                  'precisions': {'price': 4}, 'leverage': 2}}
+        research = {'BTCUSDT': {'quantity': 1, '_orderCreationRequest': {'orderCode': ('BTCUSDT', 1)}}}
+        orders = {('BTCUSDT', 1): dict(order)}
+        previous = prepareTradingInputs('BTCUSDT', 200, analysis, assets, research,
+                                        orders = orders, positionDefinitions = definitions, scope = 'SYMBOL')
+        self.assertEqual(previous.position.leverage, 2)
+        self.assertEqual(previous.orders.BTCUSDT.remainingQuantity, 3)
+        definitions['BTCUSDT']['precisions']['price'] = 5
+        research['BTCUSDT']['quantity'] = 2
+        orders[('BTCUSDT', 1)]['quantity'] = 4
+        updated = prepareTradingInputs('BTCUSDT', 260, analysis, assets, research,
+                                       orders = orders, positionDefinitions = definitions, scope = 'SYMBOL')
+        self.assertEqual((previous.position.quantity, previous.position.precisions.price,
+                          previous.orders.BTCUSDT.quantity), (1, 4, 3))
+        self.assertEqual((updated.position.quantity, updated.position.precisions.price,
+                          updated.orders.BTCUSDT.quantity), (2, 5, 4))
+
+    def testSymbolStrategySkipsUnrelatedAccountDataAndDefaultRemainsAccount(self):
+        test = self
+        captured = []
+        class SymbolStrategy(TradingStrategy):
+            contextScope = 'SYMBOL'
+            def evaluate(self, ctx, config, state):
+                captured.append(ctx)
+                test.assertEqual(set(ctx.positions), {'BTCUSDT'})
+                test.assertEqual(set(ctx.account.assets), {'USDT'})
+                return ()
+        positions = {'BTCUSDT': {'quantity': 0, 'quoteAsset': 'USDT'}, 'UNRELATED': object()}
+        assets = {'USDT': {'walletBalance': 1000}, 'UNRELATED': object()}
+        with mock.patch.object(strategy_loader, 'getStrategy', return_value = SymbolStrategy()):
+            self.assertEqual(evaluateTradingDecision('BTCUSDT', 200, {}, assets, positions,
+                             configuration(strategyType = 'custom'), getInitializedTradeControlTracker()), ())
+        self.assertEqual(captured[0].account.balance, 1000)
+        self.assertEqual(TradingStrategy.contextScope, 'ACCOUNT')
+        with mock.patch.object(strategy_loader, 'getStrategy', return_value = ConstantStrategy(())):
+            with self.assertRaises(TypeError):
+                evaluateTradingDecision('BTCUSDT', 200, {}, assets, positions,
+                                        configuration(strategyType = 'custom'), getInitializedTradeControlTracker())
+        analysis, params = {'nested': [1]}, {'weights': [2]}
+        preparedAnalysis, preparedParams = prepareTradingInputs('BTCUSDT', 200, analysis, object(), object(),
+                                         orders = object(), positionDefinitions = object(), tef = True, params = params)
+        analysis['nested'][0], params['weights'][0] = 9, 9
+        self.assertEqual(preparedAnalysis.nested, (1,))
+        self.assertEqual(preparedParams.weights, (2,))
+        with self.assertRaises(TypeError):
+            preparedParams.weights[0] = 3
+
+    def testExampleSymbolDecisionsAndTrackerMatchFullContext(self):
+        config = configuration(strategyType = 'example_momentum',
+                               strategyParams = {'threshold': .01, 'quantity': .125})
+        assets = {'USDT': {'walletBalance': 1000}, 'BTC': {'walletBalance': 2}}
+        positions = {'BTCUSDT': {'quantity': 0, 'quoteAsset': 'USDT', 'tradeStatus': True},
+                     'ETHUSDT': {'quantity': 4, 'quoteAsset': 'USDT'}}
+        fullTracker, symbolTracker = getInitializedTradeControlTracker(), getInitializedTradeControlTracker()
+        for timestamp, close, quantity, pending in ((140, 100, 0, False), (200, 103, 0, False),
+                (260, 99, 2, False), (320, 103, -2, False), (380, 107, 0, True),
+                (440, 107.01, 0, False), (440, 108, 0, False)):
+            positions['BTCUSDT']['quantity'] = quantity
+            positions['BTCUSDT']['_orderCreationRequest'] = (
+                {'status': 'RESTING', 'orderParams': {'side': 'BUY', 'type': 'LIMIT',
+                 'quantity': 1, 'price': 100}} if pending else None)
+            analysis = {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': close}
+            before = deepcopy((assets, positions, config, analysis))
+            full = evaluateStrategy(createTradingContext('BTCUSDT', timestamp, analysis, assets, positions),
+                                    config, fullTracker)
+            selected = evaluateTradingDecision('BTCUSDT', timestamp, analysis, assets, positions,
+                                               config, symbolTracker)
+            self.assertEqual(selected, full)
+            self.assertEqual(symbolTracker, fullTracker)
+            self.assertEqual((assets, positions, config, analysis), before)
+
     @unittest.skipUnless(os.environ.get('ATM_PAPER_CONTEXT_TIMING') == '1',
                          'Opt-in offline context/decision timing diagnostic')
     def testPaperContextTiming(self):

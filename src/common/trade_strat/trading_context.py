@@ -66,10 +66,17 @@ class TradingContext(FrozenMapping):
     __slots__ = ()
 
 
+def _sealDetachedMapping(detached):
+    # Internal use only: accept a newly owned dictionary whose keys/values have
+    # already been detached and validated. Never pass a source dictionary or
+    # mutate/retain the dictionary after sealing it.
+    return tuple.__new__(FrozenMapping, (MappingProxyType(detached),))
+
+
 def _mapping(items):
     # This dictionary is created here and never returned or retained elsewhere.
     # The proxy cannot observe subsequent changes in any input dictionary.
-    return tuple.__new__(FrozenMapping, (MappingProxyType(dict(items)),))
+    return _sealDetachedMapping(dict(items))
 
 
 def _freezeKey(value):
@@ -127,6 +134,44 @@ def freezeValue(value):
     return _freeze(value, set())
 
 
+def _freezeAnalysis(analysis):
+    # Linearized analyses normally contain only scalar cells. The dictionary
+    # backing this mapping is still freshly owned by the snapshot.
+    if type(analysis) is dict:
+        detached = analysis.copy()
+        for key, value in detached.items():
+            if type(key) is not str or (value is not None and type(value) not in (str, bytes, bool, int, float, complex)):
+                break
+        else:
+            return _sealDetachedMapping(detached)
+        return freezeValue(detached)
+    return freezeValue(analysis)
+
+
+def prepareTradingInputs(symbol, timestamp, analysis, assets, positions, orders = None,
+                         positionDefinitions = None, slExited = None, scope = 'ACCOUNT',
+                         tef = False, params = None):
+    """Detach all inputs before any strategy or lifecycle callback is invoked.
+
+    The TEF contract needs no account snapshot. Other strategies retain the
+    complete account contract unless they explicitly declare SYMBOL scope.
+    No source dictionary or lazy reader survives this preparation boundary.
+    """
+    if not tef:
+        return createTradingContext(symbol, timestamp, analysis, assets, positions, orders,
+                                    positionDefinitions, slExited, scope = scope)
+    if type(params) is tuple:
+        for value in params:
+            if value is not None and type(value) not in (str, bytes, bool, int, float, complex):
+                params = freezeValue(params)
+                break
+    else:
+        params = freezeValue(params)
+    # The core handles quantity/tradeStatus itself and supplies only a checked
+    # quantity number to TEF. This boundary never reads any account dictionary.
+    return _freezeAnalysis(analysis), params
+
+
 _ASSET_FIELDS = frozenset((
     'marginBalance', 'walletBalance', 'isolatedWalletBalance',
     'isolatedPositionInitialMargin', 'crossWalletBalance', 'openOrderInitialMargin',
@@ -146,6 +191,7 @@ _POSITION_FIELDS = frozenset((
 _ORDER_FIELDS = frozenset((
     'symbol', 'side', 'type', 'orderType', 'quantity', 'price', 'reduceOnly',
     'timeInForce', 'recompare'))
+_PRECISION_FIELDS = frozenset(('price', 'quantity', 'quote'))
 _MARKET_FIELDS = {
     'openPrice': 'KLINE_OPENPRICE', 'highPrice': 'KLINE_HIGHPRICE',
     'lowPrice': 'KLINE_LOWPRICE', 'closePrice': 'KLINE_CLOSEPRICE',
@@ -168,32 +214,43 @@ def _scalar(value):
 
 
 def _select(record, fields):
+    """Select checked scalars into a new dictionary owned only by the caller."""
     record = _requireMapping(record)
     # Check keys before membership so unknown objects cannot supply surprising
     # hash/equality behavior or survive as dynamic keys in a snapshot.
     for key in record:
         if type(key) is not str:
             raise TypeError('Strategy account fields require string keys')
-    return {key: _scalar(record[key]) for key in fields if key in record}
+    result = {}
+    for key in fields:
+        if key in record:
+            value = record[key]
+            result[key] = value if value is None or type(value) in (str, bytes, bool, int, float, complex) else _scalar(value)
+    return result
 
 
 def _position(record, definition):
-    result = _select(definition, _POSITION_FIELDS) if _requireMapping(definition) else {}
-    result.update(_select(record, _POSITION_FIELDS))
+    if _requireMapping(definition):
+        result = _select(definition, _POSITION_FIELDS)
+        result.update(_select(record, _POSITION_FIELDS))
+    else:
+        result = _select(record, _POSITION_FIELDS)
     precisions = record.get('precisions', definition.get('precisions'))
     if precisions is not None:
-        result['precisions'] = _mapping(_select(precisions, frozenset(('price', 'quantity', 'quote'))).items())
-    return _mapping(result.items())
+        selected = _select(precisions, _PRECISION_FIELDS)
+        result['precisions'] = _sealDetachedMapping(selected)
+    return _sealDetachedMapping(result)
 
 
 def createTradingContext(symbol, timestamp, analysis, assets, positions, orders = None,
-                         positionDefinitions = None, slExited = None):
+                         positionDefinitions = None, slExited = None, scope = 'ACCOUNT'):
     """Build an immutable current-time snapshot from core dictionaries.
 
     ``timestamp`` is supplied by the caller: no wall clock or Research history
     is consulted. Research definitions provide static position fields only.
     Orders are indexed by symbol in both cores and include only the order
-    referenced by that position's current order-creation request.
+    referenced by that position's current order-creation request. SYMBOL scope
+    is an explicit strategy opt-in; the default retains all assets/positions.
     """
     if type(symbol) is not str:
         raise TypeError('Strategy symbol requires a string')
@@ -205,11 +262,23 @@ def createTradingContext(symbol, timestamp, analysis, assets, positions, orders 
     definitions = {} if positionDefinitions is None else _requireMapping(positionDefinitions)
     if orders is not None:
         orders = _requireMapping(orders)
+    if type(scope) is not str or scope not in ('ACCOUNT', 'SYMBOL'):
+        raise ValueError('Strategy context scope must be ACCOUNT or SYMBOL')
+    if scope == 'SYMBOL':
+        present = symbol in positions
+        record = _requireMapping(positions[symbol]) if present else {}
+        positions = {symbol: record} if present else {}
+        definition = _requireMapping(definitions.get(symbol, {}))
+        quoteAsset = record.get('quoteAsset', definition.get('quoteAsset'))
+        if quoteAsset is not None and type(quoteAsset) is not str:
+            raise TypeError('Strategy quote asset requires a string')
+        assets = {quoteAsset: assets[quoteAsset]} if quoteAsset in assets else {}
     frozenAssets, frozenPositions, currentOrders = {}, {}, {}
     for assetName, record in assets.items():
         if type(assetName) is not str:
             raise TypeError('Strategy asset names require strings')
-        frozenAssets[assetName] = freezeValue(_select(record, _ASSET_FIELDS))
+        selected = _select(record, _ASSET_FIELDS)
+        frozenAssets[assetName] = _sealDetachedMapping(selected)
     for positionSymbol, record in positions.items():
         if type(positionSymbol) is not str:
             raise TypeError('Strategy position symbols require strings')
@@ -249,13 +318,13 @@ def createTradingContext(symbol, timestamp, analysis, assets, positions, orders 
         if remaining == 0:
             continue
         selected.update(status = status, executedQuantity = executed, remainingQuantity = remaining)
-        currentOrders[positionSymbol] = freezeValue(selected)
+        currentOrders[positionSymbol] = _sealDetachedMapping(selected)
     position = frozenPositions.get(symbol, freezeValue({}))
     quoteAsset = position.get('quoteAsset')
     account = dict(frozenAssets.get(quoteAsset, freezeValue({})))
     account['balance'] = account.get('walletBalance')
     account['assets'] = frozenAssets
-    frozenAnalysis = freezeValue(_requireMapping(analysis))
+    frozenAnalysis = _freezeAnalysis(_requireMapping(analysis))
     market = {name: frozenAnalysis.get(key) for name, key in _MARKET_FIELDS.items()}
     currentPrice = position.get('currentPrice')
     market['currentPrice'] = frozenAnalysis.get('KLINE_CLOSEPRICE') if currentPrice is None else currentPrice

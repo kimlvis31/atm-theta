@@ -32,46 +32,44 @@ def loadNode(relativePath, name, **dependencies):
 class TradingContextTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_CONTEXT_COMPARE') == '1', 'opt-in paired context comparison')
     def testOfflinePairedContextComparison(self):
-        """Fixed 7ca79de/current AB/BA; unchanged source, isolated local imports.
+        """Fixed 5cc1394/current AB/BA with matching context/strategy sources.
 
-        Only trading_context differs. Strategy evaluation dependencies are shared;
-        account/decision definitions are compiled unchanged from current source.
-        No global imports, functions, files or production modules are replaced.
+        Each version's two complete modules are compiled unchanged in memory.
+        The Account class and warm example strategy are shared unchanged.
+        sys.modules is switched before timing; imports use the ordinary Python
+        path. Only IPC/storage outputs use in-memory sinks; no orders execute.
         """
+        import json
+        import sys
+        from unittest import mock
+
         from live.core.trading.accounts import account as accountModule
-        from common.trade_strat import strategy as strategyModule
+        from common.trade_strat import strategy_loader
         from common.trade_core.trade_control_tracker import getInitializedTradeControlTracker
 
-        path = 'src/common/trade_strat/trading_context.py'
-        baseline = subprocess.run(['git', 'show', '7ca79de:' + path], cwd = _PROJECT,
-                                  check = True, capture_output = True, encoding = 'utf-8').stdout
-        sources = {'7ca79de': baseline, 'current': (_PROJECT / path).read_text(encoding = 'utf-8')}
+        baseline = '5cc1394'
+        paths = {'common.trade_strat.trading_context': 'src/common/trade_strat/trading_context.py',
+                 'common.trade_strat.strategy': 'src/common/trade_strat/strategy.py'}
+        # Both versions use the same real, already loaded example implementation.
+        strategy_loader.getStrategy('example_momentum')
         accountTree = ast.parse((_PROJECT / 'src/live/core/trading/accounts/account.py').read_text(encoding = 'utf-8'))
         accountNode = next(node for node in accountTree.body if isinstance(node, ast.ClassDef) and node.name == 'Account')
-        strategyTree = ast.parse((_PROJECT / 'src/common/trade_strat/strategy.py').read_text(encoding = 'utf-8'))
-        decisionNode = next(node for node in strategyTree.body
-                            if isinstance(node, ast.FunctionDef) and node.name == 'evaluateTradingDecision')
         runtimes = {}
-        for label, source in sources.items():
-            contextModule = ModuleType('context_compare_' + label)
-            exec(compile(source, '<' + label + ' trading_context>', 'exec'), contextModule.__dict__)
-
-            def isolatedImport(name, globals = None, locals = None, fromlist = (), level = 0,
-                               contextModule = contextModule):
-                if name == 'common.trade_strat.trading_context' and level == 0:
-                    return contextModule
-                return builtins.__import__(name, globals, locals, fromlist, level)
-
-            strategyNamespace = dict(vars(strategyModule))
-            strategyNamespace['__builtins__'] = dict(vars(builtins), __import__ = isolatedImport)
-            exec(compile(ast.Module(body = [decisionNode], type_ignores = []),
-                         '<unchanged evaluateTradingDecision>', 'exec'), strategyNamespace)
+        for label in (baseline, 'current'):
+            modules = {name: ModuleType(name) for name in paths}
+            with mock.patch.dict(sys.modules, modules):
+                for name, path in paths.items():
+                    source = (subprocess.run(['git', 'show', baseline + ':' + path], cwd = _PROJECT,
+                              check = True, capture_output = True, encoding = 'utf-8').stdout
+                              if label == baseline else (_PROJECT / path).read_text(encoding = 'utf-8'))
+                    namespace = modules[name].__dict__
+                    namespace.update(__file__ = str(_PROJECT / path), __package__ = name.rpartition('.')[0])
+                    exec(compile(source, '<' + label + ' ' + path + '>', 'exec'), namespace)
             accountNamespace = dict(vars(accountModule))
-            accountNamespace['strategy'] = SimpleNamespace(
-                evaluateTradingDecision = strategyNamespace['evaluateTradingDecision'])
+            accountNamespace['strategy'] = modules['common.trade_strat.strategy']
             exec(compile(ast.Module(body = [accountNode], type_ignores = []),
                          '<unchanged Account>', 'exec'), accountNamespace)
-            runtimes[label] = (contextModule, accountNamespace['Account'])
+            runtimes[label] = (modules, accountNamespace['Account'])
 
         class Output:
             def __init__(self):
@@ -90,7 +88,7 @@ class TradingContextTests(unittest.TestCase):
                          'direction': 'BOTH', 'postStopLossReentry': False,
                          'strategyType': 'example_momentum',
                          'strategyParams': {'threshold': 0.01, 'quantity': 0.125}}
-        for count in (50, 958):
+        for count in (50, 963):
             assets, seed = self.liveAccount()
             template = copy.deepcopy(seed['BTCUSDT'])
             template.update(quantity = 0, entryPrice = None, currentPrice = 100,
@@ -107,7 +105,8 @@ class TradingContextTests(unittest.TestCase):
             # Validate values, source detachment, nested sealing and rejection
             # before timings, so benchmark results cannot conceal regressions.
             contexts = []
-            for contextModule, _ in runtimes.values():
+            for modules, _ in runtimes.values():
+                contextModule = modules['common.trade_strat.trading_context']
                 detached = copy.deepcopy((assets, positions, analysis))
                 context = contextModule.createTradingContext('BTCUSDT', timestamp, detached[2], detached[0], detached[1])
                 contexts.append(plain(context))
@@ -129,13 +128,15 @@ class TradingContextTests(unittest.TestCase):
                 with self.assertRaises(TypeError): contextModule.freezeValue(object())
             self.assertEqual(contexts[0], contexts[1])
 
-            for mode, batch, pairs in (('snapshot', 1, 16), ('account', 1, 16), ('account', 10, 8)):
+            for mode, batch, pairs in (('snapshot', 1, 256 if count == 50 else 64), ('account', 1, 16),
+                                       ('account', 10, 8), ('account', 25, 10)):
                 samples = {label: [] for label in runtimes}
                 for pair in range(pairs):
                     outcomes = {}
                     order = tuple(runtimes) if pair % 2 == 0 else tuple(reversed(runtimes))
                     for label in order:
-                        contextModule, accountType = runtimes[label]
+                        modules, accountType = runtimes[label]
+                        contextModule = modules['common.trade_strat.trading_context']
                         output = Output()
                         worker = accountType.__new__(accountType)
                         worker._Account__assets = assets
@@ -145,13 +146,14 @@ class TradingContextTests(unittest.TestCase):
                         worker._Account__localID = 'synthetic-context-compare'
                         worker._Account__logger = output.log
                         worker._Account__ipcA = worker._Account__accountStorage = output
-                        start = time.perf_counter()
-                        if mode == 'snapshot':
-                            result = contextModule.createTradingContext('BTCUSDT', timestamp, analysis, assets, positions)
-                        else:
-                            for index in range(batch):
-                                worker._Account__handleAnalysisResult(symbols[index], analysis)
-                        samples[label].append((time.perf_counter() - start) * 1000)
+                        with mock.patch.dict(sys.modules, modules):
+                            start = time.perf_counter_ns()
+                            if mode == 'snapshot':
+                                result = contextModule.createTradingContext('BTCUSDT', timestamp, analysis, assets, positions)
+                            else:
+                                for index in range(batch):
+                                    worker._Account__handleAnalysisResult(symbols[index], analysis)
+                            samples[label].append((time.perf_counter_ns() - start) / 1000000)
                         if mode == 'snapshot':
                             outcomes[label] = plain(result)
                         else:
@@ -169,13 +171,22 @@ class TradingContextTests(unittest.TestCase):
                                  for symbol, record in positions.items()})
                             outcomes[label] = (worker._Account__positions, output.events)
                         self.assertEqual((assets, positions, analysis, configuration), original)
-                    self.assertEqual(outcomes['7ca79de'], outcomes['current'])
-                for label, values in samples.items():
-                    print('[ATM_CONTEXT_COMPARE] positions={} active=50 mode={} batch={} '
-                          'version={} pairs={} mean={:.3f}ms p50={:.3f}ms p95={:.3f}ms max={:.3f}ms'.format(
-                              count, mode, batch, label, pairs, float(numpy.mean(values)),
-                              float(numpy.percentile(values, 50)), float(numpy.percentile(values, 95)),
-                              max(values)), flush = True)
+                    self.assertEqual(outcomes[baseline], outcomes['current'])
+                print(json.dumps({'event': 'offline_paired_context_account_comparison',
+                      'baseline': baseline, 'positions': count, 'active_positions': 50,
+                      'mode': mode, 'batch_size': batch, 'pairs': pairs,
+                      'measurement_order': 'AB/BA', 'warm_example_strategy': True,
+                      'import_mode': 'ordinary Python imports; modules switched before timing',
+                      'gc_policy': 'unchanged; collection included; no sample exclusions',
+                      'timings': {label: {'samples': len(values), 'mean_ms': float(numpy.mean(values)),
+                                         'median_ms': float(numpy.median(values)),
+                                         'p95_ms': float(numpy.percentile(values, 95)),
+                                         'max_ms': max(values), 'batch_ms_in_order': values,
+                                         'mean_per_decision_ms': float(numpy.mean(values)) / batch}
+                                  for label, values in samples.items()},
+                      'outputs_and_trackers_equal': True, 'source_inputs_unchanged': True,
+                      'scope': 'Account analysis handling including in-memory IPC/storage writes; excludes order execution'},
+                      sort_keys = True), flush = True)
 
     @unittest.skipUnless(os.environ.get('ATM_CONTEXT_PERF') == '1', 'opt-in offline context timing')
     def testOfflineContextAndLiveAnalysisTiming(self):
@@ -277,8 +288,10 @@ class TradingContextTests(unittest.TestCase):
     def liveAccount(self):
         tracker = SimpleNamespace(getInitializedTradeControlTracker = lambda: {'slExited': None, 'teff_model': {}})
         from collections import deque
+        from common.trade_strat.strategy_loader import DEFAULT_ANALYSIS_HISTORY_SIZE
         accountType = loadNode('src/live/core/trading/accounts/account.py', 'Account',
-                               trade_control_tracker = tracker, deque = deque)
+                               trade_control_tracker = tracker, deque = deque,
+                               DEFAULT_ANALYSIS_HISTORY_SIZE = DEFAULT_ANALYSIS_HISTORY_SIZE)
         account = accountType.__new__(accountType)
         account._Account__assets, account._Account__positions = {}, {}
         account._Account__formatNewAsset('USDT')

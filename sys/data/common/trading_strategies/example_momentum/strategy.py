@@ -11,6 +11,8 @@ ANALYSIS_HISTORY_SIZE = 1440
 class Strategy(TradingStrategy):
     """A small stateful strategy for illustrating strategy replacement."""
 
+    contextScope = 'SYMBOL'
+
     def evaluate(self, context, configuration, state):
         parameters = configuration.strategyParams
         if set(parameters) != {'threshold', 'quantity'}:

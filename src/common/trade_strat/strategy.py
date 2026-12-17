@@ -9,6 +9,10 @@ from common.trade_core.trade_handler import TradeHandler
 
 
 class TradingStrategy(ABC):
+    # Strategies may explicitly request only the current symbol's snapshot.
+    # Existing strategies keep their complete account-wide read access.
+    contextScope = 'ACCOUNT'
+
     @abstractmethod
     def evaluate(self, context, configuration, state):
         """Return TradeHandlers; only the detached state dictionary is mutable."""
@@ -146,49 +150,31 @@ def _validateSLExited(slExited):
     return slExited
 
 
-def _freezeTEFAnalysis(analysis):
-    from common.trade_strat.trading_context import _mapping, freezeValue
-
-    # Linearized analyses normally contain only scalar cells. Build the same
-    # tuple-backed immutable mapping without recursively freezing each scalar.
-    if type(analysis) is dict:
-        pairs = tuple(analysis.items())
-        if all(type(key) is str and (value is None or type(value) in (str, bytes, bool, int, float, complex))
-               for key, value in pairs):
-            return _mapping(pairs)
-    return freezeValue(analysis)
-
-
-def _freezeTEFParams(params):
-    if type(params) is tuple and all(value is None or type(value) in (str, bytes, bool, int, float, complex) for value in params):
-        return params
-    from common.trade_strat.trading_context import freezeValue
-    return freezeValue(params)
-
-
 def evaluateTradingDecision(symbol, timestamp, analysis, assets, positions, configuration, tracker,
                             expired = False, orders = None, positionDefinitions = None):
     """Evaluate both cores, avoiding account snapshots for the legacy TEF model.
 
     TEF functions receive a detached immutable analysis and parameters and a
     detached mutable model. They never receive an account or position object.
-    Every other strategy receives the complete immutable TradingContext.
+    Other strategies receive an immutable TradingContext; complete account
+    access is preserved unless a strategy explicitly opts into SYMBOL scope.
     """
     from common.trade_strat.strategy_loader import getStrategy, normalizeStrategyType
-    from common.trade_strat.trading_context import createTradingContext, freezeValue
+    from common.trade_strat.trading_context import prepareTradingInputs
 
     if not isinstance(configuration, Mapping) or not isinstance(tracker, dict):
         raise TypeError('configuration and tracker must be mappings')
     strategyType = normalizeStrategyType(configuration.get('strategyType', 'tef'))
     if not isinstance(configuration.get('strategyParams', {}), Mapping):
         raise TypeError('strategyParams must be a dictionary')
-    strategy = getStrategy(strategyType) if strategyType == 'tef' else None
-    evaluateTEF = getattr(strategy, 'evaluateTEF', None)
+    strategy = getStrategy(strategyType)
+    evaluateTEF = getattr(strategy, 'evaluateTEF', None) if strategyType == 'tef' else None
     if evaluateTEF is None:
-        context = createTradingContext(symbol, timestamp, analysis, assets, positions,
+        context = prepareTradingInputs(symbol, timestamp, analysis, assets, positions,
                                        orders = orders, positionDefinitions = positionDefinitions,
-                                       slExited = tracker.get('slExited'))
-        return evaluateStrategy(context, configuration, tracker, expired = expired)
+                                       slExited = tracker.get('slExited'),
+                                       scope = getattr(type(strategy), 'contextScope', 'ACCOUNT'))
+        return evaluateStrategy(context, configuration, tracker, expired = expired, _strategy = strategy)
     direction = _validateControl(configuration)
     timestamp = _number(timestamp, 'timestamp')
     position = positions[symbol]
@@ -200,8 +186,9 @@ def evaluateTradingDecision(symbol, timestamp, analysis, assets, positions, conf
     functionType = configuration['teff_functionType']
     if type(functionType) is not str:
         raise TypeError('TEF function type must be a string')
-    result = evaluateTEF(_freezeTEFAnalysis(analysis), functionType,
-                         _freezeTEFParams(configuration['teff_functionParams']), state, quantity)
+    frozenAnalysis, frozenParams = prepareTradingInputs(symbol, timestamp, analysis, assets, positions,
+                                                       tef = True, params = configuration['teff_functionParams'])
+    result = evaluateTEF(frozenAnalysis, functionType, frozenParams, state, quantity)
     if type(result) is not _TEFResult or result.direction not in (None, 'SHORT', 'LONG'):
         raise TypeError('The TEF strategy must return its direction with the handlers')
     # Validate every returned instruction. Canonical immutable TEF handlers
@@ -235,7 +222,7 @@ def evaluateTradingDecision(symbol, timestamp, analysis, assets, positions, conf
     return tuple(sorted(allowed, key = lambda handler: handler.priority))
 
 
-def evaluateStrategy(context, configuration, tracker, expired = False):
+def evaluateStrategy(context, configuration, tracker, expired = False, _strategy = None):
     from common.trade_strat.strategy_loader import getStrategy, normalizeStrategyType
     from common.trade_strat.trading_context import freezeValue
 
@@ -255,7 +242,7 @@ def evaluateStrategy(context, configuration, tracker, expired = False):
     if not isinstance(stateSource, Mapping):
         raise TypeError('Strategy state must be a dictionary')
     state = _copyState(stateSource)
-    strategy = getStrategy(strategyType)
+    strategy = getStrategy(strategyType) if _strategy is None else _strategy
     frozenConfiguration = freezeValue(configuration)
     observation = None
     if strategyType != 'tef':
