@@ -6,7 +6,7 @@ required Unix seconds; ATM_PAPER_EXPIRY_DATE selects the rotation date (default
 Synthetic cases run in memory and never create files.
 """
 from collections import Counter, defaultdict
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 import math
 import os
@@ -158,9 +158,17 @@ def file_edges(path, size):
 def read_events(day, start, end):
     logging_dir = ROOT / 'logs' / 'live' / 'core'
     # Restrict names as well as location, and cap directory-wide work.
-    paths = [p for p in logging_dir.glob(day + '*.log')
-             if re.fullmatch(re.escape(day) + r'(?:\.\d+)?\.log', p.name)]
-    paths.sort(key=lambda p: int(p.name[len(day) + 1:-4]) if p.name != day + '.log' else 10**9)
+    days = [day]
+    midnight = datetime.fromisoformat(day).timestamp()
+    if midnight <= start and start - LOOKBACK < midnight:
+        days.insert(0, (date.fromisoformat(day) - timedelta(days=1)).isoformat())
+    paths = []
+    for selected_day in days:
+        daily = [p for p in logging_dir.glob(selected_day + '*.log')
+                 if re.fullmatch(re.escape(selected_day) + r'(?:\.\d+)?\.log', p.name)]
+        daily.sort(key=lambda p: int(p.name[len(selected_day) + 1:-4])
+                   if p.name != selected_day + '.log' else 10**9)
+        paths.extend(daily)
     info = {'files_available': len(paths), 'files_scanned': [], 'bytes_read': 0,
             'lookback_seconds': LOOKBACK, 'limits': [], 'malformed_lines': 0,
             'window_start': start, 'window_end': end, 'observed_min': None, 'observed_max': None}
@@ -396,11 +404,12 @@ class TestPaperHandlerExpirySynthetic(unittest.TestCase):
 
 
 class TestPaperHandlerExpiryRotationWindow(unittest.TestCase):
-    def read_memory(self, ranges, start, end, **limits):
+    def read_memory(self, ranges, start, end, file_days=None, **limits):
         day = '2026-12-16'
         files = []
         for index, (first, last) in enumerate(ranges):
-            name = day + ('.' + str(index + 1) if index < len(ranges) - 1 else '') + '.log'
+            file_day = day if file_days is None else file_days[index]
+            name = file_day + ('.' + str(index + 1) if index < len(ranges) - 1 else '') + '.log'
             records = []
             for ts in (first, last):
                 records.append(json.dumps({
@@ -424,6 +433,38 @@ class TestPaperHandlerExpiryRotationWindow(unittest.TestCase):
         self.assertIn('2026-12-16.log', info['files_scanned'])
         self.assertEqual(len(info['files_scanned']), 4)
         self.assertTrue(any(event['time'] == 1700 for event in events))
+
+    def test_midnight_lookback_reads_previous_date_before_current_date(self):
+        midnight = datetime.fromisoformat('2026-12-16').timestamp()
+        events, info = self.read_memory(
+            [(midnight - 400, midnight - 1), (midnight, midnight + 100)],
+            midnight + 60, midnight + 90,
+            file_days=['2026-12-15', '2026-12-16'])
+        self.assertFalse(info['limits'])
+        self.assertEqual(info['files_scanned'], ['2026-12-15.1.log', '2026-12-16.log'])
+        self.assertTrue(any(event['time'] == midnight - 1 for event in events))
+
+    def test_exact_lookback_midnight_does_not_include_previous_date(self):
+        midnight = datetime.fromisoformat('2026-12-16').timestamp()
+        _, info = self.read_memory(
+            [(midnight - 400, midnight + 400), (midnight, midnight + 400)],
+            midnight + LOOKBACK, midnight + LOOKBACK + 60,
+            file_days=['2026-12-15', '2026-12-16'])
+        self.assertFalse(info['limits'])
+        self.assertEqual(info['files_scanned'], ['2026-12-16.log'])
+
+    def test_cross_date_reads_share_existing_file_and_byte_limits(self):
+        midnight = datetime.fromisoformat('2026-12-16').timestamp()
+        ranges = [(midnight - 400, midnight + 100)] * 2
+        days = ['2026-12-15', '2026-12-16']
+        _, info = self.read_memory(ranges, midnight + 60, midnight + 90,
+                                   file_days=days, MAX_FILES=1)
+        self.assertIn('file_limit', info['limits'])
+        self.assertEqual(info['files_scanned'], ['2026-12-15.1.log'])
+        _, info = self.read_memory(ranges, midnight + 60, midnight + 90,
+                                   file_days=days, MAX_BYTES=1)
+        self.assertIn('byte_time_or_event_limit', info['limits'])
+        self.assertLessEqual(info['bytes_read'], 1)
 
     def test_old_window_keeps_previous_boundary_and_lookback(self):
         ranges = [(i * 100, (i + 1) * 100) for i in range(18)]
@@ -464,7 +505,8 @@ class TestPaperHandlerExpiryLogs(unittest.TestCase):
         emit('EXPIRY_READ', info)
         emit('EXPIRY_LIMITATIONS', {
             'meaning': 'Observed same-slot OCR overlap is evidence, not proof of expiry cause.',
-            'coverage': 'Only selected date rotations and 300s prewindow; missing creation/termination is unknown.',
+            'coverage': 'Selected date rotations and, only when the 300s prewindow crosses midnight, '
+                        'previous date rotations under the same shared limits; missing creation/termination is unknown.',
             'timing': 'JSON timestamps have millisecond precision; exact 12s boundary is approximate.',
             'unlogged': 'Absolute handler expiration, final suspended time and removal causes are not logged here.',
             'open_requests': 'Open OCRs cover only their last logged observation; no timeout duration is inferred.',
