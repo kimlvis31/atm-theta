@@ -145,6 +145,110 @@ class TradingStrategyTests(unittest.TestCase):
                   'scope': 'common functions only; excludes queue, persistence and handler execution'},
                   sort_keys = True), flush = True)
 
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_CONTEXT_TIMING') == '1' and
+                         os.environ.get('ATM_PAPER_CONTEXT_FULL') == '1',
+                         'Additional opt-in offline 50/963-position comparison')
+    def testPaperContextFullAccountTiming(self):
+        """Compare identical active positions with 913 inactive public records.
+
+        No history is allocated. Contexts are released one at a time, matching
+        sequential decisions without retaining a batch of account snapshots.
+        Context and complete decision timings overlap and must not be added.
+        """
+        config = configuration(strategyType = 'example_momentum',
+                               strategyParams = {'threshold': .0005, 'quantity': 1000000.0})
+        assets = {'USDT': {'walletBalance': 100000.0, 'crossWalletBalance': 100000.0,
+                           'availableBalance': 100000.0, 'allocationRatio': 1.0}}
+        symbols = ('ETCUSDT',) + tuple('SYNTH%02dUSDT' % i for i in range(1, 50))
+        # Public defaults from live Account.__formatNewPosition; fields selected
+        # by trading_context._POSITION_FIELDS, plus its nested precisions.
+        inactive = {'contractType': 'PERPETUAL', 'quoteAsset': 'USDT',
+                    'precisions': {'price': 2, 'quantity': 3, 'quote': 8},
+                    'tradeStatus': False, 'reduceOnly': False, 'stopTradeOnFSL': True,
+                    'stopTradeOnUnknownTrade': True, 'tradable': False,
+                    'currencyAnalysisCode': None, 'tradeConfigurationCode': None,
+                    'quantity': None, 'entryPrice': None, 'leverage': 1, 'isolated': True,
+                    'isolatedWalletBalance': None, 'positionInitialMargin': None,
+                    'openOrderInitialMargin': None, 'maintenanceMargin': None,
+                    'currentPrice': None, 'unrealizedPNL': None, 'liquidationPrice': None,
+                    'assumedRatio': 0, 'allocatedBalance': 0,
+                    'maxAllocatedBalance': float('inf'), 'weightedAssumedRatio': None,
+                    'commitmentRate': None, 'riskLevel': None}
+        active = {symbol: dict(inactive, tradeStatus = True, tradable = True,
+                              quantity = 0.0, currentPrice = 101.0, leverage = 2,
+                              isolated = False, currencyAnalysisCode = 'PAPER_' + symbol,
+                              tradeConfigurationCode = 'PAPER_T03', assumedRatio = .02,
+                              maxAllocatedBalance = 2000.0) for symbol in symbols}
+        full = dict(active)
+        full.update(('INACTIVE%03dUSDT' % i, dict(inactive)) for i in range(913))
+        initial = {'OPENTIME': 140, 'KLINE_CLOSEPRICE': 100.0}
+        analyses = tuple({'OPENTIME': 200 + 60 * i, 'KLINE_CLOSEPRICE': 101.0 + i}
+                         for i in range(32))
+        before = deepcopy((assets, full, config, analyses))
+        baselines = {}
+        for symbol in symbols[:32]:
+            tracker = getInitializedTradeControlTracker()
+            self.assertEqual(evaluateTradingDecision(symbol, 140, initial, assets,
+                             active, config, tracker), ())
+            baselines[symbol] = tracker
+        started = time.perf_counter()
+        reference = {}
+        for batchSize in (1, 20, 25, 32):
+            selected = symbols[:batchSize]
+            for positionCount, positions in ((50, active), (963, full)):
+                expected, expectedTrackers = [], {}
+                for symbol, analysis in zip(selected, analyses):
+                    ctx = createTradingContext(symbol, analysis['OPENTIME'], analysis, assets, positions)
+                    self.assertEqual(len(ctx.positions), positionCount)
+                    self.assertEqual(sum(p['tradeStatus'] for p in ctx.positions.values()), 50)
+                    with self.assertRaises(TypeError):
+                        ctx.position['quantity'] = 99
+                    tracker = deepcopy(baselines[symbol])
+                    expected.append(evaluateStrategy(ctx, config, tracker))
+                    expectedTrackers[symbol] = tracker
+                    del ctx
+                if positionCount == 50:
+                    reference[batchSize] = (expected, expectedTrackers)
+                else:
+                    self.assertEqual((expected, expectedTrackers), reference[batchSize])
+                samples = {'context': [], 'decision': []}
+                for repetition in range(10):
+                    trackers = {symbol: deepcopy(baselines[symbol]) for symbol in selected}
+                    for path in (('context', 'decision') if repetition % 2 == 0 else ('decision', 'context')):
+                        results = []
+                        tick = time.perf_counter_ns()
+                        for symbol, analysis in zip(selected, analyses):
+                            if path == 'context':
+                                ctx = createTradingContext(symbol, analysis['OPENTIME'], analysis,
+                                                           assets, positions)
+                                del ctx
+                            else:
+                                results.append(evaluateTradingDecision(symbol, analysis['OPENTIME'],
+                                               analysis, assets, positions, config, trackers[symbol]))
+                        samples[path].append((time.perf_counter_ns() - tick) / 1000000)
+                        if path == 'decision':
+                            self.assertEqual(results, expected)
+                            self.assertEqual(trackers, expectedTrackers)
+                    # Fail explicitly instead of silently reporting fewer than ten samples.
+                    self.assertLess(time.perf_counter() - started, 60,
+                                    'Full account diagnostic exceeded its 60-second soft budget')
+                def summary(values):
+                    return {'repetitions': len(values), 'mean_ms': statistics.mean(values),
+                            'median_ms': statistics.median(values), 'batch_ms_in_order': values,
+                            'mean_per_decision_ms': statistics.mean(values) / batchSize}
+                self.assertEqual((assets, full, config, analyses), before)
+                print(json.dumps({'event': 'paper_context_full_account_timing', 'synthetic': True,
+                      'strategy': 'example_momentum', 'positions': positionCount,
+                      'active_positions': 50, 'inactive_positions': positionCount - 50,
+                      'batch_size': batchSize, 'history_rows': 0,
+                      'createTradingContext': summary(samples['context']),
+                      'evaluateTradingDecision_including_context': summary(samples['decision']),
+                      'decision_and_tracker_match_full_evaluation': True,
+                      'same_active_inputs_50_vs_963': True, 'inputs_unchanged': True,
+                      'context_immutable': True,
+                      'scope': 'common functions only; excludes queue, persistence and handler execution'},
+                      sort_keys = True), flush = True)
+
     def evaluateCustom(self, handlers, tracker = None, ctx = None, config = None, expired = False):
         tracker = getInitializedTradeControlTracker() if tracker is None else tracker
         ctx = context() if ctx is None else ctx
