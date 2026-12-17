@@ -2,7 +2,7 @@
 
 Only invoke through tests/run_tests.py test_live_paper. ATM_PAPER=confirm is
 required, and ATM_PAPER_MODE selects status (default), scale, model_prepare,
-analysis_configure, analysis_status, accounts, account_status, history_inspect, history_switch or monitor.
+analysis_configure, analysis_status, accounts, resume_accounts, account_status, history_inspect, history_switch or monitor.
 ATM_PAPER_LIMIT=1..50 bounds incremental analysis creation (default 1).
 No shutdown, real-account activation, process launch, or automatic mutation retry.
 """
@@ -22,7 +22,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
 MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
-         'analysis_status', 'accounts', 'account_status', 'monitor', 'preflight',
+         'analysis_status', 'accounts', 'resume_accounts', 'account_status', 'monitor', 'preflight',
          'history_inspect', 'history_switch'}
 READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
 
@@ -39,6 +39,55 @@ def emit(event, **values):
     """Only deliberately selected evidence belongs in this stream."""
     print(json.dumps({'event': event, 'observerEpochSeconds': time.time(), **values}, ensure_ascii=True,
                      allow_nan=False), flush=True)
+
+
+def resume_accounts(client, symbols, launch):
+    """Only restore the three previously running virtual account switches after a restart."""
+    from paper_accounts import (ACCOUNT_IDS, _Vault, _account_prepared, _expected_positions,
+                                _status, _virtual_call, _wait, preflight_accounts, PaperSafetyError)
+    path = LOG_DIR / f'ctx{launch}_pre_status.jsonl'
+    with (LOG_DIR / f'launch_{launch}.json').open(encoding='utf-8-sig') as source:
+        target = json.load(source)
+    with path.open(encoding='utf-8-sig') as source:
+        records = [json.loads(line) for line in source if line.strip()]
+    reports = [row for row in records if row.get('event') == 'paper_account_evidence']
+    if (target['main'] != client.pid or target['created'] != client.created or
+            not any(row.get('event') == 'paper_target_validated' and row.get('pid') == target['previous']
+                    and row['observerEpochSeconds'] < target['launch_epoch'] for row in records)):
+        raise PaperSafetyError('Pre-restart evidence belongs to another launch')
+    if len(reports) != 1 or reports[0]['result'] is not True or not 0 < time.time()-reports[0]['observerEpochSeconds'] < 1800:
+        raise PaperSafetyError('Recent pre-restart account evidence required')
+    previous = {row['id']: row for row in reports[0]['runtime']['items']}
+    stored = {row['id']: row for row in preflight_accounts(ROOT, symbols)['accounts']}
+    outer, state = _status(client, symbols)
+    current = {row['id']: row for row in state['items']}
+    vault = _Vault(LOG_DIR, symbols).state['accounts']
+    if any(set(group) != set(ACCOUNT_IDS) for group in (previous, stored, current, vault)):
+        raise PaperSafetyError('Only the complete existing virtual account set can resume')
+    if {(row['code'], row['symbol']) for row in outer['analysis']} != {('PAPER_'+s, s) for s in symbols}:
+        raise PaperSafetyError('Paper analysis selection changed')
+    switches = {}
+    for index, name in enumerate(ACCOUNT_IDS):
+        old, account = previous[name], current[name]
+        if (old['tradeStatus'] is not True or old['virtual'] is not True or old['virtualServerConfirmed'] is not True
+                or old['enabledOutsideSelection'] or account['tradeStatus'] is not False
+                or not _account_prepared(account, _expected_positions(index, symbols))
+                or not account['assets']['USDT']['crossWalletBalance'] > 0
+                or vault[name]['funding'] != 'complete' or not vault[name]['password']):
+            raise PaperSafetyError('Paper account is not ready to resume')
+        persisted = {p['symbol']: bool(p['tradeStatus']) for p in stored[name]['positions']}
+        switches[name] = {s: account['positions'][s]['tradeStatus'] for s in symbols}
+        if any(type(flag) is not bool or flag is not persisted[s] or
+               (flag and old['positions'][s]['tradeStatus'] is not True) for s, flag in switches[name].items()):
+            raise PaperSafetyError('Refusing to reactivate a stopped paper position')
+    for name in ACCOUNT_IDS:
+        _virtual_call(client, name, 'setAccountTradeStatus', password=vault[name]['password'], newStatus=True)
+        emit('paper_account_resumed', id=name, virtual=True, enabled=sum(switches[name].values()))
+    _, after = _wait(client, symbols, lambda outer, value: len(value['items']) == 3 and
+                     all(item['tradeStatus'] for item in value['items']), 'existing accounts resumed')
+    if any(flag is False and row['positions'][s]['tradeStatus'] is not False
+           for row in after['items'] for s, flag in switches[row['id']].items()):
+        raise PaperSafetyError('Unexpected position activation on resume')
 
 
 def safe_error(error):
@@ -423,6 +472,51 @@ def scale(client):
 
 
 class LivePaperTests(unittest.TestCase):
+    def test_resume_keeps_protected_paper_positions_disabled(self):
+        from io import StringIO
+        from types import SimpleNamespace
+        from paper_accounts import ACCOUNT_IDS, _expected_positions, PaperSafetyError
+        symbols = ['T%02dUSDT' % i for i in range(50)]
+        now = time.time()
+        target = dict(main=20, created=now-2, previous=10, launch_epoch=now-3)
+        accounts, prior, storage = [], [], []
+        for index, name in enumerate(ACCOUNT_IDS):
+            settings = _expected_positions(index, symbols)
+            flags = {s: dict(tradeStatus=(s != symbols[index])) for s in symbols}
+            metadata = dict(id=name, virtual=True, status='ACTIVE', virtualServerConfirmed=True, enabledOutsideSelection=0)
+            prior.append(dict(metadata, tradeStatus=True, positions=flags))
+            storage.append(dict(id=name, positions=[dict(symbol=s, **f) for s, f in flags.items()]))
+            positions = {s: dict(flags[s], tradable=True, currencyAnalysisCode=c, tradeConfigurationCode=t,
+                                 assumedRatio=r, maxAllocatedBalance=b) for s, (c, t, r, b) in settings.items()}
+            accounts.append(dict(metadata, tradeStatus=False, positions=positions,
+                                 assets={'USDT': dict(crossWalletBalance=1000, allocationRatio=1.0)}))
+        records = [dict(event='paper_target_validated', pid=10, observerEpochSeconds=now-10),
+                   dict(event='paper_account_evidence', result=True, observerEpochSeconds=now-8, runtime=dict(items=prior))]
+        calls = []
+        def call(method, **params):
+            if method == 'getPaperTestStatus':
+                items = [a for a in accounts if params.get('code', a['id']) == a['id']]
+                return dict(result=True, accounts=dict(result=True, items=items),
+                            analysis=[dict(code='PAPER_'+s, symbol=s) for s in symbols])
+            calls.append((method, params['localID'], params['newStatus']))
+            accounts[ACCOUNT_IDS.index(params['localID'])]['tradeStatus'] = True
+            return dict(result=True)
+        def read(path, *args, **kwargs):
+            return StringIO(json.dumps(target) if path.suffix == '.json' else '\n'.join(map(json.dumps, records)))
+        client = SimpleNamespace(pid=20, created=now-2, call=call)
+        with patch.object(Path, 'open', read), \
+                patch('paper_accounts.preflight_accounts', return_value=dict(accounts=storage)), \
+                patch('paper_accounts._Vault') as vault, patch(__name__+'.emit'):
+            vault.return_value.state = dict(accounts={name: dict(password='fixture', funding='complete') for name in ACCOUNT_IDS})
+            accounts[2]['positions'][symbols[2]]['tradeStatus'] = True
+            with self.assertRaises(PaperSafetyError):
+                resume_accounts(client, symbols, 2)
+            self.assertEqual(calls, [])
+            accounts[2]['positions'][symbols[2]]['tradeStatus'] = False
+            resume_accounts(client, symbols, 2)
+            self.assertEqual(calls, [('setAccountTradeStatus', name, True) for name in ACCOUNT_IDS])
+            self.assertTrue(all(not a['positions'][symbols[i]]['tradeStatus'] for i, a in enumerate(accounts)))
+
     def test_monitor_sample_preserves_missing_general_indicators(self):
         class OfflineClient:
             log_size = 123
@@ -479,6 +573,8 @@ class LivePaperTests(unittest.TestCase):
                 if not 1 <= limit <= 50:
                     raise ValueError('ATM_PAPER_LIMIT must be 1..50')
                 run_models(client, emit, symbols, mode, limit)
+            elif mode == 'resume_accounts':
+                resume_accounts(client, symbols, int(os.environ['ATM_PAPER_LAUNCH']))
             elif mode in ('accounts', 'account_status'):
                 from paper_accounts import run_accounts
                 run_accounts(client, emit, symbols, 'start' if mode == 'accounts' else 'status',

@@ -203,6 +203,8 @@ class BinanceAPIManager:
         #Binance
         self.__binance_client_default = None
         self.__binance_client_users   = dict()
+        # Explicit per-account opt-in only; activation never starts a stream.
+        self.__accountShadowStreams = {}
         self.__binance_MarketExchangeInfo_Symbols     = dict()
         self.__binance_MarketExchangeInfo_Symbols_Set = set()
         self.__binance_MarketExchangeInfo_RateLimits  = None
@@ -332,6 +334,8 @@ class BinanceAPIManager:
                 self.__processFetchRequests()
                 #Get data of any existing activated accounts
                 self.__readActivatedAccountsData()
+                if self.__accountShadowStreams:
+                    self.__processAccountShadowStreams()
                 #Check the completion of any created orders
                 self.__checkCreatedOrdersCompletion()
 
@@ -361,6 +365,9 @@ class BinanceAPIManager:
 
     def terminate(self, requester):
         self.__processLoopContinue = False
+        for stream in self.__accountShadowStreams.values():
+            stream.stop()
+        self.__accountShadowStreams.clear()
         if self.__connection_binanceReadTimeoutDeferred:
             self.__onServerUnavailable()
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -4418,6 +4425,45 @@ class BinanceAPIManager:
         #[4]: Finally
         self.__binance_activatedAccounts_readInterval_ns = readInterval_ns
     
+    def enableAccountShadow(self, localID, enabled=False):
+        """Future AAF hook: observe an already authenticated account only.
+
+        Deliberately not an IPC handler or activation setting. Call on this
+        manager's thread; reports never feed account/trading/GUI state.
+        """
+        streams = self.__accountShadowStreams
+        if enabled is not True:
+            stream = streams.pop(localID, None)
+            if stream is not None:
+                stream.stop()
+            return True
+        if localID in streams:
+            return True
+        account = self.__binance_client_users.get(localID)
+        if account is None:
+            return False
+        from live.core.exchange.account_shadow_stream import AccountShadowStream
+        apiKey = getattr(account['accountInstance'], 'API_KEY', None)
+        if not isinstance(apiKey, str) or not apiKey:
+            return False
+        stream = AccountShadowStream(apiKey)
+        streams[localID] = stream
+        stream.start()
+        return True
+
+    def getAccountShadowDiagnostics(self, localID):
+        stream = self.__accountShadowStreams.get(localID)
+        return {'status': 'disabled'} if stream is None else stream.diagnostics()
+
+    def __processAccountShadowStreams(self):
+        # A key endpoint 429/418 defers all shadow key requests on this IP.
+        if any(stream.budgetDeferred() for stream in self.__accountShadowStreams.values()):
+            return
+        for stream in self.__accountShadowStreams.values():
+            stream.grantBudget(lambda: self.__checkAPIRateLimit(
+                limitType=_BINANCE_RATELIMITTYPE_REQUESTWEIGHT, weight=1,
+                extraOnly=True, apply=True, printUpdated=False))
+
     def __readActivatedAccountsData(self):
         #[1]: Status
         t_current_ns       = time.perf_counter_ns()
@@ -4436,10 +4482,16 @@ class BinanceAPIManager:
             return
         
         #[3]: Account Data Read
+        shadowStreams = self.__accountShadowStreams
         for localID in self.__binance_activatedAccounts_LocalIDs:
             account = self.__binance_client_users[localID]
+            shadow = shadowStreams and shadowStreams.get(localID)
+            if shadow:
+                requestStart_ms = int(time.time() * 1000)
             try:                   
                 accountData = account['accountInstance'].futures_account()
+                if shadow:
+                    received_ms = int(time.time() * 1000)
                 errorMsg = None
             except Exception as e:
                 accountData = None
@@ -4452,6 +4504,12 @@ class BinanceAPIManager:
             else:
                 account['nConsecutiveDataReadFails'] = 0
                 self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAccountDataReceival', functionParams = {'localID': localID, 'accountData': accountData}, farrHandler = None)
+                if shadow:
+                    try:
+                        shadow.submitSnapshot(accountData, requestStart_ms, received_ms)
+                    except Exception:
+                        # Observer failure must not alter the authoritative read.
+                        shadow._gap('snapshot_rejected')
 
         #[4]: Trackers Update
         self.__binance_activatedAccounts_lastDataRead_ns = t_current_ns
@@ -6453,6 +6511,7 @@ class BinanceAPIManager:
         
         #[4]: Removal
         #---[4-1]: Created Orders Tracking Removal
+        self.enableAccountShadow(localID, enabled=False)
         self.__removeCreatedOrders(localID = localID)
         #---[4-2]: Account Removal
         del self.__binance_client_users[localID]

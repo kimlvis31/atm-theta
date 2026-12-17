@@ -102,6 +102,18 @@ class VirtualAccount:
                                      contractType = currency['contractType'],
                                      quoteAsset   = currency['quoteAsset'],
                                      precisions   = currency['precisions'])
+        self.__shadow = None
+        if localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
+            try:
+                from live.core.trading.paper.account_shadow_stream import PaperAccountShadow
+                self.__shadow = PaperAccountShadow(localID, assets, positions, self.__logger)
+            except Exception as error:
+                # Diagnostic initialization must never prevent paper operation.
+                try:
+                    self.__logger(message=f'AccountShadow initialization_failed account={localID} error={type(error).__name__}',
+                                  logType='Warning', color='light_magenta')
+                except Exception:
+                    pass
     #Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     
     
@@ -186,6 +198,23 @@ class VirtualAccount:
         asset = self.__assets[quoteAsset]
         asset['_positionSymbols'].add(symbol)
         asset['_positionSymbols_isolated'].add(symbol)
+        shadow = getattr(self, '_VirtualAccount__shadow', None)
+        if shadow is not None:
+            self.__shadow_call(shadow, 'register', symbol, position, asset)
+
+    def __shadow_call(self, shadow, method, *args):
+        try:
+            getattr(shadow, method)(*args)
+        except Exception as error:
+            # Even an unexpected producer failure remains outside the account
+            # workflow. Never restore parity from a later baseline comparison.
+            try:
+                shadow._fail(error)
+            except Exception:
+                try:
+                    shadow.failed = True
+                except Exception:
+                    pass
 
     def __check_liquidations(self):
         #[1]: Instances
@@ -282,6 +311,10 @@ class VirtualAccount:
                 position['maintenanceMargin']      = 0
                 position['unrealizedPNL']          = 0
 
+                shadow = getattr(self, '_VirtualAccount__shadow', None)
+                if shadow is not None:
+                    self.__shadow_call(shadow, 'account', symbol, position, asset, 'INSURANCE_CLEAR')
+
                 #[3-5-5]: Asset Update
                 self.__update_asset(assetName = quoteAsset)
 
@@ -343,6 +376,9 @@ class VirtualAccount:
                     position['isolated'] = False
                     asset['_positionSymbols_crossed'].add(symbol)
                     asset['_positionSymbols_isolated'].discard(symbol)
+                shadow = getattr(self, '_VirtualAccount__shadow', None)
+                if shadow is not None:
+                    self.__shadow_call(shadow, 'account', symbol, position, asset, 'MARGIN_TYPE_CHANGE')
 
             #[2-5]: Result Appending
             if randFail:
@@ -404,6 +440,9 @@ class VirtualAccount:
             #[2-4]: Margin Type Update
             if not randFail:
                 position['leverage'] = leverage
+                shadow = getattr(self, '_VirtualAccount__shadow', None)
+                if shadow is not None:
+                    self.__shadow_call(shadow, 'config', symbol, position)
 
             #[2-5]: Result Appending
             if randFail:
@@ -541,6 +580,9 @@ class VirtualAccount:
                      '_high':            lvkl[KLINDEX_HIGHPRICE],
                      '_low':             lvkl[KLINDEX_LOWPRICE]}
             position['openOrders'][o_coID] = order
+            shadow = getattr(self, '_VirtualAccount__shadow', None)
+            if shadow is not None:
+                self.__shadow_call(shadow, 'order', symbol, order, 'NEW')
 
             #[2-8]: Response Appending
             resp = {'localID':        lID, 
@@ -642,6 +684,9 @@ class VirtualAccount:
 
         #[3]: Order Removal
         del position['openOrders'][clientOrderID]
+        shadow = getattr(self, '_VirtualAccount__shadow', None)
+        if shadow is not None:
+            self.__shadow_call(shadow, 'order', symbol, order, 'CANCELED')
 
         #[4]: Result Return
         return {'result':      True,
@@ -745,6 +790,9 @@ class VirtualAccount:
                 #[2-3-7]: Completion Check
                 if quantity_executed:
                     isFilled = (o_quantity <= eq_new)
+                    shadow = getattr(self, '_VirtualAccount__shadow', None)
+                    if shadow is not None:
+                        self.__shadow_call(shadow, 'order', symbol, order, 'FILLED' if isFilled else 'PARTIALLY_FILLED')
                     if isFilled:
                         coIDs_terminated.append(coID)
                     resp = {'localID':        lID,
@@ -820,6 +868,10 @@ class VirtualAccount:
             position['isolatedWalletBalance'] = round(position['isolatedWalletBalance']+wb_transfer, precisions['quote'])
             asset['crossWalletBalance']       = round(asset['crossWalletBalance']      -wb_transfer, precisions['quote'])
 
+        shadow = getattr(self, '_VirtualAccount__shadow', None)
+        if shadow is not None:
+            self.__shadow_call(shadow, 'account', symbol, position, asset)
+
     def __handle_requests_transfer_balance(self):
         #[1]: Instances
         lID    = self.__localID
@@ -856,6 +908,9 @@ class VirtualAccount:
                 continue
             amount                      = max(amount, -aBalance)
             asset['crossWalletBalance'] = max(0, round(asset['crossWalletBalance']+amount, _ACCOUNT_ASSETPRECISIONS[assetName]))
+            shadow = getattr(self, '_VirtualAccount__shadow', None)
+            if shadow is not None:
+                self.__shadow_call(shadow, 'balance', assetName, asset)
 
             #[2-3]: Updated Asset Name Collection
             assetNames_handled.add(assetName)
@@ -890,6 +945,9 @@ class VirtualAccount:
                 asset['_positionSymbols'].discard(symbol)
                 asset['_positionSymbols_crossed'].discard(symbol)
                 asset['_positionSymbols_isolated'].discard(symbol)
+                shadow = getattr(self, '_VirtualAccount__shadow', None)
+                if shadow is not None:
+                    self.__shadow_call(shadow, 'invalidate', 'delisted_symbol')
 
             #[2-3]: Position Data Computation
             self.__update_position(symbol = symbol)
@@ -995,6 +1053,9 @@ class VirtualAccount:
         self.__update()
 
         #[4]: Return Responses
+        shadow = getattr(self, '_VirtualAccount__shadow', None)
+        if shadow is not None:
+            self.__shadow_call(shadow, 'check', self.getAssets, self.getPositions)
         return responses
     
     #<System Response>
@@ -1027,6 +1088,9 @@ class VirtualAccount:
 
         #[3]: Last Valid Kline Record
         position['lastValidKline'] = kline
+        shadow = getattr(self, '_VirtualAccount__shadow', None)
+        if shadow is not None:
+            self.__shadow_call(shadow, 'mark', symbol, kline[KLINDEX_CLOSEPRICE])
 
     def onDepthStreamReceival(self, symbol, depth):
         #[1]: Position Check
