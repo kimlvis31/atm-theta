@@ -5,6 +5,7 @@ services and credentials are never used; sockets are blocked during every test.
 """
 import ast
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from functools import lru_cache
 import math
@@ -253,11 +254,11 @@ class MasterTradeExchangeTests(OfflineTests):
     def test_tracked_order_blocks_success_until_existing_completion_finishes(self):
         manager, client = exchange_fixture(self.exchange)
         tracker = tracked_order()
-        manager._BinanceAPIManager__binance_createdOrders['ATMTHETA_TRACKED'] = tracker
+        manager._BinanceAPIManager__binance_createdOrders[(LOCAL, 'ATMTHETA_TRACKED')] = tracker
         result = cancel_all(manager)
         self.assertFalse(result['result'])
         self.assertEqual(result['failType'], 'ORDERSTATUSPENDING')
-        self.assertIs(manager._BinanceAPIManager__binance_createdOrders['ATMTHETA_TRACKED'], tracker)
+        self.assertIs(manager._BinanceAPIManager__binance_createdOrders[(LOCAL, 'ATMTHETA_TRACKED')], tracker)
         self.assertFalse(manager.ipcA.responses)
         client.futures_get_order.return_value = dict(open_order('ATMTHETA_TRACKED'),
             status='CANCELED', executedQty='0.4', avgPrice='101')
@@ -271,12 +272,38 @@ class MasterTradeExchangeTests(OfflineTests):
         self.assertEqual(final['functionResult']['orderResult']['executedQuantity'], 0.4)
         self.assertEqual(final['functionResult']['orderResult']['averagePrice'], 101)
 
+    def test_cancel_rejects_tracker_for_different_symbol_before_any_cancellation(self):
+        manager, client = exchange_fixture(self.exchange)
+        client_id = 'ATMTHETA_TRACKED'
+        tracker = tracked_order()
+        tracker['positionSymbol'] = 'OTHERUSDT'
+        trackers = manager._BinanceAPIManager__binance_createdOrders
+        trackers[(LOCAL, client_id)] = tracker
+        client.futures_get_open_orders.return_value = [
+            open_order('ATMTHETA_UNTRACKED'), open_order(client_id)]
+        result = manager._BinanceAPIManager__cancelATMOpenOrders(client, LOCAL)
+        self.assertEqual(result, (False, 'ORDERIDENTITYMISMATCH'))
+        client.futures_cancel_order.assert_not_called()
+        self.assertIs(trackers[(LOCAL, client_id)], tracker)
+
+    def test_remove_created_orders_preserves_other_account_with_same_client_id(self):
+        manager, client = exchange_fixture(self.exchange)
+        client_id = 'ATMTHETA_TRACKED'
+        other_tracker = {'localID': 'OTHER_ACCOUNT'}
+        trackers = manager._BinanceAPIManager__binance_createdOrders
+        trackers[(LOCAL, client_id)] = tracked_order()
+        trackers[('OTHER_ACCOUNT', client_id)] = other_tracker
+        manager._BinanceAPIManager__removeCreatedOrders(LOCAL)
+        self.assertNotIn((LOCAL, client_id), trackers)
+        self.assertIs(trackers[('OTHER_ACCOUNT', client_id)], other_tracker)
+        client.futures_cancel_order.assert_not_called()
+
     def test_other_account_tracker_does_not_block_or_get_removed(self):
         manager, client = exchange_fixture(self.exchange)
         tracker = {'localID': 'OTHER_ACCOUNT'}
-        manager._BinanceAPIManager__binance_createdOrders['OTHER'] = tracker
+        manager._BinanceAPIManager__binance_createdOrders[('OTHER_ACCOUNT', 'OTHER')] = tracker
         self.assertTrue(cancel_all(manager)['result'])
-        self.assertIs(manager._BinanceAPIManager__binance_createdOrders['OTHER'], tracker)
+        self.assertIs(manager._BinanceAPIManager__binance_createdOrders[('OTHER_ACCOUNT', 'OTHER')], tracker)
 
     def test_account_generation_and_removal_do_not_cancel_orders(self):
         manager, existing = exchange_fixture(self.exchange)
@@ -312,12 +339,12 @@ class MasterTradeExchangeTests(OfflineTests):
     def test_removal_retains_connection_while_an_order_is_tracked(self):
         manager, client = exchange_fixture(self.exchange)
         tracker = tracked_order()
-        manager._BinanceAPIManager__binance_createdOrders['ATMTHETA_TRACKED'] = tracker
+        manager._BinanceAPIManager__binance_createdOrders[(LOCAL, 'ATMTHETA_TRACKED')] = tracker
         result = manager._BinanceAPIManager__far_removeAccountInstance('TRADEMANAGER', localID=LOCAL)
         self.assertFalse(result['result'])
         self.assertEqual(result['failType'], 'ORDERSTATUSPENDING')
         self.assertIn(LOCAL, manager._BinanceAPIManager__binance_client_users)
-        self.assertIs(manager._BinanceAPIManager__binance_createdOrders['ATMTHETA_TRACKED'], tracker)
+        self.assertIs(manager._BinanceAPIManager__binance_createdOrders[(LOCAL, 'ATMTHETA_TRACKED')], tracker)
         client.futures_get_open_orders.assert_not_called()
         client.futures_cancel_order.assert_not_called()
 
@@ -561,6 +588,106 @@ class MasterTradeAccountTests(OfflineTests):
                     request = account_ipc(account).matching('removeAccountInstance')[-1]
                     account_ipc(account).respond(request, {'result': True})
                     self.assertTrue(account.getAccountControlResult()['result'])
+
+
+class MasterTradeOrderIdentityTests(OfflineTests):
+    @classmethod
+    def setUpClass(cls):
+        cls.account = production_class(
+            ACCOUNT_SOURCE, 'Account',
+            order_formatting=types.SimpleNamespace(getFormattedOCRString=lambda **kwargs: 'OCR'))
+
+    def generate(self, account, symbol=SYMBOL):
+        self.assertTrue(account._Account__orderCreationRequest_generate(
+            symbol, 'ENTRY', 'MARKET', 'BUY', 1, None,
+            tradeHandlerID=42, strategyID='offline'))
+        params = account_ipc(account).matching('createOrder')[-1]['functionParams']['orderParams']
+        identity = params['newClientOrderId']
+        self.assertTrue(identity.startswith('ATMTHETA'))
+        self.assertEqual(len(identity), 36)
+        self.assertRegex(identity, r'^[\.A-Z\:/a-z0-9_-]{1,36}$')
+        self.assertEqual(account._Account__positions[symbol]['_orderCreationRequest']['clientOrderID'], identity)
+        return identity
+
+    def test_fixed_clock_distinct_orders_share_one_allocator_across_accounts(self):
+        identities = []
+        with patch.object(time, 'time_ns', return_value=1_800_000_000_000_000_000):
+            for local_id in ('OFFLINE_A', 'OFFLINE_B', 'OFFLINE_C'):
+                account = account_fixture(self.account, trade_status=True)
+                account._Account__localID = local_id
+                identities.extend((self.generate(account), self.generate(account, 'OTHERUSDT')))
+                # A separate, confirmed-flat request on the same account also receives a new ID.
+                account._Account__positions[SYMBOL]['_orderCreationRequest'] = None
+                identities.append(self.generate(account))
+        self.assertEqual(len(set(identities)), len(identities))
+
+    def test_regeneration_and_clock_rollback_never_reuse_an_identity(self):
+        account = account_fixture(self.account, trade_status=True)
+        identities = []
+        for timestamp in (1_800_000_000_000_000_000, 1_800_000_000_000_000_000, 1):
+            with patch.object(time, 'time_ns', return_value=timestamp):
+                if not identities:
+                    identities.append(self.generate(account))
+                else:
+                    account._Account__orderCreationRequest_regenerate(SYMBOL, 0.5)
+                    identities.append(account_ipc(account).matching('createOrder')[-1]
+                                      ['functionParams']['orderParams']['newClientOrderId'])
+                    self.assertEqual(account._Account__positions[SYMBOL]['_orderCreationRequest']
+                                     ['clientOrderID'], identities[-1])
+        self.assertEqual(len(set(identities)), 3)
+        self.assertEqual(account._Account__positions[SYMBOL]['_orderCreationRequest']['nAttempts'], 3)
+        self.assertEqual([request['functionParams']['orderParams']['newClientOrderId']
+                          for request in account_ipc(account).matching('createOrder')], identities)
+
+    def test_concurrent_calls_use_the_same_locked_process_sequence(self):
+        issue = self.account._Account__nextClientOrderID
+        with patch.object(time, 'time_ns', return_value=1):
+            with ThreadPoolExecutor(max_workers=8) as workers:
+                identities = list(workers.map(lambda _: issue(), range(512)))
+        self.assertEqual(len(set(identities)), 512)
+        self.assertTrue(all(len(identity) == 36 and identity.startswith('ATMTHETA') for identity in identities))
+
+    def test_independent_process_sessions_differ_with_same_clock_and_sequence(self):
+        identities = []
+        for token in ('0123456789abcdef', 'fedcba9876543210'):
+            with patch('secrets.token_hex', return_value=token), patch.object(time, 'time_ns', return_value=1):
+                independent = production_class(ACCOUNT_SOURCE, 'Account')
+                identities.append(independent._Account__nextClientOrderID())
+        self.assertNotEqual(*identities)
+        self.assertTrue(all(identity.endswith('000000000000') for identity in identities))
+
+    def test_sequence_exhaustion_fails_without_wrapping_or_dispatch(self):
+        account = account_fixture(self.account, trade_status=True)
+        with patch.object(self.account, '_Account__clientOrderIDSequence', 0xffffffffffff):
+            last = self.account._Account__nextClientOrderID()
+            self.assertTrue(last.endswith('ffffffffffff'))
+            with self.assertRaises(OverflowError):
+                self.generate(account)
+            self.assertIsNone(account._Account__positions[SYMBOL]['_orderCreationRequest'])
+            self.assertFalse(account_ipc(account).matching('createOrder'))
+
+    def test_duplicate_id_failure_terminates_while_ordinary_rejection_regenerates(self):
+        for failure, expected_creates in (('DUPLICATECLIENTORDERID', 1), ('APIERROR', 2)):
+            with self.subTest(failure=failure):
+                account = account_fixture(self.account, trade_status=True)
+                account._Account__positions[SYMBOL]['quantity'] = 0
+                account._Account__assets = {'USDT': {}}
+                original_id = self.generate(account)
+                original = account._Account__positions[SYMBOL]['_orderCreationRequest']
+                account.onPositionControlRequestsResponse(
+                    {'localID': LOCAL, 'positionSymbol': SYMBOL, 'responseOn': 'CREATEORDER',
+                     'result': False, 'orderResult': None, 'failType': failure,
+                     'errorMessage': 'synthetic rejection'}, original['dispatchID'])
+                account._Account__trade_checkTrade(SYMBOL, 0, None)
+                requests = account_ipc(account).matching('createOrder')
+                self.assertEqual(len(requests), expected_creates)
+                if failure == 'DUPLICATECLIENTORDERID':
+                    self.assertIsNone(account._Account__positions[SYMBOL]['_orderCreationRequest'])
+                    self.assertEqual(original['nAttempts'], 1)
+                else:
+                    self.assertIs(account._Account__positions[SYMBOL]['_orderCreationRequest'], original)
+                    self.assertEqual(original['nAttempts'], 2)
+                    self.assertNotEqual(original_id, requests[-1]['functionParams']['orderParams']['newClientOrderId'])
 
 
 class MasterTradeAccountsFARTests(OfflineTests):

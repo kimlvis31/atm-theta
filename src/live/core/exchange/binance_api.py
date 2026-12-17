@@ -4589,9 +4589,10 @@ class BinanceAPIManager:
         completionFailed = False
 
         #[2]: Check Loop
-        for coID, createdOrder in self.__binance_createdOrders.items():
-            if localID is not None and createdOrder['localID'] != localID:
+        for orderKey, createdOrder in self.__binance_createdOrders.items():
+            if localID is not None and orderKey[0] != localID:
                 continue
+            coID = orderKey[1]
             #[2-1]: Last Check Time
             t_current_ns = time.perf_counter_ns()
             if not (_BINANCE_CREATEDORDERCHECKINTERVAL_NS <= t_current_ns-createdOrder['lastCheckTime']): 
@@ -4702,7 +4703,7 @@ class BinanceAPIManager:
                 
                 #[2-4-2-1-6]: Completion Handling
                 if isComplete:
-                    completedOrders.append(coID)
+                    completedOrders.append(orderKey)
 
             #------[2-4-2-2]: Order Not Found
             elif apiError_orderDoesNotExist:
@@ -4733,7 +4734,7 @@ class BinanceAPIManager:
                 self.__logger(message = f"A created order for {createdOrder['localID']}-{createdOrder['positionSymbol']} check loop terminated as the order could not be found on the server. (Fail Type: {fr_failType})", 
                               logType = 'Warning', 
                               color   = 'light_magenta')
-                completedOrders.append(coID)
+                completedOrders.append(orderKey)
 
             #------[2-4-2-3]: Unexpectancy
             else:
@@ -4758,11 +4759,11 @@ class BinanceAPIManager:
                 self.__logger(message = f"A created order for {createdOrder['localID']}-{createdOrder['positionSymbol']} check loop terminated due to consecutive unexpected errors. The order state is unknown - manual check advised.", 
                               logType = 'Warning', 
                               color   = 'light_red')
-                completedOrders.append(coID)
+                completedOrders.append(orderKey)
                 
         #[3]: Completed Orders Clearing
-        for coID in completedOrders: 
-            del self.__binance_createdOrders[coID]
+        for orderKey in completedOrders:
+            del self.__binance_createdOrders[orderKey]
         return not completionFailed
 
     def __removeCreatedOrders(self, localID):
@@ -4770,9 +4771,9 @@ class BinanceAPIManager:
         cos = self.__binance_createdOrders
 
         #[2]: Removal Targets Selection
-        coIDs_remove = [coID for coID, createdOrder in self.__binance_createdOrders.items() if createdOrder['localID'] == localID]
-        for coID in coIDs_remove:
-            del cos[coID]
+        orderKeys_remove = [orderKey for orderKey in cos if orderKey[0] == localID]
+        for orderKey in orderKeys_remove:
+            del cos[orderKey]
 
     def __cancelATMOpenOrders(self, client, localID):
         #[1]: Open Orders Fetch
@@ -4795,6 +4796,10 @@ class BinanceAPIManager:
                 return (False, 'OPENORDERSRESPONSEINVALID')
             if oo['clientOrderId'].startswith('ATMTHETA') and (not isinstance(oo.get('symbol'), str) or not oo['symbol']):
                 return (False, 'OPENORDERSRESPONSEINVALID')
+            tracker = self.__binance_createdOrders.get((localID, oo['clientOrderId']))
+            if (oo['clientOrderId'].startswith('ATMTHETA') and tracker is not None
+                    and (tracker['localID'] != localID or tracker['positionSymbol'] != oo['symbol'])):
+                return (False, 'ORDERIDENTITYMISMATCH')
     
         #[2]: ATM Orders Cancellation
         failed = False
@@ -4813,7 +4818,7 @@ class BinanceAPIManager:
                 orderResponse = client.futures_cancel_order(symbol            = oo['symbol'],
                                                             origClientOrderId = coID)
             except binance.exceptions.BinanceAPIException as e:
-                tracker = self.__binance_createdOrders.get(coID)
+                tracker = self.__binance_createdOrders.get((localID, coID))
                 if (e.code == -2011 and tracker is not None
                         and tracker['localID'] == localID and tracker['positionSymbol'] == oo['symbol']):
                     continue #The Existing Tracker Must Confirm The Final State
@@ -6588,7 +6593,7 @@ class BinanceAPIManager:
             return {'result': False, 'failType': 'SERVERUNAVAILABLE'}
 
         #[3]: Pending Order And Activation Number Checks
-        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+        if any(orderKey[0] == localID for orderKey in self.__binance_createdOrders):
             return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
         if not (len(self.__binance_activatedAccounts_LocalIDs) < self.__binance_activatedAccounts_maxActivation):
             return {'result': False, 'failType': 'MAXACTIVATIONREACHED'}
@@ -6640,7 +6645,7 @@ class BinanceAPIManager:
         if localID not in self.__binance_client_users:
             self.enableAccountShadow(localID, enabled=False)
             return {'result': True, 'failType': None}
-        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+        if any(orderKey[0] == localID for orderKey in self.__binance_createdOrders):
             return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
 
         #[3]: Removal
@@ -6667,8 +6672,8 @@ class BinanceAPIManager:
 
         #[2]: Cancellation (Order Creation And This FAR Run Serially On The Main Thread)
         cancelResult, failType = self.__cancelATMOpenOrders(client = self.__binance_client_users[localID]['accountInstance'], localID = localID)
-        for createdOrder in self.__binance_createdOrders.values():
-            if createdOrder['localID'] == localID:
+        for orderKey, createdOrder in self.__binance_createdOrders.items():
+            if orderKey[0] == localID:
                 createdOrder['cancellationPending'] = True
                 createdOrder['lastCheckTime'] = 0
         if not cancelResult:
@@ -6677,7 +6682,7 @@ class BinanceAPIManager:
         #[3]: Preserve Tracking Until The Existing Final-State And Fill Checks Complete
         if not self.__checkCreatedOrdersCompletion(localID = localID):
             return {'result': False, 'failType': 'ORDERSTATEUNKNOWN'}
-        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+        if any(orderKey[0] == localID for orderKey in self.__binance_createdOrders):
             return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
         return {'result': True, 'failType': None}
 
@@ -6770,7 +6775,16 @@ class BinanceAPIManager:
                                complete       = True)
             return
             
-        #[5]: API Rate Limit Check
+        #[5]: Pending Client Order ID And API Rate Limit Checks
+        # Creation, cancellation and status checks run serially on the main thread.
+        coID     = orderParams['newClientOrderId']
+        orderKey = (localID, coID)
+        if orderKey in self.__binance_createdOrders:
+            self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER',
+                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': 'DUPLICATECLIENTORDERID', 'errorMessage': 'Client order ID is already tracked for this account; the existing order is unchanged.'},
+                               requestID      = requestID,
+                               complete       = True)
+            return
         if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_ORDERS, weight = 1, apply = True):
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
                                functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': 'APIRATELIMITREACHED', 'errorMessage': None},      
@@ -6780,7 +6794,6 @@ class BinanceAPIManager:
             
         #[6]: Order Creation Attempt
         client = self.__binance_client_users[localID]['accountInstance']
-        coID   = orderParams['newClientOrderId']
         orderIdentity = (orderParams['side'], orderParams['type'], float(orderParams['quantity']))
         #---[6-1]: Order Params Completion
         orderParams['newOrderRespType'] = "RESULT"
@@ -6846,7 +6859,7 @@ class BinanceAPIManager:
         #---[9-1]: Parsed, But Average Price Unavailable Despite Execution - Defer To Status Check
         if orderResult is not None and (orderResult['status'] == 'PENDING_CANCEL'
                                        or (orderResult['averagePrice'] is None and 0 < orderResult['executedQuantity'])):
-            self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
+            self.__binance_createdOrders[orderKey] = {'IPCRID':               requestID,
                                                   'localID':              localID, 
                                                   'positionSymbol':       positionSymbol, 
                                                   'orderIdentity':        orderIdentity,
@@ -6873,7 +6886,7 @@ class BinanceAPIManager:
 
             #[9-2-2]: Order Tracker Update
             if not isComplete:
-                self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
+                self.__binance_createdOrders[orderKey] = {'IPCRID':               requestID,
                                                       'localID':              localID, 
                                                       'positionSymbol':       positionSymbol, 
                                                       'orderIdentity':        orderIdentity,
@@ -6884,7 +6897,7 @@ class BinanceAPIManager:
 
         #---[9-3]: Ambiguous (Including Response Parsing Failure) - Register For Verification, Account Keeps Waiting (OCR Stays DISPATCHED)
         elif isAmbiguous:
-            self.__binance_createdOrders[coID] = {'IPCRID':               requestID, 
+            self.__binance_createdOrders[orderKey] = {'IPCRID':               requestID,
                                                   'localID':              localID, 
                                                   'positionSymbol':       positionSymbol, 
                                                   'orderIdentity':        orderIdentity,
@@ -6940,7 +6953,15 @@ class BinanceAPIManager:
                                complete       = True)
             return
             
-        #[5]: API Rate Limit Check
+        #[5]: Tracked Identity And API Rate Limit Checks
+        orderKey = (localID, clientOrderID)
+        tracker  = self.__binance_createdOrders.get(orderKey)
+        if tracker is not None and (tracker['localID'] != localID or tracker['positionSymbol'] != positionSymbol):
+            self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER',
+                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CANCELORDER', 'result': False, 'orderResult': None, 'failType': 'ORDERSTATEUNKNOWN', 'errorMessage': 'Order identity mismatch: the tracked order does not match the requested account and symbol.'},
+                               requestID      = requestID,
+                               complete       = True)
+            return
         if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_ORDERS, weight = 1, apply = True):
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
                                functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CANCELORDER', 'result': False, 'orderResult': None, 'failType': 'APIRATELIMITREACHED', 'errorMessage': None},      
@@ -6954,7 +6975,6 @@ class BinanceAPIManager:
         orderResult   = None
         failType      = None
         errorMsg      = None
-        tracker       = self.__binance_createdOrders.get(clientOrderID)
         matches       = (tracker is not None and tracker['localID'] == localID
                          and tracker['positionSymbol'] == positionSymbol)
         try:
@@ -7049,7 +7069,7 @@ class BinanceAPIManager:
         if orderResponse is not None and orderResult is not None:
             closedCreateRequestID = None
             if matches:
-                self.__binance_createdOrders.pop(clientOrderID, None)
+                self.__binance_createdOrders.pop(orderKey, None)
                 closedCreateRequestID = tracker['IPCRID']
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
                                functionResult = {'localID':        localID, 

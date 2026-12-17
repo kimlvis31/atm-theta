@@ -111,6 +111,24 @@ _ACCOUNT_CONTROL_TIMEOUT_NS                  = int(60*1e9)
 
 
 class Account:
+    # Shared by every account in the TradeManager process, including regenerations.
+    # Keep initialization inside the class for the offline class-only loaders.
+    from secrets import token_hex as __clientOrderToken
+    from threading import Lock as __clientOrderLock
+    __clientOrderIDSession = __clientOrderToken(8)
+    __clientOrderIDLock = __clientOrderLock()
+    __clientOrderIDSequence = 0
+
+    @staticmethod
+    def __nextClientOrderID():
+        with Account.__clientOrderIDLock:
+            sequence = Account.__clientOrderIDSequence
+            if sequence >= 0x1000000000000:
+                raise OverflowError('Client order ID sequence exhausted')
+            Account.__clientOrderIDSequence = sequence + 1
+        # 8 prefix + 16 session + 12 sequence characters; never reuse on clock rollback.
+        return f'ATMTHETA{Account.__clientOrderIDSession}{sequence:012x}'
+
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, 
                  ipcA, 
@@ -2116,7 +2134,7 @@ class Account:
         #[3]: OCR Generation
         if   side == 'BUY':  targetQuantity = round(position['quantity']+quantity, precisions['quantity'])
         elif side == 'SELL': targetQuantity = round(position['quantity']-quantity, precisions['quantity'])
-        clientOrderID = f"ATMTHETA{time.time_ns():d}"
+        clientOrderID = Account.__nextClientOrderID()
         orderParams   = {'symbol':           symbol,
                          'side':             side,
                          'type':             orderType,
@@ -2171,7 +2189,7 @@ class Account:
         ocr      = position['_orderCreationRequest']
         
         #[2]: OCR Update
-        clientOrderID = f"ATMTHETA{time.time_ns():d}"
+        clientOrderID = Account.__nextClientOrderID()
         ocr['clientOrderID']                   = clientOrderID
         ocr['status']                          = 'DISPATCHED'
         ocr['executedQuantity']                = 0.0
@@ -2467,6 +2485,10 @@ class Account:
             elif ocr_result['failType'] == 'ORDERSTATEUNKNOWN':
                 ocrHandler = ('TERMINATE', 'ORDERSTATEUNKNOWN')
 
+            # A colliding ID can refer to an existing live order; never submit a new ID automatically.
+            elif ocr_result['failType'] == 'DUPLICATECLIENTORDERID':
+                ocrHandler = ('TERMINATE', 'DUPLICATECLIENTORDERID')
+
             #[3-1-5]: Last Result Failed, Can Still Regenerate
             elif ocr['nAttempts'] < _TRADE_MAXIMUMOCRGENERATIONATTEMPTS:
                 ocrHandler = ('REGENERATE', 'REJECTED')
@@ -2502,6 +2524,7 @@ class Account:
                     elif oh_cause == 'LIMITREACHED_RJ':      func_log(message = f"OCR Terminated For {lID}-{symbol} On Rejection Limit Reach.\n * OCR: {func_gfOCRs(ocr = ocr)}",                     logType = 'Update',  color = 'light_magenta')
                     elif oh_cause == 'UNKNOWNTRADEDETECTED': func_log(message = f"OCR Terminated For {lID}-{symbol} On Interruption.\n * OCR: {func_gfOCRs(ocr = ocr)}",                              logType = 'Warning', color = 'light_magenta')
                     elif oh_cause == 'ORDERSTATEUNKNOWN':    func_log(message = f"OCR Terminated For {lID}-{symbol} On Unknown Order State. Manual Check Advised.\n * OCR: {func_gfOCRs(ocr = ocr)}", logType = 'Warning', color = 'light_red')
+                    elif oh_cause == 'DUPLICATECLIENTORDERID': func_log(message = f"OCR Terminated For {lID}-{symbol} On Duplicate Client Order ID. Manual Check Advised.\n * OCR: {func_gfOCRs(ocr = ocr)}", logType = 'Warning', color = 'light_red')
                     else:                                    func_log(message = f"OCR Terminated For {lID}-{symbol} On Unhandled Cause: '{oh_cause}'.\n * OCR: {func_gfOCRs(ocr = ocr)}",             logType = 'Warning', color = 'light_red')
 
             #---[3-1-8-2]: Regeneration

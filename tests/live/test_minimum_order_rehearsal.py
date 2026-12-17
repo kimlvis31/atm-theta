@@ -12,6 +12,7 @@ from decimal import Decimal
 import json
 import time
 import types
+from unittest.mock import Mock
 
 from common.trade_core import order_filters, order_sizing
 
@@ -171,6 +172,7 @@ class MinimumOrderRehearsal(master.OfflineTests):
         request = self._handler_request(symbol, quantity, price, reduce_only)
         params, scope = request['orderParams'], request['localID']
         client_id = params['newClientOrderId']
+        self.assertNotIn(client_id, self.client_id_scopes, 'Original Account issued a duplicate order ID')
         expected = self._params(symbol, quantity, price, side, reduce_only, client_id)
         self._compare_params(params, expected)
         executed = quantity if executed is None else executed
@@ -475,14 +477,15 @@ class MinimumOrderRehearsal(master.OfflineTests):
         self.entry_counts = dict.fromkeys(SYMBOLS, 0)
         manager, client, client_id = self._create(symbol, quantity, price, timeout=True)
         self.assertFalse(manager.ipcA.results)
-        self.assertTrue(orders.trackers(manager)[client_id]['unconfirmed'])
+        key = (self.manager_scopes[manager], client_id)
+        self.assertTrue(orders.trackers(manager)[key]['unconfirmed'])
         client.query = TimeoutError('synthetic query timeout')
         orders.poll(manager)
         client.query = orders.APIError(-2013)
         for _ in range(600):
             if not orders.trackers(manager):
                 break
-            orders.trackers(manager)[client_id]['lastCheckTime'] = 0
+            orders.trackers(manager)[key]['lastCheckTime'] = 0
             orders.poll(manager)
         self.assertFalse(orders.trackers(manager))
         self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATEUNKNOWN')
@@ -519,6 +522,7 @@ class MinimumOrderRehearsal(master.OfflineTests):
         self.assertEqual(self.rest_positions, self.stream_positions)
         self.assertEqual(self.rest_fees, self.stream_fees)
         self.assertEqual(self.rest_wallet, self.stream_wallet)
+        self.assertEqual(self.cross_account_id_collisions, 0)
         self.steps[-1]['final_known_wallet_usdt'] = str(self.rest_wallet)
         self.steps[-1]['master_off'] = True
         self.steps[-1]['isolated_memory_switch_on_off'] = True
@@ -564,14 +568,15 @@ class MinimumOrderRehearsal(master.OfflineTests):
                 self.assertIs(account._Account__tradeStatus, False)
                 self.assertFalse(master.account_ipc(account).matching('createOrder'))
 
-    def test_one_manager_duplicate_id_tracker_diagnostic(self):
-        """Observe a shared-manager collision without endorsing any overwrite."""
+    def test_one_manager_equal_ids_preserve_independent_orders(self):
+        """Equal IDs across accounts isolate queries, fills, duplicates and cancellation."""
         self._step(1, self._baseline)
         client_id = 'ATMTHETA_SYNTHETIC_DUPLICATE'
         scopes = ('OFFLINE_COLLISION_A', 'OFFLINE_COLLISION_B')
+        symbols = ('RKLBUSDT', 'XRPUSDT')
         requests = ('SYNTHETIC_FIRST', 'SYNTHETIC_SECOND')
         clients = []
-        for symbol in SYMBOLS:
+        for symbol in symbols:
             quantity, price = self.specs[symbol]
             params = self._params(symbol, quantity, price, 'BUY', False, client_id)
             clients.append(MemoryClient(self._response(
@@ -580,8 +585,10 @@ class MinimumOrderRehearsal(master.OfflineTests):
         manager._BinanceAPIManager__binance_client_users = {
             scope: {'accountInstance': client} for scope, client in zip(scopes, clients)}
         manager._BinanceAPIManager__binance_activatedAccounts_LocalIDs = set(scopes)
+        budget = Mock(return_value=True)
+        manager._BinanceAPIManager__checkAPIRateLimit = budget
         first_snapshot = None
-        for index, (scope, symbol) in enumerate(zip(scopes, SYMBOLS)):
+        for index, (scope, symbol) in enumerate(zip(scopes, symbols)):
             quantity, price = self.specs[symbol]
             params = self._params(symbol, quantity, price, 'BUY', False, client_id)
             manager._BinanceAPIManager__far_createOrder(
@@ -590,26 +597,81 @@ class MinimumOrderRehearsal(master.OfflineTests):
                 first_snapshot = next((deepcopy(item) for item in orders.trackers(manager).values()
                                        if item.get('IPCRID') == requests[0]
                                        and item.get('localID') == scopes[0]
-                                       and item.get('positionSymbol') == SYMBOLS[0]), None)
+                                       and item.get('positionSymbol') == symbols[0]), None)
                 self.assertIsNotNone(first_snapshot)
                 self.assertEqual(first_snapshot['IPCRID'], requests[0])
         tracked = list(orders.trackers(manager).values())
         first_retained = any(
             item.get('IPCRID') == requests[0] and item.get('localID') == scopes[0]
-            and item.get('positionSymbol') == SYMBOLS[0] for item in tracked)
+            and item.get('positionSymbol') == symbols[0] for item in tracked)
         second_retained = any(
             item.get('IPCRID') == requests[1] and item.get('localID') == scopes[1]
-            and item.get('positionSymbol') == SYMBOLS[1] for item in tracked)
+            and item.get('positionSymbol') == symbols[1] for item in tracked)
+        self.assertTrue(first_retained)
+        self.assertTrue(second_retained)
+        first_unchanged_after_registration = any(item == first_snapshot for item in tracked)
+        self.assertTrue(first_unchanged_after_registration)
+        self.assertEqual(set(orders.trackers(manager)), {(scope, client_id) for scope in scopes})
+        peer = orders.trackers(manager)[scopes[1], client_id]
+        peer_before = deepcopy(peer)
+        first = orders.trackers(manager)[scopes[0], client_id]
+        first_before = deepcopy(first)
+        spent, sent = budget.call_count, list(clients[0].calls)
+        for symbol in symbols:
+            quantity, price = self.specs[symbol]
+            manager._BinanceAPIManager__far_createOrder(
+                'TRADEMANAGER', 'SYNTHETIC_DUPLICATE', scopes[0], symbol,
+                self._params(symbol, quantity, price, 'BUY', False, client_id))
+            rejected = manager.ipcA.results[-1]
+            self.assertTrue(rejected['complete'])
+            self.assertEqual(rejected['functionResult']['failType'], 'DUPLICATECLIENTORDERID')
+            self.assertEqual(clients[0].calls, sent)
+            self.assertEqual(budget.call_count, spent)
+            self.assertIs(orders.trackers(manager)[scopes[0], client_id], first)
+            self.assertEqual(first, first_before)
+        first_quantity, _ = self.specs[symbols[0]]
+        partial_quantity = first_quantity / 2
+        clients[0].query = dict(clients[0].response, status='PARTIALLY_FILLED',
+                                executedQty=str(partial_quantity))
+        manager._BinanceAPIManager__checkCreatedOrdersCompletion(localID=scopes[0])
+        update = manager.ipcA.results[-1]
+        self.assertEqual(update['requestID'], requests[0])
+        self.assertEqual(D(str(update['functionResult']['orderResult']['executedQuantity'])), partial_quantity)
+        self.assertFalse(update['complete'])
+        self.assertIs(orders.trackers(manager)[scopes[1], client_id], peer)
+        self.assertEqual(peer, peer_before)
+        self.assertEqual(clients[1].calls, ['create'])
+        clients[0].cancel = dict(clients[0].response, status='CANCELED', executedQty=str(partial_quantity))
+        manager._BinanceAPIManager__far_cancelOrder(
+            'TRADEMANAGER', 'SYNTHETIC_CANCEL_FIRST', scopes[0], symbols[0], client_id)
+        self.assertEqual(manager.ipcA.results[-1]['functionResult']['closedCreateRequestID'], requests[0])
+        self.assertNotIn((scopes[0], client_id), orders.trackers(manager))
+        self.assertIs(orders.trackers(manager)[scopes[1], client_id], peer)
+        self.assertEqual(peer, peer_before)
+        self.assertEqual(clients[1].calls, ['create'])
+        clients[1].query = dict(clients[1].response, status='FILLED',
+                                executedQty=clients[1].response['origQty'])
+        manager._BinanceAPIManager__checkCreatedOrdersCompletion(localID=scopes[1])
+        completed = manager.ipcA.results[-1]
+        self.assertEqual(completed['requestID'], requests[1])
+        self.assertTrue(completed['complete'])
+        self.assertFalse(orders.trackers(manager))
+        self.assertEqual(clients[0].parameters[-1][0], 'cancel')
+        self.assertEqual(clients[1].parameters[-1], ('query', {
+            'symbol': symbols[1], 'origClientOrderId': client_id}))
         diagnostic = {
             'synthetic_only': True, 'real_order_allowed': False,
             'single_memory_manager': True, 'distinct_memory_accounts': 2,
-            'symbols': list(SYMBOLS), 'same_client_id_injected': True,
+            'symbols': list(symbols), 'same_client_id_injected': True,
             'configured_status': 'NEW', 'configured_executed_quantity': '0',
             'create_calls': [client.calls.count('create') for client in clients],
             'first_tracker_retained': first_retained,
-            'first_tracker_unchanged': any(item == first_snapshot for item in tracked),
+            'first_tracker_unchanged': first_unchanged_after_registration,
             'second_tracker_retained': second_retained, 'tracker_count': len(tracked),
             'risk_detected': not first_retained,
+            'same_account_duplicate_rejected_before_budget': True,
+            'independent_partial_fill_cancel_and_peer_fill': True,
+            'final_tracker_count': len(orders.trackers(manager)),
         }
         print('MINIMUM_ORDER_TRACKER_DIAGNOSTIC ' + json.dumps(
             diagnostic, ensure_ascii=False, separators=(',', ':')))

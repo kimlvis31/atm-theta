@@ -1,7 +1,8 @@
 """Offline real-order reconciliation; production class is compiled unchanged.
 
 Run tests/run_tests.py test_live_order_reconciliation. Set ATM_LIVE_ORDER_PERF=1
-for alternating 33ba47c/current main-path and full-path comparisons. Git source
+for alternating original/current main-path and full-path comparisons. Set
+ATM_LIVE_ORDER_PERF_BASELINE=60fcad7 for the preceding version (default 33ba47c). Git source
 is read into memory; no services, settings, database or temporary files are used.
 """
 import ast
@@ -15,11 +16,13 @@ import subprocess
 import time
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = 'src/live/core/exchange/binance_api.py'
 BASELINE = '33ba47c'
+PREVIOUS = '60fcad7'
 LOCAL, SYMBOL, CLIENT = 'TEST_ACCOUNT', 'BTCUSDT', 'ATMTHETA_TEST'
 PREFIX = '_BinanceAPIManager'
 
@@ -38,16 +41,21 @@ class Client:
         self.query = None
         self.trades = []
         self.calls = []
+        self.parameters = []
 
     def dispatch(self, name, value):
         self.calls.append(name)
         if isinstance(value, Exception): raise value
         return deepcopy(self.response if value is None else value)
 
-    def futures_create_order(self, **kwargs): return self.dispatch('create', self.create)
-    def futures_cancel_order(self, **kwargs): return self.dispatch('cancel', self.cancel)
-    def futures_get_order(self, **kwargs): return self.dispatch('query', self.query)
-    def futures_account_trades(self, **kwargs): return self.dispatch('trades', self.trades)
+    def request(self, name, value, kwargs):
+        self.parameters.append((name, deepcopy(kwargs)))
+        return self.dispatch(name, value)
+
+    def futures_create_order(self, **kwargs): return self.request('create', self.create, kwargs)
+    def futures_cancel_order(self, **kwargs): return self.request('cancel', self.cancel, kwargs)
+    def futures_get_order(self, **kwargs): return self.request('query', self.query, kwargs)
+    def futures_account_trades(self, **kwargs): return self.request('trades', self.trades, kwargs)
 
 
 class IPC:
@@ -77,17 +85,18 @@ def response(status='FILLED', executed=2, price='100'):
             'executedQty': str(executed), 'avgPrice': price}
 
 
-def fixture(cls, result=None, tracked=True):
+def fixture(cls, result=None, tracked=True, *, legacy_keys=False):
     manager = cls.__new__(cls)
     client = Client(result or response())
     tracker = {'IPCRID': 'CREATE_ID', 'localID': LOCAL, 'positionSymbol': SYMBOL,
                'lastCheckTime': 0, 'lastExecutedQuantity': 0.0,
                'nCheckFails': 0, 'unconfirmed': False}
     manager.ipcA = IPC()
+    manager._offline_legacy_keys = legacy_keys
     for name, value in {'__connection_serverAvailable': True,
                         '__binance_client_users': {LOCAL: {'accountInstance': client}},
                         '__binance_activatedAccounts_LocalIDs': {LOCAL},
-                        '__binance_createdOrders': {CLIENT: tracker} if tracked else {},
+                        '__binance_createdOrders': {CLIENT if legacy_keys else (LOCAL, CLIENT): tracker} if tracked else {},
                         '__checkAPIRateLimit': lambda **kwargs: True,
                         '__logger': lambda **kwargs: None}.items():
         setattr(manager, PREFIX+name, value)
@@ -109,10 +118,21 @@ def create(manager):
 def trackers(manager): return getattr(manager, PREFIX+'__binance_createdOrders')
 
 
+def tracker_key(manager, local_id=LOCAL, client_id=CLIENT):
+    """Historical fixtures use their native key; production code is unchanged."""
+    return client_id if manager._offline_legacy_keys else (local_id, client_id)
+
+
 class LiveOrderReconciliation(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.current = load_class((ROOT / SOURCE).read_text(encoding='utf-8'))
+
+    def setUp(self):
+        for target in ('socket.socket', 'socket.create_connection'):
+            blocker = patch(target, side_effect=AssertionError('Network forbidden in offline reconciliation'))
+            blocker.start()
+            self.addCleanup(blocker.stop)
 
     def test_cancel_final_fill_closes_matching_create_request(self):
         for rejected in (False, True):
@@ -134,7 +154,7 @@ class LiveOrderReconciliation(unittest.TestCase):
                 if rejected: client.cancel = APIError(-2011)
                 cancel(manager)
                 self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATUSPENDING')
-                self.assertIs(trackers(manager)[CLIENT], tracker)
+                self.assertIs(trackers(manager)[tracker_key(manager)], tracker)
                 count = len(manager.ipcA.results)
                 poll(manager)
                 self.assertEqual(len(manager.ipcA.results), count)
@@ -164,7 +184,7 @@ class LiveOrderReconciliation(unittest.TestCase):
         manager, client, tracker = fixture(self.current, response(price='0'))
         cancel(manager)
         self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATUSPENDING')
-        self.assertIs(trackers(manager)[CLIENT], tracker)
+        self.assertIs(trackers(manager)[tracker_key(manager)], tracker)
         client.trades = [{'orderId': 42, 'price': '100', 'qty': '2'}]
         poll(manager)
         self.assertEqual(manager.ipcA.results[-1]['requestID'], 'CREATE_ID')
@@ -178,7 +198,7 @@ class LiveOrderReconciliation(unittest.TestCase):
         count = len(manager.ipcA.results)
         poll(manager)
         self.assertEqual(len(manager.ipcA.results), count)
-        self.assertIs(trackers(manager)[CLIENT], tracker)
+        self.assertIs(trackers(manager)[tracker_key(manager)], tracker)
         tracker['lastCheckTime'] = 0
         client.query = response('CANCELED', 1)
         poll(manager)
@@ -210,7 +230,7 @@ class LiveOrderReconciliation(unittest.TestCase):
                 client.response = response('CANCELED', 0)
             cancel(manager)
             self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATUSPENDING')
-            self.assertIs(trackers(manager)[CLIENT], tracker)
+            self.assertIs(trackers(manager)[tracker_key(manager)], tracker)
             client.query = response('PARTIALLY_FILLED', 1)
             poll(manager)
             result = manager.ipcA.results[-1]
@@ -234,7 +254,7 @@ class LiveOrderReconciliation(unittest.TestCase):
             if kind == 'filled': client.query = response('FILLED', 1)
             poll(manager)
             self.assertFalse(manager.ipcA.results)
-            self.assertIs(trackers(manager)[CLIENT], tracker)
+            self.assertIs(trackers(manager)[tracker_key(manager)], tracker)
             tracker['lastCheckTime'] = 0
             client.query = response()
             poll(manager)
@@ -247,7 +267,7 @@ class LiveOrderReconciliation(unittest.TestCase):
             client.cancel = APIError(-2011)
             cancel(manager)
             self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'APIERROR')
-            self.assertIn(CLIENT, trackers(manager))
+            self.assertIn(tracker_key(manager), trackers(manager))
         manager, client, _ = fixture(self.current, tracked=False)
         client.create = APIError(-5022)
         create(manager)
@@ -260,9 +280,9 @@ class LiveOrderReconciliation(unittest.TestCase):
             client.create = TimeoutError('offline response timeout')
             create(manager)
             self.assertFalse(manager.ipcA.results)
-            self.assertTrue(trackers(manager)[CLIENT]['unconfirmed'])
+            self.assertTrue(trackers(manager)[tracker_key(manager)]['unconfirmed'])
             for index in range(600):
-                trackers(manager)[CLIENT]['lastCheckTime'] = 0
+                trackers(manager)[tracker_key(manager)]['lastCheckTime'] = 0
                 client.query = APIError(-2013)
                 if index == 0 and mixed == 'timeout': client.query = TimeoutError('offline')
                 if index == 0 and mixed == 'invalid':
@@ -285,7 +305,7 @@ class LiveOrderReconciliation(unittest.TestCase):
             client.response[field] = value
             create(manager)
             self.assertFalse(manager.ipcA.results)
-            self.assertTrue(trackers(manager)[CLIENT]['unconfirmed'])
+            self.assertTrue(trackers(manager)[tracker_key(manager)]['unconfirmed'])
             client.query = response()
             poll(manager)
             self.assertEqual(manager.ipcA.results[-1]['requestID'], 'CREATE_ID')
@@ -299,11 +319,11 @@ class LiveOrderReconciliation(unittest.TestCase):
             client.query[field] = value
             create(manager)
             self.assertFalse(manager.ipcA.results)
-            self.assertEqual(trackers(manager)[CLIENT]['observedExecutedQuantity'], 2)
+            self.assertEqual(trackers(manager)[tracker_key(manager)]['observedExecutedQuantity'], 2)
             client.query = response('CANCELED', 1)
             poll(manager)
             self.assertFalse(manager.ipcA.results)
-            trackers(manager)[CLIENT]['lastCheckTime'] = 0
+            trackers(manager)[tracker_key(manager)]['lastCheckTime'] = 0
             client.query = response()
             poll(manager)
             self.assertTrue(manager.ipcA.results[-1]['complete'])
@@ -313,7 +333,7 @@ class LiveOrderReconciliation(unittest.TestCase):
             manager, client, _ = fixture(self.current, response(initial, 0), tracked=False)
             create(manager)
             client.query = response('PENDING_CANCEL', 0)
-            tracker = trackers(manager)[CLIENT]
+            tracker = trackers(manager)[tracker_key(manager)]
             poll(manager)
             count = len(manager.ipcA.results)
             self.assertTrue(tracker['cancellationPending'])
@@ -333,30 +353,165 @@ class LiveOrderReconciliation(unittest.TestCase):
                 client.response[field] = value
                 before = len(manager.ipcA.results)
                 action(manager)
-                self.assertIn(CLIENT, trackers(manager))
+                self.assertIn(tracker_key(manager), trackers(manager))
                 if action is poll: self.assertEqual(len(manager.ipcA.results), before)
                 else: self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATUSPENDING')
-                trackers(manager)[CLIENT]['lastCheckTime'] = 0
+                trackers(manager)[tracker_key(manager)]['lastCheckTime'] = 0
                 client.query = response()
                 poll(manager)
                 self.assertTrue(manager.ipcA.results[-1]['complete'])
                 self.assertFalse(trackers(manager))
 
+    def shared_manager(self):
+        manager, first, _ = fixture(self.current, response('NEW', 0), tracked=False)
+        second_local, second_symbol = 'OTHER_ACCOUNT', 'ETHUSDT'
+        second = Client(dict(response('NEW', 0, '200'), symbol=second_symbol, orderId=84))
+        users = getattr(manager, PREFIX+'__binance_client_users')
+        users[second_local] = {'accountInstance': second}
+        getattr(manager, PREFIX+'__binance_activatedAccounts_LocalIDs').add(second_local)
+        budget = Mock(return_value=True)
+        setattr(manager, PREFIX+'__checkAPIRateLimit', budget)
+        create(manager)
+        getattr(manager, PREFIX+'__far_createOrder')(
+            'TRADEMANAGER', 'OTHER_CREATE', second_local, second_symbol,
+            {'symbol': second_symbol, 'newClientOrderId': CLIENT,
+             'type': 'LIMIT', 'side': 'BUY', 'quantity': 2})
+        self.assertEqual(set(trackers(manager)), {(LOCAL, CLIENT), (second_local, CLIENT)})
+        return manager, first, second, second_local, second_symbol, budget
+
+    def test_equal_client_ids_query_and_fill_only_the_selected_account(self):
+        manager, first, second, other, other_symbol, _ = self.shared_manager()
+        second_tracker = trackers(manager)[other, CLIENT]
+        second_before = deepcopy(second_tracker)
+        first.query = response()
+        second.query = dict(response(price='200'), symbol=other_symbol, orderId=84)
+        count = len(manager.ipcA.results)
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=LOCAL)
+        self.assertNotIn((LOCAL, CLIENT), trackers(manager))
+        self.assertIs(trackers(manager)[other, CLIENT], second_tracker)
+        self.assertEqual(second_tracker, second_before)
+        self.assertEqual(second.calls, ['create'])
+        result = manager.ipcA.results[-1]
+        self.assertEqual(len(manager.ipcA.results), count + 1)
+        self.assertEqual(result['requestID'], 'CREATE_ID')
+        self.assertEqual(result['functionResult']['localID'], LOCAL)
+        self.assertEqual(result['functionResult']['orderResult']['averagePrice'], 100)
+        self.assertEqual(first.parameters[-1], ('query', {'symbol': SYMBOL, 'origClientOrderId': CLIENT}))
+        count = len(manager.ipcA.results)
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=LOCAL)
+        self.assertEqual(len(manager.ipcA.results), count)
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=other)
+        self.assertFalse(trackers(manager))
+        result = manager.ipcA.results[-1]
+        self.assertEqual(result['requestID'], 'OTHER_CREATE')
+        self.assertEqual(result['functionResult']['localID'], other)
+        self.assertEqual(result['functionResult']['orderResult']['averagePrice'], 200)
+        self.assertEqual(second.parameters[-1], ('query', {'symbol': other_symbol, 'origClientOrderId': CLIENT}))
+
+    def test_cancel_and_identity_rejection_leave_peer_account_untouched(self):
+        manager, first, second, other, other_symbol, budget = self.shared_manager()
+        first_tracker = trackers(manager)[LOCAL, CLIENT]
+        second_tracker = trackers(manager)[other, CLIENT]
+        second_before = deepcopy(second_tracker)
+        calls, spent = list(first.calls), budget.call_count
+        getattr(manager, PREFIX+'__far_cancelOrder')(
+            'TRADEMANAGER', 'WRONG_SYMBOL_CANCEL', LOCAL, other_symbol, CLIENT)
+        self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'ORDERSTATEUNKNOWN')
+        self.assertEqual(first.calls, calls)
+        self.assertEqual(budget.call_count, spent)
+        self.assertIs(trackers(manager)[LOCAL, CLIENT], first_tracker)
+        first.cancel = response('CANCELED', 0)
+        cancel(manager)
+        result = manager.ipcA.results[-1]
+        self.assertTrue(result['complete'])
+        self.assertEqual(result['functionResult']['closedCreateRequestID'], 'CREATE_ID')
+        self.assertEqual(first.parameters[-1], ('cancel', {'symbol': SYMBOL, 'origClientOrderId': CLIENT}))
+        self.assertNotIn((LOCAL, CLIENT), trackers(manager))
+        self.assertIs(trackers(manager)[other, CLIENT], second_tracker)
+        self.assertEqual(second_tracker, second_before)
+        self.assertEqual(second.calls, ['create'])
+        second.query = dict(response(price='200'), symbol=other_symbol)
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=other)
+        self.assertFalse(trackers(manager))
+        self.assertEqual(manager.ipcA.results[-1]['requestID'], 'OTHER_CREATE')
+
+    def test_same_account_duplicate_ids_preserve_original_before_network_or_budget(self):
+        for state in ('open', 'unconfirmed', 'pending_cancel'):
+            for symbol in (SYMBOL, 'ETHUSDT'):
+                with self.subTest(state=state, duplicate_symbol=symbol):
+                    initial = response('PENDING_CANCEL' if state == 'pending_cancel' else 'NEW', 0)
+                    manager, client, _ = fixture(self.current, initial, tracked=False)
+                    budget = Mock(return_value=True)
+                    setattr(manager, PREFIX+'__checkAPIRateLimit', budget)
+                    if state == 'unconfirmed':
+                        client.create = TimeoutError('synthetic ambiguous creation')
+                    create(manager)
+                    original = trackers(manager)[LOCAL, CLIENT]
+                    snapshot = deepcopy(original)
+                    calls, parameters, spent = list(client.calls), deepcopy(client.parameters), budget.call_count
+                    getattr(manager, PREFIX+'__far_createOrder')(
+                        'TRADEMANAGER', 'DUPLICATE_REQUEST', LOCAL, symbol,
+                        {'symbol': symbol, 'newClientOrderId': CLIENT,
+                         'type': 'LIMIT', 'side': 'SELL', 'quantity': 3})
+                    result = manager.ipcA.results[-1]
+                    self.assertEqual(result['requestID'], 'DUPLICATE_REQUEST')
+                    self.assertTrue(result['complete'])
+                    self.assertFalse(result['functionResult']['result'])
+                    self.assertEqual(result['functionResult']['failType'], 'DUPLICATECLIENTORDERID')
+                    self.assertIs(trackers(manager)[LOCAL, CLIENT], original)
+                    self.assertEqual(original, snapshot)
+                    self.assertEqual(client.calls, calls)
+                    self.assertEqual(client.parameters, parameters)
+                    self.assertEqual(budget.call_count, spent)
+                    if state == 'unconfirmed':
+                        self.assertTrue(original['unconfirmed'])
+
+    def test_unknown_account_result_does_not_query_or_finish_peer(self):
+        manager, first, second, other, other_symbol, _ = self.shared_manager()
+        peer = trackers(manager)[other, CLIENT]
+        peer_before = deepcopy(peer)
+        first.query = TimeoutError('synthetic query timeout')
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=LOCAL)
+        first.query = APIError(-2013)
+        threshold = getattr(manager, PREFIX+'__checkCreatedOrdersCompletion').__globals__[
+            '_BINANCE_CREATEDORDERCANCELLATIONTHRESHOLD']
+        for _ in range(threshold):
+            if (LOCAL, CLIENT) not in trackers(manager):
+                break
+            trackers(manager)[LOCAL, CLIENT]['lastCheckTime'] = 0
+            getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=LOCAL)
+        self.assertNotIn((LOCAL, CLIENT), trackers(manager))
+        self.assertIs(trackers(manager)[other, CLIENT], peer)
+        self.assertEqual(peer, peer_before)
+        self.assertEqual(second.calls, ['create'])
+        result = manager.ipcA.results[-1]
+        self.assertEqual(result['requestID'], 'CREATE_ID')
+        self.assertEqual(result['functionResult']['failType'], 'ORDERSTATEUNKNOWN')
+        second.query = dict(response(price='200'), symbol=other_symbol)
+        getattr(manager, PREFIX+'__checkCreatedOrdersCompletion')(localID=other)
+        self.assertFalse(trackers(manager))
+        self.assertEqual(manager.ipcA.results[-1]['requestID'], 'OTHER_CREATE')
+
     def test_baseline_reproduction(self):
-        baseline_source = subprocess.run(['git', 'show', BASELINE+':'+SOURCE], cwd=ROOT,
-                                         check=True, capture_output=True, text=True, encoding='utf-8').stdout
-        baseline = load_class(baseline_source)
-        for cls, pending in ((baseline, False), (self.current, True)):
-            manager, _, _ = fixture(cls, response('PENDING_CANCEL', 0))
-            cancel(manager)
-            self.assertEqual(CLIENT in trackers(manager), pending)
-            manager, _, _ = fixture(cls, response(price='0'))
-            cancel(manager)
-            self.assertEqual(CLIENT in trackers(manager), pending)
+        versions = [(self.current, True, False)]
+        for revision, pending in ((BASELINE, False), (PREVIOUS, True)):
+            source = subprocess.run(['git', 'show', revision+':'+SOURCE], cwd=ROOT,
+                                    check=True, capture_output=True, text=True, encoding='utf-8').stdout
+            versions.append((load_class(source), pending, True))
+        for cls, pending, legacy_keys in versions:
+            with self.subTest(pending=pending, legacy_keys=legacy_keys):
+                manager, _, _ = fixture(cls, response('PENDING_CANCEL', 0), legacy_keys=legacy_keys)
+                cancel(manager)
+                self.assertEqual(tracker_key(manager) in trackers(manager), pending)
+                manager, _, _ = fixture(cls, response(price='0'), legacy_keys=legacy_keys)
+                cancel(manager)
+                self.assertEqual(tracker_key(manager) in trackers(manager), pending)
 
     @unittest.skipUnless(os.environ.get('ATM_LIVE_ORDER_PERF') == '1', 'Opt-in original/current performance comparison')
     def test_cross_performance(self):
-        baseline_source = subprocess.run(['git', 'show', BASELINE+':'+SOURCE], cwd=ROOT,
+        revision = os.environ.get('ATM_LIVE_ORDER_PERF_BASELINE', BASELINE)
+        self.assertIn(revision, (BASELINE, PREVIOUS))
+        baseline_source = subprocess.run(['git', 'show', revision+':'+SOURCE], cwd=ROOT,
                                          check=True, capture_output=True, text=True, encoding='utf-8').stdout
         baseline = load_class(baseline_source)
         cases = ((create, response()), (create, response('NEW', 0)),
@@ -372,13 +527,14 @@ class LiveOrderReconciliation(unittest.TestCase):
                     elapsed = 0
                     for _ in range(250):
                         for action, result in selected:
-                            manager, _, _ = fixture(cls, result, tracked=action is not create)
+                            manager, _, _ = fixture(cls, result, tracked=action is not create,
+                                                    legacy_keys=label == 'baseline')
                             started = time.perf_counter_ns()
                             action(manager)
                             elapsed += time.perf_counter_ns()-started
                     samples[label].append(elapsed/(250*len(selected)))
             before, after = (statistics.median(samples[name]) for name in ('baseline', 'current'))
             before_mean, after_mean = (statistics.mean(samples[name]) for name in ('baseline', 'current'))
-            print(f'LIVE_ORDER_PERF {group}: baseline_median={before:.0f}ns current_median={after:.0f}ns '
+            print(f'LIVE_ORDER_PERF {group}: baseline_revision={revision} baseline_median={before:.0f}ns current_median={after:.0f}ns '
                   f'ratio={after/before:.3f} baseline_mean={before_mean:.0f}ns current_mean={after_mean:.0f}ns '
                   f'samples={len(samples["current"])} calls_per_sample={250*len(selected)}')
