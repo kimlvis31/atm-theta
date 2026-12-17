@@ -571,7 +571,7 @@ class MasterTradeAccountsFARTests(OfflineTests):
         server = Mock()
         server.getPositionControlRequestResponses.return_value = []
         for key, value in {'accounts': {LOCAL: account}, 'ipcA': account_ipc(account),
-                           'virtualServer': server, 'activating': {},
+                           'virtualServer': server, 'activating': {}, 'aafActivating': {}, 'descriptionsLoaded': True,
                            'accountControlRequests': {}, 'virtualAccounts_lastUpdated_ns': 0,
                            'tmConfig': {}}.items():
             setattr(accounts, '_Accounts__' + key, value)

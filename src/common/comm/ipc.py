@@ -38,11 +38,11 @@ def _secretParameter(name):
 
 
 def _sensitiveFAR(functionID, params):
-    return functionID == 'addVirtualAccount' or isinstance(params, dict) and any(_secretParameter(key) for key in params)
+    return functionID in ('addVirtualAccount', 'activateAccountAAF', 'generateAccountInstance') or isinstance(params, dict) and any(_secretParameter(key) for key in params)
 
 
 def _loggedFARParams(functionID, params):
-    if functionID == 'addVirtualAccount':
+    if functionID in ('addVirtualAccount', 'activateAccountAAF', 'generateAccountInstance'):
         return '[REDACTED]'
     if isinstance(params, dict):
         return {key: '[REDACTED]' if _secretParameter(key) else value for key, value in params.items()}
@@ -653,11 +653,15 @@ class IPCAssistant:
                 self.__sentMessages += 1
             return True
         except Exception as e: 
+            if msgType == _MESSAGETYPE_FAR and isinstance(msg, (tuple, list)) and len(msg) == 3:
+                detail, trace = _farError(e, msg[0], msg[1])
+            else:
+                detail, trace = str(e), traceback.format_exc()
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Send A Message\n"
                                      f" * Target Process: {targetProcess}\n"
                                      f" * Message Type:   {msgType}\n"
-                                     f" * Error:          {e}\n"
-                                     f" * Detailed Trace: {traceback.format_exc()}"),
+                                     f" * Error:          {detail}\n"
+                                     f" * Detailed Trace: {trace}"),
                           color   = 'light_red')
             return False
 

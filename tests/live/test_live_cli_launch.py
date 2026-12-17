@@ -233,6 +233,7 @@ class PaperAccountSafetyTests(unittest.TestCase):
 
     def account(self, virtual = True):
         return SimpleNamespace(isVirtual = lambda: virtual,
+                               getPaperStrategyEvaluation = mock.Mock(return_value = {}),
                                getAccountDescription = mock.Mock(return_value = {
                                    'accountType': 'VIRTUAL' if virtual else 'ACTUAL', 'buid': None,
                                    'hashedPassword': b'NEVER-RETURN-THIS', 'status': 'ACTIVE', 'tradeStatus': False,

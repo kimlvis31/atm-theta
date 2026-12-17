@@ -3,12 +3,14 @@ from common.comm import ipc
 import constants
 from live.core import paper_timing
 from live.core.trading.accounts.account import Account
+from live.core.cli.aaf import decryptAAF
 
 #Python Modules
 import time
 import termcolor
 import bcrypt
 import traceback
+import re
 from datetime import datetime
 
 #Constants
@@ -19,6 +21,10 @@ KLINTERVAL   = constants.KLINTERVAL
 KLINTERVAL_S = constants.KLINTERVAL_S
 
 _VIRTUALACCOUNTS_UPDATE_INTERVAL_NS = 200e6
+_AAF_ACTIVATION_TIMEOUT_S = 60.0
+_AAF_CLEANUP_TIMEOUT_S = 30.0
+_AAF_EXCHANGE_FAILURES = frozenset(('SERVERUNAVAILABLE', 'ORDERSTATUSPENDING', 'MAXACTIVATIONREACHED',
+                                    'UIDMISMATCH', 'FUTURESDISABLED', 'UNEXPECTEDERROR'))
 
 class Accounts:
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -36,6 +42,8 @@ class Accounts:
         #[2]: Accounts
         self.__accounts                       = dict()
         self.__activating                     = dict()
+        self.__aafActivating                  = dict()
+        self.__descriptionsLoaded             = False
         self.__accountControlRequests         = dict()
         self.__virtualAccounts_lastUpdated_ns = 0
         
@@ -44,6 +52,7 @@ class Accounts:
         ipcA.addFARHandler('addAccount',                            self.__far_addAccount,                            executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
         ipcA.addFARHandler('removeAccount',                         self.__far_removeAccount,                         executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
         ipcA.addFARHandler('activateAccount',                       self.__far_activateAccount,                       executionThread = _IPC_THREADTYPE_MT, immediateResponse = False) #GUI
+        ipcA.addFARHandler('activateAccountAAF',                    self.__far_activateAccountAAF,                    executionThread = _IPC_THREADTYPE_MT, immediateResponse = False) #MAIN
         ipcA.addFARHandler('deactivateAccount',                     self.__far_deactivateAccount,                     executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
         ipcA.addFARHandler('setAccountTradeStatus',                 self.__far_setAccountTradeStatus,                 executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
         ipcA.addFARHandler('transferBalance',                       self.__far_transferBalance,                       executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
@@ -74,17 +83,21 @@ class Accounts:
             return
 
         #[2]: Descriptions Read
-        ads     = functionResult
-        func_ac = self.__addAccount
+        ads       = functionResult
+        func_ac   = self.__addAccount
+        allLoaded = True
         for lID, ad in ads.items():
-            func_ac(localID            = lID, 
-                    buid               = ad['buid'],
-                    accountType        = ad['accountType'],
-                    password           = ad['hashedPassword'],
-                    assets             = ad['assets'],
-                    positions          = ad['positions'],
-                    lastPeriodicReport = ad['lastPeriodicReport'],
-                    isImport           = True)
+            result = func_ac(localID            = lID,
+                             buid               = ad['buid'],
+                             accountType        = ad['accountType'],
+                             password           = ad['hashedPassword'],
+                             assets             = ad['assets'],
+                             positions          = ad['positions'],
+                             lastPeriodicReport = ad['lastPeriodicReport'],
+                             isImport           = True)
+            if result['result'] is not True:
+                allLoaded = False
+        self.__descriptionsLoaded = allLoaded
             
     def __far_onAccountDataReceival(self, requester, localID, accountData):
         #[1]: Source Check
@@ -183,6 +196,13 @@ class Accounts:
                                  complete       = True)
             return
         
+        if localID in self.__aafActivating:
+            self.__ipcA.sendFARR(targetProcess = requester,
+                                 functionResult = {'localID': localID, 'responseOn': 'ACTIVATEACCOUNT',
+                                                   'result': False, 'message': 'Ongoing Request'},
+                                 requestID = requestID, complete = True)
+            return
+
         #[2]: Account Check
         account = self.__accounts.get(localID, None)
         if account is None:
@@ -212,6 +232,101 @@ class Accounts:
                                  complete       = True)
             return
         self.__activating[localID] = requestID
+
+    def __far_activateAccountAAF(self, requester, requestID, localID, password, encryption, apiKey, secretKey, uid = None):
+        if requester != 'MAIN':
+            return
+        try:
+            validPassword = isinstance(password, str) and 1 <= len(password.encode('utf-8')) <= 72
+        except UnicodeError:
+            validPassword = False
+        if (not isinstance(localID, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', localID) or
+                not validPassword or
+                (uid is not None and (type(uid) is not int or not 1 <= uid <= 2**63 - 1))):
+            self.__sendAAFResult(requestID, False, 'INVALIDPARAMETERS')
+            return
+        if (not self.__descriptionsLoaded or localID in self.__aafActivating or
+                localID in self.__activating or localID in self.__accountControlRequests):
+            self.__sendAAFResult(requestID, False, 'ONGOINGREQUEST')
+            return
+        account = self.__accounts.get(localID)
+        if account is None:
+            if uid is None:
+                self.__sendAAFResult(requestID, False, 'REGISTRATIONREQUIRED')
+                return
+            if self.__hasAAFUIDConflict(localID, uid):
+                self.__sendAAFResult(requestID, False, 'DUPLICATEUID')
+                return
+        else:
+            if uid is not None:
+                self.__sendAAFResult(requestID, False, 'UIDNOTALLOWED')
+                return
+            description = account.getAccountDescription()
+            if account.isVirtual() or description['accountType'] != 'ACTUAL':
+                self.__sendAAFResult(requestID, False, 'VIRTUALACCOUNT')
+                return
+            if description['status'] == 'ACTIVE':
+                self.__sendAAFResult(requestID, False, 'ALREADYACTIVE')
+                return
+            if description['status'] != 'INACTIVE' or description['tradeStatus'] is not False:
+                self.__sendAAFResult(requestID, False, 'INVALIDSTATE')
+                return
+            uid = description['buid']
+            if type(uid) is not int or not 1 <= uid <= 2**63 - 1:
+                self.__sendAAFResult(requestID, False, 'INVALIDSTATE')
+                return
+            if self.__hasAAFUIDConflict(localID, uid):
+                self.__sendAAFResult(requestID, False, 'DUPLICATEUID')
+                return
+        try:
+            plainAPIKey, plainSecretKey = decryptAAF({'encryption': encryption, 'apiKey': apiKey, 'secretKey': secretKey}, password)
+            if not plainAPIKey or not plainSecretKey:
+                raise ValueError()
+        except Exception:
+            self.__sendAAFResult(requestID, False, 'DECRYPTIONFAILED')
+            return
+        pending = {'requestID': requestID, 'account': account, 'uid': uid, 'dispatchID': None,
+                   'stage': 'ACTIVATING', 'deadline': time.monotonic() + _AAF_ACTIVATION_TIMEOUT_S}
+        self.__aafActivating[localID] = pending
+        try:
+            if account is None:
+                pending['hashedPassword'] = bcrypt.hashpw(password.encode('utf-8'), bcrypt.gensalt())
+                pending['dispatchID'] = self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI',
+                                                            functionID = 'generateAccountInstance',
+                                                            functionParams = {'localID': localID, 'uid': uid,
+                                                                              'apiKey': plainAPIKey, 'secretKey': plainSecretKey},
+                                                            farrHandler = self.__farr_onAAFGenerationResponse)
+            else:
+                result = account.activate(password = password, encryption = None, apiKey = plainAPIKey, secretKey = plainSecretKey)
+                if result['result'] is not True:
+                    failure = 'INVALIDPASSWORD' if result.get('message') == 'Invalid Password' else 'ONGOINGREQUEST'
+                    self.__finishAAF(localID, False, failure)
+                    return
+                pending['dispatchID'] = account.getActivationRequestID()
+            if pending['dispatchID'] is None:
+                self.__finishAAF(localID, False, 'REQUESTFAILED')
+        except Exception:
+            self.__finishAAF(localID, False, 'REQUESTFAILED')
+
+    def __farr_onAAFGenerationResponse(self, responder, requestID, functionResult):
+        if responder != 'BINANCEAPI':
+            return
+        for localID, pending in tuple(self.__aafActivating.items()):
+            if pending['stage'] == 'ACTIVATING' and pending['account'] is None and pending['dispatchID'] == requestID:
+                self.__handleAAFGenerationResult(localID, functionResult)
+                return
+
+    def __farr_onAAFCleanupResponse(self, responder, requestID, functionResult):
+        if responder != 'BINANCEAPI':
+            return
+        for localID, pending in tuple(self.__aafActivating.items()):
+            if pending['stage'] == 'CLEANING' and pending['dispatchID'] == requestID:
+                if isinstance(functionResult, dict) and functionResult.get('result') is True:
+                    self.__finishAAF(localID, False, pending['failure'])
+                else:
+                    pending['stage'] = 'BLOCKED'
+                    self.__sendAAFResult(pending['requestID'], False, 'CLEANUPFAILED')
+                return
     
     def __far_deactivateAccount(self, requester, requestID, localID, password):
         self.__requestAccountControl(requester, requestID, localID, password, 'DEACTIVATEACCOUNT')
@@ -557,10 +672,99 @@ class Accounts:
 
     
     #Internal Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __sendAAFResult(self, requestID, result, failType):
+        self.__ipcA.sendFARR(targetProcess = 'MAIN', functionResult = {'result': result, 'failType': failType},
+                             requestID = requestID, complete = True)
+
+    def __finishAAF(self, localID, result, failType):
+        pending = self.__aafActivating.pop(localID)
+        self.__sendAAFResult(pending['requestID'], result, failType)
+
+    def __hasAAFUIDConflict(self, localID, uid):
+        return (any(otherID != localID and not account.isVirtual() and account.getAccountDescription()['buid'] == uid
+                    for otherID, account in self.__accounts.items()) or
+                any(otherID != localID and pending['uid'] == uid for otherID, pending in self.__aafActivating.items()))
+
+    def __beginAAFCleanup(self, localID, failure):
+        pending = self.__aafActivating[localID]
+        pending.pop('hashedPassword', None)
+        pending['failure'] = failure
+        pending['stage'] = 'CLEANING'
+        pending['deadline'] = time.monotonic() + _AAF_CLEANUP_TIMEOUT_S
+        try:
+            pending['dispatchID'] = self.__ipcA.sendFAR(targetProcess = 'BINANCEAPI',
+                                                        functionID = 'removeAccountInstance',
+                                                        functionParams = {'localID': localID},
+                                                        farrHandler = self.__farr_onAAFCleanupResponse)
+        except Exception:
+            pending['dispatchID'] = None
+        if pending['dispatchID'] is None:
+            pending['stage'] = 'BLOCKED'
+            self.__sendAAFResult(pending['requestID'], False, 'CLEANUPFAILED')
+
+    def __handleAAFGenerationResult(self, localID, result):
+        pending = self.__aafActivating[localID]
+        if (not isinstance(result, dict) or type(result.get('result')) is not bool or
+                (result['result'] is True and result.get('failType') is not None)):
+            self.__beginAAFCleanup(localID, 'INVALIDRESPONSE')
+            return
+        if result['result'] is False:
+            failure = result.get('failType')
+            if failure == 'INVALIDRESPONSE':
+                self.__beginAAFCleanup(localID, 'INVALIDRESPONSE')
+                return
+            self.__finishAAF(localID, False, failure if isinstance(failure, str) and failure in _AAF_EXCHANGE_FAILURES else 'ACTIVATIONFAILED')
+            return
+        account = pending['account']
+        if account is None:
+            if localID in self.__accounts or self.__hasAAFUIDConflict(localID, pending['uid']):
+                self.__beginAAFCleanup(localID, 'REGISTRATIONFAILED')
+                return
+            try:
+                added = self.__addAccount(localID = localID, buid = pending['uid'], accountType = 'ACTUAL',
+                                          password = pending.pop('hashedPassword'), isImport = False, aafRegistration = True)
+                if added['result'] is not True:
+                    raise ValueError('Registration Failed')
+                account = self.__accounts[localID]
+                account.acceptVerifiedActivation()
+            except Exception:
+                self.__beginAAFCleanup(localID, 'REGISTRATIONFAILED')
+                return
+        self.__finishAAF(localID, True, None)
+
+    def __processAAFActivations(self):
+        if not self.__aafActivating:
+            return
+        now = time.monotonic()
+        for localID, pending in tuple(self.__aafActivating.items()):
+            if pending['stage'] == 'BLOCKED':
+                continue
+            if pending['stage'] == 'ACTIVATING' and pending['account'] is not None:
+                result = pending['account'].getActivationResult()
+                if result is not None:
+                    self.__handleAAFGenerationResult(localID, result)
+                    continue
+            if now < pending['deadline']:
+                continue
+            dispatchID = pending['dispatchID']
+            if dispatchID is not None:
+                self.__ipcA.cancelFAR(dispatchID)
+            if pending['stage'] == 'ACTIVATING':
+                if pending['account'] is not None:
+                    pending['account'].cancelActivationRequest()
+                self.__beginAAFCleanup(localID, 'TIMEOUT')
+            else:
+                pending['stage'] = 'BLOCKED'
+                self.__sendAAFResult(pending['requestID'], False, 'CLEANUPFAILED')
+
     def __requestAccountControl(self, requester, requestID, localID, password, operation, newStatus = None):
         if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
             self.__sendAccountControlResult(requester, requestID, localID, operation,
                                              {'result': False, 'message': 'INVALIDREQUESTER'})
+            return
+        if localID in self.__aafActivating:
+            self.__sendAccountControlResult(requester, requestID, localID, operation,
+                                             {'result': False, 'message': 'Ongoing Request'})
             return
         account = self.__accounts.get(localID)
         if account is None:
@@ -616,9 +820,15 @@ class Accounts:
                              requestID      = requestID,
                              complete       = True)
 
-    def __addAccount(self, localID, buid, accountType, password, assets = None, positions = None, lastPeriodicReport = None, isImport = True):
+    def __addAccount(self, localID, buid, accountType, password, assets = None, positions = None, lastPeriodicReport = None, isImport = True, aafRegistration = False):
         #[1]: ID Check
-        if localID is None or localID in self.__accounts:
+        try:
+            pendingUID = int(buid) if accountType == 'ACTUAL' else None
+        except (TypeError, ValueError, OverflowError):
+            pendingUID = None
+        if (localID is None or localID in self.__accounts or
+                (not aafRegistration and (localID in self.__aafActivating or
+                 (pendingUID is not None and any(pending['uid'] == pendingUID for pending in self.__aafActivating.values()))))):
             self.__logger(message = f"Account '{localID}' Add Failed. 'Check Account Name'",
                           logType = 'Warning', 
                           color   = 'light_red')
@@ -639,7 +849,7 @@ class Accounts:
                               localID              = localID,
                               accountType          = accountType,
                               buid                 = buid,
-                              hashedPassword       = password if isImport else bcrypt.hashpw(password=password.encode(encoding = "utf-8"), salt=bcrypt.gensalt()),
+                              hashedPassword       = password if isImport or aafRegistration else bcrypt.hashpw(password=password.encode(encoding = "utf-8"), salt=bcrypt.gensalt()),
                               assets               = assets,
                               positions            = positions,
                               lastPeriodicReport   = lastPeriodicReport)
@@ -758,6 +968,7 @@ class Accounts:
         return items
 
     def process(self):
+        self.__processAAFActivations()
         #[1]: Instances
         vs         = self.__virtualServer
         accounts   = self.__accounts

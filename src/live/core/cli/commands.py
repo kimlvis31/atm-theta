@@ -3,7 +3,16 @@ import queue
 import shlex
 import threading
 from common.cli.console import safeFields
+from live.core.cli.aaf import readAAF
 from live.core.cli.launch import identifier, readInput, validate
+
+
+_AAF_FAILURES = {'REGISTRATIONREQUIRED', 'INVALIDPARAMETERS', 'UIDNOTALLOWED', 'VIRTUALACCOUNT',
+                 'ALREADYACTIVE', 'ONGOINGREQUEST', 'INVALIDSTATE', 'INVALIDPASSWORD',
+                 'DECRYPTIONFAILED', 'DUPLICATEUID', 'REGISTRATIONFAILED', 'ACTIVATIONFAILED',
+                 'INVALIDRESPONSE', 'REQUESTFAILED', 'CLEANUPFAILED', 'TIMEOUT',
+                 'SERVERUNAVAILABLE', 'ORDERSTATUSPENDING', 'MAXACTIVATIONREACHED', 'UIDMISMATCH',
+                 'FUTURESDISABLED', 'UNEXPECTEDERROR'}
 
 
 class LiveCommands:
@@ -13,11 +22,12 @@ class LiveCommands:
             'config list analysis|trade | config detail analysis|trade CODE\n'
             'config add analysis CODE --file NAME.json\n'
             'market list|status | market info SYMBOL | market collection [SYMBOL]\n'
-            'account list | account status ID | account create-virtual ID')
+            'account list | account status ID | account create-virtual ID\n'
+            'account activate-aaf ID [--register] (UID and password are prompted privately)')
     completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {name: None for name in ('list', 'status', 'info', 'collection')},
-                   'account': {name: None for name in ('list', 'status', 'create-virtual')},
+                   'account': {name: None for name in ('list', 'status', 'create-virtual', 'activate-aaf')},
                    'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
     def __init__(self, console):
@@ -33,8 +43,12 @@ class LiveCommands:
         except ValueError:
             return False
         if len(words) < 2 or not ((words[0] == 'analysis' and words[1] in ('add', 'remove', 'start')) or
-                                   (words[0] == 'account' and words[1] == 'create-virtual') or words[:3] == ['config', 'add', 'analysis']):
+                                   (words[0] == 'account' and words[1] in ('create-virtual', 'activate-aaf')) or words[:3] == ['config', 'add', 'analysis']):
             return False
+        aafError = None
+        if words[:2] == ['account', 'activate-aaf']:
+            aafError = ('AAF input rejected. Use account activate-aaf ID [--register] with a valid account ID. '
+                        'Enter UID and password only at private prompts; no request was sent.')
         try:
             if words[:3] == ['config', 'add', 'analysis']:
                 if len(words) != 6 or words[4] != '--file':
@@ -48,6 +62,32 @@ class LiveCommands:
                 requests = [('addCurrencyAnalysisConfiguration', {
                     'currencyAnalysisConfigurationCode': code, 'currencyAnalysisConfiguration': configuration})]
                 label = 'Register analysis configuration ' + code
+            elif words[:2] == ['account', 'activate-aaf']:
+                if len(words) not in (3, 4) or (len(words) == 4 and words[3] != '--register'):
+                    raise ValueError('Use account activate-aaf ID [--register].')
+                localID = identifier(words[2])
+                aafError = ('AAF file rejected. Check that sys/data contains a readable, valid AAF for this exact account ID '
+                            'with one unambiguous latest generation; no request was sent.')
+                params = {'localID': localID, **readAAF(self.console.pathProject, localID)}
+                if len(words) == 4:
+                    aafError = ('AAF UID rejected. Enter decimal digits for a UID between 1 and 9223372036854775807 '
+                                'at the private prompt; no request was sent.')
+                    uid = await ask('Account UID (hidden): ', secret = True)
+                    if not isinstance(uid, str) or not 1 <= len(uid) <= 19 or not uid.isascii() or not uid.isdecimal():
+                        raise ValueError('Invalid account UID.')
+                    uid = int(uid)
+                    if not 1 <= uid <= 2**63 - 1:
+                        raise ValueError('Invalid account UID.')
+                    params['uid'] = uid
+                aafError = 'AAF password rejected. Enter 1..72 UTF-8 bytes at the private prompt; no request was sent.'
+                password = await ask('Activation password (hidden): ', secret = True)
+                if not isinstance(password, str) or not 1 <= len(password.encode('utf-8')) <= 72:
+                    raise ValueError('Password must contain 1..72 UTF-8 bytes.')
+                params['password'] = password
+                requests = [('activateAccountAAF', params)]
+                label = ('Register and activate account ' if len(words) == 4 else 'Activate account ') + localID + ' from AAF'
+                label += ' (Master Trade stays OFF; margin/leverage settings may be synchronized)'
+                aafError = 'AAF confirmation rejected; no request was sent.'
             elif words[:2] == ['account', 'create-virtual']:
                 if len(words) != 3:
                     raise ValueError('Use account create-virtual ID.')
@@ -95,7 +135,7 @@ class LiveCommands:
         except (KeyboardInterrupt, EOFError):
             self.console.notify('Canceled; no request was sent.')
         except (ValueError, TypeError, OSError, OverflowError, RecursionError):
-            self.console.notify('Live input rejected. Check command syntax, identifiers and allowed JSON fields; no request was sent.')
+            self.console.notify(aafError or 'Live input rejected. Check command syntax, identifiers and allowed JSON fields; no request was sent.')
         return True
 
     def dispatchLaunch(self, token):
@@ -109,6 +149,9 @@ class LiveCommands:
         if self.console._closed.is_set() or self.console._shutdownRequested.is_set() or index >= len(requests):
             return
         function, params = requests[index]
+        if function == 'activateAccountAAF':
+            self.console.request('AAF activation', function, params, self._aafCompleted, sensitive = True)
+            return
         code = params.get('currencyAnalysisCode', params.get('localID', params.get('currencyAnalysisConfigurationCode')))
         def completed(result):
             if not isinstance(result, dict) or type(result.get('result')) is not bool:
@@ -120,6 +163,20 @@ class LiveCommands:
                 self.console.notify(str(code) + (': manager confirmed success.' if result['result'] else ': manager rejected request. No retry was sent.'))
             self._sendNext(requests, index + 1)
         self.console.request('Live mutation', function, params, completed, sensitive = True)
+
+    def _aafCompleted(self, result):
+        valid = (type(result) is dict and set(result) == {'result', 'failType'} and
+                 type(result['result']) is bool and
+                 (result['failType'] is None if result['result'] else
+                  type(result['failType']) is str and result['failType'] in _AAF_FAILURES))
+        if not valid:
+            self.console.notify('AAF activation: outcome unknown. Inspect account status. No retry was sent.')
+        elif result['result']:
+            self.console.notify('AAF activation: manager confirmed success. Master Trade is OFF.')
+        elif result['failType'] == 'REGISTRATIONREQUIRED':
+            self.console.notify('AAF activation: account registration is required. Use account activate-aaf ID --register. No retry was sent.')
+        else:
+            self.console.notify('AAF activation: manager rejected request (' + result['failType'] + '). No retry was sent.')
 
     def execute(self, command, args):
         if command == 'config' and args[:1] in (['list'], ['detail']):
@@ -152,7 +209,7 @@ class LiveCommands:
             self.console.request('Collection status', 'getLiveStatus',
                                  {'section': 'collection', 'code': identifier(args[1]) if len(args) == 2 else None}, showCollection)
             return True
-        if (command == 'config' and args[:1] == ['add']) or (command == 'analysis' and args[:1] in (['add'], ['remove'], ['start'])) or (command == 'account' and args[:1] == ['create-virtual']):
+        if (command == 'config' and args[:1] == ['add']) or (command == 'analysis' and args[:1] in (['add'], ['remove'], ['start'])) or (command == 'account' and args[:1] in (['create-virtual'], ['activate-aaf'])):
             raise ValueError('Use the interactive live console to collect input and confirm this mutation.')
         if command in ('analysis', 'market', 'account'):
             return self._liveStatus(command, args)

@@ -217,6 +217,13 @@ class Account:
         if requestID != self.__binanceInstanceGeneration_rID:
             return
 
+        if (not isinstance(functionResult, dict) or type(functionResult.get('result')) is not bool or
+                (functionResult['result'] is True and functionResult.get('failType') is not None)):
+            self.__binanceInstanceGeneration_rID = None
+            self.__binanceInstanceGeneration_result = {'result': False, 'message': 'Invalid Activation Response',
+                                                       'failType': 'INVALIDRESPONSE'}
+            return
+
         #[3]: Result Handling
         fr_result   = functionResult['result']
         fr_failType = functionResult.get('failType',     None)
@@ -245,7 +252,8 @@ class Account:
             elif fr_failType == 'OPENORDERCLEARFAILED': rb_msg = f"ATM Open Orders Clearing Failed: {fr_eMsg}"
             else:                                       rb_msg = fr_failType
         self.__binanceInstanceGeneration_result = {'result':  fr_result,
-                                                   'message': rb_msg}
+                                                   'message': rb_msg,
+                                                   'failType': fr_failType}
     
     def __farr_onATMOpenOrdersCancellationResponse(self, responder, requestID, functionResult):
         control = self.__accountControlRequest
@@ -2904,6 +2912,25 @@ class Account:
 
         #[3]: Return Result
         return rb
+
+    def getActivationRequestID(self):
+        return self.__binanceInstanceGeneration_rID
+
+    def cancelActivationRequest(self):
+        self.__binanceInstanceGeneration_rID = None
+        self.__binanceInstanceGeneration_result = None
+
+    def acceptVerifiedActivation(self):
+        if (self.__accountType != ACCOUNT_TYPE_ACTUAL or self.__status != ACCOUNT_STATUS_INACTIVE or
+                self.__tradeStatus is not False or self.__binanceInstanceGeneration_rID is not None or
+                self.__accountControlRequest is not None):
+            raise ValueError('Invalid Verified Activation State')
+        self.__status = ACCOUNT_STATUS_ACTIVE
+        self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
+                                prdAddress = ('ACCOUNTS', self.__localID, 'status'), prdContent = ACCOUNT_STATUS_ACTIVE)
+        self.__ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onAccountUpdate',
+                            functionParams = {'updateType': 'UPDATED_STATUS', 'updatedContent': self.__localID},
+                            farrHandler = None)
 
 
 

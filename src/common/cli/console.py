@@ -21,16 +21,25 @@ _COMMANDS = {'TRADEMANAGER': {'getAnalyzerStatus', 'setAnalyzerCount', 'rebalanc
 _MUTATIONS = {'setAnalyzerCount', 'rebalanceAnalyzers', 'restartCurrencyAnalysis',
               'setSimulatorActivation', 'addSimulation', 'runTraining',
               'addCurrencyAnalysis', 'removeCurrencyAnalysis', 'addVirtualAccount',
-              'addCurrencyAnalysisConfiguration'}
+              'addCurrencyAnalysisConfiguration', 'activateAccountAAF'}
 _PROGRAM_COMMANDS = {('live-core', 'TRADEMANAGER'): {'getLiveConfigurations',
                                                       'addCurrencyAnalysis',
                                                       'removeCurrencyAnalysis',
                                                       'addVirtualAccount',
-                                                      'addCurrencyAnalysisConfiguration'},
+                                                      'addCurrencyAnalysisConfiguration',
+                                                      'activateAccountAAF'},
                      ('research-core', 'SIMULATIONMANAGER'): {'getSimulationResultPage'},
                      ('research-core', 'TRADEMANAGER'): {'getResearchTrainingResult'}}
 _LOCAL_IPC_FIELDS = ('processName', 'running', 'remoteReady', 'sentMessages', 'receivedMessages',
                      'pendingRequests', 'pendingMTRequests', 'estimatedQueueSize')
+
+
+def _privateCommand(line):
+    try:
+        words = shlex.split(line)
+    except ValueError:
+        words = [word.strip('\'"') for word in line.split(None, 2)]
+    return len(words) >= 2 and words[0].lower() == 'account' and words[1].lower() == 'activate-aaf'
 
 
 def safeFields(item, fields):
@@ -187,10 +196,11 @@ class CoreConsole:
                 return reversed(self.items)
 
             def store_string(self, value):
-                self.items.append(value)
+                if not _privateCommand(value):
+                    self.items.append(value)
 
             def append_string(self, value):
-                if limit:
+                if limit and not _privateCommand(value):
                     super().append_string(value)
                     del self._loaded_strings[limit:]
 
