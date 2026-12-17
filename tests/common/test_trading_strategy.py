@@ -1,8 +1,14 @@
 """Shared strategy safety, legacy TEF decisions and loader selection."""
 from copy import deepcopy
+from collections import deque
 from dataclasses import FrozenInstanceError, replace
 from importlib.machinery import ModuleSpec
 from pathlib import Path
+import json
+import math
+import os
+import statistics
+import time
 import unittest
 from unittest import mock
 
@@ -38,6 +44,107 @@ class ConstantStrategy(TradingStrategy):
 
 
 class TradingStrategyTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_CONTEXT_TIMING') == '1',
+                         'Opt-in offline context/decision timing diagnostic')
+    def testPaperContextTiming(self):
+        """Synthetic PAPER_T03 inputs; no Account, storage, IPC or order execution.
+
+        Context-only and complete decision timings overlap: do not add them.
+        Samples exclude fixture construction, validation and tracker copies.
+        This does not measure the live queue, persistence or handler execution.
+        """
+        config = {'isolated': False, 'direction': 'BOTH', 'orderOffset': .0002,
+                  'fullStopLossImmediate': .04, 'fullStopLossClose': .025,
+                  'postStopLossReentry': True, 'leverage': 2, 'orderType': 'MARKET',
+                  'strategyType': 'example_momentum',
+                  'strategyParams': {'threshold': .0005, 'quantity': 1000000.0}}
+        assets = {'USDT': {'walletBalance': 100000.0, 'crossWalletBalance': 100000.0,
+                           'allocationRatio': 1.0}}
+        symbols = ('ETCUSDT',) + tuple('SYNTH%02dUSDT' % i for i in range(1, 50))
+        analyses = tuple({'OPENTIME': 200 + 60 * i, 'KLINE_CLOSEPRICE': 101.0 + i,
+                          'KLINE_OPENPRICE': 100.0 + i} for i in range(33))
+        initialAnalysis = {'OPENTIME': 140, 'KLINE_CLOSEPRICE': 100.0,
+                           'KLINE_OPENPRICE': 99.0}
+        started = time.perf_counter()
+        # Single-symbol scaling; batches of distinct symbols within a 50-position account.
+        cases = [(n, 1, 0) for n in (1, 10, 50)]
+        cases += [(50, batch, history) for history in (0, 1440) for batch in (17, 25, 33)]
+        cases += [(50, 1, 1440)]
+        for positionCount, batchSize, historySize in cases:
+            selected = symbols[:batchSize]
+            positions = {symbol: {'quoteAsset': 'USDT', 'quantity': 0.0,
+                         'tradeStatus': True, 'tradable': True, 'currentPrice': 101.0,
+                         'leverage': 2, 'isolated': False,
+                         'currencyAnalysisCode': 'PAPER_' + symbol,
+                         'tradeConfigurationCode': 'PAPER_T03',
+                         'assumedRatio': 1.0 / positionCount, 'maxAllocatedBalance': 2000.0,
+                         'tradeControlTracker': getInitializedTradeControlTracker(),
+                         '_linearizedAnalyses': deque(initialAnalysis.copy() for _ in
+                                                     range(historySize if symbol != symbols[0] else 0))}
+                         for symbol in symbols[:positionCount]}
+            before = deepcopy((assets, positions, config, analyses))
+            baselines = {}
+            for symbol in selected:
+                tracker = getInitializedTradeControlTracker()
+                self.assertEqual(evaluateTradingDecision(symbol, 140, initialAnalysis, assets,
+                                 positions, config, tracker), ())
+                baselines[symbol] = tracker
+            expected = []
+            for symbol, analysis in zip(selected, analyses):
+                ctx = createTradingContext(symbol, analysis['OPENTIME'], analysis, assets, positions)
+                self.assertEqual(len(ctx.positions), positionCount)
+                self.assertNotIn('_linearizedAnalyses', ctx.positions[symbol])
+                with self.assertRaises(TypeError):
+                    ctx.position['quantity'] = 99
+                expected.append(evaluateStrategy(ctx, config, deepcopy(baselines[symbol])))
+            contextSamples, decisionSamples, elapsedSamples = [], [], []
+            # Fixed ceiling and shared soft budget keep opt-in diagnostics low load.
+            for repetition in range(12):
+                trackers = {symbol: deepcopy(baselines[symbol]) for symbol in selected}
+                outputs = {}
+                for path in (('context', 'decision') if repetition % 2 == 0 else ('decision', 'context')):
+                    # Release the preceding result outside the measured section.
+                    result = None
+                    tick = time.perf_counter_ns()
+                    if path == 'context':
+                        result = [createTradingContext(symbol, analysis['OPENTIME'], analysis,
+                                  assets, positions) for symbol, analysis in zip(selected, analyses)]
+                    else:
+                        result = [evaluateTradingDecision(symbol, analysis['OPENTIME'], analysis,
+                                  assets, positions, config, trackers[symbol])
+                                  for symbol, analysis in zip(selected, analyses)]
+                    milliseconds = (time.perf_counter_ns() - tick) / 1000000
+                    (contextSamples if path == 'context' else decisionSamples).append(milliseconds)
+                    outputs[path] = result
+                self.assertEqual(outputs['decision'], expected)
+                self.assertTrue(all(result[-1].action == 'ENTRY' and result[-1].side == 'BUY'
+                                    for result in outputs['decision']))
+                self.assertTrue(all(trackers[symbol]['strategyState']['example_momentum']
+                                    ['previousTimestamp'] == analysis['OPENTIME']
+                                    for symbol, analysis in zip(selected, analyses)))
+                elapsedSamples.append(time.perf_counter() - started)
+                if repetition >= 2 and elapsedSamples[-1] >= 9:
+                    break
+            self.assertEqual((assets, positions, config, analyses), before)
+            def summary(samples):
+                ordered = sorted(samples)
+                return {'repetitions': len(samples), 'mean_ms': statistics.mean(samples),
+                        'median_ms': statistics.median(samples),
+                        'p95_ms': ordered[math.ceil(.95 * len(samples)) - 1],
+                        'max_ms': max(samples), 'batch_ms_in_order': samples,
+                        'mean_per_decision_ms': statistics.mean(samples) / batchSize}
+            print(json.dumps({'event': 'paper_context_timing', 'strategy': 'example_momentum',
+                  'configuration': 'PAPER_T03', 'synthetic': True, 'positions': positionCount,
+                  'batch_size': batchSize, 'selected_symbols': selected,
+                  'other_symbol_history_rows': historySize,
+                  'createTradingContext': summary(contextSamples),
+                  'evaluateTradingDecision_including_context': summary(decisionSamples),
+                  'elapsed_seconds_in_order': elapsedSamples,
+                  'decision_matches_full_evaluation': True, 'inputs_unchanged': True,
+                  'context_immutable': True, 'p95_method': 'nearest_rank',
+                  'scope': 'common functions only; excludes queue, persistence and handler execution'},
+                  sort_keys = True), flush = True)
+
     def evaluateCustom(self, handlers, tracker = None, ctx = None, config = None, expired = False):
         tracker = getInitializedTradeControlTracker() if tracker is None else tracker
         ctx = context() if ctx is None else ctx
