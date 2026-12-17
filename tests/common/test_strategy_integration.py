@@ -97,6 +97,156 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_PAPER_BATCH_COMPARE') == '1',
+                         'opt-in offline paper batch diagnostic comparison')
+    def testOfflinePaperBatchDiagnosticComparison(self):
+        """Unchanged caf23bd/current Account methods, 40 paired AB/BA samples.
+
+        Only external outputs and wall-clock input are supplied in memory.
+        Measured methods, strategy and perf_counter_ns are never replaced.
+        This measures batch handling and 25 individual decisions, not update.
+        """
+        import json
+        import re
+        from test_trading_context import TradingContextTests
+        from common.trade_core.trade_control_tracker import getInitializedTradeControlTracker
+        from common.trade_strat import strategy_loader
+
+        revision, pairs, count, batch = 'caf23bd', 40, 963, 25
+        sources = ((revision, original(account, revision)), ('current', account))
+        strategy_loader.getStrategy('example_momentum')
+        assets, seed = TradingContextTests().liveAccount()
+        template = deepcopy(seed[SYMBOL])
+        template.update(quantity=0, entryPrice=None, currentPrice=100,
+                        tradeConfigurationCode='TEST', reduceOnly=False,
+                        _linearizedAnalyses=deque(),
+                        tradeControlTracker=getInitializedTradeControlTracker())
+        symbols = [SYMBOL] + ['SYNTH{}USDT'.format(index) for index in range(1, count)]
+        positions = {symbol: deepcopy(template) for symbol in symbols}
+        for symbol in symbols[50:]:
+            positions[symbol]['tradeStatus'] = False
+        currencies = {symbol: {'info_server': {'status': 'TRADING'}} for symbol in symbols}
+        wall_time = time.time()
+        timestamp = account.auxiliaries.getNextIntervalTickTimestamp(
+            intervalID=account.KLINTERVAL, timestamp=wall_time, nTicks=0)
+        analysis = {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 100}
+        configuration = {'orderType': 'MARKET', 'orderOffset': .01, 'leverage': 2,
+                         'direction': 'BOTH', 'postStopLossReentry': False,
+                         'strategyType': 'example_momentum',
+                         'strategyParams': {'threshold': .01, 'quantity': .125}}
+        inputs = deepcopy((assets, positions, analysis, configuration, currencies))
+        prefix = 'Paper Test Analysis Result Timing.'
+
+        class Sink:
+            def __init__(self):
+                self.events, self.logs = [], []
+
+            def log(self, **event):
+                self.logs.append(event)
+
+            def sendPRDEDIT(self, **event):
+                self.events.append(('sendPRDEDIT', event))
+
+            def sendFAR(self, **event):
+                if event.get('targetProcess') != 'GUI':
+                    raise AssertionError('Only in-memory GUI output is allowed')
+                self.events.append(('sendFAR', event))
+
+            def queueWrite(self, **event):
+                self.events.append(('queueWrite', event))
+
+        def fixture(module, mode, local_id='ATM_PAPER_03', account_type=account.ACCOUNT_TYPE_VIRTUAL,
+                    warning=True):
+            worker, output = module.Account.__new__(module.Account), Sink()
+            worker._Account__assets = deepcopy(assets)
+            worker._Account__positions = deepcopy(positions)
+            worker._Account__currencies = currencies
+            worker._Account__tradeConfigurations_loaded = {'TEST': deepcopy(configuration)}
+            worker._Account__tradeStatus = True
+            worker._Account__localID = local_id
+            worker._Account__accountType = account_type
+            worker._Account__tmConfig = {'print_Warning': warning, 'print_Update': True}
+            worker._Account__logger = output.log
+            worker._Account__ipcA = worker._Account__accountStorage = output
+            if mode == 'batch':
+                for symbol in symbols[:batch]:
+                    worker._Account__positions[symbol]['_linearizedAnalyses'].append(deepcopy(analysis))
+            return worker, output
+
+        def invoke(worker, mode):
+            if mode == 'batch':
+                worker._Account__handleAnalysisResults()
+            else:
+                for symbol in symbols[:batch]:
+                    worker._Account__handleAnalysisResult(symbol, analysis)
+
+        def outcome(worker, output):
+            self.assertFalse([event for event in output.logs if event['logType'] == 'Error'], output.logs)
+            self.assertEqual(len(output.events), batch * 3)
+            for index, symbol in enumerate(symbols):
+                position = worker._Account__positions[symbol]
+                self.assertFalse(position['_linearizedAnalyses'])
+                self.assertFalse(position['_tradeHandlers'])
+                self.assertIsNone(position['_orderCreationRequest'])
+                if index < batch:
+                    state = position['tradeControlTracker']['strategyState']['example_momentum']
+                    self.assertEqual(state['lastReason'], 'baseline')
+                    self.assertIsNone(state['lastSignal'])
+                else:
+                    self.assertEqual(position['tradeControlTracker'], positions[symbol]['tradeControlTracker'])
+            return (worker._Account__assets, worker._Account__positions, output.events,
+                    getattr(worker, '_Account__paperStrategyEvaluations', {}))
+
+        # A fixed wall clock makes expiry and evaluatedAt identical; the actual
+        # monotonic performance clock, GC and measured method bodies stay intact.
+        with mock.patch('socket.socket', side_effect=AssertionError('Network forbidden')), \
+             mock.patch.object(account.time, 'time', return_value=wall_time):
+            for mode in ('batch', 'individual'):
+                samples = {label: [] for label, _ in sources}
+                for pair in range(pairs):
+                    outcomes = {}
+                    for label, module in (sources if pair % 2 == 0 else tuple(reversed(sources))):
+                        worker, output = fixture(module, mode)
+                        started = time.perf_counter_ns()
+                        invoke(worker, mode)
+                        samples[label].append((time.perf_counter_ns() - started) / 1e6)
+                        outcomes[label] = outcome(worker, output)
+                        diagnostics = [event for event in output.logs if event['message'].startswith(prefix)]
+                        self.assertEqual(len(diagnostics), int(label == 'current' and mode == 'batch'))
+                        if diagnostics:
+                            event = diagnostics[0]
+                            self.assertEqual(event['logType'], 'Update')
+                            self.assertNotIn('\n', event['message'])
+                            self.assertRegex(event['message'], re.escape(prefix) +
+                                r' Local ID: ATM_PAPER_03 Results: 25 Queue Before: 25'
+                                r' Elapsed \[ms\]: \d+\.\d{3} Slowest Elapsed \[ms\]: \d+\.\d{3}$')
+                    self.assertEqual(outcomes[revision], outcomes['current'])
+                print(json.dumps({'event': 'offline_paper_batch_comparison', 'baseline': revision,
+                    'positions': count, 'active_positions': 50, 'batch_size': batch,
+                    'mode': mode, 'pairs': pairs, 'measurement_order': 'AB/BA',
+                    'warm_strategy': 'example_momentum', 'wall_clock': 'fixed external input',
+                    'performance_clock': 'unmodified perf_counter_ns',
+                    'gc_policy': 'unchanged; no samples excluded',
+                    'timings': {label: {'samples': len(values), 'mean_ms': mean(values),
+                                        'median_ms': median(values), 'samples_ms': values}
+                                for label, values in samples.items()},
+                    'outputs_trackers_and_positions_equal': True,
+                    'scope': 'analysis handling plus in-memory GUI/storage; excludes update and order execution'},
+                    sort_keys=True), flush=True)
+
+            for local_id, account_type, warning in (
+                    ('ATM_PAPER_01', account.ACCOUNT_TYPE_VIRTUAL, True),
+                    ('ATM_PAPER_02', account.ACCOUNT_TYPE_VIRTUAL, True),
+                    ('ATM_PAPER_04', account.ACCOUNT_TYPE_VIRTUAL, True),
+                    ('ATM_PAPER_03', account.ACCOUNT_TYPE_ACTUAL, True),
+                    ('ATM_PAPER_03', account.ACCOUNT_TYPE_VIRTUAL, False)):
+                with self.subTest(local_id=local_id, account_type=account_type, warning=warning):
+                    worker, output = fixture(account, 'batch', local_id, account_type, warning)
+                    invoke(worker, 'batch')
+                    outcome(worker, output)
+                    self.assertFalse([event for event in output.logs if event['message'].startswith(prefix)])
+            self.assertEqual((assets, positions, analysis, configuration, currencies), inputs)
+
     def testRealAccountRestoresSharedMissingConfigurationAndPendingCommandsOffline(self):
         """Real constructors and virtual snapshots; no database or transport."""
         from live.core.trading.paper.account_virtual_server import VirtualAccount

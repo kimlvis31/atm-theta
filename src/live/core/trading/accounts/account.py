@@ -1403,6 +1403,11 @@ class Account:
                                          f" * Slowest Results:      {slowestResults}\n"
                                          f" * Slowest Elapsed [ms]: {slowestElapsed_ns/1e6:.3f}"),
                               logType = 'Warning', color = 'light_yellow')
+            if self.__localID == 'ATM_PAPER_03' and 0 < resultsProcessed:
+                self.__logger(message = (f"Paper Test Analysis Result Timing. Local ID: {self.__localID} "
+                                         f"Results: {resultsProcessed} Queue Before: {queueBefore} "
+                                         f"Elapsed [ms]: {elapsed_ns/1e6:.3f} Slowest Elapsed [ms]: {slowestElapsed_ns/1e6:.3f}"),
+                              logType = 'Update', color = 'light_blue')
     
     def __handleAnalysisResult(self, symbol, linearizedAnalysis):
         #[1]: Instances
