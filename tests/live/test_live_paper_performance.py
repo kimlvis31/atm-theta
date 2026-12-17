@@ -57,12 +57,17 @@ class LivePaperPerformance(unittest.TestCase):
 
     def test_follow_launch(self):
         mode = os.environ.get('ATM_PAPER_PERF')
-        if mode not in ('follow', 'temperature'):
-            self.skipTest('Explicit ATM_PAPER_PERF=follow or temperature required')
+        if mode not in ('follow', 'temperature', 'tm_threads'):
+            self.skipTest('Explicit ATM_PAPER_PERF=follow, temperature or tm_threads required')
         import psutil
         number = int(os.environ['ATM_PAPER_LAUNCH'])
+        if mode == 'tm_threads':
+            self.assertGreater(number, 0)
         launch = json.loads((DIRECTORY / f'launch_{number:02d}.json').read_text(encoding = 'utf-8-sig'))
         process = psutil.Process(launch['main'])
+        if mode == 'tm_threads':
+            self.followTmThreads(process, launch, number)
+            return
         self.assertLess(abs(process.create_time() - launch['created']), 0.1)
         self.assertTrue(any((Path(process.cwd()) / arg).resolve() == ROOT / 'src/live/core/main.py'
                             for arg in process.cmdline()[1:] if arg.endswith('main.py')))
@@ -99,6 +104,126 @@ class LivePaperPerformance(unittest.TestCase):
                 due = time.monotonic() + INTERVAL
             time.sleep(max(0, due - time.monotonic()))
         emit('performance_end', epoch = time.time(), samples = count)
+
+    def followTmThreads(self, process, launch, number):
+        import psutil
+        seconds = float(os.environ['ATM_PAPER_TM_SECONDS'])
+        self.assertTrue(math.isfinite(seconds) and 1 <= seconds <= 3600)
+        tmPid = int(os.environ['ATM_PAPER_TM_PID'])
+        self.assertGreater(tmPid, 0)
+        tmCreated = float(os.environ['ATM_PAPER_TM_CREATED'])
+        self.assertTrue(math.isfinite(tmCreated))
+        tm = psutil.Process(tmPid)
+        interval = 0.05
+        outputLimit = 64 * 1024 * 1024
+        outputBytes = 0
+        count = 0
+        missedSlots = 0
+        previousEpoch = None
+        previousOrdinal = None
+        parentCheckedMinute = None
+        reason = 'duration'
+
+        def identityMatches(checkParent = False):
+            return (process.is_running() and tm.is_running()
+                    and abs(process.create_time() - launch['created']) < 0.001
+                    and abs(tm.create_time() - tmCreated) < 0.001
+                    and (not checkParent or tm.ppid() == process.pid))
+
+        def record(event, **fields):
+            nonlocal outputBytes
+            line = json.dumps(dict(event = event, **fields), allow_nan = False, separators = (',', ':'))
+            size = len(line.encode('utf-8')) + 1
+            if outputBytes + size > outputLimit - 4096:
+                return False
+            print(line, flush = True)
+            outputBytes += size
+            return True
+
+        def slotOrdinal(epoch):
+            minute = math.floor(epoch / 60)
+            slot = math.floor((epoch - minute * 60 - 1 + 0.000001) / interval) + 1
+            return minute * 160 + min(160, max(0, slot))
+
+        self.assertTrue(identityMatches(checkParent = True), 'MAIN/TM identity or direct parent mismatch')
+        initialLogBytes = logSize()
+        started = time.monotonic()
+        deadline = started + seconds
+        record('tm_threads_start', epoch = time.time(), launch = number,
+               main_pid = process.pid, main_created = launch['created'],
+               tm_pid = tm.pid, tm_created = tmCreated, duration_s = seconds,
+               interval_s = interval, window_seconds = [1, 9], window_end_exclusive = True,
+               first_sample_immediate = True, output_limit_bytes = outputLimit,
+               log_limit_bytes = LOG_LIMIT, log_bytes = initialLogBytes,
+               scope = 'external CPU counters; thread roles unknown')
+        due = time.time()
+        nextBudgetCheck = started + 60
+        try:
+            while time.monotonic() < deadline:
+                if initialLogBytes >= LOG_LIMIT * 0.975:
+                    reason = 'log_budget'
+                    break
+                now = time.monotonic()
+                if now >= nextBudgetCheck:
+                    size = logSize()
+                    nextBudgetCheck = time.monotonic() + 60
+                    if size >= LOG_LIMIT * 0.975:
+                        reason = 'log_budget'
+                        break
+                epoch = time.time()
+                if epoch < due:
+                    time.sleep(min(1, due - epoch, max(0, deadline - time.monotonic())))
+                    continue
+                minute = math.floor(epoch / 60) * 60
+                if count and not minute + 1 <= epoch < minute + 9:
+                    due = minute + (1 if epoch < minute + 1 else 61)
+                    continue
+                sampleStarted, epochStart = time.monotonic(), time.time()
+                if not identityMatches(checkParent = minute != parentCheckedMinute):
+                    reason = 'identity_changed'
+                    break
+                parentCheckedMinute = minute
+                threads = tm.threads()
+                cpu = tm.cpu_times()
+                if not identityMatches():
+                    reason = 'identity_changed_during_sample'
+                    break
+                epochEnd = time.time()
+                sampleMs = (time.monotonic() - sampleStarted) * 1000
+                ordinal = slotOrdinal(epochStart)
+                missed = max(0, ordinal - previousOrdinal - 1) if previousOrdinal is not None else None
+                missedSlots += missed or 0
+                windowSlot = (math.floor((epochStart - minute - 1 + 0.000001) / interval)
+                              if minute + 1 <= epochStart < minute + 9 else None)
+                if not record('tm_threads_sample', seq = count, epoch_start = epochStart,
+                              epoch_end = epochEnd, scheduled_epoch = due,
+                              previous_start_gap_s = None if previousEpoch is None else epochStart - previousEpoch,
+                              late_ms = (epochStart - due) * 1000, missed_slots_since_previous = missed,
+                              window_minute_epoch = minute, window_slot = windowSlot,
+                              sample_ms = sampleMs, process_user_s = cpu.user, process_system_s = cpu.system,
+                              threads = [dict(tid = thread.id, user_s = thread.user_time,
+                                              system_s = thread.system_time) for thread in threads]):
+                    reason = 'output_budget'
+                    break
+                count += 1
+                previousEpoch = epochStart
+                previousOrdinal = ordinal
+                # Advance on the wall-clock grid without replaying missed samples.
+                epoch = time.time()
+                minute = math.floor(epoch / 60) * 60
+                if epoch < minute + 1:
+                    due = minute + 1
+                elif epoch < minute + 9:
+                    due = minute + 1 + (math.floor((epoch - minute - 1) / interval) + 1) * interval
+                else:
+                    due = minute + 61
+        except (psutil.NoSuchProcess, psutil.AccessDenied) as error:
+            reason = type(error).__name__
+        finally:
+            emit('tm_threads_end', epoch = time.time(), samples = count,
+                 missed_slots_between_samples = missedSlots,
+                 elapsed_s = time.monotonic() - started, reason = reason,
+                 sample_output_bytes = outputBytes, output_limit_bytes = outputLimit)
 
     def followTemperatures(self, process, launch, number):
         # The ACPI thermal zone is not identified as a CPU or DIMM sensor.
