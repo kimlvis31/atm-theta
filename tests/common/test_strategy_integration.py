@@ -687,6 +687,8 @@ class StrategyIntegrationTests(unittest.TestCase):
                     '_tradeHandlers': deque([handler]), '_orderCreationRequest': pending}
         worker._Account__localID = 'offline-actual'
         worker._Account__accountType = account.ACCOUNT_TYPE_ACTUAL
+        worker._Account__tradeStatus = True
+        worker._Account__accountControlRequest = None
         worker._Account__assets = {'USDT': {}}
         worker._Account__positions = {SYMBOL: position}
         worker._Account__tradeConfigurations_loaded = {}
