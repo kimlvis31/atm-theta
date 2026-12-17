@@ -8,6 +8,7 @@ YYYY-MM-DD.N.log with a positive integer rotation number N), explicit
 ATM_MULTI_SYMBOLS (1-4), ATM_MULTI_START/UNTIL (past five-minute aligned epochs,
 exclusive upper bound, <=7 days). Only matching dm warnings are compared; no
 fallback to a broader window. Log reads are capped at 128 MiB/8 MiB per line.
+Optional ATM_MULTI_NEXT_CORELOG names the adjacent current log for a split warning.
 boundaries uses the same inputs as confirm and emits every comparable mismatch.
 metric_ranges uses those inputs for one bounded descriptors-only range read.
 metric_latency requires 50 ATM_MULTI_SYMBOLS, minute-aligned ATM_MULTI_START
@@ -461,10 +462,11 @@ def descriptor_ranges(rows, symbols, fields, lower, upper, prefix):
                     'Absent, null, malformed and skipped fields are unknown, not zero.')
 
 
-def warnings(path, recent=False):
+def warnings(path, recent=False, next_path=None):
     if not recent and path.name != '2026-12-13.log':
         raise ValueError('expected existing 2026-12-13.log')
     pending = {}
+    boundary = {}
     with path.open(encoding='utf-8', errors='replace') as stream:
         consumed = 0
         lines = iter(lambda: stream.readline(8*1024*1024+1), '') if recent else stream
@@ -497,6 +499,45 @@ def warnings(path, recent=False):
                         yield current
                         pending.pop(pid, None)
                         current = None
+            if next_path is not None:
+                boundary[pid] = record
+    if next_path is not None:
+        if not recent or len(pending) != 1:
+            raise ValueError('one pending boundary warning required')
+        pid, current = next(iter(pending.items()))
+        if not isinstance(pid, int) or list(current) != ['Symbol'] or pid not in boundary:
+            raise ValueError('invalid boundary warning')
+        previous = boundary[pid]
+        if not all(previous.get(key) for key in ('timestamp', 'process', 'module')):
+            raise ValueError('boundary metadata missing')
+        if not re.fullmatch(r'\s*\*\s*Symbol:\s*' + re.escape(current['Symbol']) + r'\s*',
+                            previous.get('message', '')):
+            raise ValueError('boundary symbol is not the final record')
+        last_time = datetime.fromisoformat(previous['timestamp'])
+        if last_time.date().isoformat() != path.name.split('.', 1)[0]:
+            raise ValueError('boundary file date mismatch')
+        with next_path.open(encoding='utf-8', errors='strict') as stream:
+            remaining = 65536
+            for field in ('Cause', 'Timestamp', 'Metric'):
+                line = stream.readline(remaining+1)
+                remaining -= len(line.encode('utf-8'))
+                if not line or remaining < 0:
+                    raise ValueError('boundary prefix limit exceeded')
+                record = json.loads(line)
+                if any(record.get(key) != previous.get(key) for key in ('pid', 'process', 'module')):
+                    raise ValueError('boundary identity mismatch')
+                stamp = datetime.fromisoformat(record['timestamp'])
+                if not 0 <= (stamp-last_time).total_seconds() <= 5:
+                    raise ValueError('boundary time mismatch')
+                last_time = stamp
+                match = re.fullmatch(r'\s*\*\s*'+field+r':\s*(.*?)\s*', record['message'])
+                if not match:
+                    raise ValueError('boundary field mismatch')
+                current[field] = match.group(1)
+        if current['Cause'] != 'dm' or not current['Timestamp'].isdigit() or int(current['Timestamp']) % 300:
+            raise ValueError('invalid boundary metric key')
+        current['_boundary'] = True
+        yield current
 
 
 def warning_bench(path):
@@ -581,13 +622,14 @@ def warning_bench(path):
              order='alternating HEAD/current pairs; parser uses preloaded StringIO; full includes file read')
 
 
-def archived(conn, path, symbols=None, lower=None, upper=None, recent=False):
+def archived(conn, path, symbols=None, lower=None, upper=None, recent=False, next_path=None):
     if not recent:
         symbols = ('KSMUSDT', 'EGLDUSDT', 'BNBUSDT', 'NEARUSDT')
         lower = int(datetime(2021, 12, 4, tzinfo=timezone.utc).timestamp())
         upper = int(datetime(2022, 1, 7, tzinfo=timezone.utc).timestamp())
     selected, skipped, malformed = [], 0, 0
-    for item in warnings(path, recent=recent):
+    boundary_key = None
+    for item in warnings(path, recent=recent, next_path=next_path):
         if item.get('Symbol') not in symbols or item.get('Cause') != 'dm':
             skipped += 1
             continue
@@ -599,14 +641,23 @@ def archived(conn, path, symbols=None, lower=None, upper=None, recent=False):
             if any(value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not finite(value)) for value in values):
                 raise ValueError()
         except (ValueError, SyntaxError, KeyError):
+            if item.get('_boundary'):
+                raise ValueError('invalid boundary metric')
             malformed += 1
             continue
+        if item.get('_boundary'):
+            if not lower <= ts < upper or ts % 300:
+                raise ValueError('boundary key outside requested window')
+            boundary_key = item['Symbol'], ts
         if lower <= ts < upper and ts % 300 == 0:
             selected.append((item['Symbol'], ts, values))
             if recent and len(selected) > 20000:
                 raise ValueError('warning limit exceeded; no DB query executed')
         else:
             skipped += 1
+    if next_path is not None and (boundary_key is None or
+            sum((symbol, ts) == boundary_key for symbol, ts, _ in selected) != 1):
+        raise ValueError('boundary key missing or duplicated')
     if len(selected) > 20000:
         raise ValueError('warning limit exceeded; no DB query executed')
     if not selected:
@@ -1044,6 +1095,7 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     raise ValueError('existing expected core log required')
             elif mode == 'archived_recent':
                 from test_live_multisymbol import valid_symbol
+                next_path = None
                 symbols = os.environ.get('ATM_MULTI_SYMBOLS', '').split(',')
                 if not 1 <= len(symbols) <= 4 or len(set(symbols)) != len(symbols) or not all(map(valid_symbol, symbols)):
                     raise ValueError('1-4 unique explicit symbols required')
@@ -1056,8 +1108,19 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                         not re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:\.[1-9]\d*)?\.log', path.name)):
                     raise ValueError('existing core YYYY-MM-DD.log or YYYY-MM-DD.N.log (positive integer N) required')
                 datetime.strptime(path.name.split('.', 1)[0], '%Y-%m-%d')
+                if 'ATM_MULTI_NEXT_CORELOG' in os.environ:
+                    next_path = Path(os.environ['ATM_MULTI_NEXT_CORELOG']).resolve()
+                    rotation = re.fullmatch(r'(\d{4}-\d{2}-\d{2})\.([1-9]\d*)\.log', path.name)
+                    if (not rotation or next_path.parent != path.parent or not next_path.is_file() or
+                            next_path.name != rotation[1]+'.log'):
+                        raise ValueError('adjacent same-date rotated/current core logs required')
+                    newer = re.compile(re.escape(rotation[1])+r'\.([1-9]\d*)\.log')
+                    if any((match := newer.fullmatch(p.name)) and int(match[1]) > int(rotation[2])
+                           for p in path.parent.glob(rotation[1]+'.*.log')):
+                        raise ValueError('rotated log is not adjacent to current log')
                 emit('recheck_start', mode=mode, lower=lower, upper_exclusive=upper, symbols=symbols,
-                     core_log=path.name, warning_limit=20000, log_byte_limit=128*1024*1024,
+                     core_log=path.name, next_core_log=next_path.name if next_path else None,
+                     warning_limit=20000, log_byte_limit=128*1024*1024,
                      limitation='Original warning order retained; only matching dm five-minute keys. '
                                 'No match fails closed without widening the requested window.')
             conn = connect()
@@ -1117,7 +1180,7 @@ class LiveMultisymbolRecheck(unittest.TestCase):
                     else:
                         confirm(conn, symbols, lower, upper, boundaries=mode == 'boundaries')
                 elif mode == 'archived_recent':
-                    archived(conn, path, symbols, lower, upper, recent=True)
+                    archived(conn, path, symbols, lower, upper, recent=True, next_path=next_path)
                 else:
                     archived(conn, path)
             finally:
