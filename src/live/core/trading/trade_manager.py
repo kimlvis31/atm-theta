@@ -239,9 +239,34 @@ class TradeManager:
         self.ipcA.addFARHandler('getLiveStatus', self.__far_getLiveStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveConfigurations', self.__far_getLiveConfigurations, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getPaperTestStatus', self.__far_getPaperTestStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getMeasurementPaperStatus', self.__far_getMeasurementPaperStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
     def __analyzerRequesterAllowed(self, requester):
         return requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',))
+
+    def __far_getMeasurementPaperStatus(self, requester, requestID = None):
+        if requester != 'live-gui/GUI' or not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+            return {'result': False, 'message': 'MEASUREMENT_PAPER_GUARD_REJECTED'}
+        result = self.__accounts.getMeasurementPaperStatus()
+        if result.get('result') is not True:
+            return result
+        analyses = self.__currencyAnalyses.getPaperTestStatus(symbols = ['XRPUSDT', 'RKLBUSDT'], measurement = True)
+        result['analysis'] = [{key: row.get(key) for key in (
+            'code', 'symbol', 'configurationCode', 'status', 'chronologicalStatus',
+            'lastReceived', 'generalIndicatorCount', 'generalIndicatorsReady')}
+            for row in analyses if row.get('code') in ('PAPER_XRPUSDT', 'MEASUREMENT_RKLB_ANALYSIS')]
+        result['tradeConfigurations'] = {code: self.__tradeConfigurations.getConfiguration(code)
+            for code in ('PAPER04_MEASUREMENT_XRP', 'PAPER04_MEASUREMENT_RKLB')}
+        row = next((row for row in analyses if row.get('code') == 'MEASUREMENT_RKLB_ANALYSIS'), None)
+        collecting = self.__currencies.get('RKLBUSDT', {}).get('collecting')
+        known = isinstance(collecting, (list, tuple)) and len(collecting) == 2 and all(type(v) is bool for v in collecting)
+        result['marketPreparation'] = {
+            'configuration': self.__currencyAnalysisConfigurations.getConfiguration('SMA20'),
+            'analysis': None if row is None else {key: row.get(key) for key in ('code', 'symbol', 'configurationCode', 'status')} | {
+                'ready': row.get('chronologicalStatus') == 'current' and row.get('generalIndicatorCount', 0) > 0 and
+                    row.get('generalIndicatorsReady') == row.get('generalIndicatorCount')},
+            'collecting': list(collecting) if known else None}
+        return result
 
     def __far_setAnalyzerCount(self, requester, requestID = None, nAnalyzers = None):
         if not self.__analyzerRequesterAllowed(requester):

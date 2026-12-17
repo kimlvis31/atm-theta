@@ -306,6 +306,32 @@ class SubscriptionCleanupTests(unittest.TestCase):
         self.assertEqual(symbolData['fetchPriority'], 0)
         assistant.sendFAR.assert_not_called()
 
+    def testBinanceCleanupAcceptsActualIPCRequestIDAndKeywordParameters(self):
+        from live.core.exchange import binance_api
+        for request_id in (77, None):
+            with self.subTest(request_id=request_id):
+                manager = object.__new__(binance_api.BinanceAPIManager)
+                manager.ipcA = mock.Mock()
+                symbol_data = {'subscriptions': [], 'fetchPriority': 2}
+                for meta in binance_api._BINANCE_TWM_ANNOUNCE_META.values():
+                    symbol_data[meta['container']] = {'lastInterval': None}
+                manager._BinanceAPIManager__binance_TWM_StreamingData = {'BTCUSDT': symbol_data}
+                manager._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {0: set(), 1: set(), 2: set()}
+                manager._BinanceAPIManager__binance_fetchRequests = {}
+                register = manager._BinanceAPIManager__far_registerStreamSubscription
+                register('ANALYZER1', 'CA1', 'BTCUSDT')
+                register('ANALYZER0', 'CA0', 'BTCUSDT')
+                # Match IPC's args/kwargs assembly, with and without a response ID.
+                args = ['TRADEMANAGER']
+                if request_id is not None:
+                    args.append(request_id)
+                params = {'analyzerProcess': 'ANALYZER1'}
+                result = manager._BinanceAPIManager__far_cleanupAnalyzerSubscriptions(*args, **params)
+                self.assertTrue(result['result'])
+                self.assertEqual([entry['subscriber'] for entry in symbol_data['subscriptions']], ['ANALYZER0'])
+                self.assertEqual(symbol_data['fetchPriority'], 0)
+                manager.ipcA.sendFAR.assert_not_called()
+
     def testDataManagerCleanupAcknowledgesAfterQueuedRegistration(self):
         from live.core.market_data import market
         worker = object.__new__(market.Worker)

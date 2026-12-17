@@ -545,6 +545,8 @@ class VirtualAccount:
                             'orderResult':    None, 
                             'failType':       'APIERROR',
                             'errorMessage':   ('[Mimic] APIError(code=-5022): Due to the order could not be executed as maker, the Post Only order will be rejected. The order will not be recorded in the order history')}
+                    if lID == 'ATM_PAPER_04':
+                        resp['errorCode'] = -5022
                     responses.append((resp, requestID))
                     continue
 

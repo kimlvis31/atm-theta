@@ -4491,12 +4491,16 @@ class BinanceAPIManager:
         except Exception:
             return {'status': 'observer_failed'}
 
-    def __far_getAccountStreamDiagnostics(self, requester, requestID=None, localID=None):
+    def __far_getAccountStreamDiagnostics(self, requester, requestID=None, localID=None, measurementOnly=False):
         if requester != 'MAIN':
             return {'result': False}
         if not isinstance(localID, str) or not localID:
             return {'result': False}
         try:
+            if measurementOnly is True:
+                stream = self.__accountShadowStreams.get(localID)
+                return {'result': True, 'measurement': (stream.measurementCheckpoint()
+                    if stream is not None else {'status': 'unavailable'})}
             return {'result': True, 'diagnostics': self.getAccountShadowDiagnostics(localID)}
         except Exception:
             return {'result': False}
@@ -4548,6 +4552,7 @@ class BinanceAPIManager:
             shadow = shadowStreams and shadowStreams.get(localID)
             if shadow:
                 requestStart_ms = int(time.time() * 1000)
+            measurementStartedAt = time.time()
             try:                   
                 accountData = account['accountInstance'].futures_account()
                 if shadow:
@@ -4568,6 +4573,8 @@ class BinanceAPIManager:
                     self.__logger(message = f"Account Data Read Failed More Than {_BINANCE_ACCOUNTDATAREADTOLERATEDCONSECUTIVEFAILS} Times Consecutively.\n * {errorMsg}", logType = 'Warning', color = 'light_red')
             else:
                 account['nConsecutiveDataReadFails'] = 0
+                accountData['_measurementCompletedAt'] = time.time()
+                accountData['_measurementStartedAt'] = measurementStartedAt
                 self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAccountDataReceival', functionParams = {'localID': localID, 'accountData': accountData}, farrHandler = None)
                 if shadow:
                     try:
@@ -6742,7 +6749,7 @@ class BinanceAPIManager:
         #[6]: Result Return
         return {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'LEVERAGEUPDATE', 'result': True,  'apiResult': apiResult}
     
-    def __far_createOrder(self, requester, requestID, localID, positionSymbol, orderParams):
+    def __far_createOrder(self, requester, requestID, localID, positionSymbol, orderParams, measurementStrategyID=None):
         #[1]: Source Check
         if requester != 'TRADEMANAGER':
             self.ipcA.sendFARR(targetProcess  = requester, 
@@ -6801,14 +6808,44 @@ class BinanceAPIManager:
         response_createOrder = None
         errorMsg             = None
         isAmbiguous          = False
+        measurementPostOnlyRejected = False
+        # Optional observer metadata is never forwarded to the exchange. A
+        # failed observer cannot alter order dispatch, response or timeouts.
+        measurementObserver = None
+        if measurementStrategyID == 'two_symbol_measurement':
+            try:
+                measurementObserver = getattr(self, '_BinanceAPIManager__accountShadowStreams', {}).get(localID)
+                if measurementObserver is not None:
+                    measurementObserver.registerMeasurementOrder(coID,
+                        strategyID=measurementStrategyID, symbol=positionSymbol,
+                        sent_ms=time.time()*1000,
+                        action='CLEAR' if orderParams.get('reduceOnly') is True else 'ENTRY')
+            except Exception:
+                measurementObserver = None
         try:                   
             response_createOrder = client.futures_create_order(**orderParams)
         except binance.exceptions.BinanceAPIException as e:
             errorMsg    = str(e)
             isAmbiguous = (e.code in (-1000, -1001, -1006, -1007, -1008))
+            # Only the typed Binance API exception's numeric code is evidence.
+            # Error strings and every unrelated account/strategy retain APIERROR.
+            measurementPostOnlyRejected = (
+                measurementStrategyID == 'two_symbol_measurement' and
+                positionSymbol in ('XRPUSDT', 'RKLBUSDT') and
+                type(e.code) is int and e.code == -5022 and
+                orderParams.get('type') == 'LIMIT' and orderParams.get('timeInForce') == 'GTX' and
+                orderParams.get('reduceOnly') is False)
         except Exception as e: #Network-Level Failure (Timeout, Connection Error, etc.) - The Request May Have Reached The Server
             errorMsg    = str(e)
             isAmbiguous = True
+        if measurementObserver is not None:
+            try:
+                measurementObserver.recordMeasurementResponse(coID, time.time()*1000,
+                    observed=response_createOrder is not None,
+                    outcome=('acknowledged' if response_createOrder is not None else
+                             'unknown' if isAmbiguous else 'rejected'))
+            except Exception:
+                pass
 
         #[7]: Response Parsing (The Order Is Already On The Server Here - A Parsing Failure Must Not Orphan It)
         orderResult = None
@@ -6916,7 +6953,7 @@ class BinanceAPIManager:
         #---[9-4]: Certain API Error
         else: 
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
-                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': 'APIERROR', 'errorMessage': errorMsg}, 
+                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': ('ORDERREJECTED' if measurementPostOnlyRejected else 'APIERROR'), 'errorMessage': errorMsg},
                                requestID      = requestID, 
                                complete       = True)
 
@@ -7194,7 +7231,11 @@ class BinanceAPIManager:
         #[5]: Finally
         sd['fetchPriority'] = newFetchPriority
 
-    def __far_cleanupAnalyzerSubscriptions(self, requester, analyzerProcess):
+    def __far_cleanupAnalyzerSubscriptions(self, requester, requestID = None, analyzerProcess = None):
+        # IPC supplies a positional request ID only for calls expecting a response.
+        # Preserve the existing direct (requester, analyzerProcess) call form.
+        if analyzerProcess is None and isinstance(requestID, str):
+            analyzerProcess, requestID = requestID, None
         if requester != 'TRADEMANAGER' or not isinstance(analyzerProcess, str) or not analyzerProcess.startswith('ANALYZER') or not analyzerProcess[8:].isdigit():
             return {'result': False, 'message': 'Invalid Analyzer cleanup request'}
         for symbol, sd in self.__binance_TWM_StreamingData.items():

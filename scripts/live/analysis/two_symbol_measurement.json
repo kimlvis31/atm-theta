@@ -1,0 +1,14 @@
+{
+  "analyses": [
+    {
+      "currencySymbol": "XRPUSDT",
+      "currencyAnalysisCode": "MEASUREMENT_XRP_ANALYSIS",
+      "currencyAnalysisConfigurationCode": "SMA20"
+    },
+    {
+      "currencySymbol": "RKLBUSDT",
+      "currencyAnalysisCode": "MEASUREMENT_RKLB_ANALYSIS",
+      "currencyAnalysisConfigurationCode": "SMA20"
+    }
+  ]
+}

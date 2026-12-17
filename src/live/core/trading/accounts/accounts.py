@@ -111,7 +111,9 @@ class Accounts:
         
         #[3]: Account Update
         account.update(assets    = accountData['assets'], 
-                       positions = accountData['positions'])
+                       positions = accountData['positions'],
+                       measurementCompletedAt = accountData.get('_measurementCompletedAt'),
+                       measurementStartedAt = accountData.get('_measurementStartedAt'))
 
     def __far_addVirtualAccount(self, requester, requestID, localID, password):
         import re
@@ -922,7 +924,13 @@ class Accounts:
         if allowMixedReadOnly:
             # Classify unrelated accounts without reading real descriptions/UIDs.
             for localID, account in self.__accounts.items():
-                if localID in allowed:
+                if localID == 'ATM_PAPER_04':
+                    if not account.isVirtual() or self.__virtualServer.getAccount(localID) is None:
+                        return rejected
+                    fourth = account.getAccountDescription()
+                    if fourth.get('accountType') != 'VIRTUAL' or fourth.get('buid') is not None:
+                        return rejected
+                elif localID in allowed:
                     if not account.isVirtual() or self.__virtualServer.getAccount(localID) is None:
                         return rejected
                 elif (not isinstance(localID, str) or localID.casefold() in {name.casefold() for name in allowed}
@@ -971,6 +979,57 @@ class Accounts:
         configurations = {name: self.__tradeConfigurations.getConfiguration(name)
                           for name in ('PAPER_T01', 'PAPER_T02', 'PAPER_T03')}
         return {'result': True, 'items': items, 'tradeConfigurations': configurations}
+
+    def getMeasurementPaperStatus(self):
+        """Only the fixed fourth virtual account; never inspect real accounts."""
+        import secrets
+        from copy import deepcopy
+        rejected = {'result': False, 'message': 'MEASUREMENT_PAPER_GUARD_REJECTED'}
+        if any(type(name) is not str or (name != 'ATM_PAPER_04' and name.casefold() == 'atm_paper_04')
+               for name in self.__accounts):
+            return rejected
+        account = self.__accounts.get('ATM_PAPER_04')
+        if account is None:
+            return {'result': True, 'exists': False, 'id': 'ATM_PAPER_04'}
+        if not account.isVirtual() or self.__virtualServer.getAccount('ATM_PAPER_04') is None:
+            return rejected
+        description = account.getAccountDescription()
+        if description.get('accountType') != 'VIRTUAL' or description.get('buid') is not None:
+            return rejected
+        # A runtime observation epoch proves object equality, not historical
+        # account creation. The runner separately records acknowledged creation.
+        identity = getattr(self, '_Accounts__measurementPaperIdentity', None)
+        if identity is None or identity[0] is not account:
+            identity = (account, secrets.token_hex(16), time.time())
+            self.__measurementPaperIdentity = identity
+        selected = ('XRPUSDT', 'RKLBUSDT')
+        rows = {}
+        for symbol in selected:
+            position = description['positions'].get(symbol)
+            if position is None:
+                continue
+            rows[symbol] = {key: deepcopy(position.get(key)) for key in (
+                'tradeStatus', 'tradable', 'currencyAnalysisCode', 'tradeConfigurationCode',
+                'quantity', 'entryPrice', 'currentPrice', 'leverage', 'isolated',
+                'assumedRatio', 'maxAllocatedBalance', 'allocatedBalance', 'unrealizedPNL')}
+            rows[symbol]['orderRequestPending'] = position.get('_orderCreationRequest') is not None
+            rows[symbol]['pendingHandlers'] = len(position.get('_tradeHandlers', ()))
+        asset = description['assets'].get('USDT', {})
+        return {'result': True, 'exists': True, 'id': 'ATM_PAPER_04',
+                'virtual': True, 'uidAbsent': True, 'virtualServerConfirmed': True,
+                'runtimeToken': identity[1], 'runtimeObservedAt': identity[2],
+                'status': description['status'], 'tradeStatus': description['tradeStatus'],
+                'enabledOutsideSelection': sum(p.get('tradeStatus') is True
+                    for symbol, p in description['positions'].items() if symbol not in selected),
+                'nonzeroOutsideSelection': sum(p.get('quantity') is not None and p.get('quantity') != 0
+                    for symbol, p in description['positions'].items() if symbol not in selected),
+                'unknownOutsideSelection': sum(p.get('quantity') is None
+                    for symbol, p in description['positions'].items() if symbol not in selected),
+                'pendingOutsideSelection': sum(p.get('_orderCreationRequest') is not None or bool(p.get('_tradeHandlers'))
+                    for symbol, p in description['positions'].items() if symbol not in selected),
+                'assets': {'USDT': {key: asset.get(key) for key in (
+                    'crossWalletBalance', 'walletBalance', 'marginBalance', 'allocationRatio', 'availableBalance')}},
+                'positions': rows, 'measurement': account.getTwoSymbolMeasurementStatus()}
 
     def getStatus(self, code = None):
         items = []

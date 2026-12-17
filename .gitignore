@@ -36,8 +36,10 @@ __pycache__/
 
 !scripts/live/
 !scripts/live/.gitkeep
+!scripts/live/two_symbol_measurement.json
 !scripts/live/analysis/example.json
 !scripts/live/analysis/sma20.json
+!scripts/live/analysis/two_symbol_measurement.json
 !scripts/research/simulation/example.json
 !/scripts/research/simulation/example_batch.json
 !scripts/research/training/example.json
@@ -107,6 +109,7 @@ sys/data/common/market-analysis/*.py
 sys/data/common/trading_strategies/**/*.py
 !sys/data/common/trading_strategies/tef/strategy.py
 !sys/data/common/trading_strategies/example_momentum/strategy.py
+!sys/data/common/trading_strategies/two_symbol_measurement/strategy.py
 !sys/data/common/trading_strategies/tef/functions/.gitkeep
 !sys/data/common/trading_strategies/tef/functions/teff_MMACDDEFAULT.py
 !sys/data/common/trading_strategies/tef/functions/teff_SPDDEFAULT.py

@@ -14,6 +14,8 @@ import time
 import requests
 
 from live.core.trading.accounts.account_shadow import AccountShadow
+from live.core.exchange.measurement_fills import MeasurementFills
+from live.core.exchange.wallet_reflection import WalletReflection
 
 
 _SAFE_FIELDS = ('walletBalance', 'crossWalletBalance', 'quantity', 'entryPrice',
@@ -62,6 +64,9 @@ class AccountShadowStream:
             accountID.startswith('account-') and accountID[8:].isdigit()) else 'account-unknown'
         self._log = logger
         self._lock = threading.Lock()
+        self._measurementFills = MeasurementFills()
+        self._walletReflection = WalletReflection()
+        self._walletReflectionLogged = None
         self._stop = threading.Event()
         self._budget = threading.Event()
         self._budgetPending = False
@@ -146,6 +151,10 @@ class AccountShadowStream:
             assets, positions = ([dict(row) for row in assets], [dict(row) for row in positions])
         with self._lock:
             self._total['restSuccesses'] += 1
+            try:
+                self._walletReflection.rest(assets, requestStart_ms, received_ms)
+            except Exception:
+                self._walletReflection.gap()
             self._timingLocked('rest', received_ms-requestStart_ms)
             if self._stop.is_set():
                 return
@@ -192,6 +201,20 @@ class AccountShadowStream:
                 lastComparisonAge_s=None if self._lastComparison is None else max(0, now-self._lastComparison))
             return result
 
+    def registerMeasurementOrder(self, clientOrderId, *, strategyID, symbol, sent_ms=None, action=None):
+        with self._lock:
+            return self._measurementFills.register(clientOrderId, strategyID=strategyID,
+                                                   symbol=symbol, sent_ms=sent_ms, action=action)
+
+    def recordMeasurementResponse(self, clientOrderId, received_ms, *, observed=True, outcome=None):
+        with self._lock:
+            self._measurementFills.response(clientOrderId, received_ms, observed=observed, outcome=outcome)
+
+    def measurementCheckpoint(self):
+        """Independent anonymized checkpoint; no account or order identifiers."""
+        with self._lock:
+            return self._measurementFills.checkpoint()
+
     def budgetDeferred(self):
         return self._clock() < self._deferUntil
 
@@ -212,10 +235,25 @@ class AccountShadowStream:
     def _emitReport(self, summary=False):
         now = self._clock()
         with self._lock:
+            walletReport = self._walletReflection.checkpoint()
+            walletSignature = dict(walletReport, counts={key: value for key, value in
+                walletReport['counts'].items() if key != 'unverifiedSnapshots'})
+            walletChanged = ((self._walletReflection.lastStamp is not None or
+                self._walletReflectionLogged is not None) and
+                walletSignature != self._walletReflectionLogged)
             status = (self._report.get('status'), self._report.get('reason'),
                       self._report.get('errorCode'), self._report.get('comparison', {}).get('status'))
             changed = status != self._lastLoggedStatus
             due = now-self._lastSummary >= self.SUMMARY_SECONDS
+        if walletChanged and self._log is not None:
+            try:
+                self._log('WalletReflection ' + json.dumps(walletReport, sort_keys=True))
+            except Exception:
+                with self._lock:
+                    self._total['loggerErrors'] += 1
+            else:
+                with self._lock:
+                    self._walletReflectionLogged = walletSignature
         if not changed and not due and not summary:
             return
         report = self.diagnostics()
@@ -225,6 +263,19 @@ class AccountShadowStream:
             except Exception:
                 with self._lock:
                     self._total['loggerErrors'] += 1
+            if due or summary:
+                with self._lock:
+                    measurement, checkpoint = self._measurementFills.pendingSummary()
+                if (measurement['orders'] or (checkpoint['registeredOrders'] and
+                        (measurement['streamGapDelta'] or measurement['rejectedRegistrationDelta']))):
+                    try:
+                        self._log('TwoSymbolMeasurement ' + json.dumps(measurement, sort_keys=True))
+                    except Exception:
+                        with self._lock:
+                            self._total['loggerErrors'] += 1
+                    else:
+                        with self._lock:
+                            self._measurementFills.commitSummary(checkpoint)
         with self._lock:
             self._lastLoggedStatus = status
             if due or summary:
@@ -239,6 +290,8 @@ class AccountShadowStream:
                           'snapshot_rejected', 'event_state_invalidated'):
             reason = 'observer_failed'
         self._generation += 1
+        self._walletReflection.gap()
+        self._measurementFills.gap()
         self._gap_ms = int(self._wallClock() * 1000)
         self._gapReason = reason
         self._awaitingBaseline = True
@@ -420,6 +473,15 @@ class AccountShadowStream:
             raise RuntimeError('listen_key_expired')
         with self._lock:
             self._total['events'] += 1
+            try:
+                self._walletReflection.event(event, self._wallClock()*1000, self._connected)
+            except Exception:
+                self._walletReflection.gap()
+            try:
+                self._measurementFills.observe(event, self._wallClock()*1000)
+            except Exception:
+                # Observation must never suppress the pre-existing event path.
+                self._measurementFills.gap()
             counter = {'ACCOUNT_UPDATE': 'accountEvents', 'ORDER_TRADE_UPDATE': 'orderEvents',
                        'ACCOUNT_CONFIG_UPDATE': 'configEvents'}.get(event['e'])
             if counter is not None:

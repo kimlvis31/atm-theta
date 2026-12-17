@@ -575,6 +575,7 @@ class Account:
         #[8]: Trade Handling
         if self.__paperTimingEnabled():
             paper_timing.handling(self.__localID)
+        self.__processMeasurementControl()
         self.__handleAnalysisResults()
         paperTiming = self.__paperTimingEnabled()
         if paperTiming:
@@ -1011,6 +1012,16 @@ class Account:
             if expectedResponse or matchedFill is not None:
                 #[2-3-2-1]: Instances
                 fr_fType   = functionResult['failType']
+                if (self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement'
+                        and ocr.get('logicSource') == 'ENTRY' and
+                        ocr['orderParams'].get('type') == 'LIMIT' and
+                        ocr['orderParams'].get('timeInForce') == 'GTX' and
+                        functionResult.get('result') is False and fr_fType == 'APIERROR' and
+                        type(functionResult.get('errorCode')) is int and functionResult['errorCode'] == -5022):
+                    fr_fType = 'ORDERREJECTED'
+                if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
+                    self.__measurementControl().response(time.time(), symbol, functionResult.get('result') is True,
+                                                         fr_fType == 'ORDERREJECTED')
                 fr_oResult = functionResult['orderResult']
                 fr_eMsg    = functionResult['errorMessage']
 
@@ -1417,6 +1428,83 @@ class Account:
                 getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
                 getattr(self, '_Account__tmConfig', {}).get('print_Warning', False))
 
+    def __processMeasurementControl(self):
+        positions = self.__positions
+        if not self.__measurementConfigured():
+            guard = getattr(self, '_Account__measurementGuard', None)
+            if guard is not None:
+                guard.armed = False
+                guard.origin = None
+            return
+        if self.__measurementConfigured():
+            guard = self.__measurementControl()
+            guard.observe(time.time(), self.__assets.get('USDT', {}).get('marginBalance'),
+                          self.__positions, getattr(self, '_Account__measurementCompletedAt', None))
+            if guard.uncertain:
+                for measurementSymbol in ('XRPUSDT', 'RKLBUSDT'):
+                    queue = positions[measurementSymbol]['_tradeHandlers']
+                    retained = [h for h in queue if h.get('strategyID') != 'two_symbol_measurement']
+                    queue.clear()
+                    queue.extend(retained)
+                return
+            if guard.halted or any(time.time()-started >= 180 for started in guard.started.values()):
+                for measurementSymbol in ('XRPUSDT', 'RKLBUSDT'):
+                    if not guard.halted and time.time()-guard.started.get(measurementSymbol, time.time()) < 180:
+                        continue
+                    p = positions[measurementSymbol]
+                    queue = p['_tradeHandlers']
+                    retained = [h for h in queue if h.get('strategyID') != 'two_symbol_measurement']
+                    queue.clear()
+                    queue.extend(retained)
+                    control = guard.snapshot(time.time(), time.time(), measurementSymbol,
+                                             positions, True)
+                    ocr = p['_orderCreationRequest']
+                    action = None
+                    if (ocr is not None and ocr.get('strategyID') == 'two_symbol_measurement'
+                            and ocr.get('logicSource') == 'ENTRY'):
+                        action, side = 'CANCEL', ocr['orderParams']['side']
+                    elif control['state_known'] and ocr is None and p.get('quantity') and measurementSymbol in guard.owned:
+                        action = 'CLEAR'
+                        side = 'SELL' if p['quantity'] > 0 else 'BUY'
+                    if action is not None:
+                        queue.append({'type': action, 'side': side, 'tefVal': 1,
+                            'sizeType': 'QUANTITY', 'sizeValue': 1, 'orderType': 'MARKET',
+                            'price': None, 'reduceOnly': action == 'CLEAR',
+                            'expiration': time.time()+5, 'strategyID': 'two_symbol_measurement',
+                            'tradeConfigurationCode': p['tradeConfigurationCode'],
+                            'timestamp': time.time(), 'id': p['_tradeHandlers_genCounter'],
+                            'generationTime_ns': time.time_ns(), 'suspendedTime_ns': 0})
+                        p['_tradeHandlers_genCounter'] += 1
+
+    def __measurementControl(self):
+        if not hasattr(self, '_Account__measurementGuard'):
+            from live.core.trading.accounts.measurement_control import MeasurementControl
+            self.__measurementGuard = MeasurementControl()
+        return self.__measurementGuard
+
+    def __measurementPaperEnabled(self):
+        return (getattr(self, '_Account__accountType', None) == 'VIRTUAL' and
+                getattr(self, '_Account__localID', None) == 'ATM_PAPER_04')
+
+    def __measurementConfigured(self):
+        if (getattr(self, '_Account__accountType', None) == 'VIRTUAL' and
+                not self.__measurementPaperEnabled()):
+            return False
+        for symbol in ('XRPUSDT', 'RKLBUSDT'):
+            position = getattr(self, '_Account__positions', {}).get(symbol, {})
+            tc = getattr(self, '_Account__tradeConfigurations_loaded', {}).get(position.get('tradeConfigurationCode'), {})
+            if tc.get('strategyParams', {}).get('virtualOnly') is True and not self.__measurementPaperEnabled():
+                return False
+            if (tc.get('strategyType') != 'two_symbol_measurement' or
+                    tc.get('strategyParams', {}).get('enabled') is not True or
+                    position.get('maxAllocatedBalance') != 10 or tc.get('leverage') != 1 or
+                    type(tc.get('isolated')) is not bool):
+                return False
+        return True
+
+    def getTwoSymbolMeasurementStatus(self):
+        return self.__measurementControl().status()
+
     def __handleAnalysisResults(self):
         #[1]: Instances
         currencies = self.__currencies
@@ -1507,6 +1595,12 @@ class Account:
         tsInterval_this = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  0)
         tsInterval_next = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  1)
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
+
+        if tc.get('strategyType') == 'two_symbol_measurement':
+            states = tcTracker.setdefault('strategyState', {})
+            measurementState = states.setdefault('two_symbol_measurement', {})
+            measurementState['_measurement_control'] = self.__measurementControl().snapshot(
+                time.time(), la_openTime, symbol, self.__positions, self.__measurementConfigured())
 
         #[4]: Strategy Evaluation
         checkpoint = getattr(self, '_Account__paperDecisionTiming', None) if not ar_expired else None
@@ -1744,6 +1838,18 @@ class Account:
             #[2-5]: Handling
             #---[2-5-1]: ENTRY
             if th_type == 'ENTRY':
+                if th.get('strategyID') == 'two_symbol_measurement':
+                    guard = self.__measurementControl()
+                    if (not self.__measurementConfigured() or not guard.armed or guard.halted or guard.uncertain or
+                            guard.received is None or not 0 <= time.time()-guard.received <= 10 or
+                            position.get('quantity') or
+                            (guard.last_entry is not None and time.time()-guard.last_entry < 360*(2**min(guard.level, 20))) or
+                            any(p.get('quantity') or p.get('_orderCreationRequest') is not None or p.get('_tradeHandlers')
+                                for p in self.__positions.values() if p is not position and
+                                p.get('tradeConfigurationCode') in (
+                                    self.__positions['XRPUSDT'].get('tradeConfigurationCode'),
+                                    self.__positions['RKLBUSDT'].get('tradeConfigurationCode')))):
+                        continue
                 #[2-5-1-1]: Post Stop Loss Reentry Check
                 if not tc['postStopLossReentry'] and position['tradeControlTracker']['slExited'] is not None:
                     continue
@@ -2162,6 +2268,10 @@ class Account:
         ocr['strategyID'] = strategyID
         ocr['tradeConfigurationCode'] = position['tradeConfigurationCode']
         position['_orderCreationRequest'] = ocr
+        if self.__measurementPaperEnabled() and strategyID == 'two_symbol_measurement':
+            self.__measurementControl().request(time.time(), symbol, logicSource)
+        if strategyID == 'two_symbol_measurement' and logicSource == 'ENTRY':
+            self.__measurementControl().entry(time.time(), symbol)
 
         #[4]: Request Dispatch
         #---[4-1]: Virtual
@@ -2175,7 +2285,8 @@ class Account:
                                                     functionID     = 'createOrder', 
                                                     functionParams = {'localID':        lID, 
                                                                       'positionSymbol': symbol, 
-                                                                      'orderParams':    ocr['orderParams'].copy()}, 
+                                                                      'orderParams':    ocr['orderParams'].copy(),
+                                                                      **({'measurementStrategyID': strategyID} if strategyID == 'two_symbol_measurement' else {})},
                                                     farrHandler    = self.__farr_onPositionControlResponse)
             
         #[5]: Finally
@@ -2289,6 +2400,18 @@ class Account:
         aType    = self.__accountType
         position = self.__positions[symbol]
         ocr      = position['_orderCreationRequest']
+
+        if ocr is not None and self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
+            guard = self.__measurementControl()
+            if guard.uncertain:
+                return False
+            if (ocr.get('_measurementCancelRetryAfter') is not None and
+                    (guard.received is None or guard.received <= ocr['_measurementCancelRetryAfter'])):
+                return False
+            if ocr.get('_measurementCancelAttempts', 0) >= _TRADE_MAXIMUMOCRGENERATIONATTEMPTS:
+                guard.lock('virtual_cancel_attempt_limit')
+                return False
+            ocr['_measurementCancelAttempts'] = ocr.get('_measurementCancelAttempts', 0)+1
 
         #[2]: OCR Check
         if ocr is None:
@@ -2413,6 +2536,10 @@ class Account:
                     tradingFee        = round(eq_delta*ocr_orderResult['averagePrice']*_TRADINGFEE[position['contractType']][ocr_orderParams['type']][qAsset], precisions['quote'])
                     walletBalance_new = round(asset['walletBalance']+profit-tradingFee,                                                                        precisions['quote'])
 
+                    if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
+                        self.__measurementControl().fill(symbol, ocr['logicSource'], eq_delta,
+                                                         tradingFee, quantity_new_ocr, profit)
+
                     #[3-1-2-1-3]: Queue Trade Log Save in Account Storage
                     tradeLog = {'timestamp':          time.time(),
                                 'positionSymbol':     symbol,
@@ -2506,6 +2633,34 @@ class Account:
                     and ocrHandler[0] == 'REGENERATE'):
                 ocrHandler = ('TERMINATE', 'MASTERTRADESTOPPED')
 
+            if ocr.get('strategyID') == 'two_symbol_measurement':
+                guard = self.__measurementControl()
+                paper_random = (self.__measurementPaperEnabled() and
+                    ocr_result.get('result') is False and ocr_result.get('failType') == 'VIRTUALRANDOM' and
+                    ocr_result.get('requestType') in ('CREATE', 'CANCEL') and quantity_delta_unknown == 0)
+                paper_cancel_retry = paper_random and ocr_result.get('requestType') == 'CANCEL'
+                terminal_partial = (self.__measurementPaperEnabled() and ocr.get('logicSource') == 'CLEAR' and
+                    quantity_delta_unknown == 0 and quantity_new > 0 and ocr_result.get('result') is True and
+                    ocrHandler[0] in ('TERMINATE', 'REGENERATE') and
+                    self.__getMatchingOrderResult(dict(ocr_result, localID=lID, positionSymbol=symbol),
+                        ocr, allowCanceled=True) is not None)
+                paper_clear_retry = (ocr.get('logicSource') == 'CLEAR' and quantity_new > 0 and
+                    (paper_random and ocr_result.get('requestType') == 'CREATE' or terminal_partial))
+                if (quantity_delta_unknown != 0 or ocrHandler[1] in
+                        ('ORDERSTATEUNKNOWN', 'DUPLICATECLIENTORDERID', 'UNKNOWNSTATE', 'UNKNOWNTRADEDETECTED') or
+                        (not ocr_result.get('result') and ocr_result.get('failType') not in ('ORDERREJECTED',)
+                         and not paper_random)):
+                    guard.lock('order_or_position_uncertain')
+                if ocrHandler[0] == 'REGENERATE':
+                    ocrHandler = ('TERMINATE', ocrHandler[1])
+                if paper_cancel_retry:
+                    ocr['_measurementCancelRetryAfter'] = time.time()
+                    ocrHandler = ('WAIT', 'RESTING')
+                if paper_clear_retry and not guard.uncertain:
+                    guard.retry_clear(time.time(), symbol, quantity_new, _TRADE_MAXIMUMOCRGENERATIONATTEMPTS)
+                elif ocr.get('logicSource') == 'CLEAR' and ocrHandler[0] == 'TERMINATE' and ocrHandler[1] != 'COMPLETION':
+                    guard.lock('clear_incomplete')
+
             #[3-1-8]: OCR Handling
             oh_type, oh_cause = ocrHandler
             #---[3-1-8-1]: Termination
@@ -2540,6 +2695,8 @@ class Account:
 
         #---[3-2]: Unknown Trade
         if quantity_delta_unknown != 0:
+            if symbol in ('XRPUSDT', 'RKLBUSDT') and self.__measurementConfigured():
+                self.__measurementControl().lock('external_position_change')
             #[3-2-1]: Trade Log Save
             if   quantity_delta_unknown < 0: side = 'SELL'
             elif 0 < quantity_delta_unknown: side = 'BUY'
@@ -3102,7 +3259,7 @@ class Account:
                                               'updatedContent': self.__localID},
                             farrHandler    = None)
 
-    def update(self, assets, positions):
+    def update(self, assets, positions, measurementCompletedAt = None, measurementStartedAt = None):
         if self.__paperTimingEnabled():
             paper_timing.update(self.__localID)
         #[1]: Instances
@@ -3169,6 +3326,14 @@ class Account:
                                     'unrealizedPNL':          float(uPNL)}
                     
         #[3]: Update the account using the imported data
+        if self.__measurementPaperEnabled():
+            # This account is updated directly from the in-process virtual server.
+            measurementStartedAt = measurementCompletedAt = time.time()
+        if (type(measurementStartedAt) not in (int, float) or
+                type(measurementCompletedAt) not in (int, float) or
+                not 0 <= measurementCompletedAt-measurementStartedAt <= 10):
+            measurementCompletedAt = None
+        self.__measurementCompletedAt = measurementCompletedAt
         self.__update(assets = assets_pp, positions = positions_pp)
     
     def setAccountTradeStatus(self, password, newStatus):
@@ -3195,6 +3360,10 @@ class Account:
         return {'result': True, 'message': None}
 
     def __announceAccountTradeStatus(self, newStatus):
+        if self.__measurementPaperEnabled() and not newStatus:
+            self.__measurementControl().armed = False
+        if newStatus and not self.__tradeStatus and self.__measurementConfigured():
+            self.__measurementControl().resume(time.time(), self.__positions)
         self.__tradeStatus = newStatus
         self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
                                 prdAddress    = ('ACCOUNTS', self.__localID, 'tradeStatus'),

@@ -185,6 +185,11 @@ class CurrencyAnalyses:
             else:
                 las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, None, None, None, None)
             las_ca['paperReceived_ns'] = time.time_ns()
+        elif caCode == 'MEASUREMENT_RKLB_ANALYSIS' and ca_symbol == 'RKLBUSDT':
+            # One detached latest result supports pre-account readiness when
+            # retained history is zero; no additional analysis history.
+            las_ca['paperLatestAnalysis'] = dict(linearizedAnalysis)
+            las_ca['paperReceived_ns'] = time.time_ns()
         
         #[5]: Analysis Result Save
         las_ca_data       = las_ca['data']
@@ -714,7 +719,7 @@ class CurrencyAnalyses:
                  'analyzer': analyzers[ca.allocatedAnalyzer]['processName'] if ca.allocatedAnalyzer is not None else None}
                 for ca in self.__currencyAnalyses.values()]
 
-    def getPaperTestStatus(self, symbols = None):
+    def getPaperTestStatus(self, symbols = None, measurement = False):
         """Return bounded, on-demand analysis readiness without exposing histories."""
         import math
         from numbers import Real
@@ -731,7 +736,8 @@ class CurrencyAnalyses:
             return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
         items = []
         for ca in self.__currencyAnalyses.values():
-            if not ca.code.startswith('PAPER_') or (selected is not None and ca.symbol not in selected):
+            if (not ca.code.startswith('PAPER_') and not (measurement is True and
+                    ca.code == 'MEASUREMENT_RKLB_ANALYSIS' and ca.symbol == 'RKLBUSDT')) or (selected is not None and ca.symbol not in selected):
                 continue
             state = self.__linearizedAnalyses.get(ca.code, {})
             timestamp = state.get('lastReceived')

@@ -39,10 +39,12 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_measurement_market': Path('live/test_measurement_market.py'),
                          'test_minimum_order_selection': Path('live/test_minimum_order_selection.py'),
                          'test_minimum_order_guard': Path('live/test_minimum_order_guard.py'),
                          'test_minimum_order_rehearsal': Path('live/test_minimum_order_rehearsal.py'),
                          'test_two_symbol_strategy': Path('live/test_two_symbol_strategy.py'),
+                         'test_live_two_symbol_measurement': Path('live/test_live_two_symbol_measurement.py'),
                          'test_live_aaf': Path('live/test_live_aaf.py'),
                          'test_account_strategy_switch': Path('live/test_account_strategy_switch.py'),
                          'test_master_trade_orders': Path('live/test_master_trade_orders.py'),
@@ -51,6 +53,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_live_analysis_latency': Path('live/test_live_analysis_latency.py'),
                          'test_live_no_trade_speed': Path('live/test_live_no_trade_speed.py'),
                          'test_live_paper': Path('live/test_live_paper.py'),
+                         'test_live_measurement_paper': Path('live/test_live_measurement_paper.py'),
                          'test_account_shadow': Path('live/test_account_shadow.py'),
                          'test_account_stream': Path('live/test_account_stream.py'),
                          'test_paper_shadow': Path('live/test_paper_shadow.py'),

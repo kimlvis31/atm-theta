@@ -71,11 +71,20 @@ def _read_database(repository_root, include_evidence = False, symbol_evidence = 
                 ids = [row['localID'] for row in identities]
                 if (len(ids) != len(set(ids)) or any(type(identity) is not str for identity in ids) or
                     any(row['localID'] in ACCOUNT_IDS and row['accountType'] != 'VIRTUAL' for row in identities) or
-                    any(row['localID'] not in ACCOUNT_IDS and (row['accountType'] != 'ACTUAL' or
-                        row['localID'].casefold() in {name.casefold() for name in ACCOUNT_IDS}) for row in identities) or
+                    any(row['localID'] == 'ATM_PAPER_04' and row['accountType'] != 'VIRTUAL' for row in identities) or
+                    any(row['localID'] not in (*ACCOUNT_IDS, 'ATM_PAPER_04') and (row['accountType'] != 'ACTUAL' or
+                        row['localID'].casefold() in {name.casefold() for name in (*ACCOUNT_IDS, 'ATM_PAPER_04')}) for row in identities) or
                     any(name not in ids for name in ACCOUNT_IDS)):
                     raise PaperSafetyError('Mixed account observation identities are invalid')
-                # Only the three named virtual rows may supply UID/storage data.
+                if 'ATM_PAPER_04' in ids:
+                    # Read UID only for the exact, already type-validated virtual 04.
+                    fourth = connection.execute(
+                        'SELECT localID,accountType,buid FROM accountDescriptions '
+                        'WHERE localID = ? COLLATE BINARY', ('ATM_PAPER_04',)).fetchall()
+                    if (len(fourth) != 1 or fourth[0]['localID'] != 'ATM_PAPER_04' or
+                            fourth[0]['accountType'] != 'VIRTUAL' or fourth[0]['buid'] is not None):
+                        raise PaperSafetyError('Fourth virtual observation account identity is invalid')
+                # Only the three named virtual rows supply storage data below.
                 rows = connection.execute(
                     'SELECT localID, accountType, buid, assetsTableName, positionsTableName, '
                     'tradeLogsTableName FROM accountDescriptions WHERE localID IN (?,?,?)', ACCOUNT_IDS).fetchall()

@@ -13,6 +13,9 @@ ATM_PAPER_TARGET_PID + ATM_PAPER_TARGET_CREATED pair. Path, loopback listener,
 process creation time and the fixed 50-symbol collection remain validated.
 resume_virtual_only separately requires that PID/time pair and
 ATM_PAPER_CONFIRM_VIRTUAL_RESUME=confirm; the mixed observation flag is forbidden.
+ATM_PAPER_MONITOR_MEASUREMENT=confirm adds guarded virtual04 observation to the
+same monitor client; mixed-read confirmation and ATM_MULTI_EXTRA_RKLB=confirm
+are required. Do not run the separate virtual04 monitor concurrently.
 """
 import copy
 import errno
@@ -24,7 +27,7 @@ from pathlib import Path
 import queue
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +35,56 @@ LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
 MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
          'analysis_status', 'accounts', 'resume_accounts', 'account_status', 'monitor', 'preflight',
          'history_inspect', 'history_switch', 'resume_virtual_only'}
-READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus'}
+READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus', 'getMeasurementPaperStatus'}
 OBSERVATION_MODES = {'monitor', 'account_status'}
+
+
+def measurement_observation(mode, environment=None):
+    environment = os.environ if environment is None else environment
+    flag = environment.get('ATM_PAPER_MONITOR_MEASUREMENT')
+    if flag is None:
+        return False
+    if (flag != 'confirm' or mode != 'monitor'
+            or environment.get('ATM_PAPER_ALLOW_MIXED_READ_ONLY') != 'confirm'
+            or environment.get('ATM_MULTI_EXTRA_RKLB') != 'confirm'
+            or environment.get('ATM_MEASUREMENT_PAPER') == 'confirm'):
+        raise ValueError('Combined virtual04 observation requires monitor and both read-only confirmations; do not run the separate virtual04 monitor')
+    return True
+
+
+def measurement_monitor_sample(client, token=None):
+    from test_live_measurement_paper import guarded_status, emit_status
+    state = client.call('getMeasurementPaperStatus')
+    if not isinstance(state, dict) or state.get('result') is not True:
+        raise RuntimeError('Virtual04 read-only evidence unavailable')
+    if state.get('exists') is False:
+        if token is not None:
+            raise RuntimeError('Previously observed virtual04 disappeared')
+        emit_status({'exists': False})
+        return None
+    guarded_status(state, token=token)
+    emit_status(state)
+    return state['runtimeToken']
+
+
+def collection_matches(settings, symbols, mode, environment=None):
+    environment = os.environ if environment is None else environment
+    original = set(symbols)
+    flag = environment.get('ATM_MULTI_EXTRA_RKLB')
+    if flag is not None and (flag != 'confirm' or mode not in
+            ('monitor', 'account_status', 'resume_virtual_only')):
+        raise ValueError('Extra RKLB requires confirm in an authorized observation or resume mode')
+    if len(symbols) != 50 or len(original) != 50:
+        raise ValueError('Original fifty-symbol selection must remain unchanged')
+    allowed = [original]
+    if flag == 'confirm':
+        if 'RKLBUSDT' in original:
+            raise ValueError('RKLB must be outside the original selection')
+        allowed.append(original | {'RKLBUSDT'})
+    for key in ('collectingStream', 'collectingHistorical'):
+        if {symbol for symbol, value in settings.items() if value.get(key, False)} not in allowed:
+            return False
+    return True
 
 
 def virtual_resume_target(environment = None):
@@ -310,6 +361,8 @@ class LiveClient:
 
         self.ipc = ipc
         self.psutil = psutil
+        self.mode = mode
+        self.observe_measurement = measurement_observation(mode)
         if type(allow_mixed_read_only) is not bool or (allow_mixed_read_only and mode not in OBSERVATION_MODES):
             raise ValueError('Mixed account observation requires an observation mode')
         self.read_only = mode in OBSERVATION_MODES
@@ -407,9 +460,11 @@ class LiveClient:
                     for key in ('collectingStream', 'collectingHistorical'))
                 for value in settings.values()):
             raise ValueError('Invalid collection flags')
-        for key in ('collectingStream', 'collectingHistorical'):
-            if {symbol for symbol, value in settings.items() if value.get(key, False)} != set(self.symbols):
-                raise RuntimeError('Collection flags differ from fixed 50 symbols')
+        if not self.collection_matches(settings):
+            raise RuntimeError('Collection flags differ from the authorized fixed selection')
+
+    def collection_matches(self, settings):
+        return collection_matches(settings, self.symbols, getattr(self, 'mode', None))
 
     def pump(self):
         for assistant in self.assistants:
@@ -440,6 +495,12 @@ class LiveClient:
         self.operation = functionID
         if self.failed:
             raise RuntimeError('IPC client stopped after an uncertain request; no retry')
+        if functionID == 'getMeasurementPaperStatus' and (
+                params or not getattr(self, 'read_only', False)
+                or not getattr(self, 'allow_mixed_read_only', False)
+                or not getattr(self, 'observe_measurement', False)
+                or not measurement_observation(getattr(self, 'mode', None))):
+            raise ValueError('Virtual04 query requires the combined monitor opt-in and no arguments')
         virtual_resume = getattr(self, 'resume_virtual_only', False)
         if virtual_resume:
             if functionID == 'getPaperTestStatus':
@@ -454,7 +515,7 @@ class LiveClient:
                     raise ValueError('Virtual resume permits each fixed virtual master ON only once')
             else:
                 raise ValueError('Function is outside the virtual resume allowlist')
-        allowed = {'getAnalyzerStatus', 'setAnalyzerCount', 'getPaperTestStatus',
+        allowed = {'getAnalyzerStatus', 'setAnalyzerCount', 'getPaperTestStatus', 'getMeasurementPaperStatus',
                    'addCurrencyAnalysisConfiguration', 'addCurrencyAnalysis', 'addTradeConfiguration',
                    'addAccount', 'verifyPassword', 'transferBalance', 'updateAllocationRatio',
                    'updatePositionTraderParams', 'updatePositionTradeStatus', 'setAccountTradeStatus'}
@@ -653,6 +714,64 @@ def scale(client):
     raise RuntimeError('Analyzer resize observation timed out; no retry')
 
 
+class CombinedMeasurementMonitorTests(unittest.TestCase):
+    def environment(self):
+        return dict(ATM_PAPER_MONITOR_MEASUREMENT='confirm',
+                    ATM_PAPER_ALLOW_MIXED_READ_ONLY='confirm', ATM_MULTI_EXTRA_RKLB='confirm')
+
+    def test_combined_monitor_requires_every_explicit_guard(self):
+        self.assertFalse(measurement_observation('monitor', {}))
+        environment = self.environment()
+        self.assertTrue(measurement_observation('monitor', environment))
+        for key in environment:
+            invalid = dict(environment)
+            invalid[key] = 'no'
+            with self.assertRaises(ValueError):
+                measurement_observation('monitor', invalid)
+        for mode in ('account_status', 'resume_virtual_only', 'accounts', None):
+            with self.assertRaises(ValueError):
+                measurement_observation(mode, environment)
+        with self.assertRaises(ValueError):
+            measurement_observation('monitor', dict(environment, ATM_MEASUREMENT_PAPER='confirm'))
+
+    def test_query_accepts_no_overrides_and_never_grants_mutations(self):
+        client = LiveClient.__new__(LiveClient)
+        client.failed = False
+        client.read_only = client.allow_mixed_read_only = client.observe_measurement = True
+        client.mode = 'monitor'
+        client.resume_virtual_only = False
+        client.validate = Mock(side_effect=RuntimeError('offline validation boundary'))
+        with patch.dict(os.environ, self.environment(), clear=True):
+            with self.assertRaisesRegex(RuntimeError, 'offline validation boundary'):
+                client.call('getMeasurementPaperStatus')
+            client.validate.assert_called_once()
+            client.validate.reset_mock()
+            for function, parameters in (
+                    ('getMeasurementPaperStatus', {'code': 'ACTUAL'}),
+                    ('getMeasurementPaperStatus', {'allowMixedReadOnly': True}),
+                    ('setAccountTradeStatus', {'localID': 'ATM_PAPER_04', 'newStatus': True})):
+                with self.assertRaises(ValueError):
+                    client.call(function, **parameters)
+            client.validate.assert_not_called()
+
+    def test_same_client_sample_uses_guarded_anonymous_emitter_and_runtime_identity(self):
+        state = dict(result=True, exists=True, id='ATM_PAPER_04', virtual=True,
+                     uidAbsent=True, virtualServerConfirmed=True, status='ACTIVE', tradeStatus=True,
+                     runtimeToken='PRIVATE_RUNTIME_TOKEN', enabledOutsideSelection=0,
+                     nonzeroOutsideSelection=0, unknownOutsideSelection=0, pendingOutsideSelection=0,
+                     positions={'XRPUSDT': {}, 'RKLBUSDT': {}}, assets={}, measurement={})
+        client = Mock()
+        client.call.return_value = state
+        with patch('builtins.print') as output:
+            token = measurement_monitor_sample(client)
+        client.call.assert_called_once_with('getMeasurementPaperStatus')
+        self.assertEqual(token, 'PRIVATE_RUNTIME_TOKEN')
+        self.assertNotIn('PRIVATE_RUNTIME_TOKEN', output.call_args.args[0])
+        with self.assertRaises(RuntimeError):
+            # The shared guarded_status rejects any changed account identity.
+            measurement_monitor_sample(client, 'OTHER_RUNTIME_TOKEN')
+
+
 class LivePaperTests(unittest.TestCase):
     def test_virtual_resume_explicit_target_and_request_limits(self):
         environment = dict(ATM_PAPER_CONFIRM_VIRTUAL_RESUME='confirm',
@@ -839,6 +958,54 @@ class LivePaperTests(unittest.TestCase):
         self.assertIsNone(analysis[1]['paperEarlierReceived_ns'])
         self.assertEqual(analysis[1]['missingGeneralIndicators'], ['2_DMIxADX_0'])
 
+    def test_mixed_database_excludes_only_exact_valid_virtual_four_without_real_uid_read(self):
+        import sqlite3
+        from paper_accounts import ACCOUNT_IDS, PaperSafetyError, _read_database
+
+        cases = [
+            ([('ATM_PAPER_04', 'VIRTUAL', None)], True, True),
+            ([('ATM_PAPER_04', 'ACTUAL', 'private-real-uid')], True, False),
+            ([('ATM_PAPER_04', 'VIRTUAL', 'invalid-uid')], True, False),
+            ([('atm_paper_04', 'VIRTUAL', None)], True, False),
+            ([('atm_paper_04', 'ACTUAL', 'private-real-uid')], True, False),
+            ([('ATM_PAPER_04', 'VIRTUAL', None)] * 2, True, False),
+            ([('ATM_PAPER_04', 'VIRTUAL', None)], False, False),
+        ]
+        for extra, mixed, accepted in cases:
+            with self.subTest(extra=extra, mixed=mixed):
+                connection = sqlite3.connect(':memory:')
+                connection.execute('CREATE TABLE accountDescriptions '
+                    '(localID TEXT,accountType TEXT,buid TEXT,assetsTableName TEXT,'
+                    'positionsTableName TEXT,tradeLogsTableName TEXT)')
+                rows = [(name, 'VIRTUAL', None) for name in ACCOUNT_IDS] + extra
+                if mixed:
+                    rows.append(('REAL_PRIVATE', 'ACTUAL', 'private-real-uid'))
+                for name, kind, uid in rows:
+                    connection.execute('INSERT INTO accountDescriptions VALUES (?,?,?,?,?,?)',
+                        (name, kind, uid, 'aat_' + name, 'apt_' + name, 'atlt_' + name))
+                for name in ACCOUNT_IDS:
+                    connection.execute('CREATE TABLE "apt_' + name + '" '
+                        '(symbol TEXT,tradeStatus INTEGER,quantity REAL,'
+                        'currencyAnalysisCode TEXT,tradeConfigurationCode TEXT)')
+                connection.commit()
+                queries = []
+                connection.set_trace_callback(queries.append)
+                with patch('paper_accounts._database') as database, \
+                        patch('paper_accounts.sqlite3.connect', return_value=connection):
+                    database.return_value.resolve.return_value.is_file.return_value = True
+                    database.return_value.resolve.return_value.as_uri.return_value = 'file:///synthetic-only'
+                    if accepted:
+                        result = _read_database(ROOT, allow_mixed_read_only=mixed)
+                        self.assertEqual([row['id'] for row in result['accounts']], list(ACCOUNT_IDS))
+                    else:
+                        with self.assertRaises(PaperSafetyError):
+                            _read_database(ROOT, allow_mixed_read_only=mixed)
+                if mixed:
+                    uid_queries = [query for query in queries if 'buid' in query.lower()]
+                    self.assertTrue(all('WHERE' in query and 'REAL_PRIVATE' not in query for query in uid_queries))
+                    if any(kind == 'ACTUAL' and name == 'ATM_PAPER_04' for name, kind, uid in extra):
+                        self.assertEqual(uid_queries, [])
+
     def test_explicit_live_paper(self):
         if os.environ.get('ATM_PAPER') != 'confirm':
             self.skipTest('ATM_PAPER=confirm required')
@@ -901,8 +1068,12 @@ class LivePaperTests(unittest.TestCase):
                 deadline = time.monotonic() + seconds if seconds else math.inf
                 identity = (client.pid, client.created)
                 next_sample = time.monotonic()
+                measurement_token = None
                 emit('paper_monitor_started', pid=client.pid, created=client.created,
                      interval_seconds=interval, missing_samples=0, completed_samples=0)
+                if client.observe_measurement:
+                    emit('paper_monitor_measurement_enabled', separate_monitor_allowed=False,
+                         instruction='Do not run the separate virtual04 monitor concurrently')
                 while True:
                     if time.monotonic() >= deadline:
                         break
@@ -938,6 +1109,8 @@ class LivePaperTests(unittest.TestCase):
                         analyzer = analyzer_status(client)
                         monitor_sample(client, symbols, analyzer, missing_samples, completed_samples,
                                        allow_mixed_read_only=allow_mixed_read_only)
+                        if client.observe_measurement:
+                            measurement_token = measurement_monitor_sample(client, measurement_token)
                     except ReadOnlyQueryTimeout as error:
                         if client.attempted_mutations != 0:
                             raise

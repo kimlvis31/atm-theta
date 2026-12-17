@@ -4,6 +4,8 @@ ATM_MULTI_MODE=select prints a selection only. monitor/snapshot require the prev
 selected ATM_MULTI_SYMBOLS (exactly 50 comma-separated symbols) and an explicit
 ATM_COLLECTION_PORT. Optional ATM_MULTI_PID observes only that process tree.
 JSON lines go to stdout; no configuration or report files are written.
+ATM_MULTI_EXTRA_RKLB=confirm allows exactly RKLBUSDT in addition to the selected
+50 collection flags; its flag scope is reported separately from the 50 snapshots.
 snapshot also requires ATM_MULTI_STARTED_AT (original test UTC epoch seconds).
 physical_only takes two physical-size samples, at least 60 seconds apart, without
 other observations. Optional ATM_MULTI_HANDOFF_AT stops it at that UTC epoch;
@@ -56,6 +58,18 @@ def flags():
 
 def active(data, key):
     return {symbol for symbol, value in data.items() if value[key]}
+
+
+def collection_flag_scope(data, selected, environment=None):
+    """Additional RKLB is observed separately; the selected 50 never changes."""
+    environment = os.environ if environment is None else environment
+    selected = set(selected)
+    allow_extra = environment.get('ATM_MULTI_EXTRA_RKLB') == 'confirm'
+    expected = selected | {'RKLBUSDT'} if allow_extra else selected
+    valid_selection = not allow_extra or (len(selected) == 50 and 'RKLBUSDT' not in selected)
+    mismatch = not valid_selection or any(active(data, key) != expected
+        for key in ('collectingStream', 'collectingHistorical'))
+    return mismatch, expected, ({'RKLBUSDT'} if allow_extra else set())
 
 
 def valid_symbol(symbol):
@@ -617,9 +631,12 @@ class LiveMultisymbol(unittest.TestCase):
                 delayed += int(lag >= 1)
                 try:
                     current = flags()
-                    if any(active(current, key) != target
-                           for key in ('collectingStream', 'collectingHistorical')):
-                        emit('collection_flags_mismatch', expected=sorted(target),
+                    flag_mismatch, flag_expected, extra_symbols = collection_flag_scope(current, target)
+                    if extra_symbols:
+                        emit('collection_extra_scope', selected_count=len(target),
+                             separately_observed=sorted(extra_symbols))
+                    if flag_mismatch:
+                        emit('collection_flags_mismatch', expected=sorted(flag_expected),
                              active={key: sorted(active(current, key)) for key in
                                      ('collectingStream', 'collectingHistorical')})
                         configuration_errors += 1
@@ -874,3 +891,26 @@ class ObservationDiagnostics(unittest.TestCase):
         self.assertFalse(subsequent['replay_possible'])
         self.assertEqual(observer.started_at, 100)
         self.assertEqual(observer.poll.call_args_list[0].args, (300,))
+
+
+class ExtraRKLBObservationTests(unittest.TestCase):
+    def test_explicit_extra_rklb_keeps_the_original_fifty_scope(self):
+        selected = {'S' + str(index) + 'USDT' for index in range(50)}
+        def data(symbols):
+            return {symbol: dict(collectingStream=True, collectingHistorical=True) for symbol in symbols}
+        self.assertFalse(collection_flag_scope(data(selected), selected, {})[0])
+        self.assertTrue(collection_flag_scope(data(selected | {'RKLBUSDT'}), selected, {})[0])
+        mismatch, expected, separate = collection_flag_scope(data(selected | {'RKLBUSDT'}),
+            selected, {'ATM_MULTI_EXTRA_RKLB': 'confirm'})
+        self.assertFalse(mismatch)
+        self.assertEqual(len(selected), 50)
+        self.assertEqual(expected, selected | {'RKLBUSDT'})
+        self.assertEqual(separate, {'RKLBUSDT'})
+        self.assertTrue(collection_flag_scope(data(selected), selected,
+            {'ATM_MULTI_EXTRA_RKLB': 'confirm'})[0])
+        self.assertTrue(collection_flag_scope(data(selected | {'RKLBUSDT', 'OTHERUSDT'}), selected,
+            {'ATM_MULTI_EXTRA_RKLB': 'confirm'})[0])
+        inconsistent = data(selected | {'RKLBUSDT'})
+        inconsistent['RKLBUSDT']['collectingHistorical'] = False
+        self.assertTrue(collection_flag_scope(inconsistent, selected,
+            {'ATM_MULTI_EXTRA_RKLB': 'confirm'})[0])

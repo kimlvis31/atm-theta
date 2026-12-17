@@ -1,0 +1,197 @@
+"""Bounded, account-local observation of explicitly attributed stream fills.
+
+No network, order decisions, estimated fees, or identifier-bearing exports.
+The owner serializes access. Gaps cannot be repaired by assuming zero costs.
+"""
+from decimal import Decimal, InvalidOperation
+import math
+
+
+def _decimal(value):
+    if type(value) not in (str, int, float) or isinstance(value, bool):
+        return None
+    try:
+        result = Decimal(str(value))
+        return result if result.is_finite() else None
+    except InvalidOperation:
+        return None
+
+
+def _duration(start, end):
+    if (type(start) not in (int, float) or type(end) not in (int, float)
+            or not math.isfinite(start) or not math.isfinite(end) or end < start):
+        return None
+    return end-start
+
+
+class MeasurementFills:
+    def __init__(self, capacity=4096):
+        self._capacity = capacity
+        self._orders = {}
+        self._rejected = 0
+        self._gaps = 0
+        self._emitted = {}
+        self._emittedGaps = 0
+        self._emittedRejected = 0
+
+    def register(self, clientOrderId, *, strategyID, symbol, sent_ms=None, action=None):
+        if (strategyID != 'two_symbol_measurement' or symbol not in ('XRPUSDT', 'RKLBUSDT')
+                or type(clientOrderId) is not str or not clientOrderId):
+            return False
+        if clientOrderId in self._orders:
+            return self._orders[clientOrderId]['symbol'] == symbol
+        if len(self._orders) >= self._capacity:
+            self._rejected += 1
+            return False
+        self._orders[clientOrderId] = dict(symbol=symbol, sent=sent_ms, response=None,
+            sequence=len(self._orders)+1, action=action if action in ('ENTRY', 'CLEAR') else 'unknown',
+            outcome='pending', status=None,
+            responseObserved=False, requestCompleted=False, seen=set(), fills=0,
+            partial=0, full=0, maker=0, taker=0, unknownLiquidity=0,
+            fees={}, missingFee=0, pnl=Decimal(0), missingPNL=0,
+            quantity=Decimal(0), complete=True, malformed=0, duplicates=0,
+            latencySamples=0, latencyTotal=0.0)
+        return True
+
+    def response(self, clientOrderId, received_ms, *, observed=True, outcome=None):
+        row = self._orders.get(clientOrderId)
+        if row is not None and not row['requestCompleted']:
+            row['requestCompleted'] = True
+            row['responseObserved'] = observed is True
+            row['response'] = _duration(row['sent'], received_ms) if observed is True else None
+            if row['outcome'] == 'pending':
+                row['outcome'] = outcome if outcome in ('acknowledged', 'rejected', 'unknown') else 'unknown'
+
+    def gap(self):
+        self._gaps += 1
+        for row in self._orders.values():
+            row['complete'] = False
+
+    def observe(self, event, received_ms):
+        if event.get('e') != 'ORDER_TRADE_UPDATE' or not isinstance(event.get('o'), dict):
+            return
+        order = event['o']
+        identity = order.get('c')
+        if type(identity) is not str:
+            return
+        row = self._orders.get(identity)
+        if row is None or order.get('s') != row['symbol']:
+            return
+        status = order.get('X')
+        if order.get('x') != 'TRADE':
+            if (status in ('NEW', 'CANCELED', 'REJECTED', 'EXPIRED', 'EXPIRED_IN_MATCH')
+                    and row['status'] not in ('FILLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'EXPIRED_IN_MATCH')):
+                row['status'] = status
+                row['outcome'] = 'rejected' if status == 'REJECTED' else 'confirmed'
+            return
+        trade = order.get('t')
+        if type(trade) is not int or trade < 0:
+            row['malformed'] += 1
+            row['complete'] = False
+            return
+        if trade in row['seen']:
+            row['duplicates'] += 1
+            return
+        # Stop rather than evict dedup keys and accidentally count old fills.
+        if len(row['seen']) >= self._capacity:
+            row['malformed'] += 1
+            row['complete'] = False
+            return
+        row['seen'].add(trade)
+        row['fills'] += 1
+        if status in ('PARTIALLY_FILLED', 'FILLED') and row['status'] != 'FILLED':
+            row['status'] = status
+            row['outcome'] = 'confirmed'
+        if status == 'PARTIALLY_FILLED':
+            row['partial'] += 1
+        elif status == 'FILLED':
+            row['full'] += 1
+        liquidity = order.get('m')
+        row['maker' if liquidity is True else 'taker' if liquidity is False else 'unknownLiquidity'] += 1
+        fee = _decimal(order.get('n'))
+        asset = order.get('N')
+        if (fee is None or type(asset) is not str or not 1 <= len(asset) <= 16
+                or not asset.isascii() or not asset.isalnum()):
+            row['missingFee'] += 1
+        else:
+            row['fees'][asset] = row['fees'].get(asset, Decimal(0)) + fee
+        pnl = _decimal(order.get('rp'))
+        if pnl is None:
+            row['missingPNL'] += 1
+        else:
+            row['pnl'] += pnl
+        quantity = _decimal(order.get('l'))
+        cumulative = _decimal(order.get('z'))
+        if quantity is None or quantity <= 0:
+            row['complete'] = False
+        else:
+            row['quantity'] += quantity
+            if cumulative is None or cumulative != row['quantity']:
+                row['complete'] = False
+        latency = _duration(event.get('E'), received_ms)
+        if latency is not None:
+            row['latencySamples'] += 1
+            row['latencyTotal'] += latency
+
+    def checkpoint(self):
+        rows = []
+        for row in self._orders.values():
+            completed = row['complete'] and row['status'] == 'FILLED' and row['full'] > 0
+            rows.append(dict(sequence=row['sequence'], action=row['action'],
+                outcome=row['outcome'], orderStatus=row['status'],
+                symbol=row['symbol'], observedFills=row['fills'],
+                partialFillEvents=row['partial'], fullFillEvents=row['full'],
+                makerFills=row['maker'], takerFills=row['taker'],
+                unknownLiquidityFills=row['unknownLiquidity'],
+                observedCommissionByAsset={key: str(value) for key, value in row['fees'].items()},
+                commissionComplete=completed and not row['missingFee'],
+                missingCommissionFills=row['missingFee'],
+                observedRealizedPNLUSDT=str(row['pnl']) if row['fills'] and row['missingPNL'] < row['fills'] else None,
+                realizedPNLComplete=completed and not row['missingPNL'],
+                missingRealizedPNLFills=row['missingPNL'],
+                observedFillQuantity=str(row['quantity']) if row['fills'] else None,
+                streamCoverageComplete=completed, duplicates=row['duplicates'],
+                malformedFills=row['malformed'], responseObserved=row['responseObserved'],
+                responseRoundTrip_ms=row['response'],
+                eventWallDelaySamples=row['latencySamples'],
+                meanEventWallDelay_ms=(row['latencyTotal']/row['latencySamples'] if row['latencySamples'] else None)))
+        return dict(source='ORDER_TRADE_UPDATE', estimatedFees=False,
+                    registeredOrders=len(rows), rejectedRegistrations=self._rejected,
+                    streamGaps=self._gaps, orders=rows)
+
+    def pendingSummary(self):
+        """Return changed rows with numeric deltas; commit only after logging."""
+        report = self.checkpoint()
+        changes = []
+        numeric = ('observedFills', 'partialFillEvents', 'fullFillEvents', 'makerFills',
+                   'takerFills', 'unknownLiquidityFills', 'missingCommissionFills',
+                   'missingRealizedPNLFills', 'duplicates', 'malformedFills', 'eventWallDelaySamples')
+        for row in report['orders']:
+            previous = self._emitted.get(row['sequence'])
+            if row == previous:
+                continue
+            delta = {key: row[key] for key in ('sequence', 'action', 'outcome', 'orderStatus',
+                'symbol', 'commissionComplete', 'realizedPNLComplete', 'streamCoverageComplete')}
+            delta.update({key: row[key]-(previous[key] if previous else 0) for key in numeric})
+            priorFees = previous['observedCommissionByAsset'] if previous else {}
+            delta['commissionDeltaByAsset'] = {key: str(Decimal(value)-Decimal(priorFees.get(key, '0')))
+                for key, value in row['observedCommissionByAsset'].items()
+                if value != priorFees.get(key)}
+            oldPNL = previous['observedRealizedPNLUSDT'] if previous else None
+            delta['realizedPNLDeltaUSDT'] = (str(Decimal(row['observedRealizedPNLUSDT'])-Decimal(oldPNL or '0'))
+                if row['observedRealizedPNLUSDT'] is not None else None)
+            delta['responseRoundTrip_ms'] = row['responseRoundTrip_ms'] if not previous or not previous['responseObserved'] else None
+            samples = delta['eventWallDelaySamples']
+            previousSamples = previous['eventWallDelaySamples'] if previous else 0
+            previousMean = previous['meanEventWallDelay_ms'] if previous else None
+            delta['meanEventWallDelay_ms'] = ((row['meanEventWallDelay_ms']*row['eventWallDelaySamples']
+                -(previousMean or 0)*previousSamples)/samples if samples else None)
+            changes.append(delta)
+        return dict(source='ORDER_TRADE_UPDATE', orders=changes,
+                    streamGapDelta=self._gaps-self._emittedGaps,
+                    rejectedRegistrationDelta=self._rejected-self._emittedRejected), report
+
+    def commitSummary(self, report):
+        self._emitted = {row['sequence']: row for row in report['orders']}
+        self._emittedGaps = report['streamGaps']
+        self._emittedRejected = report['rejectedRegistrations']

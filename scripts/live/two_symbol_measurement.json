@@ -1,0 +1,43 @@
+{
+  "description": "Disabled review template only. Do not register on an account or use as live approval.",
+  "positions": {
+    "XRPUSDT": {
+      "currencyAnalysisCode": "MEASUREMENT_XRP_ANALYSIS",
+      "tradeConfigurationCode": "MEASUREMENT_XRP_DISABLED",
+      "maxAllocatedBalance": 10,
+      "tradeStatus": false
+    },
+    "RKLBUSDT": {
+      "currencyAnalysisCode": "MEASUREMENT_RKLB_ANALYSIS",
+      "tradeConfigurationCode": "MEASUREMENT_RKLB_DISABLED",
+      "maxAllocatedBalance": 10,
+      "tradeStatus": false
+    }
+  },
+  "tradeConfigurations": {
+    "MEASUREMENT_XRP_DISABLED": {
+      "strategyType": "two_symbol_measurement",
+      "strategyParams": {"enabled": false},
+      "leverage": 1,
+      "isolated": true,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "direction": "LONG",
+      "fullStopLossImmediate": null,
+      "fullStopLossClose": null,
+      "postStopLossReentry": false
+    },
+    "MEASUREMENT_RKLB_DISABLED": {
+      "strategyType": "two_symbol_measurement",
+      "strategyParams": {"enabled": false},
+      "leverage": 1,
+      "isolated": true,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0,
+      "direction": "LONG",
+      "fullStopLossImmediate": null,
+      "fullStopLossClose": null,
+      "postStopLossReentry": false
+    }
+  }
+}
