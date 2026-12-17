@@ -17,7 +17,7 @@ import queue
 import secrets
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import test_live_paper as paper
 from paper_accounts import _dpapi, PaperSafetyError
@@ -306,13 +306,63 @@ def provision(client, mode, receipt):
 
 def emit_status(state):
     # Runtime identity token, password, receipt and arbitrary error text excluded.
-    print(json.dumps({'event': 'measurement_paper04', 'observerEpochSeconds': time.time(),
+    def diagnostic(value):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        if isinstance(value, dict):
+            return {key: diagnostic(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [diagnostic(item) for item in value]
+        return value
+    print(json.dumps(diagnostic({'event': 'measurement_paper04', 'observerEpochSeconds': time.time(),
         'id': ACCOUNT, 'exists': state.get('exists'),
         'tradeStatus': state.get('tradeStatus'), 'assets': state.get('assets'),
-        'positions': state.get('positions'), 'measurement': state.get('measurement')}, allow_nan=False), flush=True)
+        'analysis': [{key: row.get(key) for key in (
+            'code', 'symbol', 'configurationCode', 'status', 'chronologicalStatus',
+            'lastReceived', 'generalIndicatorCount', 'generalIndicatorsReady')}
+            for row in state.get('analysis', []) if isinstance(row, dict) and row.get('code') in ANALYSES.values()],
+        'positions': state.get('positions'), 'measurement': state.get('measurement')}), allow_nan=False), flush=True)
 
 
 class MeasurementPaperRunnerTests(unittest.TestCase):
+    def test_status_analysis_output_contains_only_expected_codes_and_fields(self):
+        fields = {'code', 'symbol', 'configurationCode', 'status', 'chronologicalStatus',
+                  'lastReceived', 'generalIndicatorCount', 'generalIndicatorsReady'}
+        state = {'analysis': [
+            {'code': ANALYSES[symbol], 'symbol': symbol, 'configurationCode': ANALYSIS_CONFIGS[symbol],
+             'status': 'RUNNING', 'chronologicalStatus': 'stale', 'lastReceived': 123,
+             'generalIndicatorCount': 1, 'generalIndicatorsReady': 0,
+             'appliedAccounts': ['PRIVATE_ACCOUNT'], 'apiKey': 'PRIVATE_KEY'} for symbol in SYMBOLS] +
+            [{'code': 'PRIVATE_OTHER_ANALYSIS', 'symbol': 'OTHERUSDT'}]}
+        with patch('builtins.print') as output:
+            emit_status(state)
+        encoded = output.call_args.args[0]
+        report = json.loads(encoded)
+        self.assertEqual({row['code'] for row in report['analysis']}, set(ANALYSES.values()))
+        self.assertTrue(all(set(row) == fields for row in report['analysis']))
+        self.assertEqual(report['analysis'][0]['chronologicalStatus'], 'stale')
+        self.assertEqual(report['analysis'][0]['lastReceived'], 123)
+        self.assertNotIn('PRIVATE', encoded)
+        self.assertEqual(state['analysis'][0]['apiKey'], 'PRIVATE_KEY')
+
+    def test_status_nonfinite_diagnostics_are_null_without_changing_source(self):
+        state = {'exists': True, 'runtimeToken': 'PRIVATE_TOKEN', 'password': 'PRIVATE_PASSWORD',
+                 'assets': {'USDT': {'availableBalance': float('inf'), 'walletBalance': 50.0}},
+                 'positions': {'XRPUSDT': {'liquidationPrice': float('-inf'), 'quantity': 0.0}},
+                 'measurement': {'samples': [float('nan'), 1.0], 'armed': False}}
+        with patch('builtins.print') as output:
+            emit_status(state)
+        encoded = output.call_args.args[0]
+        report = json.loads(encoded)
+        self.assertIsNone(report['assets']['USDT']['availableBalance'])
+        self.assertIsNone(report['positions']['XRPUSDT']['liquidationPrice'])
+        self.assertEqual(report['measurement']['samples'], [None, 1.0])
+        self.assertEqual(report['assets']['USDT']['walletBalance'], 50.0)
+        self.assertTrue(math.isinf(state['assets']['USDT']['availableBalance']))
+        self.assertTrue(math.isnan(state['measurement']['samples'][0]))
+        self.assertNotIn('PRIVATE', encoded)
+        self.assertIn('observerEpochSeconds', report)
+
     def test_fourth_client_requires_exact_original_fifty_plus_rklb_both_flags(self):
         client = MeasurementClient.__new__(MeasurementClient)
         client.symbols = ['XRPUSDT'] + ['OFFLINE%02dUSDT' % i for i in range(49)]
