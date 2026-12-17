@@ -904,18 +904,24 @@ class Worker:
                 not -_STORAGE_TIME_BOUND_MAX <= value <= _STORAGE_TIME_BOUND_MAX for value in timestamps):
             return (rows,)
         # Dense pages keep their original SELECT; sort only when a week-sized
-        # gap is possible, and split at most once at the largest actual gap.
+        # gap is possible, and split at most twice at the largest actual gaps.
         if max(timestamps)-min(timestamps) <= 7*86400:
             return (rows,)
         ordered = sorted(set(timestamps))
-        largest_gap = 7*86400
-        split_at = None
+        gaps = []
         for first, last in zip(ordered, ordered[1:]):
-            if last-first > largest_gap:
-                largest_gap = last-first
-                split_at = first
-        if split_at is None:
+            if last-first > 7*86400:
+                gaps.append((last-first, first))
+        if not gaps:
             return (rows,)
+        gaps.sort(key=lambda gap: gap[0], reverse=True)
+        split_at = sorted(first for gap, first in gaps[:2])
+        if 1 < len(split_at):
+            first, last = split_at
+            return ([row for row in rows if row[0] <= first],
+                    [row for row in rows if first < row[0] <= last],
+                    [row for row in rows if row[0] > last])
+        split_at = split_at[0]
         return ([row for row in rows if row[0] <= split_at],
                 [row for row in rows if row[0] > split_at])
 

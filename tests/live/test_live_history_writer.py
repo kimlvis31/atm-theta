@@ -20,6 +20,11 @@ unrelated locked middle chunk; baseline must wait and current behavior is report
 as observed (wait or avoidance), without treating a reproduced wait as avoidance.
 ATM_DIAG_STORAGE_LIVE_SHAPE=1 selects 50 symbols at 03:15/03:16 (100 rows).
 ATM_DIAG_STORAGE_AA=1 uses c1aad6f for both labels to measure timing noise.
+ATM_DIAG_STORAGE_THREE=1 uses b15f30e by default and three synthetic 50-symbol
+minutes in 2022-01/2022-12/2026-12, all in one page. The locked unrelated chunk
+is between the first two minutes, inside the interval left by a single split.
+This models the observed three write chunks; it does not assert that the lab
+reproduces the observed 49 reads or the production transaction's exact timings.
 Timing uses 16 randomized, balanced pairs; resets and verification are untimed.
 Run: python tests/run_tests.py test_live_history_writer
 
@@ -557,9 +562,12 @@ class StorageChunkBoundsTests(unittest.TestCase):
         root = Path(subprocess.check_output(
             ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
         sparse = os.environ.get('ATM_DIAG_STORAGE_SPARSE') == '1'
+        three = os.environ.get('ATM_DIAG_STORAGE_THREE') == '1'
         aa = os.environ.get('ATM_DIAG_STORAGE_AA') == '1'
-        baseline_ref = os.environ.get('ATM_DIAG_STORAGE_BASELINE') or ('c1aad6f' if sparse or aa else 'fc85713')
-        self.assertIn(baseline_ref, ('fc85713', 'c1aad6f'), 'Only fixed reviewed baseline revisions are allowed')
+        self.assertFalse(three and (sparse or aa), 'Three-window mode must be selected separately from sparse/A/A')
+        baseline_ref = os.environ.get('ATM_DIAG_STORAGE_BASELINE') or (
+            'b15f30e' if three else ('c1aad6f' if sparse or aa else 'fc85713'))
+        self.assertIn(baseline_ref, ('fc85713', 'c1aad6f', 'b15f30e'), 'Only fixed reviewed baseline revisions are allowed')
         if aa:
             self.assertEqual(baseline_ref, 'c1aad6f', 'A/A requires the same c1aad6f baseline for both labels')
         revision = subprocess.check_output(
@@ -571,13 +579,19 @@ class StorageChunkBoundsTests(unittest.TestCase):
         original.__file__ = str(source)
         exec(compile(baseline, str(source)+'@'+revision, 'exec'), original.__dict__)
         variants = {'old': original, 'new': original if aa else market}
-        live_shape = sparse or os.environ.get('ATM_DIAG_STORAGE_LIVE_SHAPE') == '1'
-        count, pairs = (100 if live_shape else 1001), 16
+        live_shape = three or sparse or os.environ.get('ATM_DIAG_STORAGE_LIVE_SHAPE') == '1'
+        count, pairs = (150 if three else (100 if live_shape else 1001)), 16
         symbols = tuple(f'BOUNDS_{index:02d}' for index in range(50)) if live_shape else ('BOUNDS_A', 'BOUNDS_B')
+        three_ticks = tuple(int(datetime(year, month, 1, 9, 13, tzinfo=timezone.utc).timestamp())
+                            for year, month in ((2022, 1), (2022, 12), (2026, 12)))
         start = T if sparse else (T+3*3600+15*60 if live_shape else T)
         end = start+(33*7*86400 if sparse else (60 if live_shape else (count-1)*60))+59
+        if three:
+            start, end = three_ticks[0], three_ticks[-1]+59
 
         def coordinates(index):
+            if three:
+                return (three_ticks[index//50], symbols[index % 50])
             if sparse:
                 return (T+(index//50)*33*7*86400, symbols[index % 50])
             return (start+(index//50)*60, symbols[index % 50]) if live_shape else (T+index*60, symbols[index % 2])
@@ -612,7 +626,9 @@ class StorageChunkBoundsTests(unittest.TestCase):
                         cur.execute('SELECT alter_job(%s,scheduled=>false)', (job,))
                     for target in seed:
                         table = target+'s'
-                        ancient = ([(T+(week+1)*7*86400, 'BOUNDS_MIDDLE') for week in range(32)]
+                        ancient = ([(start+(week+1)*7*86400, 'BOUNDS_MIDDLE') for week in range(32)]
+                                   if three else
+                                   [(T+(week+1)*7*86400, 'BOUNDS_MIDDLE') for week in range(32)]
                                    if sparse else [(T-(week+4)*7*86400, 'BOUNDS_OLD') for week in range(32)])
                         execute_values(cur, sql.SQL('INSERT INTO {}(time,symbol) VALUES %s').format(
                             sql.Identifier(table)).as_string(cur), ancient,
@@ -659,7 +675,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
                     conn.commit()
                     return result
 
-                labels = (('metric_conflict', 'metric_readback', 'write_metric') if sparse else
+                labels = (('metric_conflict', 'metric_readback', 'write_metric') if sparse or three else
                           ('write_kline', 'metric_conflict', 'metric_readback', 'write_metric'))
                 snapshots = {}
                 for name, module in variants.items():
@@ -668,8 +684,24 @@ class StorageChunkBoundsTests(unittest.TestCase):
                         for offset in range(0, count, 1000):
                             page = incoming['metric'][offset:offset+1000]
                             groups = split(page)
-                            self.assertEqual(len(groups), 2 if sparse else 1)
-                            if not sparse:
+                            if three:
+                                flattened = [row for group in groups for row in group]
+                                self.assertEqual(sorted(flattened), sorted(page), 'Splitting must retain every row')
+                                spans = [(min(row[0] for row in group), max(row[0] for row in group))
+                                         for group in groups]
+                                residual = any(low <= three_ticks[0] and high >= three_ticks[1]
+                                               for low, high in spans)
+                                if name == 'old' and baseline_ref == 'b15f30e':
+                                    self.assertEqual(len(groups), 2)
+                                    self.assertTrue(residual, 'Single split must retain the first interval')
+                                if name == 'new' and baseline_ref == 'b15f30e':
+                                    self.assertEqual(len(groups), 3)
+                                    self.assertFalse(residual, 'Three-window splitting must remove the first interval')
+                                print(f'CHUNK_BOUNDS three_windows variant={name} groups={len(groups)} '
+                                      f'spans={spans} first_gap_retained={residual}', flush=True)
+                            else:
+                                self.assertEqual(len(groups), 2 if sparse else 1)
+                            if not sparse and not three:
                                 self.assertIs(groups[0], page, 'Dense and live input must retain the original page')
                     reset('metric')
                     self.assertEqual(operation('metric_conflict', module),
@@ -707,11 +739,12 @@ class StorageChunkBoundsTests(unittest.TestCase):
                     target = 'metric' if 'metric' in label else 'kline'
                     reset(target)
                     with locker.cursor() as lockcur:
-                        if sparse:
+                        if sparse or three:
                             lockcur.execute('SELECT chunk_schema,chunk_name FROM timescaledb_information.chunks '
                                             'WHERE hypertable_schema=%s AND hypertable_name=%s '
                                             'AND range_start>to_timestamp(%s) AND range_end<to_timestamp(%s) '
-                                            'ORDER BY range_start LIMIT 1', (schema, target+'s', start, end))
+                                            'ORDER BY range_start LIMIT 1',
+                                            (schema, target+'s', start, three_ticks[1] if three else end))
                         else:
                             lockcur.execute('SELECT chunk_schema,chunk_name FROM timescaledb_information.chunks '
                                             'WHERE hypertable_schema=%s AND hypertable_name=%s '
@@ -735,15 +768,19 @@ class StorageChunkBoundsTests(unittest.TestCase):
                             elapsed = time.perf_counter()-began
                             print(f'CHUNK_BOUNDS lock path={label} variant={name} pgcode={code} '
                                   f'elapsed_s={elapsed:.6f} chunk={chunk[0]}.{chunk[1]}', flush=True)
-                            if sparse:
-                                if name == 'old' or aa:
-                                    self.assertEqual(code, '55P03', 'Sparse baseline must reproduce the middle chunk wait')
+                            if sparse or three:
+                                if three and baseline_ref == 'b15f30e' and name == 'new':
+                                    self.assertIsNone(code, 'Current three-window paths must avoid the middle chunk')
+                                if sparse and baseline_ref == 'b15f30e':
+                                    self.assertIsNone(code, 'Both b15f30e/current two-window variants must avoid the middle chunk')
+                                elif name == 'old' or aa:
+                                    self.assertEqual(code, '55P03', 'Baseline must reproduce the middle chunk wait')
                                 else:
                                     self.assertIn(code, (None, '55P03'), 'Current sparse diagnostic must complete or reproduce the lock wait')
                                 observed = 'lock_wait_reproduced' if code == '55P03' else 'lock_avoided'
                                 print(f'CHUNK_BOUNDS sparse_observation path={label} variant={name} '
                                       f'observed={observed} lock_avoidance_success={code is None}', flush=True)
-                            elif baseline_ref == 'c1aad6f':
+                            elif baseline_ref in ('c1aad6f', 'b15f30e'):
                                 self.assertIsNone(code, 'Both bounded dense/live variants must avoid unrelated ancient chunks')
                             elif name == 'old' and live_shape:
                                 self.assertIn(code, (None, '55P03'),
@@ -844,7 +881,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
                           'saved_unique_rows=3 duplicate_partial_repairs_and_dummy_ranges=identical', flush=True)
 
                 print(f'CHUNK_BOUNDS baseline={revision} recent_rows={count} symbols={len(symbols)} '
-                      f'live_shape={live_shape} sparse={sparse} aa={aa} unrelated_chunks_per_table=32 '
+                      f'live_shape={live_shape} sparse={sparse} three={three} aa={aa} unrelated_chunks_per_table=32 '
                       'correctness=identical_unordered_null_repairs_and_dummy_ranges '
                       'scope=isolated_uncompressed_synthetic_SQL_no_live_loop_or_production_DB; '
                       'full_write timings include conflict diagnosis, repair, optional partial metric readback, commit; '
