@@ -104,6 +104,7 @@ _TRADE_ANALYSISHANDLINGFILTER_KLINECLOSEPRICE = 0.005
 _TRADE_MAXIMUMOCRGENERATIONATTEMPTS           = 5
 _TRADE_TRADEHANDLER_LIFETIME_NS               = int(KLINTERVAL_S*1e9/5)
 _TRADE_OPENORDERDETECTIONTHRESHOLD_NS         = int(20*1e9)
+_ACCOUNT_CONTROL_TIMEOUT_NS                  = int(60*1e9)
 #Trade Constants END ------------------------------------------------------------------------------
 
 
@@ -154,6 +155,9 @@ class Account:
         #[4]: Request Control
         self.__binanceInstanceGeneration_rID    = None
         self.__binanceInstanceGeneration_result = None
+        self.__accountControlRequest            = None
+        self.__accountControlResult             = None
+        self.__tradeStatusClearRequired         = False
 
         #[5]: Periodic Report
         self.__periodicReport                  = None
@@ -218,11 +222,7 @@ class Account:
         fr_failType = functionResult.get('failType',     None)
         fr_eMsg     = functionResult.get('errorMessage', None)
         if fr_result:
-            #[3-1]: Stale OCRs & Trade Handlers Clearing (ATM Orders Have Been Cancelled On The Server Side)
-            for position in self.__positions.values():
-                position['_orderCreationRequest'] = None
-                position['_tradeHandlers'].clear()
-            #[3-2]: Status Update & Announcement
+            #[3-1]: Status Update & Announcement
             self.__status = ACCOUNT_STATUS_ACTIVE
             self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
                                     prdAddress    = ('ACCOUNTS', self.__localID, 'status'), 
@@ -247,12 +247,44 @@ class Account:
         self.__binanceInstanceGeneration_result = {'result':  fr_result,
                                                    'message': rb_msg}
     
+    def __farr_onATMOpenOrdersCancellationResponse(self, responder, requestID, functionResult):
+        control = self.__accountControlRequest
+        if responder != 'BINANCEAPI' or control is None or requestID != control['requestID']:
+            return
+        if control['stage'] != 'CANCELING':
+            return
+        control['requestID'] = None
+        if not isinstance(functionResult, dict) or functionResult.get('result') is not True:
+            message = functionResult.get('failType', 'Invalid Cancellation Response') if isinstance(functionResult, dict) else 'Cancellation Confirmation Failed'
+            self.__completeAccountControl(False, message)
+            return
+        control['stage'] = 'SETTLING'
+
+    def __farr_onAccountInstanceRemovalResponse(self, responder, requestID, functionResult):
+        control = self.__accountControlRequest
+        if responder != 'BINANCEAPI' or control is None or requestID != control['requestID']:
+            return
+        if control['stage'] != 'REMOVING':
+            return
+        control['requestID'] = None
+        if not isinstance(functionResult, dict) or functionResult.get('result') is not True:
+            message = functionResult.get('failType', 'Invalid Removal Response') if isinstance(functionResult, dict) else 'Account Instance Removal Confirmation Failed'
+            self.__completeAccountControl(False, message)
+            return
+        if control['operation'] == 'REMOVEACCOUNT':
+            self.__removeAccountData()
+        else:
+            self.__deactivateAccountData()
+        self.__completeAccountControl(True, None)
+
     def __farr_onPositionControlResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
         if responder != 'BINANCEAPI':
             return
         
         #[2]: ID Check
+        if not isinstance(functionResult, dict):
+            return
         if functionResult['localID'] != self.__localID:
             return
         
@@ -1139,6 +1171,9 @@ class Account:
             position['tradeStatus'] = False
     
     def __requestMarginTypeAndLeverageUpdate(self, symbol):
+        control = self.__accountControlRequest
+        if control is not None and control['operation'] in ('DEACTIVATEACCOUNT', 'REMOVEACCOUNT'):
+            return
         #[1]: Instances
         iID      = self.__localID
         aType    = self.__accountType
@@ -1534,6 +1569,10 @@ class Account:
             position['_tradeHandlers_genCounter'] += 1
     
     def __processTradeHandlers(self):
+        if self.__accountType == ACCOUNT_TYPE_ACTUAL and (not self.__tradeStatus or self.__accountControlRequest is not None):
+            for position in self.__positions.values():
+                position['_tradeHandlers'].clear()
+            return
         #[1]: Instances
         lID        = self.__localID
         tcs_loaded = self.__tradeConfigurations_loaded
@@ -2043,6 +2082,9 @@ class Account:
         precisions = position['precisions']
 
         #[2]: OCR Check
+        if (aType == ACCOUNT_TYPE_ACTUAL and ipcRID is None
+                and (not self.__tradeStatus or self.__accountControlRequest is not None)):
+            return False
         if position['_orderCreationRequest'] is not None: 
             self.__logger(message = (f"OCR Generation Failed - OCR Not Empty.\n"
                                      f" * Local ID:          {lID}\n"
@@ -2424,6 +2466,11 @@ class Account:
             #[3-1-7]: Disruption Detected, Terminate
             if quantity_delta_unknown != 0 and ocrHandler[0] in ('REGENERATE', 'WAIT'): 
                 ocrHandler = ('TERMINATE', 'UNKNOWNTRADEDETECTED')  #Terminate on Disruption
+
+            if (self.__accountType == ACCOUNT_TYPE_ACTUAL and ocr['forceClearRID'] is None
+                    and (not self.__tradeStatus or self.__accountControlRequest is not None)
+                    and ocrHandler[0] == 'REGENERATE'):
+                ocrHandler = ('TERMINATE', 'MASTERTRADESTOPPED')
 
             #[3-1-8]: OCR Handling
             oh_type, oh_cause = ocrHandler
@@ -2873,6 +2920,11 @@ class Account:
         if self.__binanceInstanceGeneration_rID is not None:
             return {'result':  False, 
                     'message': "Ongoing Request: Binance Instance Generation"}
+        if self.__accountControlRequest is not None or self.__accountControlResult is not None:
+            return {'result': False, 'message': "Ongoing Account Control Request"}
+        if self.__accountType == ACCOUNT_TYPE_ACTUAL:
+            return self.__beginAccountControl(newStatus = False, operation = 'REMOVEACCOUNT',
+                                              cancelOrders = self.__tradeStatus or self.__tradeStatusClearRequired)
         for symbol, position in self.__positions.items():
             if position['_marginTypeControlRequest'] is not None:
                 return {'result':  False, 
@@ -2884,24 +2936,19 @@ class Account:
                 return {'result':  False, 
                         'message': "Ongoing Request: Order Creation"}
         
-        #[3]: Detach From All References
+        self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI',
+                            functionID     = 'removeAccountInstance',
+                            functionParams = {'localID': self.__localID},
+                            farrHandler    = None)
+        self.__removeAccountData()
+        return {'result': True, 'message': None}
+
+    def __removeAccountData(self):
         for symbol in self.__positions:
             self.__unregisterPositionFromCurrencyAnalysis(symbol = symbol)
             self.__unregisterPositionTradeConfiguration(symbol   = symbol)
-        
-        #[4]: Binance Account Instance Removal Request
-        self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI',  
-                            functionID     = 'removeAccountInstance', 
-                            functionParams = {'localID': self.__localID}, 
-                            farrHandler    = None)
-
-        #[5]: Database Account Instance Removal Request
         self.__accountStorage.queueWrite(functionID     = 'removeAccountDescription',
                                          functionParams = {'localID': self.__localID})
-
-        #[6]: Return Result
-        return {'result':  True, 
-                'message': None}
 
     def activate(self, password, encryption, apiKey, secretKey):
         #[1]: Password Check
@@ -2909,6 +2956,9 @@ class Account:
             return {'result':  False, 
                     'message': "Invalid Password"}
         
+        if self.__accountControlRequest is not None or self.__accountControlResult is not None:
+            return {'result': False, 'message': "Ongoing Account Control Request"}
+
         #[2]: Type Check
         if self.__status == ACCOUNT_STATUS_ACTIVE:
             return {'result':  False, 
@@ -2975,26 +3025,28 @@ class Account:
             return {'result':  False, 
                     'message': "Result Buffer Not Retrieved"}
         
-        #[5]: Binance Account Instance Removal Request
-        self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI', 
-                            functionID     = 'removeAccountInstance', 
-                            functionParams = {'localID': self.__localID}, 
+        if self.__accountControlRequest is not None or self.__accountControlResult is not None:
+            return {'result': False, 'message': "Ongoing Account Control Request"}
+        if self.__accountType == ACCOUNT_TYPE_ACTUAL:
+            return self.__beginAccountControl(newStatus = False, operation = 'DEACTIVATEACCOUNT',
+                                              cancelOrders = self.__tradeStatus or self.__tradeStatusClearRequired)
+        self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI',
+                            functionID     = 'removeAccountInstance',
+                            functionParams = {'localID': self.__localID},
                             farrHandler    = None)
-        
-        #[6]: Activation Update & Announcement
+        self.__deactivateAccountData()
+        return {'result': True, 'message': None}
+
+    def __deactivateAccountData(self):
         self.__status = ACCOUNT_STATUS_INACTIVE
-        self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
+        self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
                                 prdAddress    = ('ACCOUNTS', self.__localID, 'status'),
                                 prdContent    = ACCOUNT_STATUS_INACTIVE)
-        self.__ipcA.sendFAR(targetProcess  = 'GUI', 
-                            functionID     = 'onAccountUpdate', 
-                            functionParams = {'updateType':     'UPDATED_STATUS', 
-                                              'updatedContent': self.__localID}, 
+        self.__ipcA.sendFAR(targetProcess  = 'GUI',
+                            functionID     = 'onAccountUpdate',
+                            functionParams = {'updateType':     'UPDATED_STATUS',
+                                              'updatedContent': self.__localID},
                             farrHandler    = None)
-
-        #[7]: Result Return
-        return {'result':  True, 
-                'message': None}
 
     def update(self, assets, positions):
         if self.__paperTimingEnabled():
@@ -3066,26 +3118,115 @@ class Account:
         self.__update(assets = assets_pp, positions = positions_pp)
     
     def setAccountTradeStatus(self, password, newStatus):
-        #[1]: Password Check
+        #[1]: Password & Status Check
         if not self.verifyPassword(password = password):
-            return {'result':  False, 
-                    'message': "Invalid Password"}
+            return {'result': False, 'message': "Invalid Password"}
+        if type(newStatus) is not bool:
+            return {'result': False, 'message': "Invalid Trade Status"}
+        control = self.__accountControlRequest
+        if (control is not None and control['operation'] == 'SETACCOUNTTRADESTATUS'
+                and control['newStatus'] and not newStatus):
+            control['newStatus'] = False
+            self.__announceAccountTradeStatus(False)
+            return {'result': True, 'message': None, 'pending': True, 'superseded': True}
+        if control is not None or self.__accountControlResult is not None:
+            return {'result': False, 'message': "Ongoing Account Control Request"}
+        if self.__accountType == ACCOUNT_TYPE_ACTUAL:
+            if newStatus == self.__tradeStatus and not self.__tradeStatusClearRequired:
+                return {'result': True, 'message': None}
+            if self.__status != ACCOUNT_STATUS_ACTIVE:
+                return {'result': False, 'message': "Account Not Activated"}
+            return self.__beginAccountControl(newStatus = newStatus, operation = 'SETACCOUNTTRADESTATUS', cancelOrders = True)
+        self.__announceAccountTradeStatus(newStatus)
+        return {'result': True, 'message': None}
 
-        #[2]: Trade Status Update & Announcement
+    def __announceAccountTradeStatus(self, newStatus):
         self.__tradeStatus = newStatus
-        self.__ipcA.sendPRDEDIT(targetProcess = 'GUI', 
-                                prdAddress    = ('ACCOUNTS', self.__localID, 'tradeStatus'), 
+        self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
+                                prdAddress    = ('ACCOUNTS', self.__localID, 'tradeStatus'),
                                 prdContent    = newStatus)
-        self.__ipcA.sendFAR(targetProcess  = 'GUI', 
-                            functionID     = 'onAccountUpdate', 
-                            functionParams = {'updateType':     'UPDATED_TRADESTATUS', 
-                                              'updatedContent': self.__localID}, 
+        self.__ipcA.sendFAR(targetProcess  = 'GUI',
+                            functionID     = 'onAccountUpdate',
+                            functionParams = {'updateType':     'UPDATED_TRADESTATUS',
+                                              'updatedContent': self.__localID},
                             farrHandler    = None)
 
-        #[3]: Result Return
-        return {'result':  True,
-                'message': None}
-    
+    def __beginAccountControl(self, newStatus, operation, cancelOrders):
+        if not newStatus:
+            self.__announceAccountTradeStatus(False)
+        for position in self.__positions.values():
+            position['_tradeHandlers'].clear()
+        self.__accountControlRequest = {'operation': operation,
+                                        'newStatus': newStatus,
+                                        'stage': 'CANCELING' if cancelOrders else 'SETTLING',
+                                        'requestID': None,
+                                        'started_ns': time.monotonic_ns()}
+        if cancelOrders:
+            self.__tradeStatusClearRequired = True
+            # Preserve create callbacks and fills until normal account updates settle them.
+            for symbol, position in self.__positions.items():
+                ocr = position['_orderCreationRequest']
+                if ocr is None or ocr.get('createDispatchID') is not None:
+                    continue
+                ocr['createDispatchID'] = ocr['dispatchID']
+                if ocr['results']:
+                    previous = dict(ocr['results'][-1], localID = self.__localID, positionSymbol = symbol)
+                    fill = self.__getMatchingOrderResult(functionResult = previous, ocr = ocr, allowCanceled = True, allowOpen = True)
+                    ocr['fillResult'] = fill.copy() if fill is not None else None
+            requestID = self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI',
+                                            functionID     = 'cancelATMOpenOrders',
+                                            functionParams = {'localID': self.__localID},
+                                            farrHandler    = self.__farr_onATMOpenOrdersCancellationResponse)
+            if requestID is None:
+                self.__accountControlRequest = None
+                return {'result': False, 'message': "Cancellation Request Dispatch Failed"}
+            self.__accountControlRequest['requestID'] = requestID
+        return {'result': True, 'message': None, 'pending': True}
+
+    def __completeAccountControl(self, result, message):
+        control = self.__accountControlRequest
+        self.__accountControlRequest = None
+        if result:
+            self.__tradeStatusClearRequired = False
+            if control['operation'] == 'SETACCOUNTTRADESTATUS':
+                self.__announceAccountTradeStatus(control['newStatus'])
+        self.__accountControlResult = {'result': result, 'message': message}
+
+    def processAccountControl(self):
+        control = self.__accountControlRequest
+        if control is None:
+            return
+        if _ACCOUNT_CONTROL_TIMEOUT_NS <= time.monotonic_ns()-control['started_ns']:
+            if control['requestID'] is not None:
+                self.__ipcA.cancelFAR(control['requestID'])
+            self.__completeAccountControl(False, "Account Control Confirmation Timed Out")
+            return
+        if control['stage'] != 'SETTLING':
+            return
+        if any(position['_orderCreationRequest'] is not None for position in self.__positions.values()):
+            return
+        if control['operation'] == 'SETACCOUNTTRADESTATUS':
+            self.__completeAccountControl(True, None)
+            return
+        if any(position['_marginTypeControlRequest'] is not None or position['_leverageControlRequest'] is not None
+               for position in self.__positions.values()):
+            return
+        self.__tradeStatusClearRequired = False
+        control['stage'] = 'REMOVING'
+        requestID = self.__ipcA.sendFAR(targetProcess  = 'BINANCEAPI',
+                                        functionID     = 'removeAccountInstance',
+                                        functionParams = {'localID': self.__localID},
+                                        farrHandler    = self.__farr_onAccountInstanceRemovalResponse)
+        if requestID is None:
+            self.__completeAccountControl(False, "Account Instance Removal Request Dispatch Failed")
+            return
+        control['requestID'] = requestID
+
+    def getAccountControlResult(self):
+        result = self.__accountControlResult
+        self.__accountControlResult = None
+        return result
+
     def transferBalance(self, password, assetName, amount):
         #[1]: Password Check
         if not self.verifyPassword(password = password):
@@ -3137,6 +3278,11 @@ class Account:
         if not self.verifyPassword(password = password):
             return {'result':  False, 
                     'message': "Invalid Password"}
+
+        control = self.__accountControlRequest
+        if (self.__accountType == ACCOUNT_TYPE_ACTUAL and control is not None
+                and control['stage'] == 'REMOVING'):
+            return {'result': False, 'message': "Ongoing Account Instance Removal"}
 
         #[2]: Trade Handlers Clearing
         position = self.__positions[symbol]

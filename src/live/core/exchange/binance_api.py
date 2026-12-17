@@ -284,6 +284,7 @@ class BinanceAPIManager:
         #---TRADEMANAGER
         self.ipcA.addFARHandler('generateAccountInstance', self.__far_generateAccountInstance, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('removeAccountInstance',   self.__far_removeAccountInstance,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('cancelATMOpenOrders',      self.__far_cancelATMOpenOrders,      executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('setPositionMarginType',   self.__far_setPositionMarginType,   executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('setPositionLeverage',     self.__far_setPositionLeverage,     executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('createOrder',             self.__far_createOrder,             executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)
@@ -4515,12 +4516,15 @@ class BinanceAPIManager:
         self.__binance_activatedAccounts_lastDataRead_ns = t_current_ns
         self.__binance_activatedAccounts_dataReadRequest = False
     
-    def __checkCreatedOrdersCompletion(self):
+    def __checkCreatedOrdersCompletion(self, localID = None):
         #[1]: Check Setup
         completedOrders = []
+        completionFailed = False
 
         #[2]: Check Loop
         for coID, createdOrder in self.__binance_createdOrders.items():
+            if localID is not None and createdOrder['localID'] != localID:
+                continue
             #[2-1]: Last Check Time
             t_current_ns = time.perf_counter_ns()
             if not (_BINANCE_CREATEDORDERCHECKINTERVAL_NS <= t_current_ns-createdOrder['lastCheckTime']): 
@@ -4645,6 +4649,8 @@ class BinanceAPIManager:
                 #---Confirmed:   A Previously Seen Order Vanished (State Unknown, Must Not Regenerate)
                 if createdOrder['unconfirmed'] and not createdOrder.get('hadCheckError'): fr_failType = 'NOTPLACED'
                 else:                           fr_failType = 'ORDERSTATEUNKNOWN'
+                if fr_failType == 'ORDERSTATEUNKNOWN':
+                    completionFailed = True
 
                 #[2-4-2-2-3]: Response Dispatch
                 self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
@@ -4671,6 +4677,7 @@ class BinanceAPIManager:
                     continue
 
                 #[2-4-2-3-2]: Response Dispatch (State Unknown, Must Not Regenerate)
+                completionFailed = True
                 self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
                                    functionResult = {'localID':        createdOrder['localID'], 
                                                      'positionSymbol': createdOrder['positionSymbol'], 
@@ -4689,6 +4696,7 @@ class BinanceAPIManager:
         #[3]: Completed Orders Clearing
         for coID in completedOrders: 
             del self.__binance_createdOrders[coID]
+        return not completionFailed
 
     def __removeCreatedOrders(self, localID):
         #[1]: Instances
@@ -4699,22 +4707,30 @@ class BinanceAPIManager:
         for coID in coIDs_remove:
             del cos[coID]
 
-    def __cancelATMOpenOrders(self, client):
+    def __cancelATMOpenOrders(self, client, localID):
         #[1]: Open Orders Fetch
         #---[1-1]: API Rate Limit Check (All-Symbol Open Orders Query)
         if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_REQUESTWEIGHT, 
                                         weight    = 40, 
                                         extraOnly = False, 
                                         apply     = True):
-            return (False, "API Rate Limit Reached On Open Orders Fetch")
+            return (False, 'APIRATELIMITREACHED')
         #---[1-2]: Fetch
         try:
             openOrders = client.futures_get_open_orders()
-        except Exception as e:
-            return (False, f"Open Orders Fetch Failed: {e}")
+        except Exception:
+            return (False, 'OPENORDERSFETCHFAILED')
+        #---[1-3]: Validate Before Cancelling Any Orders
+        if not isinstance(openOrders, list):
+            return (False, 'OPENORDERSRESPONSEINVALID')
+        for oo in openOrders:
+            if not isinstance(oo, dict) or not isinstance(oo.get('clientOrderId'), str):
+                return (False, 'OPENORDERSRESPONSEINVALID')
+            if oo['clientOrderId'].startswith('ATMTHETA') and (not isinstance(oo.get('symbol'), str) or not oo['symbol']):
+                return (False, 'OPENORDERSRESPONSEINVALID')
     
         #[2]: ATM Orders Cancellation
-        failures = []
+        failed = False
         for oo in openOrders:
             #[2-1]: ATM Order Check
             coID = oo['clientOrderId']
@@ -4723,23 +4739,43 @@ class BinanceAPIManager:
 
             #[2-2]: API Rate Limit Check
             if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_ORDERS, weight = 1, apply = True):
-                failures.append(f"{oo['symbol']}/{coID}: API Rate Limit Reached")
-                continue
+                return (False, 'APIRATELIMITREACHED')
 
             #[2-3]: Cancellation
             try:
-                client.futures_cancel_order(symbol            = oo['symbol'],
-                                            origClientOrderId = coID)
+                orderResponse = client.futures_cancel_order(symbol            = oo['symbol'],
+                                                            origClientOrderId = coID)
             except binance.exceptions.BinanceAPIException as e:
-                if e.code == -2011: #Unknown Order (Already Filled Or Cancelled)
-                    continue
-                failures.append(f"{oo['symbol']}/{coID}: {e}")
-            except Exception as e:
-                failures.append(f"{oo['symbol']}/{coID}: {e}")
+                tracker = self.__binance_createdOrders.get(coID)
+                if (e.code == -2011 and tracker is not None
+                        and tracker['localID'] == localID and tracker['positionSymbol'] == oo['symbol']):
+                    continue #The Existing Tracker Must Confirm The Final State
+                failed = True
+                continue
+            except Exception:
+                failed = True
+                continue
+
+            #[2-4]: Explicit Final-State Validation (Untracked Orders Have No Later Status Check)
+            try:
+                executed = float(orderResponse['executedQty'])
+                original = float(orderResponse['origQty'])
+                if (orderResponse['clientOrderId'] != coID
+                        or orderResponse['symbol'] != oo['symbol']
+                        or not _BINANCE_ORDERSTATUS_INTERPRETATION[orderResponse['status']]
+                        or orderResponse['side'] not in ('BUY', 'SELL') or not orderResponse['type']
+                        or ('side' in oo and orderResponse['side'] != oo['side'])
+                        or ('type' in oo and orderResponse['type'] != oo['type'])
+                        or ('origQty' in oo and original != float(oo['origQty']))
+                        or not math.isfinite(original) or not (0 <= executed <= original)
+                        or (orderResponse['status'] == 'FILLED' and executed != original)):
+                    failed = True
+            except (KeyError, TypeError, ValueError, OverflowError):
+                failed = True
     
         #[3]: Result Return
-        if failures:
-            return (False, "; ".join(failures))
+        if failed:
+            return (False, 'CANCELORDERFAILED')
         return (True, None)
 
     @staticmethod
@@ -6451,7 +6487,9 @@ class BinanceAPIManager:
         if not self.__connection_serverAvailable:
             return {'result': False, 'failType': 'SERVERUNAVAILABLE'}
         
-        #[3]: Activation Number Check
+        #[3]: Pending Order And Activation Number Checks
+        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+            return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
         if not (len(self.__binance_activatedAccounts_LocalIDs) < self.__binance_activatedAccounts_maxActivation):
             return {'result': False, 'failType': 'MAXACTIVATIONREACHED'}
         
@@ -6471,54 +6509,65 @@ class BinanceAPIManager:
         if not newAccount_enableFutures:
             return {'result': False, 'failType': 'FUTURESDISABLED'}
 
-        #[7]: ATM Open Orders Clearing (Orders From A Previous Session Are No Longer Tracked)
-        cancelResult, cancelErrMsg = self.__cancelATMOpenOrders(client = newAccount)
-        if not cancelResult:
-            return {'result': False, 'failType': 'OPENORDERCLEARFAILED', 'errorMessage': cancelErrMsg}
-
-        #[8]: Stale Created Orders Tracking Removal
-        self.__removeCreatedOrders(localID = localID)
-        
-        #[9]: Finally
+        #[7]: Finally
         self.__binance_client_users[localID] = {'accountInstance':           newAccount,
                                                 'nConsecutiveDataReadFails': 0}
-        #---[9-1]: Local ID, Data Read Request
+        #---[7-1]: Local ID, Data Read Request
         self.__binance_activatedAccounts_LocalIDs.add(localID)
         self.__binance_activatedAccounts_dataReadRequest = True
-        #---[9-2]: Read Interval
+        #---[7-2]: Read Interval
         self.__computeActivatedAccountsDataReadInterval()
-        #---[9-3]: Result Return
+        #---[7-3]: Result Return
         return {'result': True, 'failType': None}
     
-    def __far_removeAccountInstance(self, requester, localID):
+    def __far_removeAccountInstance(self, requester, requestID = None, localID = None):
         #[1]: Source Check
         if requester != 'TRADEMANAGER': 
-            return
+            return {'result': False, 'failType': 'INVALIDREQUESTER'}
 
-        #[2]: ID Check
-        clientUser = self.__binance_client_users.get(localID, None)
-        if clientUser is None:
-            return
+        #[2]: ID And Pending Order Checks
+        if localID not in self.__binance_client_users:
+            return {'result': True, 'failType': None}
+        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+            return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
 
-        #[3]: ATM Open Orders Clearing (Best Effort, Re-Attempted On Next Activation)
-        cancelResult, cancelErrMsg = self.__cancelATMOpenOrders(client = clientUser['accountInstance'])
-        if not cancelResult:
-            self.__logger(message = (f"ATM Open Orders Clearing Failed During Account Instance Removal. They Will Be Re-Attempted On Next Activation.\n"
-                                     f" * Local ID: {localID}\n"
-                                     f" * Error:    {cancelErrMsg}"),
-                          logType = 'Warning',
-                          color   = 'light_red')
-        
-        #[4]: Removal
-        #---[4-1]: Created Orders Tracking Removal
+        #[3]: Removal
+        #---[3-1]: Account Shadow Removal
         self.enableAccountShadow(localID, enabled=False)
-        self.__removeCreatedOrders(localID = localID)
-        #---[4-2]: Account Removal
+        #---[3-2]: Account Removal
         del self.__binance_client_users[localID]
-        self.__binance_activatedAccounts_LocalIDs.remove(localID)
-        #---[4-3]: Account Data Read Interval Update
+        self.__binance_activatedAccounts_LocalIDs.discard(localID)
+        #---[3-3]: Account Data Read Interval Update
         self.__computeActivatedAccountsDataReadInterval()
+        return {'result': True, 'failType': None}
     
+    def __far_cancelATMOpenOrders(self, requester, requestID, localID):
+        #[1]: Request And Account Checks
+        if requester != 'TRADEMANAGER':
+            return {'result': False, 'failType': 'INVALIDREQUESTER'}
+        if not self.__connection_serverAvailable:
+            return {'result': False, 'failType': 'SERVERUNAVAILABLE'}
+        if localID not in self.__binance_client_users:
+            return {'result': False, 'failType': 'LOCALIDNOTFOUND'}
+        if localID not in self.__binance_activatedAccounts_LocalIDs:
+            return {'result': False, 'failType': 'ACCOUNTNOTACTIVATED'}
+
+        #[2]: Cancellation (Order Creation And This FAR Run Serially On The Main Thread)
+        cancelResult, failType = self.__cancelATMOpenOrders(client = self.__binance_client_users[localID]['accountInstance'], localID = localID)
+        for createdOrder in self.__binance_createdOrders.values():
+            if createdOrder['localID'] == localID:
+                createdOrder['cancellationPending'] = True
+                createdOrder['lastCheckTime'] = 0
+        if not cancelResult:
+            return {'result': False, 'failType': failType}
+
+        #[3]: Preserve Tracking Until The Existing Final-State And Fill Checks Complete
+        if not self.__checkCreatedOrdersCompletion(localID = localID):
+            return {'result': False, 'failType': 'ORDERSTATEUNKNOWN'}
+        if any(createdOrder['localID'] == localID for createdOrder in self.__binance_createdOrders.values()):
+            return {'result': False, 'failType': 'ORDERSTATUSPENDING'}
+        return {'result': True, 'failType': None}
+
     def __far_setPositionMarginType(self, requester, requestID, localID, positionSymbol, newMarginType):
         #[1]: Source Check
         if requester != 'TRADEMANAGER':

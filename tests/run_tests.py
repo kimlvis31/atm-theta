@@ -41,6 +41,7 @@ TEST_MODULES = {
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
                          'test_live_aaf': Path('live/test_live_aaf.py'),
                          'test_account_strategy_switch': Path('live/test_account_strategy_switch.py'),
+                         'test_master_trade_orders': Path('live/test_master_trade_orders.py'),
                          'test_analyzer_cpu': Path('live/test_analyzer_cpu.py'),
                          'test_live_bar_close': Path('live/test_live_bar_close.py'),
                          'test_live_analysis_latency': Path('live/test_live_analysis_latency.py'),

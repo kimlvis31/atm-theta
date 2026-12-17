@@ -36,15 +36,16 @@ class Accounts:
         #[2]: Accounts
         self.__accounts                       = dict()
         self.__activating                     = dict()
+        self.__accountControlRequests         = dict()
         self.__virtualAccounts_lastUpdated_ns = 0
         
         #[3]: FAR Handlers
         ipcA.addFARHandler('addVirtualAccount', self.__far_addVirtualAccount, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         ipcA.addFARHandler('addAccount',                            self.__far_addAccount,                            executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
-        ipcA.addFARHandler('removeAccount',                         self.__far_removeAccount,                         executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
+        ipcA.addFARHandler('removeAccount',                         self.__far_removeAccount,                         executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
         ipcA.addFARHandler('activateAccount',                       self.__far_activateAccount,                       executionThread = _IPC_THREADTYPE_MT, immediateResponse = False) #GUI
-        ipcA.addFARHandler('deactivateAccount',                     self.__far_deactivateAccount,                     executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
-        ipcA.addFARHandler('setAccountTradeStatus',                 self.__far_setAccountTradeStatus,                 executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
+        ipcA.addFARHandler('deactivateAccount',                     self.__far_deactivateAccount,                     executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
+        ipcA.addFARHandler('setAccountTradeStatus',                 self.__far_setAccountTradeStatus,                 executionThread = _IPC_THREADTYPE_MT, immediateResponse = False)  #GUI
         ipcA.addFARHandler('transferBalance',                       self.__far_transferBalance,                       executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
         ipcA.addFARHandler('updateAllocationRatio',                 self.__far_updateAllocationRatio,                 executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)  #GUI
         ipcA.addFARHandler('forceClearPosition',                    self.__far_forceClearPosition,                    executionThread = _IPC_THREADTYPE_MT, immediateResponse = False) #GUI
@@ -142,52 +143,8 @@ class Accounts:
                     'message':    f"Account '{localID}' Add Failed! '{result['message']}'"}
     
     def __far_removeAccount(self, requester, requestID, localID, password):
-        #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            return {'localID':    localID, 
-                    'responseOn': 'REMOVEACCOUNT', 
-                    'result':     False, 
-                    'message':    'INVALIDREQUESTER'}
-        
-        #[2]: Account Check
-        account = self.__accounts.get(localID, None)
-        if account is None:
-            return {'localID':    localID, 
-                    'responseOn': 'REMOVEACCOUNT', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Removal Failed. 'Account Not Found'"}
-        isVirtual = account.isVirtual()
+        self.__requestAccountControl(requester, requestID, localID, password, 'REMOVEACCOUNT')
 
-        #[3]: Account Removal Attempt
-        result = account.remove(password = password)
-
-        #[4]: Result Handling
-        #---[4-1]: Account Removed
-        if result['result']:
-            #[4-1-1]: Instance Removal
-            del self.__accounts[localID]
-            if isVirtual:
-                self.__virtualServer.removeAccount(localID = localID)
-            #[4-1-2]: Announcement
-            self.__ipcA.sendPRDREMOVE(targetProcess = 'GUI', 
-                                      prdAddress    = ('ACCOUNTS', localID))
-            self.__ipcA.sendFAR(targetProcess  = 'GUI', 
-                                functionID     = 'onAccountUpdate', 
-                                functionParams = {'updateType':     'REMOVED', 
-                                                  'updatedContent': localID}, 
-                                farrHandler    = None)
-            #[4-1-3]: Result Return
-            return {'localID':    localID, 
-                    'responseOn': 'REMOVEACCOUNT', 
-                    'result':     True, 
-                    'message':    f"Account '{localID}' Removal Succcessful!"}
-        #---[4-2]: Account Not Removed
-        else:
-            return {'localID':    localID, 
-                    'responseOn': 'REMOVEACCOUNT', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Removal Failed! '{result['message']}'"}
-    
     def __far_verifyPassword(self, requester, requestID, localID, password):
         #[1]: Source Check
         if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
@@ -257,68 +214,11 @@ class Accounts:
         self.__activating[localID] = requestID
     
     def __far_deactivateAccount(self, requester, requestID, localID, password):
-        #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            return {'localID':    localID, 
-                    'responseOn': 'DEACTIVATEACCOUNT', 
-                    'result':     False, 
-                    'message':    'INVALIDREQUESTER'}
-        
-        #[2]: Account Check
-        account = self.__accounts.get(localID, None)
-        if account is None:
-            return {'localID':    localID, 
-                    'responseOn': 'DEACTIVATEACCOUNT', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Deactivation Failed. 'Account Not Found'"}
-        
-        #[3]: Deactivation
-        result = account.deactivate(password = password)
+        self.__requestAccountControl(requester, requestID, localID, password, 'DEACTIVATEACCOUNT')
 
-        #[4]: Result Handling
-        if result['result']:
-            return {'localID':    localID, 
-                    'responseOn': 'DEACTIVATEACCOUNT', 
-                    'result':     True, 
-                    'message':    f"Account '{localID}' Deactivation Successful!"}
-        else:
-            return {'localID':    localID, 
-                    'responseOn': 'DEACTIVATEACCOUNT', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Deactivation Failed. '{result['message']}'"}
-    
     def __far_setAccountTradeStatus(self, requester, requestID, localID, password, newStatus):
-        #[1]: Source Check
-        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            return {'localID':    localID, 
-                    'responseOn': 'SETACCOUNTTRADESTATUS', 
-                    'result':     False, 
-                    'message':    'INVALIDREQUESTER'}
-        
-        #[2]: Account Check
-        account = self.__accounts.get(localID, None)
-        if account is None:
-            return {'localID':    localID, 
-                    'responseOn': 'SETACCOUNTTRADESTATUS', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Trade Status Update Failed. 'Account Not Found'"}
+        self.__requestAccountControl(requester, requestID, localID, password, 'SETACCOUNTTRADESTATUS', newStatus)
 
-        #[3]: Update
-        result = account.setAccountTradeStatus(password  = password, 
-                                               newStatus = newStatus)
-
-        #[4]: Result Handling
-        if result['result']:
-            return {'localID':    localID, 
-                    'responseOn': 'SETACCOUNTTRADESTATUS', 
-                    'result':     True, 
-                    'message':    f"Account '{localID}' Trade Status Update Successful!"}
-        else:
-            return {'localID':    localID, 
-                    'responseOn': 'SETACCOUNTTRADESTATUS', 
-                    'result':     False, 
-                    'message':    f"Account '{localID}' Trade Status Update Failed. '{result['message']}'"}
-    
     def __far_transferBalance(self, requester, requestID, localID, password, asset, amount):
         #[1]: Source Check
         if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
@@ -657,6 +557,65 @@ class Accounts:
 
     
     #Internal Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def __requestAccountControl(self, requester, requestID, localID, password, operation, newStatus = None):
+        if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
+            self.__sendAccountControlResult(requester, requestID, localID, operation,
+                                             {'result': False, 'message': 'INVALIDREQUESTER'})
+            return
+        account = self.__accounts.get(localID)
+        if account is None:
+            self.__sendAccountControlResult(requester, requestID, localID, operation,
+                                             {'result': False, 'message': 'Account Not Found'})
+            return
+        if localID in self.__accountControlRequests:
+            if operation == 'SETACCOUNTTRADESTATUS' and newStatus is False:
+                result = account.setAccountTradeStatus(password = password, newStatus = newStatus)
+                if result.get('superseded'):
+                    oldRequester, oldRequestID, oldOperation = self.__accountControlRequests[localID]
+                    self.__sendAccountControlResult(oldRequester, oldRequestID, localID, oldOperation,
+                                                     {'result': False, 'message': 'Trade ON Request Superseded By OFF'})
+                    self.__accountControlRequests[localID] = (requester, requestID, operation)
+                    return
+            else:
+                result = {'result': False, 'message': 'Ongoing Account Control Request'}
+            self.__sendAccountControlResult(requester, requestID, localID, operation, result)
+            return
+        if operation == 'REMOVEACCOUNT':
+            result = account.remove(password = password)
+        elif operation == 'DEACTIVATEACCOUNT':
+            result = account.deactivate(password = password)
+        else:
+            result = account.setAccountTradeStatus(password = password, newStatus = newStatus)
+        if result.get('pending'):
+            self.__accountControlRequests[localID] = (requester, requestID, operation)
+            return
+        if result['result'] and operation == 'REMOVEACCOUNT':
+            self.__removeAccountInstance(localID, account)
+        self.__sendAccountControlResult(requester, requestID, localID, operation, result)
+
+    def __removeAccountInstance(self, localID, account):
+        del self.__accounts[localID]
+        if account.isVirtual():
+            self.__virtualServer.removeAccount(localID = localID)
+        self.__ipcA.sendPRDREMOVE(targetProcess = 'GUI', prdAddress = ('ACCOUNTS', localID))
+        self.__ipcA.sendFAR(targetProcess  = 'GUI',
+                            functionID     = 'onAccountUpdate',
+                            functionParams = {'updateType': 'REMOVED', 'updatedContent': localID},
+                            farrHandler    = None)
+
+    def __sendAccountControlResult(self, requester, requestID, localID, operation, result):
+        action = {'REMOVEACCOUNT': 'Removal',
+                  'DEACTIVATEACCOUNT': 'Deactivation',
+                  'SETACCOUNTTRADESTATUS': 'Trade Status Update'}[operation]
+        message = f"Account '{localID}' {action} Successful!" if result['result'] else f"Account '{localID}' {action} Failed. '{result['message']}'"
+        self.__ipcA.sendFARR(targetProcess  = requester,
+                             functionResult = {'localID': localID,
+                                               'responseOn': operation,
+                                               'result': result['result'],
+                                               'message': message},
+                             requestID      = requestID,
+                             complete       = True)
+
     def __addAccount(self, localID, buid, accountType, password, assets = None, positions = None, lastPeriodicReport = None, isImport = True):
         #[1]: ID Check
         if localID is None or localID in self.__accounts:
@@ -829,6 +788,18 @@ class Accounts:
         #---[2-4]: Tracker Update
         for lID in cleared:
             del self.__activating[lID]
+
+        # Actual account control completes after cancellation, fill settlement and disconnection confirmation.
+        for lID, (requester, requestID, operation) in tuple(self.__accountControlRequests.items()):
+            account = accounts[lID]
+            account.processAccountControl()
+            result = account.getAccountControlResult()
+            if result is None:
+                continue
+            if result['result'] and operation == 'REMOVEACCOUNT':
+                self.__removeAccountInstance(lID, account)
+            del self.__accountControlRequests[lID]
+            self.__sendAccountControlResult(requester, requestID, lID, operation, result)
 
         #[3]: Virtual Accounts Update
         t_current_ns = time.perf_counter_ns()

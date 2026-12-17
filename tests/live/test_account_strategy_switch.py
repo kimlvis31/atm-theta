@@ -89,7 +89,9 @@ def fixture(classes, identity='OFFLINE_A', configurations=None):
     values = dict(localID=identity, positions=positions, assets={'USDT': asset},
                   tradeConfigurations=configurations, tradeConfigurations_loaded={},
                   tradeConfigurations_attached={}, currencyAnalyses=Mock(),
-                  accountStorage=Mock(), ipcA=Mock(), status='ACTIVE',
+                  accountStorage=Mock(), ipcA=Mock(), status='ACTIVE', tradeStatus=True,
+                  accountControlRequest=None, accountControlResult=None,
+                  tradeStatusClearRequired=False,
                   accountType='VIRTUAL', virtualServer=Mock(), logger=Mock(),
                   currencies={symbol: {'info_server': {'filters': []}} for symbol in SYMBOLS})
     values['currencyAnalyses'].isAttached.return_value = True

@@ -135,6 +135,8 @@ def fixture(account_class, virtual_classes, side='BUY', quantity=35505.0):
                 'abruptClearingRecords': deque(), 'isolated': False}
     storage, ipc, reports, logger = Sink(), Sink(), Sink(), Sink()
     values = {'localID': LOCAL, 'accountType': 'VIRTUAL', 'positions': {SYMBOL: position},
+              'tradeStatus': True, 'accountControlRequest': None,
+              'accountControlResult': None, 'tradeStatusClearRequired': False,
               'assets': {'USDT': {'walletBalance': 10000.0}}, 'accountStorage': storage,
               'ipcA': ipc, 'logger': logger, 'updatePeriodicReport_onTrade': reports}
     for key, value in values.items():
