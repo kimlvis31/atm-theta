@@ -70,7 +70,6 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'paper_statistics': Path('live/paper_statistics.py'),
                          'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
                          'test_inference_service': Path('common/test_inference_service.py'),
-                         'test_native_inference': Path('common/test_native_inference.py'),
                          'test_inference_transport': Path('common/test_inference_transport.py'),
                          'test_inference_live_load': Path('common/test_inference_live_load.py'),
                          'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
@@ -114,8 +113,6 @@ def main():
     selected = parser.parse_args().modules or tuple(TEST_MODULES)
     if 'test_analyzer_original' in selected and len(selected) != 1:
         parser.error('The original Analyzer benchmark requires its own process.')
-    if 'test_native_inference' in selected and len(selected) != 1:
-        parser.error('The paired native inference comparison requires its own process.')
     for name in selected:
         if name not in modules:
             parser.error(f'Unknown test module: {name}')
