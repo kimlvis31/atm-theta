@@ -56,7 +56,7 @@ def _read_symbol(symbol):
     return prices,features,config
 
 
-def _cpu_replay(symbols,times,prices,configs,analysis,params):
+def _cpu_replay(symbols,times,prices,configs,analysis,params,trace=None):
     import numpy as np
     from test_gpu_portfolio_parity import advance_cpu,create_cpu,evaluate_cpu,snapshot_cpu
     from test_gpu_portfolio_pathfinder import _KEYS
@@ -66,6 +66,11 @@ def _cpu_replay(symbols,times,prices,configs,analysis,params):
     for i,t in enumerate(times):
         timestamp = int(t)
         advance_cpu(sim,symbols,timestamp,prices[:,i])
+        if trace is not None:
+            trace[i,0]=len(sim._Simulation__tradeLogs)
+            for j,symbol in enumerate(symbols):
+                trace[i,j+1]=sim._Simulation__positions[symbol]['quantity']
+            trace[i,-1]=sim._Simulation__assets['USDT']['walletBalance']
         if i+1 in _CHECKS:
             snapshots[i+1] = snapshot_cpu(sim,symbols)
             print('LONG_CPU',i+1,snapshots[i+1].tolist(),time.perf_counter()-started,flush=True)
@@ -74,6 +79,40 @@ def _cpu_replay(symbols,times,prices,configs,analysis,params):
         evaluate_cpu(sim,timestamp,values)
     print('LONG_CPU_SECONDS',time.perf_counter()-started,flush=True)
     return snapshots
+
+
+def _check_fp64_path(test,symbols,times,prices,configs,analysis,params,strategy,initial):
+    """Compare each execution minute, then re-run the regular untraced kernel."""
+    import numpy as np
+    import torch
+    from research.core.simulation.gpu.engine import GPUSimulator
+    expected=np.empty((len(times),len(symbols)+2),dtype=np.float64)
+    _cpu_replay(symbols,times,prices,configs,analysis,params,trace=expected)
+    tensors=[torch.as_tensor(a,device='cuda',dtype=torch.float64)
+             for a in (prices,analysis,params[None])]
+    trace=torch.empty(expected.shape,device='cuda',dtype=torch.float64)
+    engine=GPUSimulator()
+    def run(path):
+        return engine.evaluate(*tensors,configs,initial_balance=initial,
+                               strategy=strategy,precision=64,trace=path)
+    result=run(trace)
+    observed=trace.cpu().numpy()
+    plain=run(None)
+    test.assertTrue(torch.equal(result.stats,plain.stats))
+    test.assertTrue(torch.equal(result.positions,plain.positions))
+    for n in _CHECKS:
+        print('LONG_TRACE',n,observed[n-1].tolist(),flush=True)
+    for j,field in enumerate(('trades',*symbols,'wallet')):
+        rows=np.flatnonzero(expected[:,j]!=observed[:,j])
+        print('LONG_FP64',field,'differences',len(rows),'max_abs',
+              np.max(np.abs(expected[:,j]-observed[:,j])).item(),flush=True)
+        if len(rows):
+            i=int(rows[0])
+            print('LONG_FIRST',field,i+1,int(times[i]),'CPU',expected[max(0,i-1):i+1].tolist(),
+                  'GPU',observed[max(0,i-1):i+1].tolist(),flush=True)
+    np.testing.assert_array_equal(expected,observed)
+    np.testing.assert_array_equal(expected[-1],[plain.field('trade_count').item(),
+                                  *plain.positions[0,:,0].tolist(),plain.field('wallet_balance').item()])
 
 
 @unittest.skipUnless(os.getenv('ATM_PORTFOLIO_TEST')=='confirm' and os.getenv('ATM_PORTFOLIO_LONG')=='confirm',
@@ -103,6 +142,8 @@ class LongPortfolio(unittest.TestCase):
         print('LONG_READY',torch.cuda.get_device_name(),time.perf_counter()-started,flush=True)
         engine = GPUSimulator()
         strategy = pathfinder_strategy(_PROJECT)
+        if os.getenv('ATM_PORTFOLIO_TRACE')=='confirm':
+            return _check_fp64_path(self,SYMBOLS,times,prices,configs,analysis,params,strategy,_INITIAL)
         samples = {32:[],64:[]}
         checks = {32:{},64:{}}
         references = {}

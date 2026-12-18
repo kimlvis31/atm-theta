@@ -6,6 +6,8 @@ per process with ATM_SEEKER_MODE (TEST/SEEK) and ATM_SEEKER_BITS (TEST 32/64, SE
 For SEEK with ATM_COMPARE_GPU_BATCH=confirm, set ATM_VERIFY_BULK=confirm to
 compare the pre-optimization Theta revision as well. Six measured samples
 place each of the three engines first, second and last twice.
+ATM_COMPARE_PARITY=confirm benchmarks the correction against d8d4415 instead.
+In this mode check repeatability per engine and report changes between engines.
 """
 import ast
 import hashlib
@@ -278,11 +280,12 @@ class SeekerBaseline(unittest.TestCase):
         # Check all statistics and final position fields using the same 52,000 rows.
         # Only CPU copies survive this optional verification, outside the timed samples.
         original = None
-        if os.environ.get('ATM_VERIFY_BULK')=='confirm':
+        compare_parity = os.environ.get('ATM_COMPARE_PARITY')=='confirm'
+        if compare_parity or os.environ.get('ATM_VERIFY_BULK')=='confirm':
             from test_gpu_portfolio_speed import previous_engine
             length = int(os.environ.get('ATM_THETA_PREFIX',prices.size(1)))
             self.assertTrue(2 <= length <= prices.shape[1])
-            old = previous_engine(before_bulk=True)
+            old = previous_engine(before_bulk=not compare_parity,before_parity=compare_parity)
             def verify_run(runner):
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
@@ -294,10 +297,15 @@ class SeekerBaseline(unittest.TestCase):
                 return (out.stats.cpu().numpy().tobytes(),out.positions.cpu().numpy().tobytes()),peak
             original,old_peak = verify_run(old)
             current,new_peak = verify_run(simulator)
-            self.assertTrue(original==current,'Theta candidate statistics or positions changed')
+            if not compare_parity:
+                self.assertTrue(original==current,'Theta candidate statistics or positions changed')
             self.assertLessEqual(new_peak,old_peak)
             import numpy
             trades = numpy.frombuffer(current[0], dtype=numpy.float64).reshape(len(params),-1)[:,2]
+            if compare_parity:
+                old_trades = numpy.frombuffer(original[0],dtype=numpy.float64).reshape(len(params),-1)[:,2]
+                _emit(stage='parity_change',before_trades=int(old_trades.sum()),
+                      changed_trade_counts=int((trades!=old_trades).sum()))
             _emit(stage='bulk_check',rows=length,candidates=len(params),before_bytes=old_peak,
                   active_candidates=int((trades>0).sum()),trade_count=int(trades.sum()),
                   after_bytes=new_peak,stats_sha256=hashlib.sha256(current[0]).hexdigest(),
@@ -397,8 +405,9 @@ class SeekerBaseline(unittest.TestCase):
                 self.assertTrue(bool(torch.isfinite(wallet).all()))
                 rows[name] = (wallet.cpu(), trades.cpu())
                 if original is not None and name!='seeker':
-                    self.assertTrue(original==(result.stats.cpu().numpy().tobytes(),
-                                               result.positions.cpu().numpy().tobytes()))
+                    reference = original if name=='before' else current
+                    self.assertTrue(reference==(result.stats.cpu().numpy().tobytes(),
+                                                result.positions.cpu().numpy().tobytes()))
                 digest = hashlib.sha256()
                 for vector in rows[name]:
                     digest.update(vector.contiguous().numpy().tobytes())

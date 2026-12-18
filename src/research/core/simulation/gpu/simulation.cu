@@ -40,29 +40,84 @@ __device__ __forceinline__ real lot(real x, real scale) {
     if(scaled<(real)1) return copysign((real)0,scaled);
     return floor(scaled)/scale;
 }
+__device__ __forceinline__ real quantity_unit(real scale) {
+    // Match Python pow(10, -precision), including its binary representation.
+    // Single-symbol settings fold this selection to one literal at compile time.
+    if(scale==(real)1) return (real)1;
+    if(scale==(real)10) return (real)0.1;
+    if(scale==(real)100) return (real)0.01;
+    if(scale==(real)1000) return (real)0.001;
+    if(scale==(real)10000) return (real)0.0001;
+    if(scale==(real)100000) return (real)0.00001;
+    if(scale==(real)1000000) return (real)0.000001;
+    if(scale==(real)10000000) return (real)0.0000001;
+    if(scale==(real)100000000) return (real)0.00000001;
+    if(scale==(real)1000000000) return (real)0.000000001;
+    if(scale==(real)10000000000) return (real)0.0000000001;
+    if(scale==(real)100000000000) return (real)0.00000000001;
+    return (real)0.000000000001;
+}
+__device__ __forceinline__ real target_lot(real x,real scale) {
+    real unit=quantity_unit(scale),scaled=fmax((real)0,x)/unit;
+    if(scaled<(real)1) return (real)0;
+    return rnd(floor(scaled)*unit,scale);
+}
 __device__ __forceinline__ int side(real q) { return (q>0)-(q<0); }
-__device__ __forceinline__ real wallet(real cross, real* pos, int symbols) {
-    for(int s=0;s<symbols;s++) cross += pos[s*8+2];
-    return cross;
+__device__ __forceinline__ real wallet(real cross,real isolated) {
+    return cross+isolated;
 }
-__device__ __forceinline__ void allocations(real cross, real* pos, const real* cfg, int symbols) {
-    real total=wallet(cross,pos,symbols), allocated=0, ratio=0;
-    for(int s=0;s<symbols;s++) {
-        real* p=pos+s*8; const real* c=cfg+s*14;
-        if(p[0]==0) p[3]=0;
-        allocated+=p[3];
-        ratio+=THETA_CONFIG(c,2);
+// Python 3.12 sum(float) uses Neumaier compensation. Apply the same operations
+// in real for both precisions; explicit CPU += loops remain ordinary additions.
+struct AccountSum {
+    real value,correction;
+    __device__ __forceinline__ AccountSum():value(0),correction(0) {}
+    __device__ __forceinline__ void add(real x) {
+        real total=value+x;
+        correction+=fabs(value)>=fabs(x)?(value-total)+x:(x-total)+value;
+        value=total;
     }
-    real limit=fmax((real)0,total*(real)0.95*ratio);
-    if(allocated>limit) for(int s=0;s<symbols;s++)
-        pos[s*8+3]=rnd(pos[s*8+3]*limit/allocated,THETA_CONFIG(cfg+s*14,6));
+    __device__ __forceinline__ real result() const {
+        return correction!=0 && isfinite(correction)?value+correction:value;
+    }
+};
+__device__ __forceinline__ real allocation_ratio(const real* cfg,int symbols) {
+    AccountSum ratio;
+    for(int s=0;s<symbols;s++) ratio.add(THETA_CONFIG(cfg+s*14,2));
+    return ratio.result();
 }
-__device__ __forceinline__ real allocate(real cross,real* pos,const real* cfg,int symbols,int s) {
+__device__ __forceinline__ real allocation_limit(real balance,real ratio) {
+    return fmax((real)0,rnd(balance*(real)0.95*ratio,(real)100000000));
+}
+__device__ __forceinline__ bool allocations(real cross,real isolated,real* pos,const real* cfg,
+                                           int symbols,real* limit,real* allocated_total) {
+    AccountSum allocated;
+    for(int s=0;s<symbols;s++) {
+        real* p=pos+s*8;
+        if(p[0]==0) p[3]=0;
+        allocated.add(p[3]);
+    }
+    *limit=allocation_limit(wallet(cross,isolated),allocation_ratio(cfg,symbols));
+    *allocated_total=allocated.result();
+    if(*allocated_total>*limit) {
+        real reduction=*limit / *allocated_total,total=0;
+        for(int s=0;s<symbols;s++) if(pos[s*8+3]>0) {
+            pos[s*8+3]=rnd(pos[s*8+3]*reduction,THETA_CONFIG(cfg+s*14,6));
+            total+=pos[s*8+3];
+        }
+        *allocated_total=total;
+        // On an idle next bar CPU __updateAccount sums the reduced values
+        // again and can reduce once more. Stable idle updates are pure no-ops.
+        return true;
+    }
+    return false;
+}
+__device__ __forceinline__ real allocate(real limit,real allocated_total,real* pos,
+                                        const real* cfg,int symbols,int s) {
     real* p=pos+s*8; const real* c=cfg+s*14;
     if(p[3]>0) return p[3];
-    real total=fmax((real)0,wallet(cross,pos,symbols)*(real)0.95), used=0, ratio=0;
-    for(int j=0;j<symbols;j++) {used+=pos[j*8+3];ratio+=THETA_CONFIG(cfg+j*14,2);}
-    return rnd(fmax((real)0,fmin(fmin(total*ratio-used,total*THETA_CONFIG(c,2)),THETA_CONFIG(c,3))),THETA_CONFIG(c,6));
+    real ratio=allocation_ratio(cfg,symbols);
+    real expected=ratio>0?limit*(THETA_CONFIG(c,2)/ratio):(real)0;
+    return rnd(fmax((real)0,fmin(fmin(limit-allocated_total,expected),THETA_CONFIG(c,3))),THETA_CONFIG(c,6));
 }
 __device__ __forceinline__ real liquidation(real cross,const real* p,const real* c,const real* tiers,
                             int nt,real cp,real low,real high,real* mm) {
@@ -105,19 +160,20 @@ __device__ __forceinline__ real liquidation(real cross,const real* p,const real*
     real price=(wb-*mm+fabs(p[0])*(cp*rate-p[1]*side(p[0])))/(fabs(p[0])*(rate-side(p[0])));
     return price>0 ? rnd(price,THETA_CONFIG(c,4)) : (real)-1;
 }
-__device__ __forceinline__ void trade(real* cross,real* p,const real* c,real quantity,int direction,
+__device__ __forceinline__ void trade(real* cross,real* isolated,real* p,const real* c,real quantity,int direction,
                       real price,bool limit,double* volume,double* trades) {
     if(quantity<=0) return;
     real old=p[0], next=rnd(old+quantity*direction,THETA_CONFIG(c,5));
-    real delta=fabs(next)-fabs(old), profit=0;
+    real delta=rnd(fabs(next)-fabs(old),THETA_CONFIG(c,5)),profit=0;
     if(delta>0) p[1]=rnd((fabs(old)*p[1]+delta*price)/fabs(next),THETA_CONFIG(c,4));
-    else profit=rnd(quantity*(price-p[1])*side(old),THETA_CONFIG(c,6));
+    else profit=rnd(quantity*(direction>0?p[1]-price:price-p[1]),THETA_CONFIG(c,6));
     real fee=rnd(quantity*price*(limit?THETA_CONFIG(c,8):THETA_CONFIG(c,7)),THETA_CONFIG(c,6));
     *cross=rnd(*cross+profit-fee,THETA_CONFIG(c,6));
     if(THETA_CONFIG(c,1)!=0) {
         real transfer=delta>0 ? rnd(quantity*price*((real)1/THETA_CONFIG(c,0)+(real)0.0015),THETA_CONFIG(c,6)) :
                       (next==0 ? -p[2] : -rnd(quantity*p[1]/THETA_CONFIG(c,0),THETA_CONFIG(c,6)));
         p[2]=rnd(p[2]+transfer,THETA_CONFIG(c,6)); *cross=rnd(*cross-transfer,THETA_CONFIG(c,6));
+        *isolated=rnd(*isolated+transfer,THETA_CONFIG(c,6));
     }
     p[0]=next; if(next==0) p[1]=0;
     *volume+=(double)quantity; *trades+=1;
@@ -181,7 +237,9 @@ void simulate_candidates(
     real* pos=positions+(long long)candidate*symbols*8;
     real* st=states+(long long)candidate*symbols*state_size;
 #endif
-    real cross=initial, margin=initial;
+    real cross=initial,isolated_total=0,margin=initial;
+    real allocatable=allocation_limit(initial,allocation_ratio(cfg,symbols)),allocated_total=0;
+    bool allocation_pending=false;
     double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,mdd=0;
 #if FIXED_SYMBOLS == 1
     // Both values always come directly from a real wallet balance. Retain
@@ -207,7 +265,15 @@ void simulate_candidates(
 #endif
     int first=-1;
 #if WRITE_TRACE
-    trace[0]=0;trace[1]=0;trace[2]=(double)initial;
+#if THETA_PIPELINED
+    if(threadIdx.x==FIXED_SYMBOLS*32) {
+#endif
+    trace[0]=0;
+    for(int s=0;s<symbols;s++) trace[s+1]=0;
+    trace[symbols+1]=(double)initial;
+#if THETA_PIPELINED
+    }
+#endif
 #endif
 #if THETA_PIPELINED
     if(producer) produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
@@ -241,8 +307,10 @@ void simulate_candidates(
 #if STRATEGY_INTENT
             const real* c=cfg+s*14;
             real current=prices[((long long)s*bars+t)*4+3];
-            real available=THETA_CONFIG(c,1)!=0?cross:cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
-            const AccountSnapshot account={p[0],p[1],p[2],p[3],cross,wallet(cross,pos,symbols),available,current,THETA_CONFIG(c,0),p[4]};
+            real available=THETA_CONFIG(c,1)!=0?cross:
+                cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
+                rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
+            const AccountSnapshot account={p[0],p[1],p[2],p[3],cross,wallet(cross,isolated_total),available,current,THETA_CONFIG(c,0),p[4]};
             OrderIntent intent={0,0,0,0,0};
             strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
             p[6]=intent.direction;p[7]=intent.quantity;
@@ -254,11 +322,9 @@ void simulate_candidates(
 #endif
         }
 #endif
-#if FIXED_SYMBOLS > 1
         // CPU __updateAccount(ts) refreshes every symbol's currentPrice after
         // each fill, including symbols whose queued handlers run later.
         bool account_updated=false;
-#endif
         if(t<bars-1) {
 #if THETA_COMPACT
 #pragma unroll
@@ -316,7 +382,7 @@ void simulate_candidates(
                 // With an existing allocation and unchanged side, both order
                 // numerators are bounded by |committed-desired|. Restrict all
                 // operands so the divide/multiplies stay normal and finite.
-                // The 0.001 gap is much larger than five FP32 rounding errors,
+                // The 0.001 gap is much larger than the FP32 rounding errors,
                 // so either original lot calculation must remain below one.
                 if(!fsl && has && oldside==p[6] && p[3]>0 && p[7]!=0 &&
                    fabs(p[0])>=(real)0.0000152587890625 && fabs(p[0])<=(real)65536 &&
@@ -361,7 +427,7 @@ void simulate_candidates(
                     int qside=side(p[0]); real quantity=0,price=cp; bool limit=false;
                     real allocated=0,committed=0;
                     if((phase==0 && p[0]!=0) || phase==1 || (STRATEGY_INTENT && phase==0)) {
-                        allocated=allocate(cross,pos,cfg,symbols,s);
+                        allocated=allocate(allocatable,allocated_total,pos,cfg,symbols,s);
                         committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
                     }
 #if STRATEGY_INTENT
@@ -370,22 +436,25 @@ void simulate_candidates(
                     if(phase==0) {
                         limit=request[1]==1;price=limit?rnd(request[2],THETA_CONFIG(c,4)):cp;
                         if(entering && p[4]==0 && (p[6]==1||p[6]==-1) && (p[0]==0||qside==p[6]) && price>0) {
-                            real available=THETA_CONFIG(c,1)!=0?cross:cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
+                            real available=THETA_CONFIG(c,1)!=0?cross:
+                                cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
+                                rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
                             real remaining=fmax((real)0,fmin(allocated-committed,available));
                             quantity=lot(fmin(fmax((real)0,p[7]),remaining*THETA_CONFIG(c,0)/fmax(current,price)),THETA_CONFIG(c,5));
-                        } else if(request[0]==2) quantity=fabs(p[0]);
+                        } else if(request[0]==2) quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));
                     } else if(phase==2 && fsl && qside==oldside) {
-                        quantity=fabs(p[0]);price=fslprice;
+                        quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
                     int direction=phase==0&&entering?(int)p[6]:-qside;
 #else
                     if(phase==0 && p[0]!=0) {
                         bool clear=qside!=p[6];
-                        if(clear || p[7]==0) quantity=fabs(p[0]);
+                        if(clear) quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));
+                        else if(p[7]==0) quantity=fabs(p[0]);
                         else {
                             real numerator=fmax((real)0,committed-allocated*fabs(p[7]));
                             if(!(numerator==0 && p[1]>0 && isfinite(p[1])))
-                                quantity=lot(numerator/p[1]*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                                quantity=target_lot(numerator/p[1]*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
                         }
                         if(quantity!=0) {
                             limit=THETA_CONFIG(c,9)==1 || (THETA_CONFIG(c,9)==2 && !clear);
@@ -393,17 +462,19 @@ void simulate_candidates(
                         }
                     } else if(phase==1 && p[4]==0 && p[6]!=0 && (p[0]==0 || qside==p[6])) {
                         real available=cross;
-                        if(THETA_CONFIG(c,1)==0) available=cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
+                        if(THETA_CONFIG(c,1)==0)
+                            available=cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
+                                      rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
                         real amount=fmin(allocated*fabs(p[7])-committed,available);
                         real numerator=fmax((real)0,amount);
                         if(!(numerator==0 && current>0 && isfinite(current)))
-                            quantity=lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                            quantity=target_lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
                         if(quantity!=0) {
                             limit=THETA_CONFIG(c,9)!=0;
                             price=limit?rnd(cp*((real)1-p[6]*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
                         }
                     } else if(phase==2 && fsl && qside==oldside) {
-                        quantity=fabs(p[0]); price=fslprice;
+                        quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
                     int direction=phase==1?(int)p[6]:-qside;
 #endif
@@ -423,17 +494,19 @@ void simulate_candidates(
                     real ldistance=qside>0?bar[0]-lp:lp-bar[0];
                     if(liq && (!fill || ldistance<=distance)) {
                         real q=fabs(p[0]);
-                        real profit=rnd(q*(lp-p[1])*qside-mm,THETA_CONFIG(c,6));
+                        real profit=rnd(q*(qside<0?p[1]-lp:lp-p[1])-mm,THETA_CONFIG(c,6));
                         real fee=rnd(q*lp*THETA_CONFIG(c,7),THETA_CONFIG(c,6));
-                        if(THETA_CONFIG(c,1)!=0) cross=rnd(cross+fmax(p[2]+profit-fee,(real)0),THETA_CONFIG(c,6));
-                        else cross=rnd(fmax(cross+profit-fee,(real)0),THETA_CONFIG(c,6));
+                        real net_profit=profit-fee;
+                        if(THETA_CONFIG(c,1)!=0) {
+                            real remaining=fmax(p[2]+net_profit,(real)0);
+                            isolated_total=rnd(isolated_total-p[2]+remaining,THETA_CONFIG(c,6));
+                            cross=rnd(cross+remaining,THETA_CONFIG(c,6));
+                        } else cross=rnd(fmax(cross+net_profit,(real)0),THETA_CONFIG(c,6));
                         p[0]=0;p[1]=0;p[2]=0;p[4]=0;p[5]=0;
                         volume+=(double)q;trades+=1;liqs+=1;
                         if(first<0) first=t+1;
-                        allocations(cross,pos,cfg,symbols);
-#if FIXED_SYMBOLS > 1
+                        allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
                         account_updated=true;
-#endif
                         break;
                     }
                     if(quantity<=0) continue;
@@ -443,35 +516,39 @@ void simulate_candidates(
 #else
                     if(phase==1 && p[3]==0) p[3]=allocated;
 #endif
-                    trade(&cross,p,c,quantity,direction,price,limit,&volume,&trades);
+                    trade(&cross,&isolated_total,p,c,quantity,direction,price,limit,&volume,&trades);
                     if(first<0) first=t+1;
                     if(phase==2 && THETA_CONFIG(c,13)==0) {p[4]=oldside;p[5]=1;}
                     current=bar[3];
-#if FIXED_SYMBOLS > 1
                     account_updated=true;
-#endif
-                    allocations(cross,pos,cfg,symbols);
+                    allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
                     liquidation_dirty=true;
                 }
             }
         }
-        real wb=wallet(cross,pos,symbols);
+        if(t<bars-1 && !account_updated && allocation_pending)
+            allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+        real wb=wallet(cross,isolated_total);
 #if WRITE_TRACE
         if(t<bars-1) {
-            trace[(long long)(t+1)*3]=trades;
-            trace[(long long)(t+1)*3+1]=(double)pos[0];
-            trace[(long long)(t+1)*3+2]=(double)wb;
+            double* row=trace+(long long)(t+1)*(symbols+2);
+            row[0]=trades;
+            for(int s=0;s<symbols;s++) row[s+1]=(double)pos[s*8];
+            row[symbols+1]=(double)wb;
         }
 #endif
 #if FIXED_SYMBOLS == 1 || THETA_COMPACT
         // Margin is only returned at completion; it never drives order logic.
         if(t==bars-1) {
 #endif
-        margin=wb;
+        AccountSum unrealized;
         for(int s=0;s<symbols;s++) {
+            if(pos[s*8]==0) continue;
             real last=prices[((long long)s*bars+(t<bars-1?t+1:t))*4+3];
-            margin+=pos[s*8]*(last-pos[s*8+1]);
+            real change=pos[s*8]<0?pos[s*8+1]-last:last-pos[s*8+1];
+            unrealized.add(rnd(change*fabs(pos[s*8]),THETA_CONFIG(cfg+s*14,6)));
         }
+        margin=wb+unrealized.result();
 #if FIXED_SYMBOLS == 1 || THETA_COMPACT
         }
 #endif
@@ -516,7 +593,7 @@ void simulate_candidates(
         volatility=sqrt(fmax(0.0,syy/n-(sy/n)*(sy/n)-growth*growth*(n-1)*(n+1)/12));
     }
     double* out=results+(long long)candidate*10;
-    out[0]=(double)wallet(cross,pos,symbols);out[1]=(double)margin;
+    out[0]=(double)wallet(cross,isolated_total);out[1]=(double)margin;
     out[2]=trades;out[3]=volume;out[4]=first;
     out[5]=intercept;out[6]=growth;out[7]=volatility;out[8]=mdd;out[9]=liqs;
 #if FIXED_SYMBOLS == 1

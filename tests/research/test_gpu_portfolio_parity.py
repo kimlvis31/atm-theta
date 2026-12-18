@@ -126,6 +126,27 @@ def snapshot_cpu(simulation, symbols):
         *(simulation._Simulation__positions[symbol]['quantity'] for symbol in symbols)],dtype=np.float64)
 
 
+def compare_trace(test,engine,tensors,configs,strategy,expected,sim,symbols):
+    """Include minutes between the uninstrumented prefix checkpoints."""
+    import numpy as np
+    import torch
+    trace=torch.empty(expected.shape,device='cuda',dtype=torch.float64)
+    out=engine.evaluate(*tensors,configs,strategy=strategy,precision=64,
+                        initial_balance=INITIAL_BALANCE,trace=trace)
+    observed=trace.cpu().numpy()[:,[0,-1,*range(1,len(symbols)+1)]]
+    different=np.flatnonzero((observed!=expected).any(axis=1))
+    print('FP64_TRACE',strategy.name,symbols,len(expected),'different',len(different),flush=True)
+    if len(different):
+        row=int(different[0])
+        print('TRACE_FIRST',row+1,expected[row].tolist(),observed[row].tolist(),flush=True)
+    np.testing.assert_array_equal(expected,observed)
+    test.assertEqual(out.field('margin_balance').item(),sim._Simulation__assets['USDT']['marginBalance'])
+    for i,symbol in enumerate(symbols):
+        for j,key in enumerate(('quantity','entryPrice','isolatedWalletBalance','allocatedBalance')):
+            test.assertEqual(out.positions[0,i,j].item(),sim._Simulation__positions[symbol][key] or 0.,
+                             symbol+' '+key)
+
+
 def _positions_cpu(simulation, symbols):
     fields=('quantity','entryPrice','allocatedBalance','isolatedWalletBalance')
     return {symbol:{key:simulation._Simulation__positions[symbol][key] for key in fields}
@@ -298,6 +319,7 @@ class GPUPortfolioParity(unittest.TestCase):
         device_parameters=torch.as_tensor(parameters[None],device='cuda',dtype=torch.float64)
         engine=GPUSimulator();selected=checkpoints(len(self.times));selected_set=set(selected)
         expected,actual,errors=[],[],[]
+        path=np.empty((len(self.times),count+2),dtype=np.float64)
         recent=deque(maxlen=61);previous_match=0;refined=False
         def run_prefix(bar):
             return engine.evaluate(device_prices[:,:bar+1],device_analysis[:,:bar+1],
@@ -309,6 +331,7 @@ class GPUPortfolioParity(unittest.TestCase):
             recent.append({'bar':index,'core':snapshot_cpu(simulation,symbols).tolist(),
                            'before':before,'after':_positions_cpu(simulation,symbols),
                            'queued_handlers':queued})
+            path[index]=recent[-1]['core']
             if index in selected_set:
                 expected.append(recent[-1]['core'])
                 try:
@@ -338,6 +361,8 @@ class GPUPortfolioParity(unittest.TestCase):
             else:
                 _queue_target(simulation,symbols,stamp,analysis[:,index],parameters)
         report=compare_paths(name,symbols,self.times,selected,expected,actual,errors)
+        compare_trace(self,engine,(device_prices,device_analysis,device_parameters),
+                      configs,strategy,path,simulation,symbols)
         self.assertFalse(errors,'GPU prefix errors; see GPU_PORTFOLIO_PARITY diagnostics')
         self.assertEqual(report['mismatched_values'],0,'Exact FP64 portfolio mismatch; see complete diagnostics')
         self.assertGreater(len(simulation._Simulation__tradeLogs),0,'Fixture did not exercise actual fills')

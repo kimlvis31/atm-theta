@@ -65,7 +65,7 @@ class GPUPortfolioPathfinder(unittest.TestCase):
         import numpy as np
         import torch
         from gpu_portfolio_data import inputs, load_portfolio
-        from test_gpu_portfolio_parity import (advance_cpu, create_cpu,
+        from test_gpu_portfolio_parity import (advance_cpu, create_cpu, compare_trace,
                                                 evaluate_cpu, snapshot_cpu)
         from research.core.simulation.gpu.engine import GPUSimulator
         from research.core.simulation.gpu.strategies import pathfinder_strategy
@@ -118,6 +118,7 @@ class GPUPortfolioPathfinder(unittest.TestCase):
             device_params = torch.as_tensor(params[None], device='cuda', dtype=torch.float64)
             fields = ('trade_count', 'wallet_balance', *selected)
             mismatch_counts = np.zeros(count+2, dtype=np.int64)
+            path = np.empty((bars,count+2),dtype=np.float64)
             maximum = np.zeros(count+2, dtype=np.float64)
             mismatch_checkpoints = 0
             checked = 0
@@ -165,6 +166,7 @@ class GPUPortfolioPathfinder(unittest.TestCase):
                 timestamp = int(timestamp)
                 advance_cpu(sim, selected, timestamp, selected_prices[:, i])
                 expected = np.asarray(snapshot_cpu(sim, selected), dtype=np.float64)
+                path[i] = expected
                 recent_cpu.append(dict(bar=i, timestamp=timestamp, summary=expected.tolist(),
                     wallet=float(sim._Simulation__assets['USDT']['walletBalance']),
                     positions={symbol: {key: sim._Simulation__positions[symbol][key]
@@ -241,6 +243,9 @@ class GPUPortfolioPathfinder(unittest.TestCase):
                 maximum_absolute_difference=dict(zip(fields, maximum.tolist())),
                 first_mismatch=first_mismatch, final_cpu=final_cpu, final_gpu=final_gpu),
                 flush=True)
+            with self.subTest(symbols=selected):
+                compare_trace(self,engine,(device_prices,device_analysis,device_params),
+                              selected_configs,strategy,path,sim,selected)
             if mismatch_checkpoints:
                 failures.append(dict(symbols=selected, mismatches=mismatch_checkpoints,
                                      first=first_mismatch))

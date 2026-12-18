@@ -349,6 +349,27 @@ extern "C" __global__ void check_round(const double* values,double* output,int c
         self.assertTrue(torch.allclose(result.positions[:,:,0], expected, atol = 0.00011, rtol = 0))
         self.assertTrue(torch.equal(result.field('trade_count'), torch.tensor([2.,2.],device='cuda',dtype=torch.float64)))
 
+    def test_target_lot_boundary_matches_original_cpu_handlers(self):
+        from test_gpu_portfolio_parity import (INITIAL_BALANCE, _queue_target,
+                                               create_cpu, advance_cpu)
+        symbols=('XRPUSDT',)
+        times=(1719792000,1719792060)
+        config=SymbolConfig(quantity_precision=1,max_allocation=30.)
+        sim=create_cpu(symbols,times,[config])
+        prices=torch.full((1,2,4),100.,dtype=torch.float64,device='cuda')
+        analysis=torch.ones((1,2,2),dtype=torch.float64,device='cuda')
+        advance_cpu(sim,symbols,times[0],prices[:,0].tolist())
+        _queue_target(sim,symbols,times[0],analysis[:,0].cpu().numpy(),[[1.]])
+        advance_cpu(sim,symbols,times[1],prices[:,1].tolist())
+        # CPU divides 0.3 by the binary floating-point unit 0.1 before truncation.
+        actual=GPUSimulator().evaluate(prices,analysis,[[1.]],[config],
+                                       initial_balance=INITIAL_BALANCE,precision=64)
+        quantity=sim._Simulation__positions[symbols[0]]['quantity']
+        self.assertEqual(quantity,.2)
+        self.assertEqual(actual.positions[0,0,0].item(),quantity)
+        self.assertEqual(actual.field('wallet_balance').item(),
+                         sim._Simulation__assets['USDT']['walletBalance'])
+
     def test_two_symbol_wallet_matches_cpu_after_every_bar(self):
         import copy
         from common.trade_core import fees, margin
@@ -398,11 +419,12 @@ extern "C" __global__ void check_round(const double* values,double* output,int c
                     initial_balance=asset['initialWalletBalance'],precision=64)
                 with self.subTest(bar=i):
                     self.assertEqual(int(gpu.field('trade_count').item()),len(sim._Simulation__tradeLogs))
-                    self.assertAlmostEqual(gpu.field('wallet_balance').item(),
-                        sim._Simulation__assets['USDT']['walletBalance'], places=8)
+                    for field,key in (('wallet_balance','walletBalance'),('margin_balance','marginBalance')):
+                        self.assertEqual(gpu.field(field).item(),sim._Simulation__assets['USDT'][key])
                     for n,symbol in enumerate(symbols):
-                        self.assertAlmostEqual(gpu.positions[0,n,0].item(),
-                            sim._Simulation__positions[symbol]['quantity'], places=8)
+                        for j,key in enumerate(('quantity','entryPrice','isolatedWalletBalance','allocatedBalance')):
+                            self.assertEqual(gpu.positions[0,n,j].item(),
+                                             sim._Simulation__positions[symbol][key] or 0.)
             for n,symbol in enumerate(symbols):
                 pos = sim._Simulation__positions[symbol]
                 pos['_tradeHandlers'].clear()

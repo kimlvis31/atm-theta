@@ -213,10 +213,10 @@ class GPUSimulator:
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
         if trace is not None:
-            if (count!=1 or symbols!=1 or not isinstance(trace,torch.Tensor) or
+            if (count!=1 or not isinstance(trace,torch.Tensor) or
                     trace.device!=device or trace.dtype!=torch.float64 or
-                    trace.shape!=(bars,3) or not trace.is_contiguous()):
-                raise ValueError('trace requires one symbol/candidate and contiguous CUDA float64 [bars,3] on the price device')
+                    trace.shape!=(bars,symbols+2) or not trace.is_contiguous()):
+                raise ValueError('trace requires one candidate and contiguous CUDA float64 [bars,symbols+2] on the price device')
         state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
         pipelined = (automatic_block and compact and count==1 and strategy.contract=='target'

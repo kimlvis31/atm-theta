@@ -7,6 +7,8 @@ timed; no strategy, account function or kernel is wrapped or replaced.
 ATM_PORTFOLIO_COMPARE=confirm alternates the previous and current engines
 on identical inputs, including single-candidate FP32/64 PATHFINDER.
 Set ATM_VERIFY_BULK=confirm to use the baseline immediately before bulk optimization.
+ATM_COMPARE_PARITY=confirm times the reference before CPU alignment and checks
+each version's reproducibility separately, since their rounding rules differ.
 """
 from dataclasses import replace
 import ctypes
@@ -28,9 +30,10 @@ INITIAL_BALANCE = 100000.0
 MIB = 1024 * 1024
 
 
-def previous_engine(*, before_bulk=False):
+def previous_engine(*, before_bulk=False, before_parity=False):
     """Load the pinned engine and its adjacent CUDA file without changing the checkout."""
-    revision = ('8df352dc0c6622c70d9d5cc5ef4b5014b3779b3a' if before_bulk else
+    revision = ('d8d44151ed19e3d82e0b78c2eb98933126c38457' if before_parity else
+                '8df352dc0c6622c70d9d5cc5ef4b5014b3779b3a' if before_bulk else
                 'a3d7b305aac4ec7fba47d29ef6529e94aaa43d6b')
     folder = 'src/research/core/simulation/gpu/'
     def read(name):
@@ -55,7 +58,7 @@ def compare_engines(test, before, after, strategy, configs, tensors, bits, repea
     prices, _, params = tensors
     timings = [[], []]
     resources = []
-    reference = None
+    references = []
     def run(engine):
         return engine.evaluate(*tensors, configs, initial_balance=INITIAL_BALANCE,
                                strategy=strategy, precision=bits)
@@ -77,10 +80,13 @@ def compare_engines(test, before, after, strategy, configs, tensors, bits, repea
                         values.append(value.value)
                     resources.append(values)
         output = result.stats.cpu().numpy().tobytes(),result.positions.cpu().numpy().tobytes()
-        if reference is None:
-            reference = output
-        test.assertTrue(output==reference,'Warmup changed statistics or positions')
+        references.append(output)
+        test.assertTrue(torch.isfinite(result.stats).all().item())
+        test.assertTrue(torch.isfinite(result.positions).all().item())
         del result
+    identical = references[0]==references[1]
+    if os.getenv('ATM_COMPARE_PARITY')!='confirm':
+        test.assertTrue(identical,'Warmup changed statistics or positions')
     for i in range(repeats):
         for index in ((1,0) if i%2 else (0,1)):
             torch.cuda.synchronize()
@@ -89,11 +95,11 @@ def compare_engines(test, before, after, strategy, configs, tensors, bits, repea
             torch.cuda.synchronize()
             timings[index].append((time.perf_counter_ns()-start)/1e6)
             output = result.stats.cpu().numpy().tobytes(),result.positions.cpu().numpy().tobytes()
-            test.assertTrue(output==reference,'Statistics or positions changed')
+            test.assertTrue(output==references[index],'Statistics or positions changed')
             del result
     _emit(stage='paired',strategy=strategy.name,precision=bits,symbols=len(configs),bars=prices.shape[1],
           candidates=params.shape[0],registers_and_local_bytes=resources,ms=timings,
-          means=[statistics.mean(values) for values in timings],identical=True)
+          means=[statistics.mean(values) for values in timings],identical=identical)
 
 
 def _positive_setting(name, default, minimum = 1):
@@ -260,7 +266,8 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
             gpu_analysis = torch.as_tensor(analysis, device = 'cuda', dtype = torch.float32).contiguous()
             base = torch.as_tensor(parameters, device = 'cuda', dtype = torch.float32)
             if os.getenv('ATM_PORTFOLIO_COMPARE')=='confirm':
-                before = previous_engine(before_bulk=os.environ.get('ATM_VERIFY_BULK')=='confirm')
+                before = previous_engine(before_bulk=os.getenv('ATM_VERIFY_BULK')=='confirm',
+                                         before_parity=os.getenv('ATM_COMPARE_PARITY')=='confirm')
                 if name=='pathfinder':
                     for bits,dtype in ((32,torch.float32),(64,torch.float64)):
                         tensors = [torch.as_tensor(a,device='cuda',dtype=dtype).contiguous()
