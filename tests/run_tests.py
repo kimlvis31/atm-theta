@@ -71,6 +71,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
                          'test_inference_service': Path('common/test_inference_service.py'),
                          'test_native_inference': Path('common/test_native_inference.py'),
+                         'test_inference_transport': Path('common/test_inference_transport.py'),
                          'test_inference_live_load': Path('common/test_inference_live_load.py'),
                          'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
                          'test_dedicated_memory': Path('live/test_dedicated_memory.py'),
