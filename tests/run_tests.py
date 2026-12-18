@@ -78,6 +78,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_gpu_portfolio_parity': Path('research/test_gpu_portfolio_parity.py'),
                          'test_gpu_portfolio_speed': Path('research/test_gpu_portfolio_speed.py'),
                          'test_gpu_portfolio_pathfinder': Path('research/test_gpu_portfolio_pathfinder.py'),
+                         'test_gpu_portfolio_long': Path('research/test_gpu_portfolio_long.py'),
                          'test_gpu_simulation': Path('research/test_gpu_simulation.py'),
                          'test_gpu_analysis': Path('research/test_gpu_analysis.py'),
                          'test_parameter_optimizer': Path('research/test_parameter_optimizer.py'),

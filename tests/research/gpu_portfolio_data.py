@@ -55,14 +55,25 @@ def load_portfolio(bars):
 
 @lru_cache(maxsize=6)
 def _pathfinder(symbol,start,bars):
+    prices,_,precision,raw = _history(symbol,start,bars)
+    features = _generate_pathfinder(precision,raw,prices,{}, {}, {})
+    counts = np.isfinite(features[:,3:]).sum(axis=0)
+    print('PORTFOLIO_FEATURES',symbol,counts.tolist(),hashlib.sha256(features.tobytes()).hexdigest(),flush=True)
+    if not counts.all():
+        raise ValueError('No valid MST/STS for '+symbol)
+    return features
+
+
+def _generate_pathfinder(precision,raw,prices,results,scalars,previous_klines):
+    """Carry indicator state across whole-hour reads for long offline replays."""
     from test_gpu_analysis import STS_PARAMS
     package = 'data.common.market-analysis.'
     mst = importlib.import_module(package+'market_sentiment.analysis')
     sts = importlib.import_module(package+'short_term_scalar.analysis')
-    prices,_,precision,raw = _history(symbol,start,bars)
+    bars = len(prices)
     hourly = {name:{} for name in ('kline','aggTrade','metric')}
     closed = {name:{} for name in hourly}
-    results, scalars = {}, {}
+    klines = previous_klines | raw['kline'] if previous_klines else raw['kline']
     features = np.full((bars,5), np.nan, dtype=np.float64)
     features[:,0] = 0
     features[:,1] = 1
@@ -71,7 +82,7 @@ def _pathfinder(symbol,start,bars):
         hour = ts-ts%3600
         for name in hourly:
             getattr(aggregators,'aggregator_'+name)(raw[name],hourly[name],closed[name],ts,hour,5,precision)
-        sts.generate(intervalID=0,precisions=precision,timestamp=ts,klines=raw['kline'],depths=raw['depth'],
+        sts.generate(intervalID=0,precisions=precision,timestamp=ts,klines=klines,depths=raw['depth'],
                      analysisResults=scalars,**STS_PARAMS)
         features[i,4] = scalars[ts]['S']
         if ts-hour == 3540:
@@ -79,10 +90,6 @@ def _pathfinder(symbol,start,bars):
                          aggTrades=hourly['aggTrade'],nSamples=5,analysisResults=results)
             features[i,0] = 1
             features[i,3] = results[hour]['MST']
-    counts = np.isfinite(features[:,3:]).sum(axis=0)
-    print('PORTFOLIO_FEATURES',symbol,counts.tolist(),hashlib.sha256(features.tobytes()).hexdigest(),flush=True)
-    if not counts.all():
-        raise ValueError('No valid MST/STS for '+symbol)
     return features
 
 
