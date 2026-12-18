@@ -5,11 +5,15 @@ restart the actual FP64 evaluator at each prefix; no reference signals replace
 either strategy. The shared data helper queries the configured market-data DB
 through a read-only connection. Simulation transport stays in memory; this test
 does not place live orders, export or save market/account data.
+Set ATM_PORTFOLIO_PATH_REPEATS to time additional full three-symbol runs
+of the same single parameter set after the final parity checkpoint.
 """
 from collections import deque
 from dataclasses import replace
 import os
 from pathlib import Path
+import statistics
+import time
 import unittest
 
 
@@ -33,6 +37,8 @@ class GPUPortfolioPathfinder(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest('Actual CUDA evaluation is required; no CPU fallback')
         bars = int(os.environ.get('ATM_PORTFOLIO_PATH_BARS', '10080'))
+        repeats = int(os.environ.get('ATM_PORTFOLIO_PATH_REPEATS', '0'))
+        self.assertGreaterEqual(repeats, 0)
         self.assertGreaterEqual(bars, 2)
         symbols, times, prices, configs = load_portfolio(bars)
         self.assertEqual(tuple(symbols), ('BTCUSDT', 'ETHUSDT', 'XRPUSDT'))
@@ -153,6 +159,24 @@ class GPUPortfolioPathfinder(unittest.TestCase):
                                 cpu=expected.tolist(), gpu=actual.tolist())
                     if prefix == bars:
                         final_cpu, final_gpu = expected.tolist(), actual.tolist()
+                        if count == 3 and repeats:
+                            self.assertEqual(device_params.shape[0], 1)
+                            durations = []
+                            for _ in range(repeats):
+                                torch.cuda.synchronize(device_prices.device)
+                                started = time.perf_counter_ns()
+                                replay = run_prefix(bars)
+                                torch.cuda.synchronize(device_prices.device)
+                                durations.append((time.perf_counter_ns()-started)/1e6)
+                                self.assertTrue(torch.equal(result.stats, replay.stats))
+                                self.assertTrue(torch.equal(result.positions, replay.positions))
+                                del replay
+                            print('THETA_PORTFOLIO_PATHFINDER_TIMING', dict(
+                                symbols=selected, bars=bars, precision=64, candidates=1,
+                                repeats=repeats, mean_ms=statistics.mean(durations),
+                                median_ms=statistics.median(durations), samples_ms=durations,
+                                trade_count=int(actual[0]), wallet_balance=actual[1].item()),
+                                flush=True)
                     if not diagnostic_done and significant(expected, actual):
                         diagnostic_done = True
                         records = {record['bar']: record for record in recent_cpu}
