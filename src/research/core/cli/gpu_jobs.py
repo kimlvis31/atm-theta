@@ -1,0 +1,319 @@
+"""Local offline GPU jobs. No IPC, database, network or executable JSON input."""
+from dataclasses import asdict
+import json
+import math
+from pathlib import Path
+import threading
+
+
+def safe_path(project, name, suffix):
+    root = Path(project).resolve(strict = True)
+    if not isinstance(name,str) or not name or Path(name).is_absolute():
+        raise ValueError('Data paths must be relative to this project')
+    requested = root / name
+    resolved = requested.resolve(strict = True)
+    if not resolved.is_relative_to(root) or resolved.suffix.lower() != suffix or not resolved.is_file():
+        raise ValueError('Choose a project-local ' + suffix + ' file')
+    for part in (requested,*requested.parents):
+        if part == root:
+            break
+        if part.is_symlink() or (hasattr(part,'is_junction') and part.is_junction()):
+            raise ValueError('GPU data paths must not contain symbolic links or junctions')
+    if any(part.startswith('.') for part in resolved.relative_to(root).parts):
+        raise ValueError('Hidden project paths cannot be GPU data inputs')
+    return resolved
+
+
+def read_json(path, maximum = 256*1024):
+    from .launch import _uniqueFields, _invalidConstant
+    with path.open('rb') as source:
+        raw=source.read(maximum+1)
+    if len(raw)>maximum:
+        raise ValueError('GPU JSON input exceeds its size limit')
+    data=json.loads(raw.decode('utf-8'),object_pairs_hook=_uniqueFields,
+                    parse_constant=lambda value:_invalidConstant())
+    if not isinstance(data,dict):
+        raise ValueError('GPU JSON input must be an object')
+    return data
+
+
+def prepare(project, name, kind):
+    """Validate JSON and file locations before starting a background worker."""
+    if not isinstance(name,str):
+        raise ValueError('Use --file NAME.json')
+    relative = name if name.replace('\\','/').startswith('scripts/research/optimization/') else 'scripts/research/optimization/'+name
+    path=safe_path(project,relative,'.json')
+    base=(Path(project)/'scripts/research/optimization').resolve()
+    if not path.is_relative_to(base):
+        raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
+    data=read_json(path)
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB'}
+    if set(data)-allowed:
+        raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
+    if data.get('strategy') not in ('target','PATHFINDER','sma','example_momentum'):
+        raise ValueError('strategy must be target, PATHFINDER, sma or example_momentum')
+    if not isinstance(data.get('symbols'),dict) or not data['symbols']:
+        raise ValueError('symbols must map symbol names to SymbolConfig settings')
+    from ..simulation.gpu.engine import SymbolConfig
+    configs=[]
+    for symbol,settings in data['symbols'].items():
+        if not isinstance(symbol,str) or not symbol or not isinstance(settings,dict):
+            raise ValueError('Each symbol needs a name and settings object')
+        config=SymbolConfig(**settings)
+        config.values();configs.append(config)
+        if data['strategy']=='example_momentum' and config.order_type!='MARKET':
+            raise ValueError('The CUDA example_momentum example supports MARKET orders only')
+    if len(configs)>1 and any(not c.isolated for c in configs):
+        raise ValueError('Multiple symbols require isolated margin')
+    if sum(c.allocation_ratio for c in configs)>1+1e-12:
+        raise ValueError('Symbol allocation ratios must sum to <= 1')
+    source=data.get('data')
+    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports'}:
+        raise ValueError('data requires prices+analysis, prices+kline (sma), or exports')
+    paths={}
+    if 'exports' in source:
+        if set(source)!={'exports'} or not isinstance(source['exports'],list) or len(source['exports'])!=len(configs):
+            raise ValueError('exports needs one {data,descriptor} entry per symbol')
+        paths['exports']=[]
+        for entry in source['exports']:
+            if not isinstance(entry,dict) or set(entry)!={'data','descriptor'}:
+                raise ValueError('Each export requires data and descriptor paths')
+            paths['exports'].append((safe_path(project,entry['data'],'.npy'),safe_path(project,entry['descriptor'],'.json')))
+    else:
+        required={'prices','kline' if data['strategy']=='sma' else 'analysis'}
+        if set(source)!=required:
+            raise ValueError('data fields must be '+', '.join(sorted(required)))
+        paths={key:safe_path(project,value,'.npy') for key,value in source.items()}
+    initial=data.get('initialBalance',1000.)
+    if type(initial) not in (int,float) or not math.isfinite(initial) or initial<=0:
+        raise ValueError('initialBalance must be positive and finite')
+    memory=data.get('memoryLimitMiB',1024)
+    if type(memory) is not int or not 16<=memory<=65536:
+        raise ValueError('memoryLimitMiB must be an integer from 16 to 65536')
+    if kind=='simulation' and ('parameters' not in data or 'parameterSpecs' in data):
+        raise ValueError('GPU simulation requires explicit parameters rows')
+    if kind=='optimization' and ('parameterSpecs' not in data or 'parameters' in data):
+        raise ValueError('Optimization requires parameterSpecs instead of parameters')
+    if kind=='optimization':
+        from ..optimization.parameter_optimizer import ParameterSpec,ParameterSpace,OptimizerConfig,ScoreConfig
+        from ..simulation.gpu.precision import get_precision
+        if get_precision()!=32:raise ValueError('CLI optimization requires global FP32 precision')
+        space=ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']],list(data['symbols']))
+        OptimizerConfig(**data.get('optimizer',{}));ScoreConfig(**data.get('scoring',{}))
+        if data['strategy']=='sma':
+            samples=[spec for spec in space.specs if spec.kind=='analysis']
+            if not samples or any(spec.name!='nSamples' or spec.decimals!=0 or spec.minimum<2 for spec in samples):
+                raise ValueError('SMA requires integer analysis nSamples parameter specifications >=2')
+        if data['strategy']=='example_momentum' and any(spec.minimum<=0 or spec.kind!='strategy' or
+                spec.name not in ('threshold','quantity') for spec in space.specs):
+            raise ValueError('example_momentum requires positive threshold and quantity strategy parameters')
+    elif data['strategy']=='sma':
+        fixed=data.get('analysisParameters')
+        if not isinstance(fixed,dict) or set(fixed)!={'nSamples'} or type(fixed['nSamples']) is not int or fixed['nSamples']<2:
+            raise ValueError('SMA simulation requires analysisParameters: {nSamples: integer >=2}')
+    return {'input':data,'paths':paths,'configs':configs,'kind':kind,'project':str(Path(project).resolve())}
+
+
+def _load_arrays(job):
+    import numpy
+    import torch
+    from ..simulation.gpu.precision import get_precision
+    from ..simulation.gpu.strategies import target_strategy, pathfinder_strategy, momentum_strategy
+    data=job['input'];paths=job['paths'];device=torch.device('cuda')
+    dtype=torch.float32 if get_precision()==32 else torch.float64
+    allocation_start=torch.cuda.memory_allocated(device)
+    memory_limit=data.get('memoryLimitMiB',1024)*1024*1024
+    def load(path):
+        array=numpy.load(path,allow_pickle=False,mmap_mode='r')
+        if array.dtype.kind not in ('f','i','u') or array.size>250_000_000:
+            raise ValueError('GPU input must be a numeric .npy array with <=250 million elements')
+        return array
+    def tensor(array):
+        # Copy a read-only memory map once into owned contiguous device storage.
+        free,_=torch.cuda.mem_get_info(device)
+        needed=array.size*(4 if dtype==torch.float32 else 8)
+        resident=torch.cuda.memory_allocated(device)-allocation_start
+        if needed*2>min(int(free*.75),memory_limit-resident):
+            raise MemoryError('GPU input conversion/stack estimate exceeds the job memory limit or 75% of free VRAM')
+        return torch.tensor(numpy.asarray(array),dtype=dtype,device=device).contiguous()
+    name=data['strategy']
+    strategy=(pathfinder_strategy(job['project']) if name=='PATHFINDER' else
+              momentum_strategy() if name=='example_momentum' else target_strategy())
+    analysis=None;builder=None;raw=None
+    if 'exports' in paths:
+        prices=[];analyses=[];raws=[];timestamps=None
+        keys=(['CLOSED_5','CLOSED_0','KLINE_CLOSEPRICE','5_MST_0_MST','0_STS_S'] if name=='PATHFINDER' else
+              ['OPENTIME'] if name=='example_momentum' else ['GPU_DIRECTION','GPU_TARGET'])
+        for symbol,(npy,desc) in zip(data['symbols'],paths['exports']):
+            array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
+            if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
+                raise ValueError('Export descriptor symbol must match the requested symbol')
+            def columns(names):
+                indices=[mapping[key] for key in names]
+                if array.ndim!=2 or any(type(i) is not int or i<0 or i>=array.shape[1] for i in indices):
+                    raise ValueError('Export descriptor has invalid column indices')
+                return tensor(array[:,indices])
+            time_index=mapping.get('OPENTIME')
+            if type(time_index) is not int or array.ndim!=2 or not 0<=time_index<array.shape[1]:
+                raise ValueError('Export requires a valid OPENTIME column')
+            times=numpy.asarray(array[:,time_index],dtype=numpy.float64)
+            if not numpy.isfinite(times).all():raise ValueError('Export timestamps must be finite')
+            order=numpy.argsort(times,kind='stable');times=times[order]
+            if len(times)<2 or not (numpy.diff(times)>0).all():
+                raise ValueError('Export timestamps must be unique and sortable')
+            if name=='sma' and not (numpy.diff(times)==60).all():
+                raise ValueError('SMA exports must contain contiguous one-minute bars')
+            if timestamps is not None and not numpy.array_equal(timestamps,times):
+                raise ValueError('All symbol exports must have identical OPENTIME timestamps')
+            timestamps=times;array=array[order]
+            prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE']))
+            if name=='sma':
+                raws.append(columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
+                    'KLINE_CLOSEPRICE','KLINE_NTRADES','KLINE_VOLBASE','KLINE_VOLQUOTE',
+                    'KLINE_VOLBASETAKERBUY','KLINE_VOLQUOTETAKERBUY']))
+            elif name=='example_momentum':
+                # Preserve minute ordering in FP32: Unix seconds near 2e9 have
+                # an ULP larger than one minute. Relative seconds do not.
+                analyses.append(tensor(numpy.asarray(array[:,[mapping['OPENTIME']]],dtype=numpy.float64)-times[0]))
+            else:analyses.append(columns(keys))
+        prices=torch.stack(prices)
+        if name=='sma':raw=torch.stack(raws)
+        else:analysis=torch.stack(analyses)
+    else:
+        prices=tensor(load(paths['prices']))
+        if prices.ndim==2:
+            prices=prices.unsqueeze(0)
+        if name=='sma':
+            raw=tensor(load(paths['kline']))
+            if raw.ndim==2:raw=raw.unsqueeze(0)
+        else:
+            values=load(paths['analysis'])
+            if name=='example_momentum':
+                values=numpy.asarray(values,dtype=numpy.float64)
+                values=values-values[0:1] if values.ndim==2 else values-values[:,0:1,:]
+            analysis=tensor(values)
+            if analysis.ndim==2:analysis=analysis.unsqueeze(0)
+    if name=='sma':
+        from ..simulation.gpu.analysis import AnalysisCache
+        if raw.ndim!=3 or raw.shape[:2]!=prices.shape[:2] or raw.shape[0]!=len(job['configs']):
+            raise ValueError('kline must have shape [S,T,CPU market columns], aligned to prices')
+        caches=[AnalysisCache({0:{'kline':raw[s]}},{'price':c.price_precision,'quantity':c.quantity_precision,'quote':c.quote_precision},max_entries=8,max_bytes=min(128*1024*1024,memory_limit//4//len(job['configs'])))
+                for s,c in enumerate(job['configs'])]
+        symbols=list(data['symbols'])
+        def build(parameters, *, should_stop = None):
+            features=[]
+            for s,symbol in enumerate(symbols):
+                if should_stop is not None and should_stop():
+                    from ..optimization.parameter_optimizer import OptimizationCancelled
+                    raise OptimizationCancelled()
+                values=parameters[symbol]
+                if set(values)!={'nSamples'} or values['nSamples']!=int(values['nSamples']):
+                    raise ValueError('SMA requires the integer analysis parameter nSamples')
+                sma=caches[s].get(0,'SMA',{'nSamples':int(values['nSamples'])})['SMA']
+                close=prices[s,:,3]
+                direction=torch.where(close>=sma,1.,-1.)
+                target=torch.where(torch.isfinite(sma),1.,0.)
+                features.append(torch.stack((direction,target),dim=-1))
+            return torch.stack(features)
+        builder=build
+    if prices.ndim!=3 or prices.shape[0]!=len(job['configs']):
+        raise ValueError('prices symbol count does not match symbol settings')
+    return prices,analysis,builder,strategy
+
+
+class GPUJobs:
+    """One nonblocking job per console, cooperatively stopped between batches."""
+    def __init__(self):
+        self._lock=threading.Lock();self._stop=threading.Event()
+        self._thread=None;self._state={'status':'IDLE'};self._result=None
+
+    def status(self):
+        with self._lock:return dict(self._state)
+
+    def result(self):
+        with self._lock:
+            return self._result if self._result is not None else self.status_unlocked()
+
+    def status_unlocked(self):
+        return dict(self._state)
+
+    def start(self,job):
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                raise ValueError('A GPU job is already active; use status or stop')
+            self._stop.clear();self._result=None
+            self._state={'status':'RUNNING','kind':job['kind'],'jobCode':job['input'].get('jobCode','gpu_job')}
+            self._thread=threading.Thread(target=self._run,args=(job,),name='research-gpu-job',daemon=False)
+            self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        with self._lock:
+            if self._state['status']=='RUNNING':self._state['status']='STOPPING'
+        return self.status()
+
+    def close(self):
+        self.stop()
+        thread=self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+
+    def _run(self,job):
+        try:
+            import torch
+            from ..simulation.gpu.engine import GPUSimulator,STAT_FIELDS
+            from ..simulation.gpu.precision import get_precision
+            from ..optimization.parameter_optimizer import (ParameterSpec,ParameterSpace,SimulationObjective,
+                ParameterOptimizer,OptimizerConfig,ScoreConfig,OptimizationCancelled)
+            if job['kind']=='optimization' and get_precision()!=32:
+                raise ValueError('CLI optimization requires global FP32 precision')
+            allocation_start=torch.cuda.memory_allocated()
+            prices,analysis,builder,strategy=_load_arrays(job)
+            if self._stop.is_set():raise OptimizationCancelled()
+            data=job['input'];initial=data.get('initialBalance',1000.)
+            if job['kind']=='simulation':
+                if builder is not None:
+                    fixed=data.get('analysisParameters',{})
+                    analysis=builder({symbol:fixed for symbol in data['symbols']})
+                result=GPUSimulator().evaluate(prices,analysis,data['parameters'],job['configs'],
+                    initial_balance=initial,strategy=strategy)
+                torch.cuda.synchronize()
+                rows=result.stats.detach().cpu().tolist()
+                output={'metrics':list(STAT_FIELDS),'candidates':rows}
+            else:
+                specs=[ParameterSpec(**entry) for entry in data['parameterSpecs']]
+                space=ParameterSpace(specs,list(data['symbols']))
+                if strategy.name=='PATHFINDER':
+                    names=['MST_Deadzone','MST_Bias','Swap_Ratio_S','Swap_Ratio_L','Acc_Threshold_S','Acc_Threshold_L',
+                        'TP_Threshold_S','TP_Threshold_L','Impulse_Span_S','Impulse_Span_L','Acc_Step_S','Acc_Step_L',
+                        'TP_Step_S','TP_Step_L','Acc_MSTGain_S','Acc_MSTGain_L','TP_MSTGain_S','TP_MSTGain_L',
+                        'Consec_Gain_S','Consec_Gain_L','Price_Gain_S','Price_Gain_L','Loss_Threshold_S','Loss_Threshold_L']
+                elif strategy.name=='example_momentum':names=['threshold','quantity']
+                else:names=['scale']
+                config=OptimizerConfig(**data.get('optimizer',{}))
+                def plan_update(plan):
+                    free,_=torch.cuda.mem_get_info(prices.device)
+                    required=plan.estimated_gpu_additional_bytes
+                    if required>int(free*.75):raise MemoryError('Planned GPU evaluation exceeds 75% of current free VRAM')
+                    if required+torch.cuda.memory_allocated(prices.device)-allocation_start>limit:
+                        raise MemoryError('Resident inputs plus planned GPU evaluation exceed memoryLimitMiB')
+                    with self._lock:self._state['memoryPlan']=asdict(plan)
+                def progress(summary):
+                    with self._lock:
+                        self._state.update(step=summary.step,totalSteps=config.max_steps,bestScore=summary.best_score,
+                                           repetition=summary.repetition,totalRepetitions=config.repetitions,
+                                           stepSummary=asdict(summary))
+                limit=data.get('memoryLimitMiB',1024)*1024*1024
+                objective=SimulationObjective(space,prices,job['configs'],strategy_parameters=names,
+                    analysis=analysis,analysis_builder=builder,strategy=strategy,
+                    scoring=ScoreConfig(**data.get('scoring',{})),initial_balance=initial,
+                    memory_limit_bytes=limit,plan_callback=plan_update)
+                result=ParameterOptimizer(space,objective,config,device=prices.device).run(should_stop=self._stop.is_set,progress=progress)
+                output={'bestParameters':result.best_parameters,'bestScore':result.best_score,
+                        'evaluations':result.evaluations,'steps':[asdict(step) for step in result.steps]}
+            with self._lock:
+                self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
+        except Exception as error:
+            with self._lock:
+                if type(error).__name__=='OptimizationCancelled':self._state['status']='STOPPED'
+                else:self._state.update(status='ERROR',error=str(error),errorType=type(error).__name__)

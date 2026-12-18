@@ -1,0 +1,579 @@
+"""Bounded finite-difference parameter search, independent of the Research CLI.
+
+The search follows TEFFPSeeker's rounded central differences, bias-corrected
+moment/velocity updates, guided repopulation, and score-improvement stopping.
+Only candidate parameters and scalar scores are retained. Simulation history is
+shared within each analysis-parameter group, never expanded across candidates.
+"""
+from collections import deque
+from dataclasses import dataclass
+import inspect
+import math
+
+import torch
+
+from ..simulation.gpu.precision import get_precision
+
+
+@dataclass(frozen = True)
+class ParameterSpec:
+    name: str
+    minimum: float
+    maximum: float
+    decimals: int = 4
+    fixed: float | None = None
+    kind: str = 'strategy'
+    scope: str = 'shared'
+
+
+class ParameterSpace:
+    """Ordered flat parameters; scope is 'shared' or an explicit symbol name."""
+    def __init__(self, specs, symbols):
+        self.specs = tuple(specs)
+        self.symbols = tuple(symbols)
+        if not self.specs or not self.symbols or len(set(self.symbols)) != len(self.symbols):
+            raise ValueError('Nonempty parameter specifications and unique symbols are required.')
+        if any(not isinstance(s, str) or not s or s == 'shared' for s in self.symbols):
+            raise ValueError('Symbols must be nonempty strings; shared is reserved.')
+        self.minimum, self.maximum, self.factors, self.fixed = [], [], [], []
+        self.indices = {}
+        scopes = {}
+        for index, spec in enumerate(self.specs):
+            if not isinstance(spec, ParameterSpec) or not isinstance(spec.name, str) or not spec.name:
+                raise ValueError('Each parameter must have a nonempty name.')
+            if spec.kind not in ('strategy', 'analysis') or spec.scope not in ('shared', *self.symbols):
+                raise ValueError('Parameter kind must be strategy/analysis and scope must name a symbol or shared.')
+            if type(spec.decimals) is not int or not 0 <= spec.decimals <= 12:
+                raise ValueError('Parameter decimals must be an integer from 0 to 12.')
+            if not all(type(v) in (int, float) and math.isfinite(v) for v in (spec.minimum, spec.maximum)):
+                raise ValueError('Parameter bounds must be finite numbers.')
+            factor = 10.0 ** spec.decimals
+            lower = math.ceil(spec.minimum * factor) / factor
+            upper = math.floor(spec.maximum * factor) / factor
+            if lower > upper:
+                raise ValueError(f'Parameter {spec.name!r} has no rounded values within its bounds.')
+            fixed = spec.fixed
+            if fixed is not None:
+                if type(fixed) not in (int, float) or not math.isfinite(fixed) or not spec.minimum <= fixed <= spec.maximum:
+                    raise ValueError(f'Fixed parameter {spec.name!r} must be finite and within its bounds.')
+                fixed = round(fixed, spec.decimals)
+                if not lower <= fixed <= upper:
+                    raise ValueError(f'Rounded fixed parameter {spec.name!r} is outside its bounds.')
+            elif lower == upper:
+                fixed = lower
+            key = (spec.kind, spec.name, spec.scope)
+            if key in self.indices:
+                raise ValueError(f'Duplicate parameter specification: {key}')
+            self.indices[key] = index
+            scopes.setdefault((spec.kind, spec.name), set()).add(spec.scope)
+            self.minimum.append(lower)
+            self.maximum.append(upper)
+            self.factors.append(factor)
+            self.fixed.append(fixed)
+        for key, selected in scopes.items():
+            if selected != {'shared'} and selected != set(self.symbols):
+                raise ValueError(f'Parameter {key} must be shared or specify every symbol independently.')
+
+    def decode(self, values):
+        """Return {kind: {scope: {name: value}}}, retaining shared parameters."""
+        if isinstance(values, torch.Tensor):
+            values = values.detach().cpu().tolist()
+        if len(values) != len(self.specs):
+            raise ValueError('Parameter row has the wrong number of values.')
+        result = {'strategy': {}, 'analysis': {}}
+        for spec, value in zip(self.specs, values):
+            result[spec.kind].setdefault(spec.scope, {})[spec.name] = round(float(value), spec.decimals)
+        return result
+
+    def for_symbols(self, values, kind):
+        parameters = self.decode(values)[kind]
+        return {symbol: {**parameters.get('shared', {}), **parameters.get(symbol, {})}
+                for symbol in self.symbols}
+
+    def strategy_tensor(self, candidates, names):
+        indices = []
+        for symbol in self.symbols:
+            row = []
+            for name in names:
+                key = ('strategy', name, 'shared')
+                if key not in self.indices:
+                    key = ('strategy', name, symbol)
+                if key not in self.indices:
+                    raise ValueError(f'Missing strategy parameter {name!r} for {symbol}.')
+                row.append(self.indices[key])
+            indices.append(row)
+        if all(row == indices[0] for row in indices):
+            return candidates[:, indices[0]].contiguous()
+        return candidates[:, indices].contiguous()
+
+
+@dataclass(frozen = True)
+class ScoreConfig:
+    mode: str = 'FINALBALANCE'
+    max_drawdown: float = 1.0
+    growth_weight: float = 1.0
+    growth_scale: float = 1e5
+    volatility_weight: float = 1.0
+    volatility_scale: float = 0.1
+    volume_weight: float = 1.0
+    volume_scale: float = 1.0
+
+    def __post_init__(self):
+        if self.mode not in ('FINALBALANCE', 'GROWTHRATE', 'VOLATILITY', 'SHARPERATIO'):
+            raise ValueError('Unsupported optimization scoring mode.')
+        if not math.isfinite(self.max_drawdown) or not 0 <= self.max_drawdown <= 1:
+            raise ValueError('max_drawdown must be in [0, 1].')
+        for name in ('growth_weight', 'growth_scale', 'volatility_weight', 'volatility_scale',
+                      'volume_weight', 'volume_scale'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f'{name} must be finite and nonnegative.')
+
+
+def score_results(result, initial_balance = 1000.0, config = None):
+    """TEFFPSeeker scores with invalid candidates marked as negative infinity."""
+    config = config or ScoreConfig()
+    if not math.isfinite(initial_balance) or initial_balance <= 0:
+        raise ValueError('initial_balance must be positive and finite.')
+    balance = result.field('wallet_balance').to(torch.float64)
+    growth = result.field('log_growth').to(torch.float64)
+    volatility = result.field('log_volatility').to(torch.float64)
+    volume = result.field('trade_volume').to(torch.float64)
+    scaled = growth * config.growth_scale
+    growthScore = torch.where(growth < 0, 1 / (1 - scaled), 1 + scaled) ** config.growth_weight
+    volatilityScore = torch.exp(-volatility * config.volatility_scale) ** config.volatility_weight
+    volumeScore = (-torch.expm1(-volume * config.volume_scale)) ** config.volume_weight
+    if config.mode == 'FINALBALANCE':
+        scores = -torch.expm1(-balance / initial_balance)
+    elif config.mode == 'GROWTHRATE':
+        # The reference applies the growth weight only in SHARPERATIO mode.
+        scores = torch.where(growth < 0, 1 / (1 - scaled), 1 + scaled)
+    elif config.mode == 'VOLATILITY':
+        scores = volatilityScore * volumeScore
+    else:
+        scores = growthScore * volatilityScore * volumeScore
+    impliedDrawdown = -torch.expm1(-3 * volatility)
+    drawdown = result.field('maximum_drawdown').to(torch.float64)
+    accepted = ((impliedDrawdown <= config.max_drawdown) & (drawdown <= config.max_drawdown) &
+                (drawdown >= 0) & (balance > 0) & (volatility >= 0) & (volume >= 0) &
+                torch.isfinite(balance) & torch.isfinite(growth) & torch.isfinite(volatility) &
+                torch.isfinite(volume) & torch.isfinite(drawdown) & torch.isfinite(scores) & (scores > 0))
+    # An invalid candidate is distinct from a legitimate zero-valued custom
+    # objective. Negative infinity excludes it from best-candidate selection.
+    return torch.where(accepted, scores, -math.inf)
+
+
+@dataclass(frozen = True)
+class SimulationPlan:
+    candidate_count: int
+    analysis_groups: int
+    analysis_bar_evaluations: int
+    largest_group: int
+    analysis_tensor_bytes: int
+    estimated_gpu_additional_bytes: int
+    estimation_note: str = 'Excludes analysis-builder scratch, CUDA compilation, and allocator overhead.'
+
+
+class SimulationObjective:
+    """Adapt [candidate, parameter] batches to GPUSimulator.evaluate.
+
+    analysis_builder receives {symbol: {analysis_parameter: value}} and returns
+    one shared [symbol, bar, feature] tensor. A builder accepting should_stop as
+    a keyword receives the cancellation callback for its own long calculations.
+    Pass a fixed analysis tensor when the space has no analysis parameters.
+    last_plan reports distinct analyses and an estimated CUDA allocation before
+    evaluation. It excludes builder scratch and never claims to eliminate the
+    work of evaluating genuinely distinct analysis parameters.
+    """
+    def __init__(self, space, prices, configs, *, strategy_parameters, analysis = None,
+                 analysis_builder = None, strategy = None, scoring = None,
+                 initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
+                 plan_callback = None):
+        from ..simulation.gpu.engine import GPUSimulator
+        self.space = space
+        self.prices = prices
+        self.configs = tuple(configs)
+        self.names = tuple(strategy_parameters)
+        self.analysis = analysis
+        self.analysisBuilder = analysis_builder
+        self.strategy = strategy
+        self.scoring = scoring or ScoreConfig()
+        self.initialBalance = initial_balance
+        self.simulator = simulator or GPUSimulator()
+        self.memoryLimit = memory_limit_bytes
+        self.planCallback = plan_callback
+        self.last_plan = None
+        if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int or memory_limit_bytes < 1):
+            raise ValueError('memory_limit_bytes must be a positive integer or None.')
+        if plan_callback is not None and not callable(plan_callback):
+            raise TypeError('plan_callback must be callable or None.')
+        self.cancellableBuilder = False
+        if callable(analysis_builder):
+            try:
+                signature = inspect.signature(analysis_builder)
+            except (TypeError, ValueError):
+                signature = None
+            if signature is not None:
+                self.cancellableBuilder = any(parameter.kind == inspect.Parameter.VAR_KEYWORD or
+                    (parameter.name == 'should_stop' and parameter.kind != inspect.Parameter.POSITIONAL_ONLY)
+                    for parameter in signature.parameters.values())
+        self.analysisIndices = [i for i, spec in enumerate(space.specs) if spec.kind == 'analysis']
+        if (analysis is None) == (analysis_builder is None):
+            raise ValueError('Provide exactly one fixed analysis tensor or analysis_builder.')
+        if self.analysisIndices and analysis_builder is None:
+            raise ValueError('Variable analysis parameters require analysis_builder.')
+        if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
+            raise ValueError('SimulationObjective requires CUDA prices.')
+        if prices.shape[0] != len(space.symbols) or len(self.configs) != len(space.symbols):
+            raise ValueError('Symbol order must match prices and configs.')
+        expected = {spec.name for spec in space.specs if spec.kind == 'strategy'}
+        if len(set(self.names)) != len(self.names) or set(self.names) != expected:
+            raise ValueError('strategy_parameters must list every strategy parameter exactly once, in kernel order.')
+
+    def _plan(self, count, sizes, precision, candidate_item_size):
+        symbols, bars = self.prices.shape[:2]
+        itemSize = precision // 8
+        features = self.strategy.feature_count if self.strategy is not None else 2
+        states = self.strategy.state_size if self.strategy is not None else 1
+        analysisBytes = symbols * bars * features * itemSize
+        largest = max(sizes)
+        # Candidate sort/gather, index map and score buffers scale with C*P;
+        # simulation state scales with the largest group, never C*bars.
+        groupingBytes = count * (len(self.space.specs) * candidate_item_size + 8 + 2 * 8)
+        simulationBytes = largest * (symbols * (8 + states + len(self.names)) * itemSize + 10 * 8)
+        tiers = max(len(config.maintenance_tiers) for config in self.configs)
+        configurationBytes = symbols * (14 + 4 * tiers) * itemSize
+        priceCopy = 0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else (
+            self.prices.numel() * itemSize)
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy
+        return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None else len(sizes) * symbols * bars,
+                              largest, analysisBytes, additional)
+
+    def __call__(self, candidates, *, should_stop = None):
+        def checkStop():
+            if should_stop is not None and should_stop():
+                raise OptimizationCancelled('Parameter search was cancelled during an analysis group.')
+
+        checkStop()
+        if candidates.device != self.prices.device or candidates.ndim != 2 or candidates.shape[1] != len(self.space.specs):
+            raise ValueError('Candidate batch must match the CUDA price device and parameter space.')
+        if not len(candidates):
+            raise ValueError('Candidate batch must not be empty.')
+        precision = get_precision()
+        calculationDtype = torch.float32 if precision == 32 else torch.float64
+        # One CPU transfer and one hash pass replace per-group CUDA mask scans
+        # and per-group scalar transfers. Group construction is O(C*A), where A
+        # is the number of analysis parameters, even when all rows are unique.
+        if self.analysisIndices:
+            rows = candidates[:, self.analysisIndices].detach().cpu().tolist()
+            groups = {}
+            for index, row in enumerate(rows):
+                groups.setdefault(tuple(row), []).append(index)
+        else:
+            groups = {(): list(range(len(candidates)))}
+        sizes = [len(indices) for indices in groups.values()]
+        self.last_plan = self._plan(len(candidates), sizes, precision, candidates.element_size())
+        if self.planCallback is not None:
+            self.planCallback(self.last_plan)
+        if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
+            raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
+                              f'bytes exceeds memory_limit_bytes={self.memoryLimit}; '
+                              + self.last_plan.estimation_note)
+        checkStop()
+        order = None
+        if len(groups) > 1:
+            order = torch.tensor([index for indices in groups.values() for index in indices],
+                                  device = candidates.device, dtype = torch.int64)
+            orderedCandidates = candidates.index_select(0, order)
+        else:
+            orderedCandidates = candidates
+        scores = torch.empty(len(candidates), device = candidates.device, dtype = torch.float64)
+        start = 0
+        for key, indices in groups.items():
+            checkStop()
+            stop = start + len(indices)
+            if self.analysisBuilder is None:
+                analysis = self.analysis
+            else:
+                parameters = {symbol: {} for symbol in self.space.symbols}
+                for index, value in zip(self.analysisIndices, key):
+                    spec = self.space.specs[index]
+                    symbols = self.space.symbols if spec.scope == 'shared' else (spec.scope,)
+                    for symbol in symbols:
+                        parameters[symbol][spec.name] = round(value, spec.decimals)
+                if self.cancellableBuilder:
+                    analysis = self.analysisBuilder(parameters, should_stop = should_stop)
+                else:
+                    analysis = self.analysisBuilder(parameters)
+            checkStop()
+            batch = self.space.strategy_tensor(orderedCandidates[start:stop], self.names).to(calculationDtype)
+            checkStop()
+            result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
+                                               initial_balance = self.initialBalance,
+                                               strategy = self.strategy, precision = precision)
+            scores[start:stop] = score_results(result, self.initialBalance, self.scoring)
+            del result, analysis
+            start = stop
+        checkStop()
+        if order is not None:
+            restored = torch.empty_like(scores)
+            restored[order] = scores
+            scores = restored
+        return scores
+
+
+@dataclass(frozen = True)
+class OptimizerConfig:
+    seeker_points: int = 8
+    batch_size: int = 128
+    max_steps: int = 100
+    repetitions: int = 1
+    learning_rate: float = 0.01
+    delta_ratio: float = 0.1
+    beta_velocity: float = 0.9
+    beta_momentum: float = 0.99
+    repopulation_ratio: float = 0.1
+    repopulation_interval: int = 10
+    repopulation_guide_ratio: float = 0.5
+    repopulation_decay_rate: float = 0.1
+    scoring_samples: int = 20
+    termination_threshold: float = 0.0001
+    seed: int = 1729
+
+    def __post_init__(self):
+        for name in ('seeker_points', 'batch_size', 'max_steps', 'repetitions',
+                      'repopulation_interval', 'scoring_samples'):
+            if type(getattr(self, name)) is not int or getattr(self, name) < 1:
+                raise ValueError(f'{name} must be a positive integer.')
+        if type(self.seed) is not int or not 0 <= self.seed < 2**63:
+            raise ValueError('seed must be a nonnegative integer below 2**63.')
+        for name in ('learning_rate', 'delta_ratio', 'repopulation_decay_rate'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 < value <= 1:
+                raise ValueError(f'{name} must be in (0, 1].')
+        for name in ('beta_velocity', 'beta_momentum'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 <= value < 1:
+                raise ValueError(f'{name} must be in [0, 1).')
+        for name in ('repopulation_ratio', 'repopulation_guide_ratio', 'termination_threshold'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0 <= value <= 1:
+                raise ValueError(f'{name} must be in [0, 1].')
+
+
+@dataclass(frozen = True)
+class StepSummary:
+    repetition: int
+    step: int
+    best_score: float | None
+    evaluations: int
+    repopulated: int
+    improvement_ema: float | None
+    stopped: bool
+
+
+@dataclass(frozen = True)
+class OptimizationResult:
+    best_parameters: dict
+    best_score: float
+    steps: tuple
+    evaluations: int
+
+
+class OptimizationCancelled(RuntimeError):
+    """The caller stopped a search before its next simulation batch."""
+
+
+class NoValidCandidates(RuntimeError):
+    """Every evaluated simulation candidate failed its scoring constraints."""
+
+
+class ParameterOptimizer:
+    """Seeded finite-difference ascent; objective(batch[C,D]) returns scores[C].
+
+    Finite custom scores, including zero and negative values, are valid.
+    Negative infinity excludes a candidate; NaN and positive infinity are errors.
+    A search with no valid candidate raises NoValidCandidates.
+    """
+    def __init__(self, space, objective, config = None, *, device = 'cuda'):
+        self.space = space
+        self.objective = objective
+        self.config = config or OptimizerConfig()
+        self.device = torch.device(device)
+        if self.device.type not in ('cuda', 'cpu'):
+            raise ValueError('Parameter search supports CPU objectives or CUDA simulation only.')
+
+    def run(self, *, should_stop = None, progress = None):
+        """Run until complete, reporting each StepSummary through progress.
+
+        should_stop is checked before every objective batch and search step.
+        An in-flight CUDA launch completes normally; cancellation prevents new
+        batches and raises OptimizationCancelled without changing live services.
+        """
+        if get_precision() != 32:
+            raise ValueError('Parameter optimization supports FP32 computation only; FP64 search is disabled.')
+        if any(callback is not None and not callable(callback) for callback in (should_stop, progress)):
+            raise TypeError('should_stop and progress must be callable or None.')
+        with torch.no_grad():
+            return self._run(should_stop, progress)
+
+    def _run(self, should_stop, progress):
+        def checkStop():
+            if should_stop is not None and should_stop():
+                raise OptimizationCancelled('Parameter search was cancelled before the next batch.')
+
+        checkStop()
+        config, space = self.config, self.space
+        # Search administration remains FP64 regardless of the FP32 simulation
+        # arithmetic. Only SimulationObjective casts the actual kernel parameters.
+        dtype = torch.float64
+        def tensor(value):
+            return torch.tensor(value, device = self.device, dtype = dtype)
+        lower, upper, factors = tensor(space.minimum), tensor(space.maximum), tensor(space.factors)
+        fixedMask = torch.tensor([value is not None for value in space.fixed], device = self.device)
+        fixed = tensor([value or 0 for value in space.fixed])
+        active = [index for index, value in enumerate(space.fixed) if value is None]
+        if not bool(torch.isfinite(lower).all() & torch.isfinite(upper).all() & torch.isfinite(factors).all()):
+            raise ValueError('Parameter bounds exceed the configured floating-point precision.')
+        generator = torch.Generator(device = self.device).manual_seed(config.seed)
+        bestScore, bestParameters, evaluations, summaries = -math.inf, None, 0, []
+
+        def project(values):
+            values = (torch.round(values * factors) / factors).clamp(lower, upper)
+            return torch.where(fixedMask, fixed, values)
+
+        def randomValues(count):
+            return project(torch.rand((count, len(space.specs)), device = self.device,
+                                      dtype = dtype, generator = generator) * (upper - lower) + lower)
+
+        def evaluateBatch(batch):
+            nonlocal bestScore, bestParameters, evaluations
+            checkStop()
+            if get_precision() != 32:
+                raise ValueError('Parameter optimization supports FP32 computation only; FP64 search is disabled.')
+            if isinstance(self.objective, SimulationObjective):
+                scores = self.objective(batch, should_stop = should_stop)
+            else:
+                scores = self.objective(batch)
+            if not isinstance(scores, torch.Tensor) or scores.shape != (len(batch),):
+                raise ValueError('Objective must return one torch scalar score per candidate.')
+            if scores.device != batch.device or not scores.is_floating_point():
+                raise ValueError('Objective scores must be floating-point tensors on the candidate device.')
+            scores = scores.detach().to(dtype)
+            if bool((torch.isnan(scores) | torch.isposinf(scores)).any()):
+                raise ValueError('Objective scores must be finite or negative infinity for invalid candidates.')
+            value, index = scores.max(dim = 0)
+            value = float(value)
+            if value > bestScore:
+                bestScore = value
+                bestParameters = batch[int(index)].clone()
+            evaluations += len(batch)
+            return scores
+
+        def evaluate(values):
+            parts = []
+            for start in range(0, len(values), config.batch_size):
+                batch = values[start:start + config.batch_size].contiguous()
+                parts.append(evaluateBatch(batch))
+            return torch.cat(parts)
+
+        activeIndices = torch.tensor(active, device = self.device, dtype = torch.int64)
+
+        def evaluateSearch(base):
+            """Combine base and all active +/- coordinates into bounded batches.
+
+            Family zero is the base population; families 1/2, 3/4, ... are
+            plus/minus for successive active coordinates. A large batch can
+            therefore run the entire central-difference search in one launch.
+            Only the current [batch_size, P] candidates are materialized.
+            """
+            count = len(base)
+            total = count * (1 + 2 * len(active))
+            scores = torch.empty(total, device = self.device, dtype = dtype)
+            delta = torch.maximum((base.abs() * config.delta_ratio * factors).round() / factors, 1 / factors)
+            for start in range(0, total, config.batch_size):
+                checkStop()
+                stop = min(total, start + config.batch_size)
+                indices = torch.arange(start, stop, device = self.device)
+                family, seeker = indices // count, indices % count
+                batch = base[seeker].clone()
+                if active:
+                    dimension = activeIndices[(family - 1).clamp(min = 0) // 2]
+                    direction = torch.where(family == 0, 0, 1 - 2 * ((family - 1) % 2))
+                    rows = torch.arange(stop - start, device = self.device)
+                    batch[rows, dimension] += delta[seeker, dimension] * direction
+                    batch = project(batch)
+                scores[start:stop] = evaluateBatch(batch.contiguous())
+            scoreGrid = scores.reshape(1 + 2 * len(active), count)
+            gradient = torch.zeros_like(base)
+            if active:
+                plus, minus = scoreGrid[1::2].T, scoreGrid[2::2].T
+                # Neither invalid endpoints nor clamped zero-distance pairs
+                # can produce an infinite/NaN numerical gradient.
+                valid = torch.isfinite(plus) & torch.isfinite(minus)
+                plus = torch.where(valid, plus, 0)
+                minus = torch.where(valid, minus, 0)
+                distance = (project(base + delta) - project(base - delta))[:, activeIndices]
+                gradient[:, activeIndices] = torch.where(valid & (distance != 0), (plus - minus) /
+                    torch.where(distance != 0, distance, 1), 0)
+            return scoreGrid.max(dim = 0).values, gradient
+
+        for repetition in range(1, config.repetitions + 1):
+            base = randomValues(config.seeker_points if active else 1)
+            velocity, momentum = torch.zeros_like(base), torch.zeros_like(base)
+            previous, improvements, ema = None, deque(maxlen = config.scoring_samples), None
+            repetitionBest = -math.inf
+            for step in range(1, config.max_steps + 1):
+                checkStop()
+                before = evaluations
+                seekerScores, gradient = evaluateSearch(base)
+                repetitionBest = max(repetitionBest, float(seekerScores.max()))
+                velocity = config.beta_velocity * velocity + (1 - config.beta_velocity) * gradient.square()
+                momentum = config.beta_momentum * momentum + (1 - config.beta_momentum) * gradient
+                update = config.learning_rate * (momentum / (1 - config.beta_momentum**step)) / (
+                    (velocity / (1 - config.beta_velocity**step)).sqrt() + 1e-8)
+                rounded = project(base + update)
+                stalled = (update.abs() > 1e-8) & (rounded == base)
+                base = project(torch.where(stalled, base + update.sign() / factors, rounded))
+                if previous is not None and math.isfinite(previous) and math.isfinite(repetitionBest):
+                    improvement = (repetitionBest - previous) / max(abs(previous), 1e-12)
+                    improvements.append(improvement)
+                    if len(improvements) == config.scoring_samples:
+                        weight = 2 / (config.scoring_samples + 1)
+                        ema = sum(improvements) / len(improvements) if ema is None else (
+                            improvement * weight + ema * (1 - weight))
+                previous = repetitionBest
+                stopped = not active or (ema is not None and ema <= config.termination_threshold)
+                repopulated = 0
+                if not stopped and step < config.max_steps and step % config.repopulation_interval == 0:
+                    repopulated = min(len(base) - 1, int(len(base) * config.repopulation_ratio))
+                    if repopulated:
+                        order = seekerScores.argsort(descending = True)
+                        survivors, replaced = order[:-repopulated], order[-repopulated:]
+                        guided = int(repopulated * config.repopulation_guide_ratio)
+                        replacements = randomValues(repopulated)
+                        if guided:
+                            survived = base[survivors]
+                            std = survived.std(dim = 0, correction = 0) * math.exp(
+                                -(step // config.repopulation_interval - 1) * config.repopulation_decay_rate)
+                            std = torch.maximum(std, 2 / factors)
+                            noise = torch.randn((guided, len(space.specs)), device = self.device,
+                                                dtype = dtype, generator = generator)
+                            replacements[-guided:] = project(survived.mean(dim = 0) + noise * std)
+                        base[replaced] = replacements
+                        velocity[replaced], momentum[replaced] = 0, 0
+                # Include the final updated population; no unmeasured parameters are reported.
+                if not stopped and step == config.max_steps:
+                    evaluate(base)
+                summaries.append(StepSummary(repetition, step, bestScore if bestParameters is not None else None, evaluations - before,
+                                             repopulated, ema, stopped))
+                if progress is not None:
+                    progress(summaries[-1])
+                if stopped:
+                    break
+            if not active:
+                break
+        if bestParameters is None:
+            raise NoValidCandidates(f'No valid candidate among {evaluations} evaluations; '
+                                    'review drawdown constraints, score weights, and input data.')
+        return OptimizationResult(space.decode(bestParameters), bestScore, tuple(summaries), evaluations)

@@ -1,6 +1,7 @@
 """Research process inspection and explicitly confirmed research job launch."""
 import queue
 import re
+import shlex
 import threading
 
 from common.cli.console import safeFields
@@ -14,21 +15,55 @@ class ResearchCommands:
             'simulation result ID [summary|trades|reports|analysis] [OFFSET] | simulation compare ID ID [ID ...]\n'
             'model list | model info ID | training list | training status ID\n'
             'training queue | training result MODEL_ID [OFFSET] | training start [--file NAME.json]\n'
+            'optimization start --file NAME.json | optimization status|result|stop\n'
+            'simulation gpu start --file NAME.json | simulation gpu status|result|stop\n'
+            'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
                    'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'compare': None,
                                   'batch': {'start': {'--file': None}, 'status': None}, 'start': {'--file': None}},
+                   'optimization': {'start': {'--file': None}, 'status': None, 'result': None, 'stop': None},
                    'model': {'list': None, 'info': None}, 'training': {'list': None, 'queue': None, 'status': None, 'result': None, 'start': {'--file': None}}}
+    completions['simulation']['gpu'] = {'start': {'--file': None}, 'status': None, 'result': None, 'stop': None}
 
     def __init__(self, console):
         self.console = console
         self._launches = {}
         self._launchLock = threading.Lock()
         self._batch = None
+        from .gpu_jobs import GPUJobs
+        self._gpu = GPUJobs()
+        self._gpuLastStatus = 'IDLE'
 
     async def readCommand(self, line, ask):
         """Run exclusively in the existing input loop, never interrupting another prompt."""
+        gpu = re.match(r'^\s*(optimization\s+start|simulation\s+gpu\s+start)(?:\s+|$)', line)
+        if gpu:
+            try:
+                from .gpu_jobs import prepare
+                words=shlex.split(line[gpu.end():],posix=False)
+                if len(words)!=2 or words[0]!='--file':
+                    raise ValueError('Use optimization start --file NAME.json or simulation gpu start --file NAME.json')
+                name=words[1].strip('\"\'')
+                kind='optimization' if gpu.group(1).startswith('optimization') else 'simulation'
+                prepared=prepare(self.console.pathProject,name,kind)
+                self.console.show({'jobCode':prepared['input'].get('jobCode','gpu_job'),
+                                   'kind':kind,'symbols':list(prepared['input']['symbols']),
+                                   'scope':'Local offline GPU job; shared quote wallet; no live trading'})
+                if (await ask('Start offline GPU '+kind+'? [y/N]: ')).strip().lower() not in ('y','yes'):
+                    self.console.notify('GPU start canceled.');return True
+                with self._launchLock:
+                    if self.console._closed.is_set() or self.console._shutdownRequested.is_set():return True
+                    token=object();self._launches[token]=('gpu',prepared)
+                    try:self.console._commands.put_nowait(('research-launch',token))
+                    except queue.Full:
+                        self._launches.pop(token,None)
+                        self.console.notify('Command queue is full; GPU job was not started.')
+            except (KeyboardInterrupt,EOFError):self.console.notify('GPU start canceled.')
+            except (ValueError,TypeError,OSError,KeyError) as error:
+                self.console.notify('GPU input error: '+str(error))
+            return True
         try:
             batch = re.match(r'^\s*simulation\s+batch\s+start(?:\s+|$)', line)
             start = parseStart('simulation start ' + line[batch.end():]) if batch else parseStart(line)
@@ -100,6 +135,10 @@ class ResearchCommands:
         if prepared is None:
             raise ValueError('Unknown or already dispatched research input')
         kind, params = prepared
+        if kind == 'gpu':
+            self._gpu.start(params)
+            self.console.notify('Offline GPU job started; use optimization status/result/stop or simulation gpu status/result/stop.')
+            return
         if kind == 'batch':
             if self._batch and not self._batch['finished']:
                 raise ValueError('A simulation batch is already being submitted')
@@ -147,6 +186,15 @@ class ResearchCommands:
                              sensitive = True)
 
     def execute(self, command, args):
+        if command == 'optimization' or (command == 'simulation' and args[:1] == ['gpu']):
+            values=args if command=='optimization' else args[1:]
+            if values==['status']:self.console.show(self._gpu.status())
+            elif values==['result']:self.console.show(self._gpu.result())
+            elif values==['stop']:
+                self.console.show(self._gpu.stop())
+                self.console.notify('Stop requested; the current GPU batch finishes before the job stops.')
+            else:raise ValueError('Use start --file NAME.json, status, result or stop for offline GPU jobs.')
+            return True
         if command == 'simulation' and args[:1] == ['batch']:
             if args == ['batch', 'status']:
                 self._showBatch()
@@ -281,6 +329,12 @@ class ResearchCommands:
         return True
 
     def process(self, now):
+        gpu_status=self._gpu.status()
+        if gpu_status['status']!=self._gpuLastStatus:
+            self._gpuLastStatus=gpu_status['status']
+            if gpu_status['status'] in ('COMPLETED','STOPPED','ERROR'):
+                self.console.notify('Offline GPU job '+gpu_status['status'].lower()+'. Use optimization result or simulation gpu result.')
+                if gpu_status['status']=='ERROR':self.console.show(gpu_status)
         batch = self._batch
         if not batch or batch['finished'] or batch['waiting'] or self.console._closed.is_set() or self.console._shutdownRequested.is_set():
             return
@@ -370,3 +424,4 @@ class ResearchCommands:
     def cancelInputs(self):
         with self._launchLock:
             self._launches.clear()
+        self._gpu.close()

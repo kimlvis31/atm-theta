@@ -1145,3 +1145,52 @@ ATM-Theta의 트레이딩 전략은 세 가지 설정으로 정의됩니다. 무
 * **마지막 업데이트:** 2026년 9월 28일  
 * **작성자:** 김범수
 * **이메일:**  kimlvis31@gmail.com
+
+### Research 오프라인 GPU 시뮬레이션 및 최적화
+
+Research Core(`run_research_core.bat` 또는 `run_research_core.sh`) 콘솔에서 CUDA 기반 로컬 계산을 실행할 수 있습니다. 실제 주문이나 거래는 실행하지 않습니다.
+
+#### 데이터 준비
+
+1. 기존 CPU 시뮬레이션 설정에서 `analysisExport`를 `true`로 지정하고 시뮬레이션을 실행합니다. 예제 `scripts/research/simulation/example.json`의 기본값은 `false`이므로 내보내려면 변경한 설정 파일을 사용해야 합니다.
+2. 시뮬레이션의 분석 내보내기가 끝나면 `outputs/analysis_exports/<simulationCode>_ae/`에서 심볼별 `*_data.npy`와 `*_descriptor.json`을 확인합니다. 같은 코드의 폴더가 이미 있으면 번호가 붙습니다.
+3. `scripts/research/optimization/example.json`의 `data.exports`에 실제 파일의 프로젝트 기준 상대 경로를 지정합니다. 예제 JSON만으로는 실행할 수 없으며 해당 `.npy`와 설명자 파일이 필요합니다.
+4. 설명자의 `positionSymbol`은 `symbols`의 심볼과 일치해야 합니다. 여러 심볼은 `symbols` 순서에 맞추어 내보내기 항목을 작성하고 `OPENTIME`이 동일하도록 준비합니다.
+
+SMA는 연속된 1분봉과 설명자의 OHLC 및 거래량 관련 열이 필요합니다. SMA 분석 기간은 `nSamples` 정수로 지정합니다. `PATHFINDER`는 필요한 분석 열과 로컬 `sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh`가 있어야 합니다. `target` 내보내기는 `GPU_DIRECTION`, `GPU_TARGET` 열이 필요합니다. `example_momentum`은 시간과 OHLC를 사용하며 양수인 `threshold`, `quantity` 전략 매개변수와 시장가 주문만 지원합니다.
+
+직접 준비한 배열도 사용할 수 있습니다. `data`에 `prices`와 `kline`(SMA) 또는 `prices`와 `analysis`(다른 전략)의 `.npy` 상대 경로를 지정합니다. 가격 배열은 `[S,T,4]`의 시가·고가·저가·종가 순서이며 분석 배열은 전략별 열 순서를 따라야 합니다. 단일 심볼은 심볼 축을 생략할 수 있습니다.
+
+#### 콘솔 명령
+
+GPU 작업 JSON은 `scripts/research/optimization/` 아래에 둡니다. 최적화 예제의 경로를 실제 데이터에 맞춘 뒤 다음 명령을 입력합니다.
+
+```text
+optimization start --file example.json
+optimization status
+optimization result
+optimization stop
+```
+
+GPU 시뮬레이션은 별도 JSON에 `parameterSpecs` 대신 `parameters` 후보 행을 지정합니다. SMA는 `analysisParameters: {"nSamples": 20}`도 필요합니다. 해당 파일을 준비한 뒤 다음 명령을 사용합니다.
+
+```text
+simulation gpu start --file <파일명>.json
+simulation gpu status
+simulation gpu result
+simulation gpu stop
+```
+
+시작 전 확인에 `y`를 입력하면 백그라운드 작업이 시작됩니다. 한 콘솔에서 GPU 작업은 한 번에 하나만 실행되며 중지는 진행 중인 배치가 끝난 뒤 반영됩니다. CPU의 `simulation start`와 결과 조회 방식은 별도로 유지됩니다.
+
+콘솔 최적화에서 분석 매개변수를 직접 탐색하는 기능은 SMA의 `nSamples`를 지원합니다. 다른 분석기의 사전 계산은 Python API에서 구성합니다. 결과는 콘솔 세션의 메모리에만 보존됩니다.
+
+#### 정밀도 및 제약
+
+전역 정밀도는 `src/research/core/simulation/gpu/precision.py`의 `DATATYPE_PRECISION`으로 설정하며 기본값은 32입니다. 64는 개별 검증에 사용할 수 있으며 콘솔 최적화는 32만 허용합니다. 파라미터 관리와 평가 점수 및 통계는 FP64를 사용합니다. CUDA와 CUDA를 지원하는 PyTorch 환경이 필요하며 CPU로 자동 전환하지 않습니다.
+
+JSON의 `memoryLimitMiB`는 기본 1024이며 16~65536의 정수를 지정할 수 있습니다. 입력 변환과 평가 계획의 GPU 메모리 추정치가 제한을 넘으면 작업을 중단합니다. 실제 메모리 사용량은 추정치와 다를 수 있습니다.
+
+Python API의 NNA 사전 계산은 동일 주기의 입력과 CUDA 모델을 요구합니다. IVP의 정확한 프로필 계산은 FP64를 사용하는 혼합 경로로, CUDA 집계 후 CPU에서 SciPy 필터와 피크 처리를 수행합니다.
+
+호가 깊이에 따른 슬리피지는 지원하지 않습니다. 여러 심볼은 격리 마진과 합계 1 이하의 배분 비율을 사용해야 하며 동일한 호가 자산 지갑을 공유합니다. 누락되거나 유효하지 않은 OHLC는 지원하지 않습니다. CPU 시뮬레이션과 결과가 동일하다고 가정하지 마십시오.

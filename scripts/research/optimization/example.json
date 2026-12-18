@@ -1,0 +1,29 @@
+{
+  "jobCode": "offline_sma_search",
+  "strategy": "sma",
+  "data": {
+    "exports": [
+      {
+        "data": "outputs/analysis_exports/example_sma_utc_ae/example_sma_utc_BTCUSDT_data.npy",
+        "descriptor": "outputs/analysis_exports/example_sma_utc_ae/example_sma_utc_BTCUSDT_descriptor.json"
+      }
+    ]
+  },
+  "symbols": {
+    "BTCUSDT": {
+      "isolated": true,
+      "leverage": 1,
+      "allocation_ratio": 1,
+      "price_precision": 1,
+      "quantity_precision": 3,
+      "quote_precision": 8
+    }
+  },
+  "initialBalance": 1000,
+  "parameterSpecs": [
+    {"name": "scale", "minimum": 0.1, "maximum": 1, "decimals": 2, "kind": "strategy", "scope": "shared"},
+    {"name": "nSamples", "minimum": 5, "maximum": 40, "decimals": 0, "kind": "analysis", "scope": "shared"}
+  ],
+  "optimizer": {"seeker_points": 4, "batch_size": 32, "max_steps": 10, "repetitions": 1},
+  "scoring": {"mode": "FINALBALANCE", "max_drawdown": 0.3}
+}

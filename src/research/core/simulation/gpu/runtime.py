@@ -41,7 +41,10 @@ def _loadNvrtc(torch):
             cudaDir = Path(os.environ[variable])
             directories.extend((cudaDir / 'bin', cudaDir / 'lib64'))
     pattern = 'nvrtc64_*.dll' if os.name == 'nt' else 'libnvrtc.so*'
-    candidates = [str(path) for directory in directories for path in sorted(directory.glob(pattern))
+    def libraryOrder(path):
+        standard = os.name != 'nt' or re.fullmatch(r'nvrtc64_\d+_\d+\.dll', path.name) is not None
+        return (not standard, path.name)
+    candidates = [str(path) for directory in directories for path in sorted(directory.glob(pattern), key = libraryOrder)
                   if 'builtins' not in path.name]
     located = find_library('nvrtc')
     if located:

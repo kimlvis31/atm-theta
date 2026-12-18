@@ -1,0 +1,316 @@
+import importlib
+import math
+from pathlib import Path
+import unittest
+from unittest import mock
+
+import torch
+
+from research.core.simulation.gpu.analysis import AnalysisCache, precompute_nna, precompute_ivp_hybrid
+
+
+PROJECT = Path(__file__).resolve().parents[2]
+PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
+PACKAGES = {'SMA': 'moving_average_simple', 'EMA': 'moving_average_exponential',
+            'WMA': 'moving_average_weighted', 'VOL': 'volume', 'BOL': 'bollinger_band',
+            'MST': 'market_sentiment', 'STS': 'short_term_scalar',
+            'NES': 'net_execution_strength', 'WOI': 'weighted_order_imbalance', 'MFI': 'money_flow_index',
+            'DMIxADX': 'directional_movement_index_average_directional_index',
+            'MMACD': 'multi_moving_average_convergence_divergence',
+            'PSAR': 'parabolic_stop_and_reverse', 'SWING': 'swing', 'TPD': 'temporal_probability_distribution'}
+STS_PARAMS = {'MMACDFast': 3, 'MMACDSlow': 7, 'MMACDSignal': 3, 'DMIxADXNSamples': 5,
+              'MFINSamples': 5, 'WOINSamples': 4, 'WOIBaseNSamples': 9,
+              'OSCScale': 1., 'WMMACD': 1., 'WMFI': 1., 'WDMIxADX': 1., 'WWOI': 1.}
+
+
+def marketRows(bars = 160, step = 60, missing = False):
+    """Dense CPU rows and timestamps, with realistic CPU market column counts."""
+    tables = {name: {} for name in ('kline', 'depth', 'aggTrade', 'metric')}
+    for index in range(bars):
+        timestamp = index * step
+        close = 100 + index * .04 + math.sin(index / 3.) * 3
+        tables['kline'][timestamp] = [timestamp, timestamp + step - 1, close - .2, close + 1, close - 1,
+                                       close, 10., 7. + index % 9, 700. + index * 2,
+                                       3. + index % 4, 300. + index, 1., 0.]
+        tables['depth'][timestamp] = [timestamp, timestamp + step - 1,
+                                      *(10. + math.sin(index / 5. + level) * 3 + level for level in range(12)), 1., 0.]
+        tables['aggTrade'][timestamp] = [timestamp, timestamp + step - 1, 3., 4., 2., 3.,
+                                         400. + math.sin(index / 4.) * 100, 350. + math.cos(index / 4.) * 80, 1., 0.]
+        tables['metric'][timestamp] = [timestamp, timestamp + step - 1, 1000. + math.sin(index / 7.) * 30,
+                                      100000., 1. + math.sin(index / 5.) * .2, 1., 0.]
+    if missing:
+        for index in (0, 19, 20, 83):
+            if index >= bars:
+                continue
+            for name, column in (('kline', 5), ('depth', 6), ('aggTrade', 6), ('metric', 2)):
+                tables[name][index * step][column] = None
+        for index in (1, 2, 28, 29):
+            if index < bars:
+                tables['metric'][index * step][2] = 0.
+                tables['metric'][index * step][4] = 0.
+        for index, column in ((0, 3), (23, 3), (24, 4)):
+            if index < bars:
+                tables['kline'][index * step][column] = None
+    return tables
+
+
+def cudaTables(tables, precision = 64):
+    dtype = torch.float32 if precision == 32 else torch.float64
+    return {name: torch.tensor([[float('nan') if value is None else value for value in row]
+                               for row in rows.values()], dtype = dtype, device = 'cuda')
+            for name, rows in tables.items()}
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA device is required; no CPU fallback')
+class GPUAnalysisTests(unittest.TestCase):
+    def compare(self, code, params, *, precision = 64, missing = False, intervalID = 0):
+        step = 60 if intervalID == 0 else 180
+        rows = marketRows(step = step, missing = missing)
+        # API examples: per-interval kline [160,13], depth [160,16],
+        # aggTrade [160,10], metric [160,7], all contiguous CUDA tensors.
+        tables = cudaTables(rows, precision)
+        cache = AnalysisCache({intervalID: tables}, PRECISIONS, precision = precision)
+        actual = cache.get(intervalID, code, params)
+        module = importlib.import_module('data.common.market-analysis.' + PACKAGES[code] + '.analysis')
+        expected = {}
+        for timestamp in rows['kline']:
+            module.generate(intervalID = intervalID, precisions = PRECISIONS, timestamp = timestamp,
+                            klines = rows['kline'], depths = rows['depth'], aggTrades = rows['aggTrade'],
+                            metrics = rows['metric'], analysisResults = expected, **params)
+        for field, result in actual.items():
+            values = []
+            for record in expected.values():
+                if field in ('BOLLOW', 'BOLHIGH'):
+                    band = record['BOL']
+                    value = None if band is None else band[0 if field == 'BOLLOW' else 1]
+                elif code == 'SWING':
+                    value = module.linearize(intervalID, 'SWING', record)[f'{intervalID}_SWING_{field}']
+                else:
+                    value = record[field]
+                values.append(float('nan') if value is None else value)
+            with self.subTest(code = code, field = field, precision = precision, missing = missing, interval = intervalID):
+                self.assertTrue(result.is_cuda)
+                self.assertTrue(result.is_contiguous())
+                self.assertEqual(result.shape, (160,))
+                self.assertEqual(result.dtype, torch.float64 if precision == 64 else torch.float32)
+                torch.testing.assert_close(result.cpu().double(), torch.tensor(values, dtype = torch.float64),
+                                           equal_nan = True, rtol = 1.e-9 if precision == 64 else .002,
+                                           atol = 1.e-8 if precision == 64 else .002)
+        return cache, actual
+
+    def testMovingAveragesVolumesAndBandsMatchCPUWarmupRecurrenceAndMissingValues(self):
+        for precision in (64, 32):
+            for missing in (False, True):
+                for interval in (0, 1):
+                    for code in ('SMA', 'EMA', 'WMA'):
+                        self.compare(code, {'nSamples': 5}, precision = precision, missing = missing, intervalID = interval)
+                    for kind in ('SMA', 'EMA', 'WMA'):
+                        self.compare('VOL', {'nSamples': 5, 'MAType': kind}, precision = precision, missing = missing, intervalID = interval)
+                        self.compare('BOL', {'nSamples': 5, 'MAType': kind, 'bandWidth': 2.}, precision = precision, missing = missing, intervalID = interval)
+
+    def testExecutionImbalanceAndMoneyFlowMatchCPU(self):
+        for code in ('NES', 'WOI', 'MFI'):
+            for missing in (False, True):
+                self.compare(code, {'nSamples': 5}, missing = missing)
+
+    def testDirectionalMultipleMAsParabolicAndSwingMatchCPU(self):
+        cases = [('DMIxADX', {'nSamples': 5}),
+                 ('MMACD', {'signal_nSamples': 4, 'activatedMAs': [3, 5, 8],
+                            'activatedMAPairs': [(3, 5), (3, 8), (5, 8)], 'maxMANSamples': 8}),
+                 ('PSAR', {'start': .02, 'acceleration': .005, 'maximum': .2}),
+                 ('SWING', {'swingRange': .02}),
+                 ('TPD', {'viewLength': 4, 'nSamples': 7, 'nSamplesMA': 5})]
+        for code, params in cases:
+            for missing in (False, True):
+                self.compare(code, params, missing = missing)
+
+    def testLocalPathfinderMarketSentimentAndScalarMatchCPU(self):
+        for code in ('MST', 'STS'):
+            path = PROJECT / 'sys/data/common/market-analysis' / PACKAGES[code] / 'analysis.cu'
+            if not path.is_file():
+                self.skipTest('Local PATHFINDER analysis source is not distributed: ' + code)
+        for code, params in (('MST', {'nSamples': 5}), ('STS', STS_PARAMS)):
+            for precision in (64, 32):
+                for missing in (False, True):
+                    self.compare(code, params, precision = precision, missing = missing)
+
+    def testCacheSharesHistoriesAcrossCandidatePeriodsAndEvictsLeastRecentEntry(self):
+        tables = cudaTables(marketRows(24))
+        size = 24 * 8
+        cache = AnalysisCache({0: tables, 1: tables}, PRECISIONS, precision = 64, max_bytes = size * 2, max_entries = 2)
+        first = cache.get(0, 'SMA', {'nSamples': 3})
+        second = cache.get(0, 'SMA', {'nSamples': 4})
+        shared = cache.get(0, 'SMA', {'nSamples': 3, 'lineIndex': 9, 'analysisCode': 'SMA_9'})
+        self.assertIs(first, shared)
+        # Different scoring periods are views of the same cached full history.
+        self.assertEqual(first['SMA'][5:].untyped_storage().data_ptr(), shared['SMA'][10:].untyped_storage().data_ptr())
+        cache.get(1, 'SMA', {'nSamples': 3})
+        self.assertEqual(len(cache), 2)
+        self.assertEqual(cache.nbytes, size * 2)
+        self.assertIs(first, cache.get(0, 'SMA', {'nSamples': 3}))
+        self.assertIsNot(second, cache.get(0, 'SMA', {'nSamples': 4}))
+        with self.assertRaisesRegex(ValueError, 'exceeding max_bytes'):
+            cache.get(0, 'VOL', {'nSamples': 3, 'MAType': 'SMA'})
+        cache.clear()
+        self.assertEqual(cache.nbytes, 0)
+        self.assertEqual(len(cache), 0)
+
+    def testBoundedNNAUsesExistingCUDAForwardWithSameWeightsAndCPUFeatureInputs(self):
+        from common.neural_networks.features import buildInputTensor, evaluateNNA
+        from common.neural_networks.inference import createModel, createInferenceModel
+        inputs = [{'source': 'raw', 'target': 'kline', 'field': field, 'normalization': normalization}
+                  for field, normalization in (('CLOSEPRICE', 'none'), ('HIGHPRICE', 'minmax'),
+                                               ('LOWPRICE', 'zscore'), ('VOLBASE', 'maxabs'))]
+        rows = marketRows(60, missing = True)
+        features = cudaTables(rows)['kline'][:, [5, 3, 4, 7]].contiguous()
+        window, batch = 4, 7
+        # Scratch cap permits exactly seven [K,F] float32 inputs, validity flags
+        # and scalar predictions. The entire [T,K,F] window tensor is never built.
+        cap = batch * (window * len(inputs) * 4 + 1 + 4)
+        for network in ('MLP', 'CNN', 'RNN'):
+            metadata = {'formatVersion': 2, 'neuralNetworkType': network, 'analysisScope': 'interval',
+                        'nKlines': window, 'hiddenSize': 5, 'inputs': inputs, 'device': 'cpu'}
+            initialized = createModel(metadata)
+            with torch.no_grad():
+                for index, value in enumerate(initialized.parameters()):
+                    value.copy_(torch.linspace(-.08 + index * .01, .09 + index * .01, value.numel()).reshape_as(value))
+            data = dict(metadata, stateDict = initialized.state_dict())
+            cpu = createInferenceModel(data, device = 'cpu')
+            gpu = createInferenceModel(data, device = 'cuda')
+            expectedInputs = [buildInputTensor(inputs, window, timestamp, rows, {})
+                              for timestamp in rows['kline']]
+            position = [window - 1]
+            original = gpu.forward
+            def forward(inputData):
+                self.assertTrue(inputData.is_cuda)
+                self.assertLessEqual(inputData.shape[0], batch)
+                for local in range(inputData.shape[0]):
+                    expected = expectedInputs[position[0] + local]
+                    expected = torch.zeros((window, len(inputs))) if expected is None else expected
+                    torch.testing.assert_close(inputData[local].cpu(), expected, rtol = 1.e-6, atol = 1.e-6)
+                position[0] += inputData.shape[0]
+                return original(inputData = inputData)
+            with self.subTest(network = network), mock.patch.object(gpu, 'forward', side_effect = forward) as called:
+                actual = precompute_nna(gpu, features, alpha = .5, beta = 2, precision = 64,
+                                        batch_size = 99, max_batch_bytes = cap)['NNA']
+                self.assertEqual(called.call_count, math.ceil((features.shape[0] - window + 1) / batch))
+                expected = [evaluateNNA(cpu, timestamp, rows, {}, {}, .5, 2) for timestamp in rows['kline']]
+                torch.testing.assert_close(actual.cpu(), torch.tensor([float('nan') if value is None else value
+                                                                       for value in expected], dtype = torch.float64),
+                                           equal_nan = True, rtol = 0, atol = 2.e-5)
+            with self.assertRaisesRegex(ValueError, 'max_batch_bytes'):
+                precompute_nna(gpu, features, max_batch_bytes = 1)
+            with self.assertRaisesRegex(ValueError, 'max_output_bytes'):
+                precompute_nna(gpu, features, max_output_bytes = 1)
+            with self.assertRaisesRegex(ValueError, 'already be on CUDA'):
+                precompute_nna(cpu, features)
+
+    def testUnsupportedCalculationsParametersShapesAndInputMutationFailExplicitly(self):
+        tables = cudaTables(marketRows(12))
+        cache = AnalysisCache({0: tables}, PRECISIONS, precision = 64)
+        for code in ('NNA', 'IVP', 'unknown'):
+            with self.assertRaisesRegex(NotImplementedError, 'not supported'):
+                cache.get(0, code, {})
+        for params in ({'nSamples': 1}, {'nSamples': 2.5}, {'nSamples': True}, {'nSamples': 5, 'extra': 1}):
+            with self.assertRaises(ValueError):
+                cache.get(0, 'SMA', params)
+        with self.assertRaisesRegex(ValueError, 'MAType'):
+            cache.get(0, 'BOL', {'nSamples': 3, 'MAType': 'unknown', 'bandWidth': 2.})
+        with self.assertRaisesRegex(ValueError, 'requires the depth'):
+            AnalysisCache({0: {'kline': tables['kline']}}, PRECISIONS, precision = 64).get(0, 'WOI', {'nSamples': 3})
+        with self.assertRaisesRegex(ValueError, 'aligned'):
+            AnalysisCache({0: {'kline': tables['kline'], 'depth': tables['depth'][:-1]}}, PRECISIONS, precision = 64)
+        with self.assertRaisesRegex(ValueError, 'CPU market columns'):
+            AnalysisCache({0: {'kline': tables['kline'][:, :4]}}, PRECISIONS, precision = 64)
+        with self.assertRaisesRegex(ValueError, 'CUDA tensors'):
+            AnalysisCache({0: {'kline': tables['kline'].cpu()}}, PRECISIONS, precision = 64)
+        tables['kline'][0, 5] += 1
+        with self.assertRaisesRegex(ValueError, 'inputs changed'):
+            cache.get(0, 'SMA', {'nSamples': 3})
+
+    def testExplicitIVPHybridMatchesCPUProfilesRebinningScipyPeaksAndMissingBoundaries(self):
+        import numpy as np
+        from research.core.simulation.gpu import analysis
+        module = importlib.import_module('data.common.market-analysis.interpreted_volume_profile.analysis')
+        params = {'nSamples': 5, 'gammaFactor': .05, 'deltaFactor': 1., 'prominence': .1, 'distance': 5, 'height': .5}
+        for missing in (False, True):
+            tables = marketRows(72, missing = missing)
+            for index, row in enumerate(tables['kline'].values()):
+                factor = .82 if index < 18 else 1.2 if index < 36 else 2.4 if index < 54 else .6
+                for column in (2, 3, 4, 5):
+                    if row[column] is not None:
+                        row[column] *= factor
+                if missing and index in (6, 7, 28):
+                    row[7] = None
+            klines = cudaTables(tables)['kline']
+            records, expected, position, divisions = {}, [], [0], set()
+            def advance(index):
+                while position[0] <= index:
+                    timestamp = position[0] * 60
+                    module.generate(0, PRECISIONS, timestamp, tables['kline'], analysisResults = records, **params)
+                    result = records[timestamp]
+                    expected.append(result['volumePriceLevelProfile_NearBoundaries'])
+                    if result['divisionHeight'] is not None:
+                        divisions.add(result['divisionHeight'])
+                    if len(records) > 2:
+                        del records[min(records)]
+                    position[0] += 1
+                return records[index * 60]
+            originalCompile = analysis.compile_kernel
+            def compileProfile(source, name, *, device):
+                self.assertEqual(name, 'update_ivp_profile')
+                original = originalCompile(source, name, device = device)
+                def launch(grid, block, args):
+                    original(grid, block, args)
+                    record = advance(args[3].value)
+                    profile = record['volumePriceLevelProfile']
+                    torch.testing.assert_close(args[2].cpu(), torch.from_numpy(profile), rtol = 1.e-12, atol = 1.e-10)
+                return launch
+            with self.subTest(missing = missing), mock.patch.object(analysis, 'compile_kernel', side_effect = compileProfile):
+                actual = precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64)
+            advance(klines.shape[0] - 1)
+            self.assertGreater(len(divisions), 2)
+            self.assertTrue(any(any(value is not None for value in row) for row in expected))
+            for index, (name, values) in enumerate(actual.items()):
+                self.assertEqual(name, 'NB' + str(index))
+                desired = torch.tensor([float('nan') if row[index] is None else row[index] for row in expected], dtype = torch.float64)
+                torch.testing.assert_close(values.cpu(), desired, rtol = 0, atol = 0, equal_nan = True)
+            self.assertTrue(np.isnan(actual['NB0'].cpu().numpy()[:params['nSamples'] - 1]).all())
+
+    def testIVPHybridPreservesZeroProfileNaNsAndNativeCPUDomainErrors(self):
+        module = importlib.import_module('data.common.market-analysis.interpreted_volume_profile.analysis')
+        params = {'nSamples': 3, 'gammaFactor': .05, 'deltaFactor': 1., 'prominence': .1, 'distance': 5, 'height': .5}
+        def cpu(tables):
+            records = {}
+            for timestamp in tables['kline']:
+                module.generate(0, PRECISIONS, timestamp, tables['kline'], analysisResults = records, **params)
+            return records
+        zero = marketRows(8)
+        for row in zero['kline'].values():
+            row[7] = 0.
+        self.assertTrue(all(all(value is None for value in record['volumePriceLevelProfile_NearBoundaries'])
+                            for record in cpu(zero).values()))
+        self.assertTrue(all(bool(torch.isnan(values).all()) for values in
+                            precompute_ivp_hybrid(cudaTables(zero)['kline'], PRECISIONS, params, precision = 64).values()))
+        invalid = marketRows(8)
+        for row in invalid['kline'].values():
+            for column in (2, 3, 4, 5):
+                row[column] = 0.
+        for run in (lambda: cpu(invalid),
+                    lambda: precompute_ivp_hybrid(cudaTables(invalid)['kline'], PRECISIONS, params, precision = 64)):
+            with self.assertRaises(ValueError):
+                run()
+        absentOpen = marketRows(8)
+        for row in absentOpen['kline'].values():
+            row[2] = None
+        for run in (lambda: cpu(absentOpen),
+                    lambda: precompute_ivp_hybrid(cudaTables(absentOpen)['kline'], PRECISIONS, params, precision = 64)):
+            with self.assertRaises(TypeError):
+                run()
+        klines = cudaTables(zero)['kline']
+        with self.assertRaisesRegex(NotImplementedError, 'precision=64 only'):
+            precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 32)
+        with self.assertRaisesRegex(ValueError, 'max_profile_bytes'):
+            precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64, max_profile_bytes = 1)
+        with self.assertRaisesRegex(ValueError, 'max_output_bytes'):
+            precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64, max_output_bytes = 1)

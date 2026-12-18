@@ -13,6 +13,8 @@
 __pycache__/
 
 !*.py
+!src/research/core/simulation/gpu/simulation.cu
+!scripts/research/optimization/example.json
 !README.md
 !README.ko.md
 !.gitignore

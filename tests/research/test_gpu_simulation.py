@@ -1,0 +1,328 @@
+"""Offline GPU checks, invoked only by tests/run_tests.py.
+
+The CPU comparison calls the existing order, fill and account methods unchanged.
+The local private strategy check is skipped when its source is not installed.
+"""
+import importlib.util
+import ctypes
+import math
+from pathlib import Path
+import unittest
+
+import torch
+
+from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+from research.core.simulation.gpu.strategies import (CUDAStrategy, INTENT_CONTRACT,
+    momentum_strategy, pathfinder_strategy, target_strategy)
+from research.core.simulation.gpu.runtime import compile_kernel
+
+
+_PROJECT = Path(__file__).resolve().parents[2]
+
+
+def _load(path, name):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class GPUSettingsTests(unittest.TestCase):
+    def test_reject_invalid_settings(self):
+        for kwargs in ({'leverage': 0}, {'allocation_ratio': 2}, {'quantity_precision': -1},
+                       {'market_fee': -1}, {'fsl_close': float('nan')}, {'order_type': 'STOP'}):
+            with self.subTest(kwargs = kwargs), self.assertRaises(ValueError):
+                SymbolConfig(**kwargs).values()
+
+    def test_no_cpu_fallback(self):
+        with self.assertRaisesRegex(ValueError, 'CUDA tensor'):
+            GPUSimulator().evaluate(torch.ones((1,2,4)), [], [], [SymbolConfig()], precision = 32)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
+class GPUSimulationTests(unittest.TestCase):
+    def test_small_reduction_preserves_input_validation(self):
+        cases=(('price_nan',[[[100,101,99,float('nan')],[100,101,99,100]]],[[1]],'Missing or nonpositive'),
+               ('price_zero',[[[0,101,0,100],[100,101,99,100]]],[[1]],'Missing or nonpositive'),
+               ('bounds',[[[100,99,98,100],[100,101,99,100]]],[[1]],'Inconsistent OHLC'),
+               ('candidate_nan',[[[100,101,99,100]]*2],[[float('nan')]],'Candidate parameters'))
+        for name,rows,params,message in cases:
+            with self.subTest(case=name),self.assertRaisesRegex(ValueError,message):
+                GPUSimulator().evaluate(torch.tensor(rows,device='cuda',dtype=torch.float32),
+                    torch.ones((1,2,2),device='cuda'),params,[SymbolConfig()],precision=32)
+    def test_public_momentum_decisions_match_existing_python_example(self):
+        from types import SimpleNamespace
+        cpu=_load(_PROJECT/'sys/data/common/trading_strategies/example_momentum/strategy.py','_gpu_momentum_cpu').Strategy()
+        prices=[100,102,103,100,99,96,98,99]
+        timestamps=[0,60,60,180,240,300,360,420]
+        quantities=[0,0,2,2,0,0,-2,0]
+        expected=[];tracker={}
+        for price,stamp,quantity in zip(prices,timestamps,quantities):
+            context=SimpleNamespace(timestamp=stamp,analysis={'KLINE_CLOSEPRICE':price},
+                position={'quantity':quantity},orders={},symbol='BTCUSDT')
+            handlers=cpu.evaluate(context,SimpleNamespace(strategyParams={'threshold':.015,'quantity':2}),tracker)
+            if not handlers:expected.append([0,0,0])
+            elif handlers[0].action=='CLEAR':expected.append([2,0,0])
+            else:expected.append([1,1 if handlers[0].side=='BUY' else -1,2])
+        strategy=momentum_strategy()
+        source='typedef float real;\n'+INTENT_CONTRACT+strategy.source+'''
+extern "C" __global__ void check_momentum(const real* prices,const real* analysis,
+ const real* quantities,const real* parameters,real* result) {
+ real state[2]={0};
+ for(int t=0;t<8;t++) {
+  AccountSnapshot account={};account.quantity=quantities[t];OrderIntent order={0,0,0,0,0};
+  strategy_intent(prices,analysis,parameters,state,0,t,8,1,&account,&order);
+  result[t*3]=order.action;result[t*3+1]=order.direction;result[t*3+2]=order.quantity;
+ }
+}'''
+        market=torch.tensor([[p,p,p,p] for p in prices],device='cuda',dtype=torch.float32)
+        analysis=torch.tensor(timestamps,device='cuda',dtype=torch.float32)
+        positions=torch.tensor(quantities,device='cuda',dtype=torch.float32)
+        parameters=torch.tensor([.015,2],device='cuda',dtype=torch.float32)
+        output=torch.empty((8,3),device='cuda')
+        compile_kernel(source,'check_momentum',device=market.device)(1,1,(market,analysis,positions,parameters,output))
+        self.assertEqual(output.cpu().tolist(),expected)
+    def test_fsl_close_market_and_immediate_distances_against_liquidation(self):
+        rows=[[[100,101,99,100],[100,101,99,100],[100,101,40,49]]]
+        signals=[[[1,.1],[1,.1],[1,.1]]]
+        for bits in (32,64):
+            dtype=torch.float32 if bits==32 else torch.float64
+            prices=torch.tensor(rows,device='cuda',dtype=dtype)
+            analysis=torch.tensor(signals,device='cuda',dtype=dtype)
+            with self.subTest(precision=bits,order='FSLCLOSE'):
+                # FSLCLOSE is an unrecompared MARKET: distance zero wins
+                # against the positive distance from open to liquidation.
+                config=SymbolConfig(leverage=2,market_fee=0,limit_fee=0,fsl_close=.4)
+                result=GPUSimulator().evaluate(prices,analysis,[[1]],[config],precision=bits)
+                self.assertEqual(result.field('liquidation_count').item(),0)
+                self.assertEqual(result.field('trade_count').item(),2)
+                self.assertAlmostEqual(result.field('wallet_balance').item(),903.1,delta=.001)
+            with self.subTest(precision=bits,order='FSLIMMED'):
+                # CPU's sell recompare distance is max(0, stop-open), not
+                # abs(stop-open). With open=100 and stop=40 it is zero.
+                config=SymbolConfig(leverage=2,market_fee=0,limit_fee=0,fsl_immediate=.6)
+                result=GPUSimulator().evaluate(prices,analysis,[[1]],[config],precision=bits)
+                self.assertEqual(result.field('liquidation_count').item(),0)
+                self.assertEqual(result.field('trade_count').item(),2)
+                self.assertAlmostEqual(result.field('wallet_balance').item(),886,delta=.001)
+            with self.subTest(precision=bits,order='FSLIMMED_GAP'):
+                # A gap below both prices gives liquidation a negative
+                # open-liquidation distance, which wins against max(0,40-30).
+                gap=torch.tensor([[[100,101,99,100],[100,101,99,100],[30,101,20,30]]],device='cuda',dtype=dtype)
+                result=GPUSimulator().evaluate(gap,analysis,[[1]],[config],precision=bits)
+                self.assertEqual(result.field('liquidation_count').item(),1)
+                self.assertEqual(result.field('trade_count').item(),2)
+    def test_independent_intent_entry_hold_clear_and_account_snapshot(self):
+        source='''
+__device__ void strategy_intent(const real* prices,const real* analysis,const real* params,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
+ if(t==0 && account->quantity==0 && account->available_balance>100) {
+  order->action=1;order->direction=1;order->quantity=params[0];
+ } else if(t==3 && account->quantity>0) order->action=2;
+ // Other bars leave the initialized HOLD intent intact, regardless of target exposure.
+}'''
+        strategy=CUDAStrategy('independent',source,1,1,1,contract='intent')
+        prices=torch.tensor([[[100+i,101+i,99+i,100+i] for i in range(6)]],device='cuda',dtype=torch.float32)
+        analysis=torch.zeros((1,6,1),device='cuda')
+        config=SymbolConfig(market_fee=0,limit_fee=0)
+        for bits in (32,64):
+            with self.subTest(precision=bits):
+                result=GPUSimulator().evaluate(prices,analysis,[[2]],[config],strategy=strategy,precision=bits)
+                self.assertEqual(result.field('wallet_balance').item(),1006)
+                self.assertEqual(result.field('trade_count').item(),2)
+                self.assertEqual(result.field('trade_volume').item(),4)
+                self.assertEqual(result.positions[0,0,0].item(),0)
+    def test_fp64_decimal_rounding_zero_through_eight_digits(self):
+        source='typedef double real;\n#define ATM_FP64 1\n#define FIXED_SYMBOLS 1\n#define FIXED_STATE_SIZE 1\n#define FIXED_TIERS 1\n'
+        source+=target_strategy().source
+        source+=(_PROJECT/'src/research/core/simulation/gpu/simulation.cu').read_text(encoding='utf-8')
+        source+='''
+extern "C" __global__ void check_round(const double* values,double* output,int count) {
+ int i=blockIdx.x*blockDim.x+threadIdx.x;
+ if(i<count) for(int d=0;d<=8;d++) output[i*9+d]=rnd(values[i],pow(10.0,(double)d));
+}'''
+        values=[2.675,1.005,-2.675,-1.005,93232.568914545]
+        for digits in range(9):
+            for sign in (-1,1):
+                tie=sign*12345.5/(10**digits)
+                values.extend((math.nextafter(tie,-math.inf),tie,math.nextafter(tie,math.inf)))
+        data=torch.tensor(values,device='cuda',dtype=torch.float64)
+        output=torch.empty((len(values),9),device='cuda',dtype=torch.float64)
+        compile_kernel(source,'check_round',device=data.device)((len(values)+31)//32,32,(data,output,ctypes.c_int(len(values))))
+        expected=[[round(value,digits) for digits in range(9)] for value in values]
+        self.assertEqual(output.cpu().tolist(),expected)
+    def test_shared_wallet_symbol_specific_parameters(self):
+        prices = torch.tensor([[[100,101,99,100]]*4]*2, device = 'cuda', dtype = torch.float32)
+        analysis = torch.tensor([[[1,1]]*4]*2, device = 'cuda', dtype = torch.float32)
+        params = torch.tensor([[[0.5],[0.25]],[[0.25],[0.5]]], device = 'cuda')
+        config = SymbolConfig(allocation_ratio = 0.5, market_fee = 0, limit_fee = 0,
+                              quantity_precision = 4)
+        result = GPUSimulator().evaluate(prices, analysis, params, [config, config], precision = 32)
+        torch.cuda.synchronize()
+        self.assertEqual(result.stats.dtype, torch.float64)
+        self.assertEqual(tuple(result.positions.shape), (2,2,8))
+        self.assertTrue(torch.allclose(result.field('wallet_balance'), torch.full((2,),1000.,device='cuda',dtype=torch.float64)))
+        expected = torch.tensor([[2.375,1.1875],[1.1875,2.375]], device = 'cuda')
+        self.assertTrue(torch.allclose(result.positions[:,:,0], expected, atol = 0.00011, rtol = 0))
+        self.assertTrue(torch.equal(result.field('trade_count'), torch.tensor([2.,2.],device='cuda',dtype=torch.float64)))
+
+    def test_two_symbol_wallet_matches_cpu_after_every_bar(self):
+        import copy
+        from common.trade_core import fees, margin
+        from research.core.simulation.simulation import Simulation
+        fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_multi_fixture')
+        symbols = (fixture._SYMBOL, 'ETHUSDT')
+        params = fixture._configuration(ticks = 8)
+        asset = params['assets']['USDT']
+        asset.update(_positionSymbols=list(symbols), _positionSymbols_isolated=list(symbols))
+        first = params['positions'][symbols[0]]
+        first.update(assumedRatio=.5, weightedAssumedRatio=1)
+        params['positions'][symbols[1]] = copy.deepcopy(first)
+        sim = Simulation(path_project=str(_PROJECT), simulatorIndex=0, creationTime=fixture._BEGIN,
+                         ipcA=fixture._MemoryIPC({}), **params)
+        sim.start()
+        self.assertEqual(sim.getStatus(), 'PROCESSING')
+        rows = fixture._rows(8)['kline']
+        targets = [[.4,.4,.7,.7,0.,0.,.1,0.,0.], [.2,.6,.6,.8,.2,.2,0.,0.,0.]]
+        configs, prices = [], []
+        for n,symbol in enumerate(symbols):
+            d = sim._Simulation__positions_def[symbol]
+            rates = fees.TRADINGFEE[d['contractType']]
+            configs.append(SymbolConfig(leverage=d['leverage'], allocation_ratio=asset['allocationRatio']*.5,
+                price_precision=d['precisions']['price'], quantity_precision=d['precisions']['quantity'],
+                market_fee=rates['MARKET']['USDT'], limit_fee=rates['LIMIT']['USDT'],
+                maintenance_tiers=tuple((r[1],r[2],r[4],r[5]) for r in margin._LEVERAGEMARGINTABLE[symbol])))
+            prices.append([[v + 20*n for v in row[2:6]] for row in rows])
+        price_tensor = torch.tensor(prices, device='cuda', dtype=torch.float64)
+        signals = torch.tensor([[[1,v] for v in seq] for seq in targets], device='cuda', dtype=torch.float64)
+        for i,row in enumerate(rows):
+            ts = row[0]
+            for n,symbol in enumerate(symbols):
+                sim._Simulation__data_raw[symbol]['kline'][ts] = (*row[:2], *prices[n][i], *row[6:])
+            sim._Simulation__handleKlines(ts)
+            update = True
+            for symbol in symbols:
+                while True:
+                    sim._Simulation__processTradeHandlers(symbol, ts)
+                    if not sim._Simulation__processTrades(symbol, ts):
+                        break
+                    sim._Simulation__updateAccount(ts)
+                    update = False
+            if update:
+                sim._Simulation__updateAccount(ts)
+            if i:
+                gpu = GPUSimulator().evaluate(price_tensor[:,:i+1],signals[:,:i+1],[[1]],configs,
+                    initial_balance=asset['initialWalletBalance'],precision=64)
+                with self.subTest(bar=i):
+                    self.assertEqual(int(gpu.field('trade_count').item()),len(sim._Simulation__tradeLogs))
+                    self.assertAlmostEqual(gpu.field('wallet_balance').item(),
+                        sim._Simulation__assets['USDT']['walletBalance'], places=8)
+                    for n,symbol in enumerate(symbols):
+                        self.assertAlmostEqual(gpu.positions[0,n,0].item(),
+                            sim._Simulation__positions[symbol]['quantity'], places=8)
+            for n,symbol in enumerate(symbols):
+                pos = sim._Simulation__positions[symbol]
+                pos['_tradeHandlers'].clear()
+                for action,side in (('EXIT','SELL'),('ENTRY','BUY')):
+                    pos['_tradeHandlers'].append(dict(type=action,side=side,orderType='MARKET',
+                        tefVal=targets[n][i],price=pos['currentPrice'],strategyID='tef',timestamp=ts))
+        self.assertGreater(len(sim._Simulation__tradeLogs), 4)
+
+    def test_limit_touch_is_not_fill(self):
+        prices = torch.tensor([[[100,101,100,100]]*3], device = 'cuda', dtype = torch.float32)
+        analysis = torch.tensor([[[1,1]]*3], device = 'cuda', dtype = torch.float32)
+        result = GPUSimulator().evaluate(prices,analysis,[[1]],[SymbolConfig(order_type='LIMIT')],precision=32)
+        self.assertEqual(result.field('trade_count').item(),0)
+
+    def test_reject_multi_cross(self):
+        prices = torch.ones((2,2,4), device = 'cuda')
+        with self.assertRaisesRegex(NotImplementedError, 'cross margin'):
+            GPUSimulator().evaluate(prices, torch.ones((2,2,2),device='cuda'), [[1]],
+                                    [SymbolConfig(isolated=False)]*2,precision=32)
+
+    def test_existing_cpu_order_fill_account(self):
+        fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_cpu_fixture')
+        from research.core.simulation import simulation
+        from common.trade_core import fees, margin
+        sim, ipc, params, before = fixture._fixture(simulation, ticks = 8)
+        sim._Simulation__prepareData(fixture._BEGIN, fixture._BEGIN+8*60)
+        sim._Simulation__updateAccount(fixture._BEGIN)
+        symbol = fixture._SYMBOL
+        definition = sim._Simulation__positions_def[symbol]
+        asset = sim._Simulation__assets_def[definition['quoteAsset']]
+        position = sim._Simulation__positions[symbol]
+        tc = sim._Simulation__tradeConfigurations[definition['tradeConfigurationCode']]
+        rows = fixture._rows(8)['kline']
+        signals = [0.4,0.4,0.7,0.7,0.,0.,0.,0.,0.]
+        for t in range(8):
+            timestamp = fixture._BEGIN+(t+1)*60
+            price = position['currentPrice']
+            for action, order_side in (('EXIT','SELL'),('ENTRY','BUY')):
+                position['_tradeHandlers'].append(dict(type=action,side=order_side,
+                    orderType='MARKET',tefVal=signals[t],price=price,strategyID='tef',
+                    timestamp=timestamp-60))
+            sim._Simulation__handleKlines(timestamp)
+            while True:
+                sim._Simulation__processTradeHandlers(symbol,timestamp)
+                if not sim._Simulation__processTrades(symbol,timestamp):
+                    break
+                sim._Simulation__updateAccount(timestamp)
+            sim._Simulation__updateAccount(timestamp)
+            ocr=position['_orderCreationRequest']
+            if ocr is not None and ocr['result'] is None:
+                sim._Simulation__removeOrder(ocr['orderCode'])
+                position['_orderCreationRequest']=None
+            position['_tradeHandlers'].clear()
+        precision = definition['precisions']
+        rates = fees.TRADINGFEE[definition['contractType']]
+        quote = definition['quoteAsset']
+        config = SymbolConfig(leverage=definition['leverage'],isolated=definition['isolated'],
+            allocation_ratio=asset['allocationRatio']*definition['assumedRatio'],
+            max_allocation=definition['maxAllocatedBalance'] or 1e30,price_precision=precision['price'],
+            quantity_precision=precision['quantity'],quote_precision=precision['quote'],
+            market_fee=rates['MARKET'][quote],limit_fee=rates['LIMIT'][quote],
+            maintenance_tiers=tuple((r[1],r[2],r[4],r[5]) for r in margin._LEVERAGEMARGINTABLE[symbol]))
+        prices = torch.tensor([[[r[2],r[3],r[4],r[5]] for r in rows]], device='cuda',dtype=torch.float32)
+        analysis = torch.tensor([[[1,v] for v in signals]],device='cuda',dtype=torch.float32)
+        initial = params['assets'][quote]['initialWalletBalance']
+        for bits in (32,64):
+            with self.subTest(precision=bits):
+                dtype=torch.float32 if bits==32 else torch.float64
+                prices=torch.tensor([[[r[2],r[3],r[4],r[5]] for r in rows]],device='cuda',dtype=dtype)
+                analysis=torch.tensor([[[1,v] for v in signals]],device='cuda',dtype=dtype)
+                result=GPUSimulator().evaluate(prices,analysis,[[1]],[config],initial_balance=initial,precision=bits)
+                self.assertAlmostEqual(result.field('wallet_balance').item(),sim._Simulation__assets[quote]['walletBalance'],delta=0.05 if bits==32 else 1e-7)
+                self.assertAlmostEqual(result.positions[0,0,0].item(),position['quantity'],delta=10**-precision['quantity'])
+                self.assertEqual(result.field('trade_count').item(),len(sim._Simulation__tradeLogs))
+        self.assertEqual(params,before)
+
+    def test_local_pathfinder_matches_existing_cpu_function(self):
+        directory = _PROJECT/'sys/data/common/trading_strategies/tef/functions'
+        if not (directory/'teff_PATHFINDER.py').is_file() or not (directory/'pathfinder_gpu.cuh').is_file():
+            self.skipTest('Local private PATHFINDER is not installed')
+        cpu = _load(directory/'teff_PATHFINDER.py','_gpu_pathfinder_reference')
+        strategy = pathfinder_strategy(_PROJECT)
+        params = [entry['defaultValue'] for entry in cpu.DESCRIPTOR]
+        params[2:4] = [0.5,0.5]
+        rows = [[1,1,100+i*.1,0.7 if i<20 else (-0.7 if i<40 else 0.),
+                 [-0.35,-0.5,-0.9,0.4,0.8,0.0][i%6]] for i in range(60)]
+        tracker={}
+        expected=[]
+        for a in rows:
+            direction,value=cpu.getTEF(tuple(params),dict(zip(
+                (cpu.LAKEY_CLOSED_MST,cpu.LAKEY_CLOSED_OSC,cpu.LAKEY_CLOSEPRICE,cpu.LAKEY_MST,cpu.LAKEY_STS),a)),tracker)
+            expected.append([1 if direction=='LONG' else -1,value])
+        source='typedef float real;\n'+strategy.source+'''
+extern "C" __global__ void check_strategy(const real* a,const real* p,real* output) {
+ real state[16]={0}; real direction,target;
+ for(int t=0;t<60;t++) {
+  strategy_step(a,a,p,state,0,t,60,5,&direction,&target);
+  output[t*2]=direction;output[t*2+1]=target;
+ }
+}'''
+        data=torch.tensor(rows,device='cuda',dtype=torch.float32)
+        parameter=torch.tensor(params,device='cuda',dtype=torch.float32)
+        output=torch.empty((60,2),device='cuda',dtype=torch.float32)
+        compile_kernel(source,'check_strategy',device=data.device)(1,1,(data,parameter,output))
+        torch.cuda.synchronize()
+        self.assertTrue(torch.allclose(output,torch.tensor(expected,device='cuda'),atol=0.00011,rtol=0))

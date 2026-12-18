@@ -1,0 +1,402 @@
+"""Bounded offline parameter search; CUDA coverage uses FP32 only."""
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import torch
+
+from research.core.optimization.parameter_optimizer import (
+    NoValidCandidates, OptimizationCancelled, OptimizerConfig, ParameterOptimizer, ParameterSpace,
+    ParameterSpec, ScoreConfig, SimulationObjective, score_results)
+from research.core.simulation.gpu import precision
+
+
+class ParameterOptimizerTests(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(precision, 'DATATYPE_PRECISION', 32)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def testCpuQuadraticConvergesWithRoundedAndFixedParametersInBoundedBatches(self):
+        space = ParameterSpace((ParameterSpec('x', -2, 2, decimals = 2),
+                                ParameterSpec('fixed', 1, 3, decimals = 1, fixed = 2.04)), ('BTCUSDT',))
+        batches = []
+
+        def objective(values):
+            self.assertEqual(values.device.type, 'cpu')
+            self.assertEqual(values.dtype, torch.float64)
+            self.assertLessEqual(len(values), 3)
+            self.assertTrue(bool(((values[:, 0] >= -2) & (values[:, 0] <= 2)).all()))
+            torch.testing.assert_close(values * 100, (values * 100).round(), rtol = 0, atol = 2e-5)
+            self.assertTrue(bool((values[:, 1] == 2).all()))
+            batches.append(len(values))
+            return -(values[:, 0] - 0.75).square()
+
+        config = OptimizerConfig(seeker_points = 8, batch_size = 3, max_steps = 45,
+                                  learning_rate = 0.15, scoring_samples = 100,
+                                  repopulation_interval = 5, repopulation_ratio = 0.25)
+        summaries = []
+        result = ParameterOptimizer(space, objective, config, device = 'cpu').run(progress = summaries.append)
+        self.assertGreater(result.best_score, -0.01)
+        self.assertLessEqual(abs(result.best_parameters['strategy']['shared']['x'] - 0.75), 0.1)
+        self.assertEqual(result.best_parameters['strategy']['shared']['fixed'], 2.0)
+        self.assertEqual(result.evaluations, sum(batches))
+        self.assertEqual(result.evaluations, sum(step.evaluations for step in result.steps))
+        self.assertEqual(tuple(summaries), result.steps)
+        self.assertTrue(any(step.repopulated for step in result.steps))
+        self.assertEqual([s.best_score for s in result.steps], sorted(s.best_score for s in result.steps))
+
+    def testPerSymbolMappingSharedAnalysisAndFixedOnlySearch(self):
+        space = ParameterSpace((ParameterSpec('scale', 0, 2, fixed = 0.5, scope = 'BTCUSDT'),
+                                ParameterSpec('scale', 0, 2, fixed = 1.5, scope = 'ETHUSDT'),
+                                ParameterSpec('window', 1, 20, decimals = 0, fixed = 5, kind = 'analysis')),
+                               ('BTCUSDT', 'ETHUSDT'))
+        values = torch.tensor([[0.5, 1.5, 5]])
+        self.assertEqual(space.strategy_tensor(values, ['scale']).shape, (1, 2, 1))
+        torch.testing.assert_close(space.strategy_tensor(values, ['scale']), torch.tensor([[[0.5], [1.5]]]))
+        self.assertEqual(space.for_symbols(values[0], 'analysis'),
+                         {'BTCUSDT': {'window': 5}, 'ETHUSDT': {'window': 5}})
+        result = ParameterOptimizer(space, lambda v: v.sum(dim = 1), device = 'cpu').run()
+        self.assertEqual(result.evaluations, 1)
+        self.assertEqual(result.best_score, 7)
+        self.assertEqual(len(result.steps), 1)
+        self.assertTrue(result.steps[0].stopped)
+
+    def testSeedRepetitionsAndEmaStoppingAreDeterministic(self):
+        space = ParameterSpace((ParameterSpec('x', -1, 1, decimals = 2),), ('BTCUSDT',))
+        config = OptimizerConfig(seeker_points = 3, batch_size = 2, max_steps = 20,
+                                  repetitions = 2, scoring_samples = 2,
+                                  repopulation_interval = 1, repopulation_ratio = 0.5)
+        objective = lambda values: torch.ones(len(values), dtype = values.dtype, device = values.device)
+        first = ParameterOptimizer(space, objective, config, device = 'cpu').run()
+        second = ParameterOptimizer(space, objective, config, device = 'cpu').run()
+        self.assertEqual(first, second)
+        self.assertEqual(len(first.steps), 6)
+        self.assertEqual([s.repetition for s in first.steps], [1, 1, 1, 2, 2, 2])
+        self.assertTrue(first.steps[2].stopped)
+        self.assertTrue(first.steps[5].stopped)
+
+    def testCancellationPreventsTheNextObjectiveBatch(self):
+        space = ParameterSpace((ParameterSpec('x', 0, 1),), ('BTCUSDT',))
+        batches = []
+
+        def objective(values):
+            batches.append(len(values))
+            return values[:, 0]
+
+        optimizer = ParameterOptimizer(space, objective, OptimizerConfig(seeker_points = 4, batch_size = 2),
+                                       device = 'cpu')
+        with self.assertRaises(OptimizationCancelled):
+            optimizer.run(should_stop = lambda: bool(batches))
+        self.assertEqual(batches, [2])
+        with self.assertRaises(TypeError):
+            optimizer.run(progress = True)
+
+    def testAllActiveCoordinateFamiliesShareOneLargeBatchAndFixedColumnIsPreserved(self):
+        specs = [ParameterSpec(f'p{index}', 0, 1, decimals = 3,
+                               fixed = 0.25 if index == 25 else None) for index in range(26)]
+        space = ParameterSpace(specs, ('BTCUSDT',))
+        batches = []
+
+        def objective(values):
+            batches.append(len(values))
+            self.assertEqual(values.shape[1], 26)
+            self.assertTrue(bool((values[:, 25] == 0.25).all()))
+            if len(values) == 51000:
+                # First 1,000 are bases, followed by 25 pairs of 1,000 probes.
+                original = values[:1000].repeat(50, 1)
+                changed = (values[1000:] != original).sum(dim = 1)
+                self.assertTrue(bool((changed <= 1).all()))
+            return -(values - 0.5).square().sum(dim = 1)
+
+        result = ParameterOptimizer(space, objective, OptimizerConfig(seeker_points = 1000,
+            batch_size = 52000, max_steps = 1), device = 'cpu').run()
+        self.assertEqual(batches, [51000, 1000])
+        self.assertEqual(result.evaluations, 52000)
+        self.assertEqual(result.best_parameters['strategy']['shared']['p25'], 0.25)
+
+    def testInvalidCandidatesNeverBecomeBestAndAllFixedInvalidFailsOnce(self):
+        fixed = ParameterSpace((ParameterSpec('x', 0, 1, fixed = 0.5),), ('BTCUSDT',))
+        objective = mock.Mock(side_effect = lambda values: torch.full((len(values),), -float('inf')))
+        with self.assertRaisesRegex(NoValidCandidates, 'No valid candidate among 1 evaluations'):
+            ParameterOptimizer(fixed, objective, device = 'cpu').run()
+        self.assertEqual(objective.call_count, 1)
+        # Zero is a legitimate optimum for an unrelated custom objective.
+        zero = ParameterOptimizer(fixed, lambda values: torch.zeros(len(values)), device = 'cpu').run()
+        self.assertEqual(zero.best_score, 0)
+        space = ParameterSpace((ParameterSpec('x', -1, 1),), ('BTCUSDT',))
+
+        def partial(values):
+            self.assertTrue(bool(torch.isfinite(values).all()))
+            scores = torch.full((len(values),), -float('inf'))
+            scores[0] = -values[0, 0].square()
+            return scores
+
+        result = ParameterOptimizer(space, partial, OptimizerConfig(seeker_points = 3, max_steps = 2),
+                                     device = 'cpu').run()
+        self.assertTrue(torch.isfinite(torch.tensor(result.best_score)))
+
+    def testMalformedObjectiveAndInvalidSpecificationsAreExplicitErrors(self):
+        valid = ParameterSpace((ParameterSpec('x', 0, 1),), ('BTCUSDT',))
+        for objective in (lambda v: [1] * len(v), lambda v: torch.zeros((len(v), 1)),
+                           lambda v: torch.zeros(len(v), dtype = torch.int64),
+                           lambda v: torch.full((len(v),), float('nan'))):
+            with self.assertRaises(ValueError):
+                ParameterOptimizer(valid, objective, device = 'cpu').run()
+        invalid = ((ParameterSpec('x', 2, 1),), (ParameterSpec('x', 0, 1, fixed = 2),),
+                    (ParameterSpec('x', 0, 1, decimals = -1),),
+                    (ParameterSpec('x', 0, 1, scope = 'BTCUSDT'),),
+                    (ParameterSpec('x', 0, 1), ParameterSpec('x', 0, 1)))
+        for specs in invalid:
+            with self.subTest(specs = specs):
+                with self.assertRaises(ValueError):
+                    ParameterSpace(specs, ('BTCUSDT', 'ETHUSDT'))
+        for settings in ({'batch_size': 0}, {'max_steps': 0}, {'beta_velocity': 1},
+                          {'learning_rate': float('nan')}, {'seed': True}):
+            with self.assertRaises(ValueError):
+                OptimizerConfig(**settings)
+        with mock.patch.object(precision, 'DATATYPE_PRECISION', 16):
+            with self.assertRaisesRegex(ValueError, 'unsupported'):
+                ParameterOptimizer(valid, lambda v: v[:, 0], device = 'cpu').run()
+
+    def testQuantizedBoundsNeverEscapeOriginalRange(self):
+        space = ParameterSpace((ParameterSpec('x', 0.014, 0.026, decimals = 2),), ('BTCUSDT',))
+        result = ParameterOptimizer(space, lambda v: v[:, 0], device = 'cpu').run()
+        self.assertEqual(result.best_parameters['strategy']['shared']['x'], 0.02)
+        self.assertEqual(result.evaluations, 1)
+
+    def testFp64ManagementPreservesBoundsCandidatesScoresAndBestValuesBelowFp32Resolution(self):
+        lower, upper = 1.000000001, 1.000000009
+        space = ParameterSpace((ParameterSpec('x', lower, upper, decimals = 9),), ('BTCUSDT',))
+        roundedUpper = space.maximum[0]
+        observed = []
+        def objective(values):
+            self.assertEqual(values.dtype, torch.float64)
+            self.assertTrue(bool(((values[:, 0] >= lower) & (values[:, 0] <= upper)).all()))
+            observed.extend(values[:, 0].tolist())
+            return values[:, 0]
+        result = ParameterOptimizer(space, objective,
+            OptimizerConfig(seeker_points = 2, batch_size = 4, max_steps = 1), device = 'cpu').run()
+        self.assertGreater(len(set(observed)), 1)
+        self.assertEqual(result.best_score, roundedUpper)
+        self.assertEqual(result.best_parameters['strategy']['shared']['x'], roundedUpper)
+        self.assertGreater(result.best_score, float(torch.tensor(roundedUpper, dtype = torch.float32)))
+
+    def testPublicOptimizerRejectsFp64ComputationBeforeCallingObjective(self):
+        space = ParameterSpace((ParameterSpec('x', 0, 1),), ('BTCUSDT',))
+        objective = mock.Mock()
+        with mock.patch.object(precision, 'DATATYPE_PRECISION', 64):
+            with self.assertRaisesRegex(ValueError, 'FP64 search is disabled'):
+                ParameterOptimizer(space, objective, device = 'cpu').run()
+        objective.assert_not_called()
+
+    def testReferenceScoreModesAndActualDrawdownFilter(self):
+        fields = {'wallet_balance': torch.tensor([1000.0, 2000.0]),
+                  'log_growth': torch.tensor([0.00001, -0.00001]),
+                  'log_volatility': torch.tensor([0.1, 0.2]),
+                  'trade_volume': torch.tensor([1.0, 2.0]),
+                  'maximum_drawdown': torch.tensor([0.1, 0.9])}
+        result = SimpleNamespace(field = fields.__getitem__)
+        torch.testing.assert_close(score_results(result), -torch.expm1(-fields['wallet_balance'].double() / 1000))
+        torch.testing.assert_close(score_results(result, config = ScoreConfig(mode = 'GROWTHRATE')),
+                                   torch.tensor([2.0, 0.5], dtype = torch.float64))
+        volatility = torch.exp(-fields['log_volatility'].double() * 0.1)
+        volume = -torch.expm1(-fields['trade_volume'].double())
+        torch.testing.assert_close(score_results(result, config = ScoreConfig(mode = 'VOLATILITY')),
+                                   volatility * volume)
+        torch.testing.assert_close(score_results(result, config = ScoreConfig(mode = 'SHARPERATIO')),
+                                   torch.tensor([2.0, 0.5], dtype = torch.float64) * volatility * volume)
+        filtered = score_results(result, config = ScoreConfig(max_drawdown = 0.5))
+        self.assertGreater(float(filtered[0]), 0)
+        self.assertTrue(bool(torch.isneginf(filtered[1])))
+        invalid = SimpleNamespace(field = lambda name: torch.tensor([0.9]) if name == 'maximum_drawdown'
+                                   else fields[name][:1])
+        fixed = ParameterSpace((ParameterSpec('x', 0, 1, fixed = 0.5),), ('BTCUSDT',))
+        with self.assertRaises(NoValidCandidates):
+            ParameterOptimizer(fixed, lambda values: score_results(invalid, config = ScoreConfig(max_drawdown = 0.5)),
+                                 device = 'cpu').run()
+
+
+class CudaParameterOptimizerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest('CUDA hardware is unavailable')
+
+    def setUp(self):
+        patch = mock.patch.object(precision, 'DATATYPE_PRECISION', 32)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def market(self):
+        from research.core.simulation.gpu.engine import SymbolConfig
+        closes = torch.tensor([100, 101, 102, 101, 103, 104, 105, 104], dtype = torch.float32, device = 'cuda')
+        prices = torch.stack((closes, closes + 1, closes - 1, closes), dim = 1).unsqueeze(0)
+        return prices, [SymbolConfig(quantity_precision = 3)]
+
+    def testTinyRealFp32SimulationSearchAndFixedAnalysis(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        prices, configs = self.market()
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        space = ParameterSpace((ParameterSpec('scale', 0.1, 0.8, decimals = 2),), ('BTCUSDT',))
+        simulator = GPUSimulator()
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis = analysis, simulator = simulator)
+        config = OptimizerConfig(seeker_points = 2, batch_size = 2, max_steps = 2, scoring_samples = 10)
+        with mock.patch.object(simulator, 'evaluate', wraps = simulator.evaluate) as evaluate:
+            result = ParameterOptimizer(space, objective, config, device = prices.device).run()
+        self.assertTrue(torch.isfinite(torch.tensor(result.best_score)))
+        self.assertGreater(result.evaluations, 0)
+        for call in evaluate.call_args_list:
+            self.assertLessEqual(len(call.args[2]), 2)
+            self.assertEqual(call.args[2].dtype, torch.float32)
+            self.assertEqual(call.args[1].shape, (1, prices.shape[1], 2))
+            self.assertEqual(call.kwargs['precision'], 32)
+
+    def testFp64ManagedFixedValueReachesSimulatorAsFp32WhileScoresStayFp64(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        prices, configs = self.market()
+        fixed = .5000000001
+        space = ParameterSpace((ParameterSpec('scale', 0, 1, decimals = 10, fixed = fixed),), ('BTCUSDT',))
+        simulator = GPUSimulator()
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis = analysis, simulator = simulator)
+        candidates = torch.tensor([[fixed]], device = prices.device, dtype = torch.float64)
+        with mock.patch.object(simulator, 'evaluate', wraps = simulator.evaluate) as evaluate:
+            scores = objective(candidates)
+            result = ParameterOptimizer(space, objective, device = prices.device).run()
+        self.assertEqual(scores.dtype, torch.float64)
+        self.assertEqual(float(candidates[0, 0]), fixed)
+        self.assertEqual(result.best_parameters['strategy']['shared']['scale'], fixed)
+        for call in evaluate.call_args_list:
+            self.assertEqual(call.args[2].dtype, torch.float32)
+            self.assertEqual(float(call.args[2][0, 0]), .5)
+            self.assertEqual(call.kwargs['precision'], 32)
+
+    def testAnalysisParametersAreGroupedWithoutCandidateHistoryExpansion(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', 0.1, 0.9, decimals = 2),
+                                ParameterSpec('target', 0.1, 0.9, decimals = 2, kind = 'analysis')),
+                               ('BTCUSDT',))
+        calls = []
+
+        def build(parameters):
+            calls.append(parameters)
+            analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+            analysis[:, :, 1] = parameters['BTCUSDT']['target']
+            return analysis
+
+        simulator = GPUSimulator()
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis_builder = build, simulator = simulator)
+        candidates = torch.tensor([[0.2, 0.5], [0.4, 0.5], [0.2, 0.8], [0.7, 0.5]],
+                                   device = prices.device, dtype = torch.float32)
+        with mock.patch.object(simulator, 'evaluate', wraps = simulator.evaluate) as evaluate:
+            with mock.patch('torch.unique', side_effect = AssertionError('Repeated GPU group scans are forbidden')):
+                with mock.patch('torch.nonzero', side_effect = AssertionError('Repeated GPU masks are forbidden')):
+                    scores = objective(candidates)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(evaluate.call_count, 2)
+        self.assertEqual(sorted(len(call.args[2]) for call in evaluate.call_args_list), [1, 3])
+        self.assertEqual(objective.last_plan.analysis_groups, 2)
+        self.assertEqual(objective.last_plan.largest_group, 3)
+        for index in range(len(candidates)):
+            torch.testing.assert_close(scores[index:index + 1], objective(candidates[index:index + 1]))
+
+    def testOptimizerCancellationStopsBetweenAnalysisGroups(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', 0, 1, fixed = 0.5),
+                                ParameterSpec('target', 0.1, 0.9, kind = 'analysis')), ('BTCUSDT',))
+        stopped, built = [], []
+
+        def builder(parameters):
+            built.append(parameters)
+            return torch.ones((1, prices.shape[1], 2), device = prices.device)
+
+        simulator = GPUSimulator()
+        original = simulator.evaluate
+
+        def evaluate(*args, **kwargs):
+            result = original(*args, **kwargs)
+            stopped.append(True)
+            return result
+
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis_builder = builder, simulator = simulator)
+        with mock.patch.object(simulator, 'evaluate', side_effect = evaluate) as called:
+            with self.assertRaises(OptimizationCancelled):
+                ParameterOptimizer(space, objective, OptimizerConfig(seeker_points = 2),
+                                     device = prices.device).run(should_stop = lambda: bool(stopped))
+        self.assertEqual(called.call_count, 1)
+        self.assertEqual(len(built), 1)
+
+    def testBuilderReceivesCancellationAndMemoryBudgetPreventsAnalysisAllocation(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', 0, 1, fixed = 0.5),), ('BTCUSDT',))
+        stopped = []
+
+        def builder(parameters, *, should_stop = None):
+            self.assertIsNotNone(should_stop)
+            stopped.append(True)
+            if should_stop():
+                raise OptimizationCancelled('Stopped inside builder')
+            self.fail('Builder did not receive the active cancellation callback')
+
+        simulator = GPUSimulator()
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis_builder = builder, simulator = simulator)
+        with mock.patch.object(simulator, 'evaluate') as evaluate:
+            with self.assertRaisesRegex(OptimizationCancelled, 'inside builder'):
+                ParameterOptimizer(space, objective, device = prices.device).run(should_stop = lambda: bool(stopped))
+            evaluate.assert_not_called()
+        build = mock.Mock()
+        limited = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                      analysis_builder = build, memory_limit_bytes = 1)
+        with self.assertRaisesRegex(MemoryError, 'Estimated additional CUDA allocation'):
+            limited(torch.tensor([[0.5]], device = prices.device))
+        build.assert_not_called()
+
+    def testDistinct52000AnalysisPlanIsAvailableBeforeAnyHistoryIsBuilt(self):
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', 0, 1, fixed = 0.5),
+                                ParameterSpec('period', 0, 51999, decimals = 0, kind = 'analysis')), ('BTCUSDT',))
+        candidates = torch.stack((torch.full((52000,), 0.5, device = prices.device),
+                                   torch.arange(52000, device = prices.device, dtype = torch.float32)), dim = 1)
+        plans = []
+        build = mock.Mock()
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+                                        analysis_builder = build, plan_callback = plans.append)
+        with self.assertRaises(OptimizationCancelled):
+            objective(candidates, should_stop = lambda: bool(plans))
+        build.assert_not_called()
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0].analysis_groups, 52000)
+        self.assertEqual(plans[0].candidate_count, 52000)
+        self.assertEqual(plans[0].largest_group, 1)
+        self.assertEqual(plans[0].analysis_bar_evaluations, 52000 * prices.shape[1])
+        self.assertLess(plans[0].estimated_gpu_additional_bytes, 52000 * plans[0].analysis_tensor_bytes)
+
+    def test52000ValidFp32CandidatesWith26ParametersAndOneFixedValue(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategies import target_strategy
+        prices, configs = self.market()
+        names = [f'p{index}' for index in range(26)]
+        specs = [ParameterSpec(name, 0.1, 0.9, fixed = 0.5 if index == 25 else None)
+                  for index, name in enumerate(names)]
+        space = ParameterSpace(specs, ('BTCUSDT',))
+        strategy = replace(target_strategy(), name = 'target26', parameter_count = 26)
+        candidates = torch.full((52000, 26), 0.5, device = prices.device, dtype = torch.float32)
+        candidates[:, 0] = torch.linspace(0.1, 0.9, 52000, device = prices.device)
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = names,
+                                        analysis = analysis, strategy = strategy)
+        scores = objective(candidates)
+        self.assertEqual(scores.shape, (52000,))
+        self.assertEqual(scores.dtype, torch.float64)
+        self.assertTrue(bool(torch.isfinite(scores).all()))
+        self.assertTrue(bool((scores > 0).all()))
+        self.assertEqual(objective.last_plan.analysis_groups, 1)

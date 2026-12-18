@@ -1,0 +1,198 @@
+"""Candidate-parallel, shared-wallet CUDA research simulation.
+
+No live services or CPU simulator state are accessed. Each thread evaluates one
+candidate through time. Only market/analysis inputs scale with history length.
+"""
+import ctypes
+from dataclasses import dataclass
+import math
+from pathlib import Path
+
+import torch
+
+from .runtime import compile_kernel
+from .strategies import target_strategy, INTENT_CONTRACT
+
+
+STAT_FIELDS = ('wallet_balance', 'margin_balance', 'trade_count', 'trade_volume',
+               'first_trade_index', 'log_intercept', 'log_growth', 'log_volatility',
+               'maximum_drawdown', 'liquidation_count')
+POSITION_FIELDS = ('quantity', 'entry_price', 'isolated_wallet', 'allocated_balance',
+                   'stop_side', 'stop_hold', 'direction', 'target')
+
+
+_VALIDATION_SOURCE = '''
+extern "C" __global__ void validate_inputs(const real* prices,const real* parameters,
+ int* errors,long long rows,long long values,int positive_parameters) {
+ long long total=rows>values?rows:values;
+ for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;i<total;
+     i+=(long long)gridDim.x*blockDim.x) {
+  int flags=0;
+  if(i<rows) {
+   real o=prices[i*4],h=prices[i*4+1],l=prices[i*4+2],c=prices[i*4+3];
+   if(!isfinite(o)||!isfinite(h)||!isfinite(l)||!isfinite(c)||o<=0||h<=0||l<=0||c<=0) flags|=1;
+   if(!(h>=o&&h>=c&&l<=o&&l<=c)) flags|=2;
+  }
+  if(i<values) {
+   real p=parameters[i];
+   if(!isfinite(p)) flags|=4;
+   if(positive_parameters && !(p>0)) flags|=8;
+  }
+  if(flags) atomicOr(errors,flags);
+ }
+}
+'''
+
+
+def _validate_data(prices, candidates, precision, positive_parameters):
+    """Validate all input values with one four-byte reduction, no boolean history."""
+    flags=torch.zeros((1,),device=prices.device,dtype=torch.int32)
+    source='typedef '+('float' if precision==32 else 'double')+' real;\n'+_VALIDATION_SOURCE
+    kernel=compile_kernel(source,'validate_inputs',device=prices.device)
+    rows=prices.numel()//4;values=candidates.numel()
+    kernel(min(65535,(max(rows,values)+255)//256),256,
+           (prices,candidates,flags,ctypes.c_longlong(rows),ctypes.c_longlong(values),
+            ctypes.c_int(positive_parameters)))
+    error=flags.item()
+    if error&4:raise ValueError('Candidate parameters must be finite')
+    if error&8:raise ValueError('example_momentum threshold and quantity must be positive')
+    if error&1:raise ValueError('Missing or nonpositive OHLC is not supported')
+    if error&2:raise ValueError('Inconsistent OHLC bounds')
+
+
+@dataclass(frozen = True)
+class SymbolConfig:
+    leverage: float = 1.0
+    isolated: bool = True
+    allocation_ratio: float = 1.0
+    max_allocation: float = math.inf
+    price_precision: int = 2
+    quantity_precision: int = 3
+    quote_precision: int = 8
+    market_fee: float = 0.0005
+    limit_fee: float = 0.0002
+    order_type: str = 'MARKET'
+    order_offset: float = 0.0
+    fsl_immediate: float | None = None
+    fsl_close: float | None = None
+    post_stop_loss_reentry: bool = True
+    # (notional lower bound, upper bound, rate, cumulative amount).
+    maintenance_tiers: tuple = ((0.0, 1e30, 0.005, 0.0),)
+
+    def values(self):
+        if self.order_type not in ('MARKET', 'LIMIT', 'ADAPTIVE'):
+            raise ValueError('Only MARKET, LIMIT and ADAPTIVE TEF orders are supported')
+        numbers = (self.leverage, self.allocation_ratio,
+                   self.market_fee, self.limit_fee, self.order_offset)
+        if not all(math.isfinite(x) for x in numbers) or self.leverage < 1:
+            raise ValueError('Symbol settings must be finite and leverage >= 1')
+        if not 0 <= self.allocation_ratio <= 1 or math.isnan(self.max_allocation) or self.max_allocation <= 0:
+            raise ValueError('Invalid allocation settings')
+        if any(not isinstance(p, int) or not 0 <= p <= 12 for p in
+               (self.price_precision, self.quantity_precision, self.quote_precision)):
+            raise ValueError('Decimal precision must be an integer from 0 to 12')
+        if min(self.market_fee, self.limit_fee, self.order_offset) < 0:
+            raise ValueError('Fees and order offset must be nonnegative')
+        for stop in (self.fsl_immediate, self.fsl_close):
+            if stop is not None and (not math.isfinite(stop) or not 0 <= stop <= 1):
+                raise ValueError('Stops must be None or a ratio in [0, 1]')
+        return (self.leverage, int(self.isolated), self.allocation_ratio,
+                self.max_allocation, 10.0**self.price_precision,
+                10.0**self.quantity_precision, 10.0**self.quote_precision,
+                self.market_fee, self.limit_fee,
+                ('MARKET', 'LIMIT', 'ADAPTIVE').index(self.order_type),
+                self.order_offset, -1 if self.fsl_immediate is None else self.fsl_immediate,
+                -1 if self.fsl_close is None else self.fsl_close,
+                int(self.post_stop_loss_reentry))
+
+
+@dataclass
+class GPUResult:
+    stats: torch.Tensor
+    positions: torch.Tensor
+
+    def field(self, name):
+        return self.stats[:, STAT_FIELDS.index(name)]
+
+
+class GPUSimulator:
+    def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
+                 strategy = None, precision = None, consider_slippage = False):
+        """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
+
+        All symbols share one quote wallet. Multi-symbol cross margin, depth
+        slippage, explicit/persistent generic orders and missing OHLC are rejected.
+        Allocation uses CPU's 0.95 base allocatable ratio. No history is retained.
+        """
+        if precision is None:
+            from .precision import get_precision
+            precision = get_precision()
+        if precision not in (32, 64):
+            raise ValueError('precision must be 32 or 64')
+        if consider_slippage:
+            raise NotImplementedError('Depth slippage is not supported by CUDA simulation')
+        if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
+            raise ValueError('prices must be a CUDA tensor; no CPU fallback is performed')
+        if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
+            raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
+        symbols, bars, _ = prices.shape
+        if len(configs) != symbols or not configs:
+            raise ValueError('One SymbolConfig per symbol is required')
+        if symbols > 1 and any(not c.isolated for c in configs):
+            raise NotImplementedError('Multi-symbol cross margin is not supported')
+        if sum(c.allocation_ratio for c in configs) > 1.0 + 1e-12:
+            raise ValueError('Shared-wallet allocation ratios must sum to <= 1')
+        if not math.isfinite(initial_balance) or initial_balance <= 0:
+            raise ValueError('initial_balance must be positive and finite')
+        strategy = strategy or target_strategy()
+        if strategy.contract not in ('target','intent'):
+            raise ValueError('CUDA strategy contract must be target or intent')
+        if strategy.state_size < 1 or strategy.parameter_count < 1:
+            raise ValueError('Strategy state and parameter counts must be positive')
+        dtype = torch.float32 if precision == 32 else torch.float64
+        device = prices.device
+        def tensor(value):
+            return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
+        prices, analysis, candidates = tensor(prices), tensor(analysis), tensor(candidates)
+        if analysis.shape != (symbols, bars, strategy.feature_count):
+            raise ValueError('analysis shape does not match strategy feature contract')
+        if candidates.ndim == 2:
+            parameter_symbols = 1
+        elif candidates.ndim == 3 and candidates.shape[1] == symbols:
+            parameter_symbols = symbols
+        else:
+            raise ValueError('candidates must have shape [C,P] or [C,S,P]')
+        if candidates.shape[-1] != strategy.parameter_count or not candidates.shape[0]:
+            raise ValueError('Candidate parameter count does not match strategy')
+        _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'))
+        config_tensor = tensor([c.values() for c in configs])
+        max_tiers = max(len(c.maintenance_tiers) for c in configs)
+        if not max_tiers or any(not c.maintenance_tiers for c in configs):
+            raise ValueError('Maintenance tiers must not be empty')
+        tiers = []
+        for c in configs:
+            rows = list(c.maintenance_tiers)
+            for lo, hi, rate, amount in rows:
+                if not all(math.isfinite(v) for v in (lo,hi,rate,amount)) or not (0 <= lo < hi and 0 <= rate < 1 and amount >= 0):
+                    raise ValueError('Invalid maintenance tier')
+            tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
+        tier_tensor = tensor(tiers)
+        count = candidates.shape[0]
+        positions = (torch.empty if symbols==1 else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
+        state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
+        states = (torch.empty((1,),device=device,dtype=dtype) if symbols==1 else
+                  torch.zeros((count, symbols, state_size), device = device, dtype = dtype))
+        stats = torch.empty((count, len(STAT_FIELDS)), device = device, dtype = torch.float64)
+        source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
+                  f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
+                  f'#define ATM_FP64 {int(precision == 64)}\n' +
+                  f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
+                  INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
+        kernel = compile_kernel(source, 'simulate_candidates', device = device)
+        scalar = ctypes.c_float if precision == 32 else ctypes.c_double
+        kernel((count+127)//128, 128, (prices, analysis, candidates, config_tensor, tier_tensor,
+               positions, states, stats, ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
+               ctypes.c_int(strategy.feature_count), ctypes.c_int(strategy.parameter_count),
+               ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
+               scalar(initial_balance)))
+        return GPUResult(stats, positions)

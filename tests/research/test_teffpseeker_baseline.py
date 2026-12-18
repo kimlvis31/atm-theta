@@ -2,7 +2,7 @@
 
 Use the Seeker interpreter with -B tests/run_tests.py test_teffpseeker_baseline.
 ATM_SEEKER_ROOT is the absolute checkout path. Select one mode and one precision
-per process with ATM_SEEKER_MODE (TEST/SEEK) and ATM_SEEKER_BITS (32/64).
+per process with ATM_SEEKER_MODE (TEST/SEEK) and ATM_SEEKER_BITS (TEST 32/64, SEEK 32).
 """
 import hashlib
 import inspect
@@ -39,6 +39,8 @@ class SeekerBaseline(unittest.TestCase):
         self.assertIn(mode, ('TEST', 'SEEK'))
         self.assertIn(bits, (32, 64))
         seek = mode == 'SEEK'
+        if seek:
+            self.assertEqual(bits, 32, 'FP64 is reserved for individual correctness runs')
         count = int(os.environ.get('ATM_SEEKER_SAMPLES', '5' if seek else '10'))
         self.assertGreater(count, 0)
         started = time.perf_counter_ns()
@@ -114,6 +116,11 @@ class SeekerBaseline(unittest.TestCase):
             self.assertTrue(ok, detail)
             self.assertEqual(engine._exitFunction__data_prices.size(0), n)
             _emit(stage = 'autotuned', elapsed_ms = _elapsed(start))
+            if os.environ.get('ATM_COMPARE_GPU_BATCH') == 'confirm':
+                self.assertEqual(bits, 32, 'The paired search benchmark is FP32 only')
+                self.assertEqual(model, 'PATHFINDER')
+                self._compareBatch(engine, target, meta, margins[meta['positionSymbol']], count)
+                return
         else:
             params = [target['tradeParams'] + target['modelParams']]
         samples = []
@@ -161,3 +168,63 @@ class SeekerBaseline(unittest.TestCase):
                      root / 'teffunctions' / 'simulatorFunctions.py', root / 'teffunctions' / ('teff_' + model + '.py')):
             with path.open('rb') as f:
                 _emit(stage = 'input', file = path.name, sha256 = hashlib.file_digest(f, 'sha256').hexdigest())
+
+    def _compareBatch(self, engine, target, meta, tiers, count):
+        """Same first batch on both engines. Exclude optimizer updates and scoring."""
+        import torch
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        prices = engine._exitFunction__data_prices.unsqueeze(0)
+        analysis = engine._exitFunction__data_analysis.unsqueeze(0)
+        params, _, _ = engine._exitFunction__getTestParams()
+        self.assertEqual(params.shape[1], 26)
+        self.assertTrue(torch.all(params[:,:2] == params[0,:2]).item())
+        config = SymbolConfig(leverage = target['leverage'], isolated = target['isolated'],
+                              max_allocation = target['balance_allocation_max'] or math.inf,
+                              price_precision = meta['pricePrecision'], quantity_precision = meta['quantityPrecision'],
+                              quote_precision = meta['quotePrecision'], market_fee = target['tradingFee_market'],
+                              limit_fee = target['tradingFee_limit'], order_type = target['orderType'],
+                              order_offset = target['orderOffset'], fsl_immediate = float(params[0,0]),
+                              fsl_close = float(params[0,1]), post_stop_loss_reentry = target['pslReentry'],
+                              maintenance_tiers = tuple((lo,hi,r,a) for _,lo,hi,_,r,a in tiers))
+        strategy = pathfinder_strategy(Path(__file__).resolve().parents[2])
+        simulator = GPUSimulator()
+        source_path = Path(__file__).resolve().parents[2] / 'src/research/core/simulation/gpu/simulation.cu'
+        source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
+        _emit(stage = 'kernel', sha256 = source_hash)
+        samples = {'seeker': [], 'theta': []}
+        for index in range(count + 1):
+            rows = {}
+            for name in (('seeker', 'theta') if index % 2 == 0 else ('theta', 'seeker')):
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                initial = torch.cuda.memory_allocated()
+                start = time.perf_counter_ns()
+                if name == 'seeker':
+                    result = engine._exitFunction__processBatch(params)
+                else:
+                    result = simulator.evaluate(prices, analysis, params[:,2:], [config],
+                                                initial_balance = target['balance_initial'],
+                                                strategy = strategy, precision = 32)
+                torch.cuda.synchronize()
+                wall = _elapsed(start)
+                extra = torch.cuda.max_memory_allocated() - initial
+                wallet, trades = ((result[0], result[-1]) if name == 'seeker' else
+                                  (result.field('wallet_balance'), result.field('trade_count')))
+                self.assertTrue(bool(torch.isfinite(wallet).all()))
+                rows[name] = (wallet.cpu(), trades.cpu())
+                digest = hashlib.sha256()
+                for vector in rows[name]:
+                    digest.update(vector.contiguous().numpy().tobytes())
+                self.assertEqual(hashlib.sha256(source_path.read_bytes()).hexdigest(), source_hash)
+                del wallet, trades, result
+                _emit(stage = 'paired', index = index, engine = name, wall_ms = wall,
+                      incremental_bytes = extra, candidates = len(params), rows = prices.size(1),
+                      wallet_and_trade_counts_sha256 = digest.hexdigest())
+                if index:
+                    samples[name].append(wall)
+            _emit(stage = 'paired_diff', index = index,
+                  unequal_trade_counts = int((rows['seeker'][1] != rows['theta'][1]).sum()),
+                  mean_abs_balance_difference = (rows['seeker'][0] - rows['theta'][0]).abs().mean().item())
+        _emit(stage = 'paired_summary', seeker_ms = _summarize(samples['seeker']),
+              theta_ms = _summarize(samples['theta']))
