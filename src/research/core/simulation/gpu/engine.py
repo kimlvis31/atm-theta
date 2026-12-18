@@ -117,7 +117,8 @@ class GPUResult:
 
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
-                 strategy = None, precision = None, consider_slippage = False):
+                 strategy = None, precision = None, consider_slippage = False, trace = None,
+                 block_size = None):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet. Multi-symbol cross margin, depth
@@ -129,6 +130,8 @@ class GPUSimulator:
             precision = get_precision()
         if precision not in (32, 64):
             raise ValueError('precision must be 32 or 64')
+        if block_size is not None and (type(block_size) is not int or block_size<32 or block_size%32):
+            raise ValueError('block_size must be a positive multiple of 32, or None for the default')
         if consider_slippage:
             raise NotImplementedError('Depth slippage is not supported by CUDA simulation')
         if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
@@ -136,6 +139,8 @@ class GPUSimulator:
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
         symbols, bars, _ = prices.shape
+        if block_size is None:
+            block_size=64 if symbols==1 else 128
         if len(configs) != symbols or not configs:
             raise ValueError('One SymbolConfig per symbol is required')
         if symbols > 1 and any(not c.isolated for c in configs):
@@ -165,7 +170,8 @@ class GPUSimulator:
         if candidates.shape[-1] != strategy.parameter_count or not candidates.shape[0]:
             raise ValueError('Candidate parameter count does not match strategy')
         _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'))
-        config_tensor = tensor([c.values() for c in configs])
+        config_values=[c.values() for c in configs]
+        config_tensor = tensor(config_values)
         max_tiers = max(len(c.maintenance_tiers) for c in configs)
         if not max_tiers or any(not c.maintenance_tiers for c in configs):
             raise ValueError('Maintenance tiers must not be empty')
@@ -178,20 +184,38 @@ class GPUSimulator:
             tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
+        if trace is not None:
+            if (count!=1 or symbols!=1 or not isinstance(trace,torch.Tensor) or
+                    trace.device!=device or trace.dtype!=torch.float64 or
+                    trace.shape!=(bars,3) or not trace.is_contiguous()):
+                raise ValueError('trace requires one symbol/candidate and contiguous CUDA float64 [bars,3] on the price device')
         positions = (torch.empty if symbols==1 else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
         state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
         states = (torch.empty((1,),device=device,dtype=dtype) if symbols==1 else
                   torch.zeros((count, symbols, state_size), device = device, dtype = dtype))
         stats = torch.empty((count, len(STAT_FIELDS)), device = device, dtype = torch.float64)
+        specialization=''
+        if symbols==1:
+            def literal(value):
+                value=float(value)
+                if math.isinf(value):
+                    return '((real)__int_as_float(0x7f800000))'
+                return '((real)'+repr(value)+')'
+            specialization='#define THETA_SPECIALIZED 1\n'
+            specialization+='\n'.join(f'#define THETA_CONFIG_{i} {literal(value)}' for i,value in enumerate(configs[0].values()))+'\n'
+            specialization+='#define THETA_TIER_VALUES '+','.join(literal(value) for row in tiers[0] for value in row)+'\n'
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
-                  f'#define ATM_FP64 {int(precision == 64)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
+                  f'#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
+        if block_size>kernel.maxBlock:
+            raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
-        kernel((count+127)//128, 128, (prices, analysis, candidates, config_tensor, tier_tensor,
-               positions, states, stats, ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
+        kernel((count+block_size-1)//block_size, block_size, (prices, analysis, candidates, config_tensor, tier_tensor,
+               positions, states, stats, trace if trace is not None else stats,
+               ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(strategy.parameter_count),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)))

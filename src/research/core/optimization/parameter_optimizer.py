@@ -446,7 +446,7 @@ class ParameterOptimizer:
             return project(torch.rand((count, len(space.specs)), device = self.device,
                                       dtype = dtype, generator = generator) * (upper - lower) + lower)
 
-        def evaluateBatch(batch):
+        def evaluateBatch(batch, *, track_best = True):
             nonlocal bestScore, bestParameters, evaluations
             checkStop()
             if get_precision() != 32:
@@ -462,11 +462,12 @@ class ParameterOptimizer:
             scores = scores.detach().to(dtype)
             if bool((torch.isnan(scores) | torch.isposinf(scores)).any()):
                 raise ValueError('Objective scores must be finite or negative infinity for invalid candidates.')
-            value, index = scores.max(dim = 0)
-            value = float(value)
-            if value > bestScore:
-                bestScore = value
-                bestParameters = batch[int(index)].clone()
+            if track_best:
+                value, index = scores.max(dim = 0)
+                value = float(value)
+                if value > bestScore:
+                    bestScore = value
+                    bestParameters = batch[int(index)].clone()
             evaluations += len(batch)
             return scores
 
@@ -482,29 +483,52 @@ class ParameterOptimizer:
         def evaluateSearch(base):
             """Combine base and all active +/- coordinates into bounded batches.
 
-            Family zero is the base population; families 1/2, 3/4, ... are
-            plus/minus for successive active coordinates. A large batch can
-            therefore run the entire central-difference search in one launch.
-            Only the current [batch_size, P] candidates are materialized.
+            Scores retain the original family-first ordering: zero is the base
+            population; families 1/2, 3/4, ... are coordinate plus/minus probes.
+            Fixed-analysis CUDA simulations execute each seeker's neighbors
+            together to reduce divergence. Custom objectives and variable
+            analyses retain their original order. Only the current
+            [batch_size, P] candidates are materialized in either case.
             """
+            nonlocal bestScore, bestParameters
             count = len(base)
-            total = count * (1 + 2 * len(active))
+            families = 1 + 2 * len(active)
+            total = count * families
+            neighbors = (self.device.type == 'cuda' and isinstance(self.objective, SimulationObjective)
+                         and not self.objective.analysisIndices and bool(active))
             scores = torch.empty(total, device = self.device, dtype = dtype)
             delta = torch.maximum((base.abs() * config.delta_ratio * factors).round() / factors, 1 / factors)
-            for start in range(0, total, config.batch_size):
-                checkStop()
-                stop = min(total, start + config.batch_size)
-                indices = torch.arange(start, stop, device = self.device)
-                family, seeker = indices // count, indices % count
+
+            def makeBatch(family, seeker):
                 batch = base[seeker].clone()
                 if active:
                     dimension = activeIndices[(family - 1).clamp(min = 0) // 2]
                     direction = torch.where(family == 0, 0, 1 - 2 * ((family - 1) % 2))
-                    rows = torch.arange(stop - start, device = self.device)
+                    rows = torch.arange(len(seeker), device = self.device)
                     batch[rows, dimension] += delta[seeker, dimension] * direction
                     batch = project(batch)
-                scores[start:stop] = evaluateBatch(batch.contiguous())
-            scoreGrid = scores.reshape(1 + 2 * len(active), count)
+                return batch.contiguous()
+
+            for start in range(0, total, config.batch_size):
+                checkStop()
+                stop = min(total, start + config.batch_size)
+                indices = torch.arange(start, stop, device = self.device)
+                if neighbors:
+                    seeker, family = indices // families, indices % families
+                    scores[family * count + seeker] = evaluateBatch(makeBatch(family, seeker), track_best = False)
+                else:
+                    family, seeker = indices // count, indices % count
+                    scores[start:stop] = evaluateBatch(makeBatch(family, seeker))
+            if neighbors:
+                # Delaying selection until canonical score order is restored
+                # preserves the original earliest-family/earliest-seeker tie.
+                # Rebuild only the winning row, never a full candidate tensor.
+                value, index = scores.max(dim = 0)
+                value = float(value)
+                if value > bestScore:
+                    bestScore = value
+                    bestParameters = makeBatch((index // count).reshape(1), (index % count).reshape(1))[0].clone()
+            scoreGrid = scores.reshape(families, count)
             gradient = torch.zeros_like(base)
             if active:
                 plus, minus = scoreGrid[1::2].T, scoreGrid[2::2].T

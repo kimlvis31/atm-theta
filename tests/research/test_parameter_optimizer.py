@@ -274,6 +274,150 @@ class CudaParameterOptimizerTests(unittest.TestCase):
             self.assertEqual(float(call.args[2][0, 0]), .5)
             self.assertEqual(call.kwargs['precision'], 32)
 
+    def testNeighborSimulationBatchesPreserveRealScoresGradientsAndCustomObjectiveOrder(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.strategies import target_strategy
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', .1, .9, decimals = 1),
+                                ParameterSpec('unused', 0, 1, decimals = 1),
+                                ParameterSpec('fixed', 0, 1, decimals = 2, fixed = .25)), ('BTCUSDT',))
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        strategy = replace(target_strategy(), name = 'neighbor_test', parameter_count = 3)
+        count, families = 3, 5
+        total = count * families
+        permutation = [family * count + seeker for seeker in range(count) for family in range(families)]
+        for batchSize in (1, 4, 17, 64):
+            config = OptimizerConfig(seeker_points = count, batch_size = batchSize, max_steps = 2, scoring_samples = 10)
+            observed = {}
+            results = {}
+            for adjacent in (False, True):
+                simulator = GPUSimulator()
+                objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale', 'unused', 'fixed'],
+                                                analysis = analysis, strategy = strategy, simulator = simulator)
+                rows = []
+                original = simulator.evaluate
+                def evaluate(*args, **kwargs):
+                    self.assertLessEqual(len(args[2]), batchSize)
+                    self.assertEqual(args[1].shape, (1, prices.shape[1], 2))
+                    rows.append(args[2].detach().cpu().clone())
+                    return original(*args, **kwargs)
+                # A custom wrapper deliberately retains the original family
+                # order while calling the same production CUDA simulation.
+                selected = objective if adjacent else lambda values: objective(values)
+                with mock.patch.object(simulator, 'evaluate', side_effect = evaluate):
+                    results[adjacent] = ParameterOptimizer(space, selected, config, device = prices.device).run()
+                observed[adjacent] = torch.cat(rows)
+            with self.subTest(batch_size = batchSize):
+                self.assertEqual(results[True], results[False])
+                self.assertEqual(len(observed[True]), results[True].evaluations)
+                for step in range(config.max_steps):
+                    legacy = observed[False][step * total:(step + 1) * total]
+                    neighbors = observed[True][step * total:(step + 1) * total]
+                    torch.testing.assert_close(neighbors, legacy[permutation], rtol = 0, atol = 0)
+                # Identical next-step probes and final population also check
+                # that canonical scoreGrid mapping retained the same gradient.
+                torch.testing.assert_close(observed[True][config.max_steps * total:],
+                                           observed[False][config.max_steps * total:], rtol = 0, atol = 0)
+                self.assertTrue(bool((observed[True][:, 2] == .25).all()))
+
+    def testNeighborBatchesPreserveCanonicalTiesClampedBoundsAndSplitFamilies(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategies import target_strategy
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('x', 0, 1, decimals = 1),
+                                ParameterSpec('y', 0, 1, decimals = 1)), ('BTCUSDT',))
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        strategy = replace(target_strategy(), name = 'tie_test', parameter_count = 2)
+        population = [[.1, .2], [1., .8]]
+        for batchSize in (1, 3, 7, 16):
+            results, observed = {}, {}
+            for adjacent in (False, True):
+                rows = []
+                def evaluate(prices, analysis, candidates, configs, **kwargs):
+                    self.assertLessEqual(len(candidates), batchSize)
+                    self.assertTrue(bool(((candidates >= 0) & (candidates <= 1)).all()))
+                    rows.append(candidates.detach().cpu().clone())
+                    # Base seeker 1 has canonical priority over seeker 0's +x
+                    # probe, but the neighbor schedule executes the probe first.
+                    first = candidates.new_tensor([1., .8])
+                    second = candidates.new_tensor([.2, .2])
+                    tie = (candidates == first).all(dim = 1) | (candidates == second).all(dim = 1)
+                    balance = torch.where(tie, 2000., 1000.).double()
+                    fields = {'wallet_balance': balance, 'log_growth': torch.zeros_like(balance),
+                              'log_volatility': torch.zeros_like(balance), 'trade_volume': torch.ones_like(balance),
+                              'maximum_drawdown': torch.zeros_like(balance)}
+                    return SimpleNamespace(field = fields.__getitem__)
+                objective = SimulationObjective(space, prices, configs, strategy_parameters = ['x', 'y'],
+                                                analysis = analysis, strategy = strategy,
+                                                simulator = SimpleNamespace(evaluate = evaluate))
+                selected = objective if adjacent else lambda values: objective(values)
+                config = OptimizerConfig(seeker_points = 2, batch_size = batchSize, max_steps = 1)
+                def seeded(shape, *, device, dtype, generator):
+                    self.assertEqual(tuple(shape), (2, 2))
+                    return torch.tensor(population, device = device, dtype = dtype)
+                with mock.patch('torch.rand', side_effect = seeded):
+                    results[adjacent] = ParameterOptimizer(space, selected, config, device = prices.device).run()
+                observed[adjacent] = torch.cat(rows)
+            with self.subTest(batch_size = batchSize):
+                self.assertEqual(results[True], results[False])
+                self.assertEqual(results[True].best_parameters['strategy']['shared'], {'x': 1., 'y': .8})
+                self.assertEqual(results[True].evaluations, 12)
+                permutation = [family * 2 + seeker for seeker in range(2) for family in range(5)]
+                torch.testing.assert_close(observed[True][:10], observed[False][:10][permutation], rtol = 0, atol = 0)
+
+    def testNeighborScheduleCancellationStopsBeforeAnotherBoundedBatch(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.strategies import target_strategy
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', .1, .9), ParameterSpec('unused', 0, 1)), ('BTCUSDT',))
+        simulator = GPUSimulator()
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+        strategy = replace(target_strategy(), name = 'cancel_neighbors', parameter_count = 2)
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale', 'unused'],
+                                        analysis = analysis, strategy = strategy, simulator = simulator)
+        stopped = []
+        original = simulator.evaluate
+        def evaluate(*args, **kwargs):
+            self.assertLessEqual(len(args[2]), 3)
+            result = original(*args, **kwargs)
+            stopped.append(True)
+            return result
+        with mock.patch.object(simulator, 'evaluate', side_effect = evaluate) as called:
+            with self.assertRaises(OptimizationCancelled):
+                ParameterOptimizer(space, objective, OptimizerConfig(seeker_points = 2, batch_size = 3),
+                                     device = prices.device).run(should_stop = lambda: bool(stopped))
+        self.assertEqual(called.call_count, 1)
+
+    def testVariableAnalysisSearchKeepsFamilyOrderAndBuilderWork(self):
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', .1, .9, decimals = 1),
+                                ParameterSpec('period', 2, 4, decimals = 0, kind = 'analysis')), ('BTCUSDT',))
+        config = OptimizerConfig(seeker_points = 3, batch_size = 4, max_steps = 1)
+        observed, builders, results = {}, {}, {}
+        for direct in (False, True):
+            incoming, built = [], []
+            def builder(parameters):
+                built.append(parameters)
+                analysis = torch.ones((1, prices.shape[1], 2), device = prices.device, dtype = torch.float32)
+                analysis[:, :, 1] = parameters['BTCUSDT']['period'] / 4
+                return analysis
+            class RecordedObjective(SimulationObjective):
+                def __call__(self, values, *, should_stop = None):
+                    incoming.append(values.detach().cpu().clone())
+                    selfTest.assertLessEqual(len(values), config.batch_size)
+                    return super().__call__(values, should_stop = should_stop)
+            selfTest = self
+            objective = RecordedObjective(space, prices, configs, strategy_parameters = ['scale'], analysis_builder = builder)
+            selected = objective if direct else lambda values: objective(values)
+            results[direct] = ParameterOptimizer(space, selected, config, device = prices.device).run()
+            observed[direct] = torch.cat(incoming)
+            builders[direct] = built
+        self.assertEqual(results[True], results[False])
+        torch.testing.assert_close(observed[True], observed[False], rtol = 0, atol = 0)
+        self.assertEqual(builders[True], builders[False])
+
     def testAnalysisParametersAreGroupedWithoutCandidateHistoryExpansion(self):
         from research.core.simulation.gpu.engine import GPUSimulator
         prices, configs = self.market()

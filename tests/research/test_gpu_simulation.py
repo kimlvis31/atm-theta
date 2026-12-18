@@ -133,7 +133,7 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
                 self.assertEqual(result.field('trade_volume').item(),4)
                 self.assertEqual(result.positions[0,0,0].item(),0)
     def test_fp64_decimal_rounding_zero_through_eight_digits(self):
-        source='typedef double real;\n#define ATM_FP64 1\n#define FIXED_SYMBOLS 1\n#define FIXED_STATE_SIZE 1\n#define FIXED_TIERS 1\n'
+        source='typedef double real;\n#define STRATEGY_INTENT 0\n#define FIXED_SYMBOLS 1\n#define FIXED_STATE_SIZE 1\n#define FIXED_TIERS 1\n'
         source+=target_strategy().source
         source+=(_PROJECT/'src/research/core/simulation/gpu/simulation.cu').read_text(encoding='utf-8')
         source+='''
@@ -228,11 +228,73 @@ extern "C" __global__ void check_round(const double* values,double* output,int c
                         tefVal=targets[n][i],price=pos['currentPrice'],strategyID='tef',timestamp=ts))
         self.assertGreater(len(sim._Simulation__tradeLogs), 4)
 
+    def test_trade_trace_matches_uninstrumented_result_and_every_prefix(self):
+        # A reduction, a reversal, a no-op and a flat bar check that the
+        # optional history uses execution time rather than decision time.
+        for bits,dtype in ((32,torch.float32),(64,torch.float64)):
+            with self.subTest(bits=bits):
+                close=torch.tensor([2.3848,2.4101,2.4101,2.4010,2.4104,2.5069],device='cuda',dtype=dtype)
+                prices=torch.stack([close,close+.01,close-.01,close],dim=1)[None]
+                analysis=torch.tensor([[[1,.4],[1,.2],[-1,.3],[-1,.3],[-1,0],[-1,0]]],
+                                      device='cuda',dtype=dtype)
+                cfg=SymbolConfig(price_precision=4,quantity_precision=1,quote_precision=8)
+                engine=GPUSimulator()
+                trace=torch.full((len(close),3),float('nan'),device='cuda',dtype=torch.float64)
+                def run(n,**options):
+                    return engine.evaluate(prices[:,:n],analysis[:,:n],[[1]],[cfg],
+                        precision=bits,initial_balance=100000,**options)
+                traced=run(len(close),trace=trace)
+                plain=run(len(close))
+                self.assertTrue(torch.equal(plain.stats,traced.stats))
+                self.assertTrue(torch.equal(plain.positions,traced.positions))
+                self.assertEqual(trace[0].tolist(),[0.,0.,100000.])
+                self.assertGreater(trace[-1,0].item(),3)
+                for n in range(2,len(close)+1):
+                    prefix=run(n)
+                    self.assertEqual(trace[n-1,0].item(),prefix.field('trade_count').item())
+                    self.assertAlmostEqual(trace[n-1,1].item(),prefix.positions[0,0,0].item(),
+                                           delta=.001 if bits==32 else 1e-9)
+                    self.assertEqual(trace[n-1,2].item(),prefix.field('wallet_balance').item())
+                with self.assertRaisesRegex(ValueError,'trace'):
+                    run(len(close),trace=trace[:2])
+
     def test_limit_touch_is_not_fill(self):
         prices = torch.tensor([[[100,101,100,100]]*3], device = 'cuda', dtype = torch.float32)
         analysis = torch.tensor([[[1,1]]*3], device = 'cuda', dtype = torch.float32)
         result = GPUSimulator().evaluate(prices,analysis,[[1]],[SymbolConfig(order_type='LIMIT')],precision=32)
         self.assertEqual(result.field('trade_count').item(),0)
+
+    def test_constant_target_can_still_trade_after_an_idle_bar(self):
+        # A constant target leaves a small unspent allocation. A sufficiently
+        # lower price turns that remainder into one more whole lot.
+        for bits,dtype in ((32,torch.float32),(64,torch.float64)):
+            values=torch.tensor([100.,100.,100.,50.,50.,50.],device='cuda',dtype=dtype)
+            prices=torch.stack([values,values+1,values-1,values],dim=1)[None]
+            flags=torch.tensor([[[1,1.]]*len(values)],device='cuda',dtype=dtype)
+            trace=torch.empty((len(values),3),device='cuda',dtype=torch.float64)
+            config=SymbolConfig(quantity_precision=0,market_fee=0,limit_fee=0)
+            result=GPUSimulator().evaluate(prices,flags,[[1]],[config],trace=trace,precision=bits)
+            self.assertEqual(trace[:,0].tolist(),[0,1,1,1,2,2])
+            self.assertEqual(trace[:,1].tolist(),[0,9,9,9,10,10])
+            self.assertEqual(result.field('trade_count').item(),2)
+
+    def test_execution_block_size_does_not_change_outputs(self):
+        values=torch.tensor([100.,100.,110.,70.,120.,121.,100.,101.],device='cuda')
+        prices=torch.stack([values,values+2,values-2,values],dim=1)[None]
+        signals=torch.tensor([[[1,.5],[1,.5],[1,.5],[-1,.8],[-1,.8],[-1,.8],[1,0],[1,0]]],
+                             device='cuda')
+        candidates=torch.linspace(.01,1,257,device='cuda')[:,None]
+        config=SymbolConfig(order_type='ADAPTIVE',fsl_close=.12,fsl_immediate=.16)
+        def execute(size):
+            return GPUSimulator().evaluate(prices,signals,candidates,[config],precision=32,block_size=size)
+        reference=execute(None)
+        for size in (32,64,96,128,160,192,256):
+            result=execute(size)
+            self.assertTrue(torch.equal(reference.positions,result.positions))
+            self.assertTrue(torch.equal(reference.stats,result.stats))
+        for invalid in (-32,0,True,33,64.0,2048):
+            with self.assertRaises(ValueError):
+                execute(invalid)
 
     def test_reject_multi_cross(self):
         prices = torch.ones((2,2,4), device = 'cuda')

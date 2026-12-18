@@ -4,7 +4,9 @@ Use the Seeker interpreter with -B tests/run_tests.py test_teffpseeker_baseline.
 ATM_SEEKER_ROOT is the absolute checkout path. Select one mode and one precision
 per process with ATM_SEEKER_MODE (TEST/SEEK) and ATM_SEEKER_BITS (TEST 32/64, SEEK 32).
 """
+import ast
 import hashlib
+import ctypes
 import inspect
 import json
 import math
@@ -29,6 +31,20 @@ def _elapsed(start):
     return (time.perf_counter_ns() - start) / 1e6
 
 
+def _kernel_resources():
+    from research.core.simulation.gpu import runtime
+    driver = runtime._runtime
+    kernel = next(k for k in reversed(driver.kernels.values()) if k.name == 'simulate_candidates')
+    with driver.context(kernel.device):
+        def attribute(key):
+            result = ctypes.c_int()
+            driver.checkDriver(driver.driver.cuFuncGetAttribute(ctypes.byref(result),key,kernel.function),
+                               'cuFuncGetAttribute')
+            return result.value
+        _emit(stage='cuda_resources', registers_per_thread=attribute(4), local_bytes_per_thread=attribute(3),
+              static_shared_bytes=attribute(1), max_threads=attribute(0))
+
+
 class SeekerBaseline(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_SEEKER_ROOT'), 'Requires a local TEFFPSeeker installation')
     def test_original_engine(self):
@@ -44,6 +60,10 @@ class SeekerBaseline(unittest.TestCase):
         count = int(os.environ.get('ATM_SEEKER_SAMPLES', '5' if seek else '10'))
         self.assertGreater(count, 0)
         started = time.perf_counter_ns()
+        if os.environ.get('ATM_THETA_ONLY') == 'confirm':
+            self.assertTrue(seek and bits == 32)
+            self._standalone(root, count)
+            return
         sys.path.insert(0, str(root))
         import config
         self.assertEqual(Path(config.__file__).resolve(), (root / 'config.py').resolve())
@@ -169,14 +189,77 @@ class SeekerBaseline(unittest.TestCase):
             with path.open('rb') as f:
                 _emit(stage = 'input', file = path.name, sha256 = hashlib.file_digest(f, 'sha256').hexdigest())
 
-    def _compareBatch(self, engine, target, meta, tiers, count):
+    def _standalone(self, root, count):
+        """Recreate only the documented first FP32 input batch. No Triton import or timing."""
+        import numpy
+        import torch
+        def assignment(path, name):
+            tree = ast.parse(path.read_text(encoding='utf-8-sig'))
+            return next(node.value for node in tree.body if isinstance(node,ast.Assign)
+                        and any(isinstance(t,ast.Name) and t.id==name for t in node.targets))
+        target_node = assignment(root/'config.py','SEEKERTARGETS').elts[0]
+        names = ('analysisData','exitFunctionType','balance_initial','balance_allocation_max','leverage',
+                 'isolated','orderType','orderOffset','tradingFee_limit','tradingFee_market','pslReentry',
+                 'nSeekerPoints','tradeParamConfig','deltaRatio')
+        pairs = {ast.literal_eval(k):v for k,v in zip(target_node.keys,target_node.values)}
+        target = {k:ast.literal_eval(pairs[k]) for k in names}
+        self.assertEqual(target['exitFunctionType'],'PATHFINDER')
+        model_config = pairs['modelParamConfig']
+        if isinstance(model_config,ast.BinOp) and isinstance(model_config.op,ast.Mult):
+            values = ast.literal_eval(model_config.left)
+            self.assertEqual(ast.literal_eval(model_config.right),24)
+            self.assertEqual(values,(None,))
+        else:
+            self.assertEqual(tuple(ast.literal_eval(model_config)),(None,)*24)
+        descriptor = root/'teffunctions'/'teff_PATHFINDER.py'
+        specs = ast.literal_eval(assignment(root/'exitFunction_base.py','TRADEPARAMS'))
+        specs += ast.literal_eval(assignment(descriptor,'MODEL'))
+        self.assertEqual(len(specs),26)
+        self.assertEqual(target['nSeekerPoints'],1000)
+        self.assertEqual(len(target['tradeParamConfig']),2)
+        prefix = root/'analysisData'/target['analysisData'].replace('\\','/')
+        meta = json.loads(Path(str(prefix)+'_descriptor.json').read_text(encoding='utf-8'))
+        table = json.loads((root/'binance_futures_leverage_margin_table.json').read_text(encoding='utf-8'))
+        array = numpy.load(str(prefix)+'_data.npy',mmap_mode='r',allow_pickle=False)
+        self.assertEqual(array.shape[0],1046879)
+        self.assertEqual(meta['positionSymbol'],'XRPUSDT')
+        def tensor(values):
+            return torch.as_tensor(values,device='cuda',dtype=torch.float32)
+        def columns(keys):
+            return tensor(numpy.ascontiguousarray(array[:,[meta['indexIdentifier'][k] for k in keys]]))[None]
+        prices=columns(('KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE'))
+        self.assertTrue(torch.isfinite(prices).all().item())
+        analysis=columns(ast.literal_eval(assignment(descriptor,'INPUTDATAKEYS')))
+        torch.manual_seed(1729)
+        factors=10.**tensor([[s['PRECISION'] for s in specs]])
+        def rounded(x):
+            return torch.round(x*factors)/factors
+        lo,hi=(rounded(tensor([[s['LIMIT'][i] for s in specs]])) for i in (0,1))
+        base=rounded(torch.rand((target['nSeekerPoints'],len(specs)),device='cuda',dtype=torch.float32)*(hi-lo)+lo)
+        fixed=tensor(target['tradeParamConfig'])
+        base[:,:2]=torch.round(fixed*factors[:,:2])/factors[:,:2]
+        offsets=torch.diag_embed(torch.maximum(rounded(base*target['deltaRatio']),1./factors))
+        probes=torch.stack([rounded(base[:,None,:]+offsets),rounded(base[:,None,:]-offsets)],dim=1)
+        params=torch.maximum(torch.minimum(probes,hi),lo).reshape(-1,len(specs))
+        params[:,:2]=base[0,:2]
+        del offsets,probes,base
+        _emit(stage='standalone_inputs',seed=1729,rows=prices.size(1),candidates=len(params),
+              parameter_sha256=hashlib.sha256(params.cpu().numpy().tobytes()).hexdigest(),
+              gpu=torch.cuda.get_device_name(),torch=str(torch.__version__),cuda=torch.version.cuda)
+        self._compareBatch(None,target,meta,table['table'][meta['positionSymbol']],count,(prices,analysis,params))
+
+    def _compareBatch(self, engine, target, meta, tiers, count, inputs=None):
         """Same first batch on both engines. Exclude optimizer updates and scoring."""
         import torch
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
         from research.core.simulation.gpu.strategies import pathfinder_strategy
-        prices = engine._exitFunction__data_prices.unsqueeze(0)
-        analysis = engine._exitFunction__data_analysis.unsqueeze(0)
-        params, _, _ = engine._exitFunction__getTestParams()
+        if engine is None:
+            prices,analysis,params=inputs
+        else:
+            prices = engine._exitFunction__data_prices.unsqueeze(0)
+            analysis = engine._exitFunction__data_analysis.unsqueeze(0)
+            params, _, _ = engine._exitFunction__getTestParams()
+            _emit(stage='original_candidates',parameter_sha256=hashlib.sha256(params.cpu().numpy().tobytes()).hexdigest())
         self.assertEqual(params.shape[1], 26)
         self.assertTrue(torch.all(params[:,:2] == params[0,:2]).item())
         config = SymbolConfig(leverage = target['leverage'], isolated = target['isolated'],
@@ -189,6 +272,68 @@ class SeekerBaseline(unittest.TestCase):
                               maintenance_tiers = tuple((lo,hi,r,a) for _,lo,hi,_,r,a in tiers))
         strategy = pathfinder_strategy(Path(__file__).resolve().parents[2])
         simulator = GPUSimulator()
+        # A short Theta-only smoke run avoids spending a complete search step
+        # on each iteration. Paired timings below always use the full history.
+        if engine is None or os.environ.get('ATM_THETA_PREFIX'):
+            length = int(os.environ.get('ATM_THETA_PREFIX',prices.size(1)))
+            self.assertTrue(2 <= length <= prices.shape[1])
+            sizes = [int(v) for v in os.environ['ATM_THETA_BLOCKS'].split(',')] if 'ATM_THETA_BLOCKS' in os.environ else [None]
+            reference = None
+            schedule = [(i, b) for i in range(count+1) for b in (sizes if i%2 else sizes[::-1])]
+            # Seeker groups neighbours of one base point. Compare it with
+            # processing the same perturbation across all base points first.
+            layouts = ['neighbors']
+            layout_indices = {'neighbors': (None, None, len(params))}
+            if os.environ.get('ATM_THETA_LAYOUTS')=='confirm':
+                layouts.extend(('coordinate','interleaved','aligned','aligned_interleaved'))
+                family = 2 * params.shape[1]
+                self.assertEqual(len(params)%family,0)
+                original = torch.arange(len(params),device=params.device).view(-1,family)
+                interleaved = original.view(-1,2,params.shape[1]).transpose(1,2).reshape_as(original)
+                padded = ((family+31)//32)*32
+                valid_positions = (torch.arange(len(original),device=params.device)[:,None]*padded +
+                                   torch.arange(family,device=params.device)[None,:]).reshape(-1)
+                coordinate = original.T.reshape(-1)
+                layout_indices['coordinate'] = (coordinate,coordinate.argsort().cpu(),len(params))
+                adjacent = interleaved.reshape(-1)
+                layout_indices['interleaved'] = (adjacent,adjacent.argsort().cpu(),len(params))
+                for name,ordered in (('aligned',original),('aligned_interleaved',interleaved)):
+                    # Each base's padding repeats its final original probe.
+                    # Only the first `family` positions per base are restored.
+                    padding = original[:,-1:].expand(-1,padded-family)
+                    permutation = torch.cat((ordered,padding),dim=1).reshape(-1)
+                    inverse = valid_positions[ordered.reshape(-1).argsort()].cpu()
+                    layout_indices[name] = (permutation,inverse,len(permutation))
+            for index,block,layout in [(i,b,l) for i,b in schedule for l in (layouts if i%2 else layouts[::-1])]:
+                permutation,inverse,launch_candidates = layout_indices[layout]
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                initial = torch.cuda.memory_allocated()
+                start = time.perf_counter_ns()
+                batch = params if permutation is None else params.index_select(0,permutation)
+                result = simulator.evaluate(prices[:,:length], analysis[:,:length], batch[:,2:], [config],
+                                            initial_balance=target['balance_initial'], strategy=strategy,
+                                            precision=32, block_size=block)
+                torch.cuda.synchronize()
+                wall = _elapsed(start)
+                peak = torch.cuda.max_memory_allocated() - initial
+                self.assertTrue(torch.isfinite(result.stats).all().item())
+                stats,positions = result.stats.cpu(),result.positions.cpu()
+                if inverse is not None:
+                    stats,positions = stats[inverse], positions[inverse]
+                trades = stats[:,2].numpy()
+                if reference is None:
+                    _kernel_resources()
+                    reference = (stats,positions)
+                else:
+                    self.assertTrue(torch.equal(stats,reference[0]))
+                    self.assertTrue(torch.equal(positions,reference[1]))
+                _emit(stage='theta_prefix',index=index,block=block,layout=layout,rows=length,candidates=len(params),wall_ms=wall,
+                      launch_candidates=launch_candidates,padding_candidates=launch_candidates-len(params),
+                      incremental_bytes=peak,trades=float(trades.sum()),
+                      sha256=hashlib.sha256(trades.tobytes()).hexdigest())
+                del result,batch
+            return
         source_path = Path(__file__).resolve().parents[2] / 'src/research/core/simulation/gpu/simulation.cu'
         source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
         _emit(stage = 'kernel', sha256 = source_hash)
@@ -223,6 +368,8 @@ class SeekerBaseline(unittest.TestCase):
                       wallet_and_trade_counts_sha256 = digest.hexdigest())
                 if index:
                     samples[name].append(wall)
+                elif name=='theta':
+                    _kernel_resources()
             _emit(stage = 'paired_diff', index = index,
                   unequal_trade_counts = int((rows['seeker'][1] != rows['theta'][1]).sum()),
                   mean_abs_balance_difference = (rows['seeker'][0] - rows['theta'][0]).abs().mean().item())
