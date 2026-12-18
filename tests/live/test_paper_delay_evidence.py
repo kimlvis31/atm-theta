@@ -31,6 +31,7 @@ def records(path, event):
 def receipts(rows, start, end):
     """Retain one receipt per symbol/bar, plus bounded adjacent-minute context."""
     result = {}
+    analyzers = {}
     for row in rows:
         for item in row.get('analysis') or []:
             if not isinstance(item, dict):
@@ -56,11 +57,16 @@ def receipts(rows, start, end):
                 timing = item.get('paperTiming')
                 present = latest and isinstance(timing, dict) and timing.get('openTime') == timestamp
                 key = (symbol, int(timestamp))
+                if latest:
+                    analyzer = item.get('analyzer')
+                    analyzers[key] = analyzer if isinstance(analyzer, str) and analyzer else None
                 value = {'received_ns': stamp, 'paperTiming': bool(present)}
                 if key not in result or stamp < result[key]['received_ns']:
                     result[key] = value
                 elif stamp == result[key]['received_ns']:
                     result[key]['paperTiming'] |= bool(present)
+    for key, value in result.items():
+        value['analyzer'] = analyzers.get(key)
     return result
 
 
@@ -107,11 +113,29 @@ def evidence(samples, snapshots, start, end, accepted=None):
     lag = {key: (value['received_ns']-(key[1]+60)*10**9)/1e6 for key, value in accepted.items()}
     selected = [key for key, value in accepted.items()
                 if start <= key[1] < end and lag[key] >= 5000]
+    groups = {}
+    for key in selected:
+        value = accepted[key]
+        group = groups.setdefault(key[1], {'count': 0, 'first': value['received_ns'],
+                                          'last': value['received_ns'], 'analyzers': set(),
+                                          'unknown': 0})
+        group['count'] += 1
+        group['first'] = min(group['first'], value['received_ns'])
+        group['last'] = max(group['last'], value['received_ns'])
+        if value.get('analyzer'):
+            group['analyzers'].add(value['analyzer'])
+        else:
+            group['unknown'] += 1
     observed = visibility(snapshots, selected)
     for symbol, bar in sorted(selected, key=lambda key: (key[1], key[0])):
+        group = groups[bar]
         peers = [value for (other, minute), value in lag.items() if minute == bar and other != symbol]
         yield {'symbol': symbol, 'bar_open_epoch': bar, 'close_to_tm_ms': lag[(symbol, bar)],
                'paperTiming': accepted[(symbol, bar)]['paperTiming'],
+               'delay_group_count': group['count'],
+               'delay_group_span_ms': (group['last']-group['first'])/1e6,
+               'delay_group_analyzer_count': len(group['analyzers']),
+               'delay_group_unknown_analyzer_count': group['unknown'],
                'same_minute_peer_count': len(peers),
                'other_peer_max_ms': max(peers) if peers else None,
                'other_peer_median_ms': median(peers) if peers else None,
@@ -138,6 +162,30 @@ class PaperDelaySyntheticTests(unittest.TestCase):
         self.assertEqual(output[0]['same_minute_peer_count'], 1)
         self.assertEqual(list(evidence(rows, [], 121, 180)), [])
         self.assertNotIn(('Z', 180), receipts(rows, 0, 120))
+
+    def test_delay_group_precision_boundary_and_direct_analyzers(self):
+        bar = 1800000000
+        close = (bar+60)*10**9
+        rows = [{'analysis': [
+            dict(symbol='X', latestOutputTimestamp=bar, analyzer='old',
+                 paperReceived_ns=close+5000000000),
+            dict(symbol='X', latestOutputTimestamp=bar, analyzer='A',
+                 paperReceived_ns=close+5000000000),
+            dict(symbol='Y', latestOutputTimestamp=bar, analyzer='A',
+                 paperReceived_ns=close+5006000001),
+            dict(symbol='below', latestOutputTimestamp=bar, analyzer='B',
+                 paperReceived_ns=close+4999999999),
+            dict(symbol='unknown', latestOutputTimestamp=bar+60, analyzer='B',
+                 paperReceived_ns=close+65000000000,
+                 paperPrevReceived_ns=close+5003000000)]}]
+        output = list(evidence(rows, [], bar, bar+60))
+        self.assertEqual(len(output), 3)
+        for item in output:
+            self.assertEqual(item['delay_group_count'], 3)
+            self.assertEqual(item['delay_group_span_ms'], 6.000001)
+            self.assertEqual(item['delay_group_analyzer_count'], 1)
+            self.assertEqual(item['delay_group_unknown_analyzer_count'], 1)
+        self.assertEqual(receipts(rows, bar, bar+60)[('X', bar)]['analyzer'], 'A')
 
     def test_missing_and_successful_observations(self):
         rows = [{'minute': 120, 'queries': {'klines': dict(status='ok', missing_symbols=['X'],
