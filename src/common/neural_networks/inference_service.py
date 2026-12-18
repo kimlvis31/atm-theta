@@ -323,14 +323,14 @@ def _processAlive(pid):
         return False
 
 
-def _rssBytes():
+def _rssBytes(pid = None):
     try:
         import psutil
-        return psutil.Process().memory_info().rss
+        return psutil.Process(pid).memory_info().rss
     except ImportError:
         if os.name != 'nt':
             try:
-                with open('/proc/self/statm', 'r') as source:
+                with open('/proc/' + ('self' if pid is None else str(pid)) + '/statm', 'r') as source:
                     return int(source.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
             except (OSError, ValueError, IndexError):
                 return 0
@@ -345,15 +345,26 @@ def _rssBytes():
         counters.cb = ctypes.sizeof(counters)
         kernel = ctypes.WinDLL('kernel32')
         kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
         psapi = ctypes.WinDLL('psapi')
         psapi.GetProcessMemoryInfo.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
-        if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
-            return counters.WorkingSetSize
+        handle = kernel.GetCurrentProcess() if pid is None else kernel.OpenProcess(0x1000 | 0x10, False, pid)
+        try:
+            if handle and psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
+                return counters.WorkingSetSize
+            return 0
+        finally:
+            if pid is not None and handle:
+                kernel.CloseHandle(handle)
+    except Exception:
         return 0
 
 
 class InferenceService:
-    def __init__(self, path_project, period_ms = 100, adaptive = False, batch_mode = None, batch_settings = None):
+    def __init__(self, path_project, period_ms = 100, adaptive = False, batch_mode = None, batch_settings = None,
+                 native_executable = None):
         if type(period_ms) not in (int, float) or not numpy.isfinite(period_ms) or period_ms < 0:
             raise ValueError('period_ms must be finite and nonnegative')
         if type(adaptive) is not bool:
@@ -362,6 +373,8 @@ class InferenceService:
         self.batch_mode = _validateNnaBatchMode(batch_mode) if batch_mode is not None else ('EXTENSIVE' if adaptive else 'IMMEDIATE' if period_ms == 0 else 'FIXED')
         self.batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
         self.path_project = os.fspath(path_project)
+        from common.neural_networks.native_inference import nativeExecutable
+        self.native_executable = nativeExecutable(native_executable)
         self.period_ms = 0.0 if self.batch_mode == 'IMMEDIATE' else float(self.batch_settings['FIXED']['period_ms'])
         self.adaptive = self.batch_mode == 'EXTENSIVE'
         self._context = multiprocessing.get_context('spawn')
@@ -372,6 +385,7 @@ class InferenceService:
         self._generation = self._context.RawValue('q', 0)
         self._active = self._context.RawValue('b', False)
         self._demand = self._context.RawValue('b', False)
+        self._native_pid = self._context.RawValue('q', 0)
         self._stats = self._context.RawArray('d', len(_STAT_NAMES))
         self._history = self._context.RawArray('d', _HISTORY_SIZE * _HISTORY_FIELDS)
         self._queue_history = self._context.RawArray('d', _HISTORY_SIZE * len(_QUEUE_HISTORY_NAMES)) if self.batch_mode == 'DYNAMIC' else None
@@ -393,13 +407,14 @@ class InferenceService:
         self._active.value = True
         self._demand.value = True
         self._port.value = 0
+        self._native_pid.value = 0
         self._ready = self._context.RawValue('b', False)
         self._startup_deadline = time.monotonic() + _TIMEOUT
         self._failure_recorded = False
         self._process = self._context.Process(target = _serve,
             args = (self.path_project, self.period_ms, self.adaptive, self._port, self._authkey,
                     self._generation.value, self._active, self._stats, self._history, self._ready, os.getpid(),
-                    self.batch_mode, self.batch_settings, self._queue_history),
+                    self.batch_mode, self.batch_settings, self._queue_history, self.native_executable, self._native_pid),
             name = 'NNA-Inference-Service', daemon = True)
         try:
             self._process.start()
@@ -479,10 +494,13 @@ class InferenceService:
             if name not in ('inference_seconds', 'last_inference_seconds'):
                 result[name] = int(result[name])
         result.update(pid = self._process.pid if self._process is not None else None,
+                      native_pid = self._native_pid.value or None,
+                      backend = 'native' if self.native_executable is not None else 'python',
                       generation = self._generation.value,
                       alive = self._process is not None and self._process.is_alive(),
                       period_ms = self.period_ms, adaptive = self.adaptive, batch_mode = self.batch_mode,
                       batch_settings = deepcopy(self.batch_settings[self.batch_mode]), last_error = self._last_error)
+        result['native_rss_bytes'] = _rssBytes(result['native_pid']) if result['native_pid'] else 0
         count = result['batches']
         indices = range(max(0, count - _HISTORY_SIZE), count)
         history = self._history[:]
@@ -510,6 +528,7 @@ class InferenceService:
                 if not self._process.is_alive():
                     self._process.close()
                     self._process = None
+                    self._native_pid.value = 0
 
 
 class InferenceClient:
@@ -768,10 +787,18 @@ class _ModelProxy:
 
 
 def _serve(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid,
-           batch_mode = None, batch_settings = None, queue_history = None):
-    import torch
-    from common.neural_networks.inference import _resolveDevice, createInferenceModel
-    from common.neural_networks.model_store import loadInferenceData
+           batch_mode = None, batch_settings = None, queue_history = None, native_executable = None, native_pid = None):
+    native = None
+    if native_executable is None:
+        import torch
+        from common.neural_networks.inference import _resolveDevice, createInferenceModel
+        from common.neural_networks.model_store import loadInferenceData
+        torch.set_num_threads(1)
+    else:
+        from common.neural_networks.native_inference import NativeInference, loadNativeData
+        native = NativeInference(native_executable)
+        if native_pid is not None:
+            native_pid.value = native.process.pid
     from common.program_config import normalizeNnaBatchSettings, _validateNnaBatchMode
 
     # Keep all original positional arguments and the original history stride:
@@ -780,7 +807,6 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
     batch_settings = normalizeNnaBatchSettings(batch_settings, period_ms = period_ms)
     queueMode = batch_mode == 'DYNAMIC'
 
-    torch.set_num_threads(1)
     requests = queue.Queue(maxsize = 1024)
     listener = Listener(('127.0.0.1', 0), authkey = authkey)
     port.value = listener.address[1]
@@ -839,6 +865,15 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
             for name, value in values.items():
                 stats[_STAT_NAMES.index(name)] = value
 
+    def updateMemory():
+        updateStats(rss_bytes = _rssBytes() + (_rssBytes(native.process.pid) if native is not None else 0))
+        if native is not None:
+            allocated, reserved = native.memory()
+            updateStats(vram_allocated_bytes = allocated, vram_reserved_bytes = reserved)
+        elif torch.cuda.is_initialized():
+            updateStats(vram_allocated_bytes = torch.cuda.memory_allocated(),
+                        vram_reserved_bytes = torch.cuda.memory_reserved())
+
     def reply(request, result = None, error = None, resync = False):
         message = {'id': request['id'], 'client': request['client'], 'generation': generation,
                    'ok': error is None, 'result': result, 'error': error, 'resync': resync}
@@ -862,7 +897,20 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                 reply(request, error = 'Inference owner was released')
         if not model['references']:
             models.pop(owner['modelKey'])
+        if native is not None and native.alive() and not owner.get('nativeBusy', 0):
+            native.release(owner['nativeId'])
+        if native is not None and native.alive() and not model['references'] and not model.get('nativeBusy', 0):
+            native.unload(model['nativeId'])
         updateStats(models = len(models))
+
+    def finishNative(owner, model):
+        with lock:
+            owner['nativeBusy'] -= 1
+            model['nativeBusy'] -= 1
+            if native.alive() and not owner['active'] and not owner['nativeBusy']:
+                native.release(owner['nativeId'])
+            if native.alive() and not model['references'] and not model['nativeBusy']:
+                native.unload(model['nativeId'])
 
     def ensureLoadActive(request):
         if request['deadline'] <= time.monotonic():
@@ -906,6 +954,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                         break
             groups = {}
             for request, owner, model in pending:
+                nativeAcquired = False
                 try:
                     if not owner['active']:
                         raise InferenceServiceError('Inference owner was released')
@@ -925,77 +974,99 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                     if payload['kind'] == 'full':
                         if values.size != numpy.prod(shape):
                             raise ValueError('Invalid full tensor byte count')
-                        source = torch.from_numpy(values.copy().reshape(shape))
-                        if owner['tensor'] is not None and tuple(owner['tensor'].shape) == shape:
-                            owner['tensor'].copy_(source)
-                        else:
-                            owner['tensor'] = source.to(device = model['device'])
+                        if native is None:
+                            source = torch.from_numpy(values.copy().reshape(shape))
+                            if owner['tensor'] is not None and tuple(owner['tensor'].shape) == shape:
+                                owner['tensor'].copy_(source)
+                            else:
+                                owner['tensor'] = source.to(device = model['device'])
                         byteCount = len(payload['values'])
                     elif payload['kind'] == 'patch':
-                        if owner['tensor'] is None or tuple(owner['tensor'].shape) != shape:
+                        oldShape = owner.get('shape') if native is not None else (tuple(owner['tensor'].shape) if owner['tensor'] is not None else None)
+                        if oldShape != shape:
                             reply(request, error = 'Persistent tensor missing; full synchronization required', resync = True)
                             continue
                         indices = numpy.frombuffer(payload['indices'], dtype = '<u4')
                         if indices.size != values.size or (indices.size and int(indices.max()) >= numpy.prod(shape)):
                             raise ValueError('Invalid tensor patch indices')
-                        if indices.size:
+                        if indices.size and native is None:
                             positions = torch.from_numpy(indices.astype(numpy.int64)).to(device = model['device'])
                             changed = torch.from_numpy(values.copy()).to(device = model['device'])
                             owner['tensor'].view(-1).index_copy_(0, positions, changed)
                         byteCount = len(payload['values']) + len(payload['indices'])
                     else:
                         raise ValueError('Unsupported tensor transfer kind')
+                    if native is not None:
+                        with lock:
+                            if not owner['active']:
+                                raise InferenceServiceError('Inference owner was released')
+                            owner['nativeBusy'] = owner.get('nativeBusy', 0) + 1
+                            model['nativeBusy'] = model.get('nativeBusy', 0) + 1
+                            nativeAcquired = True
+                        native.update(model['nativeId'], owner['nativeId'], shape, payload)
+                        owner['shape'] = shape
                     owner['sequence'] = request['sequence']
                     with statsLock:
                         stats[2] += byteCount
-                    groups.setdefault(owner['modelKey'], []).append((request, owner, model))
+                    groupKey = (owner['modelKey'], model['nativeId']) if native is not None else owner['modelKey']
+                    groups.setdefault(groupKey, []).append((request, owner, model))
                 except Exception as error:
+                    if nativeAcquired:
+                        finishNative(owner, model)
                     with statsLock:
                         stats[10] += 1
                     reply(request, error = type(error).__name__ + ': ' + str(error))
             for group in groups.values():
                 try:
-                    tensors = [item[1]['tensor'] for item in group]
-                    inputs = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim = 0)
-                    started = time.perf_counter()
-                    output = group[0][2]['model'].forward(inputs).detach().to(device = 'cpu').contiguous()
-                    elapsed = time.perf_counter() - started
+                    if native is None:
+                        tensors = [item[1]['tensor'] for item in group]
+                        inputs = tensors[0] if len(tensors) == 1 else torch.cat(tensors, dim = 0)
+                        samples = int(inputs.shape[0])
+                        started = time.perf_counter()
+                        output = group[0][2]['model'].forward(inputs).detach().to(device = 'cpu').contiguous()
+                        elapsed = time.perf_counter() - started
+                    else:
+                        samples = sum(item[1]['shape'][0] for item in group)
+                        output, elapsed = native.forward(group[0][2]['nativeId'], [item[1]['nativeId'] for item in group], samples)
                     if queueMode:
-                        channel.record_success(group[0][1]['modelKey'], int(inputs.shape[0]))
+                        channel.record_success(group[0][1]['modelKey'], samples)
                     with statsLock:
                         historyIndex = int(stats[0]) % _HISTORY_SIZE
                         historyOffset = historyIndex * _HISTORY_FIELDS
                         history[historyOffset] = elapsed
-                        history[historyOffset + 1] = inputs.shape[0]
+                        history[historyOffset + 1] = samples
                         history[historyOffset + 2] = 1 if device == 'cuda' else 0
                         if queueMode and queue_history is not None:
                             queueOffset = historyIndex * len(_QUEUE_HISTORY_NAMES)
                             for field, name in enumerate(('q', 'b', 'target_ms', 'deadline_ms', 'wait_ms', 'initial_zero')):
                                 queue_history[queueOffset + field] = queueDecision[name]
                         stats[0] += 1
-                        stats[1] += inputs.shape[0]
+                        stats[1] += samples
                         stats[3] += elapsed
                         stats[4] = elapsed
-                        stats[5] = inputs.shape[0]
-                        stats[6] = max(stats[6], inputs.shape[0])
+                        stats[5] = samples
+                        stats[6] = max(stats[6], samples)
                     offset = 0
                     for request, owner, model in group:
-                        size = owner['tensor'].shape[0]
+                        size = owner['shape'][0] if native is not None else owner['tensor'].shape[0]
                         if owner['active']:
-                            part = output[offset:offset + size].numpy()
+                            part = output[offset:offset + size]
+                            if native is None:
+                                part = part.numpy()
                             reply(request, result = {'shape': part.shape, 'values': part.tobytes()})
                         else:
                             reply(request, error = 'Inference owner was released')
                         offset += size
-                    if device == 'cuda':
-                        updateStats(vram_allocated_bytes = torch.cuda.memory_allocated(),
-                                    vram_reserved_bytes = torch.cuda.memory_reserved())
-                    updateStats(rss_bytes = _rssBytes())
+                    updateMemory()
                 except Exception as error:
                     with statsLock:
                         stats[10] += len(group)
                     for request, owner, model in group:
                         reply(request, error = type(error).__name__ + ': ' + str(error))
+                finally:
+                    if native is not None:
+                        for request, owner, model in group:
+                            finishNative(owner, model)
             # Do not retain the last model, owner tensor, staging tensors or
             # transfer payload while an execution queue is idle.
             pending.clear()
@@ -1007,11 +1078,14 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                for device in execution]
     for thread in threads:
         thread.start()
-    updateStats(rss_bytes = _rssBytes(), models = 0)
+    updateMemory()
+    updateStats(models = 0)
     ready.value = True
     checked = time.monotonic()
     try:
         while active.value and _processAlive(parentPid):
+            if native is not None and not native.alive():
+                raise InferenceServiceError('Native inference worker exited')
             if time.monotonic() - checked >= 0.1:
                 with lock:
                     alivePids = {owner['pid']: None for owner in owners.values()}
@@ -1020,10 +1094,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                     dead = [key for key, owner in owners.items() if not alivePids[owner['pid']] or not owner['channel']['active']]
                     for key in dead:
                         removeOwner(key)
-                updateStats(rss_bytes = _rssBytes())
-                if torch.cuda.is_initialized():
-                    updateStats(vram_allocated_bytes = torch.cuda.memory_allocated(),
-                                vram_reserved_bytes = torch.cuda.memory_reserved())
+                updateMemory()
                 checked = time.monotonic()
             try:
                 request = requests.get(timeout = 0.1)
@@ -1052,6 +1123,8 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                             # Replace, rather than mutate, an owner whose previous
                             # timed-out request may still be executing.
                             existing['active'] = False
+                            if native is not None and not existing.get('nativeBusy', 0):
+                                native.release(existing['nativeId'])
                             if queueMode:
                                 oldModel = models[existing['modelKey']]
                                 device = 'cuda' if oldModel['device'].startswith('cuda') else 'cpu'
@@ -1062,34 +1135,48 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                             owners[key] = {'modelKey': existing['modelKey'], 'pid': request['pid'],
                                            'active': True, 'channel': request['_channel'],
                                            'tensor': None, 'sequence': 0}
+                            if native is not None:
+                                owners[key]['nativeId'] = native.next_identity()
                         else:
-                            data = loadInferenceData(path_project, request['code'])
+                            nativeData = loadNativeData(path_project, request['code']) if native is not None else None
+                            data = (nativeData['metadata'] if nativeData is not None else None) if native is not None else loadInferenceData(path_project, request['code'])
                             ensureLoadActive(request)
                             if data is None:
                                 raise FileNotFoundError('Inference model not found: ' + request['code'])
                             if request.get('revision') and request['revision'] != data['revision']:
                                 raise ValueError('Model revision changed during recovery')
-                            resolved = _resolveDevice(data.get('device', 'auto'))
-                            resolved = 'cuda:0' if resolved == 'cuda' else resolved
+                            if native is None:
+                                resolved = _resolveDevice(data.get('device', 'auto'))
+                                resolved = 'cuda:0' if resolved == 'cuda' else resolved
+                            else:
+                                resolved = next((key[1] for key in models if key[0] == data['revision']), None)
+                                if resolved is None:
+                                    nativeModelId, resolved = native.load(nativeData)
                             modelKey = (data['revision'], resolved)
                             model = models.get(modelKey)
                             if model is None:
                                 metadata = {name: value for name, value in data.items() if name != 'stateDict'}
                                 metadata['executionDevice'] = resolved
-                                model = {'model': createInferenceModel(data, device = resolved),
+                                model = {'model': createInferenceModel(data, device = resolved) if native is None else None,
                                          'metadata': metadata, 'device': resolved, 'references': 0,
                                          'inputSize': len(data['inputs']) if data['formatVersion'] == 2 else 6}
-                            ensureLoadActive(request)
+                                if native is not None:
+                                    model['nativeId'] = nativeModelId
+                            try:
+                                ensureLoadActive(request)
+                            except Exception:
+                                if native is not None and not model['references']:
+                                    native.unload(model['nativeId'])
+                                raise
                             models[modelKey] = model
                             metadata = model['metadata']
                             model['references'] += 1
                             owners[key] = {'modelKey': modelKey, 'pid': request['pid'], 'active': True, 'channel': request['_channel'],
                                            'tensor': None, 'sequence': 0}
+                            if native is not None:
+                                owners[key]['nativeId'] = native.next_identity()
                             updateStats(models = len(models))
-                        updateStats(rss_bytes = _rssBytes())
-                        if torch.cuda.is_initialized():
-                            updateStats(vram_allocated_bytes = torch.cuda.memory_allocated(),
-                                        vram_reserved_bytes = torch.cuda.memory_reserved())
+                        updateMemory()
                         reply(request, result = metadata)
                 elif operation == 'forward':
                     with lock:
@@ -1119,7 +1206,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                     stats[10] += 1
                 reply(request, error = type(error).__name__ + ': ' + str(error))
             finally:
-                data = model = owner = existing = metadata = request = None
+                data = model = owner = existing = metadata = request = nativeData = None
     finally:
         stop.set()
         if queueMode:
@@ -1130,3 +1217,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
             thread.join(timeout = 1)
         owners.clear()
         models.clear()
+        if native is not None:
+            native.close()
+        if native_pid is not None:
+            native_pid.value = 0
