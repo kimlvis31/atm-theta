@@ -96,6 +96,23 @@ __device__ __forceinline__ void trade(real* cross,real* p,const real* c,real qua
     p[0]=next; if(next==0) p[1]=0;
     *volume+=(double)quantity; *trades+=1;
 }
+#if THETA_PIPELINED
+#define THETA_CHUNK_BARS 128
+// Only lane zero of a symbol's warp calls this producer. State and the previous
+// clamped target persist across chunks exactly as in the serial decision loop.
+__device__ __forceinline__ void produce_targets(
+    const real* prices,const real* analysis,const real* params,real* state,
+    real* direction,real* target,real* output,int symbol,int begin,int bars,
+    int features,int parameters,int parameter_symbols) {
+    const real* parameter=params+(parameter_symbols==1?0:symbol)*parameters;
+    int end=begin+THETA_CHUNK_BARS<bars?begin+THETA_CHUNK_BARS:bars;
+    for(int t=begin;t<end;t++) {
+        strategy_step(prices,analysis,parameter,state,symbol,t,bars,features,direction,target);
+        *target=fmin((real)1,fmax((real)-1,*target));
+        output[(t-begin)*2]=*direction;output[(t-begin)*2+1]=*target;
+    }
+}
+#endif
 extern "C" __global__
 #if FIXED_SYMBOLS == 1
 // Balance register usage and concurrency for single-symbol simulation.
@@ -111,13 +128,26 @@ void simulate_candidates(
 #else
     const real* tiers=tiers_input;
 #endif
+#if THETA_PIPELINED
+    // One block: symbol producer warps followed by the serial account warp.
+    // All lanes remain alive for every block barrier; only role lane zero works.
+    const int candidate=0,role=threadIdx.x/32;
+    const bool producer=threadIdx.x%32==0 && role<FIXED_SYMBOLS;
+    __shared__ real targets[2][FIXED_SYMBOLS][THETA_CHUNK_BARS*2];
+#else
     int candidate=blockIdx.x*blockDim.x+threadIdx.x;
     if(candidate>=count) return;
+#endif
 #if FIXED_SYMBOLS == 1
     real local_pos[8]={0},local_state[FIXED_STATE_SIZE]={0};
     real* pos=local_pos;real* st=local_state;
 #elif THETA_COMPACT
+#if THETA_PIPELINED
+    real local_pos[FIXED_SYMBOLS*8]={0},local_state[FIXED_STATE_SIZE]={0};
+    real producer_direction=0,producer_target=0;
+#else
     real local_pos[FIXED_SYMBOLS*8]={0},local_state[FIXED_SYMBOLS*FIXED_STATE_SIZE]={0};
+#endif
     real* pos=local_pos;real* st=local_state;
 #else
     real* pos=positions+(long long)candidate*symbols*8;
@@ -138,8 +168,31 @@ void simulate_candidates(
 #if WRITE_TRACE
     trace[0]=0;trace[1]=0;trace[2]=(double)initial;
 #endif
+#if THETA_PIPELINED
+    if(producer) produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
+                                targets[0][role],role,0,bars,features,parameters,parameter_symbols);
+    __syncthreads();
+    for(int chunk=0;chunk<bars;chunk+=THETA_CHUNK_BARS) {
+        int slot=(chunk/THETA_CHUNK_BARS)&1;
+        // Write only the other slot while the account consumes this one. The
+        // preceding barrier made this slot visible and released the other slot.
+        if(producer && chunk+THETA_CHUNK_BARS<bars)
+            produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
+                            targets[slot^1][role],role,chunk+THETA_CHUNK_BARS,bars,
+                            features,parameters,parameter_symbols);
+        if(threadIdx.x==FIXED_SYMBOLS*32) {
+        int end=chunk+THETA_CHUNK_BARS<bars?chunk+THETA_CHUNK_BARS:bars;
+        for(int t=chunk;t<end;t++) {
+#else
     for(int t=0;t<bars;t++) {
+#endif
         // Decisions use only the current closed bar, then execute on t+1.
+#if THETA_PIPELINED
+        for(int s=0;s<symbols;s++) {
+            pos[s*8+6]=targets[slot][s][(t-chunk)*2];
+            pos[s*8+7]=targets[slot][s][(t-chunk)*2+1];
+        }
+#else
         for(int s=0;s<symbols;s++) {
             real* p=pos+s*8;
             const real* parameter=params+((long long)candidate*parameter_symbols+
@@ -159,6 +212,7 @@ void simulate_candidates(
             p[7]=fmin((real)1,fmax((real)-1,p[7]));
 #endif
         }
+#endif
 #if FIXED_SYMBOLS > 1
         // CPU __updateAccount(ts) refreshes every symbol's currentPrice after
         // each fill, including symbols whose queued handlers run later.
@@ -373,6 +427,13 @@ void simulate_candidates(
             sy+=y;sxy+=x*y;syy+=y*y;
         }
     }
+#if THETA_PIPELINED
+        }
+        // Both producer writes and account reads finish before slot reuse.
+        __syncthreads();
+    }
+    if(threadIdx.x!=FIXED_SYMBOLS*32) return;
+#endif
     double n=first<0?0:(double)(bars-first), growth=0,intercept=0,volatility=0;
     if(n>1) {
         double sx=n*(n-1)*0.5;

@@ -137,6 +137,13 @@ class LongPortfolio(unittest.TestCase):
                 print('LONG_GPU',bits,length,snapshot.tolist(),elapsed,flush=True)
                 if length==_BARS:
                     references[bits] = stats,positions
+                    if os.getenv('ATM_PORTFOLIO_COMPARE')=='confirm':
+                        from test_gpu_portfolio_speed import previous_engine
+                        previous = previous_engine().evaluate(*tensors,configs,initial_balance=_INITIAL,
+                                                              strategy=strategy,precision=bits)
+                        for actual,old in ((stats,previous.stats),(positions,previous.positions)):
+                            self.assertTrue(actual.numpy().tobytes()==old.cpu().numpy().tobytes())
+                        print('LONG_PREVIOUS_IDENTICAL',bits,length,flush=True)
 
         for bits in (32,64):
             torch.cuda.empty_cache()

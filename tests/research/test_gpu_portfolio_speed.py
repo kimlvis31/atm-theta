@@ -4,6 +4,8 @@ Run with ATM_PORTFOLIO_TEST=confirm. ATM_PORTFOLIO_STRATEGIES is a comma-separat
 selection of target,momentum,pathfinder. Input preparation and one full warmup
 call precede all measured calls. Only evaluate plus its final synchronization is
 timed; no strategy, account function or kernel is wrapped or replaced.
+ATM_PORTFOLIO_COMPARE=confirm alternates the previous and current engines
+on identical inputs, including single-candidate FP32/64 PATHFINDER.
 """
 from dataclasses import replace
 import ctypes
@@ -15,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import statistics
+import subprocess
 import time
 import unittest
 
@@ -22,6 +25,73 @@ import unittest
 PROJECT = Path(__file__).resolve().parents[2]
 INITIAL_BALANCE = 100000.0
 MIB = 1024 * 1024
+
+
+def previous_engine():
+    """Load the pinned engine and its adjacent CUDA file without changing the checkout."""
+    revision = 'a3d7b305aac4ec7fba47d29ef6529e94aaa43d6b'
+    folder = 'src/research/core/simulation/gpu/'
+    def read(name):
+        return subprocess.check_output(['git', '--no-replace-objects', 'show', revision+':'+folder+name],
+                                       cwd=PROJECT).decode('utf-8')
+    source = read('simulation.cu')
+    class SnapshotPath(type(PROJECT)):
+        def read_text(self, *args, **kwargs):
+            if self.name != 'simulation.cu':
+                raise ValueError(self.name)
+            return source
+    namespace = dict(__file__=folder+'engine.py', __name__='portfolio_baseline',
+                     __package__='research.core.simulation.gpu')
+    exec(compile(read('engine.py'), revision+':'+folder+'engine.py', 'exec'), namespace)
+    namespace['Path'] = SnapshotPath
+    return namespace['GPUSimulator']()
+
+
+def compare_engines(test, before, after, strategy, configs, tensors, bits, repeats):
+    import torch
+    from research.core.simulation.gpu import runtime
+    prices, _, params = tensors
+    timings = [[], []]
+    resources = []
+    reference = None
+    def run(engine):
+        return engine.evaluate(*tensors, configs, initial_balance=INITIAL_BALANCE,
+                               strategy=strategy, precision=bits)
+    for engine in (before,after):
+        driver = runtime._runtime
+        known = set(driver.kernels) if driver else set()
+        result = run(engine)
+        torch.cuda.synchronize()
+        driver = runtime._runtime
+        for key in driver.kernels.keys()-known:
+            if key[2]=='simulate_candidates':
+                kernel = driver.kernels[key]
+                with driver.context(kernel.device):
+                    values = []
+                    for code in (4,3):
+                        value = ctypes.c_int()
+                        driver.checkDriver(driver.driver.cuFuncGetAttribute(ctypes.byref(value),code,kernel.function),
+                                           'cuFuncGetAttribute')
+                        values.append(value.value)
+                    resources.append(values)
+        output = result.stats.cpu().numpy().tobytes(),result.positions.cpu().numpy().tobytes()
+        if reference is None:
+            reference = output
+        test.assertTrue(output==reference,'Warmup changed statistics or positions')
+        del result
+    for i in range(repeats):
+        for index in ((1,0) if i%2 else (0,1)):
+            torch.cuda.synchronize()
+            start = time.perf_counter_ns()
+            result = run((before,after)[index])
+            torch.cuda.synchronize()
+            timings[index].append((time.perf_counter_ns()-start)/1e6)
+            output = result.stats.cpu().numpy().tobytes(),result.positions.cpu().numpy().tobytes()
+            test.assertTrue(output==reference,'Statistics or positions changed')
+            del result
+    _emit(stage='paired',strategy=strategy.name,precision=bits,symbols=len(configs),bars=prices.shape[1],
+          candidates=params.shape[0],registers_and_local_bytes=resources,ms=timings,
+          means=[statistics.mean(values) for values in timings],identical=True)
 
 
 def _positive_setting(name, default, minimum = 1):
@@ -187,6 +257,19 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
             gpu_prices = torch.as_tensor(prices, device = 'cuda', dtype = torch.float32).contiguous()
             gpu_analysis = torch.as_tensor(analysis, device = 'cuda', dtype = torch.float32).contiguous()
             base = torch.as_tensor(parameters, device = 'cuda', dtype = torch.float32)
+            if os.getenv('ATM_PORTFOLIO_COMPARE')=='confirm':
+                before = previous_engine()
+                if name=='pathfinder':
+                    for bits,dtype in ((32,torch.float32),(64,torch.float64)):
+                        tensors = [torch.as_tensor(a,device='cuda',dtype=dtype).contiguous()
+                                   for a in (prices,analysis,parameters[None])]
+                        compare_engines(self,before,simulator,strategy,configurations,tensors,bits,self.repeats)
+                if self.candidate_count>1:
+                    batch,_ = self._candidates(name,base)
+                    compare_engines(self,before,simulator,strategy,configurations,
+                                    (gpu_prices,gpu_analysis,batch),32,self.repeats)
+                    del batch
+                continue
             candidates, distinct = self._candidates(name, base)
             launch_block = 64 if symbols_count == 1 else self.multi_block
             def evaluate():

@@ -11,6 +11,9 @@ class CUDAStrategy:
     feature_count: int
     state_size: int
     contract: str = 'target'
+    # Explicit promise: targets depend only on this symbol's inputs, strategy
+    # state and previous direction/target, with no account/global side effects.
+    independent_targets: bool = False
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
@@ -76,4 +79,5 @@ def pathfinder_strategy(project_path):
     Parameters: the 24 entries of local PATHFINDER's DESCRIPTOR, in that order.
     """
     path = Path(project_path) / 'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh'
-    return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16)
+    return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16,
+                        independent_targets=True)

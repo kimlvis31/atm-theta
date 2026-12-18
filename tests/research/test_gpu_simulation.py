@@ -489,6 +489,37 @@ extern "C" __global__ void check_round(const double* values,double* output,int c
                 self.assertEqual(result.field('trade_count').item(),len(sim._Simulation__tradeLogs))
         self.assertEqual(params,before)
 
+    def test_pathfinder_single_candidate_matches_batch_at_chunk_boundaries(self):
+        directory = _PROJECT/'sys/data/common/trading_strategies/tef/functions'
+        if not (directory/'teff_PATHFINDER.py').is_file() or not (directory/'pathfinder_gpu.cuh').is_file():
+            self.skipTest('Local private PATHFINDER is not installed')
+        model = _load(directory/'teff_PATHFINDER.py','_gpu_pathfinder_reference')
+        strategy = pathfinder_strategy(_PROJECT)
+        engine = GPUSimulator()
+        params = [entry['defaultValue'] for entry in model.DESCRIPTOR]
+        data = torch.tensor([[[int(t%13==0),1,100+10*s+(t%7)*0.1,
+                               (-1 if (t//65+s)%2 else 1)*0.8,
+                               (-0.9,-0.6,0.3,0.8,0.1)[(t+s)%5]]
+                              for t in range(1025)] for s in range(4)],device='cuda',dtype=torch.float64)
+        prices = data[:,:,2:3].expand(-1,-1,4).contiguous()
+        for n in (2,3,4):
+            configs = [SymbolConfig(allocation_ratio=1/n,quantity_precision=3+s%2) for s in range(n)]
+            for bits in (32,64):
+                for bars in (2,63,64,65,127,128,129,255,256,257,1024,1025):
+                    with self.subTest(symbols=n,bits=bits,bars=bars):
+                        candidate = [[*params] for _ in range(n)]
+                        for s,row in enumerate(candidate):
+                            row[1] = s*0.01
+                        def run(candidates):
+                            return engine.evaluate(prices[:n,:bars],data[:n,:bars],candidates,configs,
+                                                   strategy=strategy,precision=bits)
+                        one = run([candidate])
+                        batch = run([candidate,candidate])
+                        self.assertTrue(torch.equal(one.stats,batch.stats[:1]))
+                        self.assertTrue(torch.equal(one.positions,batch.positions[:1]))
+                        if bars==1025:
+                            self.assertGreater(one.field('trade_count').item(),0)
+
     def test_local_pathfinder_matches_existing_cpu_function(self):
         directory = _PROJECT/'sys/data/common/trading_strategies/tef/functions'
         if not (directory/'teff_PATHFINDER.py').is_file() or not (directory/'pathfinder_gpu.cuh').is_file():

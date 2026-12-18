@@ -139,6 +139,7 @@ class GPUSimulator:
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
         symbols, bars, _ = prices.shape
+        automatic_block = block_size is None
         if block_size is None:
             block_size=64 if symbols==1 else 128
         if len(configs) != symbols or not configs:
@@ -191,6 +192,10 @@ class GPUSimulator:
                 raise ValueError('trace requires one symbol/candidate and contiguous CUDA float64 [bars,3] on the price device')
         state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
+        pipelined = (automatic_block and compact and count==1 and strategy.contract=='target'
+                     and getattr(strategy,'independent_targets',False))
+        if pipelined:
+            block_size=32*(symbols+1)
         unit_market = compact and all(config.leverage == 1 and config.isolated and config.order_type == 'MARKET'
                                       and config.fsl_immediate is None and config.fsl_close is None for config in configs)
         positions = (torch.empty if symbols==1 or compact else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
@@ -210,10 +215,17 @@ class GPUSimulator:
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
+                  f'#define THETA_PIPELINED {int(pipelined)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
                   f'#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
+        if pipelined and block_size>kernel.maxBlock:
+            # Automatic optimization must preserve the original default launch
+            # when the device/compiler cannot accommodate one warp per role.
+            source=source.replace('#define THETA_PIPELINED 1\n','#define THETA_PIPELINED 0\n',1)
+            kernel=compile_kernel(source,'simulate_candidates',device=device)
+            block_size=128
         if block_size>kernel.maxBlock:
             raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
