@@ -71,6 +71,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_neural_benchmark': Path('common/test_neural_benchmark.py'),
                          'test_inference_service': Path('common/test_inference_service.py'),
                          'test_inference_transport': Path('common/test_inference_transport.py'),
+                         'test_teffpseeker_baseline': Path('research/test_teffpseeker_baseline.py'),
                          'test_inference_live_load': Path('common/test_inference_live_load.py'),
                          'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
                          'test_dedicated_memory': Path('live/test_dedicated_memory.py'),
@@ -111,6 +112,8 @@ def main():
     parser = argparse.ArgumentParser(description='Run selected ATM test modules.')
     parser.add_argument('modules', nargs='*', metavar='MODULE', help=', '.join(modules))
     selected = parser.parse_args().modules or tuple(TEST_MODULES)
+    if 'test_teffpseeker_baseline' in selected and len(selected) != 1:
+        parser.error('Run the external Seeker baseline in a dedicated process.')
     if 'test_analyzer_original' in selected and len(selected) != 1:
         parser.error('The original Analyzer benchmark requires its own process.')
     for name in selected:
