@@ -490,6 +490,70 @@ class StorageCompressionGateTests(unittest.TestCase):
 
 
 class StorageChunkBoundsTests(unittest.TestCase):
+    def testOfflineMetricThreeAndFourWindowReadCoverage(self):
+        """Observe real read grouping/query bounds without a database or locks."""
+        from collections import Counter
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from live.core.market_data import market
+
+        worker = market.Worker.__new__(market.Worker)
+        chunk = 604800
+        starts = (1641427200, 1738195200, 1744243200, 1752710400)
+        _, _, diagnostic, template = worker._Worker__storageConflictQueries('metric')
+        for windows in (3, 4):
+            with self.subTest(windows=windows):
+                ordered = [(start+60, f'OFFLINE_{symbol:02d}', start+60, start+119,
+                            10., 20., 3., market.FORMATTEDDATATYPE_FETCHED)
+                           for start in starts[:windows] for symbol in range(50)]
+                # Preserve an unsorted input, including each group's row order.
+                rows = ordered[::2][::-1]+ordered[1::2]
+                original = list(rows)
+                pages = worker._Worker__storageReadPages(rows)
+                self.assertEqual(Counter(row for page in pages for row in page), Counter(rows))
+                calls = []
+                cursor = SimpleNamespace(fetchone=lambda: (len(calls[-1][0]),))
+
+                def observe_values(*, cur, sql, argslist, template, page_size):
+                    self.assertIs(cur, cursor)
+                    self.assertEqual(template, expected_template)
+                    self.assertEqual(page_size, 1000)
+                    self.assertIn('FROM metrics stored JOIN (VALUES %s)', sql)
+                    bounds = re.search(r'AND stored.time BETWEEN to_timestamp\((\d+)\) '
+                                       r'AND to_timestamp\((\d+)\)$', sql)
+                    self.assertIsNotNone(bounds)
+                    first, last = map(int, bounds.groups())
+                    self.assertEqual((first, last),
+                                     (min(row[0] for row in argslist), max(row[0] for row in argslist)))
+                    calls.append((list(argslist), first, last))
+
+                expected_template = template
+                # Replace only database I/O; execute the actual diagnostic reader,
+                # production query builder and production page splitter unchanged.
+                with patch.object(market, 'execute_values', side_effect=observe_values):
+                    count = worker._Worker__storageDiagnosticCount(
+                        cursor, 'metric', diagnostic, template, rows)
+                self.assertEqual(count, len(rows), 'Every mocked per-row conflict must be accumulated')
+                self.assertEqual([page for page, _, _ in calls], list(pages))
+                self.assertEqual(Counter(row for page, _, _ in calls for row in page), Counter(rows))
+                self.assertEqual(rows, original)
+                for page, _, _ in calls:
+                    keys = {row[0] for row in page}
+                    self.assertEqual(page, [row for row in rows if row[0] in keys])
+                candidates = range(starts[0], starts[windows-1]+chunk, chunk)
+                covered = {start for start in candidates
+                           if any(first < start+chunk and last >= start for _, first, last in calls)}
+                middle = sorted(covered-set(starts[:windows]))
+                groups = [[starts.index(tick-60)+1 for tick in sorted({row[0] for row in page})]
+                          for page, _, _ in calls]
+                # Coverage is evidence of today's grouping, not a requirement to
+                # preserve over-reading if production later supports more splits.
+                print(f'OFFLINE_METRIC windows={windows} input_rows={len(rows)} '
+                      f'groups={groups} query_count={len(calls)} covered_chunks={len(covered)} '
+                      f'covered_middle_chunks={len(middle)} middle_chunk_starts={middle} '
+                      f'input_preserved={rows == original} all_rows_visited={count == len(rows)}; '
+                      'synthetic query bounds only; no DB plan, lock wait or timing claim', flush=True)
+
     @staticmethod
     def diagnostic_count(worker, cursor, target, rows):
         """Call the production reader when present; retain baseline paging."""
