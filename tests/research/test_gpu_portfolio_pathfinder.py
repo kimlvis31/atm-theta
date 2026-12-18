@@ -5,8 +5,8 @@ restart the actual FP64 evaluator at each prefix; no reference signals replace
 either strategy. The shared data helper queries the configured market-data DB
 through a read-only connection. Simulation transport stays in memory; this test
 does not place live orders, export or save market/account data.
-Set ATM_PORTFOLIO_PATH_REPEATS to time additional full three-symbol runs
-of the same single parameter set after the final parity checkpoint.
+Set ATM_PORTFOLIO_PATH_REPEATS to time paired FP32 and FP64 three-symbol
+runs of the same single parameter set after the final parity checkpoint.
 """
 from collections import deque
 from dataclasses import replace
@@ -25,6 +25,42 @@ _INITIAL = 100000.0
 @unittest.skipUnless(os.environ.get('ATM_PORTFOLIO_TEST') == 'confirm',
                      'Set ATM_PORTFOLIO_TEST=confirm for offline portfolio replay')
 class GPUPortfolioPathfinder(unittest.TestCase):
+    def _time_replays(self, engine, strategy, symbols, configs, prices, analysis,
+                      params, repeats, fp64_result):
+        import torch
+        self.assertEqual(params.shape[0], 1)
+        device = prices.device
+        inputs = {32: (prices.float(), analysis.float(), params.float()),
+                  64: (prices, analysis, params)}
+
+        def replay(precision):
+            return engine.evaluate(*inputs[precision], configs, initial_balance=_INITIAL,
+                                   strategy=strategy, precision=precision)
+
+        # Prepare both kernels before timing and alternate which precision goes first.
+        reference = {precision: replay(precision) for precision in inputs}
+        self.assertTrue(torch.equal(reference[64].stats, fp64_result.stats))
+        self.assertTrue(torch.equal(reference[64].positions, fp64_result.positions))
+        samples = {32: [], 64: []}
+        for index in range(repeats):
+            for precision in ((64, 32) if index % 2 else (32, 64)):
+                torch.cuda.synchronize(device)
+                started = time.perf_counter_ns()
+                result = replay(precision)
+                torch.cuda.synchronize(device)
+                samples[precision].append((time.perf_counter_ns()-started)/1e6)
+                self.assertTrue(torch.equal(result.stats, reference[precision].stats))
+                self.assertTrue(torch.equal(result.positions, reference[precision].positions))
+                del result
+        for precision, durations in samples.items():
+            result = reference[precision]
+            print('THETA_PORTFOLIO_PATHFINDER_TIMING', dict(
+                symbols=symbols, bars=prices.shape[1], precision=precision, candidates=1,
+                repeats=repeats, mean_ms=statistics.mean(durations),
+                median_ms=statistics.median(durations), samples_ms=durations,
+                trade_count=int(result.field('trade_count').item()),
+                wallet_balance=result.field('wallet_balance').item()), flush=True)
+
     def test_fp64_pathfinder_shared_wallet_prefixes(self):
         import numpy as np
         import torch
@@ -160,23 +196,9 @@ class GPUPortfolioPathfinder(unittest.TestCase):
                     if prefix == bars:
                         final_cpu, final_gpu = expected.tolist(), actual.tolist()
                         if count == 3 and repeats:
-                            self.assertEqual(device_params.shape[0], 1)
-                            durations = []
-                            for _ in range(repeats):
-                                torch.cuda.synchronize(device_prices.device)
-                                started = time.perf_counter_ns()
-                                replay = run_prefix(bars)
-                                torch.cuda.synchronize(device_prices.device)
-                                durations.append((time.perf_counter_ns()-started)/1e6)
-                                self.assertTrue(torch.equal(result.stats, replay.stats))
-                                self.assertTrue(torch.equal(result.positions, replay.positions))
-                                del replay
-                            print('THETA_PORTFOLIO_PATHFINDER_TIMING', dict(
-                                symbols=selected, bars=bars, precision=64, candidates=1,
-                                repeats=repeats, mean_ms=statistics.mean(durations),
-                                median_ms=statistics.median(durations), samples_ms=durations,
-                                trade_count=int(actual[0]), wallet_balance=actual[1].item()),
-                                flush=True)
+                            self._time_replays(engine, strategy, selected, selected_configs,
+                                               device_prices, device_analysis, device_params,
+                                               repeats, result)
                     if not diagnostic_done and significant(expected, actual):
                         diagnostic_done = True
                         records = {record['bar']: record for record in recent_cpu}
