@@ -180,7 +180,7 @@ class LongPortfolio(unittest.TestCase):
                     references[bits] = stats,positions
                     if os.getenv('ATM_PORTFOLIO_COMPARE')=='confirm':
                         from test_gpu_portfolio_speed import previous_engine
-                        previous = previous_engine().evaluate(*tensors,configs,initial_balance=_INITIAL,
+                        previous = previous_engine(aligned=True).evaluate(*tensors,configs,initial_balance=_INITIAL,
                                                               strategy=strategy,precision=bits)
                         for actual,old in ((stats,previous.stats),(positions,previous.positions)):
                             self.assertTrue(actual.numpy().tobytes()==old.cpu().numpy().tobytes())

@@ -296,16 +296,15 @@ class SeekerBaseline(unittest.TestCase):
                 peak = torch.cuda.max_memory_allocated()-initial
                 return (out.stats.cpu().numpy().tobytes(),out.positions.cpu().numpy().tobytes()),peak
             original,old_peak = verify_run(old)
+            aligned,_ = verify_run(previous_engine(aligned=True))
             current,new_peak = verify_run(simulator)
-            if not compare_parity:
-                self.assertTrue(original==current,'Theta candidate statistics or positions changed')
+            self.assertTrue(aligned==current,'Performance optimization changed aligned account results')
             self.assertLessEqual(new_peak,old_peak)
             import numpy
             trades = numpy.frombuffer(current[0], dtype=numpy.float64).reshape(len(params),-1)[:,2]
-            if compare_parity:
-                old_trades = numpy.frombuffer(original[0],dtype=numpy.float64).reshape(len(params),-1)[:,2]
-                _emit(stage='parity_change',before_trades=int(old_trades.sum()),
-                      changed_trade_counts=int((trades!=old_trades).sum()))
+            old_trades = numpy.frombuffer(original[0],dtype=numpy.float64).reshape(len(params),-1)[:,2]
+            _emit(stage='parity_change',before_trades=int(old_trades.sum()),
+                  changed_trade_counts=int((trades!=old_trades).sum()))
             _emit(stage='bulk_check',rows=length,candidates=len(params),before_bytes=old_peak,
                   active_candidates=int((trades>0).sum()),trade_count=int(trades.sum()),
                   after_bytes=new_peak,stats_sha256=hashlib.sha256(current[0]).hexdigest(),

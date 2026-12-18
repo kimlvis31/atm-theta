@@ -240,6 +240,35 @@ class GPUSimulator:
                             f'#define THETA_SAME_STOPS {int(config_values[0][11]==config_values[0][12])}\n')
             specialization+='\n'.join(f'#define THETA_CONFIG_{i} {literal(value)}' for i,value in enumerate(configs[0].values()))+'\n'
             specialization+='#define THETA_TIER_VALUES '+','.join(literal(value) for row in tiers[0] for value in row)+'\n'
+        elif compact:
+            def multi_literal(value):
+                value=float(value)
+                if math.isinf(value):
+                    return '((real)__int_as_float(0x7f800000))'
+                return '((real)'+repr(value)+')'
+            # Only validated symbol settings enter the source/cache key. Candidate
+            # parameters and history remain runtime inputs, as in the generic path.
+            expression='((pointer)[index])'
+            for index in reversed(range(14)):
+                values=[multi_literal(row[index]) for row in config_values]
+                if all(value==values[0] for value in values):
+                    expression=f'((index)=={index}?{values[0]}:{expression})'
+            specialization=('#define THETA_MULTI_SPECIALIZED 1\n'+
+                            '#define THETA_MULTI_CONFIG(pointer,index) '+expression+'\n')
+            # target_lot only receives quantity scales from these configurations.
+            # Preserve Python's decimal-unit literal rather than taking 1/scale.
+            quantities=sorted({c.quantity_precision for c in configs})
+            expression=f'((real)1e-{quantities[-1]})'
+            for digits in reversed(quantities[:-1]):
+                expression=(f'((scale)=={multi_literal(10.0**digits)}?'+
+                            f'((real)1e-{digits}):'+expression+')')
+            specialization+='#define THETA_MULTI_QUANTITY_UNIT(scale) '+expression+'\n'
+            # Leave room in constant memory even for double precision; oversized
+            # custom tier tables retain the original global-memory fallback.
+            if symbols*max_tiers*4<=4096:
+                specialization+='#define THETA_MULTI_TIERS 1\n'
+                specialization+='#define THETA_MULTI_TIER_VALUES '+','.join(
+                    multi_literal(value) for table in tiers for row in table for value in row)+'\n'
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +

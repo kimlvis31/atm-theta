@@ -240,7 +240,7 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
     @unittest.skipUnless(os.environ.get('ATM_VERIFY_BULK')=='confirm', 'requires the pre-optimization Git revision')
     def test_single_symbol_lot_and_liquidation_boundaries(self):
         from test_gpu_portfolio_speed import previous_engine
-        before,after=previous_engine(before_bulk=True),GPUSimulator()
+        before,after=previous_engine(aligned=True),GPUSimulator()
         # At a price of 100, an allocation of 100 and whole lots, target 0.5
         # at 2x opens one lot. Exercise both sides of the next lot boundary.
         rows=[[100,101,99,100]]*3+[[100,150,50,100],[100,150.01,49.99,100],
@@ -265,6 +265,37 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
                             if weight==1. and (direction<0 or leverage==2):
                                 self.assertGreater(actual[0][0,STAT_FIELDS.index('liquidation_count')].item(),0)
 
+    def test_stop_and_liquidation_balances_against_cpu(self):
+        from test_gpu_portfolio_parity import create_cpu,advance_cpu
+        from common.trade_core import margin
+        symbol='XRPUSDT'
+        tiers=tuple((lo,hi,r,a) for _,lo,hi,_,r,a in margin._LEVERAGEMARGINTABLE[symbol])
+        times=(1719792000,1719792060,1719792120)
+        for side,stop,final in ((1,{'fsl_close':.4},[100,101,40,49]),
+                                (1,{'fsl_immediate':.6},[100,101,40,49]),
+                                (1,{'fsl_immediate':.6},[30,101,20,30]),
+                                (-1,{},[100,250,99,100])):
+            with self.subTest(side=side,stop=stop,final=final):
+                cfg=SymbolConfig(leverage=2,maintenance_tiers=tiers,**stop)
+                sim=create_cpu([symbol],times,[cfg],initial_balance=1000.)
+                rows=[[100,101,99,100],[100,101,99,100],final]
+                expected=[]
+                for ts,row in zip(times,rows):
+                    advance_cpu(sim,[symbol],ts,[row])
+                    pos=sim._Simulation__positions[symbol]
+                    asset=sim._Simulation__assets['USDT']
+                    expected.append([len(sim._Simulation__tradeLogs),pos['quantity'],asset['walletBalance']])
+                    for action,direction in (('EXIT',-side),('ENTRY',side)):
+                        pos['_tradeHandlers'].append(dict(type=action,side='BUY' if direction>0 else 'SELL',
+                            orderType='MARKET',tefVal=.1,price=pos['currentPrice'],strategyID='tef',timestamp=ts))
+                self.assertEqual(expected[1][1],side*1.899)
+                self.assertEqual(expected[2][0],2)
+                trace=torch.empty((3,3),device='cuda',dtype=torch.float64)
+                prices=torch.tensor([rows],device='cuda',dtype=torch.float64)
+                out=GPUSimulator().evaluate(prices,[[[side,.1]]*3],[[1.]],[cfg],precision=64,trace=trace)
+                self.assertEqual(trace.tolist(),expected)
+                self.assertEqual(out.field('wallet_balance').item(),expected[-1][-1])
+
     def test_fsl_close_market_and_immediate_distances_against_liquidation(self):
         rows=[[[100,101,99,100],[100,101,99,100],[100,101,40,49]]]
         signals=[[[1,.1],[1,.1],[1,.1]]]
@@ -279,7 +310,8 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
                 result=GPUSimulator().evaluate(prices,analysis,[[1]],[config],precision=bits)
                 self.assertEqual(result.field('liquidation_count').item(),0)
                 self.assertEqual(result.field('trade_count').item(),2)
-                self.assertAlmostEqual(result.field('wallet_balance').item(),903.1,delta=.001)
+                # Original TEF truncates (95/100*2)/0.001 to 1899 lots.
+                self.assertAlmostEqual(result.field('wallet_balance').item(),1000-1.899*(100-49),delta=.001)
             with self.subTest(precision=bits,order='FSLIMMED'):
                 # CPU's sell recompare distance is max(0, stop-open), not
                 # abs(stop-open). With open=100 and stop=40 it is zero.
@@ -287,7 +319,7 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
                 result=GPUSimulator().evaluate(prices,analysis,[[1]],[config],precision=bits)
                 self.assertEqual(result.field('liquidation_count').item(),0)
                 self.assertEqual(result.field('trade_count').item(),2)
-                self.assertAlmostEqual(result.field('wallet_balance').item(),886,delta=.001)
+                self.assertAlmostEqual(result.field('wallet_balance').item(),1000-1.899*(100-40),delta=.001)
             with self.subTest(precision=bits,order='FSLIMMED_GAP'):
                 # A gap below both prices gives liquidation a negative
                 # open-liquidation distance, which wins against max(0,40-30).
@@ -359,7 +391,7 @@ extern "C" __global__ void check_round(const double* values,double* output,int c
         prices=torch.full((1,2,4),100.,dtype=torch.float64,device='cuda')
         analysis=torch.ones((1,2,2),dtype=torch.float64,device='cuda')
         advance_cpu(sim,symbols,times[0],prices[:,0].tolist())
-        _queue_target(sim,symbols,times[0],analysis[:,0].cpu().numpy(),[[1.]])
+        _queue_target(sim,symbols,times[0],analysis[:,0].cpu().numpy(),torch.ones(1,1).numpy())
         advance_cpu(sim,symbols,times[1],prices[:,1].tolist())
         # CPU divides 0.3 by the binary floating-point unit 0.1 before truncation.
         actual=GPUSimulator().evaluate(prices,analysis,[[1.]],[config],

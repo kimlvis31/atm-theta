@@ -20,7 +20,7 @@ INITIAL_BALANCE = 100000.0
 
 
 def create_cpu(symbols, times, configs, *, strategy_type = 'tef', strategy_params = None,
-               tef_function = None, tef_params = None):
+               tef_function = None, tef_params = None, initial_balance=INITIAL_BALANCE):
     """Create an unchanged CPU Simulation with one shared USDT wallet.
 
     Optional parameter lists follow symbols' order. Reusable by other offline
@@ -38,7 +38,7 @@ def create_cpu(symbols, times, configs, *, strategy_type = 'tef', strategy_param
     params.update(simulationCode='offline_gpu_portfolio',simulationRange=(first,last),
                   considerSlippage=False,analysisExport=False)
     asset=params['assets']['USDT']
-    asset.update(initialWalletBalance=INITIAL_BALANCE,allocationRatio=1,
+    asset.update(initialWalletBalance=initial_balance,allocationRatio=1,
                  assumedRatio=1,weightedAssumedRatio=len(symbols),
                  _positionSymbols=list(symbols),_positionSymbols_isolated=list(symbols),
                  _positionSymbols_crossed=[])
@@ -46,13 +46,11 @@ def create_cpu(symbols, times, configs, *, strategy_type = 'tef', strategy_param
     tc_template=copy.deepcopy(params['tradeConfigurations'][template['tradeConfigurationCode']])
     positions,trade_configs={},{}
     for index,(symbol,config) in enumerate(zip(symbols,configs)):
-        if not config.isolated or config.leverage!=1 or config.order_type!='MARKET':
-            raise ValueError('Portfolio parity requires isolated 1x MARKET settings')
-        if config.fsl_immediate is not None or config.fsl_close is not None:
-            raise ValueError('Portfolio parity input must have stop losses disabled')
+        if not config.isolated or config.order_type!='MARKET':
+            raise ValueError('Portfolio parity requires isolated MARKET settings')
         definition=copy.deepcopy(template)
         code='PORTFOLIO_'+str(index)
-        definition.update(isolated=True,leverage=1,assumedRatio=config.allocation_ratio,
+        definition.update(isolated=True,leverage=config.leverage,assumedRatio=config.allocation_ratio,
             weightedAssumedRatio=1,maxAllocatedBalance=config.max_allocation,
             tradeConfigurationCode=code,
             precisions={'price':config.price_precision,'quantity':config.quantity_precision,
@@ -63,8 +61,8 @@ def create_cpu(symbols, times, configs, *, strategy_type = 'tef', strategy_param
         if config.market_fee!=rates['MARKET']['USDT'] or config.limit_fee!=rates['LIMIT']['USDT']:
             raise ValueError('GPU configuration fees must equal unchanged CPU fees')
         tc=copy.deepcopy(tc_template)
-        tc.update(isolated=True,leverage=1,orderType='MARKET',orderOffset=None,
-                  direction='BOTH',fullStopLossImmediate=None,fullStopLossClose=None,
+        tc.update(isolated=True,leverage=config.leverage,orderType='MARKET',orderOffset=None,
+                  direction='BOTH',fullStopLossImmediate=config.fsl_immediate,fullStopLossClose=config.fsl_close,
                   postStopLossReentry=config.post_stop_loss_reentry,strategyType=strategy_type)
         if strategy_params is not None:
             tc['strategyParams']=copy.deepcopy(strategy_params[index])

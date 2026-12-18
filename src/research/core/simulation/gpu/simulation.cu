@@ -2,6 +2,8 @@
 #if THETA_SPECIALIZED
 #define THETA_CONFIG(pointer,index) THETA_CONFIG_##index
 __device__ __constant__ real theta_specialized_tiers[FIXED_TIERS*4]={THETA_TIER_VALUES};
+#elif THETA_MULTI_SPECIALIZED
+#define THETA_CONFIG(pointer,index) THETA_MULTI_CONFIG(pointer,index)
 #elif THETA_UNIT_MARKET
 #define THETA_CONFIG(pointer,index) \
     (((index)==0 || (index)==1) ? (real)1 : \
@@ -9,6 +11,9 @@ __device__ __constant__ real theta_specialized_tiers[FIXED_TIERS*4]={THETA_TIER_
      ((index)==11 || (index)==12) ? (real)-1 : ((pointer)[index]))
 #else
 #define THETA_CONFIG(pointer,index) ((pointer)[index])
+#endif
+#if THETA_MULTI_TIERS
+__device__ __constant__ real theta_multi_tiers[FIXED_SYMBOLS*FIXED_TIERS*4]={THETA_MULTI_TIER_VALUES};
 #endif
 // One candidate per thread. Market history is shared; state is O(C*S).
 // Exact-integer range is a property of real's mantissa, not a different
@@ -41,6 +46,9 @@ __device__ __forceinline__ real lot(real x, real scale) {
     return floor(scaled)/scale;
 }
 __device__ __forceinline__ real quantity_unit(real scale) {
+#if THETA_MULTI_SPECIALIZED
+    return THETA_MULTI_QUANTITY_UNIT(scale);
+#else
     // Match Python pow(10, -precision), including its binary representation.
     // Single-symbol settings fold this selection to one literal at compile time.
     if(scale==(real)1) return (real)1;
@@ -56,6 +64,7 @@ __device__ __forceinline__ real quantity_unit(real scale) {
     if(scale==(real)10000000000) return (real)0.0000000001;
     if(scale==(real)100000000000) return (real)0.00000000001;
     return (real)0.000000000001;
+#endif
 }
 __device__ __forceinline__ real target_lot(real x,real scale) {
     real unit=quantity_unit(scale),scaled=fmax((real)0,x)/unit;
@@ -82,6 +91,9 @@ struct AccountSum {
 };
 __device__ __forceinline__ real allocation_ratio(const real* cfg,int symbols) {
     AccountSum ratio;
+#if THETA_MULTI_SPECIALIZED
+#pragma unroll
+#endif
     for(int s=0;s<symbols;s++) ratio.add(THETA_CONFIG(cfg+s*14,2));
     return ratio.result();
 }
@@ -119,11 +131,14 @@ __device__ __forceinline__ real allocate(real limit,real allocated_total,real* p
     real expected=ratio>0?limit*(THETA_CONFIG(c,2)/ratio):(real)0;
     return rnd(fmax((real)0,fmin(fmin(limit-allocated_total,expected),THETA_CONFIG(c,3))),THETA_CONFIG(c,6));
 }
-__device__ __forceinline__ real liquidation(real cross,const real* p,const real* c,const real* tiers,
-                            int nt,real cp,real low,real high,real* mm) {
-    if(p[0]==0) { *mm=0; return -1; }
-    real q=fabs(p[0]),n=q*cp;
 #if FIXED_SYMBOLS == 1
+__device__ __forceinline__ bool bounded_position(real q,real entry,real cp) {
+    return q>=(real)0.0000152587890625 && q<=(real)65536 &&
+           entry>=(real)0.0000152587890625 && entry<=(real)65536 &&
+           cp>=(real)0.0000152587890625 && cp<=(real)65536;
+}
+__device__ __forceinline__ bool liquidation_impossible(const real* p,const real* c,const real* tiers,
+                            real q,real n,real cp,real low,real high,bool bounded) {
     real entry=p[1],isolated_wb=p[2],first_rate=tiers[2];
     // Conservative IEEE bounds shared by float/double. These power-of-two
     // limits keep intermediates normal/finite; the minimum decimal sizes
@@ -134,18 +149,26 @@ __device__ __forceinline__ real liquidation(real cross,const real* p,const real*
     // rounding, a positive long LP is <0.28*entry and short LP>1.64*entry.
     // Neither can touch the guarded bar. mm is unused unless liquidation
     // fires, so the sentinel represents the same false liquidation result.
-    if(THETA_CONFIG(c,1)!=0 && tiers[0]<=n && n<tiers[1] && tiers[3]==0 &&
+    if(bounded && THETA_CONFIG(c,1)!=0 && tiers[0]<=n && n<tiers[1] && tiers[3]==0 &&
        (first_rate==0 || first_rate>=(real)0.0000152587890625) && first_rate<=(real)0.05 &&
-       q>=(real)0.0000152587890625 && q<=(real)65536 &&
-       entry>=(real)0.0000152587890625 && entry<=(real)65536 &&
-       cp>=(real)0.0000152587890625 && cp<=(real)65536 &&
        isolated_wb>=(real)0.0000152587890625 && isolated_wb<=(real)65536) {
         real notional=q*entry;
         if(isolated_wb>=(real)0.90*notional && cp<=(real)2*entry &&
            notional>=(real)100/THETA_CONFIG(c,6) && entry>=(real)100/THETA_CONFIG(c,4) &&
            (p[0]>0 ? low>=(real)0.5*entry : high<=(real)1.5*entry)) {
-            *mm=0;return -1;
+            return true;
         }
+    }
+    return false;
+}
+#endif
+__device__ __forceinline__ real liquidation(real cross,const real* p,const real* c,const real* tiers,
+                            int nt,real cp,real low,real high,real* mm) {
+    if(p[0]==0) { *mm=0; return -1; }
+    real q=fabs(p[0]),n=q*cp;
+#if FIXED_SYMBOLS == 1
+    if(liquidation_impossible(p,c,tiers,q,n,cp,low,high,bounded_position(q,p[1],cp))) {
+        *mm=0;return -1;
     }
 #endif
     real rate=tiers[(nt-1)*4+2],amount=tiers[(nt-1)*4+3];
@@ -209,6 +232,8 @@ void simulate_candidates(
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
     const real* tiers=theta_specialized_tiers;
+#elif THETA_MULTI_TIERS
+    const real* tiers=theta_multi_tiers;
 #else
     const real* tiers=tiers_input;
 #endif
@@ -375,26 +400,37 @@ void simulate_candidates(
 #endif
                 real worst=oldside>0?bar[2]:bar[1];
                 bool immed=has && THETA_CONFIG(c,11)>=0 && oldside*worst<=oldside*stop_im;
+#if FIXED_SYMBOLS == 1 && THETA_SAME_STOPS
+                // Valid OHLC encloses the close. With identical stop prices,
+                // every close-triggered stop is already immediate-triggered.
+                bool fsl=immed;
+#else
                 bool close=has && THETA_CONFIG(c,12)>=0 && oldside*bar[3]<=oldside*stop_cl;
-                bool fsl=immed||close; real fslprice=immed?stop_im:bar[3];
+                bool fsl=immed||close;
+#endif
+                real fslprice=immed?stop_im:bar[3];
 #if FIXED_SYMBOLS == 1 && !STRATEGY_INTENT
                 bool skip_order_phases=false;
+                real absolute_quantity=fabs(p[0]);
                 // With an existing allocation and unchanged side, both order
                 // numerators are bounded by |committed-desired|. Restrict all
                 // operands so the divide/multiplies stay normal and finite.
                 // The 0.001 gap is much larger than the FP32 rounding errors,
                 // so either original lot calculation must remain below one.
                 if(!fsl && has && oldside==p[6] && p[3]>0 && p[7]!=0 &&
-                   fabs(p[0])>=(real)0.0000152587890625 && fabs(p[0])<=(real)65536 &&
-                   p[1]>=(real)0.0000152587890625 && p[1]<=(real)65536 &&
-                   current>=(real)0.0000152587890625 && current<=(real)65536 &&
+                   bounded_position(absolute_quantity,p[1],current) &&
                    p[3]>=(real)0.0000152587890625 && p[3]<=(real)65536 &&
                    THETA_CONFIG(c,0)<=(real)65536) {
-                    real committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
+                    real committed=absolute_quantity*p[1]/THETA_CONFIG(c,0);
                     real desired=p[3]*fabs(p[7]);
                     skip_order_phases=fabs(committed-desired)*THETA_CONFIG(c,0)*THETA_CONFIG(c,5)<
                                       (real)0.999*fmin(p[1],current);
                 }
+                // skip_order_phases implies bounded_position already passed.
+                // No order can fill and liquidation cannot touch this bar;
+                // retain the common idle account/statistics updates below.
+                if(skip_order_phases && liquidation_impossible(p,c,tiers+s*nt*4,
+                    absolute_quantity,absolute_quantity*current,current,bar[2],bar[1],true)) continue;
 #endif
 #if FIXED_SYMBOLS != 1 && !THETA_COMPACT
                 if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
