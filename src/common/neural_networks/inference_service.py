@@ -12,6 +12,7 @@ from multiprocessing import AuthenticationError
 from multiprocessing.connection import Client, Listener
 import os
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -671,6 +672,8 @@ class InferenceClient:
 
 
 class _ModelProxy:
+    usesNumpyInput = True
+
     def __init__(self, client, owner, code, metadata, generation):
         self._client = client
         self._owner = owner
@@ -700,8 +703,12 @@ class _ModelProxy:
         return self._metadata.get('minInterval', 0 if self.getAnalysisScope() == 'combined' else None)
 
     def forward(self, inputData):
-        import torch
-        if isinstance(inputData, torch.Tensor):
+        # Keep tensor compatibility for callers that already use PyTorch without
+        # importing it in the NumPy-only Analyzer process.
+        torch = sys.modules.get('torch')
+        tensorInput = isinstance(inputData, getattr(torch, 'Tensor', ()))
+        tensorOutput = tensorInput or (torch is not None and isinstance(inputData, (list, tuple)))
+        if tensorInput:
             current = inputData.detach().to(device = 'cpu', dtype = torch.float32).contiguous().numpy()
         else:
             current = numpy.asarray(inputData, dtype = numpy.float32, order = 'C')
@@ -747,7 +754,9 @@ class _ModelProxy:
                         self._baseline.reshape(-1)[indices] = current.reshape(-1)[indices]
                     else:
                         numpy.copyto(self._baseline, current)
-                    output = torch.from_numpy(numpy.frombuffer(result['values'], dtype = '<f4').copy().reshape(result['shape']))
+                    output = numpy.frombuffer(result['values'], dtype = '<f4').copy().reshape(result['shape'])
+                    if tensorOutput:
+                        output = torch.from_numpy(output)
                     return output[0] if single else output
                 except _ServiceRestart:
                     self._baseline = None

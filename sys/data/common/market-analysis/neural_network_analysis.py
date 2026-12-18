@@ -3,7 +3,7 @@ import constants
 import auxiliaries
 import random
 import math
-import torch
+import numpy as np
 from collections import defaultdict, deque
 
 
@@ -173,7 +173,7 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
             if inputCaches is not None and analysisCode is not None:
                 inputCache = inputCaches.get(analysisCode)
                 if inputCache is None:
-                    inputCache = InputTensorCache(nn.getInputs(), nn.getNKlines())
+                    inputCache = InputTensorCache(nn.getInputs(), nn.getNKlines(), usesNumpyInput = getattr(nn, 'usesNumpyInput', False))
                     inputCaches[analysisCode] = inputCache
             nna = evaluateNNA(nn, rawTimestamp, _.get('dataRaw', {}), _.get('dataAggregated', {}), {}, alpha, beta, inputCache = inputCache)
         nnas[timestamp] = {'NNA': nna, 'analysisCount': analysisCount}
@@ -233,12 +233,21 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
                     if volTB_max is None or volTB_max < vbtb:  volTB_max = vbtb
                     values_raw.append((op, hp, lp, cp, vb, vbtb))
                 p_range = p_max-p_min
-                iTensor_2d = torch.tensor(data = values_raw, dtype = torch.float32, device = 'cpu', requires_grad = False)
-                if p_range != 0.0:   iTensor_2d[:, 0:4] = (iTensor_2d[:, 0:4] - p_min) / p_range
+                p_min_input, p_range_input = p_min, p_range
+                vol_max_input, volTB_max_input = vol_max, volTB_max
+                if getattr(nn, 'usesNumpyInput', False):
+                    iTensor_2d = np.asarray(values_raw, dtype = np.float32)
+                    # Torch converts Python normalization scalars to the input dtype.
+                    p_min_input, p_range_input = np.float32(p_min), np.float32(p_range)
+                    vol_max_input, volTB_max_input = np.float32(vol_max), np.float32(volTB_max)
+                else:
+                    import torch
+                    iTensor_2d = torch.tensor(data = values_raw, dtype = torch.float32, device = 'cpu', requires_grad = False)
+                if p_range != 0.0:   iTensor_2d[:, 0:4] = (iTensor_2d[:, 0:4] - p_min_input) / p_range_input
                 else:                iTensor_2d[:, 0:4] = 0.5
-                if vol_max != 0.0:   iTensor_2d[:, 4]   /= vol_max
+                if vol_max != 0.0:   iTensor_2d[:, 4]   /= vol_max_input
                 else:                iTensor_2d[:, 4]   = 0.0
-                if volTB_max != 0.0: iTensor_2d[:, 5]   /= volTB_max
+                if volTB_max != 0.0: iTensor_2d[:, 5]   /= volTB_max_input
                 else:                iTensor_2d[:, 5]   = 0.0
                 iTensor_flat = iTensor_2d.flatten()
 

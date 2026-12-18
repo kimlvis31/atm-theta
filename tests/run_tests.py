@@ -72,6 +72,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_inference_service': Path('common/test_inference_service.py'),
                          'test_inference_live_load': Path('common/test_inference_live_load.py'),
                          'test_analyzer_memory': Path('live/test_analyzer_memory.py'),
+                         'test_dedicated_memory': Path('live/test_dedicated_memory.py'),
                          'test_live_multisymbol_http': Path('live/test_live_multisymbol_http.py'),
                          'test_live_multisymbol_recheck': Path('live/test_live_multisymbol_recheck.py'),
                          'test_live_multisymbol_load': Path('live/test_live_multisymbol_load.py'),

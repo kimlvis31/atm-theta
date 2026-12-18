@@ -50,6 +50,7 @@ class CombinedAnalysisTests(unittest.TestCase):
         torch.testing.assert_close(caches['NNA_0'].build(120, raw, {}, {}), torch.tensor([[0.], [.15], [.3]]))
 
     def testIncrementalTensorMatchesMixedWindowRebuild(self):
+        import numpy as np
         import torch
         from common.neural_networks.features import InputTensorCache, buildInputTensor
         specs = [{'source': 'analysis', 'target': 'SMA_0', 'field': 'x', 'intervalID': 1, 'normalization': mode}
@@ -64,14 +65,19 @@ class CombinedAnalysisTests(unittest.TestCase):
         agg = {1: {'SMA_0': slow, 'kline': {ts: row(ts) for ts in slow}}}
         combined = {'TREND_0': {0.1: {'value': 1}, 0.2: {'value': -2}, 0.3: {'value': 6}}}
         cache = InputTensorCache(specs, 3)
+        numpyCache = InputTensorCache(specs, 3, usesNumpyInput = True)
 
         def check(timestamp):
             expected = buildInputTensor(specs, 3, timestamp, raw, agg, combined)
             actual = cache.build(timestamp, raw, agg, combined)
+            numpyActual = numpyCache.build(timestamp, raw, agg, combined)
             if expected is None:
                 self.assertIsNone(actual)
+                self.assertIsNone(numpyActual)
             else:
                 torch.testing.assert_close(actual, expected, rtol = 0, atol = 0)
+                self.assertIsInstance(numpyActual, np.ndarray)
+                torch.testing.assert_close(torch.from_numpy(numpyActual), expected, rtol = 0, atol = 0)
         check(360)
         slow[360]['x'] = -5.0
         raw['kline'][360][5] = 0.0
@@ -300,6 +306,7 @@ class CombinedAnalysisTests(unittest.TestCase):
         self.assertEqual(calls, [[december, january]])
 
     def testRealCombinedNeuralModelWaitsForGeneralHistoryAndRecovers(self):
+        import numpy as np
         import torch
         from common.neural_networks.inference import createModel, createInferenceModel
         metadata = {'formatVersion': 2, 'neuralNetworkType': 'MLP', 'nKlines': 2, 'hiddenSize': 2,
@@ -310,6 +317,12 @@ class CombinedAnalysisTests(unittest.TestCase):
             for parameter in trained.parameters():
                 parameter.zero_()
         model = createInferenceModel({**metadata, 'stateDict': trained.state_dict()})
+        def forward(inputData):
+            self.assertIsInstance(inputData, np.ndarray)
+            return model.forward(inputData).detach().cpu().numpy()
+        numpyModel = SimpleNamespace(usesNumpyInput = True, getInputs = model.getInputs,
+                                     getNKlines = model.getNKlines, getAnalysisScope = model.getAnalysisScope,
+                                     getMinInterval = model.getMinInterval, forward = mock.Mock(side_effect = forward))
         def generate(timestamp, dataRaw, **kwargs):
             value = dataRaw['kline'][timestamp][0]
             if value == -1:
@@ -317,11 +330,56 @@ class CombinedAnalysisTests(unittest.TestCase):
             return {'value': value}
         settings = configuration(minimum = 0)
         settings['ALIAS_0'] = {'analysisType': 'NNA', 'nnCode': 'MODEL', 'alpha': 0.5, 'beta': 2}
-        engine = CombinedAnalysis(settings, {}, {'MODEL': model}, {'TREND': {'FN_GENERATE': generate}})
-        self.assertIsNone(engine.update(0, 0, {'kline': {0: [1]}}, {})['combined_ALIAS_0_NNA'])
-        self.assertEqual(engine.update(60, 60, {'kline': {60: [2]}}, {})['combined_ALIAS_0_NNA'], 0)
-        with mock.patch('common.market_analysis.combined_analysis.getLogger'):
-            result = engine.update(120, 120, {'kline': {120: [-1]}}, {})
-        self.assertIsNone(result['combined_ALIAS_0_NNA'])
-        self.assertIsNone(engine.update(180, 180, {'kline': {180: [3]}}, {})['combined_ALIAS_0_NNA'])
-        self.assertEqual(engine.update(240, 240, {'kline': {240: [4]}}, {})['combined_ALIAS_0_NNA'], 0)
+        for candidate in (model, numpyModel):
+            with self.subTest(usesNumpyInput = getattr(candidate, 'usesNumpyInput', False)):
+                engine = CombinedAnalysis(settings, {}, {'MODEL': candidate}, {'TREND': {'FN_GENERATE': generate}})
+                self.assertIsNone(engine.update(0, 0, {'kline': {0: [1]}}, {})['combined_ALIAS_0_NNA'])
+                self.assertEqual(engine.update(60, 60, {'kline': {60: [2]}}, {})['combined_ALIAS_0_NNA'], 0)
+                with mock.patch('common.market_analysis.combined_analysis.getLogger'):
+                    result = engine.update(120, 120, {'kline': {120: [-1]}}, {})
+                self.assertIsNone(result['combined_ALIAS_0_NNA'])
+                self.assertIsNone(engine.update(180, 180, {'kline': {180: [3]}}, {})['combined_ALIAS_0_NNA'])
+                self.assertEqual(engine.update(240, 240, {'kline': {240: [4]}}, {})['combined_ALIAS_0_NNA'], 0)
+        self.assertGreaterEqual(numpyModel.forward.call_count, 2)
+
+    def testLegacyIntervalNnaNumpyInputMatchesTorch(self):
+        import importlib
+        import numpy as np
+        import torch
+        from common.neural_networks.inference import createModel, createInferenceModel
+        module = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        metadata = {'formatVersion': 1, 'neuralNetworkType': 'MLP', 'nKlines': 2,
+                    'hiddenSize': 3, 'device': 'cpu'}
+        trained = createModel(metadata)
+        with torch.no_grad():
+            for parameter in trained.parameters():
+                parameter.zero_()
+            trained.output.bias.fill_(0.7)
+        model = createInferenceModel({**metadata, 'stateDict': trained.state_dict()})
+        fields = (module.KLINDEX_OPENPRICE, module.KLINDEX_HIGHPRICE, module.KLINDEX_LOWPRICE,
+                  module.KLINDEX_CLOSEPRICE, module.KLINDEX_VOLBASE, module.KLINDEX_VOLBASETAKERBUY)
+        def row(values):
+            result = [0] * (max(fields) + 1)
+            for index, value in zip(fields, values):
+                result[index] = value
+            return result
+        klines = {0: row((10, 13, 9, 12, 4, 2)), 60: row((12, 15, 11, 14, 8, 3))}
+        torchForward = mock.Mock(wraps = model.forward)
+        numpyForward = mock.Mock(wraps = model.forward)
+        torchModel = SimpleNamespace(getInputs = model.getInputs, getNKlines = model.getNKlines,
+                                     forward = torchForward, usesNumpyInput = False)
+        numpyModel = SimpleNamespace(getInputs = model.getInputs, getNKlines = model.getNKlines,
+                                     forward = numpyForward, usesNumpyInput = True)
+        torchResults = {0: {'analysisCount': 0}}
+        numpyResults = {0: {'analysisCount': 0}}
+        for candidate, results in ((torchModel, torchResults), (numpyModel, numpyResults)):
+            module.generate(0, 60, klines, {'M': candidate}, 'M', .5, 2, results)
+        torchInput = torchForward.call_args.kwargs['inputData']
+        numpyInput = numpyForward.call_args.kwargs['inputData']
+        self.assertIsInstance(torchInput, torch.Tensor)
+        self.assertIsInstance(numpyInput, np.ndarray)
+        self.assertEqual(numpyInput.shape, (12,))
+        torch.testing.assert_close(torch.from_numpy(numpyInput), torchInput, rtol = 0, atol = 0)
+        torch.testing.assert_close(model.forward(torchInput), model.forward(numpyInput), rtol = 0, atol = 0)
+        self.assertEqual(numpyResults[60]['NNA'], torchResults[60]['NNA'])
+        self.assertGreater(numpyResults[60]['NNA'], 0)

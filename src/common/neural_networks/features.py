@@ -4,7 +4,7 @@ import math
 import weakref
 from functools import lru_cache
 
-import torch
+import numpy as np
 
 @lru_cache(maxsize = 4)
 def _fieldIndexes(target):
@@ -59,7 +59,19 @@ def _inputNumber(row, field):
     return _number if math.isfinite(_number) else None
 
 
-def _normalizeColumn(values, normalization):
+def _normalizeColumn(values, normalization, usesNumpyInput = False):
+    if usesNumpyInput:
+        _column = np.asarray(values, dtype = np.float64)
+        if normalization == 'minmax':
+            _offset, _scale = _column.min(), _column.max() - _column.min()
+        elif normalization == 'zscore':
+            _offset, _scale = _column.mean(), _column.std(ddof = 0)
+        elif normalization == 'maxabs':
+            _offset, _scale = 0, np.abs(_column).max()
+        else:
+            _offset, _scale = 0, 1
+        return np.zeros_like(_column) if _scale == 0 else (_column - _offset) / _scale
+    import torch
     _column = torch.tensor(values, dtype = torch.float64, device = 'cpu')
     if normalization == 'minmax':
         _offset, _scale = _column.min(), _column.max() - _column.min()
@@ -72,7 +84,7 @@ def _normalizeColumn(values, normalization):
     return torch.zeros_like(_column) if _scale == 0 else (_column - _offset) / _scale
 
 
-def buildInputTensor(inputs, nKlines, timestamp, dataRaw, dataAggregated, dataCombined = None):
+def buildInputTensor(inputs, nKlines, timestamp, dataRaw, dataAggregated, dataCombined = None, usesNumpyInput = False):
     """Take each feature's latest N observations through the current minute."""
     if type(nKlines) is not int or nKlines < 1 or type(timestamp) is not int:
         raise ValueError('nKlines and timestamp must be valid integers')
@@ -109,7 +121,11 @@ def buildInputTensor(inputs, nKlines, timestamp, dataRaw, dataAggregated, dataCo
             if _number is None:
                 return None
             _values.append(_number)
-        _columns.append(_normalizeColumn(_values, _spec['normalization']))
+        _columns.append(_normalizeColumn(_values, _spec['normalization'], usesNumpyInput = usesNumpyInput))
+    if usesNumpyInput:
+        _tensor = np.stack(_columns, axis = 1).astype(np.float32)
+        return _tensor if np.isfinite(_tensor).all() else None
+    import torch
     _tensor = torch.stack(_columns, dim = 1).to(dtype = torch.float32)
     return _tensor if torch.isfinite(_tensor).all().item() else None
 
@@ -121,15 +137,20 @@ class InputTensorCache:
     a new object. The default also checks rows that callers mutate in place.
     The returned tensor belongs to this cache and is updated by later builds.
     """
-    def __init__(self, inputs, nKlines, stableRows = False):
+    def __init__(self, inputs, nKlines, stableRows = False, usesNumpyInput = False):
         if type(nKlines) is not int or nKlines < 1:
             raise ValueError('nKlines and timestamp must be valid integers')
         validateInputs(inputs, 'combined')
         self.inputs = [dict(_spec) for _spec in inputs]
         self.nKlines = nKlines
         self.stableRows = stableRows
+        self.usesNumpyInput = usesNumpyInput
         self._values = [[None] * nKlines for _spec in inputs]
-        self._tensor = torch.empty((nKlines, len(inputs)), dtype = torch.float32, device = 'cpu')
+        if usesNumpyInput:
+            self._tensor = np.empty((nKlines, len(inputs)), dtype = np.float32)
+        else:
+            import torch
+            self._tensor = torch.empty((nKlines, len(inputs)), dtype = torch.float32, device = 'cpu')
         self._invalid = set(range(len(inputs)))
         self._invalidCells = {_index: set(range(nKlines)) for _index, _spec in enumerate(inputs) if _spec['normalization'] == 'none'}
         self._revision = 0
@@ -164,6 +185,8 @@ class InputTensorCache:
         if type(timestamp) is not int:
             raise ValueError('nKlines and timestamp must be valid integers')
         from common import auxiliaries
+        if not self.usesNumpyInput:
+            import torch
         _dirty = {}
         for (_source, _interval, _target), _group in self._groups.items():
             if _source == 'raw':
@@ -196,8 +219,12 @@ class InputTensorCache:
                 _noneColumns = _group['noneColumns']
                 if _reusedRows and _noneColumns:
                     # Advanced indexing copies the source before overlapping shifts.
-                    _newIndexes = torch.tensor(_reusedRows, dtype = torch.long, device = 'cpu').unsqueeze(1)
-                    _oldIndexes = torch.tensor([_oldPositions[_position] for _position in _reusedRows], dtype = torch.long, device = 'cpu').unsqueeze(1)
+                    if self.usesNumpyInput:
+                        _newIndexes = np.asarray(_reusedRows, dtype = np.intp)[:, None]
+                        _oldIndexes = np.asarray([_oldPositions[_position] for _position in _reusedRows], dtype = np.intp)[:, None]
+                    else:
+                        _newIndexes = torch.tensor(_reusedRows, dtype = torch.long, device = 'cpu').unsqueeze(1)
+                        _oldIndexes = torch.tensor([_oldPositions[_position] for _position in _reusedRows], dtype = torch.long, device = 'cpu').unsqueeze(1)
                     self._tensor[_newIndexes, _noneColumns] = self._tensor[_oldIndexes, _noneColumns]
                 _group['rows'] = [self._missing if _position is None else _group['rows'][_position] for _position in _oldPositions]
                 for _index in _group['columns']:
@@ -239,9 +266,11 @@ class InputTensorCache:
                     else:
                         _validPositions.append(_position)
                 if _validPositions:
-                    _column = _normalizeColumn([_values[_position] for _position in _validPositions], 'none').to(dtype = torch.float32)
+                    _column = _normalizeColumn([_values[_position] for _position in _validPositions], 'none', usesNumpyInput = self.usesNumpyInput)
+                    _column = _column.astype(np.float32) if self.usesNumpyInput else _column.to(dtype = torch.float32)
                     self._tensor[_validPositions, _index] = _column
-                    for _position, _finite in zip(_validPositions, torch.isfinite(_column).tolist()):
+                    _finiteValues = np.isfinite(_column).tolist() if self.usesNumpyInput else torch.isfinite(_column).tolist()
+                    for _position, _finite in zip(_validPositions, _finiteValues):
                         if _finite:
                             _invalidCells.discard(_position)
                         else:
@@ -254,8 +283,10 @@ class InputTensorCache:
             if any(_value is None for _value in _values):
                 self._invalid.add(_index)
                 continue
-            _column = _normalizeColumn(_values, self.inputs[_index]['normalization']).to(dtype = torch.float32)
-            if not torch.isfinite(_column).all().item():
+            _column = _normalizeColumn(_values, self.inputs[_index]['normalization'], usesNumpyInput = self.usesNumpyInput)
+            _column = _column.astype(np.float32) if self.usesNumpyInput else _column.to(dtype = torch.float32)
+            _finite = bool(np.isfinite(_column).all()) if self.usesNumpyInput else torch.isfinite(_column).all().item()
+            if not _finite:
                 self._invalid.add(_index)
                 continue
             self._tensor[:, _index] = _column
@@ -285,9 +316,9 @@ def evaluateNNA(model, timestamp, dataRaw, dataAggregated, dataCombined, alpha, 
     if type(beta) is not int or not 2 <= beta <= 20:
         raise ValueError('Invalid NNA beta')
     if inputCache is None:
-        _tensor = buildInputTensor(_inputs, model.getNKlines(), timestamp, dataRaw, dataAggregated, dataCombined)
+        _tensor = buildInputTensor(_inputs, model.getNKlines(), timestamp, dataRaw, dataAggregated, dataCombined, usesNumpyInput = getattr(model, 'usesNumpyInput', False))
     else:
-        if inputCache.inputs != _inputs or inputCache.nKlines != model.getNKlines():
+        if inputCache.inputs != _inputs or inputCache.nKlines != model.getNKlines() or inputCache.usesNumpyInput != getattr(model, 'usesNumpyInput', False):
             raise ValueError('Input cache does not match the configured model features')
         _tensor = inputCache.build(timestamp, dataRaw, dataAggregated, dataCombined)
     if _tensor is None:

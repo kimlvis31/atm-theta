@@ -11,6 +11,17 @@ from common.logs.logger import configureProducer, closeProducer, getLogger
 MAX_ANALYZERS = 20
 _REQUEST_STRIDE = 1 << 96
 _MAILBOX_LOCK_TIMEOUT_S = 0.1
+_cpuInferencePending = False
+_cpuInferenceLock = threading.Lock()
+
+
+def prepareCPUInference():
+    # Set the policy before any model import without loading Torch in a
+    # dedicated-only Analyzer. Local model loading applies the deferred limit.
+    global _cpuInferencePending
+    os.environ['KMP_BLOCKTIME'] = '0'
+    os.environ['OMP_WAIT_POLICY'] = 'PASSIVE'
+    _cpuInferencePending = True
 
 
 def configureCPUInference():
@@ -21,6 +32,14 @@ def configureCPUInference():
     import torch
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
+
+
+def configurePendingCPUInference():
+    global _cpuInferencePending
+    with _cpuInferenceLock:
+        if _cpuInferencePending:
+            configureCPUInference()
+            _cpuInferencePending = False
 
 
 class AnalyzerMailbox:
@@ -132,7 +151,7 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
         mailbox.cancel_join_thread()
     ipcA = None
     try:
-        configureCPUInference()
+        prepareCPUInference()
         from common.comm import ipc
         from common.comm.core_messaging import CoreIPC
         from live.core.market_analysis.analyzer import Analyzer

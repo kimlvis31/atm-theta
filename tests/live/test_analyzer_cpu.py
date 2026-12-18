@@ -44,6 +44,29 @@ class AnalyzerCPUTests(unittest.TestCase):
             fake.set_num_interop_threads.assert_called_once_with(1)
         self.assertEqual(dict(os.environ), environment)
 
+    def test_cpu_policy_is_deferred_until_first_local_load(self):
+        from live.core.market_analysis import analyzer_pool
+        fake = Mock()
+        with patch.dict(os.environ), patch.dict(sys.modules, {'torch': fake}), \
+             patch.object(analyzer_pool, '_cpuInferencePending', False), \
+             patch('builtins.__import__', wraps = __import__) as importModule:
+            analyzer_pool.prepareCPUInference()
+            self.assertFalse(any(call.args[0] == 'torch' for call in importModule.call_args_list))
+            self.assertTrue(analyzer_pool._cpuInferencePending)
+            self.assertEqual(os.environ['KMP_BLOCKTIME'], '0')
+            self.assertEqual(os.environ['OMP_WAIT_POLICY'], 'PASSIVE')
+            fake.set_num_threads.assert_not_called()
+            fake.set_num_interop_threads.assert_not_called()
+
+            analyzer_pool.configurePendingCPUInference()
+            self.assertFalse(analyzer_pool._cpuInferencePending)
+            fake.set_num_threads.assert_called_once_with(1)
+            fake.set_num_interop_threads.assert_called_once_with(1)
+
+            analyzer_pool.configurePendingCPUInference()
+            fake.set_num_threads.assert_called_once_with(1)
+            fake.set_num_interop_threads.assert_called_once_with(1)
+
     def test_cpu_inference_comparison(self):
         policy = os.environ.get('ATM_ANALYZER_CPU_POLICY')
         if policy is None:

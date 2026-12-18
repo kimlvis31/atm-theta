@@ -1,6 +1,3 @@
-#ATM Modules
-from common.neural_networks.inference import createInferenceModel
-
 #Python Modules
 import os
 import json
@@ -10,6 +7,12 @@ import weakref
 
 _models = weakref.WeakValueDictionary()
 _lock = threading.Lock()
+
+
+def createInferenceModel(modelData, device = None):
+    # Keep imports used by dedicated clients free of the Torch runtime.
+    from common.neural_networks.inference import createInferenceModel as createModel
+    return createModel(modelData, device = device)
 
 
 def getInferenceModel(path_project, neuralNetworkCode, modelData):

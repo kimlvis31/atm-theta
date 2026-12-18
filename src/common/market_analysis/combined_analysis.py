@@ -295,7 +295,7 @@ class CombinedAnalysis:
                 if node['nna']:
                     from common.neural_networks.features import InputTensorCache, evaluateNNA
                     if 'inputCache' not in node:
-                        node['inputCache'] = InputTensorCache(node['model'].getInputs(), node['model'].getNKlines(), stableRows = True)
+                        node['inputCache'] = InputTensorCache(node['model'].getInputs(), node['model'].getNKlines(), stableRows = True, usesNumpyInput = getattr(node['model'], 'usesNumpyInput', False))
                     # NNA treats these independently owned histories as immutable.
                     value = evaluateNNA(node['model'], self._timestamp, safeRaw, safeAggregated, safeCombined, settings.get('alpha', 0.5), settings.get('beta', 2), inputCache = node['inputCache'])
                     result = {'NNA': value}

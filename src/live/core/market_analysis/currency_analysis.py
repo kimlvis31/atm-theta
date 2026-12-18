@@ -6,6 +6,7 @@ from common.market_data import aggregators
 import auxiliaries
 from common.neural_networks.model_registry import getInferenceModel
 from common.neural_networks.model_store import loadInferenceData
+from live.core.market_analysis.analyzer_pool import configurePendingCPUInference
 import constants
 
 #Python Modules
@@ -414,6 +415,7 @@ class CurrencyAnalysis:
                     self.__inferenceOwners.add(owner)
                     nn, formatVersion = self.__inferenceClient.load(neuralNetworkCode, owner)
                 else:
+                    configurePendingCPUInference()
                     modelData = loadInferenceData(self.path_project, neuralNetworkCode)
                     if modelData is None:
                         raise ValueError(f"Saved neural network '{neuralNetworkCode}' was not found")
