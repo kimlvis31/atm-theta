@@ -216,6 +216,36 @@ class AccountShadowTests(unittest.TestCase):
         self.assertEqual(shadow.compare(assets, positions)['mismatches'], 0)
         self.assertEqual(shadow.compare(assets, positions)['mismatches'], 1)
 
+    def test_rest_only_new_position_missing_state_follows_default_audit(self):
+        fields = ('quantity', 'entryPrice', 'isolatedWalletBalance', 'isolated', 'leverage')
+        for quantity in (0, 2):
+            with self.subTest(quantity=quantity):
+                shadow = AccountShadow()
+                assets, positions = snapshot()
+                seeded = shadow.compare(assets, positions)
+                self.assertTrue(seeded['seeded'])
+                self.assertEqual(seeded['status'], 'seeded')
+                self.assertEqual(seeded['events'], 0)
+                self.assertEqual(seeded['compared'], 0)
+                self.assertEqual(seeded['coverage'], {})
+                self.assertFalse(seeded['orderInventoryVerified'])
+                positions.append(dict(positions[0], symbol='RESTONLYUSDT',
+                                      positionAmt=quantity, entryPrice=100 if quantity else 0))
+                for cycle in range(1, 25):
+                    with self.subTest(cycle=cycle):
+                        result = shadow.compare(assets, positions)
+                        expected = 5 if quantity or cycle % 12 == 0 else 0
+                        missing = {key: value for key, value in result['reasonCounts'].items()
+                                   if key.endswith(':missing-stream-state')}
+                        self.assertEqual(missing, {field+':missing-stream-state': 1
+                                                   for field in fields} if expected else {})
+                        self.assertEqual(result['missing'], expected)
+                        self.assertEqual(result['mismatches'], 0)
+                        self.assertEqual(result['status'], 'mismatch' if expected else 'partial')
+                        self.assertFalse(result['seeded'])
+                        self.assertEqual(result['events'], 0)
+                        self.assertFalse(result['orderInventoryVerified'])
+
     def test_malformed_stream_event_invalidates_instead_of_partial_state(self):
         shadow = self.seeded()
         shadow.onEvent(update(wallet='nan'))
