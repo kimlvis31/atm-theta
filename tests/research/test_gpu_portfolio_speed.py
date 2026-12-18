@@ -7,6 +7,7 @@ timed; no strategy, account function or kernel is wrapped or replaced.
 """
 from dataclasses import replace
 import ctypes
+import hashlib
 import importlib
 import json
 import math
@@ -91,6 +92,13 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
         cls.bars = _positive_setting('ATM_PORTFOLIO_BARS', 10080, 2)
         cls.candidate_count = _positive_setting('ATM_PORTFOLIO_CANDIDATES', 52000)
         cls.repeats = _positive_setting('ATM_PORTFOLIO_REPEATS', 5)
+        cls.multi_block = _positive_setting('ATM_PORTFOLIO_BLOCK', 128, 32)
+        if cls.multi_block % 32:
+            raise ValueError('ATM_PORTFOLIO_BLOCK must be a multiple of 32')
+        cls.counts = tuple(int(value.strip()) for value in
+                           os.environ.get('ATM_PORTFOLIO_COUNTS', '1,2,3').split(',') if value.strip())
+        if not cls.counts or len(set(cls.counts)) != len(cls.counts) or set(cls.counts) - {1, 2, 3}:
+            raise ValueError('ATM_PORTFOLIO_COUNTS must select 1,2,3 without duplicates')
         cls.selected = tuple(value.strip().lower() for value in
                              os.environ.get('ATM_PORTFOLIO_STRATEGIES', 'target,momentum,pathfinder').split(',')
                              if value.strip())
@@ -160,7 +168,7 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
         else:
             strategy = target_strategy() if name == 'target' else momentum_strategy()
         simulator = GPUSimulator()
-        for symbols_count in (1, 2, 3):
+        for symbols_count in self.counts:
             symbols = self.symbols[:symbols_count]
             prices = self.prices[:symbols_count]
             configurations = [replace(config, allocation_ratio = 1. / symbols_count)
@@ -180,7 +188,7 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
             gpu_analysis = torch.as_tensor(analysis, device = 'cuda', dtype = torch.float32).contiguous()
             base = torch.as_tensor(parameters, device = 'cuda', dtype = torch.float32)
             candidates, distinct = self._candidates(name, base)
-            launch_block = 64 if symbols_count == 1 else 128
+            launch_block = 64 if symbols_count == 1 else self.multi_block
             def evaluate():
                 return simulator.evaluate(gpu_prices, gpu_analysis, candidates, configurations,
                                           initial_balance = INITIAL_BALANCE, strategy = strategy, precision = 32,
@@ -192,6 +200,8 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
             resources = _kernel_resources(strategy, configurations, gpu_prices.device, launch_block)
             reference_stats = prepared.stats.cpu()
             reference_positions = prepared.positions.cpu()
+            stats_sha256 = hashlib.sha256(reference_stats.contiguous().numpy().tobytes()).hexdigest()
+            positions_sha256 = hashlib.sha256(reference_positions.contiguous().numpy().tobytes()).hexdigest()
             self.assertTrue(bool(torch.isfinite(reference_stats).all()))
             self.assertTrue(bool(torch.isfinite(reference_positions).all()))
             trades = reference_stats[:, 2]
@@ -231,7 +241,8 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
                   candidate_symbol_bars_per_second = self.candidate_count * symbols_count * self.bars * 1000 / mean,
                   first_timestamp = int(self.times[0]), last_timestamp = int(self.times[-1]),
                   gpu = torch.cuda.get_device_name(gpu_prices.device), torch = str(torch.__version__),
-                  cuda = torch.version.cuda, reproducible = True, **resources, **common)
+                  cuda = torch.version.cuda, reproducible = True,
+                  stats_sha256 = stats_sha256, positions_sha256 = positions_sha256, **resources, **common)
             del gpu_prices, gpu_analysis, candidates, base
 
     def testTarget(self):

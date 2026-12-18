@@ -2,6 +2,11 @@
 #if THETA_SPECIALIZED
 #define THETA_CONFIG(pointer,index) THETA_CONFIG_##index
 __device__ __constant__ real theta_specialized_tiers[FIXED_TIERS*4]={THETA_TIER_VALUES};
+#elif THETA_UNIT_MARKET
+#define THETA_CONFIG(pointer,index) \
+    (((index)==0 || (index)==1) ? (real)1 : \
+     (index)==9 ? (real)0 : \
+     ((index)==11 || (index)==12) ? (real)-1 : ((pointer)[index]))
 #else
 #define THETA_CONFIG(pointer,index) ((pointer)[index])
 #endif
@@ -111,15 +116,20 @@ void simulate_candidates(
 #if FIXED_SYMBOLS == 1
     real local_pos[8]={0},local_state[FIXED_STATE_SIZE]={0};
     real* pos=local_pos;real* st=local_state;
+#elif THETA_COMPACT
+    real local_pos[FIXED_SYMBOLS*8]={0},local_state[FIXED_SYMBOLS*FIXED_STATE_SIZE]={0};
+    real* pos=local_pos;real* st=local_state;
 #else
     real* pos=positions+(long long)candidate*symbols*8;
     real* st=states+(long long)candidate*symbols*state_size;
 #endif
     real cross=initial, margin=initial;
     double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,peak=(double)initial,mdd=0;
-#if FIXED_SYMBOLS == 1
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
     double previous_balance=(double)initial,cached_log_balance=0;
     bool log_balance_valid=false;
+#endif
+#if FIXED_SYMBOLS == 1
     real previous_stop_entry=0,cached_stop_im=0,cached_stop_cl=0;
     int previous_stop_side=0;
     bool stop_prices_valid=false;
@@ -154,164 +164,169 @@ void simulate_candidates(
         // each fill, including symbols whose queued handlers run later.
         bool account_updated=false;
 #endif
-        if(t<bars-1) for(int s=0;s<symbols;s++) {
-            real* p=pos+s*8; const real* c=cfg+s*14;
-#if FIXED_SYMBOLS == 1
-            // Match the original stop-tracker update before deciding whether
-            // a flat position has any executable request. No bar prices are
-            // needed for a flat position with HOLD/CLEAR or blocked entry.
-            if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
-            p[5]=0;
-            if(p[0]==0) {
-#if STRATEGY_INTENT
-                const real* request=st+s*state_size+state_size-3;
-                if(request[0]==0 || request[0]==2) continue;
-#else
-                if(p[7]==0 || p[6]==0 || p[4]!=0) continue;
-#endif
-            }
-#endif
-            const real* bar=prices+((long long)s*bars+t+1)*4;
-            real cp=prices[((long long)s*bars+t)*4+3], current=cp;
-#if FIXED_SYMBOLS > 1
-            // Queued order prices keep their decision-bar reference (cp).
-            // Quantity sizing/liquidation use the globally refreshed mark.
-            if(account_updated) current=bar[3];
-#endif
-            int oldside=side(p[0]); real oldentry=p[1];
-            bool has=p[0]!=0;
-#if FIXED_SYMBOLS == 1
-            if(!stop_prices_valid || oldentry!=previous_stop_entry || oldside!=previous_stop_side) {
-                cached_stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
-                cached_stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
-                previous_stop_entry=oldentry;previous_stop_side=oldside;stop_prices_valid=true;
-            }
-            real stop_im=cached_stop_im,stop_cl=cached_stop_cl;
-#else
-            real stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
-            real stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
-#endif
-            real worst=oldside>0?bar[2]:bar[1];
-            bool immed=has && THETA_CONFIG(c,11)>=0 && oldside*worst<=oldside*stop_im;
-            bool close=has && THETA_CONFIG(c,12)>=0 && oldside*bar[3]<=oldside*stop_cl;
-            bool fsl=immed||close; real fslprice=immed?stop_im:bar[3];
-#if FIXED_SYMBOLS != 1
-            if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
-            p[5]=0;
-#endif
-            // A failed/no-op handler leaves the same liquidation calculation
-            // valid for the remaining handlers. A fill dirties the snapshot.
-            real cached_mm=0,cached_lp=-1;bool liquidation_dirty=true;
-            // CPU handler queue: CLEAR/EXIT -> ENTRY -> FSL. A resting TEF
-            // limit blocks subsequent handlers until this bar is discarded.
+        if(t<bars-1) {
+#if THETA_COMPACT
 #pragma unroll
-            for(int phase=0;phase<4;phase++) {
+#endif
+            for(int s=0;s<symbols;s++) {
+                real* p=pos+s*8; const real* c=cfg+s*14;
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+                // Match the original stop-tracker update before deciding whether
+                // a flat position has any executable request. No bar prices are
+                // needed for a flat position with HOLD/CLEAR or blocked entry.
+                if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
+                p[5]=0;
+                if(p[0]==0) {
+#if STRATEGY_INTENT
+                    const real* request=st+s*state_size+state_size-3;
+                    if(request[0]==0 || request[0]==2) continue;
+#else
+                    if(p[7]==0 || p[6]==0 || p[4]!=0) continue;
+#endif
+                }
+#endif
+                const real* bar=prices+((long long)s*bars+t+1)*4;
+                real cp=prices[((long long)s*bars+t)*4+3], current=cp;
+#if FIXED_SYMBOLS > 1
+                // Queued order prices keep their decision-bar reference (cp).
+                // Quantity sizing/liquidation use the globally refreshed mark.
+                if(account_updated) current=bar[3];
+#endif
+                int oldside=side(p[0]); real oldentry=p[1];
+                bool has=p[0]!=0;
 #if FIXED_SYMBOLS == 1
-                // Skip phases whose original guards force quantity to zero;
-                // leave phase 3 for the final liquidation-only check.
-#if STRATEGY_INTENT
-                if(phase==1) continue;
+                if(!stop_prices_valid || oldentry!=previous_stop_entry || oldside!=previous_stop_side) {
+                    cached_stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
+                    cached_stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
+                    previous_stop_entry=oldentry;previous_stop_side=oldside;stop_prices_valid=true;
+                }
+                real stop_im=cached_stop_im,stop_cl=cached_stop_cl;
 #else
-                if(phase==0 && p[0]==0) continue;
-                if(phase==1 && (p[4]!=0 || p[6]==0 || (p[0]!=0 && side(p[0])!=p[6]))) continue;
+                real stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
+                real stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
 #endif
-                if(phase==2 && (!fsl || p[0]==0 || side(p[0])!=oldside)) continue;
-                if(phase==3 && p[0]==0) continue;
+                real worst=oldside>0?bar[2]:bar[1];
+                bool immed=has && THETA_CONFIG(c,11)>=0 && oldside*worst<=oldside*stop_im;
+                bool close=has && THETA_CONFIG(c,12)>=0 && oldside*bar[3]<=oldside*stop_cl;
+                bool fsl=immed||close; real fslprice=immed?stop_im:bar[3];
+#if FIXED_SYMBOLS != 1 && !THETA_COMPACT
+                if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
+                p[5]=0;
 #endif
-                int qside=side(p[0]); real quantity=0,price=cp; bool limit=false;
-                real allocated=0,committed=0;
-                if((phase==0 && p[0]!=0) || phase==1 || (STRATEGY_INTENT && phase==0)) {
-                    allocated=allocate(cross,pos,cfg,symbols,s);
-                    committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
-                }
+                // A failed/no-op handler leaves the same liquidation calculation
+                // valid for the remaining handlers. A fill dirties the snapshot.
+                real cached_mm=0,cached_lp=-1;bool liquidation_dirty=true;
+                // CPU handler queue: CLEAR/EXIT -> ENTRY -> FSL. A resting TEF
+                // limit blocks subsequent handlers until this bar is discarded.
+#pragma unroll
+                for(int phase=0;phase<4;phase++) {
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+                    // Skip phases whose original guards force quantity to zero;
+                    // leave phase 3 for the final liquidation-only check.
 #if STRATEGY_INTENT
-                real* request=st+s*state_size+state_size-3;
-                bool entering=request[0]==1;
-                if(phase==0) {
-                    limit=request[1]==1;price=limit?rnd(request[2],THETA_CONFIG(c,4)):cp;
-                    if(entering && p[4]==0 && (p[6]==1||p[6]==-1) && (p[0]==0||qside==p[6]) && price>0) {
-                        real available=THETA_CONFIG(c,1)!=0?cross:cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
-                        real remaining=fmax((real)0,fmin(allocated-committed,available));
-                        quantity=lot(fmin(fmax((real)0,p[7]),remaining*THETA_CONFIG(c,0)/fmax(current,price)),THETA_CONFIG(c,5));
-                    } else if(request[0]==2) quantity=fabs(p[0]);
-                } else if(phase==2 && fsl && qside==oldside) {
-                    quantity=fabs(p[0]);price=fslprice;
-                }
-                int direction=phase==0&&entering?(int)p[6]:-qside;
+                    if(phase==1) continue;
 #else
-                if(phase==0 && p[0]!=0) {
-                    bool clear=qside!=p[6];
-                    if(clear || p[7]==0) quantity=fabs(p[0]);
-                    else {
-                        real numerator=fmax((real)0,committed-allocated*fabs(p[7]));
-                        if(!(numerator==0 && p[1]>0 && isfinite(p[1])))
-                            quantity=lot(numerator/p[1]*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
-                    }
-                    if(quantity!=0) {
-                        limit=THETA_CONFIG(c,9)==1 || (THETA_CONFIG(c,9)==2 && !clear);
-                        price=limit?rnd(cp*((real)1+qside*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
-                    }
-                } else if(phase==1 && p[4]==0 && p[6]!=0 && (p[0]==0 || qside==p[6])) {
-                    real available=cross;
-                    if(THETA_CONFIG(c,1)==0) available=cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
-                    real amount=fmin(allocated*fabs(p[7])-committed,available);
-                    real numerator=fmax((real)0,amount);
-                    if(!(numerator==0 && current>0 && isfinite(current)))
-                        quantity=lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
-                    if(quantity!=0) {
-                        limit=THETA_CONFIG(c,9)!=0;
-                        price=limit?rnd(cp*((real)1-p[6]*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
-                    }
-                } else if(phase==2 && fsl && qside==oldside) {
-                    quantity=fabs(p[0]); price=fslprice;
-                }
-                int direction=phase==1?(int)p[6]:-qside;
+                    if(phase==0 && p[0]==0) continue;
+                    if(phase==1 && (p[4]!=0 || p[6]==0 || (p[0]!=0 && side(p[0])!=p[6]))) continue;
 #endif
-                bool fill=quantity>0 && (!limit || (direction>0?bar[2]<price:price<bar[1]));
-                // CPU dispatch skips no-op handlers before comparing the next
-                // actual order against liquidation. Phase 3 checks liquidation
-                // when the queue has no executable requests left.
-                if(quantity<=0 && phase<3) continue;
-                if(liquidation_dirty) {
-                    cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,&cached_mm);
-                    liquidation_dirty=false;
-                }
-                real mm=cached_mm,lp=cached_lp;
-                bool liq=p[0]!=0 && lp>0 && (qside>0?bar[2]<=lp:lp<=bar[1]);
-                real distance=fill?(phase==2&&immed?fmax((real)0,direction>0?bar[0]-price:price-bar[0]):
-                                  (limit?fmax((real)0,direction>0?bar[0]-price:price-bar[0]):(real)0)):(real)1e30;
-                real ldistance=qside>0?bar[0]-lp:lp-bar[0];
-                if(liq && (!fill || ldistance<=distance)) {
-                    real q=fabs(p[0]);
-                    real profit=rnd(q*(lp-p[1])*qside-mm,THETA_CONFIG(c,6));
-                    real fee=rnd(q*lp*THETA_CONFIG(c,7),THETA_CONFIG(c,6));
-                    if(THETA_CONFIG(c,1)!=0) cross=rnd(cross+fmax(p[2]+profit-fee,(real)0),THETA_CONFIG(c,6));
-                    else cross=rnd(fmax(cross+profit-fee,(real)0),THETA_CONFIG(c,6));
-                    p[0]=0;p[1]=0;p[2]=0;p[4]=0;p[5]=0;
-                    volume+=(double)q;trades+=1;liqs+=1;
+                    if(phase==2 && (!fsl || p[0]==0 || side(p[0])!=oldside)) continue;
+                    if(phase==3 && p[0]==0) continue;
+#endif
+                    int qside=side(p[0]); real quantity=0,price=cp; bool limit=false;
+                    real allocated=0,committed=0;
+                    if((phase==0 && p[0]!=0) || phase==1 || (STRATEGY_INTENT && phase==0)) {
+                        allocated=allocate(cross,pos,cfg,symbols,s);
+                        committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
+                    }
+#if STRATEGY_INTENT
+                    real* request=st+s*state_size+state_size-3;
+                    bool entering=request[0]==1;
+                    if(phase==0) {
+                        limit=request[1]==1;price=limit?rnd(request[2],THETA_CONFIG(c,4)):cp;
+                        if(entering && p[4]==0 && (p[6]==1||p[6]==-1) && (p[0]==0||qside==p[6]) && price>0) {
+                            real available=THETA_CONFIG(c,1)!=0?cross:cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
+                            real remaining=fmax((real)0,fmin(allocated-committed,available));
+                            quantity=lot(fmin(fmax((real)0,p[7]),remaining*THETA_CONFIG(c,0)/fmax(current,price)),THETA_CONFIG(c,5));
+                        } else if(request[0]==2) quantity=fabs(p[0]);
+                    } else if(phase==2 && fsl && qside==oldside) {
+                        quantity=fabs(p[0]);price=fslprice;
+                    }
+                    int direction=phase==0&&entering?(int)p[6]:-qside;
+#else
+                    if(phase==0 && p[0]!=0) {
+                        bool clear=qside!=p[6];
+                        if(clear || p[7]==0) quantity=fabs(p[0]);
+                        else {
+                            real numerator=fmax((real)0,committed-allocated*fabs(p[7]));
+                            if(!(numerator==0 && p[1]>0 && isfinite(p[1])))
+                                quantity=lot(numerator/p[1]*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                        }
+                        if(quantity!=0) {
+                            limit=THETA_CONFIG(c,9)==1 || (THETA_CONFIG(c,9)==2 && !clear);
+                            price=limit?rnd(cp*((real)1+qside*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
+                        }
+                    } else if(phase==1 && p[4]==0 && p[6]!=0 && (p[0]==0 || qside==p[6])) {
+                        real available=cross;
+                        if(THETA_CONFIG(c,1)==0) available=cross-fabs(p[0])*current/THETA_CONFIG(c,0)+p[0]*(current-p[1]);
+                        real amount=fmin(allocated*fabs(p[7])-committed,available);
+                        real numerator=fmax((real)0,amount);
+                        if(!(numerator==0 && current>0 && isfinite(current)))
+                            quantity=lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                        if(quantity!=0) {
+                            limit=THETA_CONFIG(c,9)!=0;
+                            price=limit?rnd(cp*((real)1-p[6]*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
+                        }
+                    } else if(phase==2 && fsl && qside==oldside) {
+                        quantity=fabs(p[0]); price=fslprice;
+                    }
+                    int direction=phase==1?(int)p[6]:-qside;
+#endif
+                    bool fill=quantity>0 && (!limit || (direction>0?bar[2]<price:price<bar[1]));
+                    // CPU dispatch skips no-op handlers before comparing the next
+                    // actual order against liquidation. Phase 3 checks liquidation
+                    // when the queue has no executable requests left.
+                    if(quantity<=0 && phase<3) continue;
+                    if(liquidation_dirty) {
+                        cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,&cached_mm);
+                        liquidation_dirty=false;
+                    }
+                    real mm=cached_mm,lp=cached_lp;
+                    bool liq=p[0]!=0 && lp>0 && (qside>0?bar[2]<=lp:lp<=bar[1]);
+                    real distance=fill?(phase==2&&immed?fmax((real)0,direction>0?bar[0]-price:price-bar[0]):
+                                      (limit?fmax((real)0,direction>0?bar[0]-price:price-bar[0]):(real)0)):(real)1e30;
+                    real ldistance=qside>0?bar[0]-lp:lp-bar[0];
+                    if(liq && (!fill || ldistance<=distance)) {
+                        real q=fabs(p[0]);
+                        real profit=rnd(q*(lp-p[1])*qside-mm,THETA_CONFIG(c,6));
+                        real fee=rnd(q*lp*THETA_CONFIG(c,7),THETA_CONFIG(c,6));
+                        if(THETA_CONFIG(c,1)!=0) cross=rnd(cross+fmax(p[2]+profit-fee,(real)0),THETA_CONFIG(c,6));
+                        else cross=rnd(fmax(cross+profit-fee,(real)0),THETA_CONFIG(c,6));
+                        p[0]=0;p[1]=0;p[2]=0;p[4]=0;p[5]=0;
+                        volume+=(double)q;trades+=1;liqs+=1;
+                        if(first<0) first=t+1;
+                        allocations(cross,pos,cfg,symbols);
+#if FIXED_SYMBOLS > 1
+                        account_updated=true;
+#endif
+                        break;
+                    }
+                    if(quantity<=0) continue;
+                    if(!fill) break;
+#if STRATEGY_INTENT
+                    if(phase==0 && entering && p[3]==0) p[3]=allocated;
+#else
+                    if(phase==1 && p[3]==0) p[3]=allocated;
+#endif
+                    trade(&cross,p,c,quantity,direction,price,limit,&volume,&trades);
                     if(first<0) first=t+1;
-                    allocations(cross,pos,cfg,symbols);
+                    if(phase==2 && THETA_CONFIG(c,13)==0) {p[4]=oldside;p[5]=1;}
+                    current=bar[3];
 #if FIXED_SYMBOLS > 1
                     account_updated=true;
 #endif
-                    break;
+                    allocations(cross,pos,cfg,symbols);
+                    liquidation_dirty=true;
                 }
-                if(quantity<=0) continue;
-                if(!fill) break;
-#if STRATEGY_INTENT
-                if(phase==0 && entering && p[3]==0) p[3]=allocated;
-#else
-                if(phase==1 && p[3]==0) p[3]=allocated;
-#endif
-                trade(&cross,p,c,quantity,direction,price,limit,&volume,&trades);
-                if(first<0) first=t+1;
-                if(phase==2 && THETA_CONFIG(c,13)==0) {p[4]=oldside;p[5]=1;}
-                current=bar[3];
-#if FIXED_SYMBOLS > 1
-                account_updated=true;
-#endif
-                allocations(cross,pos,cfg,symbols);
-                liquidation_dirty=true;
             }
         }
         real wb=wallet(cross,pos,symbols);
@@ -322,7 +337,7 @@ void simulate_candidates(
             trace[(long long)(t+1)*3+2]=(double)wb;
         }
 #endif
-#if FIXED_SYMBOLS == 1
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
         // Margin is only returned at completion; it never drives order logic.
         if(t==bars-1) {
 #endif
@@ -331,7 +346,7 @@ void simulate_candidates(
             real last=prices[((long long)s*bars+(t<bars-1?t+1:t))*4+3];
             margin+=pos[s*8]*(last-pos[s*8+1]);
         }
-#if FIXED_SYMBOLS == 1
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
         }
 #endif
         double balance=(double)wb;
@@ -345,7 +360,7 @@ void simulate_candidates(
         // t=0 execution is bar 1. Last decision has no execution or duplicate
         // sample; regression includes the first trade's bar through final bar.
         if(first>=0 && t<bars-1) {
-#if FIXED_SYMBOLS == 1
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
             if(!log_balance_valid || balance!=previous_balance) {
                 cached_log_balance=log(fmax(balance,1e-9)/(double)initial);
                 previous_balance=balance;
@@ -371,5 +386,7 @@ void simulate_candidates(
     out[5]=intercept;out[6]=growth;out[7]=volatility;out[8]=mdd;out[9]=liqs;
 #if FIXED_SYMBOLS == 1
     for(int j=0;j<8;j++) positions[(long long)candidate*8+j]=pos[j];
+#elif THETA_COMPACT
+    for(int j=0;j<FIXED_SYMBOLS*8;j++) positions[(long long)candidate*symbols*8+j]=pos[j];
 #endif
 }

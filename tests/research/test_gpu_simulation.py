@@ -41,6 +41,137 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def _assert_candidate_batch_isolation(self, strategy, symbols):
+        """Same real evaluator/source for a batch and each independent job."""
+        fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_isolation_fixture')
+        rows = fixture._rows(24)['kline']
+        bars = len(rows)
+        prices = torch.tensor([[[value+17*s for value in row[2:6]] for row in rows]
+                               for s in range(symbols)], device='cuda', dtype=torch.float64)
+        configs = [SymbolConfig(leverage=1+s%3, allocation_ratio=1/symbols,
+            max_allocation=1200+100*s, price_precision=2+s%2,
+            quantity_precision=3+s%2, quote_precision=8,
+            market_fee=.0003+s*.00002, limit_fee=.0001+s*.00001,
+            order_type=('MARKET','LIMIT','ADAPTIVE')[s%3], order_offset=.0005*(s+1),
+            fsl_immediate=.015+s*.001 if s%2 else None,
+            fsl_close=.012+s*.001 if s%2==0 else None,
+            post_stop_loss_reentry=bool(s%2)) for s in range(symbols)]
+        if strategy.contract == 'intent':
+            analysis = torch.tensor([[[t*60] for t in range(bars)] for _ in range(symbols)],
+                                    device='cuda', dtype=torch.float64)
+        else:
+            analysis = torch.tensor([[[1 if (t//5+s)%2==0 else -1,
+                (0., .25, .55, .8)[(t+s)%4]] for t in range(bars)] for s in range(symbols)],
+                                    device='cuda', dtype=torch.float64)
+        if strategy.name == 'example_momentum':
+            candidates = [[[.001+.0001*c+.00002*s, .4+.1*c+.03*s]
+                           for s in range(symbols)] for c in range(5)]
+        elif strategy.name == 'target':
+            candidates = [[[.3+.12*c+.01*s] for s in range(symbols)] for c in range(5)]
+        else:
+            candidates = [[[10+20*c+3*s, .3+.1*c+.01*s]
+                           for s in range(symbols)] for c in range(5)]
+        engine = GPUSimulator()
+        for bits in (32,64):
+            with self.subTest(strategy=strategy.name, symbols=symbols, bits=bits,
+                              total_state=symbols*(strategy.state_size+(3 if strategy.contract=='intent' else 0))):
+                batch = engine.evaluate(prices,analysis,candidates,configs,
+                    initial_balance=10000,precision=bits,strategy=strategy)
+                individual = [engine.evaluate(prices,analysis,[candidate],configs,
+                    initial_balance=10000,precision=bits,strategy=strategy)
+                    for candidate in candidates]
+                self.assertTrue(torch.equal(batch.stats,torch.cat([r.stats for r in individual])),
+                                'Batch must exactly preserve every candidate statistic')
+                self.assertTrue(torch.equal(batch.positions,torch.cat([r.positions for r in individual])),
+                                'Batch must exactly preserve every candidate/symbol position field')
+                self.assertTrue(torch.isfinite(batch.stats).all().item())
+                self.assertGreater(batch.field('trade_count').sum().item(),0)
+                if strategy.name.startswith('state_slots_'):
+                    self.assertFalse((batch.positions[:,:,6]==7).any().item(),
+                                     'Every strategy state slot must retain its own exact recurrence')
+
+    def test_real_strategies_candidate_batch_isolation(self):
+        # Exercise both production contracts without changing their strategies.
+        self._assert_candidate_batch_isolation(target_strategy(),2)
+        self._assert_candidate_batch_isolation(momentum_strategy(),3)
+
+    def test_all_state_slots_candidate_batch_isolation_at_local_array_boundary(self):
+        # Include six symbols to protect the existing general/global path.
+        # Intent's three engine-owned request slots count toward the boundary.
+        for contract in ('target','intent'):
+            for symbols, total in ((2,62),(3,63),(4,64),(4,68),(5,60),(5,65),(6,66)):
+                state_size=total//symbols-(3 if contract=='intent' else 0)
+                common='''
+    bool bad=false;
+    for(int j=0;j<STATE_SLOTS;j++) {
+        real increment=p[0]+(real)(symbol*3+j+1);
+        if(state[j]!=(real)t*increment) bad=true;
+        state[j]+=increment;
+    }
+'''.replace('STATE_SLOTS',str(state_size))
+                if contract=='target':
+                    source='''
+__device__ void strategy_step(const real* prices,const real* analysis,const real* p,
+ real* state,int symbol,int t,int bars,int features,real* direction,real* target) {
+'''+common+'''
+    const real* a=analysis+((long long)symbol*bars+t)*features;
+    *direction=bad?(real)7:a[0];
+    *target=a[1]*p[1];
+}'''
+                    features=2
+                else:
+                    source='''
+__device__ void strategy_intent(const real* prices,const real* analysis,const real* p,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
+'''+common+'''
+    order->direction=bad?7:((t/5+symbol)%2==0?1:-1);
+    if(t%5==0 && account->quantity!=0) order->action=2;
+    else if(t%5==1 && account->quantity==0) {
+        order->action=1;order->quantity=p[1];
+    }
+}'''
+                    features=1
+                strategy=CUDAStrategy('state_slots_'+contract,source,2,features,state_size,
+                                      contract=contract)
+                self._assert_candidate_batch_isolation(strategy,symbols)
+
+    def test_compact_and_padded_general_state_match_real_momentum(self):
+        # Identical production strategy/contract and data: only unused state
+        # capacity changes. Three symbols use 15 versus 66 effective slots.
+        fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_padding_fixture')
+        rows = fixture._rows(24)['kline'][:24]
+        compact = momentum_strategy()
+        general = CUDAStrategy(compact.name,compact.source,compact.parameter_count,
+            compact.feature_count,19,contract=compact.contract)
+        prices = torch.tensor([[[value+17*s for value in row[2:6]] for row in rows]
+                               for s in range(3)],device='cuda',dtype=torch.float64)
+        analysis = torch.tensor([[[t*60] for t in range(24)] for _ in range(3)],
+                                device='cuda',dtype=torch.float64)
+        candidates = [[[.001+.0001*c+.00002*s,.4+.1*c+.03*s]
+                       for s in range(3)] for c in range(3)]
+        market = [SymbolConfig(allocation_ratio=1/3,leverage=1,order_type='MARKET',
+                               fsl_immediate=None,fsl_close=None) for _ in range(3)]
+        mixed = [SymbolConfig(allocation_ratio=1/3,leverage=1+s,
+            max_allocation=1000+100*s,price_precision=2+s%2,quantity_precision=3+s%2,
+            market_fee=.0003+s*.00002,limit_fee=.0001+s*.00001,
+            order_type=('MARKET','LIMIT','ADAPTIVE')[s],order_offset=.0005*(s+1),
+            fsl_immediate=.015 if s==1 else None,fsl_close=.012 if s!=1 else None,
+            post_stop_loss_reentry=bool(s%2)) for s in range(3)]
+        engine = GPUSimulator()
+        for label,configs in (('market_1x_no_stops',market),('mixed',mixed)):
+            for bits in (32,64):
+                with self.subTest(settings=label,bits=bits):
+                    local = engine.evaluate(prices,analysis,candidates,configs,
+                        initial_balance=10000,precision=bits,strategy=compact)
+                    padded = engine.evaluate(prices,analysis,candidates,configs,
+                        initial_balance=10000,precision=bits,strategy=general)
+                    self.assertTrue(torch.equal(local.stats,padded.stats),
+                                    'Unused state padding must preserve every statistic')
+                    self.assertTrue(torch.equal(local.positions,padded.positions),
+                                    'Unused state padding must preserve every position field')
+                    self.assertTrue(torch.isfinite(local.stats).all().item())
+                    self.assertGreater(local.field('trade_count').sum().item(),0)
+
     def test_small_reduction_preserves_input_validation(self):
         cases=(('price_nan',[[[100,101,99,float('nan')],[100,101,99,100]]],[[1]],'Missing or nonpositive'),
                ('price_zero',[[[0,101,0,100],[100,101,99,100]]],[[1]],'Missing or nonpositive'),

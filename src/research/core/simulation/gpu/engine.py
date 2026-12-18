@@ -189,9 +189,12 @@ class GPUSimulator:
                     trace.device!=device or trace.dtype!=torch.float64 or
                     trace.shape!=(bars,3) or not trace.is_contiguous()):
                 raise ValueError('trace requires one symbol/candidate and contiguous CUDA float64 [bars,3] on the price device')
-        positions = (torch.empty if symbols==1 else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
         state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
-        states = (torch.empty((1,),device=device,dtype=dtype) if symbols==1 else
+        compact = 2 <= symbols <= 4 and symbols * state_size <= 64
+        unit_market = compact and all(config.leverage == 1 and config.isolated and config.order_type == 'MARKET'
+                                      and config.fsl_immediate is None and config.fsl_close is None for config in configs)
+        positions = (torch.empty if symbols==1 or compact else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
+        states = (torch.empty((1,),device=device,dtype=dtype) if symbols==1 or compact else
                   torch.zeros((count, symbols, state_size), device = device, dtype = dtype))
         stats = torch.empty((count, len(STAT_FIELDS)), device = device, dtype = torch.float64)
         specialization=''
@@ -206,6 +209,7 @@ class GPUSimulator:
             specialization+='#define THETA_TIER_VALUES '+','.join(literal(value) for row in tiers[0] for value in row)+'\n'
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
+                  f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
                   f'#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
