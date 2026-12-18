@@ -3,6 +3,9 @@
 Use the Seeker interpreter with -B tests/run_tests.py test_teffpseeker_baseline.
 ATM_SEEKER_ROOT is the absolute checkout path. Select one mode and one precision
 per process with ATM_SEEKER_MODE (TEST/SEEK) and ATM_SEEKER_BITS (TEST 32/64, SEEK 32).
+For SEEK with ATM_COMPARE_GPU_BATCH=confirm, set ATM_VERIFY_BULK=confirm to
+compare the pre-optimization Theta revision as well. Six measured samples
+place each of the three engines first, second and last twice.
 """
 import ast
 import hashlib
@@ -272,6 +275,33 @@ class SeekerBaseline(unittest.TestCase):
                               maintenance_tiers = tuple((lo,hi,r,a) for _,lo,hi,_,r,a in tiers))
         strategy = pathfinder_strategy(Path(__file__).resolve().parents[2])
         simulator = GPUSimulator()
+        # Check all statistics and final position fields using the same 52,000 rows.
+        # Only CPU copies survive this optional verification, outside the timed samples.
+        original = None
+        if os.environ.get('ATM_VERIFY_BULK')=='confirm':
+            from test_gpu_portfolio_speed import previous_engine
+            length = int(os.environ.get('ATM_THETA_PREFIX',prices.size(1)))
+            self.assertTrue(2 <= length <= prices.shape[1])
+            old = previous_engine(before_bulk=True)
+            def verify_run(runner):
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                initial = torch.cuda.memory_allocated()
+                out = runner.evaluate(prices[:,:length],analysis[:,:length],params[:,2:],[config],
+                                      initial_balance=target['balance_initial'],strategy=strategy,precision=32)
+                torch.cuda.synchronize()
+                peak = torch.cuda.max_memory_allocated()-initial
+                return (out.stats.cpu().numpy().tobytes(),out.positions.cpu().numpy().tobytes()),peak
+            original,old_peak = verify_run(old)
+            current,new_peak = verify_run(simulator)
+            self.assertTrue(original==current,'Theta candidate statistics or positions changed')
+            self.assertLessEqual(new_peak,old_peak)
+            import numpy
+            trades = numpy.frombuffer(current[0], dtype=numpy.float64).reshape(len(params),-1)[:,2]
+            _emit(stage='bulk_check',rows=length,candidates=len(params),before_bytes=old_peak,
+                  active_candidates=int((trades>0).sum()),trade_count=int(trades.sum()),
+                  after_bytes=new_peak,stats_sha256=hashlib.sha256(current[0]).hexdigest(),
+                  positions_sha256=hashlib.sha256(current[1]).hexdigest())
         # A short Theta-only smoke run avoids spending a complete search step
         # on each iteration. Paired timings below always use the full history.
         if engine is None or os.environ.get('ATM_THETA_PREFIX'):
@@ -338,9 +368,17 @@ class SeekerBaseline(unittest.TestCase):
         source_hash = hashlib.sha256(source_path.read_bytes()).hexdigest()
         _emit(stage = 'kernel', sha256 = source_hash)
         samples = {'seeker': [], 'theta': []}
+        if original is not None:
+            samples['before'] = []
         for index in range(count + 1):
             rows = {}
-            for name in (('seeker', 'theta') if index % 2 == 0 else ('theta', 'seeker')):
+            order = ('seeker','theta') if index % 2 == 0 else ('theta','seeker')
+            if original is not None:
+                # Rotate the third engine through all positions in both orderings.
+                offset = index % 3
+                order = order[:offset]+('before',)+order[offset:]
+            for name in order:
+                runner = old if name == 'before' else simulator
                 torch.cuda.synchronize()
                 torch.cuda.reset_peak_memory_stats()
                 initial = torch.cuda.memory_allocated()
@@ -348,9 +386,9 @@ class SeekerBaseline(unittest.TestCase):
                 if name == 'seeker':
                     result = engine._exitFunction__processBatch(params)
                 else:
-                    result = simulator.evaluate(prices, analysis, params[:,2:], [config],
-                                                initial_balance = target['balance_initial'],
-                                                strategy = strategy, precision = 32)
+                    result = runner.evaluate(prices, analysis, params[:,2:], [config],
+                                             initial_balance = target['balance_initial'],
+                                             strategy = strategy, precision = 32)
                 torch.cuda.synchronize()
                 wall = _elapsed(start)
                 extra = torch.cuda.max_memory_allocated() - initial
@@ -358,6 +396,9 @@ class SeekerBaseline(unittest.TestCase):
                                   (result.field('wallet_balance'), result.field('trade_count')))
                 self.assertTrue(bool(torch.isfinite(wallet).all()))
                 rows[name] = (wallet.cpu(), trades.cpu())
+                if original is not None and name!='seeker':
+                    self.assertTrue(original==(result.stats.cpu().numpy().tobytes(),
+                                               result.positions.cpu().numpy().tobytes()))
                 digest = hashlib.sha256()
                 for vector in rows[name]:
                     digest.update(vector.contiguous().numpy().tobytes())
@@ -373,5 +414,5 @@ class SeekerBaseline(unittest.TestCase):
             _emit(stage = 'paired_diff', index = index,
                   unequal_trade_counts = int((rows['seeker'][1] != rows['theta'][1]).sum()),
                   mean_abs_balance_difference = (rows['seeker'][0] - rows['theta'][0]).abs().mean().item())
-        _emit(stage = 'paired_summary', seeker_ms = _summarize(samples['seeker']),
-              theta_ms = _summarize(samples['theta']))
+        _emit(stage = 'paired_summary', **{name+'_ms': _summarize(values)
+                                          for name,values in samples.items()})

@@ -65,9 +65,35 @@ __device__ __forceinline__ real allocate(real cross,real* pos,const real* cfg,in
     return rnd(fmax((real)0,fmin(fmin(total*ratio-used,total*THETA_CONFIG(c,2)),THETA_CONFIG(c,3))),THETA_CONFIG(c,6));
 }
 __device__ __forceinline__ real liquidation(real cross,const real* p,const real* c,const real* tiers,
-                            int nt,real cp,real* mm) {
+                            int nt,real cp,real low,real high,real* mm) {
     if(p[0]==0) { *mm=0; return -1; }
-    real n=fabs(p[0])*cp, rate=tiers[(nt-1)*4+2], amount=tiers[(nt-1)*4+3];
+    real q=fabs(p[0]),n=q*cp;
+#if FIXED_SYMBOLS == 1
+    real entry=p[1],isolated_wb=p[2],first_rate=tiers[2];
+    // Conservative IEEE bounds shared by float/double. These power-of-two
+    // limits keep intermediates normal/finite; the minimum decimal sizes
+    // bound each rounding error by <0.011 of q*entry or entry, respectively.
+    // Then mm<0.12*q*entry. Before division, the long numerator is
+    // >-0.24*q*entry and |denominator|>0.94*q; the short numerator is
+    // >1.76*q*entry and denominator<1.06*q. Including division and decimal
+    // rounding, a positive long LP is <0.28*entry and short LP>1.64*entry.
+    // Neither can touch the guarded bar. mm is unused unless liquidation
+    // fires, so the sentinel represents the same false liquidation result.
+    if(THETA_CONFIG(c,1)!=0 && tiers[0]<=n && n<tiers[1] && tiers[3]==0 &&
+       (first_rate==0 || first_rate>=(real)0.0000152587890625) && first_rate<=(real)0.05 &&
+       q>=(real)0.0000152587890625 && q<=(real)65536 &&
+       entry>=(real)0.0000152587890625 && entry<=(real)65536 &&
+       cp>=(real)0.0000152587890625 && cp<=(real)65536 &&
+       isolated_wb>=(real)0.0000152587890625 && isolated_wb<=(real)65536) {
+        real notional=q*entry;
+        if(isolated_wb>=(real)0.90*notional && cp<=(real)2*entry &&
+           notional>=(real)100/THETA_CONFIG(c,6) && entry>=(real)100/THETA_CONFIG(c,4) &&
+           (p[0]>0 ? low>=(real)0.5*entry : high<=(real)1.5*entry)) {
+            *mm=0;return -1;
+        }
+    }
+#endif
+    real rate=tiers[(nt-1)*4+2],amount=tiers[(nt-1)*4+3];
 #if THETA_SPECIALIZED
 #pragma unroll
 #endif
@@ -121,6 +147,8 @@ __launch_bounds__(256,3)
 void simulate_candidates(
     const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
     real* positions,real* states,double* results,double* trace,int count,int symbols_arg,int bars,int features,
+    // parameters is the row stride; strategy parameter count stays in its
+    // source contract. Single-symbol 2D rows may include unexamined padding.
     int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial) {
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
@@ -154,13 +182,26 @@ void simulate_candidates(
     real* st=states+(long long)candidate*symbols*state_size;
 #endif
     real cross=initial, margin=initial;
-    double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,peak=(double)initial,mdd=0;
+    double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,mdd=0;
+#if FIXED_SYMBOLS == 1
+    // Both values always come directly from a real wallet balance. Retain
+    // that exact value in real and promote for the original double statistics.
+    real peak=initial,previous_balance=initial;
+#else
+    double peak=(double)initial;
+#endif
 #if FIXED_SYMBOLS == 1 || THETA_COMPACT
-    double previous_balance=(double)initial,cached_log_balance=0;
+    double cached_log_balance=0;
+#if FIXED_SYMBOLS != 1
+    double previous_balance=(double)initial;
+#endif
     bool log_balance_valid=false;
 #endif
 #if FIXED_SYMBOLS == 1
-    real previous_stop_entry=0,cached_stop_im=0,cached_stop_cl=0;
+    real previous_stop_entry=0,cached_stop_im=0;
+#if !THETA_SAME_STOPS
+    real cached_stop_cl=0;
+#endif
     int previous_stop_side=0;
     bool stop_prices_valid=false;
 #endif
@@ -251,10 +292,17 @@ void simulate_candidates(
 #if FIXED_SYMBOLS == 1
                 if(!stop_prices_valid || oldentry!=previous_stop_entry || oldside!=previous_stop_side) {
                     cached_stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
+#if !THETA_SAME_STOPS
                     cached_stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
+#endif
                     previous_stop_entry=oldentry;previous_stop_side=oldside;stop_prices_valid=true;
                 }
-                real stop_im=cached_stop_im,stop_cl=cached_stop_cl;
+                real stop_im=cached_stop_im;
+#if THETA_SAME_STOPS
+                real stop_cl=cached_stop_im;
+#else
+                real stop_cl=cached_stop_cl;
+#endif
 #else
                 real stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
                 real stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
@@ -263,6 +311,25 @@ void simulate_candidates(
                 bool immed=has && THETA_CONFIG(c,11)>=0 && oldside*worst<=oldside*stop_im;
                 bool close=has && THETA_CONFIG(c,12)>=0 && oldside*bar[3]<=oldside*stop_cl;
                 bool fsl=immed||close; real fslprice=immed?stop_im:bar[3];
+#if FIXED_SYMBOLS == 1 && !STRATEGY_INTENT
+                bool skip_order_phases=false;
+                // With an existing allocation and unchanged side, both order
+                // numerators are bounded by |committed-desired|. Restrict all
+                // operands so the divide/multiplies stay normal and finite.
+                // The 0.001 gap is much larger than five FP32 rounding errors,
+                // so either original lot calculation must remain below one.
+                if(!fsl && has && oldside==p[6] && p[3]>0 && p[7]!=0 &&
+                   fabs(p[0])>=(real)0.0000152587890625 && fabs(p[0])<=(real)65536 &&
+                   p[1]>=(real)0.0000152587890625 && p[1]<=(real)65536 &&
+                   current>=(real)0.0000152587890625 && current<=(real)65536 &&
+                   p[3]>=(real)0.0000152587890625 && p[3]<=(real)65536 &&
+                   THETA_CONFIG(c,0)<=(real)65536) {
+                    real committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
+                    real desired=p[3]*fabs(p[7]);
+                    skip_order_phases=fabs(committed-desired)*THETA_CONFIG(c,0)*THETA_CONFIG(c,5)<
+                                      (real)0.999*fmin(p[1],current);
+                }
+#endif
 #if FIXED_SYMBOLS != 1 && !THETA_COMPACT
                 if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
                 p[5]=0;
@@ -274,6 +341,11 @@ void simulate_candidates(
                 // limit blocks subsequent handlers until this bar is discarded.
 #pragma unroll
                 for(int phase=0;phase<4;phase++) {
+#if FIXED_SYMBOLS == 1 && !STRATEGY_INTENT
+                    // Preserve the fixed/unrolled loop and its original final
+                    // liquidation check rather than changing loop trip counts.
+                    if(skip_order_phases && phase<3) continue;
+#endif
 #if FIXED_SYMBOLS == 1 || THETA_COMPACT
                     // Skip phases whose original guards force quantity to zero;
                     // leave phase 3 for the final liquidation-only check.
@@ -341,7 +413,7 @@ void simulate_candidates(
                     // when the queue has no executable requests left.
                     if(quantity<=0 && phase<3) continue;
                     if(liquidation_dirty) {
-                        cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,&cached_mm);
+                        cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,bar[2],bar[1],&cached_mm);
                         liquidation_dirty=false;
                     }
                     real mm=cached_mm,lp=cached_lp;
@@ -406,7 +478,9 @@ void simulate_candidates(
         double balance=(double)wb;
 #if FIXED_SYMBOLS == 1
         if(balance!=previous_balance) {
-            peak=fmax(peak,balance);mdd=fmax(mdd,(peak-balance)/peak);
+            double next_peak=fmax((double)peak,balance);
+            peak=(real)next_peak;
+            mdd=fmax(mdd,(next_peak-balance)/next_peak);
         }
 #else
         peak=fmax(peak,balance);mdd=fmax(mdd,(peak-balance)/peak);

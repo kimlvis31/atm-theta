@@ -6,6 +6,7 @@ call precede all measured calls. Only evaluate plus its final synchronization is
 timed; no strategy, account function or kernel is wrapped or replaced.
 ATM_PORTFOLIO_COMPARE=confirm alternates the previous and current engines
 on identical inputs, including single-candidate FP32/64 PATHFINDER.
+Set ATM_VERIFY_BULK=confirm to use the baseline immediately before bulk optimization.
 """
 from dataclasses import replace
 import ctypes
@@ -27,9 +28,10 @@ INITIAL_BALANCE = 100000.0
 MIB = 1024 * 1024
 
 
-def previous_engine():
+def previous_engine(*, before_bulk=False):
     """Load the pinned engine and its adjacent CUDA file without changing the checkout."""
-    revision = 'a3d7b305aac4ec7fba47d29ef6529e94aaa43d6b'
+    revision = ('8df352dc0c6622c70d9d5cc5ef4b5014b3779b3a' if before_bulk else
+                'a3d7b305aac4ec7fba47d29ef6529e94aaa43d6b')
     folder = 'src/research/core/simulation/gpu/'
     def read(name):
         return subprocess.check_output(['git', '--no-replace-objects', 'show', revision+':'+folder+name],
@@ -258,7 +260,7 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
             gpu_analysis = torch.as_tensor(analysis, device = 'cuda', dtype = torch.float32).contiguous()
             base = torch.as_tensor(parameters, device = 'cuda', dtype = torch.float32)
             if os.getenv('ATM_PORTFOLIO_COMPARE')=='confirm':
-                before = previous_engine()
+                before = previous_engine(before_bulk=os.environ.get('ATM_VERIFY_BULK')=='confirm')
                 if name=='pathfinder':
                     for bits,dtype in ((32,torch.float32),(64,torch.float64)):
                         tensors = [torch.as_tensor(a,device='cuda',dtype=dtype).contiguous()

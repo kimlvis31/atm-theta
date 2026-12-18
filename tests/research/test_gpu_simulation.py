@@ -6,12 +6,13 @@ The local private strategy check is skipped when its source is not installed.
 import importlib.util
 import ctypes
 import math
+import os
 from pathlib import Path
 import unittest
 
 import torch
 
-from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig, STAT_FIELDS
 from research.core.simulation.gpu.strategies import (CUDAStrategy, INTENT_CONTRACT,
     momentum_strategy, pathfinder_strategy, target_strategy)
 from research.core.simulation.gpu.runtime import compile_kernel
@@ -181,6 +182,28 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
             with self.subTest(case=name),self.assertRaisesRegex(ValueError,message):
                 GPUSimulator().evaluate(torch.tensor(rows,device='cuda',dtype=torch.float32),
                     torch.ones((1,2,2),device='cuda'),params,[SymbolConfig()],precision=32)
+
+    def test_padded_parameter_rows_match_dense_and_validate_only_selected_columns(self):
+        engine = GPUSimulator()
+        for bits,dtype in ((32,torch.float32),(64,torch.float64)):
+            prices = torch.full((1,7,4),100.,device='cuda',dtype=dtype)
+            analysis = torch.ones((1,7,2),device='cuda',dtype=dtype)
+            def run(params):
+                return engine.evaluate(prices,analysis,params,[SymbolConfig()],precision=bits)
+            padded = torch.full((66,6),float('nan'),device='cuda',dtype=dtype)
+            selected = padded[1:,2:3]
+            selected[:,0] = torch.linspace(0.1,1.,65,device='cuda',dtype=dtype)
+            dense = run(selected.contiguous())
+            for params in (selected,selected[::2],selected[:1].expand(65,-1)):
+                actual = run(params)
+                expected = run(params.contiguous())
+                self.assertTrue(torch.equal(actual.stats,expected.stats))
+                self.assertTrue(torch.equal(actual.positions,expected.positions))
+            self.assertGreater(dense.field('trade_count').sum().item(),0)
+            selected[-1,0] = float('nan')
+            with self.assertRaisesRegex(ValueError,'Candidate parameters'):
+                run(selected)
+
     def test_public_momentum_decisions_match_existing_python_example(self):
         from types import SimpleNamespace
         cpu=_load(_PROJECT/'sys/data/common/trading_strategies/example_momentum/strategy.py','_gpu_momentum_cpu').Strategy()
@@ -213,6 +236,35 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
         output=torch.empty((8,3),device='cuda')
         compile_kernel(source,'check_momentum',device=market.device)(1,1,(market,analysis,positions,parameters,output))
         self.assertEqual(output.cpu().tolist(),expected)
+
+    @unittest.skipUnless(os.environ.get('ATM_VERIFY_BULK')=='confirm', 'requires the pre-optimization Git revision')
+    def test_single_symbol_lot_and_liquidation_boundaries(self):
+        from test_gpu_portfolio_speed import previous_engine
+        before,after=previous_engine(before_bulk=True),GPUSimulator()
+        # At a price of 100, an allocation of 100 and whole lots, target 0.5
+        # at 2x opens one lot. Exercise both sides of the next lot boundary.
+        rows=[[100,101,99,100]]*3+[[100,150,50,100],[100,150.01,49.99,100],
+                                   [100,250,1,100],[100,101,99,100]]
+        prices=torch.tensor([rows],device='cuda',dtype=torch.float64)
+        for bits in (32,64):
+            for leverage in (1,2):
+                config=SymbolConfig(leverage=leverage,quantity_precision=0,max_allocation=100,
+                                    price_precision=2,market_fee=0,limit_fee=0)
+                for direction in (-1,1):
+                    with self.subTest(precision=bits,side=direction,leverage=leverage):
+                        signals=[[[direction,x] for x in (1/leverage,.999,1,1,1,0,0)]]
+                        # FP64 runs individual examples only, never parameter search.
+                        for weight in (1.,.999999,.999,.5):
+                            def run(engine):
+                                trace=torch.empty((len(rows),3),device='cuda',dtype=torch.float64)
+                                result=engine.evaluate(prices,signals,[[weight]],[config],precision=bits,trace=trace)
+                                return result.stats,result.positions,trace
+                            expected,actual=run(before),run(after)
+                            for left,right in zip(expected,actual):
+                                self.assertEqual(left.cpu().numpy().tobytes(),right.cpu().numpy().tobytes())
+                            if weight==1. and (direction<0 or leverage==2):
+                                self.assertGreater(actual[0][0,STAT_FIELDS.index('liquidation_count')].item(),0)
+
     def test_fsl_close_market_and_immediate_distances_against_liquidation(self):
         rows=[[[100,101,99,100],[100,101,99,100],[100,101,40,49]]]
         signals=[[[1,.1],[1,.1],[1,.1]]]

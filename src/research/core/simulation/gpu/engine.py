@@ -23,7 +23,8 @@ POSITION_FIELDS = ('quantity', 'entry_price', 'isolated_wallet', 'allocated_bala
 
 _VALIDATION_SOURCE = '''
 extern "C" __global__ void validate_inputs(const real* prices,const real* parameters,
- int* errors,long long rows,long long values,int positive_parameters) {
+ int* errors,long long rows,long long values,int positive_parameters,
+ int parameter_columns,int parameter_stride) {
  long long total=rows>values?rows:values;
  for(long long i=(long long)blockIdx.x*blockDim.x+threadIdx.x;i<total;
      i+=(long long)gridDim.x*blockDim.x) {
@@ -34,7 +35,9 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
    if(!(h>=o&&h>=c&&l<=o&&l<=c)) flags|=2;
   }
   if(i<values) {
-   real p=parameters[i];
+   long long offset=parameter_stride==parameter_columns?i:
+       (i/parameter_columns)*parameter_stride+i%parameter_columns;
+   real p=parameters[offset];
    if(!isfinite(p)) flags|=4;
    if(positive_parameters && !(p>0)) flags|=8;
   }
@@ -44,15 +47,21 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
 '''
 
 
-def _validate_data(prices, candidates, precision, positive_parameters):
+def _validate_data(prices, candidates, precision, positive_parameters,
+                   parameter_buffer=None, parameter_stride=None):
     """Validate all input values with one four-byte reduction, no boolean history."""
     flags=torch.zeros((1,),device=prices.device,dtype=torch.int32)
     source='typedef '+('float' if precision==32 else 'double')+' real;\n'+_VALIDATION_SOURCE
     kernel=compile_kernel(source,'validate_inputs',device=prices.device)
     rows=prices.numel()//4;values=candidates.numel()
+    columns=candidates.shape[-1]
+    if parameter_buffer is None:
+        parameter_buffer=candidates
+    if parameter_stride is None:
+        parameter_stride=columns
     kernel(min(65535,(max(rows,values)+255)//256),256,
-           (prices,candidates,flags,ctypes.c_longlong(rows),ctypes.c_longlong(values),
-            ctypes.c_int(positive_parameters)))
+           (prices,parameter_buffer,flags,ctypes.c_longlong(rows),ctypes.c_longlong(values),
+            ctypes.c_int(positive_parameters),ctypes.c_int(columns),ctypes.c_int(parameter_stride)))
     error=flags.item()
     if error&4:raise ValueError('Candidate parameters must be finite')
     if error&8:raise ValueError('example_momentum threshold and quantity must be positive')
@@ -159,7 +168,8 @@ class GPUSimulator:
         device = prices.device
         def tensor(value):
             return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
-        prices, analysis, candidates = tensor(prices), tensor(analysis), tensor(candidates)
+        prices, analysis = tensor(prices), tensor(analysis)
+        candidates=torch.as_tensor(candidates,dtype=dtype,device=device)
         if analysis.shape != (symbols, bars, strategy.feature_count):
             raise ValueError('analysis shape does not match strategy feature contract')
         if candidates.ndim == 2:
@@ -170,7 +180,24 @@ class GPUSimulator:
             raise ValueError('candidates must have shape [C,P] or [C,S,P]')
         if candidates.shape[-1] != strategy.parameter_count or not candidates.shape[0]:
             raise ValueError('Candidate parameter count does not match strategy')
-        _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'))
+        parameter_stride=strategy.parameter_count
+        if parameter_stride>2147483647:
+            raise ValueError('Candidate parameter count exceeds the CUDA int32 index range')
+        if (symbols==1 and candidates.ndim==2 and candidates.layout==torch.strided
+                and candidates.stride(1)==1 and
+                parameter_stride<=candidates.stride(0)<=2147483647):
+            parameter_stride=candidates.stride(0)
+            # Retain the original storage offset; expose only the span from the
+            # first parameter to the last, so the launch sees a contiguous view
+            # without materializing a packed candidate copy. Validation below
+            # visits logical columns and never examines inter-row padding.
+            span=(candidates.shape[0]-1)*parameter_stride+strategy.parameter_count
+            parameter_buffer=candidates.as_strided((span,),(1,))
+        else:
+            candidates=candidates.contiguous()
+            parameter_buffer=candidates
+        _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'),
+                       parameter_buffer,parameter_stride)
         config_values=[c.values() for c in configs]
         config_tensor = tensor(config_values)
         max_tiers = max(len(c.maintenance_tiers) for c in configs)
@@ -209,7 +236,8 @@ class GPUSimulator:
                 if math.isinf(value):
                     return '((real)__int_as_float(0x7f800000))'
                 return '((real)'+repr(value)+')'
-            specialization='#define THETA_SPECIALIZED 1\n'
+            specialization=('#define THETA_SPECIALIZED 1\n'+
+                            f'#define THETA_SAME_STOPS {int(config_values[0][11]==config_values[0][12])}\n')
             specialization+='\n'.join(f'#define THETA_CONFIG_{i} {literal(value)}' for i,value in enumerate(configs[0].values()))+'\n'
             specialization+='#define THETA_TIER_VALUES '+','.join(literal(value) for row in tiers[0] for value in row)+'\n'
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
@@ -229,10 +257,10 @@ class GPUSimulator:
         if block_size>kernel.maxBlock:
             raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
-        kernel((count+block_size-1)//block_size, block_size, (prices, analysis, candidates, config_tensor, tier_tensor,
+        kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, trace if trace is not None else stats,
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
-               ctypes.c_int(strategy.feature_count), ctypes.c_int(strategy.parameter_count),
+               ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)))
         return GPUResult(stats, positions)
