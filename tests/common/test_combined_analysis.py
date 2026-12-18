@@ -21,7 +21,7 @@ class CombinedAnalysisTests(unittest.TestCase):
         import torch
         from common.neural_networks.inference import createInferenceModel, createModel
         from common.neural_networks.features import evaluateNNA
-        module = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        module = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         metadata = {'formatVersion': 2, 'analysisScope': 'interval', 'neuralNetworkType': 'MLP',
                     'nKlines': 3, 'hiddenSize': 4, 'device': 'cpu',
                     'inputs': [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]}
@@ -347,7 +347,7 @@ class CombinedAnalysisTests(unittest.TestCase):
         import numpy as np
         import torch
         from common.neural_networks.inference import createModel, createInferenceModel
-        module = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        module = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         metadata = {'formatVersion': 1, 'neuralNetworkType': 'MLP', 'nKlines': 2,
                     'hiddenSize': 3, 'device': 'cpu'}
         trained = createModel(metadata)

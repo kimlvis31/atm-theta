@@ -16,6 +16,7 @@ TEST_MODULES = {
     'test_log_viewer': Path('common/test_log_viewer.py'),
     'test_model_store': Path('common/test_model_store.py'),
     'test_neural_inference': Path('common/test_neural_inference.py'),
+    'test_analysis_packages': Path('common/test_analysis_packages.py'),
     'test_combined_analysis': Path('common/test_combined_analysis.py'),
     'test_trading_context': Path('common/test_trading_context.py'),
     'test_trading_strategy': Path('common/test_trading_strategy.py'),

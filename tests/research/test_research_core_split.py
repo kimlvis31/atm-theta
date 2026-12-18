@@ -480,7 +480,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
         targets = ('kline', 'depth', 'aggTrade', 'metric')
         now = 1080
         calls = []
-        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         def model(scope, inputs, length):
             metadata = {'formatVersion': 2, 'analysisScope': scope, 'neuralNetworkType': 'MLP',
                         'nKlines': length, 'hiddenSize': 2, 'device': 'cpu', 'inputs': inputs}

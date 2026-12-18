@@ -66,7 +66,7 @@ class NeuralInferenceTests(unittest.TestCase):
 
     def test_interval_nna_to_combined_analysis_to_combined_nna(self):
         from common.market_analysis.analysis_order import CombinedAnalysis
-        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         intervalMetadata = dict(self.metadata(), formatVersion = 2, analysisScope = 'interval', nKlines = 1,
                                 inputs = [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}])
         intervalModel = createInferenceModel(dict(intervalMetadata, stateDict = createModel(intervalMetadata).state_dict()))

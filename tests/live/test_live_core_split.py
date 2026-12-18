@@ -176,7 +176,7 @@ class LiveCoreSplitTests(unittest.TestCase):
         import math
         import torch
         from common.neural_networks.inference import createModel, createInferenceModel
-        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         constants = nna.constants
         self.assertEqual(nna.get_maximum_market_data_reference_length({'NNA_Master': True}), 2)
         self.assertEqual(nna.get_maximum_market_data_reference_length({'NNA_Master': False}), 0)
@@ -224,7 +224,7 @@ class LiveCoreSplitTests(unittest.TestCase):
         targets = ('kline', 'depth', 'aggTrade', 'metric')
         now = 1080
         calls = []
-        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis')
+        nna = importlib.import_module('data.common.market-analysis.neural_network_analysis.analysis')
         def model(scope, inputs, length):
             metadata = {'formatVersion': 2, 'analysisScope': scope, 'neuralNetworkType': 'MLP',
                         'nKlines': length, 'hiddenSize': 2, 'device': 'cpu', 'inputs': inputs}

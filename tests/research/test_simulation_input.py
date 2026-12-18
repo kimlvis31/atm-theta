@@ -309,8 +309,8 @@ class SimulationInputTests(unittest.TestCase):
         # module imports. IPC, aggregation and clock dependencies stay in memory.
         analyses = {}
         analysisDir = _PROJECT / 'sys/data/common/market-analysis'
-        for path in analysisDir.glob('*.py'):
-            if path.stem == 'template':
+        for path in analysisDir.glob('*/analysis.py'):
+            if path.parent.name == 'template':
                 continue
             tree = ast.parse(path.read_text(encoding = 'utf-8'))
             constants = {}

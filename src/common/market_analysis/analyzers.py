@@ -32,19 +32,25 @@ def registerCombinedAnalysisModule(module):
         raise ValueError('Duplicate combined analysis code: ' + code)
     COMBINED_ANALYSES[code] = {'CODE': code, 'FN_GENERATE': generate}
 
-analysis_modules_dir = os.listdir(os.path.join(path_PROJECT, 'sys', 'data', 'common', 'market-analysis'))
-for file in analysis_modules_dir:
-    #File Type & Template Check
-    try:
-        file_name, file_type = file.split(".")
-        if file_type != 'py':       continue
-        if file_name == 'template': continue
-    except:
-        continue
+def getAnalysisModuleNames(directory):
+    """Discover packaged analyses and legacy user supplied Python modules."""
+    packages = {name for name in os.listdir(directory)
+                if name != 'template' and os.path.isdir(os.path.join(directory, name))
+                and os.path.isfile(os.path.join(directory, name, 'analysis.py'))}
+    for name in os.listdir(directory):
+        if name in packages:
+            yield name + '.analysis'
+        elif (name.endswith('.py') and name not in ('template.py', '__init__.py')
+              and name[:-3] not in packages and os.path.isfile(os.path.join(directory, name))):
+            yield name[:-3]
+
+
+analysis_modules_path = os.path.join(path_PROJECT, 'sys', 'data', 'common', 'market-analysis')
+for module_name in getAnalysisModuleNames(analysis_modules_path):
 
     #File Read
     try:
-        module        = importlib.import_module(f"data.common.market-analysis.{file_name}")
+        module        = importlib.import_module(f"data.common.market-analysis.{module_name}")
         if getattr(module, 'ANALYSIS_SCOPE', None) == 'combined':
             registerCombinedAnalysisModule(module)
             continue
