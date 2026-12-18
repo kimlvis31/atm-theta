@@ -48,6 +48,69 @@ def _stats(conn, schema, sql):
 
 
 class LiveMultisymbolLoad(unittest.TestCase):
+    def test_public_open_interest_window(self):
+        """Observe three closed public five-minute buckets with one request."""
+        if os.environ.get('ATM_MULTI_OI_WINDOW') != 'confirm':
+            self.skipTest('Requires explicit ATM_MULTI_OI_WINDOW=confirm')
+        import math
+        import re
+        import requests
+
+        symbol = os.environ.get('ATM_MULTI_OI_SYMBOL', '')
+        bucket_text = os.environ.get('ATM_MULTI_OI_BUCKET', '')
+        if not re.fullmatch(r'[A-Z0-9]+USDT', symbol) or not re.fullmatch(r'[0-9]{1,12}', bucket_text):
+            self.fail('Invalid public observation selection')
+        bucket = int(bucket_text)
+        now = int(time.time())
+        if bucket % 300 or bucket - 300 < now - 30 * 86400 or bucket + 600 > now:
+            self.fail('Selection must contain three closed five-minute buckets within 30 days')
+        keys = (bucket - 300, bucket, bucket + 300)
+        observed = {key: {'present': False, 'open_interest_finite': False,
+                          'value_finite': False} for key in keys}
+        status = None
+        retry_after = False
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.auth = None
+                session.mount('https://', requests.adapters.HTTPAdapter(max_retries=0))
+                with session.get(
+                    'https://fapi.binance.com/futures/data/openInterestHist',
+                    params={'symbol': symbol, 'period': '5m', 'limit': 3,
+                            'startTime': keys[0] * 1000, 'endTime': (keys[-1] + 300) * 1000 - 1},
+                    timeout=(3, 5), allow_redirects=False,
+                ) as response:
+                    status = response.status_code
+                    retry_after = 'Retry-After' in response.headers
+                    if 200 <= status < 300:
+                        payload = response.json()
+                        if not isinstance(payload, list):
+                            raise ValueError()
+                        for row in payload:
+                            if not isinstance(row, dict) or row.get('symbol') != symbol:
+                                raise ValueError()
+                            stamp = row.get('timestamp')
+                            if type(stamp) is not int or stamp % 1000 or stamp // 1000 not in observed:
+                                continue
+                            def finite(value):
+                                try:
+                                    return not isinstance(value, bool) and math.isfinite(float(value))
+                                except (TypeError, ValueError, OverflowError):
+                                    return False
+                            observed[stamp // 1000] = {
+                                'present': True,
+                                'open_interest_finite': finite(row.get('sumOpenInterest')),
+                                'value_finite': finite(row.get('sumOpenInterestValue')),
+                            }
+        except Exception:
+            _emit('public_open_interest_window', http_status=status, retry_after_present=retry_after,
+                  buckets=list(observed.values()))
+            self.fail('Public observation failed; stopped without retry; details suppressed')
+        _emit('public_open_interest_window', http_status=status, retry_after_present=retry_after,
+              buckets=list(observed.values()))
+        if not 200 <= status < 300:
+            self.fail('Public request stopped without retry')
+
     def test_public_open_interest_history_compare(self):
         """Three public requests only; independent of the load observation mode."""
         if os.environ.get('ATM_MULTI_OI_COMPARE') != 'confirm':
