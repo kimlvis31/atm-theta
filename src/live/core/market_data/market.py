@@ -904,42 +904,73 @@ class Worker:
                 not -_STORAGE_TIME_BOUND_MAX <= value <= _STORAGE_TIME_BOUND_MAX for value in timestamps):
             return (rows,)
         # Dense pages keep their original SELECT; sort only when a week-sized
-        # gap is possible, and split at most three times at the largest actual gaps.
+        # gap is possible, and split at every actual gap larger than a week.
         if max(timestamps)-min(timestamps) <= 7*86400:
             return (rows,)
         ordered = sorted(set(timestamps))
-        gaps = []
-        for first, last in zip(ordered, ordered[1:]):
-            if last-first > 7*86400:
-                gaps.append((last-first, first))
-        if not gaps:
+        pages = [[]]
+        groups = {}
+        previous = ordered[0]
+        for timestamp in ordered:
+            if timestamp-previous > 7*86400:
+                pages.append([])
+            groups[timestamp] = len(pages)-1
+            previous = timestamp
+        if len(pages) == 1:
             return (rows,)
-        gaps.sort(key=lambda gap: gap[0], reverse=True)
-        split_at = sorted(first for gap, first in gaps[:3])
-        if 2 < len(split_at):
-            first, middle, last = split_at
-            return ([row for row in rows if row[0] <= first],
-                    [row for row in rows if first < row[0] <= middle],
-                    [row for row in rows if middle < row[0] <= last],
-                    [row for row in rows if row[0] > last])
-        if 1 < len(split_at):
-            first, last = split_at
-            return ([row for row in rows if row[0] <= first],
-                    [row for row in rows if first < row[0] <= last],
-                    [row for row in rows if row[0] > last])
-        split_at = split_at[0]
-        return ([row for row in rows if row[0] <= split_at],
-                [row for row in rows if row[0] > split_at])
+        for row in rows:
+            pages[groups[row[0]]].append(row)
+        return tuple(pages)
+
+    def __storageMetricTimeBoundedQuery(self, query, column, rows, pages = None):
+        if pages is None:
+            pages = self.__storageReadPages(rows)
+        if len(pages) == 1:
+            return self.__storageTimeBoundedQuery(query, column, pages[0])
+        # Split pages contain only validated safe integers; keep one VALUES join.
+        prefix, separator, suffix = query.partition('FROM metrics ')
+        if not separator or not suffix.startswith(column.partition('.')[0]+' JOIN '):
+            raise ValueError('Metric storage query is missing its expected table join')
+        columns = 'time,symbol,open_interest,open_interest_value,long_short_ratio'
+        if column == 'm.time':
+            columns += ',t_open,t_close,mtype'
+        selects = []
+        for page in pages:
+            timestamps = list(map(_STORAGE_ROW_TIME, page))
+            first, last = min(timestamps), max(timestamps)
+            select = f'SELECT {columns} FROM metrics WHERE time'
+            if first == last:
+                select += f'=to_timestamp({first})'
+            else:
+                select += f' BETWEEN to_timestamp({first}) AND to_timestamp({last})'
+            selects.append(select)
+        return prefix+'FROM ('+' UNION ALL '.join(selects)+') '+suffix
+
+    def __storageMetricPointReadQuery(self, condition, rows, pages = None):
+        if pages is None:
+            pages = self.__storageReadPages(rows)
+        if len(pages) < 2 or any(type(row[1]) is not str for row in rows):
+            return None
+        if len({(row[0], row[1]) for row in rows}) != len(rows):
+            return None
+        selects = []
+        symbols = []
+        for page in pages:
+            timestamp = page[0][0]
+            if any(row[0] != timestamp for row in page):
+                return None
+            selects.append('SELECT symbol,t_open,t_close,mtype,open_interest,open_interest_value,long_short_ratio '
+                           f'FROM metrics WHERE time=to_timestamp({timestamp}) AND symbol IN %s')
+            symbols.append(tuple(row[1] for row in page))
+        return ('SELECT m.symbol,m.t_open,m.t_close FROM ('+' UNION ALL '.join(selects)+') m WHERE '+condition,
+                tuple(symbols))
 
     def __storageDiagnosticCount(self, pgCursor, target, diagnostic, diagnostic_template, page):
-        pages = self.__storageReadPages(page) if target == 'metric' else (page,)
-        conflicts = 0
-        for read_page in pages:
-            diagnostic_bounded = self.__storageTimeBoundedQuery(diagnostic, 'stored.time', read_page)
-            execute_values(cur=pgCursor, sql=diagnostic_bounded, argslist=read_page,
-                           template=diagnostic_template, page_size=1000)
-            conflicts += pgCursor.fetchone()[0]
-        return conflicts
+        bounded_query = self.__storageMetricTimeBoundedQuery if target == 'metric' else self.__storageTimeBoundedQuery
+        diagnostic_bounded = bounded_query(diagnostic, 'stored.time', page)
+        execute_values(cur=pgCursor, sql=diagnostic_bounded, argslist=page,
+                       template=diagnostic_template, page_size=1000)
+        return pgCursor.fetchone()[0]
 
     def __writeStorageRows(self, pgCursor, target, rows, insertStatus = None):
         if insertStatus is not None:
@@ -1257,19 +1288,24 @@ class Worker:
                                                               any(value is not None for value in row[4:7])):
                     incomplete.setdefault(row[1], []).append([row[2], row[3]])
             partial_rows = []
+        condition = (f"(m.mtype={FORMATTEDDATATYPE_INCOMPLETE} OR "
+                     "((m.open_interest IS NULL OR m.open_interest_value IS NULL OR m.long_short_ratio IS NULL) AND "
+                     "(m.open_interest IS NOT NULL OR m.open_interest_value IS NOT NULL OR m.long_short_ratio IS NOT NULL)))")
         query = ("WITH incoming(time,symbol) AS (VALUES %s) "
                  "SELECT m.symbol,m.t_open,m.t_close FROM metrics m JOIN incoming i ON m.time=i.time AND m.symbol=i.symbol "
-                 f"WHERE (m.mtype={FORMATTEDDATATYPE_INCOMPLETE} OR "
-                 "((m.open_interest IS NULL OR m.open_interest_value IS NULL OR m.long_short_ratio IS NULL) AND "
-                 "(m.open_interest IS NOT NULL OR m.open_interest_value IS NOT NULL OR m.long_short_ratio IS NOT NULL)))")
+                 "WHERE "+condition)
         for offset in range(0, len(partial_rows), 1000):
             page = [(r[0], r[1]) for r in partial_rows[offset:offset+1000]]
-            for read_page in self.__storageReadPages(page):
-                query_bounded = self.__storageTimeBoundedQuery(query, 'm.time', read_page)
-                execute_values(cur=pgCursor, sql=query_bounded, argslist=read_page,
+            pages = self.__storageReadPages(page)
+            point_query = self.__storageMetricPointReadQuery(condition, page, pages)
+            if point_query is None:
+                query_bounded = self.__storageMetricTimeBoundedQuery(query, 'm.time', page, pages)
+                execute_values(cur=pgCursor, sql=query_bounded, argslist=page,
                                template='(to_timestamp(%s), %s)', page_size=1000)
-                for symbol, start, end in pgCursor.fetchall():
-                    incomplete.setdefault(symbol, []).append([start, end])
+            else:
+                pgCursor.execute(*point_query)
+            for symbol, start, end in pgCursor.fetchall():
+                incomplete.setdefault(symbol, []).append([start, end])
         for symbol, ranges in recovered.items():
             previous = updates.get(symbol, self.__marketData[symbol]['metrics_dummyRanges'])
             remaining = self.__subtractMetricRanges(previous, self.__mergeStorageRanges(None, ranges))

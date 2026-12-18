@@ -31,6 +31,9 @@ Both variants report observed middle-lock results; baseline must wait and curren
 must avoid the unrelated middle lock.
 Timing uses 16 randomized, balanced pairs in other modes and 48 in FOUR;
 resets and verification are untimed.
+ATM_DIAG_STORAGE_DYNAMIC=1 independently compares fixed 555cc1a with the real
+on-disk candidate for 1/3/4/5/10/30 scattered Metric windows, 240 rows each and
+16 balanced pairs per SQL path; the candidate must avoid unrelated middle locks.
 Run: python tests/run_tests.py test_live_history_writer
 
 The caller owns the approved ephemeral container. No files, Docker commands,
@@ -504,33 +507,42 @@ class StorageChunkBoundsTests(unittest.TestCase):
 
         worker = market.Worker.__new__(market.Worker)
         chunk = 604800
-        starts = (1641427200, 1738195200, 1744243200, 1752710400, 1752710400+20*604800)
+        starts = (1641427200, 1738195200, 1744243200, 1752710400)+tuple(
+            1752710400+index*20*chunk for index in range(1, 27))
         _, _, diagnostic, template = worker._Worker__storageConflictQueries('metric')
-        for windows in (3, 4, 5):
-            with self.subTest(windows=windows):
-                ordered = [(start+60, f'OFFLINE_{symbol:02d}', start+60, start+119,
+        for windows, mixed in ((3, False), (4, False), (5, False), (10, False), (30, False), (5, True)):
+            with self.subTest(windows=windows, mixed=mixed):
+                ordered = [(start+offset, f'OFFLINE_{symbol:02d}', start+offset, start+offset+59,
                             10., 20., 3., market.FORMATTEDDATATYPE_FETCHED)
-                           for start in starts[:windows] for symbol in range(50)]
+                           for index, start in enumerate(starts[:windows])
+                           for offset in ((60, 120) if mixed and index % 2 == 0 else (60,))
+                           for symbol in range(min(50, 240//windows//(2 if mixed else 1)))]
                 # Preserve an unsorted input, including each group's row order.
                 rows = ordered[::2][::-1]+ordered[1::2]
                 original = list(rows)
                 pages = worker._Worker__storageReadPages(rows)
-                self.assertLessEqual(len(pages), 4, 'Read splitting must remain bounded to four pages')
                 self.assertEqual(Counter(row for page in pages for row in page), Counter(rows))
                 calls = []
+                intervals = []
                 cursor = SimpleNamespace(fetchone=lambda: (len(calls[-1][0]),))
 
                 def observe_values(*, cur, sql, argslist, template, page_size):
                     self.assertIs(cur, cursor)
+                    self.assertIs(argslist, rows, 'UNION ALL must use the original whole input page')
                     self.assertEqual(template, expected_template)
                     self.assertEqual(page_size, 1000)
-                    self.assertIn('FROM metrics stored JOIN (VALUES %s)', sql)
-                    bounds = re.search(r'AND stored.time BETWEEN to_timestamp\((\d+)\) '
-                                       r'AND to_timestamp\((\d+)\)$', sql)
-                    self.assertIsNotNone(bounds)
-                    first, last = map(int, bounds.groups())
+                    self.assertIn('stored JOIN (VALUES %s)', sql)
+                    self.assertIn('FROM metrics', sql)
+                    bounds = [tuple(map(int, pair)) for pair in re.findall(
+                        r'(?<![\w.])(?:stored\.)?time BETWEEN to_timestamp\((\d+)\) AND to_timestamp\((\d+)\)', sql)]
+                    bounds.extend((int(tick), int(tick)) for tick in re.findall(
+                        r'(?<![\w.])(?:stored\.)?time\s*=\s*to_timestamp\((\d+)\)', sql))
+                    self.assertTrue(bounds)
+                    intervals.extend(bounds)
+                    first, last = min(low for low, high in bounds), max(high for low, high in bounds)
                     self.assertEqual((first, last),
                                      (min(row[0] for row in argslist), max(row[0] for row in argslist)))
+                    self.assertTrue(all(any(low <= row[0] <= high for low, high in bounds) for row in argslist))
                     calls.append((list(argslist), first, last))
 
                 expected_template = template
@@ -540,28 +552,53 @@ class StorageChunkBoundsTests(unittest.TestCase):
                     count = worker._Worker__storageDiagnosticCount(
                         cursor, 'metric', diagnostic, template, rows)
                 self.assertEqual(count, len(rows), 'Every mocked per-row conflict must be accumulated')
-                self.assertEqual([page for page, _, _ in calls], list(pages))
+                # UNION ALL represents every read group in one original-page query.
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(sorted(intervals), sorted(
+                    (min(row[0] for row in page), max(row[0] for row in page)) for page in pages))
                 self.assertEqual(Counter(row for page, _, _ in calls for row in page), Counter(rows))
                 self.assertEqual(rows, original)
-                for page, _, _ in calls:
+                for page in pages:
                     keys = {row[0] for row in page}
                     self.assertEqual(page, [row for row in rows if row[0] in keys])
                 candidates = range(starts[0], starts[windows-1]+chunk, chunk)
                 covered = {start for start in candidates
-                           if any(first < start+chunk and last >= start for _, first, last in calls)}
+                           if any(first < start+chunk and last >= start for first, last in intervals)}
                 middle = sorted(covered-set(starts[:windows]))
-                if windows == 4:
-                    self.assertFalse(middle, 'Four disjoint windows must avoid intermediate chunks')
-                    self.assertEqual(covered, set(starts[:windows]))
-                groups = [[starts.index(tick-60)+1 for tick in sorted({row[0] for row in page})]
+                self.assertFalse(middle, 'Disjoint windows must avoid intermediate chunks')
+                self.assertEqual(covered, set(starts[:windows]))
+                if mixed:
+                    self.assertTrue(any(len({row[0] for row in page}) > 1 for page in pages))
+                    self.assertTrue(all(any(start+60 <= first <= last <= start+120
+                                            for start in starts[:windows]) for first, last in intervals),
+                                    'Mixed multi-time ranges must not swallow any intervening gap')
+                groups = [[next(index+1 for index, start in enumerate(starts) if start <= tick < start+chunk)
+                           for tick in sorted({row[0] for row in page})]
                           for page, _, _ in calls]
-                # The five-window case reports coverage without requiring any
-                # particular residual gap; row preservation and the cap apply.
-                print(f'OFFLINE_METRIC windows={windows} input_rows={len(rows)} '
+                print(f'OFFLINE_METRIC windows={windows} mixed_multi_time={mixed} input_rows={len(rows)} '
                       f'groups={groups} query_count={len(calls)} covered_chunks={len(covered)} '
                       f'covered_middle_chunks={len(middle)} middle_chunk_starts={middle} '
                       f'input_preserved={rows == original} all_rows_visited={count == len(rows)}; '
                       'synthetic query bounds only; no DB plan, lock wait or timing claim', flush=True)
+
+        for label, ticks in (('seven_days', (0, chunk)), ('seven_days_plus_one', (0, chunk+1)),
+                             ('thirty_windows', tuple(index*2*chunk for index in range(30)))):
+            rows = [(1641427200+tick, f'ORDER_{index}') for index, tick in enumerate(ticks)]
+            rows = rows[::-1]+rows[::2]  # Duplicate timestamps and rows retain multiplicity.
+            original = list(rows)
+            pages = worker._Worker__storageReadPages(rows)
+            self.assertEqual(Counter(row for page in pages for row in page), Counter(rows))
+            self.assertEqual(rows, original)
+            for page in pages:
+                keys = {row[0] for row in page}
+                self.assertEqual(page, [row for row in rows if row[0] in keys])
+            if label == 'seven_days':
+                self.assertEqual(len(pages), 1)
+                self.assertIs(pages[0], rows)
+            else:
+                self.assertEqual(len(pages), 2 if label == 'seven_days_plus_one' else 30)
+            print(f'OFFLINE_METRIC boundary={label} rows={len(rows)} groups={len(pages)} '
+                  'all_rows_preserved=True order_preserved=True', flush=True)
 
     @staticmethod
     def diagnostic_count(worker, cursor, target, rows):
@@ -580,6 +617,204 @@ class StorageChunkBoundsTests(unittest.TestCase):
                 execute_values(cursor, bounded, page, template=template, page_size=1000)
                 total += cursor.fetchone()[0]
         return total
+
+    def testDynamicStorageQueriesAgainstFixedBaseline(self):
+        if os.environ.get('ATM_DIAG_STORAGE_DYNAMIC') != '1':
+            self.skipTest('Requires ATM_DIAG_STORAGE_DYNAMIC=1 and the approved isolated lab')
+        import random
+        import statistics
+        import subprocess
+        import types
+        import psycopg2
+        from psycopg2 import sql
+        from psycopg2.extras import execute_values
+        from edge_inputs import lab
+        from live.core.market_data import market
+
+        source = Path(market.__file__).resolve()
+        root = Path(subprocess.check_output(
+            ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        revision = subprocess.check_output(
+            ['git', '-C', str(root), 'rev-parse', '555cc1a^{commit}'], text=True).strip()
+        baseline = subprocess.check_output(['git', '--no-replace-objects', '-C', str(root), 'show',
+                                            revision+':'+source.relative_to(root).as_posix()])
+        original = types.ModuleType('_storage_dynamic_fixed_baseline')
+        original.__file__ = str(source)
+        exec(compile(baseline, str(source)+'@'+revision, 'exec'), original.__dict__)
+        variants = {'old': original, 'new': market}
+        chunk, base, count, pairs = 604800, 1641427200, 240, 16
+        symbols = [f'DYNAMIC_{index:03d}' for index in range(count)]
+        symbols[0] = 'DYNAMIC_"quote\'_%_한글'
+        decoy_symbol = 'DYNAMIC_UNREQUESTED'
+        test_case = self
+
+        class CheckedReadbackCursor(psycopg2.extensions.cursor):
+            def fetchall(cursor):
+                rows = super().fetchall()
+                test_case.assertFalse(any(row and row[0] == decoy_symbol for row in rows),
+                                      'Metric readback returned an unrequested decoy symbol')
+                return rows
+
+        paths = ('metric_conflict', 'metric_readback', 'write_metric')
+        fetched, partial = market.FORMATTEDDATATYPE_FETCHED, market.FORMATTEDDATATYPE_INCOMPLETE
+        with lab() as (settings, schema):
+            conn, locker = psycopg2.connect(**settings), psycopg2.connect(**settings)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("SELECT job_id FROM timescaledb_information.jobs WHERE hypertable_schema=%s "
+                                "AND proc_name='policy_compression'", (schema,))
+                    for job, in cur.fetchall():
+                        cur.execute('SELECT alter_job(%s,scheduled=>false)', (job,))
+                    cur.execute("SELECT set_chunk_time_interval('metrics'::regclass, INTERVAL '7 days')")
+                    # A real unrelated chunk in every gap, including the last
+                    # gap retained by the fixed baseline's three-split cap.
+                    execute_values(cur, 'INSERT INTO metrics(time,symbol) VALUES %s',
+                                   [(base+(2*index+1)*chunk+60, 'DYNAMIC_MIDDLE') for index in range(29)],
+                                   template='(to_timestamp(%s),%s)')
+                conn.commit()
+                for windows in (1, 3, 4, 5, 10, 30):
+                    ticks = [base+2*index*chunk+60 for index in range(windows)]
+                    per_window = count//windows
+                    coordinates = [(tick, symbols[index]) for tick in ticks for index in range(per_window)]
+                    seed, incoming = [], []
+                    for index, (tick, symbol) in enumerate(coordinates):
+                        prefix = (tick, symbol, tick, tick+59)
+                        seed.append(prefix+((10., None, None, partial), (10., 20., None, partial),
+                                             (None, None, None, market.FORMATTEDDATATYPE_EMPTY),
+                                             (10., 20., 3., fetched))[index % 4])
+                        incoming.append(prefix+((None, 20., 3., partial), (99., None, None, partial),
+                                                 (None, None, 3., partial), (99., None, 9., partial))[index % 4])
+                    incoming = incoming[::2][::-1]+incoming[1::2]
+                    pristine = list(incoming)
+                    decoys = [(tick, decoy_symbol, tick, tick+59, 10., None, None, partial) for tick in ticks]
+                    workers = {}
+                    for name, module in variants.items():
+                        worker = module.Worker.__new__(module.Worker)
+                        worker._Worker__logger = lambda **unused: None
+                        worker._Worker__marketData = {
+                            symbol: {'metrics_dummyRanges': [[tick, tick+59] for tick in ticks]}
+                            for symbol in symbols[:per_window]}
+                        workers[name] = worker
+
+                    def reset():
+                        with conn.cursor() as cur:
+                            cur.execute('DELETE FROM metrics WHERE symbol=ANY(%s)', (symbols+[decoy_symbol],))
+                            execute_values(cur, market.PGQUERY_FETCHSAVE_DATA['metric'], seed+decoys,
+                                           template=market.PGTEMPLATE_FETCHSAVE_DATA['metric'], page_size=1000)
+                        conn.commit()
+
+                    def operation(name, path, verify_readback=False):
+                        worker, updates = workers[name], {}
+                        # Inspect actual SQL rows only in untimed correctness
+                        # runs; both variants' measured cursor paths stay equal.
+                        with conn.cursor(cursor_factory=CheckedReadbackCursor if verify_readback else None) as cur:
+                            if path == 'metric_conflict':
+                                result = self.diagnostic_count(worker, cur, 'metric', incoming)
+                            else:
+                                rows, status = incoming, {}
+                                if path == 'write_metric':
+                                    rows = worker._Worker__writeStorageRows(cur, 'metric', incoming, status)
+                                worker._Worker__refreshMetricDummyRanges(cur, rows, updates, status.get('fresh', False))
+                                result = updates
+                        conn.commit()
+                        return result
+
+                    # Full committed rows plus recovery updates must agree for
+                    # every path, before timings are accepted as comparable.
+                    for path in paths:
+                        snapshots = {}
+                        for name in variants:
+                            reset()
+                            result = operation(name, path, verify_readback=True)
+                            with conn.cursor() as cur:
+                                cur.execute('SELECT * FROM metrics WHERE symbol=ANY(%s) ORDER BY time,symbol', (symbols,))
+                                disk = cur.fetchall()
+                                cur.execute('SELECT extract(epoch FROM range_start)::bigint, '
+                                            'extract(epoch FROM range_end)::bigint FROM timescaledb_information.chunks '
+                                            'WHERE hypertable_schema=%s AND hypertable_name=\'metrics\'', (schema,))
+                                bounds = cur.fetchall()
+                            conn.rollback()
+                            self.assertEqual(len(disk), count)
+                            self.assertTrue(all(high-low == chunk for low, high in bounds))
+                            for tick in ticks:
+                                self.assertIn((tick-60, tick-60+chunk), bounds)
+                            if path == 'metric_conflict':
+                                self.assertEqual(result, count//2)
+                            snapshots[name] = (disk, result)
+                            self.assertEqual(incoming, pristine)
+                        self.assertEqual(snapshots['old'], snapshots['new'],
+                                         f'Dynamic {windows}/{path}: stored rows or recovery updates differ')
+                        print(f'DYNAMIC correctness windows={windows} path={path} rows={count} '
+                              'all_disk_columns_and_updates=identical input_preserved=True '
+                              'quoted_percent_unicode_symbol=True unrequested_readback_decoys_excluded=True', flush=True)
+
+                        # Reset outside the held lock separately for each label;
+                        # an avoiding writer must not alter its peer's input.
+                        lock_start = base+(2*max(0, windows-2)+1)*chunk
+                        for name in variants:
+                            reset()
+                            with locker.cursor() as cur:
+                                cur.execute('SELECT chunk_schema,chunk_name FROM timescaledb_information.chunks '
+                                            'WHERE hypertable_schema=%s AND hypertable_name=\'metrics\' '
+                                            'AND range_start=to_timestamp(%s)', (schema, lock_start))
+                                locked = cur.fetchone()
+                                self.assertIsNotNone(locked)
+                                cur.execute(sql.SQL('LOCK TABLE {}.{} IN ACCESS EXCLUSIVE MODE').format(
+                                    sql.Identifier(locked[0]), sql.Identifier(locked[1])))
+                            began, code = time.perf_counter(), None
+                            try:
+                                with conn.cursor() as cur:
+                                    cur.execute("SET LOCAL lock_timeout='150ms'")
+                                    cur.execute("SET LOCAL statement_timeout='2000ms'")
+                                try:
+                                    operation(name, path)
+                                except psycopg2.Error as error:
+                                    code = error.pgcode
+                                    conn.rollback()
+                                print(f'DYNAMIC lock windows={windows} path={path} variant={name} '
+                                      f'pgcode={code} elapsed_s={time.perf_counter()-began:.6f} '
+                                      f'chunk={locked[0]}.{locked[1]} avoided={code is None}', flush=True)
+                                if name == 'old':
+                                    self.assertEqual(code, '55P03' if windows > 4 else None,
+                                                     'Fixed 555cc1a baseline lock outcome changed')
+                                else:
+                                    self.assertIsNone(code, 'Dynamic candidate must avoid unrelated middle chunks')
+                            finally:
+                                conn.rollback()
+                                locker.rollback()
+
+                        samples = {'old': [], 'new': []}
+                        for name in variants:
+                            reset()
+                            operation(name, path)
+                        order_seed = 20261218+windows
+                        orders = [('old', 'new')]*(pairs//2)+[('new', 'old')]*(pairs//2)
+                        random.Random(order_seed).shuffle(orders)
+                        for order in orders:
+                            for name in order:
+                                reset()
+                                began = time.perf_counter_ns()
+                                operation(name, path)
+                                samples[name].append((time.perf_counter_ns()-began)/1e6)
+                        for name, values in samples.items():
+                            print(f'DYNAMIC performance windows={windows} path={path} variant={name} '
+                                  f'n={len(values)} mean_ms={statistics.mean(values):.6f} '
+                                  f'median_ms={statistics.median(values):.6f} samples_ms={values}', flush=True)
+                        ratios = [new/old for old, new in zip(samples['old'], samples['new'])]
+                        deltas = [new-old for old, new in zip(samples['old'], samples['new'])]
+                        print(f'DYNAMIC paired windows={windows} path={path} order_seed={order_seed} '
+                              f'first_labels={[order[0] for order in orders]} '
+                              f'new_over_old_median={statistics.median(ratios):.6f} '
+                              f'new_minus_old_mean_ms={statistics.mean(deltas):.6f} ratios={ratios} deltas_ms={deltas}', flush=True)
+                print(f'DYNAMIC baseline={revision} windows=1,3,4,5,10,30 rows_per_case={count} pairs={pairs} '
+                      'scope=isolated_uncompressed_real_SQL_actual_disk_candidate; no_runtime_logic_patch; '
+                      'timings_include_commit; resets_correctness_lock_probes_excluded; '
+                      'one_warmup_per_variant_path; balanced_order; raw_samples_describe_run_noise; '
+                      'production_cumulative_locks_do_not_establish_cause', flush=True)
+            finally:
+                locker.rollback()
+                locker.close()
+                conn.close()
 
     def testMetricRangeSubtractionMatchesOriginal(self):
         import subprocess
