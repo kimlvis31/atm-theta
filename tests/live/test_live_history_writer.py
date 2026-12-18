@@ -13,7 +13,7 @@ input commits are profiled; commit completion is the comparison clock, followed
 by one final verification. In this mode progress prints every 30 seconds.
 Independent read-only mode: ATM_DIAG_WRITER_EXPLAIN=1 (no writer/container needed).
 ATM_DIAG_STORAGE_CHUNK_BOUNDS=1 compares fc85713/current Worker SQL in
-the approved isolated lab: unrelated chunk locks and 16 interleaved timing pairs.
+the approved isolated lab: unrelated chunk locks and interleaved timing pairs.
 ATM_DIAG_STORAGE_BASELINE overrides that revision. ATM_DIAG_STORAGE_SPARSE=1
 uses c1aad6f by default, two 50-symbol minutes separated by 33 weeks, and an
 unrelated locked middle chunk; baseline must wait and current behavior is reported
@@ -27,8 +27,10 @@ This models the observed three write chunks; it does not assert that the lab
 reproduces the observed 49 reads or the production transaction's exact timings.
 ATM_DIAG_STORAGE_FOUR=1 fixes baseline 8046f1d and models four observed Metric
 chunk windows with 50 rows each, seven-day lab chunks and 48 balanced timing pairs.
-Both variants report middle-lock waits or avoidance without requiring avoidance.
-Timing uses 16 randomized, balanced pairs; resets and verification are untimed.
+Both variants report observed middle-lock results; baseline must wait and current
+must avoid the unrelated middle lock.
+Timing uses 16 randomized, balanced pairs in other modes and 48 in FOUR;
+resets and verification are untimed.
 Run: python tests/run_tests.py test_live_history_writer
 
 The caller owns the approved ephemeral container. No files, Docker commands,
@@ -493,7 +495,7 @@ class StorageCompressionGateTests(unittest.TestCase):
 
 
 class StorageChunkBoundsTests(unittest.TestCase):
-    def testOfflineMetricThreeAndFourWindowReadCoverage(self):
+    def testOfflineMetricWindowReadCoverage(self):
         """Observe real read grouping/query bounds without a database or locks."""
         from collections import Counter
         from types import SimpleNamespace
@@ -502,9 +504,9 @@ class StorageChunkBoundsTests(unittest.TestCase):
 
         worker = market.Worker.__new__(market.Worker)
         chunk = 604800
-        starts = (1641427200, 1738195200, 1744243200, 1752710400)
+        starts = (1641427200, 1738195200, 1744243200, 1752710400, 1752710400+20*604800)
         _, _, diagnostic, template = worker._Worker__storageConflictQueries('metric')
-        for windows in (3, 4):
+        for windows in (3, 4, 5):
             with self.subTest(windows=windows):
                 ordered = [(start+60, f'OFFLINE_{symbol:02d}', start+60, start+119,
                             10., 20., 3., market.FORMATTEDDATATYPE_FETCHED)
@@ -513,6 +515,7 @@ class StorageChunkBoundsTests(unittest.TestCase):
                 rows = ordered[::2][::-1]+ordered[1::2]
                 original = list(rows)
                 pages = worker._Worker__storageReadPages(rows)
+                self.assertLessEqual(len(pages), 4, 'Read splitting must remain bounded to four pages')
                 self.assertEqual(Counter(row for page in pages for row in page), Counter(rows))
                 calls = []
                 cursor = SimpleNamespace(fetchone=lambda: (len(calls[-1][0]),))
@@ -547,10 +550,13 @@ class StorageChunkBoundsTests(unittest.TestCase):
                 covered = {start for start in candidates
                            if any(first < start+chunk and last >= start for _, first, last in calls)}
                 middle = sorted(covered-set(starts[:windows]))
+                if windows == 4:
+                    self.assertFalse(middle, 'Four disjoint windows must avoid intermediate chunks')
+                    self.assertEqual(covered, set(starts[:windows]))
                 groups = [[starts.index(tick-60)+1 for tick in sorted({row[0] for row in page})]
                           for page, _, _ in calls]
-                # Coverage is evidence of today's grouping, not a requirement to
-                # preserve over-reading if production later supports more splits.
+                # The five-window case reports coverage without requiring any
+                # particular residual gap; row preservation and the cap apply.
                 print(f'OFFLINE_METRIC windows={windows} input_rows={len(rows)} '
                       f'groups={groups} query_count={len(calls)} covered_chunks={len(covered)} '
                       f'covered_middle_chunks={len(middle)} middle_chunk_starts={middle} '
@@ -890,6 +896,10 @@ class StorageChunkBoundsTests(unittest.TestCase):
                                 print(f'CHUNK_BOUNDS four_observation path={label} variant={name} '
                                       f'observed={observed} lock_avoidance_success={code is None}; '
                                       'isolated synthetic lock; production cumulative locks do not establish cause', flush=True)
+                                if name == 'old':
+                                    self.assertEqual(code, '55P03', 'Fixed 8046f1d baseline must reproduce the middle chunk wait')
+                                else:
+                                    self.assertIsNone(code, 'Current four-window paths must avoid the middle chunk')
                             elif sparse or three:
                                 if three and baseline_ref == 'b15f30e' and name == 'new':
                                     self.assertIsNone(code, 'Current three-window paths must avoid the middle chunk')
