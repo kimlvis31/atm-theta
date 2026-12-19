@@ -29,9 +29,9 @@ _BEGIN = 1767225600
 _SYMBOL = 'BTCUSDT'
 
 
-def _originalModule():
+def _originalModule(revision = _REVISION):
     source = subprocess.check_output(
-        ['git', '--no-replace-objects', 'show', _REVISION + ':' + _SOURCE],
+        ['git', '--no-replace-objects', 'show', revision + ':' + _SOURCE],
         cwd = _PROJECT).decode('utf-8-sig')
     module = types.ModuleType('research.core.simulation._paths_original')
     module.__file__ = str(_PROJECT / _SOURCE)
@@ -236,6 +236,86 @@ class SimulationPathsTests(unittest.TestCase):
     def setUpClass(cls):
         cls.original = _originalModule()
         cls.current = importlib.import_module('research.core.simulation.simulation')
+
+    @unittest.skipUnless(os.environ.get('ATM_GPU_PREPARE_BENCHMARK') == 'confirm', 'Opt-in GPU input benchmark')
+    def testGPUPreparationCost(self):
+        """Measure only the preparation step for 60 daily blocks, including dummy filling."""
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        before = _originalModule('7475076')
+        samples = {'before': [], 'after': []}
+        day = 1440
+        ticks = 60 * day
+        rows = _rows(ticks)
+        for iteration in range(4):
+            order = [('before', before), ('after', self.current)]
+            for name, module in (reversed(order) if iteration % 2 else order):
+                params = _configuration(ticks = ticks)
+                params.update(device = 'GPU', precision = 64)
+                next(iter(params['tradeConfigurations'].values())).update(teff_functionType = 'PATHFINDER',
+                    teff_functionParams = [item['defaultValue'] for item in TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']])
+                ipc = _MemoryIPC({})
+                sim = module.Simulation(path_project = str(_PROJECT), simulatorIndex = 0, ipcA = ipc,
+                                        creationTime = _BEGIN, **params)
+                sim.start()
+                self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
+                elapsed = 0
+                while ipc.pending:
+                    first, last = ipc.pending[0][3]['fetchRange']
+                    if first >= _BEGIN + ticks * 60:
+                        break
+                    ipc.rows = {'kline': rows['kline'][(first - _BEGIN) // 60:(last - _BEGIN) // 60 + 1]}
+                    ipc.respond()
+                    start = time.perf_counter_ns()
+                    sim.process()
+                    elapsed += time.perf_counter_ns() - start
+                self.assertEqual(len(sim._Simulation__data_raw[_SYMBOL]['kline']), ticks)
+                self.assertEqual(len(sim._Simulation__data_raw[_SYMBOL]['depth']), ticks)
+                if iteration:
+                    samples[name].append(elapsed / 1e6)
+                del sim, ipc
+        for name, values in samples.items():
+            duration = statistics.median(values)
+            print('GPU_PREPARE', name, values, 'median_ms', duration, 'KIPS', ticks / duration, flush = True)
+
+    def testGPUPreparationMatchesCPUWithoutRawTimestampQueues(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        directory = _PROJECT / 'sys/data/common/trading_strategies/tef/functions'
+        if not (directory / 'teff_PATHFINDER.py').is_file() or not (directory / 'pathfinder_gpu.cuh').is_file():
+            self.skipTest('Local private PATHFINDER is not installed')
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        from research.core.simulation.simulation import DUMMYFRAMES
+        rows = _rows(4)['kline']
+        replacement = list(rows[1])
+        replacement[5] = 123.0
+        received = [rows[4], rows[3], rows[1], rows[0], tuple(replacement)]
+        outputs = []
+        for device in ('CPU', 'GPU'):
+            params = _configuration(ticks = 4)
+            params.update(device = device, precision = 64)
+            next(iter(params['tradeConfigurations'].values())).update(teff_functionType = 'PATHFINDER',
+                teff_functionParams = [item['defaultValue'] for item in TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']])
+            ipc = _MemoryIPC({'kline': received})
+            sim = self.current.Simulation(path_project = str(_PROJECT), simulatorIndex = 0,
+                                          ipcA = ipc, creationTime = _BEGIN, **params)
+            sim.start()
+            self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
+            ipc.respond()
+            sim._Simulation__prepareData(_BEGIN, _BEGIN + 4 * 60)
+            raw = sim._Simulation__data_raw[_SYMBOL]
+            timestamps = sim._Simulation__data_timestamps[_SYMBOL]['raw']
+            self.assertEqual(raw['kline'][_BEGIN + 60], tuple(replacement))
+            self.assertEqual(raw['kline'][_BEGIN + 120],
+                             (_BEGIN + 120, _BEGIN + 179) + DUMMYFRAMES['kline'])
+            self.assertEqual(sim._Simulation__data_lastPrepared, _BEGIN + 4 * 60)
+            if device == 'CPU':
+                for target, values in raw.items():
+                    self.assertEqual(list(timestamps[target]), sorted(values))
+            else:
+                self.assertEqual(timestamps, {})
+            outputs.append((raw, sim._Simulation__data_lastPrepared))
+        self.assertEqual(outputs[0], outputs[1])
 
     def testProcessActualAnalysisStrategyFillAccountAndSave(self):
         cases = ({}, {'isolated': False}, {'orderType': 'LIMIT'},

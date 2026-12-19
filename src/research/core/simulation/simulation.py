@@ -260,7 +260,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             cacCode = position_def['currencyAnalysisConfigurationCode']
             dRaw[symbol] = {target: dict() for target in ('kline', 'depth', 'aggTrade', 'metric')}
             dAgg[symbol] = dict()
-            dTSs[symbol] = {'raw': {target: deque() for target in ('kline', 'depth', 'aggTrade', 'metric')}}
+            dTSs[symbol] = {'raw': {target: deque() for target in ('kline', 'depth', 'aggTrade', 'metric')} if self.__device == 'CPU' else dict()}
             lcas[symbol] = dict()
             lTSs[symbol] = dict()
             dAgg_symbol = dAgg[symbol]
@@ -589,11 +589,11 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
         #[5]: Data Record
         dRaw_symbol_target     = self.__data_raw[symbol][target]
-        dTSs_symbol_raw_target = self.__data_timestamps[symbol]['raw'][target]
+        dTSs_symbol_raw_target = self.__data_timestamps[symbol]['raw'][target] if self.__device == 'CPU' else None
         dIdx_openTime = COMMONDATAINDEXES['openTime'][target]
         for dl in fr_data:
             dl_openTime = dl[dIdx_openTime]
-            if dl_openTime not in dRaw_symbol_target:
+            if dTSs_symbol_raw_target is not None and dl_openTime not in dRaw_symbol_target:
                 dTSs_symbol_raw_target.append(dl_openTime)
             dRaw_symbol_target[dl_openTime] = dl
 
@@ -746,7 +746,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             #[2-2]: Dummy Filling
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 dRaw_symbol_target     = dRaw_symbol[target]
-                dTSs_symbol_raw_target = dTSs_symbol_raw[target]
+                dTSs_symbol_raw_target = dTSs_symbol_raw[target] if self.__device == 'CPU' else None
                 for ts in tTSs_raw:
                     if ts in dRaw_symbol_target:
                         continue
@@ -754,8 +754,10 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                         continue
                     ts_close = func_gnitt(intervalID = KLINTERVAL, timestamp = ts, nTicks = 1)-1
                     dRaw_symbol_target[ts] = (ts, ts_close)+DUMMYFRAMES[target]
-                    dTSs_symbol_raw_target.append(ts)
-                dTSs_symbol_raw[target] = deque(sorted(dTSs_symbol_raw_target))
+                    if dTSs_symbol_raw_target is not None:
+                        dTSs_symbol_raw_target.append(ts)
+                if dTSs_symbol_raw_target is not None:
+                    dTSs_symbol_raw[target] = deque(sorted(dTSs_symbol_raw_target))
 
         #[3]: Last Prepared Update
         self.__data_lastPrepared = range_end
