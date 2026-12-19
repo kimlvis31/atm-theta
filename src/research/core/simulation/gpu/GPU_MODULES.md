@@ -1,0 +1,422 @@
+# Research GPU 모듈 개발 규격과 최적화 엔진 이식 검토
+
+이 문서는 현재 소스의 실행 계약을 설명합니다. 일반 지표, 종합분석, 거래 전략은 서로 다른 등록·상태·호출 규약을 사용합니다. 예시는 공개 SMA와 `example_momentum`을 기준으로 하며, 비공개 모듈의 구현이나 실거래 기능을 포함하지 않습니다. 여기에 적힌 제안은 구현 완료나 성능 향상을 뜻하지 않습니다.
+
+## 1. 실행 경로와 담당 파일
+
+| 영역 | 현재 진입점 | 역할 |
+|---|---|---|
+| 일반 지표 등록 | `plugins.py` | `sys/data/common/market-analysis/*/gpu.py`의 모듈 metadata 검색 |
+| 전체 이력 분석 | `analysis.py`, `pipeline.py` | `AnalysisCache`, `PreparedMarket.build_features()` |
+| 순차 chunk 분석 | `streaming.py` | `IndicatorContinuation`, `StreamingAnalysis` |
+| 지표 내부 병렬화 | `parallel_analysis.py` | 모듈이 선언한 준비·점화식·최종화 CUDA stages 호출 |
+| forming candle | `streaming_aggregate.py`, `streaming_preview.py` | 인과적인 prefix 집계와 미확정 봉의 독립 preview |
+| 일반 NNA | `streaming_nna.py`, `nna.py` | 모델 metadata에 맞춘 관측 window와 CUDA 추론 |
+| GPU 종합분석 | `streaming_combined.py` | 공통 종합분석 scheduler와 CUDA 데이터·callback 연결 |
+| 전략 등록 | `strategy_registry.py`, `strategies.py` | `FeatureSpec`, `StrategySpec`, `CombinedSpec`, `CUDAStrategy` |
+| CUDA 실행 | `runtime.py` | NVRTC 컴파일, 인자 ABI 확인, 현재 CUDA stream에서 실행 |
+| GPU 평가 | `engine.py` | 가격·분석 tensor와 후보 전략 파라미터의 평가 |
+| 최적화 분석 준비 | `../../cli/gpu_market.py` | 분석 설정 바인딩, 전체 이력 context와 analysis builder |
+| 후보 검색·그룹 평가 | `../../optimization/parameter_optimizer.py` | `ParameterOptimizer`, `SimulationObjective` |
+
+파일명은 이 문서가 있는 `simulation/gpu` 디렉터리를 기준으로 합니다. 현재 최적화의 market 경로는 `prepare_market()`과 전체 이력 cache를 사용합니다. Research chunk replay가 사용하는 `StreamingAnalysis` 또는 `CombinedStreamingAnalysis`로 자동 전환되지 않습니다.
+
+## 2. 공통 입력·정밀도·CUDA 계약
+
+### 데이터 배치
+
+- 일반 분석 입력은 CUDA의 행 우선 tensor `[bars, columns]`입니다. 열 순서는 `common.constants`의 CPU 시장 데이터 열 순서와 같습니다.
+- 계산용 열 수는 `kline=11`, `depth=14`, `aggTrade=8`, `metric=5`입니다. transport의 closed/source metadata 열을 계산용 ABI에 임의로 추가하지 않습니다.
+- 없는 수치의 표현은 NaN입니다. warmup과 결측 전파를 CPU 구현 및 기준 serial CUDA와 맞춰야 합니다.
+- 지표 출력은 `[field, bars]`이며 Python에서는 `FIELDS` 이름별 1차원 vector로 반환합니다. 최종 전략 입력은 `[symbol, bars, features]`, 가격은 `[symbol, bars, OHLC=4]`입니다.
+- streaming raw 입력은 완료된 canonical 봉이며, chunk 사이가 연속적이고 중복되지 않아야 합니다. 심볼 순서·raw 간격을 도중에 바꾸면 안 됩니다.
+- 시간대 ID는 `common.constants`를 사용합니다. 예를 들어 `KLINE_INTERVAL_ID_3m=1`, `KLINE_INTERVAL_ID_5m=2`입니다. ID 숫자를 분 단위로 해석하면 안 됩니다.
+
+### 정밀도
+
+| 계산 영역 | 현재 계약 |
+|---|---|
+| 일반 지표·streaming 분석 | FP32 또는 FP64; `real`은 선택한 분석 dtype |
+| 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
+| IVP | 현재 정확 계산 경로는 FP64만 지원 |
+| NNA | 입력 window는 분석 정밀도를 따르고, 기존 추론 경로에서 모델 입력·예측은 FP32로 처리; score는 선택한 분석 dtype |
+| 전략 평가 | simulation은 FP16/32/64, optimization은 FP16/32 선택 가능 |
+| FP16 전략 | 명시적인 native `fp16_source`가 필요; 시장·계정·주문 계산을 전부 FP16으로 바꾸는 기능이 아님 |
+| 누적 평가 통계 | `engine.py`의 별도 FP64 통계 경로 |
+
+FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 입력을 FP16 지표 ABI로 바꾸지 않습니다. FP32 결과를 CPU FP64와 bit 단위로 같다고 간주하면 안 됩니다. 현재 CLI job 준비는 precision을 생략하면 FP32를 전달하고, `resolve_precision()` 자체의 기본값과는 구분됩니다. 재현 실험에서는 precision을 명시합니다.
+
+### CUDA 실행
+
+`compile_kernel(source, name, device=...)`는 현재 프로세스·CUDA device의 컴파일 결과를 재사용합니다. 공개 kernel 진입점은 `extern "C" __global__`로 선언합니다. 전략 함수는 평가 kernel에 삽입되는 `__device__` 함수이므로 별도 규약을 따릅니다.
+
+호출 인자는 contiguous CUDA tensor 또는 C++ 형식과 크기가 일치하는 `ctypes` scalar의 tuple이어야 합니다. 모든 tensor의 device가 kernel device와 같아야 합니다. 런타임은 인자 수·바이트 크기·contiguity를 확인하지만, 잘못 지정한 tensor dtype의 의미까지 자동 변환하지는 않습니다.
+
+컴파일 옵션은 C++14, `--fmad=false`, `--prec-div=true`, `--prec-sqrt=true`, `--ftz=false`입니다. fast-math, 합산 순서 변경, atomic reduction 등으로 기존 반올림·점화식의 결과를 바꾸면 안 됩니다. 독립 항을 병렬 계산하더라도 상태 의존 연산의 순서는 유지합니다.
+
+실행은 PyTorch의 현재 CUDA stream을 사용하며 비동기입니다. 다른 stream이 만든 입력은 의존 event를 기다리고 allocator의 수명 추적을 유지해야 합니다. `record_stream()`은 대기 event를 대신하지 않습니다. 컴파일한 kernel handle을 fork된 다른 프로세스에서 재사용하면 안 됩니다.
+
+## 3. 일반 분석 모듈
+
+### 파일과 metadata
+
+위치는 `sys/data/common/market-analysis/<package>/`입니다. 기존 CPU 분석을 기준 구현으로 유지하고, GPU 측에는 보통 `gpu.py`, `analysis.cu`, 선택적인 `simulation_parallel.cu`를 둡니다. 기존 CPU 모듈 등록은 별도이며 `gpu.py`가 대신하지 않습니다.
+
+| 선언 | 의미 |
+|---|---|
+| `CODE` | 지표 코드; 검색된 모듈 사이에서 중복되면 오류 |
+| `FIELDS` | 출력 field 이름과 CUDA field 축의 순서 |
+| `REQUIRED` | 필요한 계산용 시장 table 이름 tuple |
+| `STATE` | legacy source adapter가 복원·저장할 CUDA 지역 변수명/식 |
+| `STATE_SIZE` | continuation의 double 상태 슬롯 수 |
+| `MOVING_AVERAGE` | 기존 공통 MA adapter 사용 여부 |
+| `lookback(parameters)` | chunk 사이에 보존할 raw/output 행 수 |
+| `PARALLEL` | 병렬 stages metadata; 미사용 시 `None`으로 선언 |
+| `SOURCE_REPLACEMENTS` | legacy continuation adapter의 명시적인 source 치환 tuple |
+| `PREVIEW_FIELDS` | 기존 preview adapter의 field별 반복 수 |
+
+loader는 `PACKAGE`와 `PATH`를 등록된 실제 디렉터리로 설정합니다. 이를 사용하는 source builder는 함수가 호출될 때 `PATH`를 읽도록 작성합니다. import 시점에 CUDA를 초기화하거나 kernel을 미리 실행하지 않습니다. 검색 대상은 고정된 로컬 디렉터리이며 symlink/path escape는 거부됩니다. JSON에서 Python 함수나 임의 소스 경로를 받는 방식은 지원 계약이 아닙니다.
+
+공개 SMA의 metadata 발췌는 다음과 같습니다. 별도 디렉터리에 같은 `CODE='SMA'`를 중복 등록하는 예제가 아닙니다.
+
+```python
+CODE = 'SMA'
+FIELDS = ('SMA',)
+REQUIRED = ('kline',)
+STATE = ()
+MOVING_AVERAGE = True
+STATE_SIZE = 6
+SOURCE_REPLACEMENTS = ()
+PREVIEW_FIELDS = 1
+
+def lookback(parameters):
+    return parameters.get('nSamples', 2) + 1
+
+PARALLEL = {
+    'source': 'simulation_parallel.cu', 'scratch': 3,
+    'stages': ('parallel_prepare', 'parallel_recurrence', 'parallel_finalize'),
+    'launches': ('bars', 'serial', 'bars'),
+}
+
+def build_parallel_source():
+    from research.core.simulation.gpu.parallel_sources import build_moving_average_source
+    return build_moving_average_source(CODE, PATH / PARALLEL['source'])
+```
+
+### 파라미터와 전체 이력 kernel
+
+새 모듈은 `pack_parameters(values, precisions)`를 정의할 수 있습니다. 반환값은 `(hashable_cache_key, packed_numeric_values)`입니다. `AnalysisCache`가 `analysisCode`·`lineIndex`를 제거하고 복사한 파라미터와 precision dict를 전달합니다. 모듈은 허용 key, 숫자 형식, 범위, 파라미터 간 제약을 검증하고 deterministic key·packing 순서를 보장해야 합니다. 기존 모듈은 callback이 없으면 기존 validator를 사용합니다.
+
+`AnalysisCache`의 canonical 진입점은 다음 ABI이며 현재 호출 크기는 `grid=1, block=32`입니다.
+
+```cpp
+extern "C" __global__ void generate_analysis(
+    const real *k, const real *d, const real *a, const real *m,
+    real *out, int N, int KS, int DS, int AS, int MS, const real *p);
+```
+
+`KS/DS/AS/MS`는 각 입력의 실제 행 stride입니다. 필요 없는 입력은 빈 tensor와 stride 0이 전달됩니다. 이를 역참조하면 안 됩니다. `out[field*N+i]`와 `FIELDS[field]`가 일치해야 합니다. `analysis.cu`에는 cache가 덧붙이는 `_HEADER`와 중복되는 typedef/helper를 넣지 않도록 주의합니다.
+
+cache 입력은 수명 중 불변입니다. 입력 tensor를 수정하면 version 검증에서 거부됩니다. cache key에는 interval·지표·정규화된 파라미터가 포함되며, 후보의 scoring 기간을 넣어 동일 이력을 불필요하게 다시 계산하면 안 됩니다.
+
+### standalone continuation과 상태
+
+새 점화식이 기존 source adapter의 형태와 다르면 `build_continuation_source()`를 제공합니다. 이 함수는 완전한 CUDA body를 반환하며 다음 serial continuation ABI를 구현합니다.
+
+```cpp
+extern "C" __global__ void generate_analysis(
+    const real *k, const real *d, const real *a, const real *m,
+    real *out, int N, int KS, int DS, int AS, int MS, const real *p,
+    double *state, int start, int offset);
+```
+
+런타임이 앞에 붙이는 것은 선택한 `real` typedef입니다. `INPUTS` macro나 공통 helper가 필요하면 builder가 직접 정의하거나 적절한 공통 header를 포함한 문자열을 반환해야 합니다. `build_continuation_source()`는 전체 이력 `AnalysisCache`의 `analysis.cu`를 자동으로 대체하지 않습니다.
+
+- `[0, start)`에는 보존한 과거 raw/output이 있고, 새 계산은 `[start, N)`입니다.
+- 지역 index `i`의 전역 위치는 `i+offset`입니다. warmup 판단과 이전 행 참조를 구분합니다.
+- 최초 호출의 state는 미초기화 tensor입니다. 초기 상태를 직접 설정하고, 최초 호출에서 기존 state를 읽지 않아야 합니다.
+- `commit=False`는 복사한 state로 계산하며 기존 state·tail·processed를 변경하면 안 됩니다.
+- `lookback()`은 raw 참조뿐 아니라 이전 출력 참조도 충족해야 합니다. 과소 보존은 chunk 경계 오류이고, 과대 보존은 메모리 비용입니다.
+- parameter/precision/device가 달라지면 별도 engine을 사용합니다. 서로 다른 후보에 동일 mutable state를 공유하면 안 됩니다.
+
+### 병렬 stages와 forming preview
+
+`PARALLEL`을 선언하면 현재 새 행 수가 128 미만인 작은 호출은 serial kernel을 사용합니다. 병렬 소스가 준비되지 않은 경우에도 serial CUDA 경로가 기준이며 CPU 계산으로 대체하지 않습니다.
+
+- `scratch`: `real[scratch_rows, N]`의 행 수. 정수, packed parameter index를 뜻하는 문자열, 또는 `scratch(parameters)` callback을 사용할 수 있습니다.
+- `stages`: 실행할 kernel 이름 tuple. 각 kernel은 continuation ABI 뒤에 `real *scratch`를 추가합니다.
+- `launches`: stage별 launch 이름 tuple 또는 `launches(total, count)` callback입니다. callback은 `(grid, block)` 쌍들을 반환하며 stage 수와 같아야 합니다.
+- 고정 launch 이름은 `bars`, `allbars`, `fields`, `serial`, `four`, `ten`입니다. `bars`는 새 행 수, `allbars`는 보존 행을 포함한 수를 사용합니다. `fields`는 현재 4개 field에 맞춘 고정식이므로 새 field 수에 임의로 재사용하지 않습니다.
+- 새 모듈은 `build_parallel_source()`로 완전한 CUDA body를 제공하면 중앙 source 치환 분기 없이 등록할 수 있습니다. 파일 없이 builder만 사용할 때는 `source` key를 생략하거나 `None`으로 둡니다. `source`를 명시하면 그 파일의 존재 여부가 병렬 경로 사용 판단에 적용됩니다.
+
+forming prefix 집계는 앞선 raw 행을 원래 순서로 처리합니다. 전체 출력이 예산에 맞지 않으면 가능한 경우 그룹별 bounded tile을 사용합니다. tile도 해당 candle의 이전 prefix부터 같은 순서로 계산하고 요청 범위만 출력합니다. preview들을 병렬 처리하더라도 candle의 실제 완료 시점에 상태를 한 번만 commit합니다.
+
+선택적인 `build_preview_source()`는 다음 `preview_batch` ABI의 완전한 body를 반환합니다.
+
+```cpp
+extern "C" __global__ void preview_batch(
+    const real *k, const real *d, const real *a, const real *m,
+    real *out, int N, int KS, int DS, int AS, int MS, const real *p,
+    double *state, int start, int offset, int count);
+```
+
+이때 입력 배치는 `[preview, N, input_columns]`, 출력은 `[preview, field, N]`, state는 `[preview, STATE_SIZE]`입니다. 각 preview는 같은 committed history와 자기 현재 봉 하나만 사용해야 합니다. custom continuation에 preview builder가 없으면 `advance(commit=False)`를 이용하는 독립 serial preview가 사용됩니다. 임의 source 치환으로 새 모듈의 CUDA 본문을 추측하지 않습니다.
+
+## 4. 종합분석 모듈과 NNA
+
+### GPU callback 등록과 예제
+
+종합분석의 GPU 등록은 분석 디렉터리의 `gpu.py`에 `GPU_COMBINED = (CombinedSpec(...),)`를 선언하는 방식입니다. 일반 지표의 `CODE` metadata와 함께 둘 수도 있고 GPU 종합분석 등록만 둘 수도 있습니다. CPU 종합분석 모듈의 기존 등록과 설정 검증을 자동으로 생성하지는 않습니다.
+
+다음은 기존 SMA 결과를 그대로 전달하는 GPU 측 연결 예시이며 새 제품 지표 구현이 아닙니다. 사용하는 CPU 종합분석 유형도 기존 시스템에 등록되어 있어야 합니다.
+
+```python
+from common import constants
+from research.core.simulation.gpu.strategy_registry import CombinedSpec
+
+def generate_gpu(timestamp, dataRaw, dataAggregated, dataCombined):
+    history = dataAggregated[constants.KLINE_INTERVAL_ID_3m]['SMA_0']
+    latest = next(reversed(history.values()))
+    return {'SMA': latest['SMA'].clone()}
+
+GPU_COMBINED = (CombinedSpec('SMAView', ('SMA',), generate_gpu),)
+```
+
+해당 설정의 형태는 다음과 같습니다. `VIEW_0`는 설정 인스턴스 코드, `SMAView`는 등록된 유형, `SMA_0`는 해당 interval의 활성 일반 분석 코드입니다.
+
+```python
+{
+    'VIEW_0': {
+        'analysisType': 'SMAView',
+        'minInterval': 90,
+        'dependencies': [
+            {'source': 'analysis', 'target': 'SMA_0',
+             'intervalID': constants.KLINE_INTERVAL_ID_3m, 'referenceLength': 1}
+        ],
+        'params': {}
+    }
+}
+# 전략 입력 선언:
+# FeatureSpec('context_sma', 0, 'combined', 'SMA', 'VIEW_0')
+```
+
+callback은 `timestamp`, `dataRaw`, `dataAggregated`, `dataCombined`와 설정의 `params`를 keyword 인자로 받습니다. raw/aggregated 시장 행은 CPU와 같은 정수 열 index로, analysis 행은 field 문자열로 읽는 `GPURow`입니다. combined 결과 행은 field별 dict입니다. 입력 history·행·tensor를 수정하지 않습니다.
+
+반환값은 `CombinedSpec.fields`와 정확히 같은 key 집합의 dict입니다. 값은 선택한 분석 dtype의 CUDA scalar tensor 또는 `None`이어야 합니다. NaN scalar는 현재 wrapper에서 `None`으로 바뀝니다. Python 숫자를 반환하여 CPU 계산 결과를 끼워 넣는 계약은 지원하지 않습니다.
+
+### 스케줄·상태·제한
+
+`CombinedStreamingAnalysis`는 공통 `CombinedAnalysis` scheduler를 사용합니다. 준비된 dependency history, 변경 감지, dirty/ready 상태, 실행 순서, 초 단위 `minInterval`, 다음 시장 갱신 이전의 pending deadline을 유지합니다. 매 raw 봉마다 무조건 실행하거나 `timestamp % minInterval`로 대체하면 의미가 달라집니다.
+
+계산 데이터·지표·callback·모델 추론은 CUDA를 사용하지만 스케줄 결정은 host에 남습니다. dependency가 있는 callback을 임의로 묶어 재정렬하지 않습니다. callback 결과의 결측 여부와 dependency 유효성 판단에 필요한 동기화가 완전히 없어지는 구조는 아닙니다.
+
+인접 관측의 equality flags는 가능한 경우 chunk 단위로 모읍니다. 캐시는 측정한 정확한 관측 쌍에만 적용하며 tensor identity/version이 바뀌면 기존 비교로 돌아갑니다. 비연속 비교와 inference tensor에는 같은 가정을 강제하지 않습니다. 값이 같다는 이유로 서로 다른 candle opening의 관측 tensor를 공유하지 않습니다.
+
+순환 dependency와 미등록 GPU callback은 명시적 오류입니다. 일반 종합분석 및 combined NNA가 다른 combined NNA를 다시 dependency로 참조하는 것은 현재 지원하지 않습니다. callback 내부의 상태를 module 전역 변수에 두면 심볼·실행 간 격리가 깨지므로 피해야 합니다.
+
+### NNA
+
+저장 모델은 version 2 입력 metadata와 CUDA 추론을 제공해야 합니다. `getInputs()`의 source/target/field/interval/normalization 순서를 유지하며 모델 weight, normalization, score 곡선을 성능 실험 때문에 바꾸면 안 됩니다.
+
+일반 `StreamingNNA`는 raw·aggregated·analysis 입력을 지원합니다. higher interval에서는 완료된 이전 관측들과 현재 forming 관측을 구분하며 미래 candle 값을 읽지 않습니다. raw clock은 canonical timestamps를 사용하고 higher clock은 실제 candle group별로 계산합니다.
+
+종합 NNA는 `analysisScope='combined'`, `getNKlines()`, `getMinInterval()` 및 지원되는 입력 metadata가 필요합니다. 일반 NNA의 `_dependencies()`가 combined 결과를 직접 읽는 경로는 지원하지 않으며, combined 설정·scheduler를 통해 연결합니다. 종합 NNA의 raw/aggregated 필드는 현재 계산용 table 열 범위 내에 있어야 합니다.
+
+## 5. 거래 전략 모듈
+
+경로는 `sys/data/common/trading_strategies/<strategy>/gpu.py`이며 `GPU_STRATEGY`가 `StrategySpec`을 가리켜야 합니다. factory는 `CUDAStrategy`를 반환합니다. parameter/feature 수, parameter 이름의 순서, feature 이름의 유일성, contract가 모두 일치해야 합니다.
+
+공개 예제의 등록 형태는 다음과 같습니다.
+
+```python
+from research.core.simulation.gpu.strategy_registry import FeatureSpec, StrategySpec
+from research.core.simulation.gpu.strategies import momentum_strategy
+
+def build(project_path):
+    return momentum_strategy()
+
+GPU_STRATEGY = StrategySpec(
+    'example_momentum', build, ('threshold', 'quantity'),
+    (FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),),
+)
+```
+
+`FeatureSpec`은 name, interval, source, field, analysis, parameters, closed를 선언합니다. 지표는 `source='indicator'`, 종합 결과는 `source='combined'`를 사용합니다. indicator 설정이 여러 개이면 `analysisCode`로 대상을 명시해야 하며 임의의 첫 설정을 선택하면 안 됩니다. `closed=False`는 현재 forming 봉을 포함합니다.
+
+| contract | CUDA 함수 | 출력 의미 |
+|---|---|---|
+| `target` | `strategy_step(...)` | direction과 target exposure |
+| `intent` | `strategy_intent(..., const AccountSnapshot*, OrderIntent*)` | 현재 봉의 단일 주문 의도 |
+| `orders` | `strategy_orders(..., const AccountSnapshot*, OrderIntent*, int*)` | persistent handler 배치; `max_handlers`는 1~32 |
+
+정확한 함수 원형은 공개 `strategies.py`를 기준으로 작성합니다. 가격 index는 `((symbol*bars+t)*4+ohlc)`, 분석 index는 `((symbol*bars+t)*features+feature)`입니다. 파라미터 순서는 `StrategySpec.parameter_names`와 같아야 합니다. state는 후보·심볼별로 격리되며 이전 bar의 상태에 의존하는 실행은 시간 순서를 지켜야 합니다.
+
+`AccountSnapshot`은 읽기 전용이고 계정 wallet은 심볼 간 공유될 수 있습니다. `orders`의 expiration은 절대 epoch seconds인 int64 timestamp 계약을 따릅니다. 금액·수량 sizing, 주문 수명, 반대 방향 처리, 같은 봉 체결 규칙을 바꾸어 처리량을 높이면 안 됩니다.
+
+`independent_targets=True`는 단순한 성능 옵션이 아닙니다. 해당 전략이 자기 심볼 입력·자기 상태·이전 direction/target에만 의존하고 계정·전역 부수효과가 없다는 명시적 보장입니다. 계정 상태를 읽는 일반 전략에 임의로 켜면 안 됩니다. FP16을 제공하려면 검증한 명시적 `fp16_source`와 필요한 parameter 제약도 선언해야 합니다.
+
+## 6. 테스트 등록과 실행
+
+테스트 실행은 프로젝트 지침에 따라 세부 변경·실행 모듈을 먼저 보고하고 승인을 받은 뒤, 리포지터리의 `tests/run_tests.py`를 사용합니다. 임시 benchmark 파일이나 대체 수식을 만들어 원본을 변형하지 않습니다. 실거래·주문 전송·외부 가격 수집은 테스트 범위에 포함하지 않습니다.
+
+일반 지표별 테스트는 `tests/research/gpu_indicators/<module>.py`의 `unittest.TestCase`에 작성하고 `test_gpu_analysis.py`에서 해당 클래스를 import해야 현재 runner가 수집합니다. 공개 예시는 다음과 같습니다.
+
+```python
+from .base import IndicatorEquivalenceCase
+
+class SMAParallelTests(IndicatorEquivalenceCase):
+    def test_feedback_seed_recovery_matches_serial(self):
+        self.compare(tuple(('SMA', {'nSamples': n}) for n in (5, 63)))
+```
+
+새 독립 test module을 만들면 `tests/run_tests.py`의 모듈 목록에도 등록해야 합니다. 하위 폴더에 파일만 생성하면 자동 실행되는 구조가 아닙니다. 기존 모듈 테스트에서 새 유형의 등록·source builder·parameter packing도 검증합니다.
+
+필요한 검증은 다음과 같습니다.
+
+1. CPU 기준 의미와 CUDA serial 결과: warmup, 결측, 초기 partial candle, 반올림, 임계값·동률 처리.
+2. serial 대비 parallel의 FP32/64 exact 출력·최종 상태: `rtol=0, atol=0, equal_nan=True`.
+3. 전체 호출 대비 다양한 chunk split·단일 봉 호출: state/tail/processed, 불완전 higher candle, preview 격리.
+4. 미래 raw 값을 바꿔도 과거 출력이 바뀌지 않는 인과성, 여러 심볼·stream에서 같은 결과.
+5. 잘못된 파라미터·dtype·장치·정밀도·source·메모리 예산의 명시적 실패.
+6. 종합분석의 callback 순서·referenceLength·minimum period·중간 deadline·cycle·결측과 모델 입력 window.
+7. 전략의 CPU 계약 정합성, 주문/handler 수명, shared wallet·CROSS·취소·chunk continuation.
+
+CPU FP64와 FP32 CUDA를 동일한 비트열로 비교하는 대신 각 기존 CPU 정합성 테스트의 명시적인 허용오차를 따릅니다. serial/parallel 및 같은 정밀도의 chunk 비교에서 허용오차를 임의로 늘리면 안 됩니다.
+
+### 기본 회귀 실행
+
+```powershell
+python tests/run_tests.py test_gpu_runtime test_gpu_analysis test_simulation_paths test_combined_analysis
+python tests/run_tests.py test_gpu_simulation test_gpu_reports test_example_strategy test_gpu_jobs
+python tests/run_tests.py test_parameter_optimizer test_gpu_jobs_market
+```
+
+CUDA 관련 테스트는 CUDA가 없으면 skip될 수 있습니다. 공개 배포본에 없는 선택 모듈의 테스트·전체 프로파일에는 해당 로컬 소스가 필요할 수 있으므로 skip 사유와 실행 범위를 결과에 남깁니다.
+
+### 성능 측정
+
+수치는 실제 실행 결과로만 보고합니다. 입력·weight·기간·심볼 수·precision·batch·후보 순서를 동일하게 두고, 첫 컴파일/warmup과 정상 반복을 구분합니다. 시간 구간 앞뒤의 CUDA 동기화, 반복 median, CUDA peak와 host memory, exact 결과 비교를 함께 기록합니다. 시간만 짧고 상태·거래·모델 출력이 달라지는 결과는 개선으로 인정하지 않습니다.
+
+| 목적 | 기존 module과 설정 |
+|---|---|
+| 공개 SMA 단일 chunk 비용 | `test_gpu_indicator_profile`; `ATM_PROFILE_INDICATORS=confirm`, `ATM_PROFILE_MODULE=SMA`, `ATM_PROFILE_BARS=43200` |
+| 공개 MA adapter 전후 | 같은 module; `ATM_PROFILE_INDICATORS=confirm`, `ATM_PROFILE_MA=confirm`; 코드에 고정된 `689a44d` adapter와 비교 |
+| 60일+1봉·1/3종목 chunk | 같은 module; `ATM_PROFILE_INDICATORS=confirm`, `ATM_PROFILE_LONG=confirm`; 전체 선택 모듈 소스 필요 |
+| 종합분석 scheduler 전후 | `test_simulation_paths`; `ATM_GPU_COMBINED_BENCHMARK=confirm`; bars 기본 2048, rounds 기본 3 |
+| serial/parallel 추가 지표 비교 | `test_gpu_analysis`; `ATM_GPU_INDICATOR_BENCHMARK=1` |
+| 후보·포트폴리오 평가 | `test_gpu_portfolio_speed`; `ATM_PORTFOLIO_TEST=confirm`; 공개 전략은 `ATM_PORTFOLIO_STRATEGIES=target,momentum` |
+| 실데이터 17개 지표 재검증 | `test_gpu_market_indicators`; `ATM_MARKET_INDICATORS=confirm`, CPU 비교는 `ATM_MARKET_INDICATORS_CPU=confirm`; 기본 86,401봉 |
+| 체결·계정·정밀도 행렬 | `test_gpu_execution_matrix`; 실데이터에는 `ATM_PORTFOLIO_TEST=confirm`, `ATM_EXECUTION_MATRIX_BARS=1440` |
+| Research IPC·저장·종목 수 확대 | `test_research_launch`; 아래 규모 재현 설정 사용 |
+
+예를 들어 공개 SMA만 측정할 때는 다른 profile 선택 환경변수를 제거한 별도 실행 환경에서 다음과 같이 실행합니다.
+
+```powershell
+$env:ATM_PROFILE_INDICATORS='confirm'
+$env:ATM_PROFILE_MODULE='SMA'
+$env:ATM_PROFILE_BARS='43200'
+python tests/run_tests.py test_gpu_indicator_profile
+```
+
+종합분석 paired benchmark는 `ATM_GPU_COMBINED_BARS`, `ATM_GPU_COMBINED_ROUNDS`로 크기를 지정하며 `GPU_COMBINED_PAIRED`를 출력합니다. 기준 `689a44d`의 종합분석 wrapper를 메모리에서 로드하고 synthetic callback·모델 입력을 동일하게 유지합니다. 이는 종합분석 wrapper 비교이며, 공유 dependency 파일까지 모두 이전 revision으로 돌린 전체 시스템 A/B는 아닙니다. 해당 Git revision이 필요합니다.
+
+`ATM_PROFILE_PAIRED`의 기존 비교 대상은 별도로 소스에 고정되어 있습니다. 이를 현재 변경 직전 revision으로 추측하면 안 됩니다. 여러 profile 선택 변수를 동시에 켜면 먼저 검사한 분기가 실행되므로 측정 목적별로 실행 환경을 분리합니다.
+
+### 실데이터 지표·체결 재검증
+
+`test_gpu_market_indicators`는 로컬 17개 모듈과 필요한 CUDA 소스가 모두 있어야 합니다. 공개 배포본에 선택 모듈이 없으면 전체 검증을 skip하므로 skip을 17개 통과로 해석하지 않습니다. DB 연결은 기존 `gpu_portfolio_data.connect` 및 `ATM_COLLECTION_PORT` 설정을 따르며 읽기 전용 연결이 필요합니다.
+
+```powershell
+$env:ATM_MARKET_INDICATORS='confirm'
+$env:ATM_MARKET_INDICATORS_CPU='confirm'
+$env:ATM_MARKET_INDICATORS_SYMBOL='BTCUSDT'
+$env:ATM_MARKET_INDICATORS_START='2024-07-01T00:00:00Z'
+$env:ATM_MARKET_INDICATORS_BARS='86401'
+$env:ATM_MARKET_INDICATORS_SPLITS='whole,monthly,boundaries'
+python tests/run_tests.py test_gpu_market_indicators
+```
+
+동일 60일+1분 입력을 전체·30일·경계 분할로 FP64 비교하고, CPU 옵션은 기존 CPU `generate()` 결과를 추가 대조합니다. NULL·누락·dummy·가격·파라미터를 임의로 수리하지 않습니다. NNA는 기존 deterministic `ProfileModel`을 사용하므로 저장된 실사용 매매 모델 검증과 구분합니다. `MARKET_INDICATOR_PROFILE`과 `MARKET_CPU_COMPARISON`의 NaN 위치, 오차, 완료 행 수, 시간·메모리 지표를 함께 확인합니다. 기본 메모리 예산은 `ATM_MARKET_INDICATORS_MEMORY_MIB=256`, IVP guard는 `ATM_MARKET_INDICATORS_IVP_MAX_BINS=4096`입니다.
+
+체결 행렬은 synthetic 사례와 읽기 전용 실데이터 사례를 함께 실행합니다.
+
+```powershell
+$env:ATM_PORTFOLIO_TEST='confirm'
+$env:ATM_PORTFOLIO_START='2024-07-01'
+$env:ATM_EXECUTION_MATRIX_BARS='1440'
+python tests/run_tests.py test_gpu_execution_matrix
+```
+
+실데이터 봉 수의 허용 범위는 360~1440이며 기본값은 720입니다. FP64 CPU·GPU 계정 경로와 체결을 비교하고 FP32/지원되는 FP16의 차이를 별도로 출력합니다. MARKET/LIMIT, 취소·교체·만료, isolated/CROSS, 청산 및 부분청산을 포함합니다. `partial_exit`는 기존 포지션의 일부를 별도 EXIT한 것입니다. 하나의 주문을 유동성에 따라 여러 번 나누어 체결하고 미체결 잔량을 추적하는 주문 분할체결(partial fill)은 현재 지원·검증 범위가 아닙니다. `orders`의 native FP16 및 미설치 선택 전략은 `MATRIX_UNAVAILABLE`로 구분합니다.
+
+### Research IPC·종목 수 규모 재현
+
+`test_research_launch`의 실제 process IPC 규모 경로는 다음 설정을 모두 요구합니다. 기존 DB에 필요한 table과 기간의 데이터가 있어야 하며, 규모는 10·30·50종목 중 선택합니다.
+
+```powershell
+$env:ATM_RESEARCH_BENCHMARK='confirm'
+$env:ATM_RESEARCH_INTEGRATED='confirm'
+$env:ATM_RESEARCH_FILES='confirm'
+$env:ATM_PORTFOLIO_TEST='confirm'
+$env:ATM_RESEARCH_PROCESS_IPC='confirm'
+$env:ATM_RESEARCH_VERIFY_SHARED='confirm'
+$env:ATM_RESEARCH_DAYS='1'
+$env:ATM_RESEARCH_SCALE='10'
+$env:ATM_RESEARCH_MEMORY='confirm'
+$env:ATM_RESEARCH_DIGEST='confirm'
+python tests/run_tests.py test_research_launch
+```
+
+`ATM_RESEARCH_SCALE`을 30 또는 50으로 바꿔 독립 실행합니다. 규모 모드는 1일만 허용하며, 선택 전략·분석의 로컬 설치가 필요합니다. GPU64를 같은 입력으로 두 번 실행하여 결과 fingerprint 일치를 확인하는 경로로, CPU 대비 속도 실험과는 구분합니다. `SCALE_MARKETS`, `SCALE_RESULT`, `SCALE_MATCH`, `MARKET_SLOTS`, `REPLAY_MEMORY`·`CUDA_MEMORY`를 확인합니다. shared transport 검증은 응답 사용, 실패 0, 종료 후 active slot/bytes 0 및 peak 예산을 확인합니다.
+
+이 통합 경로는 `tests/research` 아래 관리되는 임시 결과 디렉터리를 만들고 결과 저장·읽기·정리까지 수행하므로 해당 파일 작업을 포함한 사전 승인이 필요합니다. 외부 거래소·계정 연결이나 실거래를 수행하는 테스트가 아닙니다. 선택적인 `ATM_RESEARCH_SCALE_INVENTORY=confirm`은 기간별 시장 coverage 확인용입니다. 규모 외 장기 통합 재생은 `ATM_RESEARCH_DAYS`의 허용값 1·7·30·31·60·61·730을 사용하며, 30·60일의 `ATM_RESEARCH_TAIL_MINUTES=1`은 마지막 1분 경계를 추가합니다. 730일 경로는 별도 long opt-in과 실행 mode 조건이 있으므로 규모 설정과 혼용하지 않습니다.
+
+## 7. 파라미터 최적화 엔진으로의 이식 검토
+
+### 현재 공유되는 부분과 분리된 부분
+
+`gpu_market.load_market` 경로는 analysis parameter를 `AnalysisParameterBinding`으로 바인딩하고 `prepare_market()`으로 가격·시장 이력을 한 번 준비합니다. `SimulationObjective`는 analysis parameter가 동일한 후보를 묶고, analysis builder의 `[S,T,F]` 결과를 그 그룹에 공유합니다. 순수 전략 파라미터만 다른 후보마다 지표 이력을 다시 계산하는 구조가 아닙니다.
+
+모듈 metadata·parameter packing·`AnalysisCache`·CUDA runtime·전략 registry·평가 engine은 이미 공통 경로에서 사용됩니다. 반면 streaming continuation, forming prefix tile/preview, bounded worker pools, 종합분석 wrapper는 현재 최적화 market builder에 자동 연결되지 않습니다. 공유 코드의 변경 효과와 streaming 전용 변경 효과를 분리해서 평가해야 합니다.
+
+### 이식 판단
+
+| 대상 | 판단 | 필요한 조건 |
+|---|---|---|
+| 모듈 metadata와 packing | 이미 공유 | cache key·파라미터 형식·기존 등록 결과의 회귀 확인 |
+| 독립 입력 준비·지표 병렬 stages | 이식 후보 | 전체 이력 ABI의 adapter, 동일 연산 순서·상태·출력 검증 |
+| forming prefix 집계/preview | 이식 후보 | `PreparedMarket.build_features()`의 per-prefix 계산과 exact 대조; 동일 초기 partial·closed semantics |
+| NNA higher clock·window 준비 | 이식 후보 | mixed-interval window를 기존 `market_windows()`와 exact 비교; weight·normalization·score 보존 |
+| 종합분석 flag batching | 별도 연결 필요 | 최적화 builder의 combined 설정·dependency schema·후보별 scheduler 격리부터 마련 |
+| 심볼·지표 worker pools | 조건부 후보 | candidate 병렬화와 자원 경합·scratch 포함 예산 확인; 후보 간 상태 공유 금지 |
+| raw replay chunk continuation | 직접 적용 불가 | 현재 `GPUSimulator` continuation은 event-recorded simulation 전용이며 optimization에서 거부 |
+
+`ParallelIndicatorKernel`은 현재 serial continuation ABI에 state/start/offset을 포함한 wrapper입니다. `AnalysisCache.get()`는 상태 인자가 없는 전체 이력 ABI를 호출합니다. 같은 kernel 이름이라는 이유로 wrapper를 그대로 교체해서는 안 됩니다.
+
+일반 지표의 점화식 state는 `(심볼, interval, closed/forming, 지표, 파라미터, 정밀도)`에 맞춰 격리해야 합니다. 후보의 period가 바뀌었는데 이전 후보의 누적 state를 이어 쓰면 다른 분석이 됩니다. 서로 다른 후보가 같은 파라미터로 묶일 때는 완성된 불변 출력 이력을 공유하고, mutable state의 공유와 구분합니다.
+
+종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있습니다. 현재 최적화 CLI의 analysis settings와 builder가 `source='combined'`를 일반 streaming replay처럼 처리한다고 가정하면 안 됩니다. combined callback 등록만 추가해서 후보별 scheduler 지원이 완성되지는 않습니다.
+
+최적화에서는 실제로 서로 다른 분석 파라미터 그룹의 계산량을 제거할 수 없습니다. 여러 그룹을 동시에 준비하면 현행 메모리 계획에 포함되지 않는 builder scratch·모델 workspace·동시 history가 늘어납니다. `SimulationObjective._plan()`의 추정은 builder scratch를 제외하므로, 실행 전 예산·중단·해제 계획을 함께 검토해야 합니다.
+
+현재 streaming의 각 symbol/work/higher stream pool은 각각 최대 4개이며, 전체 실행에 CUDA stream이 단 4개만 있다는 뜻은 아닙니다. 중첩 NNA 입력 engine도 자체 pool을 가질 수 있습니다. 최적화 후보 동시 실행에 그대로 곱하여 적용하지 않습니다.
+
+### 권장 이식 순서와 합격 기준
+
+1. 기존 공개 SMA와 고정 시장 입력에서 전체 이력 `AnalysisCache` 대비 stage adapter를 검증합니다. 후보 그룹 순서와 builder 호출 횟수를 먼저 고정합니다.
+2. closed 경로를 유지한 채 forming feature 준비만 교체하고, 초기 partial·다양한 기간·chunk 경계·missing 값을 exact 대조합니다.
+3. NNA 입력 준비를 별도로 대조합니다. 추론 batch 크기 변화는 모델 output의 수치적 영향까지 검증하기 전에는 도입하지 않습니다.
+4. 종합분석은 최적화 설정 계약·파라미터 바인딩·후보별 scheduler 격리를 설계한 뒤 별도 단계로 연결합니다.
+5. 최적화 취소·pause·memory guard·동률 후보의 canonical 순서·winning metrics가 기존과 같음을 확인한 뒤 실제 시간·메모리를 비교합니다.
+
+실행 추천 회귀는 `test_parameter_optimizer`, `test_gpu_jobs_market`, `test_gpu_jobs`, `test_gpu_analysis`, `test_simulation_paths`입니다. 특히 analysis grouping, family/tie 순서, cancellation, builder memory budget, NNA window·score 정합성을 함께 확인합니다. 후보 수가 큰 기존 테스트의 실행 시간은 별도로 확보합니다. 이식 후 성능은 해당 변경을 적용한 동일 입력·정밀도 실험 결과로 판단합니다.
+
+## 8. 공개 배포와 범위
+
+등록된 GPU callback이나 필요한 CUDA 소스가 없으면 해당 기능의 미지원 상태를 명시적으로 처리해야 합니다. 비공개 모듈의 내부 상태·수식·소스를 공개 규격이나 예제에 복사하지 않습니다. 새 지표·전략을 추가할 때에는 필요한 개별 파일만 배포 허용 목록에 포함합니다.
+
+현재 저장소는 기본 ignore 규칙이 `*`입니다. 이 문서의 추적은 다음 개별 허용 규칙으로 관리하며 다른 파일을 자동으로 배포 대상에 포함하지 않습니다.
+
+```gitignore
+!src/research/core/simulation/gpu/GPU_MODULES.md
+```

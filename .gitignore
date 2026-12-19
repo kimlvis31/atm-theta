@@ -16,6 +16,7 @@ __pycache__/
 !src/research/core/simulation/gpu/simulation.cu
 !src/research/core/simulation/gpu/reports.cu
 !src/research/core/simulation/gpu/orders.cuh
+!src/research/core/simulation/gpu/GPU_MODULES.md
 !scripts/research/optimization/example.json
 !scripts/research/optimization/example_market.json
 !scripts/research/optimization/example_pathfinder_market.json
