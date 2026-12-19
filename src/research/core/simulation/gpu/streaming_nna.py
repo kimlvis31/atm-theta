@@ -142,14 +142,21 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
             if interval == constants.KLINTERVAL:
                 # StreamingAnalysis already validated contiguous completed raw
                 # bars. Their openings and completions are the input timestamps.
-                groups[interval] = timestamps, None, None
+                groups[interval] = timestamps, None, None, None
                 continue
-            openings = tuple(auxiliaries.getNextIntervalTickTimestamp(interval, stamp, nTicks = 0)
-                             for stamp in timestamps)
-            complete = [index for index, (stamp, opening) in enumerate(zip(timestamps, openings))
-                        if stamp + step == auxiliaries.getNextIntervalTickTimestamp(interval, opening, nTicks = 1)]
+            opening = auxiliaries.getNextIntervalTickTimestamp(interval, timestamps[0], nTicks=0)
+            openings, complete, segments, start = [], [], [], 0
+            while start < len(timestamps):
+                ending = auxiliaries.getNextIntervalTickTimestamp(interval, opening, nTicks=1)
+                stop = min(len(timestamps), (ending - timestamps[0]) // step)
+                openings.extend([opening] * (stop - start))
+                segments.append((start, stop, opening))
+                if timestamps[stop - 1] + step == ending:
+                    complete.append(stop - 1)
+                start, opening = stop, ending
+            openings = tuple(openings)
             indices = self.inputs._device_values(complete, dtype=torch.int64)
-            groups[interval] = openings, complete, indices
+            groups[interval] = openings, complete, indices, segments
         for symbol_index, symbol in enumerate(prepared.symbols):
             results[symbol] = {}
             model_requests = {}
@@ -167,7 +174,7 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
                 for column, dependency in enumerate(self.bindings[symbol][code]):
                     feature = self.dependencies[symbol][dependency]
                     current = prepared.features[symbol_index, :, dependency]
-                    openings, complete, indices = groups[feature.interval]
+                    openings, complete, indices, segments = groups[feature.interval]
                     past_openings, past = history.get(column, ((), current[:0]))
                     raw = feature.interval == constants.KLINTERVAL
                     completed_openings = past_openings + (openings if raw else tuple(openings[index] for index in complete))
@@ -182,8 +189,11 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
                             count_cache[count_key] = torch.arange(len(past_openings),
                                 len(past_openings) + len(timestamps), dtype=torch.int64, device=current.device)
                         else:
+                            counts = []
+                            for begin, end, opening in segments:
+                                counts.extend([bisect_left(completed_openings, opening)] * (end - begin))
                             count_cache[count_key] = self.inputs._device_values(
-                                [bisect_left(completed_openings, opening) for opening in openings], dtype = torch.int64)
+                                counts, dtype = torch.int64)
                     counts = count_cache[count_key]
                     vectors.append((current.contiguous(), completed, counts))
                     keep = min(window - 1, len(completed_openings))

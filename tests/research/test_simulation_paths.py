@@ -930,3 +930,253 @@ class GPUFormingPrefixBudgetTests(unittest.TestCase):
                 for name in pieces:
                     torch.testing.assert_close(torch.cat(pieces[name]), expected[name],
                                                rtol=0, atol=0, equal_nan=True)
+
+
+
+def _gpuCombinedModule689():
+    source = subprocess.check_output(['git', '--no-replace-objects', 'show',
+        '689a44d:src/research/core/simulation/gpu/streaming_combined.py'], cwd=_PROJECT).decode('utf-8-sig')
+    module = types.ModuleType('research.core.simulation.gpu._combined_689a44d')
+    module.__file__ = str(_PROJECT / 'src/research/core/simulation/gpu/streaming_combined.py')
+    module.__package__ = 'research.core.simulation.gpu'
+    exec(compile(source, module.__file__, 'exec'), module.__dict__)
+    return module
+
+
+def _combinedSchedulingCase(module, precision, *, mutate=False):
+    import torch
+    from research.core.simulation.gpu.strategy_registry import CombinedSpec, StrategyRegistry, FeatureSpec
+    from test_gpu_analysis import PRECISIONS
+    class Model:
+        def getAnalysisScope(self): return 'combined'
+        def getDevice(self): return 'cuda'
+        def getMinInterval(self): return 90
+        def getNKlines(self): return 3
+        def getInputs(self):
+            return [dict(source='combined', target='CUSTOM', field='VALUE', normalization='minmax'),
+                    dict(source='raw', target='metric', field='OPENINTEREST', normalization='maxabs')]
+        def forward(self, inputData):
+            return torch.sigmoid(inputData.mean(dim=(1, 2)))[:, None]
+    calls = []
+    def generate(timestamp, dataRaw, dataAggregated, dataCombined):
+        history = dataAggregated[1]['EMA_0']
+        calls.append((timestamp, tuple(history), tuple(dataRaw['kline'])))
+        latest = next(reversed(history.values()))
+        if mutate:
+            latest.values[0].add_(.125)
+        value = latest['EMA']
+        return {'VALUE': value, 'ZERO': value-value, 'COPY': value.clone()}
+    registry = StrategyRegistry()
+    registry.register_combined(CombinedSpec('custom', ('VALUE', 'ZERO', 'COPY'), generate))
+    configuration = {'TEST': {
+        'CUSTOM': dict(analysisType='custom', minInterval=90, dependencies=[
+            dict(source='analysis', target='EMA_0', intervalID=1, referenceLength=2),
+            dict(source='raw', target='kline', referenceLength=1)]),
+        'NNA_0': dict(analysisType='NNA', nnCode='saved')}}
+    features = {'TEST': (FeatureSpec('value', 0, 'combined', 'VALUE', 'CUSTOM'),
+                         FeatureSpec('score', 0, 'combined', 'NNA', 'NNA_0'))}
+    engine = module.CombinedStreamingAnalysis({'TEST': PRECISIONS}, features,
+        configuration=configuration, registry=registry, models={'saved': Model()},
+        analysis_parameters={'TEST': {0: {}, 1: {'EMA_0': {'nSamples': 3}}}}, precision=precision)
+    return engine, calls
+
+
+class GPUCombinedSchedulingOptimizationTests(unittest.TestCase):
+    def test_cached_row_comparisons_are_exact_for_mutation_replacement_and_nonadjacent_rows(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu.streaming_combined import GPURow
+        first = GPURow(('A', 'B'), torch.tensor([1., float('nan')], device='cuda'))
+        same = GPURow(('A', 'B'), first.values.clone(), previous=first, equal=True)
+        different = GPURow(('A', 'B'), torch.tensor([2., float('nan')], device='cuda'), previous=same, equal=False)
+        restored = GPURow(('A', 'B'), first.values.clone(), previous=different, equal=False)
+        with mock.patch.object(torch.Tensor, '__bool__', side_effect=AssertionError('Cached equality synchronized CUDA')):
+            self.assertTrue(first == same)
+            self.assertFalse(same == different)
+        # Nonadjacent A->B->A must compare values, not a revision identifier.
+        self.assertTrue(first == restored)
+        same.values[0].add_(1)
+        self.assertFalse(first == same)
+        self.assertTrue(same == different)
+        same.values = first.values.clone()
+        self.assertTrue(first == same)
+        first.values[0].add_(3)
+        self.assertFalse(first == same)
+
+    def test_inference_tensors_disable_version_cache_without_changing_equality(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu.streaming_combined import GPURow
+        with torch.inference_mode():
+            first = GPURow(('A',), torch.tensor([1.], device='cuda'))
+            same = GPURow(('A',), first.values.clone(), previous=first, equal=True)
+            self.assertIsNone(first._version)
+            self.assertTrue(first == same)
+            first.values.add_(1)
+            self.assertFalse(first == same)
+
+    def test_combined_inference_mode_matches_689a44d(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu import streaming_combined
+        from test_gpu_analysis import marketRows
+        prior = _gpuCombinedModule689()
+        rows = {'TEST': marketRows(bars=35, missing=True)}
+        engines = [_combinedSchedulingCase(module, 64) for module in (prior, streaming_combined)]
+        try:
+            with torch.inference_mode():
+                outputs = [engine.prepare(rows).features for engine, _ in engines]
+            torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0, equal_nan=True)
+            self.assertEqual(engines[0][1], engines[1][1])
+        finally:
+            for engine, _ in engines:
+                engine.clear()
+
+    def test_higher_analysis_flags_and_deadlines_match_689a44d_across_chunks(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu import streaming_combined
+        from test_gpu_analysis import marketRows
+        prior = _gpuCombinedModule689()
+        rows = marketRows(bars=89, missing=True)
+        for precision in (32, 64):
+            engines = [_combinedSchedulingCase(module, precision) for module in (prior, streaming_combined)]
+            try:
+                outputs = []
+                for engine, calls in engines:
+                    start, chunks = 0, []
+                    for stop in (1, 2, 7, 34, 89):
+                        chunk = {'TEST': {name: {stamp: row for stamp, row in table.items() if start*60<=stamp<stop*60}
+                                          for name, table in rows.items()}}
+                        chunks.append(engine.prepare(chunk).features)
+                        start = stop
+                    outputs.append(torch.cat(chunks, dim=1))
+                torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0, equal_nan=True)
+                self.assertEqual(engines[0][1], engines[1][1])
+            finally:
+                for engine, _ in engines:
+                    engine.clear()
+
+    def test_callback_input_mutation_invalidates_batched_flags(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu import streaming_combined
+        from test_gpu_analysis import marketRows
+        prior = _gpuCombinedModule689()
+        rows = {'TEST': marketRows(bars=43, missing=True)}
+        engines = [_combinedSchedulingCase(module, 64, mutate=True) for module in (prior, streaming_combined)]
+        try:
+            outputs = [engine.prepare(rows).features for engine, _ in engines]
+            torch.testing.assert_close(outputs[0], outputs[1], rtol=0, atol=0, equal_nan=True)
+            self.assertEqual(engines[0][1], engines[1][1])
+        finally:
+            for engine, _ in engines:
+                engine.clear()
+
+    @unittest.skipUnless(os.environ.get('ATM_GPU_COMBINED_BENCHMARK') == 'confirm', 'Opt-in combined scheduling benchmark')
+    def test_paired_combined_scheduling_against_689a44d(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu import streaming_combined
+        from test_gpu_analysis import marketRows
+        prior = _gpuCombinedModule689()
+        count = int(os.environ.get('ATM_GPU_COMBINED_BARS', '2048'))
+        rounds = int(os.environ.get('ATM_GPU_COMBINED_ROUNDS', '3'))
+        rows = {'TEST': marketRows(bars=count, missing=True)}
+        for precision in (32, 64):
+            times, peaks = {'689a44d': [], 'current': []}, {'689a44d': [], 'current': []}
+            modules = (('689a44d', prior), ('current', streaming_combined))
+            for trial in range(rounds+1):
+                results, calls = {}, {}
+                for name, module in (modules if trial % 2 else tuple(reversed(modules))):
+                    engine, call_log = _combinedSchedulingCase(module, precision)
+                    try:
+                        torch.cuda.synchronize()
+                        baseline = torch.cuda.memory_allocated()
+                        torch.cuda.reset_peak_memory_stats()
+                        begin = time.perf_counter_ns()
+                        result = engine.prepare(rows)
+                        torch.cuda.synchronize()
+                        elapsed = (time.perf_counter_ns()-begin)/1e6
+                        results[name], calls[name] = result.features, call_log
+                        if trial:
+                            times[name].append(elapsed)
+                            peaks[name].append(torch.cuda.max_memory_allocated()-baseline)
+                    finally:
+                        engine.clear()
+                torch.testing.assert_close(results['689a44d'], results['current'], rtol=0, atol=0, equal_nan=True)
+                self.assertEqual(calls['689a44d'], calls['current'])
+            report = dict(revision='689a44d', precision=precision, bars=count, rounds=rounds,
+                          exactOutputs=True, exactCallbacks=True, syntheticCallbacks=True)
+            for name in times:
+                report[name] = dict(median_ms=statistics.median(times[name]), samples_ms=times[name],
+                                    peak_cuda_bytes=max(peaks[name]))
+            report['speedup'] = report['689a44d']['median_ms']/report['current']['median_ms']
+            print('GPU_COMBINED_PAIRED ' + json.dumps(report, sort_keys=True), flush=True)
+
+
+class GPUStreamingNNAGroupedClockTests(unittest.TestCase):
+    def test_higher_window_clock_uses_candle_groups(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from common import auxiliaries, constants
+        from research.core.simulation.gpu import streaming_nna
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import PRECISIONS, marketRows
+        source = subprocess.check_output(['git', '--no-replace-objects', 'show',
+            '689a44d:src/research/core/simulation/gpu/streaming_nna.py'], cwd=_PROJECT).decode('utf-8-sig')
+        prior = types.ModuleType('research.core.simulation.gpu._nna_689a44d')
+        prior.__file__, prior.__package__ = streaming_nna.__file__, streaming_nna.__package__
+        exec(compile(source, prior.__file__, 'exec'), prior.__dict__)
+        interval = constants.KLINE_INTERVAL_ID_3m
+        class Model:
+            def getInputs(self):
+                return [dict(source='aggregated', target='kline', field='CLOSEPRICE', intervalID=interval, normalization='minmax')]
+            def getNKlines(self): return 3
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData): return inputData[:, -1, :1] * .25 + .5
+        features = {'TEST': (FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'saved'),), closed=False),)}
+        rows = marketRows(bars=95, missing=True)
+        # An initial partial higher candle and splits inside its successors must
+        # yield exactly the same forming windows as the per-minute baseline.
+        rows = {name: {stamp+60: [row[0]+60, row[1]+60, *row[2:]] for stamp, row in table.items()}
+                for name, table in rows.items()}
+        timestamps = tuple(rows['kline'])
+        openings = tuple(auxiliaries.getNextIntervalTickTimestamp(interval, stamp, nTicks=0) for stamp in timestamps)
+        for precision in (32, 64):
+            observed, calls = {}, {}
+            for name, module in (('689a44d', prior), ('current', streaming_nna)):
+                engine = module.StreamingNNA({'TEST': PRECISIONS}, features, models={'saved': Model()}, precision=precision)
+                windows, scores, calls[name], start = [], [], [], 0
+                original = module.infer_windows
+                def capture(model, values):
+                    windows.append(values.clone())
+                    return original(model, values)
+                try:
+                    with mock.patch.object(module, 'infer_windows', side_effect=capture):
+                        for stop in (1, 2, 7, 34, 95):
+                            chunk = {'TEST': {target: {stamp: table[stamp] for stamp in timestamps[start:stop]}
+                                              for target, table in rows.items()}}
+                            with mock.patch.object(auxiliaries, 'getNextIntervalTickTimestamp', wraps=auxiliaries.getNextIntervalTickTimestamp) as clock:
+                                scores.append(engine.prepare(chunk)['TEST'][('saved', .5, 2)])
+                            groups = len(set(openings[start:stop]))
+                            # Both paths use G+1 calendar calls for shared input
+                            # aggregation and one raw validation. NNA adds 2*T
+                            # calls in 689a44d, versus G+1 calls in the new path.
+                            expected_calls = 2*(stop-start)+groups+2 if name == '689a44d' else 2*groups+3
+                            self.assertEqual(clock.call_count, expected_calls, (name, start, stop, groups))
+                            calls[name].append(clock.call_count)
+                            start = stop
+                    observed[name] = torch.cat(windows), torch.cat(scores)
+                finally:
+                    engine.clear()
+            torch.testing.assert_close(observed['current'][0], observed['689a44d'][0], rtol=0, atol=0, equal_nan=True)
+            torch.testing.assert_close(observed['current'][1], observed['689a44d'][1], rtol=0, atol=0, equal_nan=True)
+            self.assertLess(sum(calls['current']), sum(calls['689a44d']))

@@ -15,8 +15,13 @@ from .strategy_registry import FeatureSpec
 
 class GPURow:
     """Immutable CUDA observation; scheduler comparisons transfer only a flag."""
-    def __init__(self, fields, values):
+    def __init__(self, fields, values, *, previous = None, equal = None):
         self.fields, self.values = tuple(fields), values
+        self._snapshot_values = values
+        self._token = object()
+        self._version = None if values.is_inference() else values._version
+        self._previous = None if previous is None else previous._token
+        self._equal = equal
 
     def __getitem__(self, field):
         return self.values[self.fields.index(field)]
@@ -27,6 +32,16 @@ class GPURow:
     def __eq__(self, other):
         if not isinstance(other, GPURow) or self.fields != other.fields:
             return False
+        # Only the exact adjacent pair measured before scheduling may use its
+        # cached flag. In-place callback changes invalidate it on either side;
+        # arbitrary/nonadjacent comparisons retain the original CUDA reduction.
+        if (self._version is not None and other._version is not None and
+                self.values is self._snapshot_values and other.values is other._snapshot_values and
+                self.values._version == self._version and other.values._version == other._version):
+            if self._previous is other._token and self._equal is not None:
+                return self._equal
+            if other._previous is self._token and other._equal is not None:
+                return other._equal
         return bool(((self.values == other.values) | (torch.isnan(self.values) & torch.isnan(other.values))).all())
 
 
@@ -138,16 +153,53 @@ class CombinedStreamingAnalysis:
             result = callback(**kwargs)
             if not isinstance(result, dict) or set(result) != set(fields):
                 raise ValueError('GPU combined callback must return its declared fields')
-            checked = {}
+            tensors = []
             for field, value in result.items():
                 if value is None:
-                    checked[field] = None
+                    continue
                 elif not isinstance(value, torch.Tensor) or not value.is_cuda or value.numel() != 1 or value.dtype != self.dtype:
                     raise ValueError('GPU combined output must be a scalar CUDA tensor in the selected precision')
                 else:
-                    checked[field] = None if bool(torch.isnan(value)) else value.reshape(()).clone()
+                    tensors.append((field, value.reshape(())))
+            checked = dict.fromkeys(result)
+            if len(tensors) == 1:
+                missing = [bool(torch.isnan(tensors[0][1]))]
+            elif tensors:
+                missing = torch.isnan(torch.stack([value for _, value in tensors])).cpu().tolist()
+            else:
+                missing = ()
+            for (field, value), invalid in zip(tensors, missing):
+                checked[field] = None if invalid else value.clone()
             return checked
         return generate
+
+    def _prepare_rows(self, prepared):
+        """Stage exact adjacent comparisons once, keeping row snapshots owned."""
+        values, pending, flags = {}, [], []
+        for symbol_index, symbol in enumerate(prepared.symbols):
+            values[symbol] = {}
+            for key, (dependency, names, columns) in self.bindings[symbol].items():
+                # These columns were appended as one consecutive module block.
+                block = prepared.features[symbol_index, :, columns[0]:columns[-1] + 1]
+                values[symbol][key] = block, None
+                interval = 0 if dependency['source'] == 'raw' else dependency['intervalID']
+                if interval == 0 or len(prepared.timestamps) < 2 or block.is_inference():
+                    continue
+                adjacent = ((block[1:] == block[:-1]) |
+                    (torch.isnan(block[1:]) & torch.isnan(block[:-1]))).all(dim=1)
+                history = self.series[symbol].get(key, {})
+                previous = history[max(history)] if history else None
+                first = adjacent.new_zeros(1)
+                if previous is not None:
+                    before = previous.values
+                    first = ((block[:1] == before) | (torch.isnan(block[:1]) & torch.isnan(before))).all(dim=1)
+                flags.append(torch.cat((first, adjacent)))
+                pending.append((symbol, key))
+        if flags:
+            comparisons = torch.stack(flags).cpu().tolist()
+            for (symbol, key), equal in zip(pending, comparisons):
+                values[symbol][key] = values[symbol][key][0], equal
+        return values
 
     def _nna_callback(self, model, settings):
         alpha, beta = settings.get('alpha', .5), settings.get('beta', 2)
@@ -186,21 +238,31 @@ class CombinedStreamingAnalysis:
         from common import auxiliaries, constants
         prepared = self.inputs.prepare(raw_by_symbol)
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+        prepared_rows = self._prepare_rows(prepared)
         outputs = []
         for symbol_index, symbol in enumerate(prepared.symbols):
             engine, histories = self.engines[symbol], self.series[symbol]
             combined = {index: [] for index, feature in enumerate(self.features[symbol]) if feature.source == 'combined'}
             for row, timestamp in enumerate(prepared.timestamps):
-                engine.advanceBefore(timestamp + step)
+                engine.advanceBefore(timestamp + step, returnSnapshot=False)
                 if engine.errors:
                     raise ValueError('GPU combined analysis failed: ' + repr(engine.errors))
                 raw, aggregated = {}, {}
                 for key, (dependency, names, columns) in self.bindings[symbol].items():
                     source, target = dependency['source'], dependency['target']
                     interval = 0 if source == 'raw' else dependency['intervalID']
-                    opening = auxiliaries.getNextIntervalTickTimestamp(interval, timestamp, nTicks=0)
+                    opening = timestamp if interval == constants.KLINTERVAL else auxiliaries.getNextIntervalTickTimestamp(interval, timestamp, nTicks=0)
                     history = histories.setdefault(key, {})
-                    value = GPURow(names, prepared.features[symbol_index, row, list(columns)].clone())
+                    previous = history[max(history)] if history else None
+                    block, comparisons = prepared_rows[symbol][key]
+                    equal = None if comparisons is None else comparisons[row]
+                    if (equal and history.get(opening) is previous and previous is not None and previous._version is not None and
+                            previous.values is previous._snapshot_values and previous.values._version == previous._version):
+                        # Reuse only this opening's unchanged snapshot. Sharing a
+                        # row across different openings would change aliasing.
+                        value = previous
+                    else:
+                        value = GPURow(names, block[row].clone(), previous=previous, equal=equal)
                     history[opening] = value
                     while len(history) > dependency['referenceLength']:
                         del history[min(history)]

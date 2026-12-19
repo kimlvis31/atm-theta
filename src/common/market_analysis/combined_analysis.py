@@ -237,10 +237,10 @@ class CombinedAnalysis:
     def flush(self, now):
         return self._execute(now)
 
-    def advanceBefore(self, now):
+    def advanceBefore(self, now, *, returnSnapshot = True):
         """Replay only pending deadlines strictly before the next market update."""
         if self._snapshot is None:
-            return deepcopy(self._linearized)
+            return deepcopy(self._linearized) if returnSnapshot else None
         while True:
             deadlines = [max(node['last'] + node['minimum'], self._clock)
                          for node in self._nodes.values()
@@ -248,7 +248,7 @@ class CombinedAnalysis:
             if not deadlines or min(deadlines) >= now:
                 break
             self._execute(min(deadlines))
-        return deepcopy(self._linearized)
+        return deepcopy(self._linearized) if returnSnapshot else None
 
     def isDue(self, now):
         return any(node['dirty'] and node['ready'] and (node['last'] is None or now >= node['last'] + node['minimum']) for node in self._nodes.values())
