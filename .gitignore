@@ -147,6 +147,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/money_flow_index/__init__.py
 !sys/data/common/market-analysis/money_flow_index/analysis.py
 !sys/data/common/market-analysis/money_flow_index/analysis.cu
+!sys/data/common/market-analysis/money_flow_index/simulation_parallel.cu
 !sys/data/common/market-analysis/temporal_probability_distribution/
 !sys/data/common/market-analysis/temporal_probability_distribution/__init__.py
 !sys/data/common/market-analysis/temporal_probability_distribution/analysis.py

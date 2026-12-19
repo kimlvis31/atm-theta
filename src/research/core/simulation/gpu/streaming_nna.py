@@ -97,7 +97,8 @@ class StreamingNNA:
             if any(torch.device(model.getDevice()).type != 'cuda' for model in requests.values()):
                 raise ValueError('GPU NNA model must be loaded on CUDA')
         retained = sum((model.getNKlines() - 1) * len(model.getInputs()) * (precision // 8)
-                       for requests in self.requests.values() for model in requests.values())
+                       for requests in self.requests.values()
+                       for model in {key[0]: model for key, model in requests.items()}.values())
         if retained * 3 > max_bytes // 2:
             raise MemoryError('Streaming NNA retained windows exceed the memory budget')
         self.inputs = StreamingAnalysis(precisions, self.dependencies, precision = precision,
@@ -124,8 +125,10 @@ class StreamingNNA:
             groups[interval] = openings, complete
         for symbol_index, symbol in enumerate(prepared.symbols):
             results[symbol] = {}
+            model_requests = {}
             for key, model in self.requests[symbol].items():
-                code, alpha, beta = key
+                model_requests.setdefault(key[0], (model, []))[1].append(key)
+            for code, (model, score_keys) in model_requests.items():
                 window, fields = model.getNKlines(), len(model.getInputs())
                 capacity = min(128, min(16 * 1024 * 1024, self.max_bytes // 8) // (window * fields * 24 + 8))
                 if capacity < 1:
@@ -133,7 +136,7 @@ class StreamingNNA:
                 # Only one retained history per model, even for multiple scores.
                 history_key = (symbol, code)
                 history = self.history.get(history_key, {})
-                vectors, updates = [], {}
+                vectors, updates, count_cache = [], {}, {}
                 for column, dependency in enumerate(self.bindings[symbol][code]):
                     feature = self.dependencies[symbol][dependency]
                     current = prepared.features[symbol_index, :, dependency]
@@ -144,12 +147,18 @@ class StreamingNNA:
                     # Strictly earlier groups exclude today's forming value,
                     # including when the current decision also closes its bar.
                     from bisect import bisect_left
-                    counts = current.new_tensor([bisect_left(completed_openings, opening) for opening in openings], dtype = torch.int64)
+                    count_key = (feature.interval, past_openings)
+                    if count_key not in count_cache:
+                        count_cache[count_key] = current.new_tensor(
+                            [bisect_left(completed_openings, opening) for opening in openings], dtype = torch.int64)
+                    counts = count_cache[count_key]
                     vectors.append((current, completed, counts))
                     keep = min(window - 1, len(completed_openings))
                     updates[column] = (completed_openings[-keep:] if keep else (),
                                        completed[-keep:].clone() if keep else completed[:0].clone())
-                output = prepared.prices.new_full((len(timestamps),), float('nan'))
+                outputs = {key: prepared.prices.new_full((len(timestamps),), float('nan'))
+                           for key in score_keys}
+                output = outputs[score_keys[0]]
                 offsets = torch.arange(window - 1, 0, -1, device = output.device)
                 for start in range(0, len(timestamps), capacity):
                     if should_stop is not None and should_stop():
@@ -164,11 +173,13 @@ class StreamingNNA:
                         windows[:, -1, column] = current[start:stop]
                     predictions, valid = infer_windows(model, windows)
                     count = stop - start
-                    self.score((count + 127) // 128, 128, (predictions, valid, output, ctypes.c_int(count),
-                        ctypes.c_int(start), ctypes.c_double(alpha), ctypes.c_int(beta)))
-                results[symbol][key] = output
-                # Other alpha/beta variants in this chunk use the same original
-                # history, never a history already advanced into this chunk.
+                    for key, score_output in outputs.items():
+                        _, alpha, beta = key
+                        self.score((count + 127) // 128, 128, (predictions, valid, score_output, ctypes.c_int(count),
+                            ctypes.c_int(start), ctypes.c_double(alpha), ctypes.c_int(beta)))
+                results[symbol].update(outputs)
+                # Advance the shared model history only after every score variant
+                # has consumed this chunk using the original retained history.
                 pending[history_key] = updates
         for history_key, updates in pending.items():
             self.history[history_key] = updates

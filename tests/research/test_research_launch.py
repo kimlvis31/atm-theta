@@ -451,6 +451,8 @@ class _ReplayTimings:
         self.buildWindows = []
         self.cpu = 0.
         details = os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm'
+        stages = mode != 'CPU' and os.environ.get('ATM_RESEARCH_PROFILE_STAGES') == 'confirm'
+        report_details = mode != 'CPU' and os.environ.get('ATM_RESEARCH_PROFILE_REPORTS') == 'confirm'
         methods = {'prepare': simulation._Simulation__prepareData,
                    'receive': simulation._Simulation__farr_onDataFetchResponse,
                    'dispatch': simulation._Simulation__sendMarketDataFetchRequests,
@@ -475,11 +477,40 @@ class _ReplayTimings:
                            pool_put = ThreadedConnectionPool.putconn, put_locked = ThreadedConnectionPool._putconn,
                            connect = ThreadedConnectionPool._connect, format_rows = reader.formatMarketRows,
                            indicator = analysis.AnalysisCache.get)
+        if stages:
+            from research.core.simulation.gpu.streaming import IndicatorContinuation
+            from research.core.simulation.gpu.runtime import compile_kernel
+            methods.update(higher = StreamingAnalysis._higher, aggregate = pipeline._aggregate_cuda,
+                           advance = IndicatorContinuation.advance, compile = compile_kernel)
+        if mode != 'CPU' and (stages or details):
+            methods.update(pack_market = StreamingAnalysis._pack_market,
+                           transfer_market = StreamingAnalysis._transfer_market)
+        if report_details:
+            import gc
+            from research.core.simulation.gpu.runtime import _Kernel
+            methods['kernel'] = _Kernel.__call__
         names = {method.__code__: name for name, method in methods.items()}
         started = {}
         borrowed = {}
+        if report_details:
+            collections = {}
+            def gc_phase(phase, info):
+                thread = threading.get_ident()
+                if phase == 'start':
+                    collections[thread] = time.perf_counter()
+                elif thread in collections:
+                    stamp = collections.pop(thread)
+                    if (thread, 'reports') in started:
+                        self.seconds['report_gc'] += time.perf_counter() - stamp
+                        self.calls['report_gc'] += 1
+            gc.callbacks.append(gc_phase)
+            test.addCleanup(gc.callbacks.remove, gc_phase)
         def enter(code, offset):
             name = names[code]
+            # Only the opt-in stage diagnostic serializes CUDA work. Ordinary
+            # elapsed runs keep symbol overlap and async transfers intact.
+            if stages and name in ('higher', 'aggregate', 'advance', 'transfer_market'):
+                torch.cuda.synchronize()
             now = time.perf_counter()
             thread = threading.get_ident()
             if name == 'format_rows' and thread in borrowed:
@@ -488,12 +519,21 @@ class _ReplayTimings:
             started[thread, name] = now
         def leave(code, offset, result):
             name = names[code]
-            if mode != 'CPU' and name in ('market', 'analysis', 'evaluate', 'reports', 'indicator'):
+            if name == 'kernel':
+                thread = threading.get_ident()
+                if (thread, 'reports') not in started:
+                    started.pop((thread, name), None)
+                    return
+                torch.cuda.current_stream().synchronize()
+            if mode != 'CPU' and (name in ('market', 'analysis', 'evaluate', 'reports', 'indicator')
+                                  or stages and name in ('stream', 'higher', 'aggregate', 'advance', 'transfer_market')):
                 torch.cuda.synchronize()
             now = time.perf_counter()
             thread = threading.get_ident()
             duration = now - started.pop((thread, name))
-            if name == 'indicator':
+            if name == 'kernel':
+                name = 'report_cuda'
+            elif name in ('indicator', 'advance'):
                 name = 'indicator_' + ('MST' if 'MST' in result else 'STS' if 'DMI_DX' in result else 'other')
             elif name == 'borrow' and (thread, 'query') in started:
                 borrowed[thread] = now
@@ -550,6 +590,64 @@ class _ReplayTimings:
               'calls', dict(self.calls), 'query_median_p95_ms',
               [round(1000 * queries[int(len(queries) * p)], 3) for p in (.5, .95)] if queries else [], flush = True)
 
+
+class ResearchAnalysisBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_STREAMS') == 'confirm',
+                         'Opt-in CUDA streaming comparison against the pre-parallel revision')
+    def testParallelStreamingAgainstOriginal(self):
+        import statistics
+        import subprocess
+        import types
+        import torch
+        from test_gpu_analysis import STS_PARAMS, PRECISIONS, marketRows
+        from research.core.simulation.gpu import streaming
+        from research.core.simulation.gpu.strategy_registry import load_registry, bind_analysis_features
+        base = '93ec55eae9c0e89fcdb2d3163d3e47995129f4da'
+        filename = Path(streaming.__file__)
+        source = subprocess.check_output(['git', 'show', base + ':' + filename.relative_to(PROJECT).as_posix()],
+                                         cwd = PROJECT)
+        original = types.ModuleType(streaming.__name__ + '_original')
+        original.__package__ = streaming.__package__
+        original.__file__ = str(filename)
+        exec(compile(source, original.__file__, 'exec'), vars(original))
+        features = load_registry(PROJECT).resolve('PATHFINDER').features
+        bound = bind_analysis_features(features, {5: {'MST_0': {'nSamples': 5}}, 0: {'STS': STS_PARAMS}})
+        symbols = ('BTCUSDT', 'ETHUSDT', 'XRPUSDT')
+        bars = 30 * 1440
+        market = {symbol: marketRows(bars, missing = i == 1) for i, symbol in enumerate(symbols)}
+        for row in market['XRPUSDT']['kline'].values():
+            for index in range(2, 6):
+                row[index] += 30
+        for bits in (64, 32):
+            timings = {'before': [], 'after': []}
+            peaks = dict.fromkeys(timings, 0)
+            for trial in range(5):
+                records = {}
+                for label in (('after', 'before') if trial % 2 else ('before', 'after')):
+                    module = original if label == 'before' else streaming
+                    stream = module.StreamingAnalysis(dict.fromkeys(symbols, PRECISIONS),
+                                                      dict.fromkeys(symbols, bound), precision = bits)
+                    try:
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        base_bytes = torch.cuda.memory_allocated()
+                        begin = time.perf_counter()
+                        prepared = stream.prepare(market)
+                        torch.cuda.synchronize()
+                        seconds = time.perf_counter() - begin
+                        if trial:
+                            timings[label].append(seconds)
+                            peaks[label] = max(peaks[label], torch.cuda.max_memory_allocated() - base_bytes)
+                        records[label] = (prepared.prices.cpu(), prepared.features.cpu())
+                        del prepared
+                    finally:
+                        stream.clear()
+                for expected, actual in zip(records['before'], records['after']):
+                    torch.testing.assert_close(actual, expected, rtol = 0, atol = 0, equal_nan = True)
+            for label, samples in timings.items():
+                seconds = statistics.median(samples)
+                print('ANALYSIS_30D', bits, label, round(seconds, 4), 's', round(bars / seconds / 1000, 3),
+                      'KIPS', 'peak_cuda_bytes', peaks[label], 'samples', samples, flush = True)
 
 @unittest.skipUnless(os.environ.get('ATM_RESEARCH_BENCHMARK') == 'confirm',
                      'Opt-in Research replay and result storage benchmark')

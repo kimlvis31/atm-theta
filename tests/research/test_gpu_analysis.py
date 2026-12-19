@@ -248,6 +248,43 @@ class GPUStreamingAnalysisTests(unittest.TestCase):
         self.assertEqual(stream.states, {})
 
 
+    def test_three_symbol_streams_preserve_exact_results_across_callers_and_row_order(self):
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from common import constants
+        interval = constants.KLINE_INTERVAL_ID_5m
+        specifications = (
+            FeatureSpec('STS', 0, 'indicator', 'S', 'STS', tuple(STS_PARAMS.items())),
+            FeatureSpec('closed_MST', interval, 'indicator', 'MST', 'MST', (('nSamples', 3),)),
+            FeatureSpec('forming_MST', interval, 'indicator', 'MST', 'MST', (('nSamples', 3),), closed=False),
+            FeatureSpec('forming_close', interval, 'kline', 5, closed=False))
+        raw = marketRows(bars=67, missing=True)
+        raw = {name: {stamp: row for stamp, row in rows.items() if stamp >= 120} for name, rows in raw.items()}
+        symbols = ('BTCUSDT', 'ETHUSDT', 'XRPUSDT')
+        precisions = {symbol: PRECISIONS for symbol in symbols}
+        expected = build_analysis({symbol: raw for symbol in symbols}, precisions, specifications)
+        expected_features, expected_prices = expected.features.cpu(), expected.prices.cpu()
+        stream = StreamingAnalysis(precisions, {symbol: specifications for symbol in symbols}, include_depth=True)
+        timestamps, pieces, prices, start = tuple(raw['kline']), [], [], 0
+        try:
+            for stop in (1, 3, 4, 19, 64, 65):
+                keys = timestamps[start:stop]
+                chunk = {symbol: {name: {stamp: rows[stamp] for stamp in reversed(keys)}
+                                 for name, rows in raw.items()} for symbol in symbols}
+                caller = torch.cuda.Stream()
+                with torch.cuda.stream(caller):
+                    prepared = stream.prepare(chunk)
+                    pieces.append(prepared.features.cpu())
+                    prices.append(prepared.prices.cpu())
+                start = stop
+            self.assertEqual(len({worker.cuda_stream for worker in stream._streams.values()}), 3)
+            torch.testing.assert_close(torch.cat(pieces, dim=1), expected_features, rtol=0, atol=0, equal_nan=True)
+            torch.testing.assert_close(torch.cat(prices, dim=1), expected_prices, rtol=0, atol=0, equal_nan=True)
+        finally:
+            stream.clear()
+
+
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA device is required; no CPU fallback')
 class GPUAnalysisTests(unittest.TestCase):
     def compare(self, code, params, *, precision = 64, missing = False, intervalID = 0):
@@ -719,7 +756,9 @@ class StreamingNNATests(unittest.TestCase):
             outputs = []
             for start, stop in ((0, count - 1), (count - 1, count)):
                 chunk = {'kline': {stamp: row for stamp, row in raw['kline'].items() if start * 60 <= stamp < stop * 60}}
-                outputs.append(stream.prepare({'BTCUSDT': chunk})['BTCUSDT'])
+                with mock.patch.object(models['saved'], 'forward', wraps = models['saved'].forward) as forward:
+                    outputs.append(stream.prepare({'BTCUSDT': chunk})['BTCUSDT'])
+                self.assertEqual(forward.call_count, (stop - start + 127) // 128)
             for alpha in (.5, .7):
                 expected = precompute_market_nna(context, 'BTCUSDT', {'nnCode': 'saved', 'alpha': alpha, 'beta': 2})['NNA']
                 actual = torch.cat([output[('saved', alpha, 2)] for output in outputs])
@@ -730,3 +769,73 @@ class StreamingNNATests(unittest.TestCase):
         finally:
             stream.clear()
             context.clear()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class ParallelSimulationIndicatorTests(unittest.TestCase):
+    @unittest.skipUnless(all((PROJECT / 'sys/data/common/market-analysis/short_term_scalar' / name).is_file()
+                            for name in ('analysis.cu', 'simulation_parallel.cu')), 'Private STS CUDA source unavailable')
+    def test_sts_matches_canonical_serial_kernel_and_state_exactly(self):
+        long_sts = dict(STS_PARAMS, MMACDFast = 5, MMACDSlow = 17, MMACDSignal = 4,
+                        DMIxADXNSamples = 13, MFINSamples = 14, WOINSamples = 8, WOIBaseNSamples = 11)
+        self._compare_serial((('STS', STS_PARAMS), ('STS', long_sts)))
+
+    def test_mfi_matches_canonical_serial_kernel_and_state_exactly(self):
+        self._compare_serial((('MFI', {'nSamples': 5}), ('MFI', {'nSamples': 17})))
+
+    def test_sts_without_optional_parallel_source_uses_serial(self):
+        import ctypes
+        from research.core.simulation.gpu.parallel_analysis import ParallelIndicatorKernel
+        serial = mock.Mock()
+        with mock.patch.object(Path, 'is_file', return_value = False):
+            kernel = ParallelIndicatorKernel('STS', 64, 'cuda', serial)
+        arguments = (None,) * 5 + (ctypes.c_int(200),) + (None,) * 6 + (ctypes.c_int(0), ctypes.c_int(0))
+        self.assertEqual(kernel.workspace_bytes(200, 200), 0)
+        kernel(grid = 1, block = 32, args = arguments)
+        serial.assert_called_once_with(grid = 1, block = 32, args = arguments)
+        self.assertIsNone(kernel.stages)
+
+    def _compare_serial(self, cases):
+        from research.core.simulation.gpu.streaming import IndicatorContinuation, _continuation_source
+        from research.core.simulation.gpu.parallel_analysis import ParallelIndicatorKernel
+        from research.core.simulation.gpu.runtime import compile_kernel
+        rows = marketRows(bars = 1024, missing = True)
+        # Delayed MA/WOI initialization must still scan historical raw rows when
+        # the first valid window arrives in a later chunk.
+        for index in range(30):
+            rows['kline'][index * 60][5] = None
+            rows['depth'][index * 60][6] = None
+        for index in range(320, 355):
+            rows['kline'][index * 60][7] = 0.
+        partitions = ((1, 2, 4, 7, 19, 20, 31, 128, 129, 600, 601, 1023, 1024),
+                      (513, 514, 1023, 1024))
+        for precision in (32, 64):
+            tables = cudaTables(rows, precision)
+            for code, parameters in cases:
+                # Compile the existing scalar continuation directly as the
+                # reference; product code and canonical kernels are unchanged.
+                source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(code)
+                serial_kernel = compile_kernel(source, 'generate_analysis', device = 'cuda')
+                for stops in partitions:
+                    with self.subTest(analysis = code, parameters = parameters, precision = precision, stops = stops):
+                        reference = IndicatorContinuation(code, parameters, PRECISIONS, precision = precision,
+                            device = 'cuda', max_bytes = 64 * 1024 * 1024)
+                        reference.kernel = serial_kernel
+                        actual = IndicatorContinuation(code, parameters, PRECISIONS, precision = precision,
+                            device = 'cuda', max_bytes = 64 * 1024 * 1024)
+                        self.assertIsInstance(actual.kernel, ParallelIndicatorKernel)
+                        start = 0
+                        for stop in stops:
+                            chunk = {name: values[start:stop] for name, values in tables.items()}
+                            saved = actual.state.clone()
+                            preview = actual.advance(chunk, commit = False)
+                            torch.testing.assert_close(actual.state, saved, rtol = 0, atol = 0, equal_nan = True)
+                            expected = reference.advance(chunk)
+                            result = actual.advance(chunk)
+                            for name in result:
+                                torch.testing.assert_close(preview[name], expected[name], rtol = 0, atol = 0, equal_nan = True)
+                                torch.testing.assert_close(result[name], expected[name], rtol = 0, atol = 0, equal_nan = True)
+                            torch.testing.assert_close(actual.state, reference.state, rtol = 0, atol = 0, equal_nan = True)
+                            torch.testing.assert_close(actual.output_tail, reference.output_tail, rtol = 0, atol = 0, equal_nan = True)
+                            start = stop
+                        self.assertIsNotNone(actual.kernel.stages)

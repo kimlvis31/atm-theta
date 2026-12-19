@@ -150,6 +150,9 @@ class IndicatorContinuation:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
         self.kernel = compile_kernel(source, 'generate_analysis', device = device)
+        if analysis in ('STS', 'MFI'):
+            from .parallel_analysis import ParallelIndicatorKernel
+            self.kernel = ParallelIndicatorKernel(analysis, precision, device, self.kernel)
         # Float64 also stores PSAR's integer counters exactly in float32 mode.
         self.state = torch.empty(24 if analysis == 'VOL' else 6 if analysis in _MA else len(_STATE[analysis]), dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
@@ -162,7 +165,8 @@ class IndicatorContinuation:
         retained = 0 if self.output_tail is None else self.output_tail.shape[1]
         total = retained + count
         size = total * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (self.precision // 8)
-        if size * 2 > self.max_bytes or total * max(len(self.names), 14) > 2147483647 or self.processed + count > 2147483647:
+        workspace = self.kernel.workspace_bytes(total, count) if hasattr(self.kernel, 'workspace_bytes') else 0
+        if size * 2 + workspace > self.max_bytes or total * max(len(self.names), 14) > 2147483647 or self.processed + count > 2147483647:
             raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
         inputs = {name: torch.cat((self.tail[name], tables[name]), dim = 0) if retained else tables[name].contiguous()
                   for name in self.required}
@@ -233,97 +237,190 @@ class StreamingAnalysis:
                     max_bytes = self.max_bytes // max(1, len(self.symbols)))
         return state['engines'][key]
 
-    def prepare(self, raw_by_symbol):
+    def _pack_market(self, raw, specs, timestamps):
+        """Validate and pack Python market rows on the host, without CUDA work."""
+        import numpy
+        from common import constants
+        step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+        required = {'kline'} | ({'depth'} if self.include_depth else set())
+        for feature in specs:
+            required.update(_REQUIRED.get(feature.analysis, ('kline',)) if feature.source == 'indicator' else
+                            (feature.source,) if feature.source in _TABLE_COLUMNS else ())
+        # Canonical timestamps are unique. Equal length plus membership avoids
+        # sorting the same keys once per table and independently of row order.
+        if any(name not in raw or len(raw[name]) != len(timestamps) or
+               any(stamp not in raw[name] for stamp in timestamps) for name in required):
+            raise ValueError('Streaming market tables must have identical aligned timestamps')
+        if any(raw['kline'][stamp][1] != stamp + step - 1 or
+               not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
+            raise ValueError('Streaming decisions require completed canonical raw bars')
+        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (self.precision // 8)
+        if estimate > self.max_bytes:
+            raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
+        dtype = numpy.float64 if self.precision == 64 else numpy.float32
+        tables, sources = {}, {}
+        for name in required:
+            width = _TABLE_COLUMNS[name]
+            rows = [raw[name][stamp] for stamp in timestamps]
+            array = numpy.asarray([row[:width] for row in rows], dtype=dtype)
+            if numpy.isinf(array).any():
+                raise ValueError('Infinite streaming market values are unsupported')
+            tables[name] = torch.from_numpy(array).pin_memory()
+            sources[name] = torch.from_numpy(numpy.fromiter(
+                (row[width + 1] for row in rows), dtype=numpy.int64, count=len(rows))).pin_memory()
+        return tables, sources
+
+    def _transfer_market(self, packed):
+        """Enqueue pinned market input copies on the selected symbol stream."""
+        tables, sources = packed
+        return ({name: value.to(self.device, non_blocking=True) for name, value in tables.items()},
+                {name: value.to(self.device, non_blocking=True) for name, value in sources.items()})
+
+    def _device_values(self, values, *, dtype):
+        """Stage small index/metadata arrays without a blocking CUDA copy."""
+        return torch.as_tensor(values, dtype=dtype).pin_memory().to(self.device, non_blocking=True)
+
+    def _prepare_symbol(self, symbol, raw, timestamps, tables, sources, scores):
         from common import auxiliaries, constants
         tick = auxiliaries.getNextIntervalTickTimestamp
+        step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+        specs = self.features[symbol]
+        state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
+        columns = [None] * len(specs)
+        ordinary_specs = [(index, feature) for index, feature in enumerate(specs)
+                          if not (feature.source == 'indicator' and feature.analysis == 'NNA')]
+        for index, feature in enumerate(specs):
+            if feature.source != 'indicator' or feature.analysis != 'NNA':
+                continue
+            params = dict(feature.parameters)
+            key = (params['nnCode'], params.get('alpha', .5), params.get('beta', 2))
+            vector = scores[symbol][key]
+            vector.record_stream(torch.cuda.current_stream(self.device))
+            if feature.closed and feature.interval != constants.KLINTERVAL:
+                held = state.setdefault('nna_closed', {})
+                previous = held.get((feature.interval, key))
+                aligned = torch.full_like(vector, float('nan'))
+                begin = 0
+                for row, timestamp in enumerate(timestamps):
+                    opening = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=0)
+                    ending = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=1)
+                    if timestamp + step == ending and opening >= self.first_timestamp:
+                        if previous is not None:
+                            aligned[begin:row] = previous
+                        previous, begin = vector[row], row
+                if previous is not None:
+                    aligned[begin:] = previous
+                    held[(feature.interval, key)] = previous.clone()
+                vector = aligned
+            columns[index] = vector
+        for interval in {feature.interval for _, feature in ordinary_specs}:
+            selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
+            if interval == constants.KLINTERVAL:
+                computed = {}
+                for index, feature in selected:
+                    if feature.source == 'timestamp':
+                        columns[index] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
+                    elif feature.source == 'closed':
+                        columns[index] = tables['kline'].new_ones(len(timestamps))
+                    elif feature.source == 'indicator':
+                        engine = self._engine(state, interval, True, feature)
+                        if id(engine) not in computed:
+                            computed[id(engine)] = engine.advance(tables)
+                        columns[index] = computed[id(engine)][feature.field]
+                    else:
+                        columns[index] = tables[feature.source][:, feature.field]
+            else:
+                self._higher(state, interval, selected, timestamps, tables, sources, raw, columns)
+        prices = tables['kline'][:, 2:6]
+        features = torch.stack(columns, dim=-1) if columns else prices.new_empty((len(timestamps), 0))
+        depth = torch.cat((tables['depth'][:, 2:14], sources['depth'][:, None].to(self.dtype)), dim=1) if self.include_depth else None
+        return prices, features, depth
+
+    def prepare(self, raw_by_symbol):
+        from common import auxiliaries, constants
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         if tuple(raw_by_symbol) != self.symbols:
             raise ValueError('Streaming symbols or their order changed')
         timestamps = tuple(sorted(raw_by_symbol[self.symbols[0]]['kline']))
         if not timestamps:
             raise ValueError('Streaming raw chunk is empty')
+        if any(type(value) is not int or value < 0 for value in timestamps) or auxiliaries.getNextIntervalTickTimestamp(
+                intervalID=constants.KLINTERVAL, timestamp=timestamps[0], nTicks=0) != timestamps[0]:
+            raise ValueError('Streaming timestamps must be canonical raw interval openings')
         if (self.last_timestamp is not None and timestamps[0] != self.last_timestamp + step) or any(
                 right - left != step for left, right in zip(timestamps, timestamps[1:])):
             raise ValueError('Streaming raw chunks must be contiguous and nonoverlapping')
-        if any(type(value) is not int or value < 0 or tick(intervalID = constants.KLINTERVAL, timestamp = value, nTicks = 0) != value for value in timestamps):
-            raise ValueError('Streaming timestamps must be canonical raw interval openings')
         if self.first_timestamp is None:
             self.first_timestamp = timestamps[0]
         scores = self.nna.prepare(raw_by_symbol) if self.nna is not None else {}
-        prices, features, depths = [], [], []
-        for symbol in self.symbols:
-            raw, specs = raw_by_symbol[symbol], self.features[symbol]
-            required = {'kline'} | ({'depth'} if self.include_depth else set())
-            for feature in specs:
-                required.update(_REQUIRED.get(feature.analysis, ('kline',)) if feature.source == 'indicator' else
-                                (feature.source,) if feature.source in _TABLE_COLUMNS else ())
-            if any(name not in raw or tuple(sorted(raw[name])) != timestamps for name in required):
-                raise ValueError('Streaming market tables must have identical aligned timestamps')
-            if any(raw['kline'][stamp][1] != stamp + step - 1 or not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
-                raise ValueError('Streaming decisions require completed canonical raw bars')
-            estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (self.precision // 8)
-            if estimate > self.max_bytes:
-                raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
-            tables = {name: torch.tensor([[float('nan') if value is None else value for value in raw[name][stamp][:_TABLE_COLUMNS[name]]]
-                for stamp in timestamps], dtype = self.dtype, device = self.device) for name in required}
-            if any(bool(torch.isinf(value).any()) for value in tables.values()):
-                raise ValueError('Infinite streaming market values are unsupported')
-            sources = {name: torch.tensor([raw[name][stamp][_TABLE_COLUMNS[name] + 1] for stamp in timestamps],
-                dtype = torch.int64, device = self.device) for name in required}
-            state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
-            columns = [None] * len(specs)
-            ordinary_specs = [(index, feature) for index, feature in enumerate(specs)
-                              if not (feature.source == 'indicator' and feature.analysis == 'NNA')]
-            for index, feature in enumerate(specs):
-                if feature.source != 'indicator' or feature.analysis != 'NNA':
-                    continue
-                params = dict(feature.parameters)
-                key = (params['nnCode'], params.get('alpha', .5), params.get('beta', 2))
-                vector = scores[symbol][key]
-                if feature.closed and feature.interval != constants.KLINTERVAL:
-                    held = state.setdefault('nna_closed', {})
-                    previous = held.get((feature.interval, key))
-                    aligned = torch.full_like(vector, float('nan'))
-                    begin = 0
-                    for row, timestamp in enumerate(timestamps):
-                        opening = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=0)
-                        ending = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=1)
-                        if timestamp + step == ending and opening >= self.first_timestamp:
-                            if previous is not None:
-                                aligned[begin:row] = previous
-                            previous, begin = vector[row], row
-                    if previous is not None:
-                        aligned[begin:] = previous
-                        held[(feature.interval, key)] = previous.clone()
-                    vector = aligned
-                columns[index] = vector
-            for interval in {feature.interval for _, feature in ordinary_specs}:
-                selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
-                if interval == constants.KLINTERVAL:
-                    computed = {}
-                    for index, feature in selected:
-                        if feature.source == 'timestamp':
-                            columns[index] = torch.tensor([stamp - self.first_timestamp for stamp in timestamps], dtype = self.dtype, device = self.device)
-                        elif feature.source == 'closed':
-                            columns[index] = tables['kline'].new_ones(len(timestamps))
-                        elif feature.source == 'indicator':
-                            engine = self._engine(state, interval, True, feature)
-                            if id(engine) not in computed:
-                                computed[id(engine)] = engine.advance(tables)
-                            columns[index] = computed[id(engine)][feature.field]
-                        else:
-                            columns[index] = tables[feature.source][:, feature.field]
-                else:
-                    self._higher(state, interval, selected, timestamps, tables, sources, raw, columns)
-            prices.append(tables['kline'][:, 2:6])
-            features.append(torch.stack(columns, dim = -1) if columns else tables['kline'].new_empty((len(timestamps), 0)))
-            if self.include_depth:
-                depths.append(torch.cat((tables['depth'][:, 2:14], sources['depth'][:, None].to(self.dtype)), dim = 1))
-        self.last_timestamp = timestamps[-1]
-        self.depth = torch.stack(depths) if depths else None
-        result = PreparedAnalysis(self.symbols, timestamps, torch.stack(prices), torch.stack(features))
-        result.depth = self.depth
-        return result
+        caller = torch.cuda.current_stream(self.device)
+        if not hasattr(self, '_streams'):
+            self._streams = {symbol: torch.cuda.Stream(device=self.device) for symbol in self.symbols} if len(self.symbols) > 1 else {}
+        outputs, used = [], []
+        try:
+            for symbol in self.symbols:
+                # Host packing for the next symbol overlaps prior CUDA analysis.
+                raw = raw_by_symbol[symbol]
+                packed = self._pack_market(raw, self.features[symbol], timestamps)
+                stream = self._streams.get(symbol, caller)
+                if stream != caller:
+                    stream.wait_stream(caller)
+                    used.append(stream)
+                with torch.cuda.stream(stream):
+                    tables, sources = self._transfer_market(packed)
+                    output = self._prepare_symbol(symbol, raw, timestamps, tables, sources, scores)
+                    outputs.append(output)
+            for stream in used:
+                caller.wait_stream(stream)
+            for output in outputs:
+                for tensor in output:
+                    if tensor is not None:
+                        tensor.record_stream(caller)
+            prices, features, depths = zip(*outputs)
+            self.last_timestamp = timestamps[-1]
+            self.depth = torch.stack(depths) if self.include_depth else None
+            result = PreparedAnalysis(self.symbols, timestamps, torch.stack(prices), torch.stack(features))
+            result.depth = self.depth
+            return result
+        except BaseException as error:
+            # Do not release or reuse symbol state while another stream still
+            # accesses it after a host validation/launch failure.
+            for stream in used:
+                try:
+                    stream.synchronize()
+                except Exception as synchronization_error:
+                    if hasattr(error, 'add_note'):
+                        error.add_note('Symbol CUDA stream cleanup failed: ' + str(synchronization_error))
+            raise
+
+    def _forming_tables(self, groups, prefix, inputs, sources, precisions):
+        """Batch independent prefixes; leave indicator commits chronological."""
+        count = groups[-1][1]
+        width = sum(value.shape[1] for value in inputs.values())
+        # The temporary batches plus their concatenation must fit this share.
+        budget = self.max_bytes // 8 // max(1, len(self.symbols))
+        if count * width * (self.precision // 8) * 2 > budget:
+            return None
+        pieces = {name: [] for name in inputs}
+        batch, work = [], 0
+        def flush():
+            if batch:
+                bounds = self._device_values(batch, dtype=torch.int64)
+                for name, value in inputs.items():
+                    pieces[name].append(_aggregate_cuda(value, sources[name], bounds, name, precisions))
+                batch.clear()
+        for number, (start, stop, opening, ending) in enumerate(groups):
+            beginning = start + (prefix if number else 0)
+            for index in range(start, stop):
+                end = index + prefix + 1
+                # Long monthly prefixes retain bounded batches and work per launch.
+                if batch and (len(batch) >= 4096 or work + end - beginning > 2_000_000):
+                    flush()
+                    work = 0
+                batch.append([beginning, end, opening, ending - 1])
+                work += end - beginning
+        flush()
+        return {name: torch.cat(values, dim=0) for name, values in pieces.items()}
 
     def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns):
         from common import auxiliaries, constants
@@ -340,43 +437,47 @@ class StreamingAnalysis:
         prefix = 1 if carry is not None else 0
         inputs = {name: torch.cat((carry[name], value), dim = 0) if prefix else value for name, value in tables.items()}
         source_inputs = {name: torch.cat((history['sources'][name], value)) if prefix else value for name, value in sources.items()}
-        bounds = torch.tensor([[start + (prefix if number else 0), stop + prefix, opening, ending - 1]
-            for number, (start, stop, opening, ending) in enumerate(groups)], dtype = torch.int64, device = self.device)
+        bounds = self._device_values([[start + (prefix if number else 0), stop + prefix, opening, ending - 1]
+            for number, (start, stop, opening, ending) in enumerate(groups)], dtype=torch.int64)
         aggregates = {name: _aggregate_cuda(value, source_inputs[name], bounds, name, state['precisions']) for name, value in inputs.items()}
         complete = [number for number, (_, stop, _, ending) in enumerate(groups) if timestamps[stop - 1] + step == ending]
         closed_numbers = [number for number in complete if groups[number][2] >= self.first_timestamp]
+        closed_indices = self._device_values(closed_numbers, dtype=torch.int64)
+        closing_rows = self._device_values([groups[number][1] - 1 for number in closed_numbers], dtype=torch.int64)
+        # Gather held completed values without per-candle Python slice launches.
+        latest = torch.searchsorted(closing_rows, torch.arange(len(timestamps), device=self.device), right=True)
         computed = {}
         previous_values = dict(history['last'])
+        forming = None
+        if any(not feature.closed and feature.source != 'timestamp' for _, feature in selected):
+            forming = self._forming_tables(groups, prefix, inputs, source_inputs, state['precisions'])
         for column, feature in selected:
             if feature.source == 'timestamp':
-                columns[column] = tables['kline'].new_tensor([stamp - self.first_timestamp for stamp in timestamps])
+                columns[column] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
                 continue
             vector = tables['kline'].new_full((len(timestamps),), float('nan'))
             if feature.closed:
                 if feature.source == 'closed':
                     vector.zero_()
-                    for number in closed_numbers:
-                        vector[groups[number][1] - 1] = 1
+                    vector[closing_rows] = 1
                 else:
                     if feature.source == 'indicator':
                         engine = self._engine(state, interval, True, feature)
                         if id(engine) not in computed and closed_numbers:
-                            computed[id(engine)] = engine.advance({name: value[closed_numbers].contiguous() for name, value in aggregates.items()})
+                            computed[id(engine)] = engine.advance({name: value.index_select(0, closed_indices) for name, value in aggregates.items()})
                         values = computed.get(id(engine), {}).get(feature.field)
                     else:
-                        values = aggregates[feature.source][closed_numbers, feature.field]
+                        values = aggregates[feature.source].index_select(0, closed_indices)[:, feature.field]
                     last_key = (feature.source, feature.analysis, feature.field, _parameter_key(feature.parameters))
                     previous = previous_values.get(last_key)
-                    start = 0
-                    for position, number in enumerate(closed_numbers):
-                        stop = groups[number][1] - 1
+                    if closed_numbers:
                         if previous is not None:
-                            vector[start:stop] = previous
-                        previous = values[position]
-                        start = stop
-                    if previous is not None:
-                        vector[start:] = previous
-                        history['last'][last_key] = previous.clone()
+                            vector = torch.cat((previous.reshape(1), values))[latest]
+                        else:
+                            vector = values[(latest - 1).clamp(min=0)].masked_fill(latest == 0, float('nan'))
+                        history['last'][last_key] = values[-1].clone()
+                    elif previous is not None:
+                        vector = previous.expand(len(timestamps)).clone()
                 columns[column] = vector
             else:
                 # Prefix previews share a committed recurrence; the current
@@ -385,16 +486,23 @@ class StreamingAnalysis:
                 if preview_key not in computed:
                     per_field = {}
                     engine = self._engine(state, interval, False, feature) if feature.source == 'indicator' else None
-                    for number, (start, stop, opening, ending) in enumerate(groups):
-                        for index in range(start, stop):
-                            one_bound = bounds[number:number + 1].clone()
-                            one_bound[0, 1] = index + prefix + 1
-                            current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
-                            values = engine.advance(current, commit = timestamps[index] + step == ending) if engine else {
-                                field: current[feature.source][:, field] for field in range(current[feature.source].shape[1])}
-                            for field, value in values.items():
-                                per_field.setdefault(field, []).append(value[0])
-                    computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
+                    if engine is None and forming is not None:
+                        computed[preview_key] = {field: forming[feature.source][:, field]
+                            for field in range(forming[feature.source].shape[1])}
+                    else:
+                        for number, (start, stop, opening, ending) in enumerate(groups):
+                            for index in range(start, stop):
+                                if forming is not None:
+                                    current = {name: value[index:index + 1] for name, value in forming.items()}
+                                else:
+                                    one_bound = self._device_values([[start + (prefix if number else 0),
+                                        index + prefix + 1, opening, ending - 1]], dtype=torch.int64)
+                                    current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
+                                values = engine.advance(current, commit = timestamps[index] + step == ending) if engine else {
+                                    field: current[feature.source][:, field] for field in range(current[feature.source].shape[1])}
+                                for field, value in values.items():
+                                    per_field.setdefault(field, []).append(value[0])
+                        computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
                 columns[column] = computed[preview_key][feature.field]
         if groups[-1][1] - 1 == len(timestamps) - 1 and len(groups) - 1 not in complete:
             history['carry'] = {name: value[-1:].clone() for name, value in aggregates.items()}
@@ -406,7 +514,7 @@ class StreamingAnalysis:
                 if len(groups) == 1 and prefix:
                     valid = valid or history.get('valid', {}).get(name, False)
                 history.setdefault('valid', {})[name] = valid
-                history['sources'][name] = sources[name].new_tensor([0 if valid else constants.FORMATTEDDATATYPE_EMPTY])
+                history['sources'][name] = torch.full((1,), 0 if valid else constants.FORMATTEDDATATYPE_EMPTY, dtype=torch.int64, device=self.device)
         else:
             history['carry'] = None
 

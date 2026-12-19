@@ -127,7 +127,7 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     carryTimes = continuation['times'] if continuation is not None else torch.empty(3, dtype=torch.int64, device=events.device)
     kernel = compile_kernel(Path(__file__).with_suffix('.cu').read_text(encoding = 'utf-8'),
                             'theta_reports', device = events.device)
-    kernel(1, 1, (events.contiguous(), history.contiguous(), deviceTimes, computed, summary, count,
+    kernel(1, 128 if bars >= 256 else 1, (events.contiguous(), history.contiguous(), deviceTimes, computed, summary, count,
         ctypes.c_int(bars), ctypes.c_int(len(symbols)), ctypes.c_int(events.shape[2]), ctypes.c_int(events.shape[3]),
         ctypes.c_double(initial_balance), ctypes.c_double(10.0 ** quote_precision), ctypes.c_longlong(simulation_end),
         carry, carryTimes, ctypes.c_int(continuation is not None), ctypes.c_int(start_bar)))
