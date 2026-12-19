@@ -667,7 +667,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         from test_gpu_analysis import STS_PARAMS
         start = 1719792000
         days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
-        self.assertIn(days, (1, 7, 30))
+        self.assertIn(days, (1, 7, 30, 730))
+        modes = ('CPU', 'GPU64')
+        if days == 730:
+            # Run each long measurement in its own process so prior results do not occupy RAM.
+            self.assertEqual(os.environ.get('ATM_PORTFOLIO_LONG'), 'confirm')
+            mode = os.environ.get('ATM_RESEARCH_REPLAY')
+            self.assertIn(mode, ('CPU', 'GPU32', 'GPU64'))
+            modes = (mode,)
         bars = days * 1440
         end = start + bars * 60
         request = readInput(PROJECT, 'simulation', 'example.json')
@@ -684,6 +691,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                              MST_0_LineActive = True, MST_0_NSamples = 2)
         analyses['0'].update(SMA_Master = False, STS_Master = True,
                              **{'STS_' + key: value for key, value in STS_PARAMS.items()})
+        if days == 730:
+            # Match the standalone two-year PATHFINDER benchmark.
+            from test_gpu_portfolio_pathfinder import _INITIAL
+            request['considerSlippage'] = False
+            asset.update(initialWalletBalance = _INITIAL, allocationRatio = 1,
+                         _positionSymbols_crossed = [], _positionSymbols_isolated = list(SYMBOLS))
+            trade.update(postStopLossReentry = True)
+            analyses['5']['MST_0_NSamples'] = 5
         for symbol in SYMBOLS:
             _, _, digits, market = _history(symbol, start, 2)
             _history.cache_clear()
@@ -706,11 +721,15 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.terminate)
         outputs = {}
-        for device in ('CPU', 'GPU'):
-            code = 'integrated_' + device
-            params = validate(dict(copy.deepcopy(request), device = device, simulationCode = code))
+        for mode in modes:
+            device = 'CPU' if mode == 'CPU' else 'GPU'
+            code = 'integrated_' + mode
+            settings = dict(copy.deepcopy(request), device = device, simulationCode = code)
             if device == 'GPU':
-                self.assertEqual(params['precision'], 64)
+                settings['precision'] = int(mode[3:])
+            params = validate(settings)
+            if device == 'GPU':
+                self.assertEqual(params['precision'], int(mode[3:]))
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
@@ -718,8 +737,17 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
                                     creationTime = start, **params)
             simulation.start()
-            while simulation.getStatus() not in ('ERROR', 'COMPLETED') and time.perf_counter() - begin < 600:
+            deadline = begin + (3600 if days == 730 else 600)
+            checkpoint = begin + 60
+            while simulation.getStatus() not in ('ERROR', 'COMPLETED') and time.perf_counter() < deadline:
                 client.processFARRs()
+                if days == 730 and time.perf_counter() >= checkpoint:
+                    import psutil
+                    print('REPLAY_PROGRESS', mode, round(time.perf_counter() - begin, 2), 's',
+                          'prepared_to', simulation._Simulation__data_lastPrepared,
+                          'completion', simulation._Simulation__completion,
+                          'available_MiB', psutil.virtual_memory().available // 2**20, flush = True)
+                    checkpoint = time.perf_counter() + 60
                 simulation.process()
                 server.processFARs()
                 time.sleep(.0005)
@@ -736,11 +764,13 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             result = outputs[device]
             self.assertEqual({trade['positionSymbol'] for trade in result['tradeLogs']}, set(SYMBOLS))
             self.assertTrue(result['periodicReports'])
-            print('INTEGRATED', device, bars, 'minutes', len(result['tradeLogs']), 'trades',
+            print('INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',
                   len(result['periodicReports']), 'reports', round(elapsed, 4), 's', round(bars / elapsed / 1000, 3),
                   'KIPS', path.stat().st_size, 'bytes', 'wallet', result['simulationSummary']['USDT']['walletBalance_final'],
                   'peak_cuda_bytes', torch.cuda.max_memory_allocated() - base if device == 'GPU' else 0, flush = True)
             del simulation
+        if days == 730:
+            return
         cpu, gpu = outputs['CPU'], outputs['GPU']
         self.assertEqual(cpu.keys(), gpu.keys())
         for key in cpu:
