@@ -1,5 +1,6 @@
 """CUDA-only volume profile metadata, smoothing and boundary selection."""
 import ctypes
+import math
 from pathlib import Path
 
 import torch
@@ -60,3 +61,136 @@ def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_byt
         previous = current
         old_height = division
     return {f'NB{index}': output[index] for index in range(10)}
+
+
+class StreamingIVP:
+    """Research IVP recurrence over chronological, nonoverlapping CUDA chunks.
+
+    Only the finite initialization window, the previous CUDA profile and running
+    price metadata survive a call. Metadata and profile are separate GPU state:
+    the historical maximum cannot be reconstructed from a finite input window.
+    Host values describe profile allocation/launch layout only, as in compute_ivp.
+    A preview advances private state and leaves every committed tensor untouched.
+    """
+    def __init__(self, parameters, precisions, *, precision, device, max_bytes):
+        from .analysis import _HEADER
+        if type(precision) is not int or precision != 64:
+            raise NotImplementedError('Exact CUDA IVP profiles support precision=64 only')
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError('IVP streaming max_bytes must be a positive integer')
+        self.device = torch.device('cuda', device) if type(device) is int else torch.device(device)
+        if self.device.type != 'cuda':
+            raise ValueError('IVP continuation requires CUDA; CPU fallback is disabled')
+        self.digits = precisions.get('price')
+        if type(self.digits) is not int or not 0 <= self.digits <= 12:
+            raise ValueError('IVP price precision must be an integer from 0 to 12')
+        values = dict(parameters)
+        values.pop('analysisCode', None)
+        values.pop('lineIndex', None)
+        names = ('nSamples', 'gammaFactor', 'deltaFactor', 'prominence', 'distance', 'height')
+        if set(values) != set(names):
+            raise ValueError('IVP requires exactly ' + ', '.join(sorted(names)))
+        self.samples, self.gamma, self.delta, self.prominence, self.distance, self.height = (values[name] for name in names)
+        if type(self.samples) is not int or not 1 < self.samples < 16777216:
+            raise ValueError('IVP nSamples must be an integer from 2 to 16777215')
+        if type(self.distance) is not int or not 1 <= self.distance <= 100:
+            raise ValueError('IVP distance must be an integer from 1 to 100')
+        for name, value, lower, upper in (('gammaFactor', self.gamma, .005, .1), ('deltaFactor', self.delta, .1, 10.),
+                ('prominence', self.prominence, .01, 1.), ('height', self.height, 0., 1.)):
+            if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper:
+                raise ValueError(f'IVP {name} must be finite and in [{lower}, {upper}]')
+        self.lookback = self.samples - 1
+        self.max_bytes = max_bytes
+        if self.lookback * 11 * 8 * 3 > max_bytes:
+            raise ValueError('IVP continuation warmup window exceeds max_bytes')
+        self.metadata_state = torch.tensor([float('nan'), float('nan'), float('nan'), 0.],
+            dtype = torch.float64, device = self.device)
+        self.device = self.metadata_state.device
+        self.previous_profile = None
+        self.profile_metadata = None
+        self._division = 0
+        self.processed, self.tail = 0, None
+        self._empty = torch.empty(0, dtype = torch.float64, device = self.device)
+        path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
+        source = 'typedef double real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        self._metadata = compile_kernel(source, 'ivp_stream_metadata', device = self.device)
+        self._update = compile_kernel(source, 'update_ivp_profile', device = self.device)
+        self._filter = compile_kernel(source, 'ivp_filter', device = self.device)
+        self._boundaries = compile_kernel(source, 'ivp_boundaries', device = self.device)
+
+    def advance(self, tables, *, commit = True):
+        """Return NB0..NB9 vectors; commit=False performs an isolated preview."""
+        klines = tables['kline']
+        if (not isinstance(klines, torch.Tensor) or klines.device != self.device or
+                klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
+            raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns] on the selected device')
+        if klines.numel() > 2147483647 or self.processed + klines.shape[0] > 2147483647:
+            raise ValueError('IVP continuation exceeds the CUDA index limit')
+        if bool(torch.isinf(klines).any()):
+            raise ValueError('IVP infinite market values are unsupported; use NaN for missing data')
+        if bool((klines[:, 2:6] < 0).any()) or bool((klines[:, 4] > klines[:, 3]).any()):
+            raise ValueError('IVP requires nonnegative prices and low <= high')
+        retained = 0 if self.tail is None else self.tail.shape[0]
+        bars, stride = klines.shape
+        # Input/tail copies, returned vectors and metadata share the same budget
+        # with the old/new profiles and smoothing/peak workspace below.
+        fixed_bytes = (bars + retained * 2) * stride * 8 * 2 + bars * 13 * 8 + 64
+        previous_bytes = 0 if self.previous_profile is None else self.previous_profile.numel() * 8
+        if fixed_bytes + previous_bytes > self.max_bytes:
+            raise ValueError('IVP continuation input/output exceeds max_bytes')
+        current_rows = klines.contiguous()
+        history = torch.cat((self.tail, current_rows), dim = 0) if retained else current_rows
+        if history.numel() > 2147483647:
+            raise ValueError('IVP continuation warmup buffer exceeds the CUDA index limit')
+        metadata_state = self.metadata_state.clone()
+        metadata = torch.empty((bars, 3), dtype = torch.float64, device = self.device)
+        self._metadata(1, 1, (current_rows, metadata, metadata_state,
+            *(ctypes.c_int(value) for value in (bars, stride, self.samples, self.digits)), ctypes.c_double(self.gamma)))
+        layouts = metadata.cpu().tolist()
+        output = torch.full((10, bars), float('nan'), dtype = torch.float64, device = self.device)
+        previous, old_height = self.previous_profile, self._division
+        profile_metadata = self.profile_metadata
+        for index, (division, bin_count, opened) in enumerate(layouts):
+            bins = int(bin_count)
+            if bins < 0:
+                raise ValueError('math domain error: IVP requires positive logarithm arguments')
+            if bins == 0:
+                previous, profile_metadata = None, None
+                continue
+            if bins > 2147483647:
+                raise ValueError('IVP profile exceeds the CUDA index limit')
+            # The committed profile stays alive during the whole transaction,
+            # including previews and calls that resize it more than once.
+            required = bins * (8 + 8 + 4 + 1) + previous_bytes
+            if previous is not None and previous is not self.previous_profile:
+                required += previous.numel() * 8
+            if fixed_bytes + required > self.max_bytes:
+                raise ValueError('IVP continuation profiles and peak workspace exceed max_bytes')
+            row = retained + index
+            if previous is None and bool(torch.isnan(history[row - self.samples + 1:row + 1][:, [7, 4, 3]]).any()):
+                continue
+            mode = 0 if previous is None else 1 if previous.numel() == bins and old_height == division else 2
+            current = torch.empty(bins, dtype = torch.float64, device = self.device)
+            self._update((bins + 127) // 128, 128, (history, self._empty if previous is None else previous, current,
+                *(ctypes.c_int(value) for value in (row, stride, self.samples, bins, 0 if previous is None else previous.numel())),
+                ctypes.c_double(division), ctypes.c_double(old_height), ctypes.c_int(self.digits), ctypes.c_int(mode),
+                ctypes.c_double(1 - 1 / self.samples)))
+            if opened != opened and bool(current.sum() != 0):
+                raise TypeError('IVP opening price is missing')
+            smooth = torch.empty_like(current)
+            candidates = torch.empty(bins, dtype = torch.int32, device = self.device)
+            selected = torch.empty(bins, dtype = torch.uint8, device = self.device)
+            self._filter((bins + 127) // 128, 128, (current, smooth, ctypes.c_int(bins), ctypes.c_double(self.delta)))
+            self._boundaries(1, 1, (smooth, candidates, selected, output,
+                *(ctypes.c_int(value) for value in (bars, index, bins)), ctypes.c_double(division), ctypes.c_double(opened),
+                ctypes.c_int(self.digits), ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
+            previous, old_height = current, division
+            profile_metadata = metadata[index, :2].clone()
+            del current, smooth, candidates, selected
+        if commit:
+            self.tail = history[-self.lookback:].clone()
+            self.metadata_state = metadata_state
+            self.previous_profile, self._division = previous, old_height
+            self.profile_metadata = profile_metadata
+            self.processed += bars
+        return {f'NB{index}': output[index] for index in range(10)}

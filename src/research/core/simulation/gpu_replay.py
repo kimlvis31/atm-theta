@@ -16,25 +16,19 @@ def _pack_strategy_parameters(spec, configuration):
 
 class Simulation:
     def __processGPUReplay(self):
+        if self.__gpuStreaming:
+            self.__processGPUChunk()
+            return
         if self.__data_fetchGroups:
             return
         if self.__data_nextFetchPoint is not None:
             self.__sendMarketDataFetchRequests()
             return
-        replay = None
         try:
-            if self.__gpuReplay is None:
-                self.__buildGPUReplay()
+            self.__buildGPUReplay()
             from .gpu.reports import build_reports
-            replay = self.__gpuReplay
-            reports = self.__convertGPUReports(replay, build_reports)
-        except Exception:
-            for position in (self.__positions or {}).values():
-                position['AE']['data'].clear()
-            raise
+            reports = self.__convertGPUReports(self.__gpuReplay, build_reports)
         finally:
-            if replay is not None:
-                replay['result'] = None
             self.__gpuReplay = None
             self.__releaseGPUInputs()
         self.__tradeLogs = reports['tradeLogs']
@@ -43,27 +37,74 @@ class Simulation:
         self.__updateCompletion(1.0)
         self.__saveGPUCompatibleResults()
 
+    def __processGPUChunk(self):
+        end = self.__gpuPreparedEnd
+        if end is None:
+            return
+        self.__gpuPreparedEnd = None
+        final = end >= self.__lastAnalysisTarget - 1
+        # Issue exactly one following time window before CUDA work starts.
+        if not final and self.__data_nextFetchPoint is not None:
+            self.__sendMarketDataFetchRequests()
+        raw = {symbol: {target: {ts: row for ts, row in rows.items() if ts <= end}
+                        for target, rows in tables.items()}
+               for symbol, tables in self.__data_raw.items()}
+        try:
+            self.__buildGPUReplay(raw, final = final)
+            from .gpu.reports import build_reports
+            replay = self.__gpuReplay
+            reports = self.__convertGPUReports(replay, build_reports,
+                continuation = self.__gpuReportState, start_bar = replay['overlap'],
+                timestamp_origin = self.__simulationRange[0])
+            self.__gpuReportState = reports['continuation']
+            self.__tradeLogs.extend(reports['tradeLogs'])
+            self.__periodicReports.update(reports['periodicReports'])
+            self.__simulationSummary = reports['simulationSummary']
+        finally:
+            self.__gpuReplay = None
+        for tables in self.__data_raw.values():
+            for rows in tables.values():
+                for timestamp in tuple(rows):
+                    if timestamp <= end:
+                        del rows[timestamp]
+        self.__nextAnalysisTarget = end + 1
+        completion = min(1.0, (end + 1 - self.__simulationRange[0]) /
+                         (self.__simulationRange[1] + 1 - self.__simulationRange[0]))
+        self.__updateCompletion(1.0 if final else completion)
+        if final:
+            self.__releaseGPUInputs()
+            self.__saveGPUCompatibleResults()
+
     def __releaseGPUInputs(self):
         # Saved results do not reference market history or CPU analysis caches.
+        analysis = getattr(self, '_Simulation__gpuAnalysis', None)
+        if analysis is not None:
+            analysis.clear()
+        self.__gpuAnalysis = None
+        self.__gpuReplay = None
+        self.__gpuTail = None
+        self.__gpuContinuation = None
+        self.__gpuReportState = None
+        self.__gpuPreparedEnd = None
+        self.__data_nextFetchPoint = None
         for name in ('data_raw', 'data_agg', 'data_timestamps', 'lastClosedAggregations',
                      'lastClosedAggregations_timestamps', 'analysisKwargs',
-                     'neuralNetworkInputCaches', 'neuralNetworks', 'combinedEngines', 'combinedLinearized'):
+                     'neuralNetworkInputCaches', 'neuralNetworks', 'combinedEngines', 'combinedLinearized', 'gpuSettings', 'data_fetchRIDs', 'data_fetchGroups'):
             container = getattr(self, '_Simulation__' + name, None)
             if container is not None:
                 container.clear()
 
-    def __convertGPUReports(self, replay, build_reports):
+    def __convertGPUReports(self, replay, build_reports, **kwargs):
         return build_reports(replay['result'], replay['timestamps'],
             symbols = replay['symbols'], quote = replay['quote'],
             initial_balance = self.__assets_def[replay['quote']]['initialWalletBalance'],
             quote_precision = replay['quote_precision'], simulation_end = self.__simulationRange[1],
             configurations = {symbol: self.__tradeConfigurations[definition['tradeConfigurationCode']]
-                              for symbol, definition in self.__positions_def.items()})
+                              for symbol, definition in self.__positions_def.items()}, **kwargs)
 
-    def __buildGPUReplay(self):
+    def __initializeGPUReplay(self):
         import torch
-        from .gpu.engine import GPUSimulator, SymbolConfig, event_buffer_bytes
-        from .gpu.pipeline import build_analysis
+        from .gpu.engine import SymbolConfig
         from .gpu.strategy_registry import load_registry, bind_analysis_features
         from common.trade_core import fees, margin
         definitions = self.__positions_def
@@ -100,9 +141,47 @@ class Simulation:
         bound_features = [bind_analysis_features(spec.features, self.__analyzers[d['currencyAnalysisConfigurationCode']]['analysisParams']) for d in definitions.values()]
         if any(features != bound_features[0] for features in bound_features):
             raise ValueError('GPU symbols require identical active analysis parameters')
-        replay_raw = {symbol: {table: {ts: row for ts, row in rows.items() if ts < self.__lastAnalysisTarget} for table, rows in raw.items()} for symbol, raw in self.__data_raw.items()}
+        analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
+                               for symbol, definition in definitions.items()}
+        from .gpu.nna import load_nna_models
+        models = load_nna_models(self.path_project, bound_features[0],
+                                 analysis_parameters = analysis_parameters,
+                                 include_configured = False)
+        from .gpu.streaming import supports_streaming
+        features_by_symbol = dict(zip(definitions, bound_features))
+        self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
+                                                precision=64 if self.__precision == 64 else 32)
+        self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
+                                  features=bound_features[0], features_by_symbol=features_by_symbol,
+                                  analysis_parameters=analysis_parameters, models=models)
+        self.__gpuAnalysis = None
+        self.__gpuContinuation = None
+        self.__gpuReportState = None
+        self.__gpuTail = None
+        self.__gpuPreparedEnd = None
+        if not self.__gpuStreaming:
+            import psutil
+            from common import constants
+            bars = (self.__simulationRange[1] - self.__simulationRange[0]) // constants.KLINTERVAL_S + 1
+            estimated = bars * len(definitions) * 8192
+            if estimated > psutil.virtual_memory().available * 0.7:
+                raise MemoryError('GPU_REPLAY_MEMORY_BUDGET: full-window analysis exceeds available host memory')
+
+    def __buildGPUReplay(self, replay_raw = None, final = True):
+        import torch
+        from .gpu.engine import GPUSimulator, event_buffer_bytes
+        from .gpu.pipeline import build_analysis
+        definitions = self.__positions_def
+        if not math.isclose(sum(d['assumedRatio'] for d in definitions.values()), 1.0):
+            raise ValueError('GPU Simulation requires assumedRatio values summing to one')
+        settings = self.__gpuSettings
+        quote, configs, spec, parameters = (settings[key] for key in ('quote', 'configs', 'spec', 'parameters'))
+        analysis_parameters, models = settings['analysis_parameters'], settings['models']
+        if replay_raw is None:
+            replay_raw = {symbol: {table: {ts: row for ts, row in rows.items() if ts < self.__lastAnalysisTarget}
+                                  for table, rows in raw.items()} for symbol, raw in self.__data_raw.items()}
         import psutil
-        bars = len(next(iter(replay_raw.values()))['kline'])
+        bars = len(next(iter(replay_raw.values()))['kline']) + (1 if self.__gpuTail is not None else 0)
         # Host decoding retains raw history and up to two intent or three target fills per bar.
         host_decode_bytes = bars * len(definitions) * 6144
         host_available = psutil.virtual_memory().available
@@ -124,26 +203,18 @@ class Simulation:
             raise MemoryError('GPU replay event trace exceeds current available CUDA-memory budget')
         # Reserve trace allocation before allowing analysis intermediates to grow.
         analysis_budget = device_budget - event_bytes
-        analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
-                               for symbol, definition in definitions.items()}
-        from .gpu.nna import load_nna_models
-        models = load_nna_models(self.path_project, bound_features[0],
-                                 analysis_parameters = analysis_parameters,
-                                 include_configured = bool(self.__analysisExport))
-        prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-            bound_features[0], precision=64 if self.__precision == 64 else 32, max_bytes=analysis_budget,
-            analysis_parameters=analysis_parameters, models=models)
-        if self.__analysisExport:
-            from .gpu.exports import build_exports
-            export_configurations = {}
-            for symbol, definition in definitions.items():
-                analyzer = dict(self.__analyzers[definition['currencyAnalysisConfigurationCode']])
-                analyzer['combined'] = self.__currencyAnalysisConfigurations[definition['currencyAnalysisConfigurationCode']].get('combined')
-                export_configurations[symbol] = analyzer
-            exports = build_exports(replay_raw, {symbol: definition['precisions'] for symbol, definition in definitions.items()},
-                                    export_configurations, max_bytes = analysis_budget, models = models)
-            for symbol, exported in exports.items():
-                self.__positions[symbol]['AE'] = exported
+        if self.__gpuStreaming:
+            from .gpu.streaming import StreamingAnalysis
+            if self.__gpuAnalysis is None:
+                self.__gpuAnalysis = StreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
+                    settings['features_by_symbol'], precision=64 if self.__precision == 64 else 32,
+                    max_bytes=analysis_budget, include_depth=False,
+                    models=models, analysis_parameters=analysis_parameters)
+            prepared = self.__gpuAnalysis.prepare(replay_raw)
+        else:
+            prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
+                settings['features'], precision=64 if self.__precision == 64 else 32, max_bytes=analysis_budget,
+                analysis_parameters=analysis_parameters, models=models)
         depth = None
         if self.__considerSlippage:
             depth = torch.tensor([[[float('nan') if value is None else value
@@ -151,10 +222,26 @@ class Simulation:
                                    [replay_raw[symbol]['depth'][timestamp][15]]
                                    for timestamp in prepared.timestamps] for symbol in prepared.symbols],
                                  dtype = torch.float64, device = prepared.prices.device)
-        result = GPUSimulator().evaluate(prepared.prices, prepared.features,
-            torch.tensor([parameters], dtype=torch.float64, device=prepared.prices.device), configs,
+        prices, features, times = prepared.prices, prepared.features, prepared.timestamps
+        overlap = 0
+        if self.__gpuStreaming:
+            if self.__gpuTail is not None:
+                old_prices, old_features, old_depth, old_time = self.__gpuTail
+                prices = torch.cat((old_prices, prices), dim=1)
+                features = torch.cat((old_features, features), dim=1)
+                if depth is not None:
+                    depth = torch.cat((old_depth, depth), dim=1)
+                times = (old_time,) + tuple(times)
+                overlap = 1
+            self.__gpuTail = None if final else (prices[:, -1:].clone(), features[:, -1:].clone(),
+                depth[:, -1:].clone() if depth is not None else None, times[-1])
+        options = dict(continuation=self.__gpuContinuation, return_continuation=not final) if self.__gpuStreaming else {}
+        result = GPUSimulator().evaluate(prices, features,
+            torch.tensor([parameters], dtype=torch.float64, device=prices.device), configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
             record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
-            timestamps=torch.tensor(prepared.timestamps, dtype=torch.int64, device=prepared.prices.device))
-        self.__gpuReplay = dict(timestamps = prepared.timestamps, symbols = prepared.symbols,
+            timestamps=torch.tensor(times, dtype=torch.int64, device=prices.device), **options)
+        if self.__gpuStreaming:
+            self.__gpuContinuation = result.continuation
+        self.__gpuReplay = dict(timestamps = times, symbols = prepared.symbols, overlap = overlap,
             result = result, quote = quote, quote_precision = configs[0].quote_precision)

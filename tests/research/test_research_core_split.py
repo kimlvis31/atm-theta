@@ -570,7 +570,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
             self.assertIn(900, aggregated[intervalID]['kline'])
         self.assertIn(900, raw['kline'])
 
-    def testLateCombinedResultExtendsExportWithoutChangingExistingColumns(self):
+    def testLateCombinedResultDoesNotCollectRemovedExport(self):
         from common import auxiliaries
         from common.market_analysis.analysis_order import CombinedAnalysis, getHistoryTimestamp
         def delayed(timestamp, **values):
@@ -596,12 +596,10 @@ class ResearchCoreSplitTests(unittest.TestCase):
         for name, value in fields.items():
             setattr(instance, '_Simulation__'+name, value)
         instance._Simulation__generateAnalysis(0)
-        self.assertEqual(export['linearizedAnalysisKeys'], ['BASE'])
+        self.assertIsNone(export['linearizedAnalysisKeys'])
         actual = instance._Simulation__generateAnalysis(60)
         self.assertEqual(actual['BTCUSDT'], {'BASE': 9, 'combined_TREND_0_late': 7})
-        self.assertEqual(export['linearizedAnalysisKeys'], ['BASE', 'combined_TREND_0_late'])
-        self.assertEqual(export['data'], [(9, None), (9, 7)])
-        self.assertEqual(export['indexIdentifier'], {'BASE': 0, 'combined_TREND_0_late': 1})
+        self.assertEqual(export, {'indexIdentifier': None, 'linearizedAnalysisKeys': None, 'data': []})
         dependencies.analysisGenerator.assert_not_called()
 
     def testActualStartConnectsSparseVersionTwoAndIndependentCombinedEngines(self):

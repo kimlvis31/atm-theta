@@ -21,7 +21,8 @@ __device__ void report_counts(double* row,int side,int logic,double profit) {
 }
 extern "C" __global__ void theta_reports(const double* events,const double* history,
  const long long* timestamps,double* reports,double* summary,long long* report_count,
- int bars,int symbols,int event_slots,int event_columns,double initial,double quote_scale,long long simulation_end) {
+ int bars,int symbols,int event_slots,int event_columns,double initial,double quote_scale,long long simulation_end,
+ double* carry,long long* carry_times,int resumed,int start_bar) {
     if(blockIdx.x||threadIdx.x) return;
     for(int i=0;i<22;i++) summary[i]=0;
     summary[15]=initial;summary[16]=initial;summary[17]=initial;summary[18]=initial;
@@ -31,7 +32,16 @@ extern "C" __global__ void theta_reports(const double* events,const double* hist
     double sx=0,sxx=0,sy=0,syy=0,sxy=0,count=0;
     long long firstUpdated=-1,firstTrade=-1,lastHour=-1;
     int reportIndex=-1;
-    for(int t=0;t<bars;t++) {
+    if(resumed) {
+        for(int i=0;i<22;i++) summary[i]=carry[i];
+        for(int i=0;i<13;i++) totalCounts[i]=carry[22+i];
+        for(int i=0;i<4;i++) previous[i]=carry[35+i];
+        sx=carry[39];sxx=carry[40];sy=carry[41];syy=carry[42];sxy=carry[43];count=carry[44];
+        firstUpdated=carry_times[0];firstTrade=carry_times[1];lastHour=carry_times[2];
+        reportIndex=0;
+        for(int i=0;i<30;i++) reports[i]=carry[45+i];
+    }
+    for(int t=start_bar;t<bars;t++) {
         long long timestamp=timestamps[t],hour=(timestamp/3600)*3600;
         bool hasTrade=false;
         for(int s=0;s<symbols;s++) for(int p=0;p<event_slots;p++)
@@ -87,11 +97,17 @@ extern "C" __global__ void theta_reports(const double* events,const double* hist
             summary[16]=fmin(summary[16],wallet);summary[17]=fmax(summary[17],wallet);summary[18]=wallet;
         }
     }
+    for(int i=0;i<13;i++) carry[22+i]=totalCounts[i];
+    for(int i=0;i<4;i++) carry[35+i]=previous[i];
+    carry[39]=sx;carry[40]=sxx;carry[41]=sy;carry[42]=syy;carry[43]=sxy;carry[44]=count;
+    carry_times[0]=firstUpdated;carry_times[1]=firstTrade;carry_times[2]=lastHour;
+    for(int i=0;i<30;i++) carry[45+i]=reports[(long long)reportIndex*30+i];
     *report_count=reportIndex+1;
     summary[0]=firstTrade<0?0:(double)((simulation_end-(firstTrade/86400)*86400)/86400+1);
     summary[1]=totalCounts[0];summary[2]=totalCounts[1];summary[3]=totalCounts[2];
     for(int j=0;j<6;j++) summary[4+j]=totalCounts[3+j];
     summary[10]=totalCounts[11];summary[11]=totalCounts[12];
+    summary[19]=nan("");summary[20]=nan("");
     if(count>1) {
         double numerator=count*sxy-sx*sy,denominator=count*sxx-sx*sx;
         if(denominator>0) {
@@ -100,4 +116,5 @@ extern "C" __global__ void theta_reports(const double* events,const double* hist
             summary[19]=growth;summary[20]=sqrt(fmax(vy-growth*growth*vx,0.0));
         }
     }
+    for(int i=0;i<22;i++) carry[i]=summary[i];
 }

@@ -2,7 +2,6 @@
   "simulationCode": "example_sma_utc",
   "simulationRange": ["2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"],
   "considerSlippage": true,
-  "analysisExport": false,
   "assets": {
     "USDT": {
       "initialWalletBalance": 10000,

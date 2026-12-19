@@ -13,7 +13,7 @@ import re
 from datetime import datetime
 
 
-_FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage', 'analysisExport',
+_FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage',
            'assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations')
 _TARGETS = ('kline', 'depth', 'aggTrade', 'metric')
 _MASTERS = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI', 'MMACD',
@@ -36,7 +36,7 @@ def _object(value, field, required = (), optional = ()):
 
 
 def _name(value, field):
-    # Codes/symbols are later used in analysis-export filenames on Windows.
+    # Codes/symbols must remain safe Windows filenames.
     if type(value) is not str or not _IDENTIFIER.fullmatch(value):
         _error(field, 'use 1-100 ASCII letters, digits, underscores or hyphens')
     if value.upper().split('.')[0] in {'CON', 'PRN', 'AUX', 'NUL', *(f'COM{i}' for i in range(1, 10)), *(f'LPT{i}' for i in range(1, 10))}:
@@ -148,14 +148,17 @@ def _strategy_settings(tc):
 def _validate(data):
     """Return fresh addSimulation kwargs, or raise a value-free field error.
 
-    Supply all eight top-level fields. See scripts/research/simulation/example.json.
+    Supply all seven top-level fields. See scripts/research/simulation/example.json.
     dataRanges describe locally available inclusive ranges, in chronological order.
     Their availability is ultimately checked by the existing data manager/worker.
     """
-    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision'))
+    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision', 'analysisExport'))
     if data.get('device', 'CPU') not in ('CPU', 'GPU'):
         _error('device', 'must be CPU or GPU')
+    if 'analysisExport' in data and data['analysisExport'] is not False:
+        _error('analysisExport', 'analysis export is no longer supported')
     result = copy.deepcopy(data)
+    result.pop('analysisExport', None)
     if data.get('device', 'CPU') == 'GPU':
         from research.core.simulation.gpu.precision import resolve_precision
         result['precision'] = resolve_precision('simulation', data.get('precision'))
@@ -165,7 +168,7 @@ def _validate(data):
     if code is not None:
         _name(code, 'simulationCode')
     result['simulationRange'] = _range(result['simulationRange'], 'simulationRange')
-    for field in ('considerSlippage', 'analysisExport'):
+    for field in ('considerSlippage',):
         _boolean(result[field], field)
     assets = _object(result['assets'], 'assets')
     positions = _object(result['positions'], 'positions')
@@ -363,7 +366,6 @@ async def _prompt(ask):
     template['positions']['BTCUSDT']['dataRanges'] = {target: ([result['simulationRange'].copy()] if target == 'kline' else None) for target in _TARGETS}
     template['positions']['BTCUSDT']['firstOpenTSs'] = {target: (result['simulationRange'][0] if target == 'kline' else None) for target in _TARGETS}
     result['considerSlippage'] = await typed('considerSlippage true/false', True)
-    result['analysisExport'] = await typed('analysisExport true/false', False)
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     if result['device'] == 'GPU':
         result['precision'] = await text('GPU precision FP16/FP32/FP64', 'FP64')

@@ -39,11 +39,11 @@ def _optional(value):
     return None if math.isnan(value) else value
 
 
-def _tracker(event, state, metadata, timestamps, configuration):
+def _tracker(event, state, metadata, timestamps, configuration, timestamp_origin = None):
     sl = None
     if event[15] != 0:
         index = int(event[16])
-        sl = ('LONG' if event[15] > 0 else 'SHORT', timestamps[index])
+        sl = ('LONG' if event[15] > 0 else 'SHORT', timestamps[index] if timestamp_origin is None else timestamp_origin + index * 60)
     tracker = {'slExited': sl, 'teff_model': {}}
     strategy = configuration.get('strategyType', 'tef')
     name = configuration.get('teff_functionType') if strategy == 'tef' else strategy
@@ -84,7 +84,8 @@ def _tracker(event, state, metadata, timestamps, configuration):
 
 
 def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_precision,
-                  simulation_end, configurations = None):
+                  simulation_end, configurations = None, continuation = None, start_bar = 0,
+                  timestamp_origin = None):
     """Compute FP64 reports on CUDA, then format existing Python result records.
 
     Requires one account's event trace [T,S,P,17], account_history [T,4],
@@ -114,17 +115,22 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     # This is output-capacity arithmetic, never account/report calculation.
     # Each observed UTC hour can create at most one report; gaps cannot exceed
     # the number of input bars. Python integers avoid timestamp subtraction overflow.
-    reportCapacity = min(bars, int(timestamps[-1]) // 3600 - int(timestamps[0]) // 3600 + 1)
+    reportCapacity = (1 if continuation is not None else 0) + min(bars, int(timestamps[-1]) // 3600 - int(timestamps[0]) // 3600 + 1)
     if reportCapacity < 1:
         raise ValueError('Report timestamps must be ordered.')
     computed = torch.empty((reportCapacity, 30), dtype = torch.float64, device = events.device)
     summary = torch.empty(22, dtype = torch.float64, device = events.device)
     count = torch.empty(1, dtype = torch.int64, device = events.device)
+    if start_bar not in (0, 1) or start_bar >= bars:
+        raise ValueError('Invalid report overlap length.')
+    carry = continuation['values'] if continuation is not None else torch.empty(75, dtype=torch.float64, device=events.device)
+    carryTimes = continuation['times'] if continuation is not None else torch.empty(3, dtype=torch.int64, device=events.device)
     kernel = compile_kernel(Path(__file__).with_suffix('.cu').read_text(encoding = 'utf-8'),
                             'theta_reports', device = events.device)
     kernel(1, 1, (events.contiguous(), history.contiguous(), deviceTimes, computed, summary, count,
         ctypes.c_int(bars), ctypes.c_int(len(symbols)), ctypes.c_int(events.shape[2]), ctypes.c_int(events.shape[3]),
-        ctypes.c_double(initial_balance), ctypes.c_double(10.0 ** quote_precision), ctypes.c_longlong(simulation_end)))
+        ctypes.c_double(initial_balance), ctypes.c_double(10.0 ** quote_precision), ctypes.c_longlong(simulation_end),
+        carry, carryTimes, ctypes.c_int(continuation is not None), ctypes.c_int(start_bar)))
     periodic = {}
     for row in computed[:int(count.item())].cpu().tolist():
         record = {name: int(value) for name, value in zip(_COUNTS, row[1:14])}
@@ -141,7 +147,8 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     # Resolve sparse valid slots once, then reuse their indices for every trace.
     indices = torch.nonzero(events[..., 0], as_tuple = True)
     expectedTrades = int(result.field('trade_count')[0].item())
-    if len(indices[0]) != expectedTrades or total['nTrades_total'] != expectedTrades:
+    previousTrades = continuation.get('trade_count', 0) if continuation is not None else 0
+    if len(indices[0]) != expectedTrades - previousTrades or total['nTrades_total'] != expectedTrades:
         raise RuntimeError('GPU report trade count does not match engine result.')
     if not torch.equal(history[-1, 0:1], result.field('wallet_balance')[0:1]):
         raise RuntimeError('GPU report final wallet does not match engine result.')
@@ -171,6 +178,6 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
             'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
             'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
             'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
-            'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}))})
-    return {'tradeLogs': logs, 'periodicReports': periodic,
+            'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
+    return {'continuation': {'values': carry, 'times': carryTimes, 'trade_count': expectedTrades}, 'tradeLogs': logs, 'periodicReports': periodic,
             'simulationSummary': {'total': total, quote: assetSummary}}

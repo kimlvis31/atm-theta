@@ -146,6 +146,24 @@ def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4
 
 
 @dataclass
+class GPUContinuation:
+    """Opaque account/model checkpoint before the overlapping final decision.
+
+    The next window starts with the preceding window's final bar. Only the
+    checkpoint and that one input row are retained, never the preceding window.
+    """
+    buffer: torch.Tensor
+    bar_offset: int
+    signature: tuple
+    candidates: torch.Tensor
+    last_prices: torch.Tensor
+    last_analysis: torch.Tensor
+    last_depth: torch.Tensor
+    last_timestamp: torch.Tensor
+    trade_count: torch.Tensor
+
+
+@dataclass
 class GPUResult:
     stats: torch.Tensor
     positions: torch.Tensor
@@ -153,6 +171,8 @@ class GPUResult:
     event_states: torch.Tensor = None
     event_tracker: torch.Tensor = None
     account_history: torch.Tensor = None
+    continuation: GPUContinuation = None
+    previous_trade_count: torch.Tensor = None
 
     def fill_events(self):
         """Return actual GPU fills in chronological symbol/phase execution order.
@@ -164,7 +184,8 @@ class GPUResult:
             raise ValueError('This evaluation did not record fill events')
         rows = self.events.detach().cpu().numpy().reshape(-1, self.events.shape[-1])
         active = rows[rows[:, 0] != 0].tolist()
-        if len(active) != int(self.field('trade_count')[0].item()):
+        previous = 0 if self.previous_trade_count is None else self.previous_trade_count.item()
+        if len(active) != int(self.field('trade_count')[0].item() - previous):
             raise ValueError('GPU fill trace count does not match execution statistics')
         for row in active:
             if (not all(math.isfinite(value) for value in row[:10]) or row[0] != 1 or
@@ -191,7 +212,8 @@ class GPUResult:
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
-                 block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation'):
+                 block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation',
+                 continuation = None, return_continuation = False):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -200,9 +222,22 @@ class GPUSimulator:
         OHLC is rejected; no CPU computation or fallback supplies results.
         Allocation uses CPU's 0.95 base allocatable ratio. Optional FP64 single
         evaluation events retain actual fills for the ordinary simulation ledger.
+        Continuation is available only for event-recorded simulation. A nonfinal
+        window requests return_continuation=True and defers its last decision;
+        the following window repeats that final input bar exactly once.
         """
         from .precision import resolve_precision, require_precision, strategy_precision_source, get_precision
         from .strategy_precision import require_strategy_precision
+        continuing = continuation is not None or return_continuation
+        if type(return_continuation) is not bool:
+            raise ValueError('return_continuation must be a boolean')
+        if continuing and (operation != 'simulation' or not record_events):
+            raise ValueError('Continuation requires simulation with record_events=True')
+        if continuation is not None and not isinstance(continuation, GPUContinuation):
+            raise ValueError('continuation must be a GPUContinuation checkpoint')
+        bar_offset = 0 if continuation is None else continuation.bar_offset
+        if type(bar_offset) is not int or bar_offset < 0:
+            raise ValueError('Invalid continuation bar offset')
         strategy_bits = resolve_precision(operation, get_precision() if precision is None else precision)
         # FP16 is confined to explicitly implemented strategy expressions. Prices,
         # account/order arithmetic use FP32; accumulated statistics stay FP64.
@@ -215,6 +250,8 @@ class GPUSimulator:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
         strategy_bits = require_precision(operation, strategy_bits, device=prices.device)
         symbols, bars, _ = prices.shape
+        if continuing and bar_offset+bars > 2147483647:
+            raise ValueError('Continuation exceeds CUDA int32 bar index range')
         automatic_block = block_size is None
         if block_size is None:
             block_size=64 if symbols==1 else 128
@@ -250,7 +287,7 @@ class GPUSimulator:
 
         if strategy.contract == 'orders':
             if timestamps is None:
-                timestamps = torch.arange(bars, dtype=torch.int64, device=device)
+                timestamps = torch.arange(bar_offset, bar_offset+bars, dtype=torch.int64, device=device)
             elif not isinstance(timestamps, torch.Tensor) or timestamps.device != device or timestamps.shape != (bars,) or timestamps.dtype != torch.int64:
                 raise ValueError('Order timestamps must be a CUDA int64 [bars] tensor on the price device')
             timestamps = timestamps.contiguous()
@@ -321,6 +358,32 @@ class GPUSimulator:
                     trace.shape!=(bars,symbols+2) or not trace.is_contiguous()):
                 raise ValueError('trace requires one candidate and contiguous CUDA float64 [bars,symbols+2] on the price device')
         state_size=strategy.state_size+(3 if strategy.contract in ('intent','orders') else 0)
+        # OrderIntent occupies at most 64 bytes (FP64 alignment). Only pending
+        # accepted orders persist; emitted handler batches are rebuilt per bar.
+        continuation_bytes = 512 + symbols * ((8 + state_size + 3) * 8 + 128) if continuing else 0
+        signature = (strategy.name, strategy_source, strategy.contract, strategy.max_handlers,
+                     strategy.state_size, strategy.parameter_count, strategy.feature_count,
+                     strategy_bits, tuple(config_values), tuple(c.direction for c in configs),
+                     tuple(tuple(tuple(row) for row in table) for table in tiers),
+                     initial_balance, consider_slippage, tuple(candidates.shape), str(device)) if continuing else None
+        if continuation is not None:
+            if continuation.signature != signature:
+                raise ValueError('Continuation strategy, precision, candidates or account settings changed')
+            if (not isinstance(continuation.buffer,torch.Tensor) or continuation.buffer.device != device
+                    or continuation.buffer.dtype != torch.uint8 or continuation.buffer.shape != (continuation_bytes,)
+                    or not continuation.buffer.is_contiguous()):
+                raise ValueError('Invalid continuation device storage')
+            def same(left, right):
+                return left.shape == right.shape and bool(((left == right) | (torch.isnan(left) & torch.isnan(right))).all().item())
+            if not same(candidates, continuation.candidates):
+                raise ValueError('Continuation candidate parameters changed')
+            if not same(prices[:,0], continuation.last_prices) or not same(analysis[:,0], continuation.last_analysis):
+                raise ValueError('Continuation requires the previous final price and analysis bar as overlap')
+            if consider_slippage and not same(depth[:,0], continuation.last_depth):
+                raise ValueError('Continuation depth overlap changed')
+            if strategy.contract == 'orders' and not torch.equal(timestamps[:1], continuation.last_timestamp):
+                raise ValueError('Continuation timestamp overlap changed')
+        continuation_buffer = torch.empty((continuation_bytes,), device=device, dtype=torch.uint8) if return_continuation else None
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
         pipelined = (_allow_pipeline and not record_events and automatic_block and compact and count==1 and strategy.contract=='target'
                      and getattr(strategy,'independent_targets',False))
@@ -380,6 +443,7 @@ class GPUSimulator:
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
                   f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
+                  f'#define THETA_CONTINUATION {int(continuing)}\n#define THETA_CONTINUATION_BYTES {continuation_bytes}\n' +
                   strategy_precision_source(strategy_bits) + INTENT_CONTRACT + strategy_source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
         if pipelined and block_size>kernel.maxBlock:
@@ -391,6 +455,10 @@ class GPUSimulator:
         if block_size>kernel.maxBlock:
             raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
+        continuation_arguments = ((continuation.buffer if continuation is not None else stats,
+            continuation_buffer if continuation_buffer is not None else stats,
+            ctypes.c_int(continuation is not None), ctypes.c_int(return_continuation), ctypes.c_int(bar_offset))
+            if continuing else ())
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
                event_states if event_states is not None else stats, event_tracker if event_tracker is not None else stats,
@@ -398,7 +466,7 @@ class GPUSimulator:
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
-               scalar(initial_balance)))
+               scalar(initial_balance)) + continuation_arguments)
         if strategy.contract == 'orders' and not bool(torch.isfinite(stats).all().item()):
             raise RuntimeError('CUDA order strategy emitted invalid handler count or nonfinite execution result')
         if pipelined and stats[0, STAT_FIELDS.index('liquidation_count')].item() > 0:
@@ -409,4 +477,12 @@ class GPUSimulator:
                 initial_balance=initial_balance, strategy=strategy, precision=strategy_bits,
                 consider_slippage=consider_slippage, trace=trace, block_size=128,
                 record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps, operation=operation)
-        return GPUResult(stats, positions, events, event_states, event_tracker, account_history)
+        saved = None
+        if return_continuation:
+            saved = GPUContinuation(continuation_buffer, bar_offset+bars-1, signature,
+                candidates.clone(), prices[:,-1].clone(), analysis[:,-1].clone(),
+                depth[:,-1].clone() if consider_slippage else None,
+                timestamps[-1:].clone() if strategy.contract == 'orders' else None,
+                stats[0,STAT_FIELDS.index('trade_count')].clone())
+        return GPUResult(stats, positions, events, event_states, event_tracker, account_history,
+                         saved, continuation.trade_count if continuation is not None else None)

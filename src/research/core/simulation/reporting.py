@@ -2,7 +2,6 @@
 
 The class name preserves Simulation's existing private state and method names.
 It is inherited by the public Simulation, never constructed independently.
-Analysis export remains on the public Simulation with its external IO boundary.
 """
 import math
 import auxiliaries

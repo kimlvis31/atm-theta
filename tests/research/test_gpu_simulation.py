@@ -78,6 +78,131 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def _assert_streaming_splits(self, prices, analysis, candidates, configs, strategy, bits,
+                                 _expect_liquidation=False, **kwargs):
+        """Compare every boundary and repeated two-bar windows with one launch."""
+        simulator=GPUSimulator()
+        bars=prices.shape[1]
+        def evaluate(begin,end,continuation=None,nonfinal=False):
+            arguments=dict(kwargs)
+            if 'timestamps' in arguments:
+                arguments['timestamps']=arguments['timestamps'][begin:end]
+            if 'depth' in arguments:
+                arguments['depth']=arguments['depth'][:,begin:end]
+            return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],candidates,configs,
+                strategy=strategy,precision=bits,record_events=True,continuation=continuation,
+                return_continuation=nonfinal,**arguments)
+        full=evaluate(0,bars)
+        if _expect_liquidation:
+            self.assertGreater(full.field('liquidation_count').item(),0)
+        for endpoints in [*( (split,bars) for split in range(2,bars)),tuple(range(2,bars+1))]:
+            with self.subTest(bits=bits,symbols=len(configs),strategy=strategy.name,endpoints=endpoints):
+                continuation=None;begin=0;event_rows=[];accounts=[];states=[];trackers=[]
+                for part,end in enumerate(endpoints):
+                    result=evaluate(begin,end,continuation,end!=bars)
+                    # fill_events checks each segment against its incremental count.
+                    result.fill_events()
+                    events=result.events.clone()
+                    active=events[...,0]!=0
+                    events[...,1][active]+=begin
+                    skip=0 if part==0 else 1
+                    event_rows.append(events[skip:]);accounts.append(result.account_history[skip:])
+                    states.append(result.event_states[skip:]);trackers.append(result.event_tracker[skip:])
+                    continuation=result.continuation
+                    if end!=bars:
+                        self.assertEqual(continuation.bar_offset,end-1)
+                    begin=end-1
+                torch.testing.assert_close(result.stats,full.stats,rtol=0,atol=0,equal_nan=True)
+                self.assertIsNone(result.continuation)
+                torch.testing.assert_close(result.positions,full.positions,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(torch.cat(event_rows),full.events,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(torch.cat(accounts),full.account_history,rtol=0,atol=0,equal_nan=True)
+                active=(full.events[...,0]!=0).any(-1)
+                torch.testing.assert_close(torch.cat(states)[active],full.event_states[active],rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(torch.cat(trackers)[active],full.event_tracker[active],rtol=0,atol=0,equal_nan=True)
+
+    def test_streaming_target_momentum_all_precisions_and_symbol_paths(self):
+        closes=(100.,104.,101.,95.,103.,98.,105.,94.,102.)
+        for symbols in (1,3,5):
+            prices=torch.tensor([[[v,v+2,v-2,v] for v in closes] for _ in range(symbols)],
+                                device='cuda',dtype=torch.float64)
+            configs=[SymbolConfig(allocation_ratio=1/symbols,isolated=s%2==0,
+                leverage=3,fsl_immediate=.04,fsl_close=.02,post_stop_loss_reentry=False)
+                for s in range(symbols)]
+            target=torch.tensor([[[1 if t<4 else -1,(.4,.8,.2,0.,.7,.3,.9,.1,.5)[t]]
+                                  for t in range(9)] for _ in range(symbols)],device='cuda',dtype=torch.float64)
+            times=torch.arange(9,device='cuda',dtype=torch.float64).view(1,9,1).expand(symbols,-1,-1)
+            for bits in (16,32,64):
+                self._assert_streaming_splits(prices,target,[[1.]],configs,target_strategy(),bits)
+                self._assert_streaming_splits(prices,times,[[.015,.15]],configs,momentum_strategy(),bits)
+
+    def test_streaming_persistent_order_wait_cancel_expiry_and_partial_exit(self):
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        prices=torch.tensor([[[100.,101.,99.,100.],[100.,101.,99.,100.],
+            [100.,101.,99.,100.],[100.,101.,97.,100.],[100.,101.,99.,100.],
+            [100.,101.,99.,100.],[100.,101.,99.,100.],[100.,101.,99.,100.],
+            [100.,101.,99.,100.]]],device='cuda',dtype=torch.float64)
+        analysis=torch.zeros((1,9,32),device='cuda',dtype=torch.float64)
+        batches={0:[[1,1,.2,1,95,0,0,0]],
+                 1:[[4,1,0,0,0,0,0,0],[1,1,.29,1,98,0,0,0]],
+                 3:[[3,-1,.5,0,0,2,0,1]],4:[[1,1,.9,0,0,0,1,0]],
+                 5:[[2,-1,0,0,0,0,0,1]]}
+        for t,handlers in batches.items():
+            for k,handler in enumerate(handlers):
+                analysis[0,t,k*8:(k+1)*8]=torch.tensor(handler,device='cuda',dtype=torch.float64)
+        timestamps=torch.arange(9,device='cuda',dtype=torch.int64)*60+1767225600
+        for bits in (32,64):
+            self._assert_streaming_splits(prices,analysis,[[1.]],[SymbolConfig(quantity_precision=2)],
+                order_batch_strategy(),bits,timestamps=timestamps,initial_balance=100000)
+
+    def test_streaming_liquidation_and_depth_boundary(self):
+        prices=torch.tensor([[[100.,100.,100.,100.],[100.,100.,100.,100.],
+                              [100.,101.,40.,50.],[50.,55.,45.,50.],
+                              [50.,100.,45.,95.]]],device='cuda',dtype=torch.float64)
+        analysis=torch.tensor([[[1.,.9]]*5],device='cuda',dtype=torch.float64)
+        depth=torch.full((1,5,13),1000000.,device='cuda',dtype=torch.float64)
+        depth[...,12]=0
+        configs=[SymbolConfig(leverage=20)]
+        for bits in (16,32,64):
+            self._assert_streaming_splits(prices,analysis,[[1.]],configs,target_strategy(),bits,
+                                         consider_slippage=True,depth=depth,_expect_liquidation=True)
+
+    def test_streaming_rejects_changed_overlap_parameters_and_operation(self):
+        simulator=GPUSimulator()
+        prices=torch.full((1,4,4),100.,device='cuda',dtype=torch.float64)
+        analysis=torch.tensor([[[1.,.5]]*4],device='cuda',dtype=torch.float64)
+        config=[SymbolConfig()]
+        first=simulator.evaluate(prices[:,:3],analysis[:,:3],[[1.]],config,precision=64,
+                                 record_events=True,return_continuation=True)
+        def resume(p=prices[:,2:],a=analysis[:,2:],candidates=((1.,),),**kwargs):
+            return simulator.evaluate(p,a,candidates,config,precision=64,record_events=True,
+                                      continuation=first.continuation,**kwargs)
+        with self.assertRaisesRegex(ValueError,'overlap'):
+            resume(p=prices[:,2:]+1)
+        with self.assertRaisesRegex(ValueError,'overlap'):
+            resume(a=analysis[:,2:]+1)
+        with self.assertRaisesRegex(ValueError,'parameters changed'):
+            resume(candidates=((.5,),))
+        with self.assertRaisesRegex(ValueError,'simulation with record_events=True'):
+            resume(operation='optimization')
+
+    def test_streaming_local_pathfinder_all_precisions(self):
+        directory=_PROJECT/'sys/data/common/trading_strategies/tef/functions'
+        if not (directory/'teff_PATHFINDER.py').is_file() or not (directory/'pathfinder_gpu.cuh').is_file():
+            self.skipTest('Local private PATHFINDER is not installed')
+        model=_load(directory/'teff_PATHFINDER.py','_gpu_streaming_pathfinder_reference')
+        params=[entry['defaultValue'] for entry in model.DESCRIPTOR]
+        strategy=pathfinder_strategy(_PROJECT)
+        for symbols in (1,3):
+            analysis=torch.tensor([[[1,1,100+t*.1, .8 if t<4 else -.8,
+                                    (-.9,-.6,.3,.8,.1)[t%5]] for t in range(9)]
+                                   for _ in range(symbols)],device='cuda',dtype=torch.float64)
+            prices=analysis[:,:,2:3].expand(-1,-1,4).contiguous()
+            configs=[SymbolConfig(allocation_ratio=1/symbols) for _ in range(symbols)]
+            for bits in (16,32,64):
+                self._assert_streaming_splits(prices,analysis,[[params for _ in range(symbols)]],
+                                              configs,strategy,bits)
+
     def test_report_parity_without_cpu_replay(self):
         """Observe real execution. Only the incoming data and outgoing file IO are in memory."""
         import copy
@@ -155,8 +280,7 @@ class GPUSimulationTests(unittest.TestCase):
                 for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
                     self.assertEqual(outputs[0][field], outputs[1][field], (case, field))
                 if case.endswith('export'):
-                    self.assertEqual(len(exports), 2)
-                    np.testing.assert_array_equal(exports[0], exports[1])
+                    self.assertEqual(exports, [])
 
     def test_fill_event_trace_matches_actual_quantities(self):
         prices = torch.tensor([[[100.,101.,99.,100.], [102.,103.,101.,102.],

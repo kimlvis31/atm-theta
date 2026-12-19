@@ -65,6 +65,34 @@ extern "C" __global__ void ivp_metadata(const double *k, double *meta, int bars,
         meta[i*3]=division;meta[i*3+1]=ceil(top/division);
     }
 }
+// Research continuation only. The existing ivp_metadata entry point above is
+// unchanged. Running price metadata must outlive the finite warmup-row tail.
+extern "C" __global__ void ivp_stream_metadata(const double *k, double *meta, double *state,
+    int bars, int stride, int samples, int digits, double gamma) {
+    if(blockIdx.x || threadIdx.x) return;
+    double high=state[0],opened=state[1],closed=state[2],unit=pow(10.,-digits);
+    long long processed=(long long)state[3];
+    for(int i=0;i<bars;i++) {
+        if(!isnan(k[i*stride+2])) opened=k[i*stride+2];
+        if(!isnan(k[i*stride+5])) closed=k[i*stride+5];
+        if(!isnan(k[i*stride+3]) && (isnan(high)||high<k[i*stride+3])) high=k[i*stride+3];
+        meta[i*3]=0;meta[i*3+1]=0;meta[i*3+2]=opened;
+        if(processed+i<samples-1 || isnan(high)||isnan(closed)) continue;
+        if(high<=0 || closed<=0){meta[i*3+1]=-1;continue;}
+        double beta=decimal_round(closed*gamma,digits);
+        if(beta<=0){meta[i*3+1]=-1;continue;}
+        int oom=(int)floor(log10(high)); int msd=(int)(high/pow(10.,oom));
+        if(msd==10){msd=1;oom++;}
+        int ceiling=msd+1;if(ceiling==10){ceiling=1;oom++;}
+        double top=ceiling*pow(10.,oom);
+        double minimum=beta/10.;int lowoom=(int)floor(log10(minimum));int lowmsd=(int)(minimum/pow(10.,lowoom));
+        if(lowmsd==10){lowmsd=1;lowoom++;}if(lowmsd==0)lowmsd=1;
+        long long units=(long long)(lowmsd*pow(10.,lowoom)/unit);
+        double division=decimal_round(unit*(units==0?1:units),digits);
+        meta[i*3]=division;meta[i*3+1]=ceil(top/division);
+    }
+    state[0]=high;state[1]=opened;state[2]=closed;state[3]=(double)(processed+bars);
+}
 extern "C" __global__ void ivp_filter(const double *profile, double *smooth, int bins, double sigma) {
     int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=bins)return;
     int radius=(int)(4.*sigma+.5);double total=0,weight_sum=0;

@@ -139,7 +139,7 @@ class Simulator:
             return
         ctSim.setActivation(activation = activation)
     
-    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None):
+    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None):
         #[1]: Requester Check
         if requester != 'SIMULATIONMANAGER': return
         
@@ -150,7 +150,6 @@ class Simulator:
                                     simulationCode                 = simulationCode, 
                                     simulationRange                = simulationRange, 
                                     considerSlippage               = considerSlippage,
-                                    analysisExport                 = analysisExport, 
                                     assets                         = assets, 
                                     positions                      = positions, 
                                     currencyAnalysisConfigurations = currencyAnalysisConfigurations, 

@@ -13,6 +13,17 @@ PROJECT = Path(__file__).resolve().parents[2]
 PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
 
 
+class StreamingEligibilityTests(unittest.TestCase):
+    def test_supported_indicators_and_unknown_sources(self):
+        from research.core.simulation.gpu.streaming import supports_streaming
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        supported = {'TEST': (FeatureSpec('value', 0, 'indicator', 'S', 'STS'),)}
+        self.assertTrue(supports_streaming(supported))
+        self.assertTrue(supports_streaming(supported, models = {'unused': object()}))
+        self.assertTrue(supports_streaming({'TEST': (FeatureSpec('value', 0, 'indicator', 'NB0', 'IVP'),)}))
+        self.assertFalse(supports_streaming({'TEST': (FeatureSpec('value', 0, 'external', 'value'),)}))
+
+
 class PipelineRegistryTests(unittest.TestCase):
     def test_trusted_registry_and_active_parameters(self):
         from research.core.simulation.gpu.strategy_registry import load_registry, bind_analysis_features
@@ -94,6 +105,147 @@ def cudaTables(tables, precision = 64):
     return {name: torch.tensor([[float('nan') if value is None else value for value in row]
                                for row in rows.values()], dtype = dtype, device = 'cuda')
             for name, rows in tables.items()}
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class GPUStreamingAnalysisTests(unittest.TestCase):
+    def test_ivp_profile_metadata_and_previews_survive_chunk_boundaries(self):
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters = {'nSamples': 5, 'gammaFactor': .1, 'deltaFactor': 1.,
+                      'prominence': .01, 'distance': 2, 'height': 0.}
+        rows = marketRows(bars = 80, missing = True)
+        for index, row in enumerate(rows['kline'].values()):
+            factor = 1. if index < 18 else 2. if index < 28 else .8 if index < 42 else 1.3
+            for column in range(2, 6):
+                if row[column] is not None:
+                    row[column] *= factor
+        tables = cudaTables(rows)
+        expected = precompute_ivp_hybrid(tables['kline'], PRECISIONS, parameters, precision = 64)
+        stream = StreamingIVP(parameters, PRECISIONS, precision = 64, device = 'cuda', max_bytes = 64 * 1024 * 1024)
+        pieces = {name: [] for name in expected}
+        start = 0
+        for stop in (1, 4, 5, 6, 18, 19, 23, 24, 25, 28, 29, 42, 43, 79, 80):
+            chunk = {'kline': tables['kline'][start:stop]}
+            state = stream.metadata_state.clone()
+            profile = None if stream.previous_profile is None else stream.previous_profile.clone()
+            profile_layout = None if stream.profile_metadata is None else stream.profile_metadata.clone()
+            tail = None if stream.tail is None else stream.tail.clone()
+            preview = stream.advance(chunk, commit = False)
+            self.assertEqual(stream.processed, start)
+            torch.testing.assert_close(stream.metadata_state, state, rtol = 0, atol = 0, equal_nan = True)
+            if profile is not None:
+                torch.testing.assert_close(stream.previous_profile, profile, rtol = 0, atol = 0, equal_nan = True)
+            else:
+                self.assertIsNone(stream.previous_profile)
+            if profile_layout is not None:
+                torch.testing.assert_close(stream.profile_metadata, profile_layout, rtol = 0, atol = 0, equal_nan = True)
+            else:
+                self.assertIsNone(stream.profile_metadata)
+            if tail is not None:
+                torch.testing.assert_close(stream.tail, tail, rtol = 0, atol = 0, equal_nan = True)
+            else:
+                self.assertIsNone(stream.tail)
+            actual = stream.advance(chunk)
+            self.assertLessEqual(stream.tail.shape[0], parameters['nSamples'] - 1)
+            for name in expected:
+                torch.testing.assert_close(preview[name], actual[name], rtol = 0, atol = 0, equal_nan = True)
+                pieces[name].append(actual[name])
+            start = stop
+        for name in expected:
+            torch.testing.assert_close(torch.cat(pieces[name]), expected[name], rtol = 0, atol = 0, equal_nan = True)
+        self.assertTrue(any(bool(torch.isfinite(vector).any()) for vector in expected.values()))
+        # The historical maximum lies far outside the retained raw window.
+        self.assertGreater(stream.metadata_state[0].item(), stream.tail[:, 3].max().item())
+        self.assertEqual(tuple(stream.metadata_state.shape), (4,))
+        self.assertIsNotNone(stream.profile_metadata)
+
+    def test_ivp_continuation_rejects_the_same_invalid_inputs_without_committing(self):
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters = {'nSamples': 3, 'gammaFactor': .05, 'deltaFactor': 1.,
+                      'prominence': .1, 'distance': 5, 'height': .5}
+        with self.assertRaises(NotImplementedError):
+            StreamingIVP(parameters, PRECISIONS, precision = 32, device = 'cuda', max_bytes = 1024 * 1024)
+        tables = cudaTables(marketRows(bars = 8))
+        stream = StreamingIVP(parameters, PRECISIONS, precision = 64, device = 'cuda', max_bytes = 1024 * 1024)
+        stream.advance({'kline': tables['kline'][:4]})
+        before = stream.metadata_state.clone()
+        invalid = tables['kline'][4:].clone()
+        invalid[0, 4] = invalid[0, 3] + 1
+        with self.assertRaisesRegex(ValueError, 'low <= high'):
+            stream.advance({'kline': invalid})
+        self.assertEqual(stream.processed, 4)
+        torch.testing.assert_close(stream.metadata_state, before, rtol = 0, atol = 0, equal_nan = True)
+
+    def test_all_indicator_recurrences_keep_exact_chunk_boundary_state(self):
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        cases = [(code, {'nSamples': 5}) for code in ('SMA', 'EMA', 'WMA', 'MST', 'NES', 'WOI', 'MFI', 'DMIxADX')]
+        cases += [(code, {'nSamples': 5, 'MAType': kind, **({'bandWidth': 2.} if code == 'BOL' else {})})
+                  for code in ('VOL', 'BOL') for kind in ('SMA', 'WMA', 'EMA')]
+        cases += [('STS', STS_PARAMS),
+                  ('MMACD', {'signal_nSamples': 4, 'activatedMAs': [3, 5, 8],
+                             'activatedMAPairs': [(3, 5), (3, 8), (5, 8)], 'maxMANSamples': 8}),
+                  ('PSAR', {'start': .02, 'acceleration': .005, 'maximum': .2}),
+                  ('SWING', {'swingRange': .02}),
+                  ('TPD', {'viewLength': 4, 'nSamples': 7, 'nSamplesMA': 5})]
+        for precision in (32, 64):
+            tables = cudaTables(marketRows(bars = 160, missing = True), precision)
+            cache = AnalysisCache({0: tables}, PRECISIONS, precision = precision)
+            for code, parameters in cases:
+                with self.subTest(precision = precision, analysis = code, parameters = parameters):
+                    expected = cache.get(0, code, parameters)
+                    stream = IndicatorContinuation(code, parameters, PRECISIONS, precision = precision,
+                        device = 'cuda', max_bytes = 64 * 1024 * 1024)
+                    pieces = {name: [] for name in expected}
+                    start = 0
+                    for stop in (1, 2, 4, 7, 10, 13, 21, 22, 84, 159, 160):
+                        chunk = {name: value[start:stop] for name, value in tables.items()}
+                        preview = stream.advance(chunk, commit = False)
+                        actual = stream.advance(chunk)
+                        for name in expected:
+                            torch.testing.assert_close(preview[name], actual[name], rtol = 0, atol = 0, equal_nan = True)
+                            pieces[name].append(actual[name])
+                        self.assertLessEqual(stream.output_tail.shape[1], stream.lookback)
+                        start = stop
+                    for name in expected:
+                        torch.testing.assert_close(torch.cat(pieces[name]), expected[name], rtol = 0, atol = 0, equal_nan = True)
+
+    def test_forming_and_closed_higher_bars_cross_raw_chunk_boundaries(self):
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from common import constants
+        interval = constants.KLINE_INTERVAL_ID_5m
+        specifications = (
+            FeatureSpec('timestamp', 0, 'timestamp', 0, closed = False),
+            FeatureSpec('raw_STS', 0, 'indicator', 'S', 'STS', tuple(STS_PARAMS.items())),
+            FeatureSpec('closed', interval, 'closed', 0),
+            FeatureSpec('closed_MST', interval, 'indicator', 'MST', 'MST', (('nSamples', 3),)),
+            FeatureSpec('forming_MST', interval, 'indicator', 'MST', 'MST', (('nSamples', 3),), closed = False),
+            FeatureSpec('forming_close', interval, 'kline', 5, closed = False),
+            FeatureSpec('closed_MST_duplicate', interval, 'indicator', 'MST', 'MST', (('nSamples', 3),)))
+        raw = marketRows(bars = 127, missing = True)
+        # Begin inside a higher candle: closed and forming histories have
+        # intentionally different first bars in the established pipeline.
+        raw = {name: {stamp: row for stamp, row in rows.items() if stamp >= 2 * 60} for name, rows in raw.items()}
+        expected = build_analysis({'TEST': raw}, {'TEST': PRECISIONS}, specifications)
+        timestamps = tuple(raw['kline'])
+        stream = StreamingAnalysis({'TEST': PRECISIONS}, {'TEST': specifications}, include_depth = True)
+        actual, prices, depths, start = [], [], [], 0
+        for stop in (1, 2, 3, 4, 17, 59, 60, 61, len(timestamps) - 1, len(timestamps)):
+            keys = timestamps[start:stop]
+            chunk = {name: {stamp: rows[stamp] for stamp in keys} for name, rows in raw.items()}
+            prepared = stream.prepare({'TEST': chunk})
+            actual.append(prepared.features)
+            prices.append(prepared.prices)
+            depths.append(prepared.depth)
+            start = stop
+        torch.testing.assert_close(torch.cat(actual, dim = 1), expected.features, rtol = 0, atol = 0, equal_nan = True)
+        torch.testing.assert_close(torch.cat(prices, dim = 1), expected.prices, rtol = 0, atol = 0, equal_nan = True)
+        self.assertEqual(torch.cat(depths, dim = 1).shape, (1, len(timestamps), 13))
+        with self.assertRaisesRegex(ValueError, 'contiguous'):
+            stream.prepare({'TEST': chunk})
+        stream.clear()
+        self.assertEqual(stream.states, {})
 
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA device is required; no CPU fallback')
@@ -488,4 +640,93 @@ class NNAIndicatorInputTests(unittest.TestCase):
             self.assertTrue(bool(torch.isfinite(actual[20:27]).all()))
             self.assertTrue(bool(torch.isnan(actual[27]).all()))
         finally:
+            context.clear()
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class StreamingNNATests(unittest.TestCase):
+    def testMixedInputsRetainInitialPartialBarAndFormingIndicatorsAcrossChunks(self):
+        from research.core.simulation.gpu import streaming_nna
+        from research.core.simulation.gpu.nna import market_windows, precompute_market_nna
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        inputs = [
+            {'source': 'raw', 'target': 'metric', 'field': 'OPENINTEREST', 'normalization': 'minmax'},
+            {'source': 'aggregated', 'target': 'kline', 'field': 'VOLBASE', 'intervalID': 2, 'normalization': 'maxabs'},
+            {'source': 'analysis', 'target': 'EMA_0', 'field': 'EMA', 'intervalID': 1, 'normalization': 'zscore'},
+            {'source': 'analysis', 'target': 'SMA_0', 'field': 'SMA', 'intervalID': 0, 'normalization': 'none'}]
+        class Model:
+            def getInputs(self): return inputs
+            def getNKlines(self): return 3
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData):
+                return torch.sigmoid(inputData.mean(dim = (1, 2)))[:, None]
+        raw = marketRows(49, missing = True)
+        # Begin inside both higher intervals, exercising their initial partial.
+        raw = {name: {stamp + 60: [row[0] + 60, row[1] + 60, *row[2:]]
+                      for stamp, row in values.items()} for name, values in raw.items()}
+        feature = FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'saved'),), closed = False)
+        features, precisions = {'BTCUSDT': (feature,)}, {'BTCUSDT': PRECISIONS}
+        parameters = {'BTCUSDT': {0: {'SMA_0': {'nSamples': 3}}, 1: {'EMA_0': {'nSamples': 3}}}}
+        models = {'saved': Model()}
+        context = prepare_market({'BTCUSDT': raw}, precisions, (feature,), models = models,
+                                 analysis_parameters = parameters)
+        stream = streaming_nna.StreamingNNA(precisions, features, models = models, analysis_parameters = parameters)
+        windows, scores = [], []
+        original = streaming_nna.infer_windows
+        def capture(model, values):
+            windows.append(values.clone())
+            return original(model, values)
+        try:
+            expected = precompute_market_nna(context, 'BTCUSDT', {'nnCode': 'saved'})['NNA']
+            expected_windows = market_windows(context, 'BTCUSDT', models['saved'], range(49))
+            stamps = tuple(raw['kline'])
+            start = 0
+            with mock.patch.object(streaming_nna, 'infer_windows', side_effect = capture):
+                for stop in (1, 4, 11, 28, 48, 49):
+                    chunk = {name: {stamp: values[stamp] for stamp in stamps[start:stop]}
+                             for name, values in raw.items()}
+                    scores.append(stream.prepare({'BTCUSDT': chunk})['BTCUSDT'][('saved', .5, 2)])
+                    for openings, tail in stream.history[('BTCUSDT', 'saved')].values():
+                        self.assertLessEqual(len(openings), 2)
+                        self.assertLessEqual(len(tail), 2)
+                    start = stop
+            torch.testing.assert_close(torch.cat(windows), expected_windows, equal_nan = True, rtol = 0, atol = 0)
+            torch.testing.assert_close(torch.cat(scores), expected, equal_nan = True, rtol = 0, atol = 0)
+        finally:
+            stream.clear()
+            context.clear()
+
+    def testThirtyDayBoundaryAndOneMinuteRemainderReuseBoundedRawWindows(self):
+        from research.core.simulation.gpu.streaming_nna import StreamingNNA
+        from research.core.simulation.gpu.nna import precompute_market_nna
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        class Model:
+            def getInputs(self):
+                return [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'minmax'}]
+            def getNKlines(self): return 4
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData): return inputData[:, -1, :1] * .1 + .4
+        count = 30 * 24 * 60 + 1
+        raw = {'kline': marketRows(count)['kline']}
+        features = {'BTCUSDT': tuple(FeatureSpec('score' + str(alpha), 0, 'indicator', 'NNA', 'NNA',
+                    (('nnCode', 'saved'), ('alpha', alpha), ('beta', 2)), closed = False) for alpha in (.5, .7))}
+        precisions, models = {'BTCUSDT': PRECISIONS}, {'saved': Model()}
+        context = prepare_market({'BTCUSDT': raw}, precisions, features['BTCUSDT'], models = models)
+        stream = StreamingNNA(precisions, features, models = models)
+        try:
+            outputs = []
+            for start, stop in ((0, count - 1), (count - 1, count)):
+                chunk = {'kline': {stamp: row for stamp, row in raw['kline'].items() if start * 60 <= stamp < stop * 60}}
+                outputs.append(stream.prepare({'BTCUSDT': chunk})['BTCUSDT'])
+            for alpha in (.5, .7):
+                expected = precompute_market_nna(context, 'BTCUSDT', {'nnCode': 'saved', 'alpha': alpha, 'beta': 2})['NNA']
+                actual = torch.cat([output[('saved', alpha, 2)] for output in outputs])
+                torch.testing.assert_close(actual, expected, equal_nan = True, rtol = 0, atol = 0)
+                self.assertTrue(bool(torch.isfinite(actual[-1])))
+            self.assertEqual(len(stream.history[('BTCUSDT', 'saved')][0][1]), 3)
+            self.assertEqual(stream.inputs.last_timestamp, (count - 1) * 60)
+        finally:
+            stream.clear()
             context.clear()

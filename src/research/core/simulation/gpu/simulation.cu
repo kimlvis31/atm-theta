@@ -1,6 +1,13 @@
 #ifndef STRATEGY_ORDERS
 #define STRATEGY_ORDERS 0
 #endif
+#if THETA_CONTINUATION
+#define THETA_BAR_OFFSET bar_offset
+#define THETA_DEFER_LAST defer_last
+#else
+#define THETA_BAR_OFFSET 0
+#define THETA_DEFER_LAST 0
+#endif
 #if WRITE_EVENTS
 #define THETA_NAN __longlong_as_double((long long)0x7ff8000000000000ULL)
 #endif
@@ -346,6 +353,26 @@ __device__ __forceinline__ void produce_targets(
 #endif
 // THETA_ORDER_HELPERS
 
+#if THETA_CONTINUATION
+// O(symbols * model state), independent of the number of historical bars.
+struct SimulationContinuation {
+    real cross,isolated_total,margin,allocatable,allocated_total;
+    double trades,volume,liqs,sy,sxy,syy,mdd,peak,previous_balance,cached_log_balance;
+    int first,allocation_pending,log_balance_valid;
+    real positions[FIXED_SYMBOLS*8],states[FIXED_SYMBOLS*FIXED_STATE_SIZE];
+    int tracker_side[FIXED_SYMBOLS],tracker_index[FIXED_SYMBOLS];
+    real tracker_values[FIXED_SYMBOLS*3];
+#if STRATEGY_ORDERS
+    OrderIntent pending[FIXED_SYMBOLS];
+#endif
+#if FIXED_SYMBOLS == 1
+    real previous_stop_entry,cached_stop_im,cached_stop_cl;
+    int previous_stop_side,stop_prices_valid;
+#endif
+};
+static_assert(sizeof(SimulationContinuation)<=THETA_CONTINUATION_BYTES,"Continuation storage overflow");
+#endif
+
 extern "C" __global__
 #if FIXED_SYMBOLS == 1
 // Balance register usage and concurrency for single-symbol simulation.
@@ -356,7 +383,11 @@ void simulate_candidates(
     real* positions,real* states,double* results,const real* depth,const long long* timestamps,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,int count,int symbols_arg,int bars,int features,
     // parameters is the row stride; strategy parameter count stays in its
     // source contract. Single-symbol 2D rows may include unexamined padding.
-    int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial) {
+    int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial
+#if THETA_CONTINUATION
+    ,unsigned char* continuation_input,unsigned char* continuation_output,int resume,int defer_last,int bar_offset
+#endif
+    ) {
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
     const real* tiers=theta_specialized_tiers;
@@ -429,13 +460,44 @@ void simulate_candidates(
     account_history[0]=initial;account_history[1]=initial;
     account_history[2]=THETA_NAN;account_history[3]=THETA_NAN;
 #endif
+#if THETA_CONTINUATION
+    if(resume) {
+        const SimulationContinuation* saved=(const SimulationContinuation*)continuation_input;
+        cross=saved->cross;isolated_total=saved->isolated_total;margin=saved->margin;
+        allocatable=saved->allocatable;allocated_total=saved->allocated_total;
+        allocation_pending=saved->allocation_pending;
+        trades=saved->trades;volume=saved->volume;liqs=saved->liqs;
+        sy=saved->sy;sxy=saved->sxy;syy=saved->syy;mdd=saved->mdd;peak=saved->peak;first=saved->first;
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+        previous_balance=saved->previous_balance;cached_log_balance=saved->cached_log_balance;
+        log_balance_valid=saved->log_balance_valid;
+#endif
+        for(int j=0;j<symbols*8;j++) pos[j]=saved->positions[j];
+        for(int j=0;j<symbols*state_size;j++) st[j]=saved->states[j];
+        for(int s=0;s<symbols;s++) {
+            tracker_side[s]=saved->tracker_side[s];tracker_index[s]=saved->tracker_index[s];
+#if STRATEGY_ORDERS
+            pending[s]=saved->pending[s];
+#endif
+        }
+        for(int j=0;j<symbols*3;j++) tracker_values[j]=saved->tracker_values[j];
+#if FIXED_SYMBOLS == 1
+        previous_stop_entry=saved->previous_stop_entry;cached_stop_im=saved->cached_stop_im;
+#if !THETA_SAME_STOPS
+        cached_stop_cl=saved->cached_stop_cl;
+#endif
+        previous_stop_side=saved->previous_stop_side;stop_prices_valid=saved->stop_prices_valid;
+#endif
+        record_account(account_history,0,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+    }
+#endif
 #if WRITE_TRACE
 #if THETA_PIPELINED
     if(threadIdx.x==FIXED_SYMBOLS*32) {
 #endif
-    trace[0]=0;
-    for(int s=0;s<symbols;s++) trace[s+1]=0;
-    trace[symbols+1]=(double)initial;
+    trace[0]=trades;
+    for(int s=0;s<symbols;s++) trace[s+1]=(double)pos[s*8];
+    trace[symbols+1]=(double)wallet(cross,isolated_total);
 #if THETA_PIPELINED
     }
 #endif
@@ -456,7 +518,7 @@ void simulate_candidates(
         int end=chunk+THETA_CHUNK_BARS<bars?chunk+THETA_CHUNK_BARS:bars;
         for(int t=chunk;t<end;t++) {
 #else
-    for(int t=0;t<bars;t++) {
+    for(int t=0;t<bars-THETA_DEFER_LAST;t++) {
 #endif
         // Decisions use only the current closed bar, then execute on t+1.
 #if THETA_PIPELINED
@@ -539,7 +601,7 @@ void simulate_candidates(
 #else
             bool has_signal=true;
 #endif
-            if(has_signal&&tracker_index[s]>=0&&tracker_index[s]<t&&tracker_side[s]!=(int)pos[s*8+6]) {
+            if(has_signal&&tracker_index[s]>=0&&tracker_index[s]<t+THETA_BAR_OFFSET&&tracker_side[s]!=(int)pos[s*8+6]) {
                 tracker_side[s]=0;tracker_index[s]=-1;
             }
         }
@@ -854,7 +916,7 @@ void simulate_candidates(
                         record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
                         volume+=(double)q;trades+=1;liqs+=1;
-                        if(first<0) first=t+1;
+                        if(first<0) first=t+1+THETA_BAR_OFFSET;
                         allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
                         account_updated=true;
                         break;
@@ -894,13 +956,13 @@ void simulate_candidates(
 #endif
                     );
 #if WRITE_EVENTS
-                    if(phase==2) {tracker_side[s]=oldside;tracker_index[s]=t+1;}
+                    if(phase==2) {tracker_side[s]=oldside;tracker_index[s]=t+1+THETA_BAR_OFFSET;}
                     record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
 #if STRATEGY_ORDERS
                     if(phase==0) pending[s].action=0;
 #endif
-                    if(first<0) first=t+1;
+                    if(first<0) first=t+1+THETA_BAR_OFFSET;
                     if(phase==2 && (STRATEGY_ORDERS||THETA_CONFIG(c,13)==0)) {p[4]=oldside;p[5]=1;}
                     current=bar[3];
                     account_updated=true;
@@ -929,7 +991,7 @@ void simulate_candidates(
 #endif
 #if FIXED_SYMBOLS == 1 || THETA_COMPACT
         // Margin is only returned at completion; it never drives order logic.
-        if(t==bars-1) {
+        if(t==bars-1-THETA_DEFER_LAST) {
 #endif
         AccountSum unrealized;
         for(int s=0;s<symbols;s++) {
@@ -961,9 +1023,9 @@ void simulate_candidates(
                 previous_balance=balance;
                 log_balance_valid=true;
             }
-            double x=(double)(t+1-first), y=cached_log_balance;
+            double x=(double)(t+1+THETA_BAR_OFFSET-first), y=cached_log_balance;
 #else
-            double x=(double)(t+1-first), y=log(fmax(balance,1e-9)/(double)initial);
+            double x=(double)(t+1+THETA_BAR_OFFSET-first), y=log(fmax(balance,1e-9)/(double)initial);
 #endif
             sy+=y;sxy+=x*y;syy+=y*y;
         }
@@ -975,7 +1037,37 @@ void simulate_candidates(
     }
     if(threadIdx.x!=FIXED_SYMBOLS*32) return;
 #endif
-    double n=first<0?0:(double)(bars-first), growth=0,intercept=0,volatility=0;
+#if THETA_CONTINUATION
+    if(defer_last) {
+        SimulationContinuation* saved=(SimulationContinuation*)continuation_output;
+        saved->cross=cross;saved->isolated_total=isolated_total;saved->margin=margin;
+        saved->allocatable=allocatable;saved->allocated_total=allocated_total;
+        saved->allocation_pending=allocation_pending;
+        saved->trades=trades;saved->volume=volume;saved->liqs=liqs;
+        saved->sy=sy;saved->sxy=sxy;saved->syy=syy;saved->mdd=mdd;saved->peak=peak;saved->first=first;
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+        saved->previous_balance=previous_balance;saved->cached_log_balance=cached_log_balance;
+        saved->log_balance_valid=log_balance_valid;
+#endif
+        for(int j=0;j<symbols*8;j++) saved->positions[j]=pos[j];
+        for(int j=0;j<symbols*state_size;j++) saved->states[j]=st[j];
+        for(int s=0;s<symbols;s++) {
+            saved->tracker_side[s]=tracker_side[s];saved->tracker_index[s]=tracker_index[s];
+#if STRATEGY_ORDERS
+            saved->pending[s]=pending[s];
+#endif
+        }
+        for(int j=0;j<symbols*3;j++) saved->tracker_values[j]=tracker_values[j];
+#if FIXED_SYMBOLS == 1
+        saved->previous_stop_entry=previous_stop_entry;saved->cached_stop_im=cached_stop_im;
+#if !THETA_SAME_STOPS
+        saved->cached_stop_cl=cached_stop_cl;
+#endif
+        saved->previous_stop_side=previous_stop_side;saved->stop_prices_valid=stop_prices_valid;
+#endif
+    }
+#endif
+    double n=first<0?0:(double)(bars+THETA_BAR_OFFSET-first), growth=0,intercept=0,volatility=0;
     if(n>1) {
         double sx=n*(n-1)*0.5;
         growth=(n*sxy-sx*sy)/(n*n*(n-1)*(n+1)/12);

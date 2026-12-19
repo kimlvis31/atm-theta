@@ -84,7 +84,6 @@ class SimulationManager:
             for simCode, sim in dim_sims.items():
                 self.__simulations[simCode] = {'simulationRange':                sim['simulationRange'],
                                                'considerSlippage':               sim['considerSlippage'],
-                                               'analysisExport':                 sim['analysisExport'],
                                                'device':                         sim.get('device'),
                                                'precision':                      sim.get('precision'),
                                                'assets':                         sim['assets'],
@@ -165,7 +164,7 @@ class SimulationManager:
                 'result':     activation, 
                 'message':    responseMessage}
     
-    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None):
+    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None):
         #[1]: Instances
         simulations = self.__simulations
         simulators  = self.__simulators
@@ -234,7 +233,6 @@ class SimulationManager:
         cTime = time.time()
         sim = {'simulationRange':                simulationRange,
                'considerSlippage':               considerSlippage,
-               'analysisExport':                 analysisExport,
                'device':                         device,
                'precision':                      precision,
                'assets':                         assets,
@@ -254,7 +252,6 @@ class SimulationManager:
                      functionParams = {'simulationCode':                 simCode,
                                        'simulationRange':                simulationRange,
                                        'considerSlippage':               considerSlippage,
-                                       'analysisExport':                 analysisExport,
                                        'device':                         device,
                                        'precision':                      precision,
                                        'assets':                         assets,
@@ -402,7 +399,7 @@ class SimulationManager:
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)
     
-    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None):
+    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None):
         #[1]: Source Check
         if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
 
@@ -410,7 +407,6 @@ class SimulationManager:
         return self.__addSimulation(simulationCode                 = simulationCode,
                                     simulationRange                = simulationRange,
                                     considerSlippage               = considerSlippage,
-                                    analysisExport                 = analysisExport,
                                     assets                         = assets, 
                                     positions                      = positions,
                                     currencyAnalysisConfigurations = currencyAnalysisConfigurations,

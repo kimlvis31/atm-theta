@@ -115,7 +115,7 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
@@ -135,7 +135,6 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__simulationRange                = (auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL, timestamp = simulationRange[0], nTicks = 0),
                                                  auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL, timestamp = simulationRange[1], nTicks = 1)-1)
         self.__considerSlippage               = considerSlippage
-        self.__analysisExport                 = analysisExport
         self.__assets_def                     = assets
         self.__positions_def                  = positions
         self.__currencyAnalysisConfigurations = currencyAnalysisConfigurations
@@ -198,16 +197,6 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                     require_strategy_precision(registry.resolve(name).build(self.path_project), self.__precision)
             except Exception as error:
                 self.__raiseSimulationError(errorCause='GPU_PRECISION_ERROR: ' + str(error))
-                return
-            # Full-window replay retains Python raw rows as well as CUDA inputs.
-            # Reject oversized requests before requesting any historical data.
-            import psutil
-            bars = (self.__simulationRange[1] - self.__simulationRange[0]) // KLINTERVAL_S + 1
-            # Include retained raw tables, dictionaries and decoded fill events.
-            estimated_host_bytes = bars * len(self.__positions_def) * 8192
-            available_host_bytes = psutil.virtual_memory().available
-            if estimated_host_bytes > available_host_bytes * 0.7:
-                self.__raiseSimulationError(errorCause='GPU_REPLAY_MEMORY_BUDGET: estimated host memory %d bytes exceeds current available-memory budget %d bytes; shorten the simulation range' % (estimated_host_bytes, int(available_host_bytes * 0.7)))
                 return
         #[1]: Analysis Parameters & Analysis To Process Sorted
         cacs = {code: dict(config) for code, config in self.__currencyAnalysisConfigurations.items()}
@@ -382,11 +371,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                            '_tradeHandlers':        deque(),
                            '_orderCreationRequest': None,
                            #Generation Range
-                           'GR': gr,
-                           #Analysis Export
-                           'AE': {'indexIdentifier':        None,
-                                  'linearizedAnalysisKeys': None,
-                                  'data':                   list()}
+                           'GR': gr
                           }
             sc_positions[symbol] = sc_position
         self.__positions = sc_positions
@@ -440,6 +425,12 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             return
 
         #[8]: Fetch Requests Dispatch & Analysis Target Set
+        if self.__device == 'GPU':
+            try:
+                self.__initializeGPUReplay()
+            except Exception as error:
+                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+                return
         self.__sendMarketDataFetchRequests()
         self.__nextAnalysisTarget = self.__simulationRange[0]
 
@@ -516,19 +507,24 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         func_odfr    = self.__farr_onDataFetchResponse
 
         #[2]: Fetch Range Determination
-        if nfp is None:
-            range_beg = sRange[0]
-            range_end = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE*2)-1
-            nfp_new   = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE)
+        if self.__device == 'GPU' and self.__gpuStreaming:
+            range_beg = sRange[0] if nfp is None else nfp
+            range_end = min(range_beg + 30 * 86400 - 1, self.__lastAnalysisTarget - 1)
+            self.__data_nextFetchPoint = range_end + 1 if range_end < self.__lastAnalysisTarget - 1 else None
         else:
-            range_beg = func_gnitt(intervalID = KLINTERVAL, timestamp = nfp,       nTicks = _FETCHCHUNKSIZE)
-            range_end = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE)-1
-            nfp_new   = range_beg
-        if nfp_new <= sRange[1]:
-            self.__data_nextFetchPoint = nfp_new
-        else:
-            self.__data_nextFetchPoint = None
-        range_end = min(range_end, sRange[1])
+            if nfp is None:
+                range_beg = sRange[0]
+                range_end = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE*2)-1
+                nfp_new   = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE)
+            else:
+                range_beg = func_gnitt(intervalID = KLINTERVAL, timestamp = nfp,       nTicks = _FETCHCHUNKSIZE)
+                range_end = func_gnitt(intervalID = KLINTERVAL, timestamp = range_beg, nTicks = _FETCHCHUNKSIZE)-1
+                nfp_new   = range_beg
+            if nfp_new <= sRange[1]:
+                self.__data_nextFetchPoint = nfp_new
+            else:
+                self.__data_nextFetchPoint = None
+            range_end = min(range_end, sRange[1])
 
         #[3]: Fetch Request Dispatch
         dfGroup_rIDs = set()
@@ -564,6 +560,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
     def __farr_onDataFetchResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
+        if self.__status in ('ERROR', 'COMPLETED'):
+            return
         if responder != 'DATAMANAGER':
             return
         
@@ -644,6 +642,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             try:
                 self.__processGPUReplay()
             except Exception as error:
+                self.__releaseGPUInputs()
                 self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
             return
 
@@ -761,6 +760,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
         #[3]: Last Prepared Update
         self.__data_lastPrepared = range_end
+        if self.__device == 'GPU' and self.__gpuStreaming:
+            self.__gpuPreparedEnd = range_end
 
 
             
@@ -768,7 +769,6 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
     def __generateAnalysis(self, timestamp):
         #[1]: Instances
-        aExport       = self.__analysisExport
         positions_def = self.__positions_def
         positions     = self.__positions
         simAnalyzers  = self.__analyzers
@@ -946,25 +946,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                                 timestamp      = timestamp)
             
             la.update(combinedResults)
-            #[2-6]: Linearized Analysis Export
+            #[2-6]: Linearized Analysis Results
             las[symbol] = la
-            if aExport:
-                ae = position['AE']
-                #[4-9-1]: Index Identifiers
-                if ae['indexIdentifier'] is None: 
-                    ae_keys = sorted(la)
-                    ae_ii   = {k: i for i, k in enumerate(ae_keys)}
-                    ae['indexIdentifier']        = ae_ii
-                    ae['linearizedAnalysisKeys'] = ae_keys
-                elif engine is not None:
-                    added = sorted(key for key in combinedResults if key not in ae['linearizedAnalysisKeys'])
-                    if added:
-                        ae['linearizedAnalysisKeys'].extend(added)
-                        ae['indexIdentifier'].update({key: index for index, key in enumerate(ae['linearizedAnalysisKeys'])})
-                        ae['data'][:] = [tuple(row)+(None,)*len(added) for row in ae['data']]
-                #[4-9-2]: Tuplization & Appending
-                aLinearized_tuple = tuple(la.get(laKey) for laKey in ae['linearizedAnalysisKeys'])
-                position['AE']['data'].append(aLinearized_tuple)
 
         #[3]: Linearized Analyses Return
         return las
@@ -1039,78 +1022,12 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 position_ths.append(th)
 
 
-    def __exportAnalysis(self):
-        #[1]: Analysis Export Check
-        aExport = self.__analysisExport
-        if not aExport:
-            return
-        
-        #[2]: Instances
-        simCode       = self.__simulationCode
-        positions     = self.__positions
-        positions_def = self.__positions_def
-
-        #[3]: Analysis Exports Main Folder
-        path_Main = os.path.join(self.path_project, 'outputs', 'analysis_exports')
-        if not os.path.exists(path_Main): os.makedirs(path_Main)
-
-        #[4]: Analysis Exports Simulation Folder
-        index_Sim = None
-        path_Sim  = os.path.join(path_Main, f"{simCode}_ae")
-        if os.path.exists(path_Sim): 
-            index_Sim = 0
-            while True:
-                path_Sim = os.path.join(path_Main, f"{simCode}_ae_{index_Sim}")
-                if not os.path.exists(path_Sim):
-                    os.makedirs(path_Sim)
-                    break
-                index_Sim += 1
-        else:
-            os.makedirs(path_Sim)
-
-        #[5]: Numpy Conversion & Save
-        for symbol, position in positions.items():
-            #[5-1]: Instances
-            ae         = position['AE']
-            precisions = positions_def[symbol]['precisions']
-
-            #[5-2]: File Name
-            if index_Sim is None: baseName = f"{simCode}_{symbol}"
-            else:                 baseName = f"{simCode}_{index_Sim}_{symbol}"
-            path_descriptor = os.path.join(path_Sim, f"{baseName}_descriptor.json")
-            path_data       = os.path.join(path_Sim, f"{baseName}_data.npy")
-
-            #[5-3]: Numpy Conversion
-            data_numpy = numpy.array(object = ae['data'], dtype = numpy.float64)
-
-            #[5-4]: Descriptor & Numpy Conversion
-            descriptor = {'genTime_ns':        time.time_ns(),
-                          'simulationCode':    simCode,
-                          'positionSymbol':    symbol,
-                          'pricePrecision':    precisions['price'],
-                          'quantityPrecision': precisions['quantity'],
-                          'quotePrecision':    precisions['quote'],
-                          'indexIdentifier':   ae['indexIdentifier']}
-
-            #[5-5]: Data Save
-            numpy.save(file = path_data, 
-                       arr  = data_numpy)
-            with open(path_descriptor, 'w') as f: 
-                f.write(json.dumps(descriptor, indent = 4))
-
-
 #Simulation Process END -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
     def __saveGPUCompatibleResults(self):
         self.__procStatus        = 'SAVING'
         if self.__device != 'GPU':
             self.__simulationSummary = self.__generateSimulationSummary()
-        try:
-            self.__exportAnalysis()
-        finally:
-            if self.__device == 'GPU':
-                for position in self.__positions.values():
-                    position['AE']['data'].clear()
         self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
                           functionID     = 'saveSimulationData',
                           functionParams = {'simulationCode':                 self.__simulationCode,
@@ -1118,7 +1035,6 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                                             'currencyAnalysisConfigurations': self.__currencyAnalysisConfigurations,
                                             'tradeConfigurations':            self.__tradeConfigurations,
                                             'considerSlippage':               self.__considerSlippage,
-                                            'analysisExport':                 self.__analysisExport,
                                             'assets':                         self.__assets_def,
                                             'positions':                      self.__positions_def,
                                             'creationTime':                   self.__creationTime,

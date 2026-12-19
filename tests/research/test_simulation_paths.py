@@ -76,7 +76,6 @@ def _configuration(*, ticks = 120, isolated = True, orderType = 'MARKET',
     source['simulationCode'] = 'offline_paths'
     source['simulationRange'] = [_BEGIN, _BEGIN + ticks * 60]
     source['considerSlippage'] = slippage
-    source['analysisExport'] = export
     position = source['positions'][_SYMBOL]
     position.update(isolated = isolated, leverage = 2, weightedAssumedRatio = 2)
     position['dataRanges']['kline'] = [[_BEGIN, _BEGIN + ticks * 60]]
@@ -93,7 +92,10 @@ def _configuration(*, ticks = 120, isolated = True, orderType = 'MARKET',
     analysis = source['currencyAnalysisConfigurations']['SMA20']['0']
     analysis.update(SMA_0_NSamples = 3, SWING_Master = True,
                     SWING_0_LineActive = True, SWING_0_SwingRange = 0.005)
-    return validate(source)
+    result = validate(source)
+    # Direct worker compatibility, including the pinned pre-removal worker.
+    result['analysisExport'] = export
+    return result
 
 
 def _rows(ticks):
@@ -158,10 +160,17 @@ def _snapshot(simulation, ipc):
               'nextAnalysisTarget', 'errorMsg', 'data_raw', 'data_agg',
               'data_timestamps', 'data_lastPrepared')
     state = {name: getattr(simulation, '_Simulation__' + name) for name in fields}
+    # Only the removed, empty legacy export accumulator is excluded.
+    # Unexpected export contents and every other position field remain strict.
+    emptyExport = {'indexIdentifier': None, 'linearizedAnalysisKeys': None, 'data': []}
+    state['positions'] = {symbol: {key: value for key, value in position.items()
+                                   if not (key == 'AE' and value == emptyExport)}
+                          for symbol, position in state['positions'].items()}
     # Completion updates occur at real 100 ms scheduling boundaries. Their final
     # value is compared above; all non-progress transport requests are exact.
     requests = [request for request in ipc.requests
                 if not (request[1] == 'onSimulationUpdate' and request[2]['updateType'] == 'COMPLETION')]
+    requests = [(request[0], request[1], {key: value for key, value in request[2].items() if key != 'analysisExport'}, *request[3:]) for request in requests]
     return canonical({'state': state, 'requests': requests})
 
 
@@ -240,7 +249,6 @@ class SimulationPathsTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_GPU_PREPARE_BENCHMARK') == 'confirm', 'Opt-in GPU input benchmark')
     def testGPUPreparationCost(self):
         """Measure only the preparation step for 60 daily blocks, including dummy filling."""
-        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
         before = _originalModule('7475076')
         samples = {'before': [], 'after': []}
         day = 1440
@@ -251,22 +259,22 @@ class SimulationPathsTests(unittest.TestCase):
             for name, module in (reversed(order) if iteration % 2 else order):
                 params = _configuration(ticks = ticks)
                 params.update(device = 'GPU', precision = 64)
-                next(iter(params['tradeConfigurations'].values())).update(teff_functionType = 'PATHFINDER',
-                    teff_functionParams = [item['defaultValue'] for item in TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']])
+                next(iter(params['tradeConfigurations'].values())).update(strategyType = 'example_momentum',
+                    strategyParams = {'threshold': .0001, 'quantity': .001})
                 ipc = _MemoryIPC({})
                 sim = module.Simulation(path_project = str(_PROJECT), simulatorIndex = 0, ipcA = ipc,
                                         creationTime = _BEGIN, **params)
                 sim.start()
                 self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
                 elapsed = 0
-                while ipc.pending:
-                    first, last = ipc.pending[0][3]['fetchRange']
-                    if first >= _BEGIN + ticks * 60:
-                        break
-                    ipc.rows = {'kline': rows['kline'][(first - _BEGIN) // 60:(last - _BEGIN) // 60 + 1]}
-                    ipc.respond()
+                for block in range(60):
+                    first = _BEGIN + block * day * 60
+                    last = first + day * 60 - 1
+                    # Feed the same received minute rows; time only dummy filling.
+                    raw = sim._Simulation__data_raw[_SYMBOL]['kline']
+                    raw.update({row[0]: row for row in rows['kline'][block * day:(block + 1) * day]})
                     start = time.perf_counter_ns()
-                    sim.process()
+                    sim._Simulation__prepareData(first, last)
                     elapsed += time.perf_counter_ns() - start
                 self.assertEqual(len(sim._Simulation__data_raw[_SYMBOL]['kline']), ticks)
                 self.assertEqual(len(sim._Simulation__data_raw[_SYMBOL]['depth']), ticks)
@@ -281,34 +289,30 @@ class SimulationPathsTests(unittest.TestCase):
         import torch
         if not torch.cuda.is_available():
             self.skipTest('CUDA is required; no CPU fallback')
-        directory = _PROJECT / 'sys/data/common/trading_strategies/tef/functions'
-        if not (directory / 'teff_PATHFINDER.py').is_file() or not (directory / 'pathfinder_gpu.cuh').is_file():
-            self.skipTest('Local private PATHFINDER is not installed')
-        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
         from research.core.simulation.simulation import DUMMYFRAMES
         rows = _rows(4)['kline']
         replacement = list(rows[1])
         replacement[5] = 123.0
-        received = [rows[4], rows[3], rows[1], rows[0], tuple(replacement)]
+        received = [rows[3], rows[1], rows[0], tuple(replacement)]
         outputs = []
         for device in ('CPU', 'GPU'):
             params = _configuration(ticks = 4)
             params.update(device = device, precision = 64)
-            next(iter(params['tradeConfigurations'].values())).update(teff_functionType = 'PATHFINDER',
-                teff_functionParams = [item['defaultValue'] for item in TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']])
+            next(iter(params['tradeConfigurations'].values())).update(strategyType = 'example_momentum',
+                strategyParams = {'threshold': .0001, 'quantity': .001})
             ipc = _MemoryIPC({'kline': received})
             sim = self.current.Simulation(path_project = str(_PROJECT), simulatorIndex = 0,
                                           ipcA = ipc, creationTime = _BEGIN, **params)
             sim.start()
             self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
             ipc.respond()
-            sim._Simulation__prepareData(_BEGIN, _BEGIN + 4 * 60)
+            sim._Simulation__prepareData(_BEGIN, _BEGIN + 4 * 60 - 1)
             raw = sim._Simulation__data_raw[_SYMBOL]
             timestamps = sim._Simulation__data_timestamps[_SYMBOL]['raw']
             self.assertEqual(raw['kline'][_BEGIN + 60], tuple(replacement))
             self.assertEqual(raw['kline'][_BEGIN + 120],
                              (_BEGIN + 120, _BEGIN + 179) + DUMMYFRAMES['kline'])
-            self.assertEqual(sim._Simulation__data_lastPrepared, _BEGIN + 4 * 60)
+            self.assertEqual(sim._Simulation__data_lastPrepared, _BEGIN + 4 * 60 - 1)
             if device == 'CPU':
                 for target, values in raw.items():
                     self.assertEqual(list(timestamps[target]), sorted(values))
@@ -365,40 +369,11 @@ class SimulationPathsTests(unittest.TestCase):
             with self.subTest(strategyID = strategyID):
                 self.assertEqual(outputs[0], outputs[1])
 
-    def testActualAnalysisExportUsesOnlyMemoryStorage(self):
-        outputs = []
-        for module in (self.original, self.current):
-            simulation, ipc, params, before = _fixture(module, ticks = 30, export = True)
-            arrays, descriptors, directories = {}, {}, []
-            class Writer(io.StringIO):
-                def __init__(self, path):
-                    super().__init__()
-                    self.path = path
-                def close(self):
-                    if not self.closed:
-                        descriptor = json.loads(self.getvalue())
-                        self.assertTimestamp(descriptor.pop('genTime_ns'))
-                        descriptors[Path(self.path).name] = descriptor
-                    super().close()
-                @staticmethod
-                def assertTimestamp(value):
-                    if not isinstance(value, int) or value <= 0:
-                        raise AssertionError('Invalid export generation timestamp')
-            path = types.SimpleNamespace(join = os.path.join, exists = lambda path: False)
-            storage = types.SimpleNamespace(path = path, makedirs = directories.append)
-            arraysAPI = types.SimpleNamespace(array = module.numpy.array, float64 = module.numpy.float64,
-                                              save = lambda file, arr: arrays.update({Path(file).name:
-                                                  [[None if value != value else value for value in row]
-                                                   for row in arr.tolist()]}))
-            with mock.patch.dict(module.__dict__, os = storage, numpy = arraysAPI,
-                                 open = lambda path, mode: Writer(path)):
-                _complete(simulation, ipc)
-            self.assertEqual(params, before)
-            self.assertEqual(len(arrays), 1)
-            self.assertEqual(len(descriptors), 1)
-            self.assertEqual(len(directories), 2)
-            outputs.append((_snapshot(simulation, ipc), arrays, descriptors, directories))
-        self.assertEqual(outputs[0], outputs[1])
+    def testLegacyAnalysisExportOptionDoesNotWriteFiles(self):
+        simulation, ipc, params, before = _fixture(self.current, ticks = 30, export = True)
+        with mock.patch.object(self.current.numpy, 'save', side_effect = AssertionError('Unexpected export')):
+            _complete(simulation, ipc)
+        self.assertEqual(params, before)
 
     def testPeakPythonAllocations(self):
         if tracemalloc.is_tracing():

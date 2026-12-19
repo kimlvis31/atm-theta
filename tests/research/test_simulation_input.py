@@ -94,7 +94,7 @@ class SimulationInputTests(unittest.TestCase):
         for value in ([10, 10], [True, 20], [0, float('nan')], [0, 10 ** 1000], ['2026-01-01T00:00:00', 20]):
             with self.subTest(valueType = type(value[0]).__name__):
                 self.invalid(lambda data: data.update(simulationRange = value), 'simulationRange')
-        self.invalid(lambda data: data.update(analysisExport = 1), 'analysisExport')
+        self.invalid(lambda data: data.update(analysisExport = True), 'analysisExport')
 
     def testUnsafePathsAndUnexpectedFieldsAreValueFree(self):
         for code in ('../private-secret', 'C:\\private-secret', 'CON', 'private/secret', 'secret\nvalue'):

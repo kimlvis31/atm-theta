@@ -447,6 +447,8 @@ class _ReplayTimings:
         self.first = {}
         self.last = {}
         self.queries = []
+        self.queryWindows = []
+        self.buildWindows = []
         self.cpu = 0.
         details = os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm'
         methods = {'prepare': simulation._Simulation__prepareData,
@@ -460,7 +462,9 @@ class _ReplayTimings:
                            trend = simulation._Simulation__updateWalletBalanceTrendAnalysis,
                            periodic = simulation._Simulation__updatePeriodicReport)
         else:
+            from research.core.simulation.gpu.streaming import StreamingAnalysis
             methods.update(build = simulation._Simulation__buildGPUReplay,
+                           stream = StreamingAnalysis.prepare,
                            market = pipeline.prepare_market, analysis = pipeline.PreparedMarket.build_features,
                            evaluate = engine.GPUSimulator.evaluate,
                            reports = simulation._Simulation__convertGPUReports,
@@ -501,6 +505,9 @@ class _ReplayTimings:
             self.last[name] = now
             if name == 'query':
                 self.queries.append(duration)
+                self.queryWindows.append((now - duration, now))
+            elif name == 'build':
+                self.buildWindows.append((now - duration, now))
             if name in ('market', 'evaluate', 'reports') or (name == 'analysis' and mode != 'CPU'):
                 print('REPLAY_STAGE', mode, name, round(duration, 4), 's', flush = True)
 
@@ -528,7 +535,16 @@ class _ReplayTimings:
         if self.mode == 'CPU':
             times['active_process'] = self.cpu
         else:
-            times['input_to_build'] = self.first['build'] - begin
+            times['first_input'] = self.first['build'] - begin
+            # Count overlapping time once even with multiple simultaneous queries.
+            windows = []
+            for start, end in sorted(self.queryWindows):
+                if windows and windows[-1][1] >= start:
+                    windows[-1][1] = max(windows[-1][1], end)
+                else:
+                    windows.append([start, end])
+            times['fetch_during_build'] = sum(max(0, min(end, stop) - max(start, first))
+                for first, stop in self.buildWindows for start, end in windows)
         queries = sorted(self.queries)
         print('REPLAY_TIMINGS', self.mode, json.dumps({key: round(value, 5) for key, value in times.items()}),
               'calls', dict(self.calls), 'query_median_p95_ms',
@@ -774,7 +790,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         from test_gpu_analysis import STS_PARAMS
         start = 1719792000
         days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
-        self.assertIn(days, (1, 7, 30, 730))
+        self.assertIn(days, (1, 7, 30, 31, 60, 61, 730))
         modes = ('CPU', 'GPU64')
         if days == 730:
             # Run each long measurement in its own process so prior results do not occupy RAM.
@@ -782,10 +798,12 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             mode = os.environ.get('ATM_RESEARCH_REPLAY')
             self.assertIn(mode, ('CPU', 'GPU32', 'GPU64'))
             modes = (mode,)
-        bars = days * 1440
+        tail = int(os.environ.get('ATM_RESEARCH_TAIL_MINUTES', '0'))
+        self.assertIn(tail, (0, 1) if days in (30, 60) else (0,))
+        bars = days * 1440 + tail
         end = start + bars * 60
         request = readInput(PROJECT, 'simulation', 'example.json')
-        request.update(simulationRange = [start, end], considerSlippage = True, analysisExport = False)
+        request.update(simulationRange = [start, end], considerSlippage = True)
         asset = request['assets']['USDT']
         asset.update(_positionSymbols = list(SYMBOLS), _positionSymbols_crossed = list(SYMBOLS[:2]),
                      _positionSymbols_isolated = list(SYMBOLS[2:]))
@@ -876,6 +894,10 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             elapsed = time.perf_counter() - begin
             if timings:
                 timings.report(begin, elapsed)
+                if device == 'GPU':
+                    expected = (bars + 30 * 1440 - 1) // (30 * 1440)
+                    for stage in ('build', 'stream', 'evaluate', 'reports'):
+                        self.assertEqual(timings.calls[stage], expected, stage)
             path = worker.store.resultPath(code)
             with path.open('rb') as stream:
                 record = readResult(stream)

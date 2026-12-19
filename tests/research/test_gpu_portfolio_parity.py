@@ -36,7 +36,7 @@ def create_cpu(symbols, times, configs, *, strategy_type = 'tef', strategy_param
     first,last=int(times[0]),int(times[-1])
     params=fixture._configuration(ticks=8)
     params.update(simulationCode='offline_gpu_portfolio',simulationRange=(first,last),
-                  considerSlippage=False,analysisExport=False)
+                  considerSlippage=False)
     asset=params['assets']['USDT']
     asset.update(initialWalletBalance=initial_balance,allocationRatio=1,
                  assumedRatio=1,weightedAssumedRatio=len(symbols),
