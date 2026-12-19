@@ -967,7 +967,13 @@ void simulate_candidates(
                     if(!limit) price=slipped_price(direction,quantity,price,depth+((long long)s*bars+t)*13,THETA_CONFIG(c,4));
 #endif
 #if STRATEGY_INTENT
+                    // Persistent orders allocate when their handler is accepted,
+                    // as CPU __processTradeHandlers does. A resting flat order's
+                    // allocation may since have been released by __updateAccount;
+                    // executing that existing request does not allocate again.
+#if !STRATEGY_ORDERS
                     if(phase==0 && entering && p[3]==0) p[3]=allocated;
+#endif
 #else
                     if(phase==1 && p[3]==0) p[3]=allocated;
 #endif
@@ -1016,7 +1022,17 @@ void simulate_candidates(
         if(t<bars-1&&!account_updated)
             THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
+#if STRATEGY_ORDERS
+        // CPU __updateAccount releases every flat position's allocation even
+        // while its persistent order remains pending. Reconcile the shared
+        // allocation total on idle bars before the next decision/checkpoint.
+        bool release_pending_allocation=false;
+        for(int s=0;s<symbols;s++)
+            if(pos[s*8]==0 && pos[s*8+3]!=0) release_pending_allocation=true;
+        if(t<bars-1 && !account_updated && (allocation_pending || release_pending_allocation))
+#else
         if(t<bars-1 && !account_updated && allocation_pending)
+#endif
             allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
         real wb=wallet(cross,isolated_total);
 #if WRITE_TRACE

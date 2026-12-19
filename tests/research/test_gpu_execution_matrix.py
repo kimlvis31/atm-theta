@@ -253,7 +253,8 @@ class GPUExecutionMatrix(unittest.TestCase):
         prices = np.asarray([[[100.,101.,99.,100.]]*9])
         prices[0,3,2] = 97.
         batches = {0:[[1,1,.2,1,95,0,0,0]],1:[[4,1,0,0,0,0,0,0],[1,1,.29,1,98,0,0,0]],
-                   3:[[3,-1,.5,0,0,2,0,1]],4:[[1,1,.9,0,0,0,int(times[5]),0]],5:[[2,-1,0,0,0,0,0,1]]}
+                   3:[[3,-1,.5,0,0,2,0,1]],4:[[1,1,.9,0,0,0,int(times[5]),0]],5:[[2,-1,0,0,0,0,0,1]],
+                   7:[[1,1,.1,1,90,0,0,0]]}
         analysis = np.zeros((1,9,32))
         for index,records in batches.items():
             for slot,record in enumerate(records):
@@ -268,11 +269,51 @@ class GPUExecutionMatrix(unittest.TestCase):
         self.assertEqual(pending[2][0][1],98.)
         self.assertNotEqual(pending[1][0][0],pending[2][0][0])
         self.assertNotIn(pending[1][0][0],simulation._Simulation__orders)
+        self.assertEqual(pending[-1][0][1],90.)
+        self.assertEqual(simulation._Simulation__positions[symbols[0]]['allocatedBalance'],0.)
+        self._assert_pending_order_boundaries(times,prices,analysis,configs)
         _emit('ORDER_EVIDENCE',cancelled_order_removed=pending[1][0][0] not in simulation._Simulation__orders,
               pending_prices=[pending[1][0][1],pending[2][0][1]],
               partial_exit=sum(log['quantity'] for log in logs if log['logicSource']=='EXIT'),
               expired_entry_fills=sum(log['logicSource']=='ENTRY' and log['timestamp']==int(times[5]) for log in logs),
               logic=[log['logicSource'] for log in logs])
+
+    def _assert_pending_order_boundaries(self,times,prices,analysis,configs):
+        """Pending/filled last rows and overlap checkpoints retain CPU timing."""
+        gpu_prices = torch.as_tensor(prices,device='cuda',dtype=torch.float64)
+        gpu_analysis = torch.as_tensor(analysis,device='cuda',dtype=torch.float64)
+        gpu_times = torch.as_tensor(times,device='cuda',dtype=torch.int64)
+        strategy = order_batch_strategy()
+        for bits in (32,64):
+            def evaluate(begin,end,continuation=None,nonfinal=False):
+                return GPUSimulator().evaluate(gpu_prices[:,begin:end],gpu_analysis[:,begin:end],[[1.]],configs,
+                    strategy=strategy,precision=bits,operation='simulation',initial_balance=_INITIAL,
+                    record_events=True,timestamps=gpu_times[begin:end],continuation=continuation,
+                    return_continuation=nonfinal)
+            full = evaluate(0,len(times))
+            for length in (2,3,4):
+                with self.subTest(bits=bits,last_bar=length-1,check='pending_allocation_prefix'):
+                    prefix = evaluate(0,length)
+                    torch.testing.assert_close(prefix.account_history,full.account_history[:length],
+                                               rtol=0,atol=0,equal_nan=True)
+                    self.assertEqual(prefix.positions[0,0,3].item(),0.)
+                    self.assertTrue(math.isnan(prefix.account_history[-1,2].item()))
+            for split in (2,3,4,8):
+                with self.subTest(bits=bits,split=split,check='pending_allocation_continuation'):
+                    first = evaluate(0,split,nonfinal=True)
+                    last = evaluate(split-1,len(times),first.continuation)
+                    accounts = torch.cat((first.account_history,last.account_history[1:]))
+                    torch.testing.assert_close(accounts,full.account_history,rtol=0,atol=0,equal_nan=True)
+                    for field in ('stats','positions'):
+                        torch.testing.assert_close(getattr(last,field),getattr(full,field),
+                                                   rtol=0,atol=0,equal_nan=True)
+                    events = last.events.clone()
+                    active = events[...,0]!=0
+                    events[...,1][active] += split-1
+                    torch.testing.assert_close(torch.cat((first.events,events[1:])),full.events,
+                                               rtol=0,atol=0,equal_nan=True)
+            _emit('ORDER_BOUNDARY_EVIDENCE',bits=bits,prefixes=[2,3,4],splits=[2,3,4,8],
+                  final_pending_price=90.,final_allocated=float(full.positions[0,0,3].item()))
 
     @unittest.skipUnless(os.environ.get('ATM_PORTFOLIO_TEST')=='confirm','Read-only market replay requires confirmation')
     def test_read_only_market_precision_from_initial_state(self):
