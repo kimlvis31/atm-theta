@@ -25,7 +25,7 @@ def loadNode(relativePath, name, **dependencies):
     if relativePath == 'src/research/core/simulation/simulation.py' and name == 'Simulation':
         # Startup still uses the supplied local boundaries; inherited methods
         # come from their unchanged production component classes.
-        for suffix, part in (('Account', 'account'), ('Orders', 'orders'),
+        for suffix, part in (('GPUReplay', 'gpu_replay'), ('Account', 'account'), ('Orders', 'orders'),
                              ('Execution', 'execution'), ('Reporting', 'reporting')):
             namespace['Simulation' + suffix] = importlib.import_module(
                 'research.core.simulation.' + part).Simulation
@@ -233,6 +233,37 @@ class SimulationInputTests(unittest.TestCase):
             for index, count in enumerate(counts)]
         manager._SimulationManager__simulators_central = {'simulatorActivation': dict(enumerate(activation))}
         return manager
+
+    def testDeviceFlowsThroughManagerAndSimulator(self):
+        from collections import deque
+        for requested in (None, 'CPU', 'GPU'):
+            with self.subTest(device=requested):
+                source = self.example()
+                if requested is not None:
+                    source['device'] = requested
+                params = validate(source)
+                manager = self.manager()
+                response = manager._SimulationManager__far_addSimulation('MAIN', 1, **params)
+                self.assertTrue(response['result'])
+                call = next(call for call in manager.ipcA.sendFAR.call_args_list
+                            if call.kwargs['functionID'] == 'addSimulation')
+                forwarded = call.kwargs['functionParams']
+                self.assertEqual(forwarded['device'], requested or 'CPU')
+                factory = mock.Mock()
+                simulatorClass = loadNode('src/research/core/simulation/simulator.py', 'Simulator',
+                    simulation=types.SimpleNamespace(Simulation=factory))
+                simulator = simulatorClass.__new__(simulatorClass)
+                simulator.path_project = str(_PROJECT)
+                simulator.simulatorIndex = 0
+                simulator.ipcA = mock.Mock()
+                simulator._Simulator__simulations = {}
+                simulator._Simulator__simulations_handlingQueue = deque()
+                simulator._Simulator__far_addSimulation('SIMULATIONMANAGER', **forwarded)
+                self.assertEqual(factory.call_args.kwargs['device'], requested or 'CPU')
+        source = self.example()
+        source['device'] = 'INVALID'
+        with self.assertRaises(ValueError):
+            validate(source)
 
     def testRequesterBoundaryAndNoSimulator(self):
         manager = self.manager()

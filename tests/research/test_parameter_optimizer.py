@@ -1,6 +1,7 @@
 """Bounded offline parameter search; CUDA coverage uses FP32 only."""
 from types import SimpleNamespace
 import unittest
+import threading
 from unittest import mock
 
 import torch
@@ -9,6 +10,55 @@ from research.core.optimization.parameter_optimizer import (
     NoValidCandidates, OptimizationCancelled, OptimizerConfig, ParameterOptimizer, ParameterSpace,
     ParameterSpec, ScoreConfig, SimulationObjective, score_results)
 from research.core.simulation.gpu import precision
+
+
+class OptimizationQueueTests(unittest.TestCase):
+    def testPausedWorkerShutdownAndQueuedCancellationReleaseRunners(self):
+        from research.core.optimization.jobs import OptimizationJobManager
+        manager = OptimizationJobManager()
+        self.addCleanup(manager.shutdown)
+        entered, proceed = threading.Event(), threading.Event()
+        def runner(*, should_stop, progress):
+            entered.set()
+            proceed.wait(2)
+            if should_stop():
+                raise OptimizationCancelled()
+            return 'done'
+        manager.submit('first', runner)
+        self.assertTrue(entered.wait(1))
+        manager.pause('first')
+        manager.submit('second', runner)
+        manager.cancel('second')
+        self.assertEqual(manager.status('second')['state'], 'cancelled')
+        self.assertNotIn('runner', manager._jobs['second'])
+        proceed.set()
+        manager.shutdown()
+        self.assertEqual(manager.status('first')['state'], 'cancelled')
+        self.assertFalse(manager._thread.is_alive())
+        self.assertNotIn('runner', manager._jobs['first'])
+
+    def testQueueCodesAndFailureAreIndependent(self):
+        from research.core.optimization.jobs import OptimizationJobManager
+        manager = OptimizationJobManager()
+        self.addCleanup(manager.shutdown)
+        done = threading.Event()
+        def fail(**callbacks):
+            raise ValueError('expected failure')
+        def success(**callbacks):
+            done.set()
+            return 42
+        manager.submit('failure', fail)
+        with self.assertRaises(ValueError):
+            manager.submit('failure', success)
+        manager.submit('success', success)
+        self.assertTrue(done.wait(1))
+        # Wait for the second runner to publish its return value under the lock.
+        with manager._condition:
+            manager._condition.wait_for(lambda: manager.status('success')['state'] == 'completed', timeout = 1)
+        self.assertEqual(manager.status('failure')['state'], 'failed')
+        self.assertEqual(manager.result('success'), 42)
+        with self.assertRaises(ValueError):
+            manager.submit('../escape', success)
 
 
 class ParameterOptimizerTests(unittest.TestCase):
@@ -252,6 +302,35 @@ class CudaParameterOptimizerTests(unittest.TestCase):
             self.assertEqual(call.args[2].dtype, torch.float32)
             self.assertEqual(call.args[1].shape, (1, prices.shape[1], 2))
             self.assertEqual(call.kwargs['precision'], 32)
+
+    def testManagedMetricsComeFromScoredWinnerWithoutReevaluation(self):
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale', .1, .9),), ('BTCUSDT',))
+        analysis = torch.ones((1, prices.shape[1], 2), device = prices.device)
+        calls = []
+        def evaluate(prices, analysis, candidates, configs, **kwargs):
+            calls.append(len(candidates))
+            value = candidates[:, 0].double()
+            fields = {'wallet_balance': 1000 + value * 100, 'log_growth': value / 100,
+                'log_volatility': value / 1000, 'trade_volume': value * 10,
+                'trade_count': value * 100, 'maximum_drawdown': value / 1000}
+            return SimpleNamespace(field = fields.__getitem__)
+        objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
+            analysis = analysis, simulator = SimpleNamespace(evaluate = evaluate), record_metrics = True)
+        config = OptimizerConfig(seeker_points = 2, batch_size = 3, max_steps = 3)
+        def seeded(shape, *, device, dtype, generator):
+            return torch.full(shape, .25, device = device, dtype = dtype)
+        with mock.patch('torch.rand', side_effect = seeded):
+            result = ParameterOptimizer(space, objective, config, device = prices.device).run()
+        value = float(torch.tensor(result.best_parameters['strategy']['shared']['scale'], dtype = torch.float32))
+        self.assertAlmostEqual(result.best_metrics['finalBalance'], 1000 + value * 100)
+        self.assertAlmostEqual(result.best_metrics['growthRate'], value / 100)
+        self.assertAlmostEqual(result.best_metrics['tradeVolume'], value * 10)
+        self.assertEqual(sum(calls), result.evaluations)
+        self.assertEqual(len(result.records), 3)
+        self.assertTrue(all(a['score'] < b['score'] for a, b in zip(result.records, result.records[1:])))
+        self.assertEqual(result.records[0]['repetitionIndex'], 0)
+        self.assertEqual(result.records[-1]['score'], result.best_score)
 
     def testFp64ManagedFixedValueReachesSimulatorAsFp32WhileScoresStayFp64(self):
         from research.core.simulation.gpu.engine import GPUSimulator

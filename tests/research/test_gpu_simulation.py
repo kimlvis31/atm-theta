@@ -29,6 +29,25 @@ def _load(path, name):
 
 
 class GPUSettingsTests(unittest.TestCase):
+    def test_legacy_tef_tuple_preserves_pathfinder_descriptor_order(self):
+        from research.core.simulation.gpu.strategy_registry import registry, PATHFINDER_PARAMETERS
+        from research.core.simulation.gpu_replay import _pack_strategy_parameters
+        path = _PROJECT/'sys/data/common/trading_strategies/tef/functions/teff_PATHFINDER.py'
+        if not path.is_file():
+            self.skipTest('Local private PATHFINDER is not installed')
+        model = _load(path, '_gpu_tef_descriptor_reference')
+        names = tuple(entry['name'] for entry in model.DESCRIPTOR)
+        self.assertEqual(len(names), 24)
+        self.assertEqual(names, PATHFINDER_PARAMETERS)
+        values = tuple(float(index + 1) for index in range(24))
+        spec = registry.resolve('PATHFINDER')
+        configuration = {'strategyType':'tef', 'teff_functionType':'PATHFINDER',
+                         'teff_functionParams':values}
+        self.assertEqual(_pack_strategy_parameters(spec, configuration), values)
+        configuration['teff_functionParams'] = values[:-1]
+        with self.assertRaisesRegex(ValueError, 'parameter count'):
+            _pack_strategy_parameters(spec, configuration)
+
     def test_reject_invalid_settings(self):
         for kwargs in ({'leverage': 0}, {'allocation_ratio': 2}, {'quantity_precision': -1},
                        {'market_fee': -1}, {'fsl_close': float('nan')}, {'order_type': 'STOP'}):
@@ -42,6 +61,68 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_fill_event_trace_matches_actual_quantities(self):
+        prices = torch.tensor([[[100.,101.,99.,100.], [102.,103.,101.,102.],
+                                [99.,100.,98.,99.], [101.,102.,100.,101.]]],
+                              device='cuda', dtype=torch.float64)
+        analysis = torch.arange(4, device='cuda', dtype=torch.float64).reshape(1,4,1)
+        result = GPUSimulator().evaluate(prices, analysis, [[.001,.1]], [SymbolConfig()],
+            strategy=momentum_strategy(), precision=64, record_events=True)
+        events = result.fill_events()
+        self.assertTrue(events)
+        self.assertEqual(len(events), int(result.field('trade_count').item()))
+        quantity = sum((1 if event['side']=='BUY' else -1)*event['quantity'] for event in events)
+        self.assertEqual(quantity, result.positions[0,0,0].item())
+        self.assertTrue(all(event['quantity'] > 0 and event['price'] > 0 for event in events))
+        valid = result.events[...,0].bool()
+        result.events[...,6][valid] = -1
+        with self.assertRaisesRegex(ValueError, 'invalid event'):
+            result.fill_events()
+        result.events.zero_()
+        with self.assertRaisesRegex(ValueError, 'count'):
+            result.fill_events()
+
+    def test_ordinary_multisymbol_simulation_matches_cpu_saved_fields(self):
+        import copy
+        from research.core.simulation.simulation import Simulation
+        fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_ordinary_fixture')
+        params = fixture._configuration(ticks=40)
+        first = params['positions']['BTCUSDT']
+        first.update(assumedRatio=.5, weightedAssumedRatio=1)
+        params['positions']['ETHUSDT'] = copy.deepcopy(first)
+        asset = params['assets']['USDT']
+        asset.update(_positionSymbols=['BTCUSDT','ETHUSDT'],
+                     _positionSymbols_isolated=['BTCUSDT','ETHUSDT'])
+        for config in params['tradeConfigurations'].values():
+            config.update(strategyType='example_momentum', strategyParams={'threshold':.0001,'quantity':.001})
+        outputs = []
+        for device in ('CPU','GPU'):
+            ipc = fixture._MemoryIPC(fixture._rows(40))
+            sim = Simulation(path_project=str(_PROJECT), simulatorIndex=0, creationTime=fixture._BEGIN,
+                             ipcA=ipc, device=device, **copy.deepcopy(params))
+            sim.start()
+            for _ in range(10000):
+                ipc.respond()
+                sim.process()
+                if sim.getStatus() in ('ERROR','FINISHED'):
+                    break
+                saves = [request[2] for request in ipc.requests if request[1]=='saveSimulationData']
+                if saves:
+                    break
+            self.assertNotEqual(sim.getStatus(), 'ERROR', sim._Simulation__errorMsg)
+            saved = [request[2] for request in ipc.requests if request[1]=='saveSimulationData']
+            self.assertEqual(len(saved), 1)
+            outputs.append(saved[0])
+        self.assertTrue(outputs[0]['tradeLogs'])
+        self.assertEqual(outputs[0], outputs[1])
+        sim._Simulation__considerSlippage = True
+        with self.assertRaisesRegex(ValueError, 'slippage'):
+            sim._Simulation__buildGPUReplay()
+        sim._Simulation__considerSlippage = False
+        sim._Simulation__positions_def['BTCUSDT']['assumedRatio'] = .1
+        with self.assertRaisesRegex(ValueError, 'assumedRatio'):
+            sim._Simulation__buildGPUReplay()
+
     def _assert_candidate_batch_isolation(self, strategy, symbols):
         """Same real evaluator/source for a batch and each independent job."""
         fixture = _load(Path(__file__).with_name('test_simulation_paths.py'), '_gpu_isolation_fixture')

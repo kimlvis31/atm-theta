@@ -1,4 +1,5 @@
 """Research simulation lifecycle, data preparation and analysis orchestration."""
+from .gpu_replay import Simulation as SimulationGPUReplay
 from .account import Simulation as SimulationAccount
 from .orders import Simulation as SimulationOrders
 from .execution import Simulation as SimulationExecution
@@ -112,10 +113,14 @@ _FETCHCHUNKSIZE    = 1440
 _PROCESSTIMEOUT_NS = 100e6
 
 
-class Simulation(SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
+class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU"):
         #[1]: Instances
+        self.__device = str(device).upper()
+        if self.__device not in ("CPU", "GPU"):
+            raise ValueError("Simulation device must be CPU or GPU")
+        self.__gpuReplay = None
         self.path_project   = path_project
         self.simulatorIndex = simulatorIndex
         self.ipcA           = ipcA
@@ -173,6 +178,17 @@ class Simulation(SimulationAccount, SimulationOrders, SimulationExecution, Simul
         self.__errorMsg           = None
 
     def start(self):
+        if self.__device == 'GPU':
+            # Full-window replay retains Python raw rows as well as CUDA inputs.
+            # Reject oversized requests before requesting any historical data.
+            import psutil
+            bars = (self.__simulationRange[1] - self.__simulationRange[0]) // KLINTERVAL_S + 1
+            # Include retained raw tables, dictionaries and decoded fill events.
+            estimated_host_bytes = bars * len(self.__positions_def) * 8192
+            available_host_bytes = psutil.virtual_memory().available
+            if estimated_host_bytes > available_host_bytes * 0.7:
+                self.__raiseSimulationError(errorCause='GPU_REPLAY_MEMORY_BUDGET: estimated host memory %d bytes exceeds current available-memory budget %d bytes; shorten the simulation range' % (estimated_host_bytes, int(available_host_bytes * 0.7)))
+                return
         #[1]: Analysis Parameters & Analysis To Process Sorted
         cacs = {code: dict(config) for code, config in self.__currencyAnalysisConfigurations.items()}
         combinedConfigurations = {code: config.pop('combined', {}) for code, config in cacs.items()}
@@ -604,6 +620,13 @@ class Simulation(SimulationAccount, SimulationOrders, SimulationExecution, Simul
                                    range_end = dfg_fRange[1])
                 del dfGroups[dfgID_min]
 
+        if self.__device == "GPU":
+            try:
+                self.__processGPUReplay()
+            except Exception as error:
+                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+            return
+
         #[3]: Simulation Processing
         sRange  = self.__simulationRange
         nfPoint = self.__data_nextFetchPoint
@@ -674,24 +697,7 @@ class Simulation(SimulationAccount, SimulationOrders, SimulationExecution, Simul
 
             #[3-5]: Completion Check
             if naTarget == laTarget:
-                self.__procStatus        = 'SAVING'
-                self.__simulationSummary = self.__generateSimulationSummary()
-                self.__exportAnalysis()
-                self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
-                                  functionID     = 'saveSimulationData',
-                                  functionParams = {'simulationCode':                 self.__simulationCode, 
-                                                    'simulationRange':                self.__simulationRange,
-                                                    'currencyAnalysisConfigurations': self.__currencyAnalysisConfigurations,
-                                                    'tradeConfigurations':            self.__tradeConfigurations,
-                                                    'considerSlippage':               self.__considerSlippage,
-                                                    'analysisExport':                 self.__analysisExport,
-                                                    'assets':                         self.__assets_def,
-                                                    'positions':                      self.__positions_def,
-                                                    'creationTime':                   self.__creationTime,
-                                                    'tradeLogs':                      self.__tradeLogs,
-                                                    'periodicReports':                self.__periodicReports,
-                                                    'simulationSummary':              self.__simulationSummary},
-                                  farrHandler    = self.__farr_onSimulationDataSaveRequestResponse)
+                self.__saveGPUCompatibleResults()
                 break
         self.__nextAnalysisTarget = naTarget
 
@@ -1072,3 +1078,23 @@ class Simulation(SimulationAccount, SimulationOrders, SimulationExecution, Simul
 
 
 #Simulation Process END -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+    def __saveGPUCompatibleResults(self):
+        self.__procStatus        = 'SAVING'
+        self.__simulationSummary = self.__generateSimulationSummary()
+        self.__exportAnalysis()
+        self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
+                          functionID     = 'saveSimulationData',
+                          functionParams = {'simulationCode':                 self.__simulationCode,
+                                            'simulationRange':                self.__simulationRange,
+                                            'currencyAnalysisConfigurations': self.__currencyAnalysisConfigurations,
+                                            'tradeConfigurations':            self.__tradeConfigurations,
+                                            'considerSlippage':               self.__considerSlippage,
+                                            'analysisExport':                 self.__analysisExport,
+                                            'assets':                         self.__assets_def,
+                                            'positions':                      self.__positions_def,
+                                            'creationTime':                   self.__creationTime,
+                                            'tradeLogs':                      self.__tradeLogs,
+                                            'periodicReports':                self.__periodicReports,
+                                            'simulationSummary':              self.__simulationSummary},
+                          farrHandler    = self.__farr_onSimulationDataSaveRequestResponse)

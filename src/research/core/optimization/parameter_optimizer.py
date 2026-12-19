@@ -188,7 +188,7 @@ class SimulationObjective:
     def __init__(self, space, prices, configs, *, strategy_parameters, analysis = None,
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
-                 plan_callback = None):
+                 plan_callback = None, record_metrics = False):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.prices = prices
@@ -203,6 +203,15 @@ class SimulationObjective:
         self.memoryLimit = memory_limit_bytes
         self.planCallback = plan_callback
         self.last_plan = None
+        if type(record_metrics) is not bool:
+            raise TypeError('record_metrics must be boolean.')
+        self.record_metrics = record_metrics
+        self.best_metrics = None
+        self._capture_score = -math.inf
+        self._capture_epoch = 0
+        self._best_epoch = -1
+        self._capture_rank = None
+        self._best_rank = math.inf
         if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int or memory_limit_bytes < 1):
             raise ValueError('memory_limit_bytes must be a positive integer or None.')
         if plan_callback is not None and not callable(plan_callback):
@@ -311,7 +320,24 @@ class SimulationObjective:
             result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
                                                initial_balance = self.initialBalance,
                                                strategy = self.strategy, precision = precision)
-            scores[start:stop] = score_results(result, self.initialBalance, self.scoring)
+            groupScores = score_results(result, self.initialBalance, self.scoring)
+            scores[start:stop] = groupScores
+            # Retain only the winning statistics while they are already available.
+            # Canonical ranks preserve family/seeker tie order after GPU regrouping.
+            value = float(groupScores.max()) if self.record_metrics else -math.inf
+            if self.record_metrics and math.isfinite(value) and value >= self._capture_score:
+                sourceIndices = torch.tensor(indices, device = candidates.device)
+                ranks = sourceIndices if self._capture_rank is None else self._capture_rank[sourceIndices]
+                eligible = torch.where(groupScores == value, ranks, torch.iinfo(torch.int64).max)
+                local = int(eligible.argmin())
+                rank = int(ranks[local])
+                if value > self._capture_score or (self._best_epoch == self._capture_epoch and rank < self._best_rank):
+                    self._capture_score, self._best_epoch, self._best_rank = value, self._capture_epoch, rank
+                    self.best_metrics = {name: float(result.field(field)[local]) for name, field in
+                        (('finalBalance', 'wallet_balance'), ('growthRate', 'log_growth'),
+                         ('volatility', 'log_volatility'), ('tradeVolume', 'trade_volume'),
+                         ('nTrades', 'trade_count'))}
+                    self.best_metrics['nTrades'] = int(self.best_metrics['nTrades'])
             del result, analysis
             start = stop
         checkStop()
@@ -378,6 +404,8 @@ class OptimizationResult:
     best_score: float
     steps: tuple
     evaluations: int
+    best_metrics: dict | None = None
+    records: tuple = ()
 
 
 class OptimizationCancelled(RuntimeError):
@@ -415,6 +443,11 @@ class ParameterOptimizer:
         if any(callback is not None and not callable(callback) for callback in (should_stop, progress)):
             raise TypeError('should_stop and progress must be callable or None.')
         with torch.no_grad():
+            if isinstance(self.objective, SimulationObjective):
+                self.objective._capture_score = -math.inf
+                self.objective._best_epoch = -1
+                self.objective._capture_rank = None
+                self.objective.best_metrics = None
             return self._run(should_stop, progress)
 
     def _run(self, should_stop, progress):
@@ -437,6 +470,7 @@ class ParameterOptimizer:
             raise ValueError('Parameter bounds exceed the configured floating-point precision.')
         generator = torch.Generator(device = self.device).manual_seed(config.seed)
         bestScore, bestParameters, evaluations, summaries = -math.inf, None, 0, []
+        records = []
 
         def project(values):
             values = (torch.round(values * factors) / factors).clamp(lower, upper)
@@ -452,6 +486,8 @@ class ParameterOptimizer:
             if get_precision() != 32:
                 raise ValueError('Parameter optimization supports FP32 computation only; FP64 search is disabled.')
             if isinstance(self.objective, SimulationObjective):
+                if self.objective._capture_rank is None:
+                    self.objective._capture_epoch += 1
                 scores = self.objective(batch, should_stop = should_stop)
             else:
                 scores = self.objective(batch)
@@ -496,6 +532,8 @@ class ParameterOptimizer:
             total = count * families
             neighbors = (self.device.type == 'cuda' and isinstance(self.objective, SimulationObjective)
                          and not self.objective.analysisIndices and bool(active))
+            if neighbors:
+                self.objective._capture_epoch += 1
             scores = torch.empty(total, device = self.device, dtype = dtype)
             delta = torch.maximum((base.abs() * config.delta_ratio * factors).round() / factors, 1 / factors)
 
@@ -515,11 +553,13 @@ class ParameterOptimizer:
                 indices = torch.arange(start, stop, device = self.device)
                 if neighbors:
                     seeker, family = indices // families, indices % families
+                    self.objective._capture_rank = family * count + seeker
                     scores[family * count + seeker] = evaluateBatch(makeBatch(family, seeker), track_best = False)
                 else:
                     family, seeker = indices // count, indices % count
                     scores[start:stop] = evaluateBatch(makeBatch(family, seeker))
             if neighbors:
+                self.objective._capture_rank = None
                 # Delaying selection until canonical score order is restored
                 # preserves the original earliest-family/earliest-seeker tie.
                 # Rebuild only the winning row, never a full candidate tensor.
@@ -589,6 +629,13 @@ class ParameterOptimizer:
                 # Include the final updated population; no unmeasured parameters are reported.
                 if not stopped and step == config.max_steps:
                     evaluate(base)
+                if bestParameters is not None and (not records or bestScore > records[-1]['score']):
+                    metrics = getattr(self.objective, 'best_metrics', None)
+                    if metrics is not None:
+                        decoded = space.decode(bestParameters)
+                        records.append({'repetitionIndex': repetition - 1,
+                            'tradeParams': decoded['strategy'], 'modelParams': decoded['analysis'],
+                            **metrics, 'score': bestScore})
                 summaries.append(StepSummary(repetition, step, bestScore if bestParameters is not None else None, evaluations - before,
                                              repopulated, ema, stopped))
                 if progress is not None:
@@ -600,4 +647,5 @@ class ParameterOptimizer:
         if bestParameters is None:
             raise NoValidCandidates(f'No valid candidate among {evaluations} evaluations; '
                                     'review drawdown constraints, score weights, and input data.')
-        return OptimizationResult(space.decode(bestParameters), bestScore, tuple(summaries), evaluations)
+        return OptimizationResult(space.decode(bestParameters), bestScore, tuple(summaries), evaluations,
+                                  getattr(self.objective, 'best_metrics', None), tuple(records))

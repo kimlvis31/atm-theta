@@ -139,7 +139,7 @@ class Simulator:
             return
         ctSim.setActivation(activation = activation)
     
-    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime):
+    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU'):
         #[1]: Requester Check
         if requester != 'SIMULATIONMANAGER': return
         
@@ -155,7 +155,8 @@ class Simulator:
                                     positions                      = positions, 
                                     currencyAnalysisConfigurations = currencyAnalysisConfigurations, 
                                     tradeConfigurations            = tradeConfigurations, 
-                                    creationTime                   = creationTime)
+                                    creationTime                   = creationTime,
+                                    device                         = device)
         self.__simulations[simulationCode] = sim
         self.__simulations_handlingQueue.append(simulationCode)
     

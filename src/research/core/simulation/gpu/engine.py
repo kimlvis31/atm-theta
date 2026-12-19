@@ -119,6 +119,37 @@ class SymbolConfig:
 class GPUResult:
     stats: torch.Tensor
     positions: torch.Tensor
+    events: torch.Tensor = None
+
+    def fill_events(self):
+        """Return actual GPU fills in chronological symbol/phase execution order.
+
+        This performs one device-to-host transfer, never strategy evaluation.
+        Timestamp indices address the prepared price window.
+        """
+        if self.events is None:
+            raise ValueError('This evaluation did not record fill events')
+        rows = self.events.detach().cpu().numpy().reshape(-1, 10)
+        active = rows[rows[:, 0] != 0].tolist()
+        if len(active) != int(self.field('trade_count')[0].item()):
+            raise ValueError('GPU fill trace count does not match execution statistics')
+        for row in active:
+            if (not all(math.isfinite(value) for value in row) or row[0] != 1 or
+                    row[4] not in (-1, 1) or row[5] <= 0 or row[6] <= 0 or
+                    row[7] not in (0, 1) or row[8] not in (0, 1) or
+                    row[9] not in range(6) or
+                    row[1] != int(row[1]) or not 0 <= row[1] < self.events.shape[0] or
+                    row[2] != int(row[2]) or not 0 <= row[2] < self.events.shape[1] or
+                    row[3] not in range(4)):
+                raise ValueError('GPU fill trace contains an invalid event')
+        return tuple({
+            'index': int(row[1]), 'symbol_index': int(row[2]),
+            'logic_source': ('ENTRY', 'EXIT', 'CLEAR', 'FSLIMMED', 'FSLCLOSE', 'LIQUIDATION')[int(row[9])],
+            'phase': int(row[3]), 'side': 'BUY' if row[4] > 0 else 'SELL',
+            'price': row[5], 'quantity': row[6],
+            'liquidation': bool(row[7]),
+            'order_type': 'LIMIT' if row[8] else 'MARKET',
+        } for row in active)
 
     def field(self, name):
         return self.stats[:, STAT_FIELDS.index(name)]
@@ -127,12 +158,13 @@ class GPUResult:
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
-                 block_size = None):
+                 block_size = None, record_events = False):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet. Multi-symbol cross margin, depth
         slippage, explicit/persistent generic orders and missing OHLC are rejected.
-        Allocation uses CPU's 0.95 base allocatable ratio. No history is retained.
+        Allocation uses CPU's 0.95 base allocatable ratio. Optional FP64 single
+        evaluation events retain actual fills for the ordinary simulation ledger.
         """
         if precision is None:
             from .precision import get_precision
@@ -212,6 +244,14 @@ class GPUSimulator:
             tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
+        if record_events and (count != 1 or precision != 64):
+            raise ValueError('Event replay requires one candidate and FP64 precision')
+        if record_events:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+            event_bytes = bars * symbols * 4 * 10 * 8
+            if event_bytes > free_bytes * 0.8:
+                raise MemoryError('GPU fill event trace exceeds available device memory budget')
+        events = torch.zeros((bars, symbols, 4, 10), dtype=torch.float64, device=device) if record_events else None
         if trace is not None:
             if (count!=1 or not isinstance(trace,torch.Tensor) or
                     trace.device!=device or trace.dtype!=torch.float64 or
@@ -274,7 +314,7 @@ class GPUSimulator:
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_PIPELINED {int(pipelined)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
-                  f'#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
+                  f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
         if pipelined and block_size>kernel.maxBlock:
@@ -287,9 +327,9 @@ class GPUSimulator:
             raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
-               positions, states, stats, trace if trace is not None else stats,
+               positions, states, stats, trace if trace is not None else stats, events if events is not None else stats,
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)))
-        return GPUResult(stats, positions)
+        return GPUResult(stats, positions, events)

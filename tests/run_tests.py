@@ -6,6 +6,7 @@ from pathlib import Path
 
 
 TEST_MODULES = {
+    'test_gpu_jobs_market': Path('research/test_gpu_jobs_market.py'),
     'test_ipc_socket': Path('common/test_ipc_socket.py'),
     'test_prog_config': Path('common/test_prog_config.py'),
     'test_data_manager': Path('common/test_data_manager.py'),

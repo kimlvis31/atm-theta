@@ -11,6 +11,41 @@ from research.core.simulation.gpu.analysis import AnalysisCache, precompute_nna,
 
 PROJECT = Path(__file__).resolve().parents[2]
 PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
+
+
+class PipelineRegistryTests(unittest.TestCase):
+    def test_trusted_registry_and_active_parameters(self):
+        from research.core.simulation.gpu.strategy_registry import load_registry, bind_analysis_features
+        registry = load_registry(PROJECT)
+        momentum = registry.resolve('example_momentum')
+        self.assertEqual(momentum.parameter_names, ('threshold', 'quantity'))
+        self.assertEqual(momentum.build(PROJECT).feature_count, 1)
+        self.assertEqual(len(registry.resolve('PATHFINDER').parameter_names), 24)
+        self.assertEqual(registry.resolve('sma').parameter_names, ('scale',))
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        feature = FeatureSpec('average', 6, 'indicator', 'SMA', 'SMA')
+        bound = bind_analysis_features((feature,), {6: {'SMA_0': {'nSamples': 2}}})
+        self.assertEqual(dict(bound[0].parameters), {'nSamples': 2})
+        with self.assertRaises(ValueError):
+            bind_analysis_features((feature,), {6: {'SMA_0': {}, 'SMA_1': {}}})
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+    def test_two_hour_closed_pipeline_with_kline_only(self):
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from common import constants
+        raw = {'kline': marketRows(bars = 361)['kline']}
+        features = (FeatureSpec('two_hour_close', constants.KLINE_INTERVAL_ID_2h, 'kline', 5),
+                    FeatureSpec('average', constants.KLINE_INTERVAL_ID_2h, 'indicator', 'SMA', 'SMA', (('nSamples', 2),)))
+        output = build_analysis({'TEST': raw}, {'TEST': PRECISIONS}, features)
+        self.assertEqual(tuple(output.prices.shape), (1, 361, 4))
+        self.assertTrue(torch.isnan(output.features[0, :119, 0]).all().item())
+        self.assertAlmostEqual(output.features[0, 119, 0].item(), raw['kline'][119 * 60][5])
+        self.assertEqual(output.features[0, 119, 0].item(), output.features[0, 238, 0].item())
+        changed = {'kline': {key: list(row) for key, row in raw['kline'].items()}}
+        changed['kline'][360 * 60][5] *= 2
+        second = build_analysis({'TEST': changed}, {'TEST': PRECISIONS}, features)
+        torch.testing.assert_close(output.features[:, :360], second.features[:, :360], equal_nan = True)
 PACKAGES = {'SMA': 'moving_average_simple', 'EMA': 'moving_average_exponential',
             'WMA': 'moving_average_weighted', 'VOL': 'volume', 'BOL': 'bollinger_band',
             'MST': 'market_sentiment', 'STS': 'short_term_scalar',

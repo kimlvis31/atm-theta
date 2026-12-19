@@ -2,6 +2,7 @@
 import asyncio
 import io
 import json
+import os
 import queue
 import time
 import unittest
@@ -425,3 +426,170 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertEqual(ipc.canceled, [1])
         self.assertIn('outcome may be unknown', output.getvalue())
         self.assertNotIn('private-control-key', output.getvalue())
+
+
+@unittest.skipUnless(os.environ.get('ATM_RESEARCH_BENCHMARK') == 'confirm',
+                     'Opt-in Research replay and result storage benchmark')
+class ResearchIntegrationBenchmark(unittest.TestCase):
+    def testReadOnlyMarketThroughResearchIPC(self):
+        """Time a real, bounded Research DataManager read without Live or trading."""
+        import threading
+        from common.comm.ipc import IPCAssistant
+        from research.core.market_data.data_manager import DataManager
+        channels = {name: queue.Queue() for name in ('MAIN', 'DATAMANAGER')}
+        source = IPCAssistant('MAIN', channels)
+        self.addCleanup(source.terminate)
+        manager = IPCAssistant('DATAMANAGER', channels)
+        self.addCleanup(manager.terminate)
+        reader = DataManager(PROJECT, manager)
+        thread = threading.Thread(target = reader.start, daemon = True)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(reader.terminate, 'MAIN')
+        start, bars = 1719792000, 240
+        target = (start, start + bars * 60 - 1)
+        replies = {}
+        def received(responder, requestID, functionResult):
+            self.assertEqual(responder, 'DATAMANAGER')
+            replies[requestID] = functionResult
+        begin = time.perf_counter()
+        requests = {source.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'fetchMarketData',
+                                   functionParams = {'symbol': 'BTCUSDT', 'target': table, 'fetchRange': target},
+                                   farrHandler = received): table
+                    for table in ('kline', 'depth', 'metric', 'aggTrade')}
+        self.assertNotIn(None, requests)
+        while len(replies) != len(requests) and time.perf_counter() - begin < 45:
+            source.processFARRs()
+            time.sleep(.001)
+        self.assertEqual(replies.keys(), requests.keys())
+        elapsed = time.perf_counter() - begin
+        for requestID, reply in replies.items():
+            self.assertEqual(reply['result'], 'SDF', requests[requestID])
+            self.assertEqual([row[0] for row in reply['data']], list(range(start, target[1], 60)))
+        print('RESEARCH_FETCH', len(replies) * bars, 'rows', round(elapsed * 1000, 3), 'ms')
+        if os.environ.get('ATM_RESEARCH_REPLAY') != 'confirm':
+            return
+
+        # Feed the exact same manager responses to the two production replays.
+        # Only the request transport is in memory. No strategy or fill is replaced.
+        from research.core.cli.simulation_input import validate
+        from research.core.simulation.simulation import Simulation
+        from test_simulation_paths import _MemoryIPC, _complete
+        rows = {requests[rid]: reply['data'] for rid, reply in replies.items()}
+        saved = {}
+        for iteration, device in enumerate(('CPU', 'GPU', 'GPU', 'CPU')):
+            data = readInput(PROJECT, 'simulation', 'example.json')
+            span = [start, start + bars * 60]
+            data.update(device = device, simulationCode = 'replay_' + device, simulationRange = span,
+                        considerSlippage = False)
+            position = data['positions']['BTCUSDT']
+            position['dataRanges'] = {key: [list(target)] for key in rows}
+            position['firstOpenTSs'] = dict.fromkeys(rows, start)
+            tc = data['tradeConfigurations']['PASSIVE']
+            tc.pop('teff_functionType')
+            tc.pop('teff_functionParams')
+            tc.update(strategyType = 'example_momentum', orderType = 'MARKET', orderOffset = None,
+                      strategyParams = {'threshold': .0001, 'quantity': .001})
+            ipc = _MemoryIPC(rows)
+            params = validate(data)
+            begin = time.perf_counter()
+            simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = ipc,
+                                    creationTime = start, **params)
+            simulation.start()
+            ipc.respond()
+            _complete(simulation, ipc)
+            elapsed = time.perf_counter() - begin
+            records = [values for _, function, values in ipc.requests if function == 'saveSimulationData']
+            self.assertEqual(len(records), 1)
+            if device in saved:
+                self.assertEqual(records[0], saved[device])
+            saved[device] = records[0]
+            self.assertGreater(len(records[0]['tradeLogs']), 0)
+            print('RESEARCH_REPLAY', device, bars, 'bars', len(records[0]['tradeLogs']), 'trades',
+                  round(elapsed * 1000, 3), 'ms', 'first' if iteration < 2 else 'warm')
+        self.assertEqual(set(saved['CPU']), set(saved['GPU']))
+        for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+            self.assertEqual(saved['CPU'][field], saved['GPU'][field], field)
+        self._benchmarkFeatures(rows)
+        if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
+            self._benchmarkFiles(saved['GPU'], source)
+
+    def _benchmarkFeatures(self, rows):
+        import torch
+        from test_gpu_analysis import STS_PARAMS
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import load_registry, bind_analysis_features
+        if not (PROJECT / 'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh').is_file():
+            return
+        features = load_registry(PROJECT).resolve('PATHFINDER').features
+        bound = bind_analysis_features(features, {5: {'MST_0': {'nSamples': 2}}, 0: {'STS': STS_PARAMS}})
+        raw = {table: {row[0]: row for row in values} for table, values in rows.items()}
+        begin = time.perf_counter()
+        inputs = build_analysis({'BTCUSDT': raw}, {'BTCUSDT': {'price': 1, 'quantity': 3, 'quote': 8}},
+                                bound, precision = 64)
+        data = inputs.features[0].cpu()
+        self.assertEqual(tuple(data.shape), (240, 5))
+        self.assertEqual(torch.nonzero(data[:, 0]).flatten().tolist(), [59, 119, 179, 239])
+        self.assertTrue(data[:, 1].eq(1).all())
+        self.assertTrue(data[:, 2].equal(inputs.prices[0, :, 3].cpu()))
+        self.assertTrue(torch.isnan(data[:59, 3]).all())
+        self.assertTrue(torch.isfinite(data[-1, 3:]).all())
+        print('RESEARCH_FEATURES_MS', round(1000 * (time.perf_counter() - begin), 3))
+
+    def _benchmarkFiles(self, simulation, ipc):
+        from tempfile import TemporaryDirectory
+        from research.core.cli import gpu_jobs
+        from research.core.optimization.results import OptimizationResultStore
+        from research.core.simulation.results.result_store import ResultStore, readResult
+        with TemporaryDirectory(dir = Path(__file__).parent, prefix = 'result_benchmark_') as root:
+            code = simulation.pop('simulationCode')
+            store = ResultStore(root)
+            begin = time.perf_counter()
+            store.save(code, simulation)
+            with ResultStore(root).resultPath(code).open('rb') as stream:
+                self.assertEqual(readResult(stream)['result'], simulation)
+            print('RESEARCH_BIN_ROUNDTRIP_MS', round(1000 * (time.perf_counter() - begin), 3))
+            job = gpu_jobs.prepare(PROJECT, 'example_market.json', 'optimization')
+            job['ipcA'] = ipc
+            jobs = gpu_jobs.OptimizationJobs(root)
+            try:
+                begin = time.perf_counter()
+                code = jobs.start(job)
+                self.assertEqual(jobs.pause(code)['state'], 'paused')
+                self.assertEqual(jobs.store.list(), [])
+                self.assertIn(jobs.resume(code)['state'], ('queued', 'running'))
+                while time.perf_counter() - begin < 90:
+                    ipc.processFARRs()
+                    if jobs.status(code)['state'] in ('completed', 'failed', 'cancelled'):
+                        break
+                    time.sleep(.002)
+                self.assertEqual(jobs.status(code)['state'], 'completed', jobs.status(code))
+            finally:
+                jobs.close()
+            result = OptimizationResultStore(root)
+            self.assertEqual(result.list(), [code])
+            document = result.read(code)
+            self.assertEqual(gpu_jobs.OptimizationJobs(root).result(code), document)
+            self.assertEqual(set(document), {'rCode', 'time', 'results'})
+            target = document['results']['0']
+            self.assertEqual(target['bestResult'], target['records'][-1])
+            tc = result.read_trade_config(code, 0)
+            self.assertEqual(tc['strategyType'], 'sma')
+            self.assertEqual(tc['strategyParams'], {**target['bestResult']['modelParams']['strategy'],
+                                                    **target['bestResult']['modelParams']['analysis']})
+            self.assertIn('nSamples', tc['strategyParams'])
+            self.assertCountEqual([p.suffix for p in Path(root).rglob('*') if p.is_file()],
+                                  ['.bin', '.json', '.tc'])
+            print('RESEARCH_SEARCH_AND_RELOAD_MS', round(1000 * (time.perf_counter() - begin), 3))
+            # Synthetic serialization check only. Do not run another search.
+            settings = target['config']
+            settings.pop('strategyType')
+            settings['exitFunctionType'] = 'PATHFINDER'
+            values = list(range(24))
+            target['bestResult']['modelParams'] = values
+            target['records'] = [target['bestResult']]
+            result.save('tef_export', document['time'], {'0': target})
+            tc = result.read_trade_config('tef_export', 0)
+            self.assertEqual(tc['teff_functionType'], 'PATHFINDER')
+            self.assertEqual(tc['teff_functionParams'], values)
+            self.assertNotIn('strategyParams', tc)

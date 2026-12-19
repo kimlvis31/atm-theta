@@ -43,10 +43,10 @@ class GPUJobLifecycleTests(unittest.TestCase):
             entered.set();jobs._stop.wait(2)
             with jobs._lock:jobs._state['status']='STOPPED'
         with mock.patch.object(jobs,'_run',side_effect=work):
-            jobs.start({'kind':'optimization','input':{'jobCode':'test'}})
+            jobs.start({'kind':'simulation','input':{'jobCode':'test'}})
             self.assertTrue(entered.wait(1))
             self.assertTrue(jobs._thread.is_alive())
-            with self.assertRaises(ValueError):jobs.start({'kind':'optimization','input':{}})
+            with self.assertRaises(ValueError):jobs.start({'kind':'simulation','input':{}})
             jobs.close()
         self.assertFalse(jobs._thread.is_alive())
         self.assertEqual(jobs.status()['status'],'STOPPED')
@@ -109,11 +109,19 @@ class GPUActualWorkerTests(unittest.TestCase):
                 {'name':'nSamples','minimum':3,'maximum':3,'decimals':0,'kind':'analysis'}]
             data['optimizer']={'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1}
             self.assertTrue(asyncio.run(commands.readCommand('optimization start --file memory.json',ask)))
-            event,token=console._commands.get_nowait();commands.dispatchLaunch(token)
-            commands._gpu._thread.join(30)
-            self.assertFalse(commands._gpu._thread.is_alive())
-            self.assertEqual(commands._gpu.status()['status'],'COMPLETED',commands._gpu.status())
-            self.assertIn('bestParameters',commands._gpu.result())
+            event,token=console._commands.get_nowait()
+            with mock.patch('research.core.optimization.results.OptimizationResultStore.exists', return_value=False),\
+                 mock.patch('research.core.optimization.results.OptimizationResultStore.save', side_effect=lambda code,time,results: {'rCode':code,'time':time,'results':results}):
+                commands.dispatchLaunch(token)
+                manager=commands._optimization.manager
+                # Close only after the running worker has naturally completed.
+                import time
+                deadline=time.monotonic()+30
+                while manager.status()['state'] not in ('completed','failed','cancelled') and time.monotonic()<deadline:
+                    threading.Event().wait(.01)
+                self.assertEqual(manager.status()['state'],'completed',manager.status())
+                saved=commands._optimization.result()
+                self.assertIn('modelParams',saved['results']['0']['bestResult'])
             commands.cancelInputs()
         console.request.assert_not_called()
 

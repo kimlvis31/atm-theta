@@ -32,7 +32,7 @@ def loadCoreClass(relativePath, className, **dependencies):
     if relativePath == 'src/research/core/simulation/simulation.py' and className == 'Simulation':
         # Preserve the production inheritance while retaining these tests' local
         # analysis/model boundaries in the unchanged orchestration methods.
-        for suffix, part in (('Account', 'account'), ('Orders', 'orders'),
+        for suffix, part in (('GPUReplay', 'gpu_replay'), ('Account', 'account'), ('Orders', 'orders'),
                              ('Execution', 'execution'), ('Reporting', 'reporting')):
             namespace['Simulation' + suffix] = importlib.import_module(
                 'research.core.simulation.' + part).Simulation
@@ -549,6 +549,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                    analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0,
                                    getHistoryTimestamp = importlib.import_module('common.market_analysis.analysis_order').getHistoryTimestamp)
         instance = Simulation.__new__(Simulation)
+        instance._Simulation__device = 'CPU'
         fields = {'analysisExport': False, 'positions_def': {'BTCUSDT': {'precisions': {}, 'currencyAnalysisConfigurationCode': 'CONFIG'}},
                   'positions': {'BTCUSDT': {'GR': (0, now)}},
                   'analyzers': {'CONFIG': {'analysisParams': params, 'analysisToProcess_sorted': order}},
@@ -582,6 +583,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                    analyzers = dependencies, auxiliaries = auxiliaries, KLINTERVAL = 0,
                                    getHistoryTimestamp = getHistoryTimestamp)
         instance = Simulation.__new__(Simulation)
+        instance._Simulation__device = 'CPU'
         export = {'indexIdentifier': None, 'linearizedAnalysisKeys': None, 'data': []}
         raw = {target: {0: [0], 60: [60]} for target in ('kline', 'depth', 'aggTrade', 'metric')}
         fields = {'analysisExport': True, 'positions_def': {'BTCUSDT': {'precisions': {}, 'currencyAnalysisConfigurationCode': 'CONFIG'}},
@@ -631,6 +633,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                    trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
                                    termcolor = types.SimpleNamespace(colored = lambda text, color: text))
         instance = Simulation.__new__(Simulation)
+        instance._Simulation__device = 'CPU'
         instance.path_project = 'unused-project'
         instance.simulatorIndex = 0
         instance.ipcA = FakeIPC()
@@ -684,6 +687,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                              validateAnalysisModel = importlib.import_module('common.market_analysis.analysis_order').validateAnalysisModel,
                                              termcolor = types.SimpleNamespace(colored = lambda text, color: text))
                 simulation = Simulation.__new__(Simulation)
+                simulation._Simulation__device = 'CPU'
                 simulation.path_project = 'unused-project'
                 simulation.simulatorIndex = 0
                 simulation.ipcA = FakeIPC()

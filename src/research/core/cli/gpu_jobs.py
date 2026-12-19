@@ -50,8 +50,8 @@ def prepare(project, name, kind):
     allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
-    if data.get('strategy') not in ('target','PATHFINDER','sma','example_momentum'):
-        raise ValueError('strategy must be target, PATHFINDER, sma or example_momentum')
+    from ..simulation.gpu.strategy_registry import load_registry
+    load_registry(project).resolve(data.get('strategy'))
     if not isinstance(data.get('symbols'),dict) or not data['symbols']:
         raise ValueError('symbols must map symbol names to SymbolConfig settings')
     from ..simulation.gpu.engine import SymbolConfig
@@ -68,10 +68,13 @@ def prepare(project, name, kind):
     if sum(c.allocation_ratio for c in configs)>1+1e-12:
         raise ValueError('Symbol allocation ratios must sum to <= 1')
     source=data.get('data')
-    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports'}:
+    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports','market'}:
         raise ValueError('data requires prices+analysis, prices+kline (sma), or exports')
     paths={}
-    if 'exports' in source:
+    if 'market' in source:
+        from .gpu_market import validate_market
+        paths = {'market': validate_market(data)}
+    elif 'exports' in source:
         if set(source)!={'exports'} or not isinstance(source['exports'],list) or len(source['exports'])!=len(configs):
             raise ValueError('exports needs one {data,descriptor} entry per symbol')
         paths['exports']=[]
@@ -114,7 +117,10 @@ def prepare(project, name, kind):
     return {'input':data,'paths':paths,'configs':configs,'kind':kind,'project':str(Path(project).resolve())}
 
 
-def _load_arrays(job):
+def _load_arrays(job, should_stop = None):
+    if 'market' in job['paths']:
+        from .gpu_market import load_market
+        return load_market(job, job.get('ipcA'), should_stop = should_stop)
     import numpy
     import torch
     from ..simulation.gpu.precision import get_precision
@@ -137,8 +143,8 @@ def _load_arrays(job):
             raise MemoryError('GPU input conversion/stack estimate exceeds the job memory limit or 75% of free VRAM')
         return torch.tensor(numpy.asarray(array),dtype=dtype,device=device).contiguous()
     name=data['strategy']
-    strategy=(pathfinder_strategy(job['project']) if name=='PATHFINDER' else
-              momentum_strategy() if name=='example_momentum' else target_strategy())
+    from ..simulation.gpu.strategy_registry import load_registry
+    strategy=load_registry(job['project']).resolve(name).build(job['project'])
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
         prices=[];analyses=[];raws=[];timestamps=None
@@ -194,28 +200,8 @@ def _load_arrays(job):
             analysis=tensor(values)
             if analysis.ndim==2:analysis=analysis.unsqueeze(0)
     if name=='sma':
-        from ..simulation.gpu.analysis import AnalysisCache
-        if raw.ndim!=3 or raw.shape[:2]!=prices.shape[:2] or raw.shape[0]!=len(job['configs']):
-            raise ValueError('kline must have shape [S,T,CPU market columns], aligned to prices')
-        caches=[AnalysisCache({0:{'kline':raw[s]}},{'price':c.price_precision,'quantity':c.quantity_precision,'quote':c.quote_precision},max_entries=8,max_bytes=min(128*1024*1024,memory_limit//4//len(job['configs'])))
-                for s,c in enumerate(job['configs'])]
-        symbols=list(data['symbols'])
-        def build(parameters, *, should_stop = None):
-            features=[]
-            for s,symbol in enumerate(symbols):
-                if should_stop is not None and should_stop():
-                    from ..optimization.parameter_optimizer import OptimizationCancelled
-                    raise OptimizationCancelled()
-                values=parameters[symbol]
-                if set(values)!={'nSamples'} or values['nSamples']!=int(values['nSamples']):
-                    raise ValueError('SMA requires the integer analysis parameter nSamples')
-                sma=caches[s].get(0,'SMA',{'nSamples':int(values['nSamples'])})['SMA']
-                close=prices[s,:,3]
-                direction=torch.where(close>=sma,1.,-1.)
-                target=torch.where(torch.isfinite(sma),1.,0.)
-                features.append(torch.stack((direction,target),dim=-1))
-            return torch.stack(features)
-        builder=build
+        from .gpu_market import build_sma_analysis
+        builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit)
     if prices.ndim!=3 or prices.shape[0]!=len(job['configs']):
         raise ValueError('prices symbol count does not match symbol settings')
     return prices,analysis,builder,strategy
@@ -238,6 +224,8 @@ class GPUJobs:
         return dict(self._state)
 
     def start(self,job):
+        if job['kind'] != 'simulation':
+            raise ValueError('Use OptimizationJobs for optimization jobs.')
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise ValueError('A GPU job is already active; use status or stop')
@@ -262,13 +250,8 @@ class GPUJobs:
         try:
             import torch
             from ..simulation.gpu.engine import GPUSimulator,STAT_FIELDS
-            from ..simulation.gpu.precision import get_precision
-            from ..optimization.parameter_optimizer import (ParameterSpec,ParameterSpace,SimulationObjective,
-                ParameterOptimizer,OptimizerConfig,ScoreConfig,OptimizationCancelled)
-            if job['kind']=='optimization' and get_precision()!=32:
-                raise ValueError('CLI optimization requires global FP32 precision')
-            allocation_start=torch.cuda.memory_allocated()
-            prices,analysis,builder,strategy=_load_arrays(job)
+            from ..optimization.parameter_optimizer import OptimizationCancelled
+            prices,analysis,builder,strategy=_load_arrays(job, should_stop = self._stop.is_set)
             if self._stop.is_set():raise OptimizationCancelled()
             data=job['input'];initial=data.get('initialBalance',1000.)
             if job['kind']=='simulation':
@@ -280,40 +263,124 @@ class GPUJobs:
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
                 output={'metrics':list(STAT_FIELDS),'candidates':rows}
-            else:
-                specs=[ParameterSpec(**entry) for entry in data['parameterSpecs']]
-                space=ParameterSpace(specs,list(data['symbols']))
-                if strategy.name=='PATHFINDER':
-                    names=['MST_Deadzone','MST_Bias','Swap_Ratio_S','Swap_Ratio_L','Acc_Threshold_S','Acc_Threshold_L',
-                        'TP_Threshold_S','TP_Threshold_L','Impulse_Span_S','Impulse_Span_L','Acc_Step_S','Acc_Step_L',
-                        'TP_Step_S','TP_Step_L','Acc_MSTGain_S','Acc_MSTGain_L','TP_MSTGain_S','TP_MSTGain_L',
-                        'Consec_Gain_S','Consec_Gain_L','Price_Gain_S','Price_Gain_L','Loss_Threshold_S','Loss_Threshold_L']
-                elif strategy.name=='example_momentum':names=['threshold','quantity']
-                else:names=['scale']
-                config=OptimizerConfig(**data.get('optimizer',{}))
-                def plan_update(plan):
-                    free,_=torch.cuda.mem_get_info(prices.device)
-                    required=plan.estimated_gpu_additional_bytes
-                    if required>int(free*.75):raise MemoryError('Planned GPU evaluation exceeds 75% of current free VRAM')
-                    if required+torch.cuda.memory_allocated(prices.device)-allocation_start>limit:
-                        raise MemoryError('Resident inputs plus planned GPU evaluation exceed memoryLimitMiB')
-                    with self._lock:self._state['memoryPlan']=asdict(plan)
-                def progress(summary):
-                    with self._lock:
-                        self._state.update(step=summary.step,totalSteps=config.max_steps,bestScore=summary.best_score,
-                                           repetition=summary.repetition,totalRepetitions=config.repetitions,
-                                           stepSummary=asdict(summary))
-                limit=data.get('memoryLimitMiB',1024)*1024*1024
-                objective=SimulationObjective(space,prices,job['configs'],strategy_parameters=names,
-                    analysis=analysis,analysis_builder=builder,strategy=strategy,
-                    scoring=ScoreConfig(**data.get('scoring',{})),initial_balance=initial,
-                    memory_limit_bytes=limit,plan_callback=plan_update)
-                result=ParameterOptimizer(space,objective,config,device=prices.device).run(should_stop=self._stop.is_set,progress=progress)
-                output={'bestParameters':result.best_parameters,'bestScore':result.best_score,
-                        'evaluations':result.evaluations,'steps':[asdict(step) for step in result.steps]}
             with self._lock:
                 self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
         except Exception as error:
             with self._lock:
                 if type(error).__name__=='OptimizationCancelled':self._state['status']='STOPPED'
                 else:self._state.update(status='ERROR',error=str(error),errorType=type(error).__name__)
+
+
+class OptimizationJobs:
+    """Optimization queue separate from simulation and neural network training."""
+    def __init__(self, project):
+        from ..optimization.jobs import OptimizationJobManager
+        self.manager = OptimizationJobManager()
+        self.project = project
+
+    @property
+    def store(self):
+        from ..optimization.results import OptimizationResultStore
+        return OptimizationResultStore(self.project)
+
+    def start(self, job):
+        import uuid
+        code = job['input'].get('jobCode') or ('opt_' + uuid.uuid4().hex)
+        if self.store.exists(code):
+            raise ValueError('Optimization result code already exists.')
+        return self.manager.submit(code, lambda **callbacks: self._run(job, code, **callbacks))
+
+    def status(self, code = None):
+        return self.manager.status(code)
+
+    def list(self):
+        return {'jobs': self.manager.list(), 'saved': self.store.list()}
+
+    def queue(self):
+        with self.manager._condition:
+            return [self.manager.status(code) for code in self.manager._queue]
+
+    def result(self, code = None):
+        if code is not None and self.store.exists(code):
+            return self.store.read(code)
+        return self.manager.result(code)
+
+    def pause(self, code = None):
+        self.manager.pause(code)
+        return self.status(code)
+
+    def resume(self, code = None):
+        self.manager.resume(code)
+        return self.status(code)
+
+    def cancel(self, code = None):
+        self.manager.cancel(code)
+        return self.status(code)
+
+    def close(self):
+        self.manager.shutdown()
+
+    def _run(self, job, code, *, should_stop, progress):
+        import datetime
+        import time
+        import torch
+        from ..optimization.parameter_optimizer import (ParameterSpec, ParameterSpace, SimulationObjective,
+            ParameterOptimizer, OptimizerConfig, ScoreConfig, OptimizationCancelled)
+        from ..simulation.gpu.precision import get_precision
+        if get_precision() != 32:
+            raise ValueError('CLI optimization requires global FP32 precision')
+        if should_stop():
+            raise OptimizationCancelled()
+        begin = time.time()
+        allocationStart = torch.cuda.memory_allocated()
+        prices, analysis, builder, strategy = _load_arrays(job, should_stop = should_stop)
+        data = job['input']
+        space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']))
+        from ..simulation.gpu.strategy_registry import load_registry
+        names = load_registry(job['project']).resolve(data['strategy']).parameter_names
+        limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
+        def plan_update(plan):
+            free, _ = torch.cuda.mem_get_info(prices.device)
+            if plan.estimated_gpu_additional_bytes > int(free * .75):
+                raise MemoryError('Planned GPU evaluation exceeds 75% of current free VRAM')
+            if plan.estimated_gpu_additional_bytes + torch.cuda.memory_allocated(prices.device) - allocationStart > limit:
+                raise MemoryError('Resident inputs plus planned GPU evaluation exceed memoryLimitMiB')
+        objective = SimulationObjective(space, prices, job['configs'], strategy_parameters = names,
+            analysis = analysis, analysis_builder = builder, strategy = strategy,
+            scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
+            memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True)
+        result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
+            device = prices.device).run(should_stop = should_stop, progress = progress)
+        if should_stop():
+            raise OptimizationCancelled()
+        # Each saved target retains its independently configured symbol settings.
+        targets = {}
+        for index, (symbol, symbolConfig) in enumerate(data['symbols'].items()):
+            config = job['configs'][index]
+            settings = {'leverage': config.leverage, 'isolated': config.isolated,
+                'orderType': config.order_type, 'orderOffset': config.order_offset,
+                'pslReentry': config.post_stop_loss_reentry,
+                'strategyType': data['strategy']}
+            settings.update(parameterSpecs = data['parameterSpecs'], optimizer = data.get('optimizer', {}),
+                scoring = data.get('scoring', {}), initialBalance = data.get('initialBalance', 1000.),
+                symbols = data['symbols'], data = data['data'])
+            if data['strategy'] == 'PATHFINDER':
+                settings.pop('strategyType')
+                settings['exitFunctionType'] = 'PATHFINDER'
+            records = []
+            for record in result.records:
+                strategyParams = {**record['tradeParams'].get('shared', {}), **record['tradeParams'].get(symbol, {})}
+                analysisParams = {**record['modelParams'].get('shared', {}), **record['modelParams'].get(symbol, {})}
+                records.append({**record,
+                    'tradeParams': [config.fsl_immediate, config.fsl_close],
+                    'modelParams': {'strategy': strategyParams, 'analysis': analysisParams}})
+                if data['strategy'] == 'PATHFINDER':
+                    records[-1]['modelParams'] = [strategyParams[name] for name in names]
+                    settings['analysisParameters'] = analysisParams
+            descriptor = {}
+            if 'exports' in job['paths']:
+                descriptor = read_json(job['paths']['exports'][index][1])
+            targets[str(index)] = {'config': settings, 'genTime_ns': descriptor.get('genTime_ns'),
+                'simulationCode': descriptor.get('simulationCode'), 'positionSymbol': symbol,
+                'bestResult': records[-1], 'records': records}
+        return self.store.save(code, datetime.datetime.fromtimestamp(begin).strftime('%Y/%m/%d %H:%M:%S'), targets)

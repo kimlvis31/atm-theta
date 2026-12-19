@@ -225,7 +225,7 @@ __launch_bounds__(256,3)
 #endif
 void simulate_candidates(
     const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
-    real* positions,real* states,double* results,double* trace,int count,int symbols_arg,int bars,int features,
+    real* positions,real* states,double* results,double* trace,double* events,int count,int symbols_arg,int bars,int features,
     // parameters is the row stride; strategy parameter count stays in its
     // source contract. Single-symbol 2D rows may include unexamined padding.
     int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial) {
@@ -530,6 +530,11 @@ void simulate_candidates(
                     real ldistance=qside>0?bar[0]-lp:lp-bar[0];
                     if(liq && (!fill || ldistance<=distance)) {
                         real q=fabs(p[0]);
+#if WRITE_EVENTS
+                        double* event=events+(((long long)(t+1)*symbols+s)*4+phase)*10;
+                        event[0]=1;event[1]=t+1;event[2]=s;event[3]=phase;
+                        event[4]=-qside;event[5]=lp;event[6]=q;event[7]=1;event[8]=0;event[9]=5;
+#endif
                         real profit=rnd(q*(qside<0?p[1]-lp:lp-p[1])-mm,THETA_CONFIG(c,6));
                         real fee=rnd(q*lp*THETA_CONFIG(c,7),THETA_CONFIG(c,6));
                         real net_profit=profit-fee;
@@ -551,6 +556,16 @@ void simulate_candidates(
                     if(phase==0 && entering && p[3]==0) p[3]=allocated;
 #else
                     if(phase==1 && p[3]==0) p[3]=allocated;
+#endif
+#if WRITE_EVENTS
+                    double* event=events+(((long long)(t+1)*symbols+s)*4+phase)*10;
+                    event[0]=1;event[1]=t+1;event[2]=s;event[3]=phase;
+                    event[4]=direction;event[5]=price;event[6]=quantity;event[7]=0;event[8]=limit;
+#if STRATEGY_INTENT
+                    event[9]=phase==2?(immed?3:4):(entering?0:2);
+#else
+                    event[9]=phase==2?(immed?3:4):(phase==1?0:(qside!=p[6]?2:1));
+#endif
 #endif
                     trade(&cross,&isolated_total,p,c,quantity,direction,price,limit,&volume,&trades);
                     if(first<0) first=t+1;

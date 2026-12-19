@@ -152,7 +152,9 @@ def _validate(data):
     dataRanges describe locally available inclusive ranges, in chronological order.
     Their availability is ultimately checked by the existing data manager/worker.
     """
-    _object(data, 'simulation', _FIELDS)
+    _object(data, 'simulation', _FIELDS, optional = ('device',))
+    if data.get('device', 'CPU') not in ('CPU', 'GPU'):
+        _error('device', 'must be CPU or GPU')
     result = copy.deepcopy(data)
     code = result['simulationCode']
     if code is not None:
@@ -357,6 +359,7 @@ async def _prompt(ask):
     template['positions']['BTCUSDT']['firstOpenTSs'] = {target: (result['simulationRange'][0] if target == 'kline' else None) for target in _TARGETS}
     result['considerSlippage'] = await typed('considerSlippage true/false', True)
     result['analysisExport'] = await typed('analysisExport true/false', False)
+    result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     result['assets'] = {}
     for index in range(await count('assets count')):
         name = await text(f'assets entry {index + 1} name USDT/USDC', 'USDT' if index == 0 else 'USDC')
