@@ -180,6 +180,19 @@ __device__ double ivp_filter_value(const double *profile,int bins,double sigma,i
     }
     return total/weight_sum;
 }
+// Sigma is fixed throughout a streaming call. Cache the identical FP64
+// Gaussian expressions in their original j order, keeping each bin's ordered
+// accumulation and final division unchanged.
+__device__ double ivp_filter_cached(const double *profile,int bins,int radius,
+    const double *weights,double weight_sum,int i) {
+    double total=0;
+    for(int j=-radius;j<=radius;j++) {
+        double weight=weights[j+radius];int source=i+j;
+        while(source<0||source>=bins){if(source<0)source=-source-1;else source=2*bins-source-1;}
+        total+=profile[source]*weight;
+    }
+    return total/weight_sum;
+}
 __device__ void ivp_boundary_values(const double *smooth, int *candidates, unsigned char *selected,
     double *output,int bars,int index,int bins,double division,double opened,int digits,
     double prominence,int distance,double height) {
@@ -233,8 +246,14 @@ extern "C" __global__ void ivp_stream_profiles(const double *history,const doubl
     if(blockIdx.x)return;
     if(begin&&state[2])return;
     __shared__ int old_bins,slot,valid,nonzero,last_index;
-    __shared__ double old_height;
+    __shared__ double old_height,weights[81],weight_sum;
+    int radius=(int)(4.*delta+.5);
     if(threadIdx.x==0) {
+        weight_sum=0;
+        for(int j=-radius;j<=radius;j++) {
+            double weight=exp(-.5*(j/delta)*(j/delta));
+            weights[j+radius]=weight;weight_sum+=weight;
+        }
         old_bins=begin?state[0]:previous_bins;slot=begin?state[3]:0;last_index=begin?state[1]:-1;
         old_height=last_index>=0?metadata[last_index*3]:previous_height;
         if(!begin) {state[0]=0;state[1]=-1;state[2]=0;state[3]=0;}
@@ -275,7 +294,7 @@ extern "C" __global__ void ivp_stream_profiles(const double *history,const doubl
                 return;
             }
             for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x)
-                smooth[bin]=ivp_filter_value(current,bins,delta,bin);
+                smooth[bin]=ivp_filter_cached(current,bins,radius,weights,weight_sum,bin);
             __syncthreads();
             if(threadIdx.x==0) {
                 ivp_boundary_values(smooth,candidates,selected,output,bars,index,bins,division,opened,
@@ -286,4 +305,94 @@ extern "C" __global__ void ivp_stream_profiles(const double *history,const doubl
         __syncthreads();
     }
     if(threadIdx.x==0) {state[0]=old_bins;state[1]=last_index;state[3]=slot;}
+}
+
+// Only the recurrence is sequential in time. Independent rows in the bounded
+// tile are smoothed and interpreted by separate blocks after this producer.
+extern "C" __global__ void ivp_stream_prepare(const double *history,const double *metadata,
+    const double *previous,double *profiles,double *tile_profiles,int *tile_bins,int *state,int bars,int stride,int retained,int samples,int digits,int capacity,
+    int begin,int end,int previous_bins,double previous_height,double decay,double delta,double prominence,int distance,double height) {
+    if(blockIdx.x)return;
+    if(begin&&state[2])return;
+    __shared__ int old_bins,slot,valid,nonzero,last_index;
+    __shared__ double old_height;
+    if(threadIdx.x==0) {
+        old_bins=begin?state[0]:previous_bins;slot=begin?state[3]:0;last_index=begin?state[1]:-1;
+        old_height=last_index>=0?metadata[last_index*3]:previous_height;
+        if(!begin) {state[0]=0;state[1]=-1;state[2]=0;state[3]=0;}
+    }
+    if(!begin) for(int bin=threadIdx.x;bin<previous_bins;bin+=blockDim.x) profiles[bin]=previous[bin];
+    __syncthreads();
+    for(int index=begin;index<end;index++) {
+        int bins=(int)metadata[index*3+1],row=retained+index;
+        double division=metadata[index*3],opened=metadata[index*3+2];
+        if(threadIdx.x==0) {
+            valid=bins>0;nonzero=0;tile_bins[index-begin]=0;
+            if(bins==0) old_bins=0;
+            if(valid&&old_bins==0) {
+                for(int j=0;j<samples;j++) {
+                    int offset=(row-j)*stride;
+                    if(isnan(history[offset+7])||isnan(history[offset+4])||isnan(history[offset+3])) {valid=0;break;}
+                }
+            }
+        }
+        __syncthreads();
+        if(valid) {
+            const double *prior=profiles+(long long)slot*capacity;
+            double *current=profiles+(long long)(slot^1)*capacity;
+            int mode=old_bins==0?0:(old_bins==bins&&old_height==division?1:2);
+            for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x) {
+                double value=ivp_profile_value(history,prior,current,row,stride,samples,bins,old_bins,
+                    division,old_height,digits,mode,decay,bin);
+                current[bin]=value;
+                tile_profiles[(long long)(index-begin)*capacity+bin]=value;
+                // profile_add clamps every contribution to a nonnegative
+                // profile and decay is positive. Therefore sum()!=0 is true
+                // exactly when any value is nonzero (including NaN), without
+                // changing or reducing any profile arithmetic.
+                if(isnan(opened)&&value!=0) atomicOr(&nonzero,1);
+            }
+            __syncthreads();
+            if(nonzero) {
+                if(threadIdx.x==0) {state[2]=1;state[3]=index;}
+                return;
+            }
+            if(threadIdx.x==0) {
+                tile_bins[index-begin]=bins;
+                slot^=1;old_bins=bins;old_height=division;last_index=index;
+            }
+        }
+        __syncthreads();
+    }
+    if(threadIdx.x==0) {state[0]=old_bins;state[1]=last_index;state[3]=slot;}
+}
+
+extern "C" __global__ void ivp_stream_finish(const double *tile_profiles,const int *tile_bins,
+    const double *metadata,const int *state,double *output,int bars,int begin,int end,int capacity,
+    int digits,double delta,double prominence,int distance,double height) {
+    int local=blockIdx.x,index=begin+local;
+    if(index>=end||state[2])return;
+    int bins=tile_bins[local];
+    if(bins<=0)return;
+    // Host admits this path only for <=2048 bins. All per-row scratch stays
+    // under the ordinary 48 KiB block shared-memory limit.
+    __shared__ double smooth[2048],weights[81],weight_sum;
+    __shared__ int candidates[2048];
+    __shared__ unsigned char selected[2048];
+    int radius=(int)(4.*delta+.5);
+    if(threadIdx.x==0) {
+        weight_sum=0;
+        for(int j=-radius;j<=radius;j++) {
+            double weight=exp(-.5*(j/delta)*(j/delta));
+            weights[j+radius]=weight;weight_sum+=weight;
+        }
+    }
+    __syncthreads();
+    const double *profile=tile_profiles+(long long)local*capacity;
+    for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x)
+        smooth[bin]=ivp_filter_cached(profile,bins,radius,weights,weight_sum,bin);
+    __syncthreads();
+    if(threadIdx.x==0)
+        ivp_boundary_values(smooth,candidates,selected,output,bars,index,bins,metadata[index*3],
+            metadata[index*3+2],digits,prominence,distance,height);
 }

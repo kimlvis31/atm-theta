@@ -117,7 +117,9 @@ class StreamingIVP:
         self._update = compile_kernel(source, 'update_ivp_profile', device = self.device)
         self._filter = compile_kernel(source, 'ivp_filter', device = self.device)
         self._boundaries = compile_kernel(source, 'ivp_boundaries', device = self.device)
-        self._profiles = compile_kernel(source, 'ivp_stream_profiles', device = self.device)
+        self._serial_profiles = compile_kernel(source, 'ivp_stream_profiles', device = self.device)
+        self._profiles = compile_kernel(source, 'ivp_stream_prepare', device = self.device)
+        self._finish = compile_kernel(source, 'ivp_stream_finish', device = self.device)
 
     def _advance_profiles(self, history, metadata, layouts, output, retained, fixed_bytes, previous_bytes):
         """Bounded launch fusion; None selects the original per-bar path."""
@@ -132,21 +134,36 @@ class StreamingIVP:
             return None
         bars = len(layouts)
         profiles = torch.empty((2, capacity), dtype = torch.float64, device = self.device)
-        smooth = torch.empty(capacity, dtype = torch.float64, device = self.device)
-        candidates = torch.empty(capacity, dtype = torch.int32, device = self.device)
-        selected = torch.empty(capacity, dtype = torch.uint8, device = self.device)
         state = torch.empty(4, dtype = torch.int32, device = self.device)
-        # Bound each launch for Windows' display-driver watchdog. This upper
-        # work estimate includes worst-case profile remapping/peak scans and
-        # initialization; launches reuse the same bounded buffers and state.
+        # Bound each launch for Windows' display-driver watchdog. Independent
+        # row processing uses bounded tiles; the profile recurrence stays in
+        # its original chronological order with the same per-bin arithmetic.
         tile_bars = max(1, min(256, 8000000 // work_per_bar))
+        available = self.max_bytes - fixed_bytes - previous_bytes - capacity * 24 - 16
+        parallel_bars = min(tile_bars, available // (capacity * 8 + 4))
+        staged = capacity <= 2048 and parallel_bars >= 2
+        if staged:
+            tile_bars = parallel_bars
+            tile_profiles = torch.empty((tile_bars, capacity), dtype = torch.float64, device = self.device)
+            tile_bins = torch.empty(tile_bars, dtype = torch.int32, device = self.device)
+        else:
+            smooth = torch.empty(capacity, dtype = torch.float64, device = self.device)
+            candidates = torch.empty(capacity, dtype = torch.int32, device = self.device)
+            selected = torch.empty(capacity, dtype = torch.uint8, device = self.device)
         for begin in range(0, bars, tile_bars):
-            self._profiles(1, 128, (history, metadata, self._empty if self.previous_profile is None else self.previous_profile,
-                profiles, smooth, candidates, selected, output, state,
+            end = min(bars, begin + tile_bars)
+            common = (history, metadata, self._empty if self.previous_profile is None else self.previous_profile, profiles)
+            scratch = (tile_profiles, tile_bins, state) if staged else (smooth, candidates, selected, output, state)
+            kernel = self._profiles if staged else self._serial_profiles
+            kernel(1, 128, common + scratch + (
                 *(ctypes.c_int(value) for value in (bars, history.shape[1], retained, self.samples, self.digits,
-                    capacity, begin, min(bars, begin + tile_bars), old_bins)),
+                    capacity, begin, end, old_bins)),
                 ctypes.c_double(self._division), ctypes.c_double(1 - 1 / self.samples), ctypes.c_double(self.delta),
                 ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
+            if staged:
+                self._finish(end - begin, 128, (tile_profiles, tile_bins, metadata, state, output,
+                    *(ctypes.c_int(value) for value in (bars, begin, end, capacity, self.digits)),
+                    ctypes.c_double(self.delta), ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
         bins, last, error, slot = state.cpu().tolist()
         if error:
             raise TypeError('IVP opening price is missing')

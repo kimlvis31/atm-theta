@@ -110,3 +110,65 @@ class GPUReportTileTests(unittest.TestCase):
                         self.assertEqual(actual[key], expected[key])
                     self._equal((actual['continuation']['values'], actual['continuation']['times']),
                                 (expected['continuation']['values'], expected['continuation']['times']))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
+class GPUStreamingIVPExactTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import types
+        from research.core.simulation.gpu.analysis import _HEADER
+        project = Path(__file__).resolve().parents[2]
+        path = 'src/research/core/simulation/gpu/ivp.py'
+        source = subprocess.check_output(['git', 'show', '689a44d:' + path], cwd = project, encoding = 'utf-8')
+        cuda = subprocess.check_output(['git', 'show',
+            '689a44d:sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'],
+            cwd = project, encoding = 'utf-8')
+        module = types.ModuleType('research.core.simulation.gpu._ivp_exact_baseline')
+        module.__package__ = 'research.core.simulation.gpu'
+        module.__file__ = str(project / path)
+        exec(compile(source, module.__file__, 'exec'), vars(module))
+        def baseline_kernel(source, name, **kwargs):
+            return compile_kernel('typedef double real;\n' + _HEADER + cuda, name, **kwargs)
+        module.compile_kernel = baseline_kernel
+        cls.reference = module.StreamingIVP
+
+    def _equal_state(self, actual, expected):
+        self.assertEqual(actual.processed, expected.processed)
+        self.assertEqual(actual._division, expected._division)
+        for name in ('previous_profile', 'profile_metadata', 'metadata_state', 'tail'):
+            left, right = getattr(actual, name), getattr(expected, name)
+            if right is None:
+                self.assertIsNone(left)
+            else:
+                torch.testing.assert_close(left, right, rtol = 0, atol = 0, equal_nan = True)
+
+    def test_gaussian_cache_and_tiled_peaks_preserve_original_fp64(self):
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        rows = []
+        for index in range(273):
+            close = (100., 140., 82., 250., 95.)[(index // 17) % 5] + math.sin(index / 3.) * 2
+            rows.append([index * 60, index * 60 + 59, close - .2, close + 1, close - 1,
+                         close, 10., 7. + index % 9, 700. + index * 2, 3., 300. + index, 1., 0.])
+        market = torch.tensor(rows, device = 'cuda', dtype = torch.float64)
+        market[0, 7] = float('nan')
+        market[51, 4] = float('nan')
+        for sigma in (.1, 1., 10.):
+            with self.subTest(sigma = sigma):
+                parameters = dict(nSamples = 5, gammaFactor = .1, deltaFactor = sigma,
+                                  prominence = .01, distance = 2, height = 0.)
+                options = dict(precision = 64, device = 'cuda', max_bytes = 8 * 1024 * 1024)
+                actual = StreamingIVP(parameters, {'price': 5}, **options)
+                expected = self.reference(parameters, {'price': 5}, **options)
+                begin = 0
+                for end in (1, 4, 13, 149, 273):
+                    tables = {'kline': market[begin:end]}
+                    preview = actual.advance(tables, commit = False)
+                    prior_preview = expected.advance(tables, commit = False)
+                    torch.testing.assert_close(preview, prior_preview, rtol = 0, atol = 0, equal_nan = True)
+                    self._equal_state(actual, expected)
+                    result = actual.advance(tables)
+                    prior = expected.advance(tables)
+                    torch.testing.assert_close(result, prior, rtol = 0, atol = 0, equal_nan = True)
+                    self._equal_state(actual, expected)
+                    begin = end
