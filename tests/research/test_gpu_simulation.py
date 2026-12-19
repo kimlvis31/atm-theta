@@ -260,8 +260,38 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
                                 result=engine.evaluate(prices,signals,[[weight]],[config],precision=bits,trace=trace)
                                 return result.stats,result.positions,trace
                             expected,actual=run(before),run(after)
-                            for left,right in zip(expected,actual):
-                                self.assertEqual(left.cpu().numpy().tobytes(),right.cpu().numpy().tobytes())
+                            if direction<0 and expected[0][0,STAT_FIELDS.index('liquidation_count')].item()>0:
+                                # This original fixture leaves positive short
+                                # liquidation proceeds. The old engine counted
+                                # them twice; retain every unrelated comparison.
+                                for left,right in ((expected[1],actual[1]),
+                                        (expected[2][:,:2],actual[2][:,:2]),
+                                        (expected[0][:,[2,3,4,9]],actual[0][:,[2,3,4,9]])):
+                                    self.assertEqual(left.cpu().numpy().tobytes(),
+                                                     right.cpu().numpy().tobytes())
+                                isolated=round(100*(1/leverage+.0015),8)
+                                liquidation_price=round((isolated+100)/1.005,2)
+                                profit=round(100-liquidation_price-100*.005,8)
+                                remainder=max(isolated+profit,0)
+                                self.assertGreater(remainder,0)
+                                for bar,old_wallet in enumerate(expected[2][:,2].tolist()):
+                                    # With zero fees and every fill at 100,
+                                    # only liquidation changes wallet balance.
+                                    # Recover whole liquidated lots from the
+                                    # old ledger, then count proceeds once.
+                                    lots=round((1000-old_wallet)/(isolated-2*remainder))
+                                    self.assertGreaterEqual(lots,0)
+                                    self.assertAlmostEqual(old_wallet,
+                                        1000-lots*(isolated-2*remainder),delta=.0002)
+                                    wallet=round(1000-lots*(isolated-remainder),8)
+                                    if bits==64:self.assertEqual(actual[2][bar,2].item(),wallet)
+                                    else:self.assertAlmostEqual(actual[2][bar,2].item(),wallet,delta=.0002)
+                                for index in (0,1):
+                                    if bits==64:self.assertEqual(actual[0][0,index].item(),wallet)
+                                    else:self.assertAlmostEqual(actual[0][0,index].item(),wallet,delta=.0002)
+                            else:
+                                for left,right in zip(expected,actual):
+                                    self.assertEqual(left.cpu().numpy().tobytes(),right.cpu().numpy().tobytes())
                             if weight==1. and (direction<0 or leverage==2):
                                 self.assertGreater(actual[0][0,STAT_FIELDS.index('liquidation_count')].item(),0)
 
@@ -295,6 +325,77 @@ extern "C" __global__ void check_momentum(const real* prices,const real* analysi
                 out=GPUSimulator().evaluate(prices,[[[side,.1]]*3],[[1.]],[cfg],precision=64,trace=trace)
                 self.assertEqual(trace.tolist(),expected)
                 self.assertEqual(out.field('wallet_balance').item(),expected[-1][-1])
+
+    def test_isolated_liquidation_releases_remainder_once_and_preserves_other_position(self):
+        from test_gpu_portfolio_parity import create_cpu, advance_cpu
+        from common.trade_core import margin
+        symbols=('XRPUSDT','ETHUSDT')
+        times=(1719792000,1719792060,1719792120)
+        configs=[SymbolConfig(leverage=2,allocation_ratio=.5,
+            maintenance_tiers=tuple((lo,hi,r,a) for _,lo,hi,_,r,a
+                                    in margin._LEVERAGEMARGINTABLE[symbol]))
+                 for symbol in symbols]
+        for side in (-1,1):
+            with self.subTest(side=side):
+                rows=[[[100,101,99,100],[100,101,99,100],
+                       [100,200,1,100]],[[100,101,99,100]]*3]
+                sim=create_cpu(symbols,times,configs,initial_balance=1000.)
+                for t in range(2):
+                    advance_cpu(sim,symbols,times[t],[row[t] for row in rows])
+                    for index,symbol in enumerate(symbols):
+                        direction=side if index==0 else 1
+                        pos=sim._Simulation__positions[symbol]
+                        for action,d in (('EXIT',-direction),('ENTRY',direction)):
+                            pos['_tradeHandlers'].append(dict(type=action,
+                                side='BUY' if d>0 else 'SELL',orderType='MARKET',
+                                tefVal=.1,price=pos['currentPrice'],strategyID='tef',
+                                timestamp=times[t]))
+                asset=sim._Simulation__assets['USDT']
+                liquidated=sim._Simulation__positions[symbols[0]]
+                survivor=sim._Simulation__positions[symbols[1]]
+                fields=('quantity','entryPrice','isolatedWalletBalance','allocatedBalance')
+                preserved=tuple(survivor[key] for key in fields)
+                quantity=abs(liquidated['quantity'])
+                price=liquidated['liquidationPrice']
+                # Independent ledger: remove the old isolated wallet and return
+                # its nonnegative remainder to cross exactly once.
+                profit=round(quantity*side*(price-liquidated['entryPrice'])
+                             -liquidated['maintenanceMargin'],8)
+                fee=round(quantity*price*configs[0].market_fee,8)
+                remainder=max(liquidated['isolatedWalletBalance']+profit-fee,0)
+                if side<0:self.assertGreater(remainder,0)
+                else:self.assertEqual(remainder,0)
+                expected_cross=round(asset['crossWalletBalance']+remainder,8)
+                expected_isolated=survivor['isolatedWalletBalance']
+                expected_wallet=expected_cross+expected_isolated
+                with self.subTest(engine='cpu'):
+                    advance_cpu(sim,symbols,times[2],[row[2] for row in rows])
+                    self.assertEqual(liquidated['quantity'],0)
+                    self.assertEqual(liquidated['isolatedWalletBalance'],0)
+                    self.assertEqual(tuple(survivor[key] for key in fields),preserved)
+                    self.assertEqual(asset['crossWalletBalance'],expected_cross)
+                    self.assertEqual(asset['isolatedWalletBalance'],expected_isolated)
+                    self.assertEqual(asset['walletBalance'],expected_wallet)
+                for bits,dtype in ((32,torch.float32),(64,torch.float64)):
+                    with self.subTest(precision=bits):
+                        signals=[[[side,.1]]*3,[[1,.1]]*3]
+                        result=GPUSimulator().evaluate(
+                            torch.tensor(rows,device='cuda',dtype=dtype),signals,[[1.]],
+                            configs,initial_balance=1000.,precision=bits)
+                        self.assertEqual(result.field('liquidation_count').item(),1)
+                        self.assertEqual(result.positions[0,0,0].item(),0)
+                        self.assertEqual(result.positions[0,0,2].item(),0)
+                        if bits==64:
+                            self.assertEqual(result.field('wallet_balance').item(),expected_wallet)
+                        else:
+                            self.assertAlmostEqual(result.field('wallet_balance').item(),
+                                                   expected_wallet,delta=.0001)
+                        for index,value in enumerate(preserved):
+                            if bits==64:
+                                self.assertEqual(result.positions[0,1,index].item(),value)
+                            else:
+                                self.assertAlmostEqual(result.positions[0,1,index].item(),
+                                                       value,delta=.0001)
 
     def test_fsl_close_market_and_immediate_distances_against_liquidation(self):
         rows=[[[100,101,99,100],[100,101,99,100],[100,101,40,49]]]

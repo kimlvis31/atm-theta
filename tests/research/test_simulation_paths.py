@@ -165,7 +165,7 @@ def _snapshot(simulation, ipc):
     return canonical({'state': state, 'requests': requests})
 
 
-def _prepareDirect(module, case):
+def _prepareDirect(module, case, *, positiveRemainder = False, liquidationState = None):
     simulation, ipc, params, before = _fixture(module, ticks = 8, isolated = case != 'cross_account')
     simulation._Simulation__prepareData(_BEGIN, _BEGIN + 8 * 60)
     simulation._Simulation__updateAccount(_BEGIN)
@@ -199,9 +199,29 @@ def _prepareDirect(module, case):
             results.append(execute(handler('ENTRY', 'BUY', 0.25)))
             results.append(execute(handler('EXIT', 'SELL', 0.25), _BEGIN + 60))
             if case == 'liquidation':
-                position['liquidationPrice'] = 101.0
+                if positiveRemainder:
+                    position['liquidationPrice'] = 101.0
+                else:
+                    # A falling market reaches the account's calculated liquidation
+                    # price. Keep the positive-remainder regression separate.
+                    price = position['liquidationPrice']
+                    if price is None or price <= 0:
+                        raise AssertionError('Expected a positive liquidation price')
+                    klines = simulation._Simulation__data_raw[_SYMBOL]['kline']
+                    row = list(klines[_BEGIN + 120])
+                    row[2:6] = [price, price + 0.4, price - 0.4, price]
+                    klines[_BEGIN + 120] = tuple(row)
+                isolatedBefore = position['isolatedWalletBalance']
+                if liquidationState is not None:
+                    liquidationState.update(position = copy.deepcopy(position),
+                                            asset = copy.deepcopy(simulation._Simulation__assets['USDT']))
                 results.append(simulation._Simulation__processTrades(_SYMBOL, _BEGIN + 120))
                 simulation._Simulation__updateAccount(_BEGIN + 120)
+                log = simulation._Simulation__tradeLogs[-1]
+                if not results[-1] or log['logicSource'] != 'LIQUIDATION' or position['quantity'] != 0:
+                    raise AssertionError('Liquidation fixture did not liquidate its position')
+                if not positiveRemainder and max(isolatedBefore + log['profit'] - log['tradingFee'], 0) != 0:
+                    raise AssertionError('Pinned comparison requires zero liquidation remainder')
             else:
                 results.append(execute(handler('CLEAR', 'SELL'), _BEGIN + 120))
             simulation._Simulation__updateWalletBalanceTrendAnalysis(_BEGIN + 120)
@@ -332,6 +352,40 @@ class SimulationPathsTests(unittest.TestCase):
                 outputs.append((result, _snapshot(simulation, ipc)))
             with self.subTest(case = case):
                 self.assertEqual(outputs[0], outputs[1])
+
+    def testIsolatedLiquidationCreditsPositiveRemainderOnlyToCrossWallet(self):
+        from research.core.simulation.execution import _TRADINGFEE
+        state = {}
+        operation, simulation, ipc, params, before = _prepareDirect(
+            self.current, 'liquidation', positiveRemainder = True, liquidationState = state)
+        operation()
+        self.assertEqual(params, before)
+        position, asset = state['position'], state['asset']
+        precision = params['positions'][_SYMBOL]['precisions']['quote']
+        quantity = abs(position['quantity'])
+        profit = round(quantity * (101.0 - position['entryPrice']) - position['maintenanceMargin'], precision)
+        contractType = params['positions'][_SYMBOL]['contractType']
+        fee = round(quantity * 101.0 * _TRADINGFEE[contractType]['MARKET']['DEFAULT'], precision)
+        remainder = max(position['isolatedWalletBalance'] + profit - fee, 0)
+        self.assertGreater(remainder, 0)
+        isolated = round(asset['isolatedWalletBalance'] - position['isolatedWalletBalance'], precision)
+        cross = round(asset['crossWalletBalance'] + remainder, precision)
+        wallet = cross + isolated
+        actual = simulation._Simulation__assets['USDT']
+        self.assertEqual(actual['isolatedWalletBalance'], isolated)
+        self.assertEqual(actual['crossWalletBalance'], cross)
+        self.assertEqual(actual['walletBalance'], wallet)
+        self.assertEqual(simulation._Simulation__positions[_SYMBOL]['isolatedWalletBalance'], 0)
+        logs = [log for log in simulation._Simulation__tradeLogs if log['logicSource'] == 'LIQUIDATION']
+        self.assertEqual(len(logs), 1)
+        log = logs[0]
+        for field, expected in {'timestamp': _BEGIN + 120, 'side': 'SELL', 'price': 101.0,
+                                'quantity': quantity, 'profit': profit, 'tradingFee': fee,
+                                'totalQuantity': 0, 'entryPrice': None, 'walletBalance': wallet}.items():
+            self.assertEqual(log[field], expected, field)
+        reports = [report['USDT'] for report in simulation._Simulation__periodicReports.values()]
+        self.assertEqual(sum(report['nTrades_liquidation'] for report in reports), 1)
+        self.assertEqual(reports[-1]['walletBalance_close'], wallet)
 
     def testAlternatingPinnedAndCurrentBenchmark(self):
         rounds = int(os.environ.get('ATM_SIMULATION_BENCHMARK_ROUNDS', '7'))

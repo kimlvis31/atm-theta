@@ -271,7 +271,7 @@ class Simulation:
         #[4]: Apply State Changes
         if position_def['isolated']:
             new_iwb = max(position['isolatedWalletBalance'] + netProfit, 0)
-            asset['isolatedWalletBalance']         = round(asset['isolatedWalletBalance']-position['isolatedWalletBalance']+new_iwb, precisions['quote'])
+            asset['isolatedWalletBalance']         = round(asset['isolatedWalletBalance']-position['isolatedWalletBalance'], precisions['quote'])
             asset['crossWalletBalance']            = round(asset['crossWalletBalance']+new_iwb, precisions['quote'])
             position['isolatedWalletBalance']      = 0
         else:

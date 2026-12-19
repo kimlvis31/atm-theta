@@ -535,7 +535,7 @@ void simulate_candidates(
                         real net_profit=profit-fee;
                         if(THETA_CONFIG(c,1)!=0) {
                             real remaining=fmax(p[2]+net_profit,(real)0);
-                            isolated_total=rnd(isolated_total-p[2]+remaining,THETA_CONFIG(c,6));
+                            isolated_total=rnd(isolated_total-p[2],THETA_CONFIG(c,6));
                             cross=rnd(cross+remaining,THETA_CONFIG(c,6));
                         } else cross=rnd(fmax(cross+net_profit,(real)0),THETA_CONFIG(c,6));
                         p[0]=0;p[1]=0;p[2]=0;p[4]=0;p[5]=0;
