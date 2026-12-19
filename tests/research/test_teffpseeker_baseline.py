@@ -277,6 +277,26 @@ class SeekerBaseline(unittest.TestCase):
                               maintenance_tiers = tuple((lo,hi,r,a) for _,lo,hi,_,r,a in tiers))
         strategy = pathfinder_strategy(Path(__file__).resolve().parents[2])
         simulator = GPUSimulator()
+        if os.environ.get('ATM_COMPARE_REPORTS') == 'confirm':
+            from test_gpu_portfolio_speed import previous_engine
+            def evaluate(runner):
+                return runner.evaluate(prices, analysis, params[:, 2:], [config],
+                                       initial_balance = target['balance_initial'], strategy = strategy,
+                                       precision = 32)
+            previous = evaluate(previous_engine(before_reports = True))
+            current = evaluate(simulator)
+            liquidated = previous.field('liquidation_count') > 0
+            trades = previous.field('trade_count') != current.field('trade_count')
+            changed = ((previous.stats != current.stats).any(dim = 1) |
+                       (previous.positions != current.positions).flatten(1).any(dim = 1))
+            _emit(stage = 'report_regression', liquidated = int(liquidated.sum()),
+                  trade_counts_changed = int(trades.sum()), outputs_changed = int(changed.sum()),
+                  changed_without_liquidation = int((changed & ~liquidated).sum()),
+                  previous_trades = int(previous.field('trade_count').sum()),
+                  current_trades = int(current.field('trade_count').sum()))
+            self.assertFalse(bool((changed & ~liquidated).any()))
+            self.assertTrue(torch.equal(liquidated, current.field('liquidation_count') > 0))
+            del previous, current
         # Check all statistics and final position fields using the same 52,000 rows.
         # Only CPU copies survive this optional verification, outside the timed samples.
         original = None
@@ -298,9 +318,32 @@ class SeekerBaseline(unittest.TestCase):
             original,old_peak = verify_run(old)
             aligned,_ = verify_run(previous_engine(aligned=True))
             current,new_peak = verify_run(simulator)
-            self.assertTrue(aligned==current,'Performance optimization changed aligned account results')
             self.assertLessEqual(new_peak,old_peak)
             import numpy
+            from research.core.simulation.gpu.engine import STAT_FIELDS
+            # The historical aligned revision predates the isolated liquidation
+            # credit and the post-liquidation reset. Keep bitwise comparison for
+            # every unaffected candidate, and rerun affected rows individually.
+            def unpack(output):
+                return (numpy.frombuffer(output[0], dtype=numpy.float64).reshape(len(params), -1),
+                        numpy.frombuffer(output[1], dtype=numpy.float32).reshape(len(params), -1))
+            base_stats, base_positions = unpack(aligned)
+            stats, positions = unpack(current)
+            liquidations = STAT_FIELDS.index('liquidation_count')
+            affected = base_stats[:, liquidations] > 0
+            self.assertTrue(numpy.array_equal(affected, stats[:, liquidations] > 0))
+            for baseline, observed in ((base_stats, stats), (base_positions, positions)):
+                self.assertTrue(baseline[~affected].tobytes() == observed[~affected].tobytes(),
+                                'Non-liquidated candidate diverged from the aligned revision')
+            for index in numpy.flatnonzero(affected):
+                single = simulator.evaluate(prices[:, :length], analysis[:, :length],
+                                            params[index:index+1, 2:], [config],
+                                            initial_balance = target['balance_initial'],
+                                            strategy = strategy, precision = 32)
+                self.assertEqual(single.stats.cpu().numpy().tobytes(), stats[index].tobytes(), index)
+                self.assertEqual(single.positions.cpu().numpy().tobytes(), positions[index].tobytes(), index)
+                del single
+            _emit(stage='isolated_liquidation_rechecks', candidates=int(affected.sum()))
             trades = numpy.frombuffer(current[0], dtype=numpy.float64).reshape(len(params),-1)[:,2]
             old_trades = numpy.frombuffer(original[0],dtype=numpy.float64).reshape(len(params),-1)[:,2]
             _emit(stage='parity_change',before_trades=int(old_trades.sum()),

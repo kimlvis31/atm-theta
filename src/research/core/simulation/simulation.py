@@ -1081,8 +1081,14 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
     def __saveGPUCompatibleResults(self):
         self.__procStatus        = 'SAVING'
-        self.__simulationSummary = self.__generateSimulationSummary()
-        self.__exportAnalysis()
+        if self.__device != 'GPU':
+            self.__simulationSummary = self.__generateSimulationSummary()
+        try:
+            self.__exportAnalysis()
+        finally:
+            if self.__device == 'GPU':
+                for position in self.__positions.values():
+                    position['AE']['data'].clear()
         self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER',
                           functionID     = 'saveSimulationData',
                           functionParams = {'simulationCode':                 self.__simulationCode,

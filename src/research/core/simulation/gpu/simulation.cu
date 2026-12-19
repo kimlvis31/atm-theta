@@ -1,3 +1,6 @@
+#if WRITE_EVENTS
+#define THETA_NAN __longlong_as_double((long long)0x7ff8000000000000ULL)
+#endif
 // Values are supplied from validated settings, never candidate/model parameters.
 #if THETA_SPECIALIZED
 #define THETA_CONFIG(pointer,index) THETA_CONFIG_##index
@@ -184,7 +187,11 @@ __device__ __forceinline__ real liquidation(real cross,const real* p,const real*
     return price>0 ? rnd(price,THETA_CONFIG(c,4)) : (real)-1;
 }
 __device__ __forceinline__ void trade(real* cross,real* isolated,real* p,const real* c,real quantity,int direction,
-                      real price,bool limit,double* volume,double* trades) {
+                      real price,bool limit,double* volume,double* trades
+#if WRITE_EVENTS
+                      ,double* event
+#endif
+                      ) {
     if(quantity<=0) return;
     real old=p[0], next=rnd(old+quantity*direction,THETA_CONFIG(c,5));
     real delta=rnd(fabs(next)-fabs(old),THETA_CONFIG(c,5)),profit=0;
@@ -199,8 +206,53 @@ __device__ __forceinline__ void trade(real* cross,real* isolated,real* p,const r
         *isolated=rnd(*isolated+transfer,THETA_CONFIG(c,6));
     }
     p[0]=next; if(next==0) p[1]=0;
+#if WRITE_EVENTS
+    event[10]=profit;event[11]=fee;event[12]=next;
+    event[13]=next==0?THETA_NAN:p[1];event[14]=wallet(*cross,*isolated);
+#endif
     *volume+=(double)quantity; *trades+=1;
 }
+
+#if WRITE_EVENTS
+// CPU account update computes commitment/risk before allocation reduction.
+__device__ void record_account(double* history,int index,const real* prices,int bars,
+    const real* pos,const real* cfg,const real* tiers,int symbols,int nt,real cross,real isolated) {
+    AccountSum isolated_upnl,cross_upnl,commitments,risks;
+    int committed=0,risked=0;
+    for(int s=0;s<symbols;s++) {
+        const real* p=pos+s*8;const real* c=cfg+s*14;const real* table=tiers+s*nt*4;
+        real cp=prices[((long long)s*bars+index)*4+3],q=fabs(p[0]);
+        if(p[0]==0) continue;
+        real pnl=rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6));
+        if(THETA_CONFIG(c,1)!=0) isolated_upnl.add(pnl);else cross_upnl.add(pnl);
+        real cr=THETA_NAN;
+        if(p[3]!=0) {cr=rnd((q*p[1]/THETA_CONFIG(c,0))/p[3],(real)100000);commitments.add(cr);committed++;}
+        real n=q*cp,rate=table[(nt-1)*4+2],amount=table[(nt-1)*4+3];
+        for(int k=0;k<nt;k++) if(table[k*4]<=n&&n<table[k*4+1]) {rate=table[k*4+2];amount=table[k*4+3];break;}
+        real mm=rnd(n*rate-amount,THETA_CONFIG(c,6));
+        real wb=THETA_CONFIG(c,1)!=0?p[2]:cross;
+        real lp=(wb-mm+q*(cp*rate-p[1]*side(p[0])))/(q*(rate-side(p[0])));
+        lp=lp>0?rnd(lp,THETA_CONFIG(c,4)):(real)0;
+        real rl=p[0]>0?(p[1]-cp)/(p[1]-lp):(cp-p[1])/(lp-p[1]);
+        if(rl<0) rl=0;
+        risks.add(isnan(cr)?rl:cr*rl);risked++;
+    }
+    double* row=history+(long long)index*4;
+    row[0]=wallet(cross,isolated);
+    row[1]=row[0]+(isolated_upnl.result()+cross_upnl.result());
+    row[2]=committed?rnd(commitments.result()/committed,(real)100000):THETA_NAN;
+    row[3]=risked?rnd(risks.result()/risked,(real)100000):THETA_NAN;
+}
+__device__ void capture_tracker(double* event,double* snapshots,double* trackers,long long row,bool first,
+    const real* state,const real* tracker,int sl_side,int sl_index) {
+    event[15]=sl_side;event[16]=sl_index<0?THETA_NAN:(double)sl_index;
+    if(first) {
+        for(int k=0;k<MODEL_STATE_SIZE;k++) snapshots[row*MODEL_STATE_SIZE+k]=state[k];
+        for(int k=0;k<3;k++) trackers[row*3+k]=tracker[k];
+    }
+}
+#endif
+
 #if THETA_PIPELINED
 #define THETA_CHUNK_BARS 128
 // Only lane zero of a symbol's warp calls this producer. State and the previous
@@ -225,7 +277,7 @@ __launch_bounds__(256,3)
 #endif
 void simulate_candidates(
     const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
-    real* positions,real* states,double* results,double* trace,double* events,int count,int symbols_arg,int bars,int features,
+    real* positions,real* states,double* results,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,int count,int symbols_arg,int bars,int features,
     // parameters is the row stride; strategy parameter count stays in its
     // source contract. Single-symbol 2D rows may include unexamined padding.
     int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial) {
@@ -289,6 +341,13 @@ void simulate_candidates(
     bool stop_prices_valid=false;
 #endif
     int first=-1;
+#if WRITE_EVENTS
+    int tracker_side[FIXED_SYMBOLS]={0},tracker_index[FIXED_SYMBOLS];
+    real tracker_values[FIXED_SYMBOLS*3]={0};
+    for(int s=0;s<symbols;s++) tracker_index[s]=-1;
+    account_history[0]=initial;account_history[1]=initial;
+    account_history[2]=THETA_NAN;account_history[3]=THETA_NAN;
+#endif
 #if WRITE_TRACE
 #if THETA_PIPELINED
     if(threadIdx.x==FIXED_SYMBOLS*32) {
@@ -336,19 +395,53 @@ void simulate_candidates(
                 cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
                 rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
             const AccountSnapshot account={p[0],p[1],p[2],p[3],cross,wallet(cross,isolated_total),available,current,THETA_CONFIG(c,0),p[4]};
+#if WRITE_EVENTS && TRACE_MOMENTUM
+            real previous_close=st[s*state_size],previous_timestamp=st[s*state_size+1];
+            real decision_timestamp=analysis[((long long)s*bars+t)*features];
+#endif
             OrderIntent intent={0,0,0,0,0};
             strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
             p[6]=intent.direction;p[7]=intent.quantity;
+#if WRITE_EVENTS && TRACE_MOMENTUM
+            real* tv=tracker_values+s*3;tv[0]=THETA_NAN;tv[1]=0;tv[2]=0;
+            if(previous_close!=0) {
+                if(decision_timestamp<=previous_timestamp) tv[1]=1;
+                else {
+                    tv[0]=current/previous_close-(real)1;tv[1]=2;
+                    if(p[0]!=0) {tv[1]=intent.action==2?4:5;if(intent.action==2)tv[2]=2;}
+                    else if(intent.action==1) {tv[1]=intent.direction>0?6:7;tv[2]=intent.direction;}
+                }
+            }
+#endif
             real* request=st+s*state_size+state_size-3;
             request[0]=intent.action;request[1]=intent.order_type;request[2]=intent.price;
 #else
             strategy_step(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
+#if WRITE_EVENTS && TRACE_PATHFINDER
+            const real* a=analysis+((long long)s*bars+t)*features;
+            if(!isnan(a[2])&&st[s*state_size+4]>(real)0.5&&st[s*state_size+6]>(real)0.5) {
+                real biased=st[s*state_size+3]+parameter[1];
+                tracker_values[s*3]=biased>parameter[0]?1:(biased < -parameter[0]?-1:0);
+            }
+#endif
             p[7]=fmin((real)1,fmax((real)-1,p[7]));
 #endif
         }
 #endif
         // CPU __updateAccount(ts) refreshes every symbol's currentPrice after
         // each fill, including symbols whose queued handlers run later.
+#if WRITE_EVENTS
+        for(int s=0;s<symbols;s++) {
+#if STRATEGY_INTENT
+            bool has_signal=st[s*state_size+state_size-3]==1;
+#else
+            bool has_signal=true;
+#endif
+            if(has_signal&&tracker_index[s]>=0&&tracker_index[s]<t&&tracker_side[s]!=(int)pos[s*8+6]) {
+                tracker_side[s]=0;tracker_index[s]=-1;
+            }
+        }
+#endif
         bool account_updated=false;
         if(t<bars-1) {
 #if THETA_COMPACT
@@ -442,6 +535,11 @@ void simulate_candidates(
                 // CPU handler queue: CLEAR/EXIT -> ENTRY -> FSL. A resting TEF
                 // limit blocks subsequent handlers until this bar is discarded.
 #pragma unroll
+#if WRITE_EVENTS
+                // Intent skips phase 1: at most one request plus stop/liquidation.
+                // Target phase 2 fills always flatten; phase 3 then cannot fill.
+                int event_count=0;
+#endif
                 for(int phase=0;phase<4;phase++) {
 #if FIXED_SYMBOLS == 1 && !STRATEGY_INTENT
                     // Preserve the fixed/unrolled loop and its original final
@@ -531,8 +629,11 @@ void simulate_candidates(
                     if(liq && (!fill || ldistance<=distance)) {
                         real q=fabs(p[0]);
 #if WRITE_EVENTS
-                        double* event=events+(((long long)(t+1)*symbols+s)*4+phase)*10;
+                        double* event=events+(((long long)(t+1)*symbols+s)*EVENT_SLOTS+event_count)*17;
                         event[0]=1;event[1]=t+1;event[2]=s;event[3]=phase;
+                        capture_tracker(event,event_states,event_tracker,(long long)(t+1)*symbols+s,event_count==0,
+                            st+s*state_size,tracker_values+s*3,tracker_side[s],tracker_index[s]);
+                        event_count++;
                         event[4]=-qside;event[5]=lp;event[6]=q;event[7]=1;event[8]=0;event[9]=5;
 #endif
                         real profit=rnd(q*(qside<0?p[1]-lp:lp-p[1])-mm,THETA_CONFIG(c,6));
@@ -544,6 +645,16 @@ void simulate_candidates(
                             cross=rnd(cross+remaining,THETA_CONFIG(c,6));
                         } else cross=rnd(fmax(cross+net_profit,(real)0),THETA_CONFIG(c,6));
                         p[0]=0;p[1]=0;p[2]=0;p[4]=0;p[5]=0;
+#if !THETA_PIPELINED
+                        // Original CPU liquidation clears the whole strategy tracker.
+                        for(int k=0;k<state_size;k++) st[s*state_size+k]=0;
+#endif
+#if WRITE_EVENTS
+                        event[10]=profit;event[11]=fee;event[12]=0;event[13]=THETA_NAN;event[14]=wallet(cross,isolated_total);
+                        tracker_side[s]=0;tracker_index[s]=-1;
+                        for(int k=0;k<3;k++) tracker_values[s*3+k]=0;
+                        record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+#endif
                         volume+=(double)q;trades+=1;liqs+=1;
                         if(first<0) first=t+1;
                         allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
@@ -558,8 +669,11 @@ void simulate_candidates(
                     if(phase==1 && p[3]==0) p[3]=allocated;
 #endif
 #if WRITE_EVENTS
-                    double* event=events+(((long long)(t+1)*symbols+s)*4+phase)*10;
+                    double* event=events+(((long long)(t+1)*symbols+s)*EVENT_SLOTS+event_count)*17;
                     event[0]=1;event[1]=t+1;event[2]=s;event[3]=phase;
+                    capture_tracker(event,event_states,event_tracker,(long long)(t+1)*symbols+s,event_count==0,
+                        st+s*state_size,tracker_values+s*3,tracker_side[s],tracker_index[s]);
+                    event_count++;
                     event[4]=direction;event[5]=price;event[6]=quantity;event[7]=0;event[8]=limit;
 #if STRATEGY_INTENT
                     event[9]=phase==2?(immed?3:4):(entering?0:2);
@@ -567,7 +681,15 @@ void simulate_candidates(
                     event[9]=phase==2?(immed?3:4):(phase==1?0:(qside!=p[6]?2:1));
 #endif
 #endif
-                    trade(&cross,&isolated_total,p,c,quantity,direction,price,limit,&volume,&trades);
+                    trade(&cross,&isolated_total,p,c,quantity,direction,price,limit,&volume,&trades
+#if WRITE_EVENTS
+                        ,event
+#endif
+                    );
+#if WRITE_EVENTS
+                    if(phase==2) {tracker_side[s]=oldside;tracker_index[s]=t+1;}
+                    record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+#endif
                     if(first<0) first=t+1;
                     if(phase==2 && THETA_CONFIG(c,13)==0) {p[4]=oldside;p[5]=1;}
                     current=bar[3];
@@ -577,6 +699,10 @@ void simulate_candidates(
                 }
             }
         }
+#if WRITE_EVENTS
+        if(t<bars-1&&!account_updated)
+            record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+#endif
         if(t<bars-1 && !account_updated && allocation_pending)
             allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
         real wb=wallet(cross,isolated_total);

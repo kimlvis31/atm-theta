@@ -115,11 +115,25 @@ class SymbolConfig:
                 int(self.post_stop_loss_reentry))
 
 
+def event_buffer_bytes(bars, symbols, model_state_size, contract):
+    """Exact bytes for event, shared-model, metadata and per-bar account outputs.
+
+    Report aggregation scratch space is owned by the report implementation.
+    """
+    if contract not in ('intent', 'target'):
+        raise ValueError('Unknown CUDA strategy contract')
+    slots = 2 if contract == 'intent' else 3
+    return bars * (symbols * (slots * 17 + model_state_size + 3) + 4) * 8
+
+
 @dataclass
 class GPUResult:
     stats: torch.Tensor
     positions: torch.Tensor
     events: torch.Tensor = None
+    event_states: torch.Tensor = None
+    event_tracker: torch.Tensor = None
+    account_history: torch.Tensor = None
 
     def fill_events(self):
         """Return actual GPU fills in chronological symbol/phase execution order.
@@ -129,12 +143,12 @@ class GPUResult:
         """
         if self.events is None:
             raise ValueError('This evaluation did not record fill events')
-        rows = self.events.detach().cpu().numpy().reshape(-1, 10)
+        rows = self.events.detach().cpu().numpy().reshape(-1, self.events.shape[-1])
         active = rows[rows[:, 0] != 0].tolist()
         if len(active) != int(self.field('trade_count')[0].item()):
             raise ValueError('GPU fill trace count does not match execution statistics')
         for row in active:
-            if (not all(math.isfinite(value) for value in row) or row[0] != 1 or
+            if (not all(math.isfinite(value) for value in row[:10]) or row[0] != 1 or
                     row[4] not in (-1, 1) or row[5] <= 0 or row[6] <= 0 or
                     row[7] not in (0, 1) or row[8] not in (0, 1) or
                     row[9] not in range(6) or
@@ -158,7 +172,7 @@ class GPUResult:
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
-                 block_size = None, record_events = False):
+                 block_size = None, record_events = False, _allow_pipeline = True):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet. Multi-symbol cross margin, depth
@@ -248,10 +262,14 @@ class GPUSimulator:
             raise ValueError('Event replay requires one candidate and FP64 precision')
         if record_events:
             free_bytes, _ = torch.cuda.mem_get_info(device)
-            event_bytes = bars * symbols * 4 * 10 * 8
+            event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract)
             if event_bytes > free_bytes * 0.8:
                 raise MemoryError('GPU fill event trace exceeds available device memory budget')
-        events = torch.zeros((bars, symbols, 4, 10), dtype=torch.float64, device=device) if record_events else None
+        event_slots = 2 if strategy.contract == 'intent' else 3
+        events = torch.zeros((bars, symbols, event_slots, 17), dtype=torch.float64, device=device) if record_events else None
+        event_states = torch.empty((bars, symbols, strategy.state_size), dtype=torch.float64, device=device) if record_events else None
+        event_tracker = torch.empty((bars, symbols, 3), dtype=torch.float64, device=device) if record_events else None
+        account_history = torch.empty((bars, 4), dtype=torch.float64, device=device) if record_events else None
         if trace is not None:
             if (count!=1 or not isinstance(trace,torch.Tensor) or
                     trace.device!=device or trace.dtype!=torch.float64 or
@@ -259,7 +277,7 @@ class GPUSimulator:
                 raise ValueError('trace requires one candidate and contiguous CUDA float64 [bars,symbols+2] on the price device')
         state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
-        pipelined = (automatic_block and compact and count==1 and strategy.contract=='target'
+        pipelined = (_allow_pipeline and not record_events and automatic_block and compact and count==1 and strategy.contract=='target'
                      and getattr(strategy,'independent_targets',False))
         if pipelined:
             block_size=32*(symbols+1)
@@ -314,6 +332,7 @@ class GPUSimulator:
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_PIPELINED {int(pipelined)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
+                  f'#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
@@ -328,8 +347,18 @@ class GPUSimulator:
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, trace if trace is not None else stats, events if events is not None else stats,
+               event_states if event_states is not None else stats, event_tracker if event_tracker is not None else stats,
+               account_history if account_history is not None else stats,
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)))
-        return GPUResult(stats, positions, events)
+        if pipelined and stats[0, STAT_FIELDS.index('liquidation_count')].item() > 0:
+            # Producer targets predate account execution, so a liquidation cannot
+            # invalidate already computed future model states in that schedule.
+            # Recompute only affected runs with serial GPU strategy/account state.
+            return self.evaluate(prices, analysis, candidates, configs,
+                initial_balance=initial_balance, strategy=strategy, precision=precision,
+                consider_slippage=consider_slippage, trace=trace, block_size=128,
+                record_events=record_events, _allow_pipeline=False)
+        return GPUResult(stats, positions, events, event_states, event_tracker, account_history)

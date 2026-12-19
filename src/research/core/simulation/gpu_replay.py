@@ -1,5 +1,4 @@
-"""Replay only CUDA-produced fills through the original account/report code."""
-from collections import defaultdict
+"""CUDA simulation orchestration and result persistence without CPU replay."""
 import math
 
 
@@ -22,64 +21,48 @@ class Simulation:
         if self.__data_nextFetchPoint is not None:
             self.__sendMarketDataFetchRequests()
             return
-        if self.__gpuReplay is None:
-            self.__buildGPUReplay()
-        replay = self.__gpuReplay
-        timestamps, grouped = replay['timestamps'], replay['events']
-        import time
-        started = time.perf_counter()
-        while replay['cursor'] < len(timestamps) and time.perf_counter() - started < .05:
-            index = replay['cursor']
-            timestamp = timestamps[index]
-            for event in grouped.get(index, ()):
-                symbol = replay['symbols'][event['symbol_index']]
-                position = self.__positions[symbol]
-                if event['liquidation']:
-                    position['liquidationPrice'] = event['price']
-                    self.__liquidatePosition(timestamp, symbol)
-                else:
-                    entering = position['quantity'] == 0 or (position['quantity'] > 0) == (event['side'] == 'BUY')
-                    if entering:
-                        self.__allocateBalance(symbol, True)
-                    logic = event['logic_source']
-                    tracker_update = None
-                    if event['phase'] == 2:
-                        triggered = ('LONG' if position['quantity'] > 0 else 'SHORT', timestamp)
-                        tracker_update = {'slExited': dict.fromkeys(('onComplete', 'onPartial', 'onFail'), triggered)}
-                    definition = self.__positions_def[symbol]
-                    strategy_id = self.__tradeConfigurations[definition['tradeConfigurationCode']].get('strategyType', 'tef')
-                    self.__orderCreationRequest_generate(symbol, logic, event['order_type'], event['side'], event['quantity'], event['price'], tcTrackerUpdate=tracker_update, strategyID=strategy_id)
-                    order_code = position['_orderCreationRequest']['orderCode']
-                    self.__processTrade(timestamp, symbol, event['side'], event['order_type'], event['quantity'], event['price'])
-                    self.__removeOrder(order_code)
-                self.__updateAccount(timestamp)
-            if not grouped.get(index):
-                self.__updateAccount(timestamp)
-            self.__handleAnalysisResults(timestamp, self.__generateAnalysis(timestamp))
-            for position in self.__positions.values():
-                position['_tradeHandlers'].clear()
-            self.__updateWalletBalanceTrendAnalysis(timestamp)
-            self.__updatePeriodicReport(timestamp)
-            replay['cursor'] += 1
-            self.__nextAnalysisTarget = timestamp
-        self.__updateCompletion(round(replay['cursor'] / len(timestamps), 5))
-        if replay['cursor'] == len(timestamps):
-            result = replay['result']
-            asset = self.__assets[replay['quote']]
-            expected = result.field('wallet_balance')[0].item()
-            if asset['walletBalance'] != expected:
-                raise RuntimeError('GPU replay wallet mismatch: CPU ledger=%r GPU=%r' % (asset['walletBalance'], expected))
-            if len(self.__tradeLogs) != int(result.field('trade_count')[0].item()):
-                raise RuntimeError('GPU replay trade count mismatch')
-            for i, symbol in enumerate(replay['symbols']):
-                quantity = result.positions[0, i, 0].item()
-                if self.__positions[symbol]['quantity'] != quantity:
-                    raise RuntimeError('GPU replay quantity mismatch: ' + symbol)
-            self.__saveGPUCompatibleResults()
+        replay = None
+        try:
+            if self.__gpuReplay is None:
+                self.__buildGPUReplay()
+            from .gpu.reports import build_reports
+            replay = self.__gpuReplay
+            reports = self.__convertGPUReports(replay, build_reports)
+        except Exception:
+            for position in (self.__positions or {}).values():
+                position['AE']['data'].clear()
+            raise
+        finally:
+            if replay is not None:
+                replay['result'] = None
+            self.__gpuReplay = None
+            self.__releaseGPUInputs()
+        self.__tradeLogs = reports['tradeLogs']
+        self.__periodicReports = reports['periodicReports']
+        self.__simulationSummary = reports['simulationSummary']
+        self.__updateCompletion(1.0)
+        self.__saveGPUCompatibleResults()
+
+    def __releaseGPUInputs(self):
+        # Saved results do not reference market history or CPU analysis caches.
+        for name in ('data_raw', 'data_agg', 'data_timestamps', 'lastClosedAggregations',
+                     'lastClosedAggregations_timestamps', 'analysisKwargs',
+                     'neuralNetworkInputCaches', 'combinedEngines', 'combinedLinearized'):
+            container = getattr(self, '_Simulation__' + name, None)
+            if container is not None:
+                container.clear()
+
+    def __convertGPUReports(self, replay, build_reports):
+        return build_reports(replay['result'], replay['timestamps'],
+            symbols = replay['symbols'], quote = replay['quote'],
+            initial_balance = self.__assets_def[replay['quote']]['initialWalletBalance'],
+            quote_precision = replay['quote_precision'], simulation_end = self.__simulationRange[1],
+            configurations = {symbol: self.__tradeConfigurations[definition['tradeConfigurationCode']]
+                              for symbol, definition in self.__positions_def.items()})
 
     def __buildGPUReplay(self):
         import torch
-        from .gpu.engine import GPUSimulator, SymbolConfig
+        from .gpu.engine import GPUSimulator, SymbolConfig, event_buffer_bytes
         from .gpu.pipeline import build_analysis
         from .gpu.strategy_registry import load_registry, bind_analysis_features
         from common.trade_core import fees, margin
@@ -124,7 +107,7 @@ class Simulation:
         replay_raw = {symbol: {table: {ts: row for ts, row in rows.items() if ts < self.__lastAnalysisTarget} for table, rows in raw.items()} for symbol, raw in self.__data_raw.items()}
         import psutil
         bars = len(next(iter(replay_raw.values()))['kline'])
-        # Host decoding retains raw history and may produce four fills per bar.
+        # Host decoding retains raw history and up to two intent or three target fills per bar.
         host_decode_bytes = bars * len(definitions) * 6144
         host_available = psutil.virtual_memory().available
         if host_decode_bytes > host_available * 0.7:
@@ -132,7 +115,13 @@ class Simulation:
         if not torch.cuda.is_available():
             raise RuntimeError('GPU Simulation requires an available CUDA device')
         free_device_bytes, _ = torch.cuda.mem_get_info()
-        event_bytes = bars * len(definitions) * 4 * 10 * 8
+        strategy = spec.build(self.path_project)
+        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract)
+        timestamps = tuple(sorted(next(iter(replay_raw.values()))['kline']))
+        report_capacity = min(bars, timestamps[-1] // 3600 - timestamps[0] // 3600 + 1)
+        # reports.py allocates hourly rows, a summary, a count and int64 timestamps.
+        report_bytes = (report_capacity * 30 + 22 + 1 + bars) * 8
+        event_bytes += report_bytes
         device_budget = int(free_device_bytes * 0.7)
         if event_bytes >= device_budget:
             raise MemoryError('GPU replay event trace exceeds current available CUDA-memory budget')
@@ -140,13 +129,20 @@ class Simulation:
         analysis_budget = device_budget - event_bytes
         prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
             bound_features[0], precision=64, max_bytes=analysis_budget)
+        if self.__analysisExport:
+            from .gpu.exports import build_exports
+            export_configurations = {}
+            for symbol, definition in definitions.items():
+                analyzer = dict(self.__analyzers[definition['currencyAnalysisConfigurationCode']])
+                analyzer['combined'] = self.__currencyAnalysisConfigurations[definition['currencyAnalysisConfigurationCode']].get('combined')
+                export_configurations[symbol] = analyzer
+            exports = build_exports(replay_raw, {symbol: definition['precisions'] for symbol, definition in definitions.items()},
+                                    export_configurations, max_bytes = analysis_budget)
+            for symbol, exported in exports.items():
+                self.__positions[symbol]['AE'] = exported
         result = GPUSimulator().evaluate(prepared.prices, prepared.features,
             torch.tensor([parameters], dtype=torch.float64, device=prepared.prices.device), configs,
-            initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=spec.build(self.path_project), precision=64,
+            initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=64,
             record_events=True)
-        events = defaultdict(list)
-        for event in result.fill_events():
-            events[event['index']].append(event)
-        result.events = None
-        self.__gpuReplay = dict(timestamps=prepared.timestamps, symbols=prepared.symbols, events=events,
-            cursor=0, result=result, quote=quote, quote_precision=configs[0].quote_precision)
+        self.__gpuReplay = dict(timestamps = prepared.timestamps, symbols = prepared.symbols,
+            result = result, quote = quote, quote_precision = configs[0].quote_precision)

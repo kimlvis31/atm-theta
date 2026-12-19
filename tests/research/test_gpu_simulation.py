@@ -61,6 +61,86 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_report_parity_without_cpu_replay(self):
+        """Observe real execution. Only the incoming data and outgoing file IO are in memory."""
+        import copy
+        import sys
+        import types
+        import numpy as np
+        from unittest import mock
+        import test_simulation_paths as fixture
+        from research.core.simulation import simulation as module
+        from common.market_data import aggregators
+        from common.trade_strat import strategy
+
+        forbidden = {getattr(module.Simulation, '_Simulation__' + method).__code__
+                     for method in ('generateAnalysis', 'handleAnalysisResults', 'processTradeHandlers',
+                                    'processTrade', 'processTrades', 'updateAccount', 'liquidatePosition',
+                                    'updatePeriodicReport', 'generateSimulationSummary',
+                                    'updateWalletBalanceTrendAnalysis')}
+        forbidden.add(strategy.evaluateTradingDecision.__code__)
+        forbidden.update(getattr(aggregators, 'aggregator_' + name).__code__
+                         for name in ('kline', 'depth', 'aggTrade', 'metric'))
+        cases = ('empty', 'stop', 'liquidation', 'export', 'higher_export')
+        for case in cases:
+            with self.subTest(case = case):
+                ticks = 67
+                params = fixture._configuration(ticks = ticks, stop = .002 if case == 'stop' else None,
+                                                export = case.endswith('export'))
+                data = fixture._rows(ticks)
+                if case in ('stop', 'liquidation'):
+                    kline = list(data['kline'][6])
+                    kline[4] = 1. if case == 'liquidation' else 99.
+                    data['kline'][6] = tuple(kline)
+                if case == 'higher_export':
+                    configs = params['currencyAnalysisConfigurations']['SMA20']
+                    configs[2] = dict(configs[0], SWING_Master = False)
+                for tc in params['tradeConfigurations'].values():
+                    tc.update(strategyType = 'example_momentum',
+                              strategyParams = {'threshold': .5 if case == 'empty' else .0001,
+                                                'quantity': .001})
+                outputs, exports = [], []
+                for device in ('CPU', 'GPU'):
+                    ipc = fixture._MemoryIPC(data)
+                    sim = module.Simulation(path_project = str(_PROJECT), simulatorIndex = 0,
+                        creationTime = fixture._BEGIN, ipcA = ipc, device = device, **copy.deepcopy(params))
+                    calls = set()
+                    def observe(frame, event, arg):
+                        if event == 'call' and frame.f_code in forbidden:
+                            calls.add(frame.f_code.co_name)
+                    storage = types.SimpleNamespace(path = types.SimpleNamespace(join = os.path.join,
+                                                    exists = lambda path: False), makedirs = mock.Mock())
+                    arrays = types.SimpleNamespace(array = np.array, float64 = np.float64,
+                                                   save = lambda file, arr: exports.append(arr))
+                    previous = sys.getprofile()
+                    with mock.patch.dict(module.__dict__, os = storage, numpy = arrays, open = mock.mock_open()):
+                        try:
+                            sys.setprofile(observe)
+                            sim.start()
+                            ipc.respond()
+                            fixture._complete(sim, ipc)
+                        except AssertionError:
+                            raise AssertionError((case, device, sim._Simulation__errorMsg)) from None
+                        finally:
+                            sys.setprofile(previous)
+                    if device == 'GPU':
+                        self.assertFalse(calls)
+                    else:
+                        self.assertIn('__updateAccount', calls)
+                    saved = [p for _, name, p in ipc.requests if name == 'saveSimulationData']
+                    self.assertEqual(len(saved), 1)
+                    outputs.append(saved[0])
+                if case == 'empty':
+                    self.assertEqual(outputs[0]['tradeLogs'], [])
+                if case in ('liquidation', 'stop'):
+                    self.assertIn('LIQUIDATION' if case == 'liquidation' else 'FSLIMMED',
+                                  [log['logicSource'] for log in outputs[0]['tradeLogs']])
+                for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+                    self.assertEqual(outputs[0][field], outputs[1][field], (case, field))
+                if case.endswith('export'):
+                    self.assertEqual(len(exports), 2)
+                    np.testing.assert_array_equal(exports[0], exports[1])
+
     def test_fill_event_trace_matches_actual_quantities(self):
         prices = torch.tensor([[[100.,101.,99.,100.], [102.,103.,101.,102.],
                                 [99.,100.,98.,99.], [101.,102.,100.,101.]]],

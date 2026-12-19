@@ -1,0 +1,176 @@
+"""CUDA reporting with conversion into the existing saved result schema.
+
+No fills are replayed and no account or strategy decisions execute on the CPU.
+Only the compact computed reports and actual fills cross the device boundary.
+"""
+import ctypes
+import math
+from pathlib import Path
+
+from .runtime import compile_kernel
+
+
+_COUNTS = ('nTrades', 'nTrades_buy', 'nTrades_sell', 'nTrades_entry', 'nTrades_clear',
+           'nTrades_exit', 'nTrades_fslImmed', 'nTrades_fslClose', 'nTrades_liquidation',
+           'nTrades_forceClear', 'nTrades_unknown', 'nTrades_gain', 'nTrades_loss')
+_SUMMARY_COUNTS = ('nTradeDays', 'nTrades_total', 'nTrades_buy', 'nTrades_sell', 'nTrades_entry',
+    'nTrades_clear', 'nTrades_exit', 'nTrades_fslImmed', 'nTrades_fslClose',
+    'nTrades_liquidation', 'nTrades_gain', 'nTrades_loss')
+_SUMMARY_VALUES = ('gains', 'losses', 'tradingFee', 'walletBalance_initial', 'walletBalance_min',
+    'walletBalance_max', 'walletBalance_final', 'wbta_growthRate', 'wbta_volatility', 'wbta_KLINTERVAL_S')
+_LOGIC = ('ENTRY', 'EXIT', 'CLEAR', 'FSLIMMED', 'FSLCLOSE', 'LIQUIDATION')
+_REASONS = ('baseline', 'duplicate_or_out_of_order_minute', 'below_threshold', 'open_order_pending',
+            'opposite_threshold', 'position_held', 'positive_threshold', 'negative_threshold')
+_TRACKER_DECODERS = {}
+
+
+def register_tracker_decoder(name, decoder):
+    """Trusted GPU plugins may register a pure snapshot-to-dictionary decoder.
+
+    decoder(state, metadata, timestamp) returns the strategy tracker fields to
+    merge with slExited/teff_model. No executable decoder is accepted from JSON.
+    """
+    if not isinstance(name, str) or not name or not callable(decoder):
+        raise ValueError('A named callable tracker decoder is required.')
+    _TRACKER_DECODERS[name] = decoder
+
+
+def _optional(value):
+    return None if math.isnan(value) else value
+
+
+def _tracker(event, state, metadata, timestamps, configuration):
+    sl = None
+    if event[15] != 0:
+        index = int(event[16])
+        sl = ('LONG' if event[15] > 0 else 'SHORT', timestamps[index])
+    tracker = {'slExited': sl, 'teff_model': {}}
+    strategy = configuration.get('strategyType', 'tef')
+    name = configuration.get('teff_functionType') if strategy == 'tef' else strategy
+    if name in _TRACKER_DECODERS:
+        decoded = _TRACKER_DECODERS[name](state, metadata, timestamps[int(event[1]) - 1])
+        if not isinstance(decoded, dict):
+            raise TypeError('Tracker decoder must return a dictionary.')
+        tracker.update(decoded)
+        return tracker
+    if strategy == 'tef':
+        name = configuration.get('teff_functionType')
+        if name == 'PATHFINDER':
+            if len(state) < 16 or metadata is None:
+                raise ValueError('PATHFINDER reporting requires model and MODE snapshots.')
+            tracker['teff_model'] = {'tefVal_prev': state[0],
+                'tefDir_prev': 'LONG' if state[1] > 0 else 'SHORT',
+                'MODE': int(metadata[0]), 'LASTDIR': int(state[2]),
+                'MST_last': state[3] if state[4] else None,
+                'STS_last': state[5] if state[6] else None,
+                'AVGENTRY': state[14] if state[14] else None,
+                'CYC_ACTIVE': bool(state[7]), 'CYC_SIDE': int(state[8]),
+                'CYC_PEAK': state[9], 'CYC_BASE': state[10], 'CYC_MAX': state[11],
+                'NBUY': int(state[12]), 'NSELL': int(state[13])}
+        elif name not in (None, 'target', 'sma'):
+            raise ValueError('No GPU tracker decoder is registered for ' + str(name))
+    elif strategy == 'example_momentum':
+        if len(state) < 2 or metadata is None:
+            raise ValueError('Momentum reporting requires decision tracker snapshots.')
+        decisionTimestamp = timestamps[int(event[1]) - 1]
+        tracker['strategyState'] = {strategy: {'previousClose': state[0],
+            'previousTimestamp': float(decisionTimestamp), 'lastDecisionTimestamp': float(decisionTimestamp),
+            'lastChange': _optional(metadata[0]),
+            'lastSignal': {0: None, 1: 'LONG', -1: 'SHORT', 2: 'CLEAR'}[int(metadata[2])],
+            'lastReason': _REASONS[int(metadata[1])]}}
+    elif strategy not in ('target', 'sma'):
+        raise ValueError('No GPU tracker decoder is registered for ' + str(strategy))
+    return tracker
+
+
+def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_precision,
+                  simulation_end, configurations = None):
+    """Compute FP64 reports on CUDA, then format existing Python result records.
+
+    Requires one account's event trace [T,S,P,17], account_history [T,4],
+    optional shared event_states [T,S,K] and event_tracker [T,S,3].
+    configurations maps each symbol to its existing trade configuration.
+    """
+    import torch
+    events = result.events
+    history = result.account_history
+    if not isinstance(events, torch.Tensor) or events.device.type != 'cuda' or events.dtype != torch.float64:
+        raise ValueError('GPU reports require an FP64 CUDA event trace.')
+    if events.ndim != 4 or events.shape[1] != len(symbols) or not 1 <= events.shape[2] <= 4 or events.shape[3] < 17:
+        raise ValueError('GPU event trace must have shape [bars,symbols,1..4,>=17].')
+    if not isinstance(history, torch.Tensor) or history.dtype != torch.float64 or history.device != events.device:
+        raise ValueError('GPU reports require FP64 account history on the event device.')
+    bars = len(timestamps)
+    if not bars or events.shape[0] != bars or history.shape != (bars, 4):
+        raise ValueError('Account history, timestamps and events must align.')
+    if type(quote_precision) is not int or not 0 <= quote_precision <= 12:
+        raise ValueError('Invalid quote precision.')
+    timestamps = tuple(timestamps)
+    if any(type(value) is not int or not 0 <= value < 2**63 for value in timestamps):
+        raise ValueError('Report timestamps must be nonnegative int64 seconds.')
+    if any(current <= previous for previous, current in zip(timestamps, timestamps[1:])):
+        raise ValueError('Report timestamps must be strictly increasing.')
+    deviceTimes = torch.tensor(timestamps, dtype = torch.int64, device = events.device)
+    # This is output-capacity arithmetic, never account/report calculation.
+    # Each observed UTC hour can create at most one report; gaps cannot exceed
+    # the number of input bars. Python integers avoid timestamp subtraction overflow.
+    reportCapacity = min(bars, int(timestamps[-1]) // 3600 - int(timestamps[0]) // 3600 + 1)
+    if reportCapacity < 1:
+        raise ValueError('Report timestamps must be ordered.')
+    computed = torch.empty((reportCapacity, 30), dtype = torch.float64, device = events.device)
+    summary = torch.empty(22, dtype = torch.float64, device = events.device)
+    count = torch.empty(1, dtype = torch.int64, device = events.device)
+    kernel = compile_kernel(Path(__file__).with_suffix('.cu').read_text(encoding = 'utf-8'),
+                            'theta_reports', device = events.device)
+    kernel(1, 1, (events.contiguous(), history.contiguous(), deviceTimes, computed, summary, count,
+        ctypes.c_int(bars), ctypes.c_int(len(symbols)), ctypes.c_int(events.shape[2]), ctypes.c_int(events.shape[3]),
+        ctypes.c_double(initial_balance), ctypes.c_double(10.0 ** quote_precision), ctypes.c_longlong(simulation_end)))
+    periodic = {}
+    for row in computed[:int(count.item())].cpu().tolist():
+        record = {name: int(value) for name, value in zip(_COUNTS, row[1:14])}
+        for index, field in enumerate(('walletBalance', 'marginBalance', 'commitmentRate', 'riskLevel')):
+            for suffix, value in zip(('open', 'min', 'max', 'close'), row[14 + index*4:18 + index*4]):
+                record[field + '_' + suffix] = value
+        record['_intervalID'] = 5
+        periodic[int(row[0])] = {quote: record}
+    values = summary.cpu().tolist()
+    total = {name: int(value) for name, value in zip(_SUMMARY_COUNTS, values[:12])}
+    assetSummary = dict(total)
+    assetSummary.update({name: _optional(value) for name, value in zip(_SUMMARY_VALUES, values[12:])})
+    assetSummary['wbta_KLINTERVAL_S'] = int(assetSummary['wbta_KLINTERVAL_S'])
+    # Resolve sparse valid slots once, then reuse their indices for every trace.
+    indices = torch.nonzero(events[..., 0], as_tuple = True)
+    expectedTrades = int(result.field('trade_count')[0].item())
+    if len(indices[0]) != expectedTrades or total['nTrades_total'] != expectedTrades:
+        raise RuntimeError('GPU report trade count does not match engine result.')
+    if not torch.equal(history[-1, 0:1], result.field('wallet_balance')[0:1]):
+        raise RuntimeError('GPU report final wallet does not match engine result.')
+    if assetSummary['walletBalance_final'] != float(result.field('wallet_balance')[0].item()):
+        raise RuntimeError('GPU summary final wallet does not match engine result.')
+    eventRows = events[indices].cpu().tolist()
+    states = getattr(result, 'event_states', None)
+    trackers = getattr(result, 'event_tracker', None)
+    for name, tensor in (('event_states', states), ('event_tracker', trackers)):
+        if tensor is None:
+            continue
+        if (not isinstance(tensor, torch.Tensor) or tensor.device != events.device or
+                tensor.dtype != torch.float64 or tensor.ndim not in (3, 4) or
+                tensor.shape[:2] != events.shape[:2] or
+                (tensor.ndim == 4 and tensor.shape[2] != events.shape[2])):
+            raise ValueError('GPU ' + name + ' must align with the event trace.')
+    if trackers is not None and trackers.shape[-1] != 3:
+        raise ValueError('GPU event_tracker must contain three metadata fields.')
+    sharedIndices = indices[:2]
+    stateRows = states[sharedIndices if states.ndim == 3 else indices].cpu().tolist() if states is not None else [[] for _ in eventRows]
+    trackerRows = trackers[sharedIndices if trackers.ndim == 3 else indices].cpu().tolist() if trackers is not None else [None for _ in eventRows]
+    logs = []
+    configurations = configurations or {}
+    for event, state, metadata in zip(eventRows, stateRows, trackerRows):
+        symbol = symbols[int(event[2])]
+        logs.append({'timestamp': timestamps[int(event[1])], 'positionSymbol': symbol,
+            'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
+            'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
+            'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
+            'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}))})
+    return {'tradeLogs': logs, 'periodicReports': periodic,
+            'simulationSummary': {'total': total, quote: assetSummary}}

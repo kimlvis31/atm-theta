@@ -30,9 +30,10 @@ INITIAL_BALANCE = 100000.0
 MIB = 1024 * 1024
 
 
-def previous_engine(*, before_bulk=False, before_parity=False, aligned=False):
+def previous_engine(*, before_bulk=False, before_parity=False, aligned=False, before_reports=False):
     """Load the pinned engine and its adjacent CUDA file without changing the checkout."""
-    revision = ('592a1767b8ec3a442c885d8bc0f2808bcd2e431a' if aligned else
+    revision = ('a636f2ce9ffaf85bcc868c660dd4ae8fb018573f' if before_reports else
+                '592a1767b8ec3a442c885d8bc0f2808bcd2e431a' if aligned else
                 'd8d44151ed19e3d82e0b78c2eb98933126c38457' if before_parity else
                 '8df352dc0c6622c70d9d5cc5ef4b5014b3779b3a' if before_bulk else
                 'a3d7b305aac4ec7fba47d29ef6529e94aaa43d6b')

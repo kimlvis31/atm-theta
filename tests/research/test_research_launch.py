@@ -446,7 +446,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(reader.terminate, 'MAIN')
-        start, bars = 1719792000, 240
+        start = 1719792000
+        bars = 1440 if os.environ.get('ATM_RESEARCH_DAY') == 'confirm' else 240
         target = (start, start + bars * 60 - 1)
         replies = {}
         def received(responder, requestID, functionResult):
@@ -475,9 +476,15 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         from research.core.cli.simulation_input import validate
         from research.core.simulation.simulation import Simulation
         from test_simulation_paths import _MemoryIPC, _complete
+        from statistics import median
+        import torch
         rows = {requests[rid]: reply['data'] for rid, reply in replies.items()}
+        pathfinder = os.environ.get('ATM_RESEARCH_PATHFINDER') == 'confirm'
         saved = {}
-        for iteration, device in enumerate(('CPU', 'GPU', 'GPU', 'CPU')):
+        timings = {'CPU': [], 'GPU': []}
+        peaks = []
+        repeats = 7 if os.environ.get('ATM_RESEARCH_PROFILE') == 'confirm' else 1
+        for iteration, device in enumerate(('CPU', 'GPU') + (('GPU', 'CPU', 'CPU', 'GPU') * repeats)[:2*repeats]):
             data = readInput(PROJECT, 'simulation', 'example.json')
             span = [start, start + bars * 60]
             data.update(device = device, simulationCode = 'replay_' + device, simulationRange = span,
@@ -486,30 +493,73 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             position['dataRanges'] = {key: [list(target)] for key in rows}
             position['firstOpenTSs'] = dict.fromkeys(rows, start)
             tc = data['tradeConfigurations']['PASSIVE']
-            tc.pop('teff_functionType')
-            tc.pop('teff_functionParams')
-            tc.update(strategyType = 'example_momentum', orderType = 'MARKET', orderOffset = None,
-                      strategyParams = {'threshold': .0001, 'quantity': .001})
+            tc.update(orderType = 'MARKET', orderOffset = None)
+            if pathfinder:
+                from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+                from test_gpu_analysis import STS_PARAMS
+                descriptor = TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']
+                tc.update(teff_functionType = 'PATHFINDER',
+                          teff_functionParams = [item['defaultValue'] for item in descriptor])
+                analyses = data['currencyAnalysisConfigurations']['SMA20']
+                analyses['5'] = dict(analyses['0'], SMA_Master = False, MST_Master = True,
+                                     MST_0_LineActive = True, MST_0_NSamples = 2)
+                analyses['0'].update(SMA_Master = False, STS_Master = True,
+                                     **{'STS_' + key: value for key, value in STS_PARAMS.items()})
+            else:
+                tc.pop('teff_functionType')
+                tc.pop('teff_functionParams')
+                tc.update(strategyType = 'example_momentum',
+                          strategyParams = {'threshold': .0001, 'quantity': .001})
             ipc = _MemoryIPC(rows)
             params = validate(data)
+            if device == 'GPU':
+                torch.cuda.synchronize()
+                before = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
             begin = time.perf_counter()
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = ipc,
                                     creationTime = start, **params)
             simulation.start()
             ipc.respond()
-            _complete(simulation, ipc)
+            try:
+                _complete(simulation, ipc)
+            except AssertionError:
+                raise AssertionError('Simulation did not complete on ' + device + ': ' +
+                                     str(simulation._Simulation__errorMsg)) from None
+            if device == 'GPU':
+                torch.cuda.synchronize()
             elapsed = time.perf_counter() - begin
+            if iteration >= 2:
+                timings[device].append(elapsed * 1000)
+                if device == 'GPU':
+                    peaks.append(torch.cuda.max_memory_allocated() - before)
             records = [values for _, function, values in ipc.requests if function == 'saveSimulationData']
             self.assertEqual(len(records), 1)
             if device in saved:
                 self.assertEqual(records[0], saved[device])
             saved[device] = records[0]
+            if iteration < 2:
+                print('RESEARCH_REPLAY', device, bars, 'bars', len(records[0]['tradeLogs']), 'trades',
+                      round(elapsed * 1000, 3), 'ms first')
             self.assertGreater(len(records[0]['tradeLogs']), 0)
-            print('RESEARCH_REPLAY', device, bars, 'bars', len(records[0]['tradeLogs']), 'trades',
-                  round(elapsed * 1000, 3), 'ms', 'first' if iteration < 2 else 'warm')
+            del simulation, ipc
+        for device, samples in timings.items():
+            print('WARM', device, [round(value, 3) for value in samples],
+                  'median_ms', round(median(samples), 3), 'KIPS', round(bars / median(samples), 3))
+        print('PEAK_CUDA_ALLOCATED_BYTES', max(peaks))
         self.assertEqual(set(saved['CPU']), set(saved['GPU']))
         for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
-            self.assertEqual(saved['CPU'][field], saved['GPU'][field], field)
+            left, right = saved['CPU'][field], saved['GPU'][field]
+            if field == 'tradeLogs':
+                self.assertEqual(len(left), len(right))
+                for i, (cpu, gpu) in enumerate(zip(left, right)):
+                    if cpu != gpu:
+                        print('FIRST_DIFFERENCE', i, cpu, gpu)
+                        self.assertEqual(cpu, gpu, str(i))
+            else:
+                for key in left:
+                    self.assertEqual(left[key], right[key], str(key))
+                self.assertEqual(left.keys(), right.keys())
         self._benchmarkFeatures(rows)
         if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
             self._benchmarkFiles(saved['GPU'], source)
@@ -528,13 +578,19 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         inputs = build_analysis({'BTCUSDT': raw}, {'BTCUSDT': {'price': 1, 'quantity': 3, 'quote': 8}},
                                 bound, precision = 64)
         data = inputs.features[0].cpu()
-        self.assertEqual(tuple(data.shape), (240, 5))
-        self.assertEqual(torch.nonzero(data[:, 0]).flatten().tolist(), [59, 119, 179, 239])
+        self.assertEqual(tuple(data.shape), (len(raw['kline']), 5))
+        self.assertEqual(torch.nonzero(data[:, 0]).flatten().tolist(), list(range(59, len(data), 60)))
         self.assertTrue(data[:, 1].eq(1).all())
         self.assertTrue(data[:, 2].equal(inputs.prices[0, :, 3].cpu()))
         self.assertTrue(torch.isnan(data[:59, 3]).all())
         self.assertTrue(torch.isfinite(data[-1, 3:]).all())
         print('RESEARCH_FEATURES_MS', round(1000 * (time.perf_counter() - begin), 3))
+        # FP32 prices cannot represent Unix timestamps with one-minute resolution.
+        # All decision boundaries must still be computed from integer timestamps.
+        single = build_analysis({'BTCUSDT': raw}, {'BTCUSDT': {'price': 1, 'quantity': 3, 'quote': 8}},
+                                bound, precision = 32)
+        self.assertTrue(torch.equal(single.features[0, :, :2].cpu(), data[:, :2]))
+        self.assertTrue(torch.equal(single.features[0, :, 2], single.prices[0, :, 3]))
 
     def _benchmarkFiles(self, simulation, ipc):
         from tempfile import TemporaryDirectory
