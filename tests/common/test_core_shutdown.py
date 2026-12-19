@@ -29,7 +29,8 @@ def finishSharedSave(state, accepted, release):
 
 
 class CoreShutdownTests(unittest.TestCase):
-    def runCore(self, role, remoteFailure = False, duplicate = False, ipcStops = (True,), writerStops = True):
+    def runCore(self, role, remoteFailure = False, duplicate = False, ipcStops = (True,), writerStops = True,
+                nSimulators = 1):
         events, messages, children = [], [], []
         source = Path(__file__).resolve().parents[2] / 'src' / role / 'core' / 'main.py'
         tree = ast.parse(source.read_text(encoding = 'utf-8'))
@@ -101,7 +102,7 @@ class CoreShutdownTests(unittest.TestCase):
                      '_SYSREQ_MINPROCESSORTHREADS': 1, '_SYSREQ_MINTOTALMEMORY_GB': 0,
                      '_SYSREQ_MINTOTALDISKSPACE_GB': 0, '_SYSREQ_MINFREEDISKSPACE_GB': 0,
                      '_IPC_THREADTYPE_MT': 0, 'MAX_ANALYZERS': 2,
-                     'loadProgramConfig': lambda *args: {'nAnalyzers': 1, 'nSimulators': 1, 'SACMaxAttempts': 1,
+                     'loadProgramConfig': lambda *args: {'nAnalyzers': 1, 'nSimulators': nSimulators, 'SACMaxAttempts': 1,
                                                           'SACInterval_s': 0, 'IPC': {}},
                      'CoreLogRuntime': makeRuntime, 'CoreIPC': lambda value: value,
                      'CoreConsole': lambda *args: console, 'getLogger': lambda *args: mock.Mock(),
@@ -172,6 +173,19 @@ class CoreShutdownTests(unittest.TestCase):
             with self.subTest(role = role):
                 _, _, _, marker, _ = self.runCore(role, writerStops = False)
                 marker.close.assert_not_called()
+
+    def testResearchUsesOneSimulatorWithLegacyParallelSetting(self):
+        events, messages, *_ = self.runCore('research', nSimulators = 8)
+        generated = [message for message in messages
+                     if message.startswith(" * Simulator Process '") and 'Generated' in message]
+        self.assertEqual(len(generated), 1)
+        self.assertIn("Simulator Process 'SIMULATOR0' Generated", generated[0])
+        simulatorRequests = [event[1] for event in events if isinstance(event, tuple)
+                             and event[0] == 'request' and event[1].startswith('SIMULATOR')]
+        self.assertEqual(simulatorRequests, ['SIMULATOR0'])
+        simulatorJoins = [event[1] for event in events if isinstance(event, tuple)
+                          and event[0] == 'join' and event[1].startswith('SIMULATOR')]
+        self.assertEqual(set(simulatorJoins), {'SIMULATOR0'})
 
     def testResearchStopsSimulatorTransportBeforeItsManager(self):
         events, *_ = self.runCore('research')

@@ -170,9 +170,8 @@ if __name__ == "__main__":
     try:
         multiprocessing.set_start_method('spawn')
         programConfig = loadProgramConfig(path_PROJECT, _PROGRAM_ID)
-        nRem = max((os.cpu_count() or 1) - len(_PROCESSES_SUBS) - 2, 0)
-        nSimulators = 1 + min(nRem, programConfig['nSimulators'] - 1)
-        _PROCESSES_SIMULATORS = [f"SIMULATOR{simulatorIndex}" for simulatorIndex in range (0, nSimulators)]
+        # Keep legacy nSimulators settings readable; simulations run sequentially.
+        _PROCESSES_SIMULATORS = ['SIMULATOR0']
         _SYS_SINGULARAPPLICATIONCHECKMAXATTEMPTS = programConfig['SACMaxAttempts']
         _SYS_SINGULARAPPLICATIONCHECKINTERVAL    = programConfig['SACInterval_s']
 
