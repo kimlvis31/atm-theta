@@ -87,8 +87,11 @@ class SymbolConfig:
     post_stop_loss_reentry: bool = True
     # (notional lower bound, upper bound, rate, cumulative amount).
     maintenance_tiers: tuple = ((0.0, 1e30, 0.005, 0.0),)
+    direction: str = 'BOTH'
 
     def values(self):
+        if self.direction not in ('BOTH', 'LONG', 'SHORT'):
+            raise ValueError('Invalid allowed trading direction')
         if self.order_type not in ('MARKET', 'LIMIT', 'ADAPTIVE'):
             raise ValueError('Only MARKET, LIMIT and ADAPTIVE TEF orders are supported')
         numbers = (self.leverage, self.allocation_ratio,
@@ -115,14 +118,14 @@ class SymbolConfig:
                 int(self.post_stop_loss_reentry))
 
 
-def event_buffer_bytes(bars, symbols, model_state_size, contract):
+def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4):
     """Exact bytes for event, shared-model, metadata and per-bar account outputs.
 
     Report aggregation scratch space is owned by the report implementation.
     """
-    if contract not in ('intent', 'target'):
+    if contract not in ('intent', 'target', 'orders'):
         raise ValueError('Unknown CUDA strategy contract')
-    slots = 2 if contract == 'intent' else 3
+    slots = max_handlers + 2 if contract == 'orders' else (2 if contract == 'intent' else 3)
     return bars * (symbols * (slots * 17 + model_state_size + 3) + 4) * 8
 
 
@@ -172,11 +175,13 @@ class GPUResult:
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
-                 block_size = None, record_events = False, _allow_pipeline = True):
+                 block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
-        All symbols share one quote wallet. Multi-symbol cross margin, depth
-        slippage, explicit/persistent generic orders and missing OHLC are rejected.
+        All symbols share one quote wallet; isolated and CROSS margin may mix.
+        Optional depth [S,T,13] supplies twelve ordered notional bins and source.
+        Persistent order strategies use absolute int64 timestamps [T]. Missing
+        OHLC is rejected; no CPU computation or fallback supplies results.
         Allocation uses CPU's 0.95 base allocatable ratio. Optional FP64 single
         evaluation events retain actual fills for the ordinary simulation ledger.
         """
@@ -187,8 +192,6 @@ class GPUSimulator:
             raise ValueError('precision must be 32 or 64')
         if block_size is not None and (type(block_size) is not int or block_size<32 or block_size%32):
             raise ValueError('block_size must be a positive multiple of 32, or None for the default')
-        if consider_slippage:
-            raise NotImplementedError('Depth slippage is not supported by CUDA simulation')
         if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
             raise ValueError('prices must be a CUDA tensor; no CPU fallback is performed')
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
@@ -199,15 +202,16 @@ class GPUSimulator:
             block_size=64 if symbols==1 else 128
         if len(configs) != symbols or not configs:
             raise ValueError('One SymbolConfig per symbol is required')
-        if symbols > 1 and any(not c.isolated for c in configs):
-            raise NotImplementedError('Multi-symbol cross margin is not supported')
+        multi_cross = symbols > 1 and any(not c.isolated for c in configs)
         if sum(c.allocation_ratio for c in configs) > 1.0 + 1e-12:
             raise ValueError('Shared-wallet allocation ratios must sum to <= 1')
         if not math.isfinite(initial_balance) or initial_balance <= 0:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
-        if strategy.contract not in ('target','intent'):
-            raise ValueError('CUDA strategy contract must be target or intent')
+        if strategy.contract not in ('target','intent','orders'):
+            raise ValueError('CUDA strategy contract must be target, intent or orders')
+        if strategy.contract == 'orders' and (type(strategy.max_handlers) is not int or not 1 <= strategy.max_handlers <= 32):
+            raise ValueError('Persistent orders require max_handlers between 1 and 32')
         if strategy.state_size < 1 or strategy.parameter_count < 1:
             raise ValueError('Strategy state and parameter counts must be positive')
         dtype = torch.float32 if precision == 32 else torch.float64
@@ -215,6 +219,24 @@ class GPUSimulator:
         def tensor(value):
             return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
         prices, analysis = tensor(prices), tensor(analysis)
+        if consider_slippage:
+            if not isinstance(depth, torch.Tensor) or depth.device != device or depth.shape != (symbols, bars, 13):
+                raise ValueError('Depth slippage requires CUDA depth [symbols,bars,13] on the price device')
+            depth = tensor(depth)
+            valid_source = (depth[...,12] >= 0) & (depth[...,12] <= 4) & (depth[...,12] == depth[...,12].trunc())
+            usable = (depth[...,12] != 1) & (depth[...,12] != 2)
+            valid_bins = torch.isfinite(depth[...,:12]).all(-1) & (depth[...,:12] >= 0).all(-1)
+            if not bool((valid_source & (~usable | valid_bins)).all().item()):
+                raise ValueError('Depth contains invalid source codes or liquidity bins')
+
+        if strategy.contract == 'orders':
+            if timestamps is None:
+                timestamps = torch.arange(bars, dtype=torch.int64, device=device)
+            elif not isinstance(timestamps, torch.Tensor) or timestamps.device != device or timestamps.shape != (bars,) or timestamps.dtype != torch.int64:
+                raise ValueError('Order timestamps must be a CUDA int64 [bars] tensor on the price device')
+            timestamps = timestamps.contiguous()
+            if not bool((timestamps[1:] > timestamps[:-1]).all().item()):
+                raise ValueError('Order timestamps must increase strictly')
         candidates=torch.as_tensor(candidates,dtype=dtype,device=device)
         if analysis.shape != (symbols, bars, strategy.feature_count):
             raise ValueError('analysis shape does not match strategy feature contract')
@@ -262,10 +284,10 @@ class GPUSimulator:
             raise ValueError('Event replay requires one candidate and FP64 precision')
         if record_events:
             free_bytes, _ = torch.cuda.mem_get_info(device)
-            event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract)
+            event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract, strategy.max_handlers)
             if event_bytes > free_bytes * 0.8:
                 raise MemoryError('GPU fill event trace exceeds available device memory budget')
-        event_slots = 2 if strategy.contract == 'intent' else 3
+        event_slots = strategy.max_handlers + 2 if strategy.contract == 'orders' else (2 if strategy.contract == 'intent' else 3)
         events = torch.zeros((bars, symbols, event_slots, 17), dtype=torch.float64, device=device) if record_events else None
         event_states = torch.empty((bars, symbols, strategy.state_size), dtype=torch.float64, device=device) if record_events else None
         event_tracker = torch.empty((bars, symbols, 3), dtype=torch.float64, device=device) if record_events else None
@@ -275,7 +297,7 @@ class GPUSimulator:
                     trace.device!=device or trace.dtype!=torch.float64 or
                     trace.shape!=(bars,symbols+2) or not trace.is_contiguous()):
                 raise ValueError('trace requires one candidate and contiguous CUDA float64 [bars,symbols+2] on the price device')
-        state_size=strategy.state_size+(3 if strategy.contract=='intent' else 0)
+        state_size=strategy.state_size+(3 if strategy.contract in ('intent','orders') else 0)
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
         pipelined = (_allow_pipeline and not record_events and automatic_block and compact and count==1 and strategy.contract=='target'
                      and getattr(strategy,'independent_targets',False))
@@ -331,10 +353,11 @@ class GPUSimulator:
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_PIPELINED {int(pipelined)}\n' +
-                  f'#define STRATEGY_INTENT {int(strategy.contract == "intent")}\n' +
-                  f'#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
+                  f'#define STRATEGY_INTENT {int(strategy.contract in ("intent","orders"))}\n#define STRATEGY_ORDERS {int(strategy.contract == "orders")}\n#define MAX_HANDLERS {strategy.max_handlers}\n' +
+                  '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
+                  f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
-                  INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8'))
+                  INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
         if pipelined and block_size>kernel.maxBlock:
             # Automatic optimization must preserve the original default launch
@@ -346,13 +369,15 @@ class GPUSimulator:
             raise ValueError('block_size exceeds this CUDA kernel maximum of '+str(kernel.maxBlock))
         scalar = ctypes.c_float if precision == 32 else ctypes.c_double
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
-               positions, states, stats, trace if trace is not None else stats, events if events is not None else stats,
+               positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
                event_states if event_states is not None else stats, event_tracker if event_tracker is not None else stats,
                account_history if account_history is not None else stats,
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)))
+        if strategy.contract == 'orders' and not bool(torch.isfinite(stats).all().item()):
+            raise RuntimeError('CUDA order strategy emitted invalid handler count or nonfinite execution result')
         if pipelined and stats[0, STAT_FIELDS.index('liquidation_count')].item() > 0:
             # Producer targets predate account execution, so a liquidation cannot
             # invalidate already computed future model states in that schedule.
@@ -360,5 +385,5 @@ class GPUSimulator:
             return self.evaluate(prices, analysis, candidates, configs,
                 initial_balance=initial_balance, strategy=strategy, precision=precision,
                 consider_slippage=consider_slippage, trace=trace, block_size=128,
-                record_events=record_events, _allow_pipeline=False)
+                record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps)
         return GPUResult(stats, positions, events, event_states, event_tracker, account_history)

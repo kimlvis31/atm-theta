@@ -1,5 +1,5 @@
 // Each bin receives contributions in precisely the CPU source order. No atomic
-// additions reorder the profile arithmetic. Filtering/peaks remain SciPy CPU.
+// additions reorder the profile arithmetic. Metadata, filtering and peaks run on CUDA.
 __device__ double profile_add(double value,int bin,int bins,double weight,double low,double high,double height,int digits) {
     int floorIndex=(int)(low/height),ceilingIndex=(int)(high/height);
     if(floorIndex==ceilingIndex) {
@@ -39,4 +39,83 @@ extern "C" __global__ void update_ivp_profile(const double *klines,const double 
         if(!isnan(volume)&&!isnan(low)&&!isnan(high)) value=profile_add(value,bin,bins,volume,low,high,height,digits);
     }
     output[bin]=value;
+}
+
+
+extern "C" __global__ void ivp_metadata(const double *k, double *meta, int bars, int stride, int samples, int digits, double gamma) {
+    if(blockIdx.x || threadIdx.x) return;
+    double high=NA,opened=NA,closed=NA,unit=pow(10.,-digits);
+    for(int i=0;i<bars;i++) {
+        if(!isnan(k[i*stride+2])) opened=k[i*stride+2];
+        if(!isnan(k[i*stride+5])) closed=k[i*stride+5];
+        if(!isnan(k[i*stride+3]) && (isnan(high)||high<k[i*stride+3])) high=k[i*stride+3];
+        meta[i*3]=0;meta[i*3+1]=0;meta[i*3+2]=opened;
+        if(i<samples-1 || isnan(high)||isnan(closed)) continue;
+        if(high<=0 || closed<=0){meta[i*3+1]=-1;continue;}
+        double beta=decimal_round(closed*gamma,digits);
+        if(beta<=0){meta[i*3+1]=-1;continue;}
+        int oom=(int)floor(log10(high)); int msd=(int)(high/pow(10.,oom));
+        if(msd==10){msd=1;oom++;}
+        int ceiling=msd+1;if(ceiling==10){ceiling=1;oom++;}
+        double top=ceiling*pow(10.,oom);
+        double minimum=beta/10.;int lowoom=(int)floor(log10(minimum));int lowmsd=(int)(minimum/pow(10.,lowoom));
+        if(lowmsd==10){lowmsd=1;lowoom++;}if(lowmsd==0)lowmsd=1;
+        long long units=(long long)(lowmsd*pow(10.,lowoom)/unit);
+        double division=decimal_round(unit*(units==0?1:units),digits);
+        meta[i*3]=division;meta[i*3+1]=ceil(top/division);
+    }
+}
+extern "C" __global__ void ivp_filter(const double *profile, double *smooth, int bins, double sigma) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=bins)return;
+    int radius=(int)(4.*sigma+.5);double total=0,weight_sum=0;
+    for(int j=-radius;j<=radius;j++) {
+        double weight=exp(-.5*(j/sigma)*(j/sigma));int source=i+j;
+        while(source<0||source>=bins){if(source<0)source=-source-1;else source=2*bins-source-1;}
+        total+=profile[source]*weight;weight_sum+=weight;
+    }
+    smooth[i]=total/weight_sum;
+}
+extern "C" __global__ void ivp_boundaries(const double *smooth, int *candidates, unsigned char *selected,
+    double *output,int bars,int index,int bins,double division,double opened,int digits,
+    double prominence,int distance,double height) {
+    if(blockIdx.x||threadIdx.x)return;
+    double maximum=0;for(int i=0;i<bins;i++)maximum=fmax(maximum,smooth[i]);
+    for(int i=0;i<bins;i++)selected[i]=0;
+    for(int direction=1;direction>=-1;direction-=2) {
+        int count=0;
+        for(int i=1;i<bins-1;i++) {
+            double value=direction*smooth[i];
+            if(value<=direction*smooth[i-1])continue;
+            int last=i;while(last+1<bins&&smooth[last+1]==smooth[i])last++;
+            if(last==bins-1||value<=direction*smooth[last+1]){i=last;continue;}
+            int peak=(i+last)/2;i=last;
+            double threshold=direction==1?maximum*height:-maximum*(1.-height);
+            if(value>=threshold)candidates[count++]=peak;
+        }
+        // Greedy peak distance suppression precedes prominence, as in SciPy.
+        for(int left=0;left<count;left++) {
+            int best=left;
+            for(int right=left+1;right<count;right++) {
+                if(candidates[right]<0)continue;
+                if(candidates[best]<0 || direction*smooth[candidates[right]]>direction*smooth[candidates[best]] ||
+                    (smooth[candidates[right]]==smooth[candidates[best]]&&candidates[right]>candidates[best]))best=right;
+            }
+            int temp=candidates[left];candidates[left]=candidates[best];candidates[best]=temp;
+            int peak=candidates[left];if(peak<0)continue;
+            for(int right=left+1;right<count;right++)if(candidates[right]>=0&&abs(candidates[right]-peak)<distance)candidates[right]=-1;
+            double value=direction*smooth[peak],lowleft=value,lowright=value;
+            for(int j=peak-1;j>=0;j--){double v=direction*smooth[j];if(v>value)break;lowleft=fmin(lowleft,v);}
+            for(int j=peak+1;j<bins;j++){double v=direction*smooth[j];if(v>value)break;lowright=fmin(lowright,v);}
+            double required=maximum*prominence*(direction==1?1.:.5);
+            if(value-fmax(lowleft,lowright)>=required)selected[peak]=1;
+        }
+    }
+    int total=0,nearest=-1;double opening_bin=floor(opened/division);
+    for(int i=0;i<bins;i++)if(selected[i]){if(nearest<0&&opening_bin<=i)nearest=total;total++;}
+    int upper=nearest<0?total:nearest,lower=upper-5,position=0;
+    for(int i=0;i<bins;i++)if(selected[i]) {
+        if(position>=lower&&position<lower+5)output[(position-lower)*bars+index]=decimal_round((i+.5)*division,digits);
+        if(position>=upper&&position<upper+5)output[(5+position-upper)*bars+index]=decimal_round((i+.5)*division,digits);
+        position++;
+    }
 }

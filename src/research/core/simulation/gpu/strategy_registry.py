@@ -11,6 +11,12 @@ from .strategies import CUDAStrategy, momentum_strategy, target_strategy, pathfi
 
 @dataclass(frozen = True)
 class FeatureSpec:
+    """A trusted CUDA input declaration.
+
+    NNA indicators bind nnCode/alpha/beta from the existing analysis settings;
+    the saved model metadata supplies each feature's timeframe and window.
+    closed=False includes the current forming interval without future rows.
+    """
     name: str
     interval: int
     source: str
@@ -31,6 +37,10 @@ class StrategySpec:
         strategy = self.factory(project_path)
         if not isinstance(strategy, CUDAStrategy):
             raise TypeError('Strategy factory must return CUDAStrategy')
+        if strategy.contract not in ('target', 'intent', 'orders'):
+            raise ValueError('Registered CUDA strategy contract must be target, intent or orders')
+        if strategy.contract == 'orders' and (type(strategy.max_handlers) is not int or not 1 <= strategy.max_handlers <= 32):
+            raise ValueError('Registered CUDA orders strategy requires max_handlers from 1 to 32')
         if strategy.parameter_count != len(self.parameter_names) or strategy.feature_count != len(self.features):
             raise ValueError('Registered metadata does not match CUDA strategy contract')
         return strategy

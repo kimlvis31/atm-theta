@@ -14,6 +14,8 @@ class CUDAStrategy:
     # Explicit promise: targets depend only on this symbol's inputs, strategy
     # state and previous direction/target, with no account/global side effects.
     independent_targets: bool = False
+    # Maximum handlers emitted per decision for the persistent orders ABI.
+    max_handlers: int = 4
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
@@ -23,13 +25,20 @@ struct AccountSnapshot {
  real quantity, entry_price, isolated_wallet, allocated_balance;
  real cross_wallet, wallet_balance, available_balance, current_price, leverage;
  real stop_side;
+ // Persistent-orders ABI only; zero for the original intent ABI.
+ real pending_action, pending_direction, pending_quantity, pending_price;
+ real pending_order_type;
+ long long timestamp;
 };
 struct OrderIntent {
- int action; // 0 HOLD, 1 ENTER explicit quantity, 2 CLEAR full position
+ int action; // 0 HOLD, 1 ENTRY, 2 CLEAR, 3 EXIT, 4 CANCEL
  int direction; // ENTER: +1 BUY, -1 SELL
  real quantity;
  int order_type; // 0 MARKET, 1 LIMIT
- real price; // LIMIT requires a positive price; MARKET uses decision close
+ real price; // LIMIT: <=0 selects configured offset; MARKET uses decision close
+ int size_type; // 0 QUANTITY, 1 AMOUNT, 2 POSITION_RATIO, 3 TARGET_EXPOSURE
+ long long expiration; // absolute epoch seconds; 0 means no handler expiration
+ int reduce_only;
 };
 '''
 
@@ -81,3 +90,41 @@ def pathfinder_strategy(project_path):
     path = Path(project_path) / 'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh'
     return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16,
                         independent_targets=True)
+
+
+def order_batch_strategy(max_handlers=4):
+    """Executable example of the persistent-orders CUDA ABI.
+
+    Each bar's features contain ``max_handlers`` contiguous records of eight
+    numbers: action, direction, size_value, order_type, price, size_type,
+    expiry_after_seconds, reduce_only. Action zero ends this decision's batch.
+    This example adds expiry_after_seconds to the exact int64 account timestamp;
+    zero means none. The emitted ABI expiration is an absolute int64 timestamp. The single numeric parameter is reserved and does not affect orders.
+
+    A locally registered StrategySpec can return this CUDAStrategy from its
+    trusted factory, with parameter_names=('reserved',) and matching FeatureSpec
+    columns. Normal simulation and optimization both resolve the same registry.
+    The account snapshot exposes pending_action/direction/quantity/price/type so
+    a custom strategy can emit cancellation and replacement batches explicitly.
+    """
+    if type(max_handlers) is not int or not 1 <= max_handlers <= 32:
+        raise ValueError('max_handlers must be between 1 and 32')
+    return CUDAStrategy('order_batch', r'''
+__device__ void strategy_orders(const real* prices,const real* analysis,const real* parameters,
+    real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,
+    OrderIntent* handlers,int* count) {
+    const real* row=analysis+((long long)symbol*bars+t)*features;
+    *count=0;
+    for(int k=0;k<MAX_HANDLERS;k++) {
+        const real* input=row+k*8;
+        if(input[0]==0) break;
+        OrderIntent* output=handlers+k;
+        output->action=(int)input[0];output->direction=(int)input[1];
+        output->quantity=input[2];output->order_type=(int)input[3];output->price=input[4];
+        output->size_type=(int)input[5];
+        output->expiration=input[6]==0?0:account->timestamp+(long long)input[6];
+        output->reduce_only=(int)input[7];
+        (*count)++;
+    }
+}
+''',1,max_handlers*8,1,contract='orders',max_handlers=max_handlers)

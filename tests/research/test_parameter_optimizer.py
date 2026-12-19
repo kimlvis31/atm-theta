@@ -332,6 +332,28 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(result.records[0]['repetitionIndex'], 0)
         self.assertEqual(result.records[-1]['score'], result.best_score)
 
+    def testManagedCrossSlippageSearchUsesDepthAndExactWinningMetrics(self):
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        prices, _ = self.market()
+        configs = [SymbolConfig(isolated=False, leverage=3, allocation_ratio=1)]
+        depth = torch.full((1, prices.shape[1], 13), 1e9, device='cuda', dtype=torch.float32)
+        depth[:, :, 12] = 0
+        analysis = torch.ones((1, prices.shape[1], 2), device='cuda', dtype=torch.float32)
+        space = ParameterSpace((ParameterSpec('scale', .2, .6, decimals=2),), ('BTCUSDT',))
+        simulator = GPUSimulator()
+        objective = SimulationObjective(space, prices, configs, strategy_parameters=['scale'],
+            analysis=analysis, simulator=simulator, depth=depth, consider_slippage=True, record_metrics=True)
+        with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as calls:
+            result = ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=3,max_steps=1),device='cuda').run()
+        self.assertGreater(result.evaluations,0)
+        for call in calls.call_args_list:
+            self.assertIs(call.kwargs['depth'],depth)
+            self.assertTrue(call.kwargs['consider_slippage'])
+        best = torch.tensor([[result.best_parameters['strategy']['shared']['scale']]],device='cuda')
+        expected = simulator.evaluate(prices,analysis,best,configs,precision=32,depth=depth,consider_slippage=True)
+        self.assertEqual(result.best_metrics['finalBalance'],float(expected.field('wallet_balance')[0]))
+        self.assertEqual(result.best_score,float(score_results(expected)[0]))
+
     def testFp64ManagedFixedValueReachesSimulatorAsFp32WhileScoresStayFp64(self):
         from research.core.simulation.gpu.engine import GPUSimulator
         prices, configs = self.market()

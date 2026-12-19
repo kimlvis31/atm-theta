@@ -11,7 +11,7 @@ from .analysis import AnalysisCache, _PACKAGES
 from .pipeline import _aggregate_cuda
 
 
-def build_exports(raw_by_symbol, precisions, configurations, *, max_bytes):
+def build_exports(raw_by_symbol, precisions, configurations, *, max_bytes, models = None):
     from common import auxiliaries, constants
     from common.market_analysis import analyzers
 
@@ -26,7 +26,7 @@ def build_exports(raw_by_symbol, precisions, configurations, *, max_bytes):
         pairs = configuration['analysisToProcess_sorted']
         for interval, entries in pairs.items():
             for analysis_type, code in entries:
-                if analysis_type not in _PACKAGES:
+                if analysis_type not in _PACKAGES and analysis_type != 'NNA':
                     raise ValueError('CUDA analysis export does not support ' + analysis_type + '; use CPU mode')
         timestamps = tuple(sorted(raw['kline']))
         estimate = len(timestamps) * (sum(widths.values()) + 64) * 8
@@ -39,8 +39,27 @@ def build_exports(raw_by_symbol, precisions, configurations, *, max_bytes):
                     dtype = torch.int64, device = 'cuda') for name, width in widths.items()}
         base_cache = AnalysisCache({constants.KLINTERVAL: tables}, precisions[symbol],
                                   precision = 64, max_bytes = max_bytes // 4)
+        nna_values = {}
+        nna_context = None
+        if any(analysis_type == 'NNA' for entries in pairs.values() for analysis_type, _ in entries):
+            from .pipeline import prepare_market
+            from .strategy_registry import FeatureSpec
+            from .nna import precompute_market_nna
+            nna_context = prepare_market({symbol: raw}, {symbol: precisions[symbol]},
+                (FeatureSpec('timestamp', 0, 'timestamp', 0, closed = False),), precision = 64,
+                max_bytes = max_bytes, analysis_parameters = {symbol: parameters}, models = models)
+            try:
+                for interval, entries in pairs.items():
+                    for analysis_type, code in entries:
+                        if analysis_type == 'NNA':
+                            nna_values[(interval, code)] = precompute_market_nna(nna_context, symbol, parameters[interval][code])['NNA'].cpu().tolist()
+            finally:
+                nna_context.clear()
         base_values = {}
         for analysis_type, code in pairs.get(constants.KLINTERVAL, ()):
+            if analysis_type == 'NNA':
+                base_values[code] = {'NNA': nna_values[(constants.KLINTERVAL, code)]}
+                continue
             result = base_cache.get(constants.KLINTERVAL, analysis_type, parameters[constants.KLINTERVAL][code])
             base_values[code] = {field: vector.detach().cpu().tolist() for field, vector in result.items()}
         rows = []
@@ -71,12 +90,17 @@ def build_exports(raw_by_symbol, precisions, configurations, *, max_bytes):
                                           max_bytes = max_bytes // 4)
                     current = {}
                     for analysis_type, code in entries:
+                        if analysis_type == 'NNA':
+                            current[code] = {'NNA': nna_values[(interval, code)][index]}
+                            continue
                         values = cache.get(interval, analysis_type, parameters[interval][code])
                         current[code] = {field: vector[-1].item() for field, vector in values.items()}
                     cache.clear()
                 for analysis_type, code in entries:
                     values = {field: None if isinstance(value, float) and math.isnan(value) else value
                               for field, value in current[code].items()}
+                    if analysis_type == 'IVP':
+                        values['volumePriceLevelProfile_NearBoundaries'] = [values[f'NB{index}'] for index in range(10)]
                     if analysis_type == 'SWING':
                         values['SWINGS'] = [] if values['LSTIMESTAMP'] is None else [
                             (values['LSTIMESTAMP'], values['LSPRICE'], values['LSTYPE'])]

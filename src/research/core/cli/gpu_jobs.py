@@ -1,5 +1,4 @@
-"""Local offline GPU jobs. No IPC, database, network or executable JSON input."""
-from dataclasses import asdict
+"""Offline GPU jobs with validated local arrays or read-only market IPC."""
 import json
 import math
 from pathlib import Path
@@ -47,11 +46,12 @@ def prepare(project, name, kind):
     if not path.is_relative_to(base):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB'}
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     from ..simulation.gpu.strategy_registry import load_registry
-    load_registry(project).resolve(data.get('strategy'))
+    strategySpec = load_registry(project).resolve(data.get('strategy'))
+    registeredStrategy = strategySpec.build(project)
     if not isinstance(data.get('symbols'),dict) or not data['symbols']:
         raise ValueError('symbols must map symbol names to SymbolConfig settings')
     from ..simulation.gpu.engine import SymbolConfig
@@ -63,18 +63,22 @@ def prepare(project, name, kind):
         config.values();configs.append(config)
         if data['strategy']=='example_momentum' and config.order_type!='MARKET':
             raise ValueError('The CUDA example_momentum example supports MARKET orders only')
-    if len(configs)>1 and any(not c.isolated for c in configs):
-        raise ValueError('Multiple symbols require isolated margin')
+    if type(data.get('considerSlippage', False)) is not bool:
+        raise ValueError('considerSlippage must be boolean')
+    if getattr(registeredStrategy, 'contract', 'target') != 'orders' and any(getattr(c, 'direction', 'BOTH') != 'BOTH' for c in configs):
+        raise ValueError('Directional restrictions require a registered orders strategy')
     if sum(c.allocation_ratio for c in configs)>1+1e-12:
         raise ValueError('Symbol allocation ratios must sum to <= 1')
     source=data.get('data')
-    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports','market'}:
+    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports','market','depth','timestamps'}:
         raise ValueError('data requires prices+analysis, prices+kline (sma), or exports')
     paths={}
     if 'market' in source:
         from .gpu_market import validate_market
         paths = {'market': validate_market(data)}
     elif 'exports' in source:
+        if data.get('considerSlippage'):
+            raise ValueError('Slippage requires data.market or explicit depth arrays')
         if set(source)!={'exports'} or not isinstance(source['exports'],list) or len(source['exports'])!=len(configs):
             raise ValueError('exports needs one {data,descriptor} entry per symbol')
         paths['exports']=[]
@@ -84,9 +88,15 @@ def prepare(project, name, kind):
             paths['exports'].append((safe_path(project,entry['data'],'.npy'),safe_path(project,entry['descriptor'],'.json')))
     else:
         required={'prices','kline' if data['strategy']=='sma' else 'analysis'}
+        if 'timestamps' in source:
+            required.add('timestamps')
+        if data.get('considerSlippage'):
+            required.add('depth')
         if set(source)!=required:
             raise ValueError('data fields must be '+', '.join(sorted(required)))
         paths={key:safe_path(project,value,'.npy') for key,value in source.items()}
+        if getattr(registeredStrategy, 'contract', 'target') == 'orders' and 'timestamps' not in paths:
+            raise ValueError('Orders strategies require data.timestamps with absolute UTC seconds')
     initial=data.get('initialBalance',1000.)
     if type(initial) not in (int,float) or not math.isfinite(initial) or initial<=0:
         raise ValueError('initialBalance must be positive and finite')
@@ -103,6 +113,15 @@ def prepare(project, name, kind):
         if get_precision()!=32:raise ValueError('CLI optimization requires global FP32 precision')
         space=ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']],list(data['symbols']))
         OptimizerConfig(**data.get('optimizer',{}));ScoreConfig(**data.get('scoring',{}))
+        if {spec.name for spec in space.specs if spec.kind == 'strategy'} != set(strategySpec.parameter_names):
+            raise ValueError('Strategy parameterSpecs must match the registered strategy parameter names')
+        analysisSpecs = [spec for spec in space.specs if spec.kind == 'analysis']
+        if analysisSpecs and data['strategy'] != 'sma':
+            if 'market' not in paths:
+                raise ValueError('Indicator parameter search requires data.market raw histories; fixed exports cannot be recalculated')
+            from .gpu_market import AnalysisParameterBinding
+            binding = AnalysisParameterBinding(strategySpec.features, paths['market'].get('analysisSettings'))
+            binding.validate_specs(space.specs)
         if data['strategy']=='sma':
             samples=[spec for spec in space.specs if spec.kind=='analysis']
             if not samples or any(spec.name!='nSamples' or spec.decimals!=0 or spec.minimum<2 for spec in samples):
@@ -142,6 +161,17 @@ def _load_arrays(job, should_stop = None):
         if needed*2>min(int(free*.75),memory_limit-resident):
             raise MemoryError('GPU input conversion/stack estimate exceeds the job memory limit or 75% of free VRAM')
         return torch.tensor(numpy.asarray(array),dtype=dtype,device=device).contiguous()
+    if 'depth' in paths:
+        job['_depth'] = tensor(load(paths['depth']))
+        if job['_depth'].ndim == 2:
+            job['_depth'] = job['_depth'].unsqueeze(0)
+    if 'timestamps' in paths:
+        times = load(paths['timestamps'])
+        if times.dtype.kind not in ('i', 'u') or times.ndim != 1:
+            raise ValueError('timestamps must be a one-dimensional integer array of UTC seconds')
+        if numpy.any(times < 0) or numpy.any(times >= 2**63):
+            raise ValueError('timestamps must contain nonnegative int64 UTC seconds')
+        job['_timestamps'] = torch.tensor(numpy.asarray(times), dtype = torch.int64, device = device)
     name=data['strategy']
     from ..simulation.gpu.strategy_registry import load_registry
     strategy=load_registry(job['project']).resolve(name).build(job['project'])
@@ -164,6 +194,8 @@ def _load_arrays(job, should_stop = None):
                 raise ValueError('Export requires a valid OPENTIME column')
             times=numpy.asarray(array[:,time_index],dtype=numpy.float64)
             if not numpy.isfinite(times).all():raise ValueError('Export timestamps must be finite')
+            if numpy.any(times < 0) or numpy.any(times >= 2**63) or numpy.any(times != numpy.floor(times)):
+                raise ValueError('Export timestamps must contain nonnegative integer UTC seconds')
             order=numpy.argsort(times,kind='stable');times=times[order]
             if len(times)<2 or not (numpy.diff(times)>0).all():
                 raise ValueError('Export timestamps must be unique and sortable')
@@ -183,6 +215,7 @@ def _load_arrays(job, should_stop = None):
                 analyses.append(tensor(numpy.asarray(array[:,[mapping['OPENTIME']]],dtype=numpy.float64)-times[0]))
             else:analyses.append(columns(keys))
         prices=torch.stack(prices)
+        job['_timestamps'] = torch.tensor(timestamps, dtype = torch.int64, device = device)
         if name=='sma':raw=torch.stack(raws)
         else:analysis=torch.stack(analyses)
     else:
@@ -247,6 +280,7 @@ class GPUJobs:
             thread.join()
 
     def _run(self,job):
+        builder = None
         try:
             import torch
             from ..simulation.gpu.engine import GPUSimulator,STAT_FIELDS
@@ -259,7 +293,8 @@ class GPUJobs:
                     fixed=data.get('analysisParameters',{})
                     analysis=builder({symbol:fixed for symbol in data['symbols']})
                 result=GPUSimulator().evaluate(prices,analysis,data['parameters'],job['configs'],
-                    initial_balance=initial,strategy=strategy)
+                    initial_balance=initial,strategy=strategy, depth=job.get('_depth'),
+                    consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'))
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
                 output={'metrics':list(STAT_FIELDS),'candidates':rows}
@@ -269,6 +304,11 @@ class GPUJobs:
             with self._lock:
                 if type(error).__name__=='OptimizationCancelled':self._state['status']='STOPPED'
                 else:self._state.update(status='ERROR',error=str(error),errorType=type(error).__name__)
+        finally:
+            if builder is not None and callable(getattr(builder, 'close', None)):
+                builder.close()
+            job.pop('_depth', None)
+            job.pop('_timestamps', None)
 
 
 class OptimizationJobs:
@@ -288,7 +328,13 @@ class OptimizationJobs:
         code = job['input'].get('jobCode') or ('opt_' + uuid.uuid4().hex)
         if self.store.exists(code):
             raise ValueError('Optimization result code already exists.')
-        return self.manager.submit(code, lambda **callbacks: self._run(job, code, **callbacks))
+        def run(**callbacks):
+            try:
+                return self._run(job, code, **callbacks)
+            finally:
+                job.pop('_depth', None)
+                job.pop('_timestamps', None)
+        return self.manager.submit(code, run)
 
     def status(self, code = None):
         return self.manager.status(code)
@@ -348,9 +394,17 @@ class OptimizationJobs:
         objective = SimulationObjective(space, prices, job['configs'], strategy_parameters = names,
             analysis = analysis, analysis_builder = builder, strategy = strategy,
             scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
-            memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True)
-        result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
-            device = prices.device).run(should_stop = should_stop, progress = progress)
+            memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
+            depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
+            timestamps = job.get('_timestamps'))
+        if builder is not None and callable(getattr(builder, 'close', None)):
+            builder.memory_check = lambda: plan_update(objective.last_plan)
+        try:
+            result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
+                device = prices.device).run(should_stop = should_stop, progress = progress)
+        finally:
+            if builder is not None and callable(getattr(builder, 'close', None)):
+                builder.close()
         if should_stop():
             raise OptimizationCancelled()
         # Each saved target retains its independently configured symbol settings.
@@ -360,10 +414,11 @@ class OptimizationJobs:
             settings = {'leverage': config.leverage, 'isolated': config.isolated,
                 'orderType': config.order_type, 'orderOffset': config.order_offset,
                 'pslReentry': config.post_stop_loss_reentry,
-                'strategyType': data['strategy']}
+                'strategyType': data['strategy'], 'direction': getattr(config, 'direction', 'BOTH')}
             settings.update(parameterSpecs = data['parameterSpecs'], optimizer = data.get('optimizer', {}),
                 scoring = data.get('scoring', {}), initialBalance = data.get('initialBalance', 1000.),
                 symbols = data['symbols'], data = data['data'])
+            settings['considerSlippage'] = data.get('considerSlippage', False)
             if data['strategy'] == 'PATHFINDER':
                 settings.pop('strategyType')
                 settings['exitFunctionType'] = 'PATHFINDER'
@@ -371,11 +426,17 @@ class OptimizationJobs:
             for record in result.records:
                 strategyParams = {**record['tradeParams'].get('shared', {}), **record['tradeParams'].get(symbol, {})}
                 analysisParams = {**record['modelParams'].get('shared', {}), **record['modelParams'].get(symbol, {})}
+                if builder is not None and callable(getattr(builder, 'resolve_settings', None)):
+                    analysisParams = builder.resolve_settings({symbol: analysisParams})[symbol]
                 records.append({**record,
                     'tradeParams': [config.fsl_immediate, config.fsl_close],
                     'modelParams': {'strategy': strategyParams, 'analysis': analysisParams}})
                 if data['strategy'] == 'PATHFINDER':
                     records[-1]['modelParams'] = [strategyParams[name] for name in names]
+                    if analysisParams:
+                        records[-1]['modelParams'] = {'strategy': records[-1]['modelParams'], 'analysis': analysisParams}
+                    settings['analysisParameters'] = analysisParams
+                else:
                     settings['analysisParameters'] = analysisParams
             descriptor = {}
             if 'exports' in job['paths']:

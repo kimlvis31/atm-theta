@@ -1,0 +1,47 @@
+{
+  "jobCode": "market_pathfinder_joint_search",
+  "strategy": "PATHFINDER",
+  "data": {"market": {
+    "simulationRange": ["2024-07-01T00:00:00Z", "2024-07-04T00:00:00Z"],
+    "analysisSettings": {
+      "5": {"MST_0": {"nSamples": 5}},
+      "0": {"STS": {"MMACDFast": 3, "MMACDSlow": 7, "MMACDSignal": 3,
+        "DMIxADXNSamples": 5, "MFINSamples": 5, "WOINSamples": 4, "WOIBaseNSamples": 9,
+        "OSCScale": 1.0, "WMMACD": 1.0, "WMFI": 1.0, "WDMIxADX": 1.0, "WWOI": 1.0}}
+    }
+  }},
+  "symbols": {"BTCUSDT": {"isolated": true, "leverage": 1, "allocation_ratio": 1,
+    "price_precision": 1, "quantity_precision": 3, "quote_precision": 8}},
+  "initialBalance": 1000,
+  "memoryLimitMiB": 1024,
+  "parameterSpecs": [
+    {"name": "MST_Deadzone", "minimum": 0.05, "maximum": 0.2, "decimals": 4},
+    {"name": "MST_Bias", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Swap_Ratio_S", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Swap_Ratio_L", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Acc_Threshold_S", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "Acc_Threshold_L", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "TP_Threshold_S", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "TP_Threshold_L", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "Impulse_Span_S", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "Impulse_Span_L", "minimum": 0.3, "maximum": 0.3, "decimals": 4},
+    {"name": "Acc_Step_S", "minimum": 0.2, "maximum": 0.2, "decimals": 4},
+    {"name": "Acc_Step_L", "minimum": 0.2, "maximum": 0.2, "decimals": 4},
+    {"name": "TP_Step_S", "minimum": 0.2, "maximum": 0.2, "decimals": 4},
+    {"name": "TP_Step_L", "minimum": 0.2, "maximum": 0.2, "decimals": 4},
+    {"name": "Acc_MSTGain_S", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Acc_MSTGain_L", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "TP_MSTGain_S", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "TP_MSTGain_L", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Consec_Gain_S", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Consec_Gain_L", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Price_Gain_S", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Price_Gain_L", "minimum": 0, "maximum": 0, "decimals": 4},
+    {"name": "Loss_Threshold_S", "minimum": 0.02, "maximum": 0.02, "decimals": 4},
+    {"name": "Loss_Threshold_L", "minimum": 0.02, "maximum": 0.02, "decimals": 4},
+    {"name": "5.MST_0.nSamples", "minimum": 3, "maximum": 8, "decimals": 0, "kind": "analysis"},
+    {"name": "0.STS.MMACDFast", "minimum": 3, "maximum": 5, "decimals": 0, "kind": "analysis"}
+  ],
+  "optimizer": {"seeker_points": 4, "batch_size": 32, "max_steps": 10, "repetitions": 1},
+  "scoring": {"mode": "FINALBALANCE", "max_drawdown": 0.3}
+}

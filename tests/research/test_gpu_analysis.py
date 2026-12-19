@@ -243,9 +243,11 @@ class GPUAnalysisTests(unittest.TestCase):
     def testUnsupportedCalculationsParametersShapesAndInputMutationFailExplicitly(self):
         tables = cudaTables(marketRows(12))
         cache = AnalysisCache({0: tables}, PRECISIONS, precision = 64)
-        for code in ('NNA', 'IVP', 'unknown'):
+        for code in ('NNA', 'unknown'):
             with self.assertRaisesRegex(NotImplementedError, 'not supported'):
                 cache.get(0, code, {})
+        with self.assertRaisesRegex(ValueError, 'IVP requires exactly'):
+            cache.get(0, 'IVP', {})
         for params in ({'nSamples': 1}, {'nSamples': 2.5}, {'nSamples': True}, {'nSamples': 5, 'extra': 1}):
             with self.assertRaises(ValueError):
                 cache.get(0, 'SMA', params)
@@ -265,7 +267,7 @@ class GPUAnalysisTests(unittest.TestCase):
 
     def testExplicitIVPHybridMatchesCPUProfilesRebinningScipyPeaksAndMissingBoundaries(self):
         import numpy as np
-        from research.core.simulation.gpu import analysis
+        from research.core.simulation.gpu import ivp
         module = importlib.import_module('data.common.market-analysis.interpreted_volume_profile.analysis')
         params = {'nSamples': 5, 'gammaFactor': .05, 'deltaFactor': 1., 'prominence': .1, 'distance': 5, 'height': .5}
         for missing in (False, True):
@@ -279,31 +281,40 @@ class GPUAnalysisTests(unittest.TestCase):
                     row[7] = None
             klines = cudaTables(tables)['kline']
             records, expected, position, divisions = {}, [], [0], set()
+            expectedProfileCalls = [0]
             def advance(index):
                 while position[0] <= index:
                     timestamp = position[0] * 60
                     module.generate(0, PRECISIONS, timestamp, tables['kline'], analysisResults = records, **params)
                     result = records[timestamp]
                     expected.append(result['volumePriceLevelProfile_NearBoundaries'])
+                    if result['volumePriceLevelProfile'] is not None:
+                        expectedProfileCalls[0] += 1
                     if result['divisionHeight'] is not None:
                         divisions.add(result['divisionHeight'])
                     if len(records) > 2:
                         del records[min(records)]
                     position[0] += 1
                 return records[index * 60]
-            originalCompile = analysis.compile_kernel
+            originalCompile = ivp.compile_kernel
+            profileCalls = [0]
             def compileProfile(source, name, *, device):
-                self.assertEqual(name, 'update_ivp_profile')
                 original = originalCompile(source, name, device = device)
+                if name != 'update_ivp_profile':
+                    return original
                 def launch(grid, block, args):
                     original(grid, block, args)
+                    profileCalls[0] += 1
                     record = advance(args[3].value)
                     profile = record['volumePriceLevelProfile']
                     torch.testing.assert_close(args[2].cpu(), torch.from_numpy(profile), rtol = 1.e-12, atol = 1.e-10)
                 return launch
-            with self.subTest(missing = missing), mock.patch.object(analysis, 'compile_kernel', side_effect = compileProfile):
+            with self.subTest(missing = missing), mock.patch.object(ivp, 'compile_kernel', side_effect = compileProfile):
                 actual = precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64)
             advance(klines.shape[0] - 1)
+            self.assertGreater(profileCalls[0], 0)
+            self.assertEqual(profileCalls[0], expectedProfileCalls[0])
+            self.assertLessEqual(profileCalls[0], len(tables['kline']) - params['nSamples'] + 1)
             self.assertGreater(len(divisions), 2)
             self.assertTrue(any(any(value is not None for value in row) for row in expected))
             for index, (name, values) in enumerate(actual.items()):
@@ -349,3 +360,132 @@ class GPUAnalysisTests(unittest.TestCase):
             precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64, max_profile_bytes = 1)
         with self.assertRaisesRegex(ValueError, 'max_output_bytes'):
             precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64, max_output_bytes = 1)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class CausalMixedNNATests(unittest.TestCase):
+    def testMixedTimeframeWindowsIncludeCurrentBarWithoutFutureRows(self):
+        from common.market_data import aggregators
+        from common import auxiliaries
+        from common.neural_networks.features import buildInputTensor
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.nna import market_windows
+        inputs = [
+            {'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'},
+            {'source': 'aggregated', 'target': 'kline', 'field': 'HIGHPRICE', 'intervalID': 1, 'normalization': 'none'},
+            {'source': 'aggregated', 'target': 'kline', 'field': 'VOLBASE', 'intervalID': 2, 'normalization': 'none'}]
+        class Model:
+            def getInputs(self): return inputs
+            def getNKlines(self): return 3
+        raw = marketRows(24)
+        context = prepare_market({'BTCUSDT': raw}, {'BTCUSDT': PRECISIONS},
+            (FeatureSpec('time', 0, 'timestamp', 0, closed = False),), models = {'model': Model()})
+        aggregated = {interval: {'kline': {}} for interval in (1, 2)}
+        closed = {interval: {} for interval in (1, 2)}
+        try:
+            for index, timestamp in enumerate(raw['kline']):
+                for interval in (1, 2):
+                    opening = auxiliaries.getNextIntervalTickTimestamp(interval, timestamp, nTicks = 0)
+                    aggregators.aggregator_kline(raw['kline'], aggregated[interval]['kline'], closed[interval],
+                                                 timestamp, opening, interval, PRECISIONS)
+                actual = market_windows(context, 'BTCUSDT', Model(), [index])[0]
+                expected = buildInputTensor(inputs, 3, timestamp, raw, aggregated)
+                if expected is None:
+                    self.assertFalse(bool(torch.isfinite(actual).all()))
+                else:
+                    torch.testing.assert_close(actual.cpu().float(), expected, rtol = 0, atol = 0)
+            before = market_windows(context, 'BTCUSDT', Model(), [12]).clone()
+            context.states['BTCUSDT']['tensors']['kline'][20:, 3] = 1.e12
+            after = market_windows(context, 'BTCUSDT', Model(), [12])
+            torch.testing.assert_close(before, after, equal_nan = True, rtol = 0, atol = 0)
+        finally:
+            context.clear()
+
+    def testNNAScoresAreConnectedToOrdinaryPipelineAndPreserveMissing(self):
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        class Model:
+            def getInputs(self):
+                return [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'minmax'},
+                        {'source': 'aggregated', 'target': 'kline', 'field': 'HIGHPRICE', 'intervalID': 1, 'normalization': 'minmax'}]
+            def getNKlines(self): return 2
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData):
+                return torch.sigmoid(inputData.mean(dim = (1, 2)))[:, None]
+        raw = marketRows(15)
+        feature = FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA',
+                              (('nnCode', 'saved'), ('alpha', .5), ('beta', 2)), closed = False)
+        result = build_analysis({'BTCUSDT': raw}, {'BTCUSDT': PRECISIONS}, (feature,), models = {'saved': Model()})
+        self.assertTrue(bool(torch.isnan(result.features[0, :3, 0]).all()))
+        self.assertTrue(bool(torch.isfinite(result.features[0, 3:, 0]).all()))
+        raw['kline'][600][5] = None
+        result = build_analysis({'BTCUSDT': raw}, {'BTCUSDT': PRECISIONS}, (feature,), models = {'saved': Model()})
+        self.assertTrue(bool(torch.isnan(result.features[0, 10:12, 0]).all()))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class NNAIndicatorInputTests(unittest.TestCase):
+    def testFormingIndicatorsMatchOriginalCPUInputsAndInferenceAtEveryMinute(self):
+        from common import auxiliaries
+        from common.market_data import aggregators
+        from common.neural_networks.features import buildInputTensor, evaluateNNA
+        from common.neural_networks.inference import createModel, createInferenceModel
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.nna import precompute_market_nna
+        inputs = [
+            {'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'minmax'},
+            {'source': 'analysis', 'target': 'EMA_0', 'field': 'EMA', 'intervalID': 1, 'normalization': 'zscore'},
+            {'source': 'analysis', 'target': 'SMA_0', 'field': 'SMA', 'intervalID': 2, 'normalization': 'maxabs'}]
+        metadata = {'formatVersion': 2, 'neuralNetworkType': 'MLP', 'analysisScope': 'combined',
+                    'nKlines': 3, 'hiddenSize': 5, 'inputs': inputs, 'device': 'cpu'}
+        initialized = createModel(metadata)
+        with torch.no_grad():
+            for index, parameter in enumerate(initialized.parameters()):
+                parameter.fill_(.01 * (index + 1))
+        metadata['stateDict'] = initialized.state_dict()
+        cpu = createInferenceModel(metadata, device = 'cpu')
+        gpu = createInferenceModel(metadata, device = 'cuda')
+        raw = marketRows(36)
+        raw['kline'][27 * 60][5] = None
+        indicators = {1: ('EMA', 'EMA_0', importlib.import_module('data.common.market-analysis.moving_average_exponential.analysis')),
+                      2: ('SMA', 'SMA_0', importlib.import_module('data.common.market-analysis.moving_average_simple.analysis'))}
+        aggregated = {interval: {'kline': {}, code: {}} for interval, (_, code, _) in indicators.items()}
+        closed = {interval: {} for interval in indicators}
+        expected_windows, expected_scores = [], []
+        for timestamp in raw['kline']:
+            for interval, (_, code, module) in indicators.items():
+                opening = auxiliaries.getNextIntervalTickTimestamp(interval, timestamp, nTicks = 0)
+                aggregators.aggregator_kline(raw['kline'], aggregated[interval]['kline'], closed[interval],
+                                             timestamp, opening, interval, PRECISIONS)
+                module.generate(intervalID = interval, precisions = PRECISIONS, timestamp = opening,
+                                klines = aggregated[interval]['kline'], nSamples = 3,
+                                analysisResults = aggregated[interval][code])
+            expected_windows.append(buildInputTensor(inputs, 3, timestamp, raw, aggregated))
+            expected_scores.append(evaluateNNA(cpu, timestamp, raw, aggregated, {}, .5, 2))
+        parameters = {'BTCUSDT': {1: {'EMA_0': {'nSamples': 3}}, 2: {'SMA_0': {'nSamples': 3}}}}
+        context = prepare_market({'BTCUSDT': raw}, {'BTCUSDT': PRECISIONS},
+            (FeatureSpec('timestamp', 0, 'timestamp', 0, closed = False),), models = {'saved': gpu},
+            analysis_parameters = parameters)
+        original = gpu.forward
+        cursor = [0]
+        def forward(inputData):
+            for offset, actual in enumerate(inputData):
+                expected = expected_windows[cursor[0] + offset]
+                if expected is None:
+                    self.assertTrue(bool((actual == 0).all()))
+                else:
+                    torch.testing.assert_close(actual.cpu(), expected, rtol = 1.e-5, atol = 1.e-6)
+            cursor[0] += len(inputData)
+            return original(inputData = inputData)
+        try:
+            with mock.patch.object(gpu, 'forward', side_effect = forward):
+                actual = precompute_market_nna(context, 'BTCUSDT', {'nnCode': 'saved', 'alpha': .5, 'beta': 2}, batch_size = 5)['NNA']
+            expected = torch.tensor([float('nan') if value is None else value for value in expected_scores], dtype = torch.float64)
+            torch.testing.assert_close(actual.cpu(), expected, equal_nan = True, rtol = 0, atol = 2.e-5)
+            self.assertEqual(cursor[0], len(raw['kline']))
+            self.assertTrue(bool(torch.isfinite(actual[20:27]).all()))
+            self.assertTrue(bool(torch.isnan(actual[27]).all()))
+        finally:
+            context.clear()

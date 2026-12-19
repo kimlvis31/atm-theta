@@ -171,7 +171,7 @@ class SimulationPlan:
     largest_group: int
     analysis_tensor_bytes: int
     estimated_gpu_additional_bytes: int
-    estimation_note: str = 'Excludes analysis-builder scratch, CUDA compilation, and allocator overhead.'
+    estimation_note: str = 'Excludes analysis-builder scratch, kernel-local order scratch, CUDA compilation, and allocator overhead.'
 
 
 class SimulationObjective:
@@ -188,7 +188,8 @@ class SimulationObjective:
     def __init__(self, space, prices, configs, *, strategy_parameters, analysis = None,
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
-                 plan_callback = None, record_metrics = False):
+                 plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
+                 timestamps = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.prices = prices
@@ -198,6 +199,11 @@ class SimulationObjective:
         self.analysisBuilder = analysis_builder
         self.strategy = strategy
         self.scoring = scoring or ScoreConfig()
+        self.depth = depth
+        self.timestamps = timestamps
+        if type(consider_slippage) is not bool:
+            raise ValueError('consider_slippage must be boolean.')
+        self.considerSlippage = consider_slippage
         self.initialBalance = initial_balance
         self.simulator = simulator or GPUSimulator()
         self.memoryLimit = memory_limit_bytes
@@ -244,6 +250,8 @@ class SimulationObjective:
         itemSize = precision // 8
         features = self.strategy.feature_count if self.strategy is not None else 2
         states = self.strategy.state_size if self.strategy is not None else 1
+        if self.strategy is not None and getattr(self.strategy, 'contract', 'target') in ('intent', 'orders'):
+            states += 3
         analysisBytes = symbols * bars * features * itemSize
         largest = max(sizes)
         # Candidate sort/gather, index map and score buffers scale with C*P;
@@ -317,9 +325,13 @@ class SimulationObjective:
             checkStop()
             batch = self.space.strategy_tensor(orderedCandidates[start:stop], self.names).to(calculationDtype)
             checkStop()
+            options = {} if self.depth is None and not self.considerSlippage else {
+                'depth': self.depth, 'consider_slippage': self.considerSlippage}
+            if self.timestamps is not None:
+                options['timestamps'] = self.timestamps
             result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
                                                initial_balance = self.initialBalance,
-                                               strategy = self.strategy, precision = precision)
+                                               strategy = self.strategy, precision = precision, **options)
             groupScores = score_results(result, self.initialBalance, self.scoring)
             scores[start:stop] = groupScores
             # Retain only the winning statistics while they are already available.

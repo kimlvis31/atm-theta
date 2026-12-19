@@ -18,6 +18,7 @@ class ResearchCommands:
             'optimization start --file NAME.json | optimization list|queue | optimization status|result|pause|resume|cancel [CODE]\n'
             'simulation gpu start --file NAME.json | simulation gpu status|result|stop\n'
             'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
+            'optimization indicator fields: interval.analysisCode.parameter (data.market.analysisSettings)\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},

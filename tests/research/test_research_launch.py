@@ -448,6 +448,10 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self.addCleanup(reader.terminate, 'MAIN')
         start = 1719792000
         bars = 1440 if os.environ.get('ATM_RESEARCH_DAY') == 'confirm' else 240
+        portfolio = os.environ.get('ATM_RESEARCH_PORTFOLIO', '')
+        self.assertIn(portfolio, ('', 'cross', 'mixed', 'isolated'))
+        symbols = ('BTCUSDT', 'ETHUSDT') if portfolio else ('BTCUSDT',)
+        slipped = os.environ.get('ATM_RESEARCH_SLIPPAGE') == 'confirm'
         target = (start, start + bars * 60 - 1)
         replies = {}
         def received(responder, requestID, functionResult):
@@ -455,8 +459,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             replies[requestID] = functionResult
         begin = time.perf_counter()
         requests = {source.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'fetchMarketData',
-                                   functionParams = {'symbol': 'BTCUSDT', 'target': table, 'fetchRange': target},
-                                   farrHandler = received): table
+                                   functionParams = {'symbol': symbol, 'target': table, 'fetchRange': target},
+                                   farrHandler = received): (symbol, table)
+                    for symbol in symbols
                     for table in ('kline', 'depth', 'metric', 'aggTrade')}
         self.assertNotIn(None, requests)
         while len(replies) != len(requests) and time.perf_counter() - begin < 45:
@@ -478,7 +483,22 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         from test_simulation_paths import _MemoryIPC, _complete
         from statistics import median
         import torch
-        rows = {requests[rid]: reply['data'] for rid, reply in replies.items()}
+        market = {symbol: {} for symbol in symbols}
+        for rid, reply in replies.items():
+            symbol, table = requests[rid]
+            market[symbol][table] = reply['data']
+        rows = market['BTCUSDT']
+        class SymbolIPC(_MemoryIPC):
+            def respond(self):
+                pending, self.pending = self.pending, []
+                for request in pending:
+                    self.rows = market[request[3].get('symbol', 'BTCUSDT')]
+                    self.pending.append(request)
+                    super().respond()
+        if os.environ.get('ATM_RESEARCH_PRECISION') == 'confirm':
+            self._measurePrecision(rows)
+        if os.environ.get('ATM_RESEARCH_IVP') == 'confirm':
+            self._measureIVP(rows)
         pathfinder = os.environ.get('ATM_RESEARCH_PATHFINDER') == 'confirm'
         saved = {}
         timings = {'CPU': [], 'GPU': []}
@@ -488,7 +508,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             data = readInput(PROJECT, 'simulation', 'example.json')
             span = [start, start + bars * 60]
             data.update(device = device, simulationCode = 'replay_' + device, simulationRange = span,
-                        considerSlippage = False)
+                        considerSlippage = slipped)
             position = data['positions']['BTCUSDT']
             position['dataRanges'] = {key: [list(target)] for key in rows}
             position['firstOpenTSs'] = dict.fromkeys(rows, start)
@@ -510,7 +530,23 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 tc.pop('teff_functionParams')
                 tc.update(strategyType = 'example_momentum',
                           strategyParams = {'threshold': .0001, 'quantity': .001})
-            ipc = _MemoryIPC(rows)
+            if portfolio:
+                import copy
+                asset = data['assets']['USDT']
+                asset.update(_positionSymbols = list(symbols), _positionSymbols_crossed = [],
+                             _positionSymbols_isolated = [])
+                for symbol in symbols:
+                    isolated = portfolio == 'isolated' or (portfolio == 'mixed' and symbol == 'ETHUSDT')
+                    asset['_positionSymbols_isolated' if isolated else '_positionSymbols_crossed'].append(symbol)
+                    entry = copy.deepcopy(position)
+                    entry.update(isolated = isolated, assumedRatio = .5, weightedAssumedRatio = .5,
+                                 tradeConfigurationCode = symbol)
+                    if symbol == 'ETHUSDT':
+                        entry['precisions']['price'] = 2
+                    data['positions'][symbol] = entry
+                    data['tradeConfigurations'][symbol] = dict(tc, isolated = isolated)
+                del data['tradeConfigurations']['PASSIVE']
+            ipc = SymbolIPC(rows) if portfolio else _MemoryIPC(rows)
             params = validate(data)
             if device == 'GPU':
                 torch.cuda.synchronize()
@@ -535,6 +571,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     peaks.append(torch.cuda.max_memory_allocated() - before)
             records = [values for _, function, values in ipc.requests if function == 'saveSimulationData']
             self.assertEqual(len(records), 1)
+            if portfolio:
+                self.assertEqual({log['positionSymbol'] for log in records[0]['tradeLogs']}, set(symbols))
             if device in saved:
                 self.assertEqual(records[0], saved[device])
             saved[device] = records[0]
@@ -563,6 +601,62 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self._benchmarkFeatures(rows)
         if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
             self._benchmarkFiles(saved['GPU'], source)
+
+    def _measureIVP(self, rows):
+        import subprocess
+        import torch
+        from statistics import median
+        from research.core.simulation.gpu import analysis
+        from test_gpu_analysis import cudaTables
+        revision = '6df77528cd5f6cf2be5cf304563d8e0474ff8418'
+        path = 'src/research/core/simulation/gpu/analysis.py'
+        original = subprocess.check_output(['git', 'show', revision + ':' + path], cwd = PROJECT)
+        namespace = {'__file__': str(PROJECT / path), '__package__': analysis.__package__,
+                     '__name__': analysis.__package__ + '.previous_analysis'}
+        exec(compile(original, str(PROJECT / path), 'exec'), namespace)
+        params = {'nSamples': 30, 'gammaFactor': .05, 'deltaFactor': 1.,
+                  'prominence': .1, 'distance': 5, 'height': .5}
+        table = cudaTables({'kline': {row[0]: row for row in rows['kline']}})['kline']
+        timings = {'previous': [], 'current': []}
+        reference = None
+        for name in ('previous', 'current', 'current', 'previous') * 3:
+            call = namespace['precompute_ivp_hybrid'] if name == 'previous' else analysis.precompute_ivp_hybrid
+            torch.cuda.synchronize()
+            begin = time.perf_counter()
+            output = call(table, {'price': 1, 'quantity': 3, 'quote': 8}, params, precision = 64)
+            torch.cuda.synchronize()
+            timings[name].append(1000 * (time.perf_counter() - begin))
+            if reference is None:
+                reference = output
+                self.assertTrue(any(bool(torch.isfinite(values).any()) for values in output.values()))
+            torch.testing.assert_close(output, reference, equal_nan = True, atol = 0, rtol = 0)
+        for name, samples in timings.items():
+            ms = median(samples[1:])
+            print('RESEARCH_IVP', name, 'median_ms', round(ms, 3), 'KIPS', round(len(table) / ms, 3))
+
+    def _measurePrecision(self, rows):
+        """Check actual exchange tick resolution before enabling a global arithmetic format."""
+        import torch
+        values = torch.tensor([row[2:6] for row in rows['kline']], dtype = torch.float64, device = 'cuda')
+        amounts = torch.tensor([row[8] for row in rows['kline']], dtype = torch.float64, device = 'cuda')
+        depth = torch.tensor([row[2:14] for row in rows['depth'] if None not in row[2:14]],
+                             dtype = torch.float64, device = 'cuda')
+        self.assertTrue(torch.isfinite(values).all().item())
+        self.assertTrue(torch.isfinite(amounts).all().item())
+        self.assertTrue(torch.isfinite(depth).all().item())
+        self.assertGreater(depth.numel(), 0)
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            candidate = values.to(dtype)
+            tick = (values * 10).round()
+            restored = (candidate.double() * 10).round()
+            changed = int((tick != restored).sum())
+            lost = int((candidate == (values + .1).to(dtype)).sum())
+            amountOverflow = int((~torch.isfinite(amounts.to(dtype))).sum())
+            depthOverflow = int((~torch.isfinite(depth.to(dtype))).sum())
+            print('RESEARCH_PRECISION', str(dtype), 'prices', values.numel(), 'changed', changed,
+                  'lost_tick', lost, 'volume_overflow', amountOverflow, 'depth_overflow', depthOverflow)
+            if dtype == torch.float32:
+                self.assertEqual((changed, lost, amountOverflow, depthOverflow), (0, 0, 0, 0))
 
     def _benchmarkFeatures(self, rows):
         import torch
@@ -637,7 +731,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertCountEqual([p.suffix for p in Path(root).rglob('*') if p.is_file()],
                                   ['.bin', '.json', '.tc'])
             print('RESEARCH_SEARCH_AND_RELOAD_MS', round(1000 * (time.perf_counter() - begin), 3))
-            # Synthetic serialization check only. Do not run another search.
+            # Check the legacy TEF export contract separately from the real joint search.
             settings = target['config']
             settings.pop('strategyType')
             settings['exitFunctionType'] = 'PATHFINDER'
@@ -649,3 +743,33 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertEqual(tc['teff_functionType'], 'PATHFINDER')
             self.assertEqual(tc['teff_functionParams'], values)
             self.assertNotIn('strategyParams', tc)
+            for filename in ('example.json', 'example_pathfinder_market.json'):
+                job = gpu_jobs.prepare(PROJECT, filename, 'optimization')
+                job['ipcA'] = ipc
+                jobs = gpu_jobs.OptimizationJobs(root)
+                begin = time.perf_counter()
+                try:
+                    code = jobs.start(job)
+                    while time.perf_counter() - begin < 90:
+                        ipc.processFARRs()
+                        if jobs.status(code)['state'] in ('completed', 'failed', 'cancelled'):
+                            break
+                        time.sleep(.002)
+                    self.assertEqual(jobs.status(code)['state'], 'completed', jobs.status(code))
+                finally:
+                    jobs.close()
+                target = result.read(code)['results']['0']
+                self.assertEqual(target['bestResult'], target['records'][-1])
+                tc = result.read_trade_config(code, 0)
+                if filename == 'example_pathfinder_market.json':
+                    parameters = target['config']['analysisParameters']
+                    self.assertIn(parameters['5']['MST_0']['nSamples'], range(3, 9))
+                    self.assertIn(parameters['0']['STS']['MMACDFast'], range(3, 6))
+                    for record in target['records']:
+                        self.assertIn(record['modelParams']['analysis']['5']['MST_0']['nSamples'], range(3, 9))
+                        self.assertIn(record['modelParams']['analysis']['0']['STS']['MMACDFast'], range(3, 6))
+                    self.assertEqual(parameters, target['bestResult']['modelParams']['analysis'])
+                    self.assertEqual(tc['teff_functionParams'], target['bestResult']['modelParams']['strategy'])
+                else:
+                    self.assertEqual(tc['strategyType'], 'sma')
+                print('RESEARCH_EXAMPLE_MS', filename, round(1000 * (time.perf_counter() - begin), 3))

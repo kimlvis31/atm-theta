@@ -73,10 +73,12 @@ class OptimizationResultStore:
                 raise ValueError('Optimization improvement record fields must match Seeker results.')
             st, best = item['config'], item['bestResult']
             exports[str(target)] = {'leverage': st['leverage'], 'isolated': st['isolated'],
-                'direction': 'BOTH', 'orderType': st['orderType'], 'orderOffset': st['orderOffset'],
+                'direction': st.get('direction', 'BOTH'), 'orderType': st['orderType'], 'orderOffset': st['orderOffset'],
                 'fullStopLossImmediate': best['tradeParams'][0],
                 'fullStopLossClose': best['tradeParams'][1], 'postStopLossReentry': st['pslReentry'],
-                'teff_functionType': st.get('exitFunctionType'), 'teff_functionParams': list(best['modelParams'])}
+                'teff_functionType': st.get('exitFunctionType'),
+                'teff_functionParams': list(best['modelParams']['strategy'] if isinstance(best['modelParams'], dict) and
+                                          'strategy' in best['modelParams'] else best['modelParams'])}
             if 'strategyType' in st:
                 exports[str(target)].pop('teff_functionType')
                 exports[str(target)].pop('teff_functionParams')

@@ -47,7 +47,7 @@ class Simulation:
         # Saved results do not reference market history or CPU analysis caches.
         for name in ('data_raw', 'data_agg', 'data_timestamps', 'lastClosedAggregations',
                      'lastClosedAggregations_timestamps', 'analysisKwargs',
-                     'neuralNetworkInputCaches', 'combinedEngines', 'combinedLinearized'):
+                     'neuralNetworkInputCaches', 'neuralNetworks', 'combinedEngines', 'combinedLinearized'):
             container = getattr(self, '_Simulation__' + name, None)
             if container is not None:
                 container.clear()
@@ -66,8 +66,6 @@ class Simulation:
         from .gpu.pipeline import build_analysis
         from .gpu.strategy_registry import load_registry, bind_analysis_features
         from common.trade_core import fees, margin
-        if self.__considerSlippage:
-            raise ValueError('GPU Simulation does not support slippage')
         definitions = self.__positions_def
         quotes = {definition['quoteAsset'] for definition in definitions.values()}
         if len(quotes) != 1 or len(self.__assets) != 1:
@@ -81,8 +79,6 @@ class Simulation:
         for symbol, definition in definitions.items():
             tc = self.__tradeConfigurations[definition['tradeConfigurationCode']]
             name = tc.get('strategyType', 'tef')
-            if tc.get('direction', 'BOTH') != 'BOTH':
-                raise ValueError('GPU Simulation currently requires BOTH trading direction')
             if name == 'tef':
                 name = tc['teff_functionType']
             spec = registry.resolve(name)
@@ -96,7 +92,7 @@ class Simulation:
                 market_fee=table['MARKET'].get(quote, table['MARKET']['DEFAULT']),
                 limit_fee=table['LIMIT'].get(quote, table['LIMIT']['DEFAULT']), order_type=tc['orderType'],
                 order_offset=tc['orderOffset'] or 0, fsl_immediate=tc['fullStopLossImmediate'],
-                fsl_close=tc['fullStopLossClose'], post_stop_loss_reentry=tc['postStopLossReentry'],
+                fsl_close=tc['fullStopLossClose'], post_stop_loss_reentry=tc['postStopLossReentry'], direction=tc.get('direction', 'BOTH'),
                 maintenance_tiers=tuple((r[1],r[2],r[4],r[5]) for r in margin._LEVERAGEMARGINTABLE[symbol])))
         if len({spec.name for spec in specifications}) != 1:
             raise ValueError('GPU Simulation requires the same registered strategy for all symbols')
@@ -116,7 +112,8 @@ class Simulation:
             raise RuntimeError('GPU Simulation requires an available CUDA device')
         free_device_bytes, _ = torch.cuda.mem_get_info()
         strategy = spec.build(self.path_project)
-        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract)
+        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract,
+                                         max_handlers = strategy.max_handlers)
         timestamps = tuple(sorted(next(iter(replay_raw.values()))['kline']))
         report_capacity = min(bars, timestamps[-1] // 3600 - timestamps[0] // 3600 + 1)
         # reports.py allocates hourly rows, a summary, a count and int64 timestamps.
@@ -127,8 +124,15 @@ class Simulation:
             raise MemoryError('GPU replay event trace exceeds current available CUDA-memory budget')
         # Reserve trace allocation before allowing analysis intermediates to grow.
         analysis_budget = device_budget - event_bytes
+        analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
+                               for symbol, definition in definitions.items()}
+        from .gpu.nna import load_nna_models
+        models = load_nna_models(self.path_project, bound_features[0],
+                                 analysis_parameters = analysis_parameters,
+                                 include_configured = bool(self.__analysisExport))
         prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-            bound_features[0], precision=64, max_bytes=analysis_budget)
+            bound_features[0], precision=64, max_bytes=analysis_budget,
+            analysis_parameters=analysis_parameters, models=models)
         if self.__analysisExport:
             from .gpu.exports import build_exports
             export_configurations = {}
@@ -137,12 +141,20 @@ class Simulation:
                 analyzer['combined'] = self.__currencyAnalysisConfigurations[definition['currencyAnalysisConfigurationCode']].get('combined')
                 export_configurations[symbol] = analyzer
             exports = build_exports(replay_raw, {symbol: definition['precisions'] for symbol, definition in definitions.items()},
-                                    export_configurations, max_bytes = analysis_budget)
+                                    export_configurations, max_bytes = analysis_budget, models = models)
             for symbol, exported in exports.items():
                 self.__positions[symbol]['AE'] = exported
+        depth = None
+        if self.__considerSlippage:
+            depth = torch.tensor([[[float('nan') if value is None else value
+                                    for value in replay_raw[symbol]['depth'][timestamp][2:14]] +
+                                   [replay_raw[symbol]['depth'][timestamp][15]]
+                                   for timestamp in prepared.timestamps] for symbol in prepared.symbols],
+                                 dtype = torch.float64, device = prepared.prices.device)
         result = GPUSimulator().evaluate(prepared.prices, prepared.features,
             torch.tensor([parameters], dtype=torch.float64, device=prepared.prices.device), configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=64,
-            record_events=True)
+            record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
+            timestamps=torch.tensor(prepared.timestamps, dtype=torch.int64, device=prepared.prices.device))
         self.__gpuReplay = dict(timestamps = prepared.timestamps, symbols = prepared.symbols,
             result = result, quote = quote, quote_precision = configs[0].quote_precision)

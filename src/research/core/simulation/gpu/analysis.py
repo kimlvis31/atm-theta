@@ -30,6 +30,7 @@ _PACKAGES = {
     'MMACD': ('multi_moving_average_convergence_divergence', ('MMACD', 'SIGNAL', 'MSDELTA', 'MSDELTA_ABSMA', 'MSDELTA_ABSMAREL')),
     'PSAR': ('parabolic_stop_and_reverse', ('PD', 'PDReversed', 'AF', 'EP', 'PSAR', 'DCC')),
     'SWING': ('swing', ('LSTIMESTAMP', 'LSPRICE', 'LSTYPE')),
+    'IVP': ('interpreted_volume_profile', tuple(f'NB{index}' for index in range(10))),
     'TPD': ('temporal_probability_distribution', ('LASTERM_PD', 'TERMSUM_INCREMENTAL', 'TERMSUM_DECREMENTAL', 'BIAS', 'TPD', 'TPD_ABSMA', 'TPD_ABSMAREL')),
 }
 _STS_INTS = ('MMACDFast', 'MMACDSlow', 'MMACDSignal', 'DMIxADXNSamples', 'MFINSamples', 'WOINSamples', 'WOIBaseNSamples')
@@ -331,6 +332,23 @@ class AnalysisCache:
             raise ValueError('Unknown market interval: ' + str(intervalID))
         if any(table._version != version for table, version in self._versions):
             raise ValueError('Market inputs changed; create a new AnalysisCache for corrected data')
+        if analysisType == 'IVP':
+            normalized = dict(params)
+            normalized.pop('analysisCode', None)
+            key = (intervalID, analysisType, tuple(sorted(normalized.items())))
+            if key in self._entries:
+                self._entries.move_to_end(key)
+                return self._entries[key][0]
+            result = precompute_ivp_hybrid(self.market[intervalID]['kline'], self.precisions, normalized,
+                precision = self.precision, max_profile_bytes = self.max_bytes // 2,
+                max_output_bytes = self.max_bytes // 2)
+            size = sum(value.numel() * value.element_size() for value in result.values())
+            while self._entries and (self.nbytes + size > self.max_bytes or len(self._entries) >= self.max_entries):
+                _, (_, removed) = self._entries.popitem(last = False)
+                self.nbytes -= removed
+            self._entries[key] = (result, size)
+            self.nbytes += size
+            return result
         keyParams, packed = self._parameters(analysisType, params)
         limits = torch.finfo(self.dtype)
         smallest = limits.tiny * limits.eps
@@ -473,26 +491,19 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
 def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
                           max_profile_bytes = 64 * 1024 * 1024,
                           max_output_bytes = 512 * 1024 * 1024):
-    """Exact float64 CUDA profiles with the original CPU SciPy filter/peaks.
+    """CUDA-only IVP profiles, Gaussian filtering and boundary selection.
 
-    This is explicitly a hybrid path: Python determines the original decimal
-    bin layout, CUDA accumulates/rebins each profile, and that single profile is
-    copied to CPU for the identical gaussian_filter1d/find_peaks processing.
-    Only previous/current GPU profiles are retained, never [bars,bins] history.
-    The byte limits bound GPU profile ownership and the returned [10,bars]
-    float64 result. CPU metadata, one profile and SciPy workspace are additional.
+    The historical function name remains compatible with existing callers.
+    Only profile allocation metadata is returned to the host.
     """
-    import numpy as np
-    import scipy.ndimage
-    import scipy.signal
     if precision is None:
         from .precision import get_precision
         precision = get_precision()
     if type(precision) is not int or precision != 64:
-        raise NotImplementedError('Exact IVP hybrid profiles support precision=64 only')
+        raise NotImplementedError('Exact CUDA IVP profiles support precision=64 only')
     if (not isinstance(klines, torch.Tensor) or klines.device.type != 'cuda' or
         klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
-        raise ValueError('IVP hybrid klines must be CUDA float64 [bars, CPU market columns]')
+        raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns]')
     for name, limit in (('max_profile_bytes', max_profile_bytes), ('max_output_bytes', max_output_bytes)):
         if type(limit) is not int or limit <= 0:
             raise ValueError(name + ' must be a positive integer')
@@ -501,6 +512,7 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
         raise ValueError('IVP price precision must be an integer from 0 to 12')
     values = dict(params)
     values.pop('analysisCode', None)
+    values.pop('lineIndex', None)
     required = {'nSamples', 'gammaFactor', 'deltaFactor', 'prominence', 'distance', 'height'}
     if set(values) != required:
         raise ValueError('IVP requires exactly ' + ', '.join(sorted(required)))
@@ -520,86 +532,10 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
     if bars * 10 * 8 > max_output_bytes:
         raise ValueError('IVP boundary history exceeds max_output_bytes')
     klines = klines.contiguous()
-    metadata = klines.detach().cpu().numpy()
-    if np.isinf(metadata).any():
+    if bool(torch.isinf(klines).any()):
         raise ValueError('IVP infinite market values are unsupported; use NaN for missing data')
-    prices = metadata[:, 2:6]
-    if np.any(prices < 0) or np.any(metadata[:, 4] > metadata[:, 3]):
+    if bool((klines[:, 2:6] < 0).any()) or bool((klines[:, 4] > klines[:, 3]).any()):
         raise ValueError('IVP requires nonnegative prices and low <= high')
-    path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
-    source = 'typedef double real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
-    kernel = compile_kernel(source, 'update_ivp_profile', device = klines.device)
-    result = np.full((10, bars), np.nan, dtype = np.float64)
-    previous = None
-    previousHeight = None
-    priceMax = lastOpen = lastClose = None
-    baseUnit = 10 ** -digits
-    empty = torch.empty(0, dtype = torch.float64, device = klines.device)
-    for index in range(bars):
-        row = metadata[index]
-        opened, high, close = (None if math.isnan(float(row[column])) else float(row[column]) for column in (2, 3, 5))
-        if opened is not None:
-            lastOpen = opened
-        if close is not None:
-            lastClose = close
-        if high is not None and (priceMax is None or priceMax < high):
-            priceMax = high
-        if index < samples - 1 or priceMax is None or lastClose is None:
-            previous = None
-            continue
-        beta = round(lastClose * gamma, digits)
-        maxOOM = math.floor(math.log(priceMax, 10))
-        maxMSD = int(priceMax / 10 ** maxOOM)
-        if maxMSD == 10:
-            maxMSD, maxOOM = 1, maxOOM + 1
-        ceilingMSD, ceilingOOM = (int(maxMSD / 1) + 1) * 1, maxOOM
-        if ceilingMSD == 10:
-            ceilingMSD, ceilingOOM = 1, ceilingOOM + 1
-        ceiling = ceilingMSD * 10 ** ceilingOOM
-        minimum = beta / 10
-        minimumOOM = math.floor(math.log(minimum, 10))
-        minimumMSD = int(minimum / 10 ** minimumOOM)
-        if minimumMSD == 10:
-            minimumMSD, minimumOOM = 1, minimumOOM + 1
-        divisionMSD = int(minimumMSD)
-        if divisionMSD == 0:
-            divisionMSD = 1
-        rawHeight = divisionMSD * 10 ** minimumOOM
-        units = int(rawHeight / baseUnit)
-        division = round(baseUnit if units == 0 else baseUnit * units, digits)
-        bins = math.ceil(ceiling / division)
-        if previous is None and np.isnan(metadata[index - samples + 1:index + 1][:, [7, 4, 3]]).any():
-            continue
-        oldBins = 0 if previous is None else previous.numel()
-        if bins > 2147483647 or (bins + oldBins) * 8 > max_profile_bytes:
-            raise ValueError('IVP previous/current profiles exceed max_profile_bytes')
-        current = torch.empty(bins, dtype = torch.float64, device = klines.device)
-        mode = 0 if previous is None else 1 if previousHeight == division and oldBins == bins else 2
-        integers = tuple(ctypes.c_int(value) for value in (index, stride, samples, bins, oldBins))
-        kernel(grid = (bins + 127) // 128, block = 128,
-               args = (klines, empty if previous is None else previous, current, *integers,
-                       ctypes.c_double(division), ctypes.c_double(previousHeight or 0), ctypes.c_int(digits),
-                       ctypes.c_int(mode), ctypes.c_double(1 - 1 / samples)))
-        profile = current.cpu().numpy()
-        if np.sum(profile) != 0:
-            filtered = scipy.ndimage.gaussian_filter1d(input = profile, sigma = delta)
-            maximum = np.max(filtered)
-            peaks, _ = scipy.signal.find_peaks(filtered, prominence = maximum * prominence,
-                                                distance = distance, height = maximum * height)
-            valleys, _ = scipy.signal.find_peaks(-filtered, prominence = maximum * prominence * .5,
-                                                  distance = distance, height = -maximum * (1. - height))
-            boundaries = sorted(peaks.tolist() + valleys.tolist())
-            openingBin = lastOpen // division
-            nearest = next((position for position, boundary in enumerate(boundaries) if openingBin <= boundary), None)
-            upper = len(boundaries) if nearest is None else nearest
-            lower = len(boundaries) - 5 if nearest is None else nearest - 5
-            for offset in range(5):
-                if 0 <= lower + offset < len(boundaries):
-                    result[offset, index] = round((boundaries[lower + offset] + .5) * division, digits)
-                if 0 <= upper + offset < len(boundaries):
-                    result[offset + 5, index] = round((boundaries[upper + offset] + .5) * division, digits)
-        previous = current
-        previousHeight = division
-        del current, profile
-    output = torch.from_numpy(result).to(device = klines.device)
-    return {f'NB{index}': output[index] for index in range(10)}
+    from .ivp import compute_ivp
+    return compute_ivp(klines, precisions, values, max_profile_bytes = max_profile_bytes,
+                       max_output_bytes = max_output_bytes)

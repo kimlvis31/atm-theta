@@ -96,8 +96,8 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     history = result.account_history
     if not isinstance(events, torch.Tensor) or events.device.type != 'cuda' or events.dtype != torch.float64:
         raise ValueError('GPU reports require an FP64 CUDA event trace.')
-    if events.ndim != 4 or events.shape[1] != len(symbols) or not 1 <= events.shape[2] <= 4 or events.shape[3] < 17:
-        raise ValueError('GPU event trace must have shape [bars,symbols,1..4,>=17].')
+    if events.ndim != 4 or events.shape[1] != len(symbols) or not 1 <= events.shape[2] <= 34 or events.shape[3] < 17:
+        raise ValueError('GPU event trace must have shape [bars,symbols,1..34,>=17].')
     if not isinstance(history, torch.Tensor) or history.dtype != torch.float64 or history.device != events.device:
         raise ValueError('GPU reports require FP64 account history on the event device.')
     bars = len(timestamps)

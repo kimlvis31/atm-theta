@@ -1,13 +1,10 @@
 {
-  "jobCode": "offline_sma_search",
+  "jobCode": "market_sma_search_example",
   "strategy": "sma",
   "data": {
-    "exports": [
-      {
-        "data": "outputs/analysis_exports/example_sma_utc_ae/example_sma_utc_BTCUSDT_data.npy",
-        "descriptor": "outputs/analysis_exports/example_sma_utc_ae/example_sma_utc_BTCUSDT_descriptor.json"
-      }
-    ]
+    "market": {
+      "simulationRange": ["2024-07-01T00:00:00Z", "2024-07-01T04:00:00Z"]
+    }
   },
   "symbols": {
     "BTCUSDT": {
