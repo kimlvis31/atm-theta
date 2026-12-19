@@ -12,7 +12,7 @@ import math
 
 import torch
 
-from ..simulation.gpu.precision import get_precision
+from ..simulation.gpu.precision import resolve_precision, require_precision
 
 
 @dataclass(frozen = True)
@@ -189,9 +189,11 @@ class SimulationObjective:
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
                  plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
-                 timestamps = None):
+                 timestamps = None, precision = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
+        self.precision = resolve_precision('optimization', precision)
+        self._precisionChecked = False
         self.prices = prices
         self.configs = tuple(configs)
         self.names = tuple(strategy_parameters)
@@ -276,8 +278,15 @@ class SimulationObjective:
             raise ValueError('Candidate batch must match the CUDA price device and parameter space.')
         if not len(candidates):
             raise ValueError('Candidate batch must not be empty.')
-        precision = get_precision()
-        calculationDtype = torch.float32 if precision == 32 else torch.float64
+        if not self._precisionChecked:
+            require_precision('optimization', self.precision, device = candidates.device)
+            if self.precision == 16:
+                from ..simulation.gpu.strategy_precision import require_strategy_precision
+                from ..simulation.gpu.strategies import target_strategy
+                require_strategy_precision(self.strategy or target_strategy(), self.precision)
+            self._precisionChecked = True
+        precision = self.precision
+        calculationDtype = torch.float32
         # One CPU transfer and one hash pass replace per-group CUDA mask scans
         # and per-group scalar transfers. Group construction is O(C*A), where A
         # is the number of analysis parameters, even when all rows are unique.
@@ -289,7 +298,7 @@ class SimulationObjective:
         else:
             groups = {(): list(range(len(candidates)))}
         sizes = [len(indices) for indices in groups.values()]
-        self.last_plan = self._plan(len(candidates), sizes, precision, candidates.element_size())
+        self.last_plan = self._plan(len(candidates), sizes, 32, candidates.element_size())
         if self.planCallback is not None:
             self.planCallback(self.last_plan)
         if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
@@ -331,7 +340,8 @@ class SimulationObjective:
                 options['timestamps'] = self.timestamps
             result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
                                                initial_balance = self.initialBalance,
-                                               strategy = self.strategy, precision = precision, **options)
+                                               strategy = self.strategy, precision = precision,
+                                               operation = 'optimization', **options)
             groupScores = score_results(result, self.initialBalance, self.scoring)
             scores[start:stop] = groupScores
             # Retain only the winning statistics while they are already available.
@@ -435,13 +445,19 @@ class ParameterOptimizer:
     Negative infinity excludes a candidate; NaN and positive infinity are errors.
     A search with no valid candidate raises NoValidCandidates.
     """
-    def __init__(self, space, objective, config = None, *, device = 'cuda'):
+    def __init__(self, space, objective, config = None, *, device = 'cuda', precision = None):
         self.space = space
         self.objective = objective
         self.config = config or OptimizerConfig()
         self.device = torch.device(device)
+        selected = objective.precision if precision is None and isinstance(objective, SimulationObjective) else precision
+        self.precision = resolve_precision('optimization', selected)
+        if isinstance(objective, SimulationObjective) and self.precision != objective.precision:
+            raise ValueError('Optimizer and simulation objective precision must match.')
         if self.device.type not in ('cuda', 'cpu'):
             raise ValueError('Parameter search supports CPU objectives or CUDA simulation only.')
+        if self.device.type == 'cpu' and self.precision != 32:
+            raise ValueError('FP16 parameter search requires a CUDA objective with native precision support.')
 
     def run(self, *, should_stop = None, progress = None):
         """Run until complete, reporting each StepSummary through progress.
@@ -450,8 +466,12 @@ class ParameterOptimizer:
         An in-flight CUDA launch completes normally; cancellation prevents new
         batches and raises OptimizationCancelled without changing live services.
         """
-        if get_precision() != 32:
-            raise ValueError('Parameter optimization supports FP32 computation only; FP64 search is disabled.')
+        if self.device.type == 'cuda':
+            require_precision('optimization', self.precision, device = self.device)
+            if self.precision == 16 and isinstance(self.objective, SimulationObjective):
+                from ..simulation.gpu.strategy_precision import require_strategy_precision
+                from ..simulation.gpu.strategies import target_strategy
+                require_strategy_precision(self.objective.strategy or target_strategy(), self.precision)
         if any(callback is not None and not callable(callback) for callback in (should_stop, progress)):
             raise TypeError('should_stop and progress must be callable or None.')
         with torch.no_grad():
@@ -495,8 +515,6 @@ class ParameterOptimizer:
         def evaluateBatch(batch, *, track_best = True):
             nonlocal bestScore, bestParameters, evaluations
             checkStop()
-            if get_precision() != 32:
-                raise ValueError('Parameter optimization supports FP32 computation only; FP64 search is disabled.')
             if isinstance(self.objective, SimulationObjective):
                 if self.objective._capture_rank is None:
                     self.objective._capture_epoch += 1

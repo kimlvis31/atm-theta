@@ -34,6 +34,24 @@ def loadNode(relativePath, name, **dependencies):
 
 
 class SimulationInputTests(unittest.TestCase):
+    def testGpuPrecisionSelectionUsesOneFieldAndPreservesCpuDefault(self):
+        source = self.example()
+        self.assertNotIn('precision',validate(source))
+        source['device']='GPU'
+        self.assertEqual(validate(source)['precision'],64)
+        for value,bits in ((16,16),('FP16',16),(32,32),('FP32',32),(64,64),('FP64',64)):
+            source['precision']=value
+            with self.subTest(precision=value):
+                self.assertEqual(validate(source)['precision'],bits)
+        for value in (4,8,'FP4','FP8',True,16.0,'mixed'):
+            source['precision']=value
+            with self.subTest(precision=value),self.assertRaises(ValueError):
+                validate(source)
+        source['device']='CPU'
+        source['precision']=32
+        with self.assertRaisesRegex(ValueError,'GPU'):
+            validate(source)
+
     def testCombinedConfigurationRoundtripWithInactiveInterval(self):
         from research.core.cli.simulation_input import _MASTERS
         source = self.example()
@@ -236,11 +254,13 @@ class SimulationInputTests(unittest.TestCase):
 
     def testDeviceFlowsThroughManagerAndSimulator(self):
         from collections import deque
-        for requested in (None, 'CPU', 'GPU'):
-            with self.subTest(device=requested):
+        for requested,selectedPrecision in ((None,None), ('CPU',None), ('GPU',None), ('GPU','FP16')):
+            with self.subTest(device=requested,precision=selectedPrecision):
                 source = self.example()
                 if requested is not None:
                     source['device'] = requested
+                if selectedPrecision is not None:
+                    source['precision'] = selectedPrecision
                 params = validate(source)
                 manager = self.manager()
                 response = manager._SimulationManager__far_addSimulation('MAIN', 1, **params)
@@ -249,6 +269,8 @@ class SimulationInputTests(unittest.TestCase):
                             if call.kwargs['functionID'] == 'addSimulation')
                 forwarded = call.kwargs['functionParams']
                 self.assertEqual(forwarded['device'], requested or 'CPU')
+                if requested == 'GPU':
+                    self.assertEqual(forwarded['precision'],16 if selectedPrecision is not None else 64)
                 factory = mock.Mock()
                 simulatorClass = loadNode('src/research/core/simulation/simulator.py', 'Simulator',
                     simulation=types.SimpleNamespace(Simulation=factory))
@@ -260,6 +282,8 @@ class SimulationInputTests(unittest.TestCase):
                 simulator._Simulator__simulations_handlingQueue = deque()
                 simulator._Simulator__far_addSimulation('SIMULATIONMANAGER', **forwarded)
                 self.assertEqual(factory.call_args.kwargs['device'], requested or 'CPU')
+                if requested == 'GPU':
+                    self.assertEqual(factory.call_args.kwargs['precision'],16 if selectedPrecision is not None else 64)
         source = self.example()
         source['device'] = 'INVALID'
         with self.assertRaises(ValueError):

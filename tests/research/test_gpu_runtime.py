@@ -155,3 +155,75 @@ class CudaRuntimeTests(unittest.TestCase):
             with self.subTest(device = device):
                 with self.assertRaises(ValueError):
                     runtime.compile_kernel(self.source, 'transform', device = device)
+
+
+class ApplicationPrecisionTests(unittest.TestCase):
+    def testDefaultsAndExplicitChoicesDoNotChangeLowLevelDefaults(self):
+        self.assertEqual(precision.resolve_precision('optimization'), 32)
+        self.assertEqual(precision.resolve_precision('simulation'), 64)
+        for kind, values in (('optimization', (16, 32)), ('simulation', (16, 32, 64))):
+            for value in values:
+                for selection in (value, str(value), 'FP' + str(value), 'fp' + str(value)):
+                    with self.subTest(kind = kind, selection = selection):
+                        self.assertEqual(precision.resolve_precision(kind, selection), value)
+        with mock.patch.object(precision, 'DATATYPE_PRECISION', 32):
+            self.assertEqual(precision.get_precision(), 32)
+            self.assertEqual(precision.resolve_precision('simulation'), 64)
+
+    def testInvalidSelectionsFailBeforeHardwareAccess(self):
+        for kind, selection in (('optimization', 64), ('simulation', 8), ('optimization', 4),
+                                ('optimization', True), ('simulation', False), ('simulation', 16.),
+                                ('simulation', 'BF16'), ('simulation', 'FP8'), ('unknown', 32), ([], 32)):
+            with self.subTest(kind = kind, selection = selection):
+                with self.assertRaises(ValueError):
+                    precision.resolve_precision(kind, selection)
+        for bits in (4, 8, True, 16., '16'):
+            with self.assertRaises(ValueError):
+                precision.strategy_precision_source(bits)
+
+    def testFP16SourceUsesNativeArithmeticAndOrderedComparisons(self):
+        source = precision.strategy_precision_source(16)
+        for instruction in ('cvt.rn.f16.f32', 'add.rn.f16', 'sub.rn.f16', 'mul.rn.f16',
+                            'setp.ge.f16', 'setp.gt.f16', 'setp.le.f16', 'setp.lt.f16'):
+            self.assertIn(instruction, source)
+        for name in ('theta_half', 'theta_half_add', 'theta_half_sub', 'theta_half_mul',
+                     'theta_half_ge', 'theta_half_gt', 'theta_half_le', 'theta_half_lt'):
+            self.assertIn(name + '(', source)
+
+    def testNoDeviceFallbackIsAllowed(self):
+        with self.assertRaisesRegex(RuntimeError, 'simulation FP16.*no fallback'):
+            precision.require_precision('simulation', 16, device = 'cpu')
+
+
+class DevicePrecisionProbeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest('CUDA hardware is unavailable')
+        cls.torch = torch
+        cls.device = torch.cuda.current_device()
+
+    def testNativeFP16ArithmeticAndComparisonsRunAndCachePerDevice(self):
+        from research.core.simulation.gpu import capability
+        with mock.patch.object(capability, '_checked', set()), mock.patch.object(
+                capability, 'compile_kernel', wraps = runtime.compile_kernel) as compiler:
+            self.assertEqual(precision.require_precision('simulation', 'FP16', device = self.device), 16)
+            self.assertEqual(precision.require_precision('optimization', 16, device = 'cuda:' + str(self.device)), 16)
+            self.assertEqual(compiler.call_count, 1)
+
+    def testFP32AndFP64AreExecutedRatherThanAssumed(self):
+        from research.core.simulation.gpu import capability
+        with mock.patch.object(capability, '_checked', set()):
+            self.assertEqual(precision.require_precision('optimization', 32, device = self.device), 32)
+            self.assertEqual(precision.require_precision('simulation', 64, device = self.device), 64)
+
+    def testToolchainFailureDoesNotCacheSuccessOrSubstitutePrecision(self):
+        from research.core.simulation.gpu import capability
+        with mock.patch.object(capability, '_checked', set()), mock.patch.object(
+                capability, 'compile_kernel', side_effect = RuntimeError('NVRTC probe failure')) as compiler:
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, 'optimization FP16.*NVRTC probe failure.*no fallback'):
+                    precision.require_precision('optimization', 16, device = self.device)
+            self.assertEqual(compiler.call_count, 2)
+            self.assertFalse(capability._checked)

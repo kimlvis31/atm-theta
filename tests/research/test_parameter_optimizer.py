@@ -1,4 +1,4 @@
-"""Bounded offline parameter search; CUDA coverage uses FP32 only."""
+"""Bounded parameter search with FP64 management and explicit GPU precision."""
 from types import SimpleNamespace
 import unittest
 import threading
@@ -205,9 +205,9 @@ class ParameterOptimizerTests(unittest.TestCase):
                           {'learning_rate': float('nan')}, {'seed': True}):
             with self.assertRaises(ValueError):
                 OptimizerConfig(**settings)
-        with mock.patch.object(precision, 'DATATYPE_PRECISION', 16):
-            with self.assertRaisesRegex(ValueError, 'unsupported'):
-                ParameterOptimizer(valid, lambda v: v[:, 0], device = 'cpu').run()
+        for bits in (4, 8, 64, 'FP4', 'FP8', True):
+            with self.subTest(precision=bits), self.assertRaises(ValueError):
+                ParameterOptimizer(valid, lambda v: v[:, 0], device = 'cpu', precision=bits)
 
     def testQuantizedBoundsNeverEscapeOriginalRange(self):
         space = ParameterSpace((ParameterSpec('x', 0.014, 0.026, decimals = 2),), ('BTCUSDT',))
@@ -235,9 +235,20 @@ class ParameterOptimizerTests(unittest.TestCase):
     def testPublicOptimizerRejectsFp64ComputationBeforeCallingObjective(self):
         space = ParameterSpace((ParameterSpec('x', 0, 1),), ('BTCUSDT',))
         objective = mock.Mock()
-        with mock.patch.object(precision, 'DATATYPE_PRECISION', 64):
-            with self.assertRaisesRegex(ValueError, 'FP64 search is disabled'):
-                ParameterOptimizer(space, objective, device = 'cpu').run()
+        with self.assertRaises(ValueError):
+            ParameterOptimizer(space, objective, device = 'cpu', precision=64)
+        objective.assert_not_called()
+
+    def testDefaultPrecisionIsFp32AndGpuUnsupportedModeStopsBeforeSearch(self):
+        space = ParameterSpace((ParameterSpec('x',0,1),),('BTCUSDT',))
+        objective = mock.Mock()
+        with mock.patch.object(precision,'DATATYPE_PRECISION',64):
+            self.assertEqual(ParameterOptimizer(space,objective,device='cpu').precision,32)
+        optimizer = ParameterOptimizer(space,objective,device='cuda',precision='FP16')
+        with mock.patch('research.core.optimization.parameter_optimizer.require_precision',side_effect=RuntimeError('unsupported GPU')) as required:
+            with self.assertRaisesRegex(RuntimeError,'unsupported GPU'):
+                optimizer.run()
+        required.assert_called_once_with('optimization',16,device=torch.device('cuda'))
         objective.assert_not_called()
 
     def testReferenceScoreModesAndActualDrawdownFilter(self):
@@ -283,6 +294,32 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         closes = torch.tensor([100, 101, 102, 101, 103, 104, 105, 104], dtype = torch.float32, device = 'cuda')
         prices = torch.stack((closes, closes + 1, closes - 1, closes), dim = 1).unsqueeze(0)
         return prices, [SymbolConfig(quantity_precision = 3)]
+
+    def testFp16SelectionReachesEngineWithSafeFp32InputsAndFp64Management(self):
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.precision import require_precision
+        try:
+            require_precision('optimization',16)
+        except RuntimeError as error:
+            self.skipTest(str(error))
+        prices,configs=self.market()
+        analysis=torch.ones((1,prices.shape[1],2),device=prices.device,dtype=torch.float32)
+        space=ParameterSpace((ParameterSpec('scale',.25,.75,decimals=2),),('BTCUSDT',))
+        simulator=GPUSimulator()
+        objective=SimulationObjective(space,prices,configs,strategy_parameters=['scale'],analysis=analysis,
+            simulator=simulator,precision='FP16',record_metrics=True)
+        with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as evaluate:
+            result=ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=3,max_steps=1),
+                device=prices.device,precision=16).run()
+        self.assertGreater(result.evaluations,0)
+        self.assertIsNotNone(result.best_metrics)
+        for call in evaluate.call_args_list:
+            self.assertEqual(call.kwargs['precision'],16)
+            self.assertEqual(call.kwargs['operation'],'optimization')
+            self.assertEqual(call.args[0].dtype,torch.float32)
+            self.assertEqual(call.args[2].dtype,torch.float32)
+        self.assertIs(type(result.best_score),float)
+
 
     def testTinyRealFp32SimulationSearchAndFixedAnalysis(self):
         from research.core.simulation.gpu.engine import GPUSimulator

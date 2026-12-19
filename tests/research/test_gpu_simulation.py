@@ -48,6 +48,23 @@ class GPUSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'parameter count'):
             _pack_strategy_parameters(spec, configuration)
 
+    def test_fp16_requires_explicit_strategy_source_and_private_layout(self):
+        from research.core.simulation.gpu.strategy_precision import require_strategy_precision
+        custom=CUDAStrategy('custom',target_strategy().source,1,2,1)
+        with self.assertRaisesRegex(NotImplementedError,'explicit native FP16'):
+            require_strategy_precision(custom,16)
+        self.assertEqual(require_strategy_precision(custom,32),custom.source)
+        for strategy in (target_strategy(),momentum_strategy()):
+            self.assertIn('theta_half_',require_strategy_precision(strategy,16))
+            self.assertEqual(require_strategy_precision(strategy,64),strategy.source)
+        private=_PROJECT/'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh'
+        if private.is_file():
+            strategy=pathfinder_strategy(_PROJECT)
+            self.assertIn('theta_half_',require_strategy_precision(strategy,16))
+            from dataclasses import replace
+            with self.assertRaisesRegex(NotImplementedError,'verified FP16 layout'):
+                require_strategy_precision(replace(strategy,source=strategy.source+'\n'),16)
+
     def test_reject_invalid_settings(self):
         for kwargs in ({'leverage': 0}, {'allocation_ratio': 2}, {'quantity_precision': -1},
                        {'market_fee': -1}, {'fsl_close': float('nan')}, {'order_type': 'STOP'}):
@@ -346,6 +363,50 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
                         self.assertEqual(result.field('wallet_balance').item(),sim._Simulation__assets['USDT']['walletBalance'])
                         events=result.events[result.events[...,0]!=0].cpu().tolist()
                         self.assertEqual([event[6] for event in events],[log['quantity'] for log in cpu_logs])
+
+    def test_native_fp16_target_matches_half_arithmetic_and_preserves_fp32(self):
+        prices=torch.full((1,2,4),100.,device='cuda',dtype=torch.float32)
+        analysis=torch.tensor([[[1.,.3333],[1.,.3333]]],device='cuda')
+        config=SymbolConfig(quantity_precision=6)
+        native=GPUSimulator().evaluate(prices,analysis,[[.3]],[config],precision=16,operation='optimization')
+        expected_weight=(torch.tensor(.3333,device='cuda',dtype=torch.float16)*
+                         torch.tensor(.3,device='cuda',dtype=torch.float16)).float().item()
+        expected_analysis=analysis.clone();expected_analysis[...,1]=expected_weight
+        expected=GPUSimulator().evaluate(prices,expected_analysis,[[1.]],[config],precision=32,operation='optimization')
+        full=GPUSimulator().evaluate(prices,analysis,[[.3]],[config],precision=32,operation='optimization')
+        self.assertTrue(torch.equal(native.positions,expected.positions))
+        self.assertTrue(torch.equal(native.stats,expected.stats))
+        self.assertNotEqual(native.positions[0,0,0].item(),full.positions[0,0,0].item())
+        self.assertEqual(native.stats.dtype,torch.float64)
+        self.assertEqual(native.positions.dtype,torch.float32)
+        with self.assertRaisesRegex(ValueError,'optimization precision'):
+            GPUSimulator().evaluate(prices,analysis,[[.3]],[config],precision=64,operation='optimization')
+
+    def test_low_precision_simulation_events_and_protected_price_quantity(self):
+        prices=torch.tensor([[[100000.,100000.,100000.,100000.],
+                              [101000.,101000.,101000.,101000.],
+                              [101000.,101000.,101000.,101000.]]],device='cuda',dtype=torch.float32)
+        analysis=torch.tensor([[[0.],[60.],[120.]]],device='cuda')
+        for bits in (16,32):
+            with self.subTest(precision=bits):
+                result=GPUSimulator().evaluate(prices,analysis,[[.001,70000.]],[SymbolConfig(leverage=125)],
+                    initial_balance=1e9,strategy=momentum_strategy(),precision=bits,
+                    operation='simulation',record_events=True)
+                events=result.fill_events()
+                self.assertEqual(len(events),1)
+                self.assertEqual(events[0]['quantity'],70000.)
+                self.assertEqual(events[0]['price'],101000.)
+                self.assertEqual(result.events.dtype,torch.float64)
+                self.assertEqual(result.account_history.dtype,torch.float64)
+                self.assertEqual(result.stats.dtype,torch.float64)
+                self.assertTrue(bool(torch.isfinite(result.account_history[:,:2]).all().item()))
+        small=torch.full((1,2,4),100.,device='cuda')
+        with self.assertRaisesRegex(ValueError,'half range'):
+            GPUSimulator().evaluate(small,torch.ones((1,2,2),device='cuda'),[[70000.]],
+                [SymbolConfig()],precision=16,operation='optimization')
+        with self.assertRaisesRegex(ValueError,'threshold underflows'):
+            GPUSimulator().evaluate(small,torch.ones((1,2,1),device='cuda'),[[1e-12,.1]],
+                [SymbolConfig()],strategy=momentum_strategy(),precision=16,operation='optimization')
 
     def _assert_candidate_batch_isolation(self, strategy, symbols):
         """Same real evaluator/source for a batch and each independent job."""

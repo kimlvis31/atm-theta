@@ -16,6 +16,10 @@ class CUDAStrategy:
     independent_targets: bool = False
     # Maximum handlers emitted per decision for the persistent orders ABI.
     max_handlers: int = 4
+    # Trusted explicit source/callback; absent means FP16 must be rejected.
+    fp16_source: object = None
+    fp16_parameter_indices: tuple = ()
+    fp16_positive_parameters: tuple = ()
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
@@ -45,6 +49,7 @@ struct OrderIntent {
 
 def target_strategy():
     """Shared analysis columns are direction (-1/1) and target exposure (0..1)."""
+    from .strategy_precision import target_fp16_source
     return CUDAStrategy('target', '''
 __device__ void strategy_step(const real* prices, const real* analysis,
     const real* p, real* state, int symbol, int t, int bars, int features,
@@ -52,7 +57,7 @@ __device__ void strategy_step(const real* prices, const real* analysis,
     const real* a = analysis + ((long long)symbol*bars+t)*features;
     *direction = a[0]; *target = fmin((real)1, fmax((real)0, a[1]*p[0]));
 }
-''', 1, 2, 1)
+''', 1, 2, 1, fp16_source=target_fp16_source, fp16_parameter_indices=(0,))
 
 
 def momentum_strategy():
@@ -62,6 +67,7 @@ def momentum_strategy():
     duplicate timestamp handling, entry/hold/opposite-clear rules follow the
     existing Python example. This example does not implement resting orders.
     """
+    from .strategy_precision import momentum_fp16_source
     return CUDAStrategy('example_momentum','''
 __device__ void strategy_intent(const real* prices,const real* analysis,const real* p,
  real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
@@ -78,7 +84,8 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
  if(change>=p[0] || change<=-p[0]) {
   order->action=1;order->direction=change>=p[0]?1:-1;order->quantity=p[1];
  }
-}''',2,1,2,contract='intent')
+}''',2,1,2,contract='intent',fp16_source=momentum_fp16_source,
+        fp16_parameter_indices=(0,),fp16_positive_parameters=(0,))
 
 
 def pathfinder_strategy(project_path):
@@ -88,8 +95,10 @@ def pathfinder_strategy(project_path):
     Parameters: the 24 entries of local PATHFINDER's DESCRIPTOR, in that order.
     """
     path = Path(project_path) / 'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh'
+    from .strategy_precision import pathfinder_fp16_source
     return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16,
-                        independent_targets=True)
+                        independent_targets=True,fp16_source=pathfinder_fp16_source,
+                        fp16_parameter_indices=tuple(range(24)))
 
 
 def order_batch_strategy(max_handlers=4):

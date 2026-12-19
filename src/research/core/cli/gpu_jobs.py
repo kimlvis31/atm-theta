@@ -36,6 +36,19 @@ def read_json(path, maximum = 256*1024):
     return data
 
 
+def _require_job_precision(job, kind):
+    """Reject unavailable hardware/strategy modes before reading market data."""
+    from ..simulation.gpu.precision import require_precision
+    from ..simulation.gpu.strategy_registry import load_registry
+    from ..simulation.gpu.strategy_precision import require_strategy_precision
+    bits = require_precision(kind, job['input'].get('precision', 32))
+    spec = load_registry(job['project']).resolve(job['input']['strategy'])
+    strategy = spec.build(job['project'])
+    require_strategy_precision(strategy, bits)
+    job['_strategySpec'], job['_strategy'] = spec, strategy
+    return bits
+
+
 def prepare(project, name, kind):
     """Validate JSON and file locations before starting a background worker."""
     if not isinstance(name,str):
@@ -46,9 +59,11 @@ def prepare(project, name, kind):
     if not path.is_relative_to(base):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage'}
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','precision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
+    from ..simulation.gpu.precision import resolve_precision
+    data['precision'] = resolve_precision(kind, data.get('precision', 32))
     from ..simulation.gpu.strategy_registry import load_registry
     strategySpec = load_registry(project).resolve(data.get('strategy'))
     registeredStrategy = strategySpec.build(project)
@@ -109,8 +124,6 @@ def prepare(project, name, kind):
         raise ValueError('Optimization requires parameterSpecs instead of parameters')
     if kind=='optimization':
         from ..optimization.parameter_optimizer import ParameterSpec,ParameterSpace,OptimizerConfig,ScoreConfig
-        from ..simulation.gpu.precision import get_precision
-        if get_precision()!=32:raise ValueError('CLI optimization requires global FP32 precision')
         space=ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']],list(data['symbols']))
         OptimizerConfig(**data.get('optimizer',{}));ScoreConfig(**data.get('scoring',{}))
         if {spec.name for spec in space.specs if spec.kind == 'strategy'} != set(strategySpec.parameter_names):
@@ -142,10 +155,11 @@ def _load_arrays(job, should_stop = None):
         return load_market(job, job.get('ipcA'), should_stop = should_stop)
     import numpy
     import torch
-    from ..simulation.gpu.precision import get_precision
+    from ..simulation.gpu.precision import resolve_precision
     from ..simulation.gpu.strategies import target_strategy, pathfinder_strategy, momentum_strategy
     data=job['input'];paths=job['paths'];device=torch.device('cuda')
-    dtype=torch.float32 if get_precision()==32 else torch.float64
+    bits = resolve_precision(job['kind'], data.get('precision', 32))
+    dtype=torch.float64 if bits==64 else torch.float32
     allocation_start=torch.cuda.memory_allocated(device)
     memory_limit=data.get('memoryLimitMiB',1024)*1024*1024
     def load(path):
@@ -174,7 +188,7 @@ def _load_arrays(job, should_stop = None):
         job['_timestamps'] = torch.tensor(numpy.asarray(times), dtype = torch.int64, device = device)
     name=data['strategy']
     from ..simulation.gpu.strategy_registry import load_registry
-    strategy=load_registry(job['project']).resolve(name).build(job['project'])
+    strategy=job.get('_strategy') or load_registry(job['project']).resolve(name).build(job['project'])
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
         prices=[];analyses=[];raws=[];timestamps=None
@@ -259,11 +273,14 @@ class GPUJobs:
     def start(self,job):
         if job['kind'] != 'simulation':
             raise ValueError('Use OptimizationJobs for optimization jobs.')
+        from ..simulation.gpu.precision import resolve_precision
+        bits = resolve_precision('simulation', job['input'].get('precision', 32))
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise ValueError('A GPU job is already active; use status or stop')
             self._stop.clear();self._result=None
-            self._state={'status':'RUNNING','kind':job['kind'],'jobCode':job['input'].get('jobCode','gpu_job')}
+            self._state={'status':'RUNNING','kind':job['kind'],'jobCode':job['input'].get('jobCode','gpu_job'),
+                         'precision':bits,'precisionMode':'FP'+str(bits)}
             self._thread=threading.Thread(target=self._run,args=(job,),name='research-gpu-job',daemon=False)
             self._thread.start()
 
@@ -285,19 +302,22 @@ class GPUJobs:
             import torch
             from ..simulation.gpu.engine import GPUSimulator,STAT_FIELDS
             from ..optimization.parameter_optimizer import OptimizationCancelled
+            data=job['input']
+            bits=_require_job_precision(job, 'simulation')
             prices,analysis,builder,strategy=_load_arrays(job, should_stop = self._stop.is_set)
             if self._stop.is_set():raise OptimizationCancelled()
-            data=job['input'];initial=data.get('initialBalance',1000.)
+            initial=data.get('initialBalance',1000.)
             if job['kind']=='simulation':
                 if builder is not None:
                     fixed=data.get('analysisParameters',{})
                     analysis=builder({symbol:fixed for symbol in data['symbols']})
                 result=GPUSimulator().evaluate(prices,analysis,data['parameters'],job['configs'],
                     initial_balance=initial,strategy=strategy, depth=job.get('_depth'),
-                    consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'))
+                    consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'),
+                    precision=bits, operation='simulation')
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
-                output={'metrics':list(STAT_FIELDS),'candidates':rows}
+                output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits)}
             with self._lock:
                 self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
         except Exception as error:
@@ -309,6 +329,8 @@ class GPUJobs:
                 builder.close()
             job.pop('_depth', None)
             job.pop('_timestamps', None)
+            job.pop('_strategy', None)
+            job.pop('_strategySpec', None)
 
 
 class OptimizationJobs:
@@ -317,6 +339,7 @@ class OptimizationJobs:
         from ..optimization.jobs import OptimizationJobManager
         self.manager = OptimizationJobManager()
         self.project = project
+        self._precisions = {}
 
     @property
     def store(self):
@@ -325,6 +348,8 @@ class OptimizationJobs:
 
     def start(self, job):
         import uuid
+        from ..simulation.gpu.precision import resolve_precision
+        bits = resolve_precision('optimization', job['input'].get('precision', 32))
         code = job['input'].get('jobCode') or ('opt_' + uuid.uuid4().hex)
         if self.store.exists(code):
             raise ValueError('Optimization result code already exists.')
@@ -334,17 +359,25 @@ class OptimizationJobs:
             finally:
                 job.pop('_depth', None)
                 job.pop('_timestamps', None)
-        return self.manager.submit(code, run)
+                job.pop('_strategy', None)
+                job.pop('_strategySpec', None)
+        self.manager.submit(code, run)
+        self._precisions[code] = bits
+        return code
 
     def status(self, code = None):
-        return self.manager.status(code)
+        result = self.manager.status(code)
+        bits = self._precisions.get(result['code'])
+        if bits is not None:
+            result.update(precision=bits,precisionMode='FP'+str(bits))
+        return result
 
     def list(self):
-        return {'jobs': self.manager.list(), 'saved': self.store.list()}
+        return {'jobs': [self.status(job['code']) for job in self.manager.list()], 'saved': self.store.list()}
 
     def queue(self):
         with self.manager._condition:
-            return [self.manager.status(code) for code in self.manager._queue]
+            return [self.status(code) for code in self.manager._queue]
 
     def result(self, code = None):
         if code is not None and self.store.exists(code):
@@ -372,9 +405,7 @@ class OptimizationJobs:
         import torch
         from ..optimization.parameter_optimizer import (ParameterSpec, ParameterSpace, SimulationObjective,
             ParameterOptimizer, OptimizerConfig, ScoreConfig, OptimizationCancelled)
-        from ..simulation.gpu.precision import get_precision
-        if get_precision() != 32:
-            raise ValueError('CLI optimization requires global FP32 precision')
+        bits = _require_job_precision(job, 'optimization')
         if should_stop():
             raise OptimizationCancelled()
         begin = time.time()
@@ -396,12 +427,12 @@ class OptimizationJobs:
             scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
             memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
-            timestamps = job.get('_timestamps'))
+            timestamps = job.get('_timestamps'), precision = bits)
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
         try:
             result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
-                device = prices.device).run(should_stop = should_stop, progress = progress)
+                device = prices.device, precision = bits).run(should_stop = should_stop, progress = progress)
         finally:
             if builder is not None and callable(getattr(builder, 'close', None)):
                 builder.close()
@@ -419,6 +450,7 @@ class OptimizationJobs:
                 scoring = data.get('scoring', {}), initialBalance = data.get('initialBalance', 1000.),
                 symbols = data['symbols'], data = data['data'])
             settings['considerSlippage'] = data.get('considerSlippage', False)
+            settings['precision'] = bits
             if data['strategy'] == 'PATHFINDER':
                 settings.pop('strategyType')
                 settings['exitFunctionType'] = 'PATHFINDER'

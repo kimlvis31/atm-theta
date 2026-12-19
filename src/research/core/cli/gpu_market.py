@@ -195,13 +195,15 @@ def load_market(job, ipc, should_stop=None):
     import torch
     from ..simulation.gpu.strategy_registry import load_registry, bind_analysis_features, FeatureSpec
     from ..simulation.gpu.pipeline import build_analysis
-    from ..simulation.gpu.precision import get_precision
+    from ..simulation.gpu.precision import resolve_precision
     from ..simulation.gpu.analysis import _REQUIRED
     data = job['input']
+    selectedPrecision = resolve_precision(job.get('kind', 'simulation'), data.get('precision', 32))
+    dataPrecision = 64 if selectedPrecision == 64 else 32
     market = validate_market(data)
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
-    spec = load_registry(job['project']).resolve(data['strategy'])
+    spec = job.get('_strategySpec') or load_registry(job['project']).resolve(data['strategy'])
     features = spec.features
     settings = {}
     if data['strategy'] != 'sma' and any((f.source == 'external' for f in features)):
@@ -248,7 +250,7 @@ def load_market(job, ipc, should_stop=None):
     if analysisSpecs and data['strategy'] != 'sma':
         from ..simulation.gpu.pipeline import prepare_market
         binding = AnalysisParameterBinding(spec.features, market['analysisSettings'])
-        context = prepare_market(raw, precisions, features, precision = get_precision(), max_bytes = analysisLimit,
+        context = prepare_market(raw, precisions, features, precision = dataPrecision, max_bytes = analysisLimit,
                                  include_depth = data.get('considerSlippage', False),
                                  analysis_parameters = analysisParameters, models = models)
         job['_timestamps'] = torch.tensor(context.timestamps, dtype = torch.int64, device = context.prices.device)
@@ -263,12 +265,12 @@ def load_market(job, ipc, should_stop=None):
             return output
         build.resolve_settings = lambda parameters: {symbol: binding.resolve(values) for symbol, values in parameters.items()}
         build.close = context.clear
-        return context.prices, None, build, spec.build(job['project'])
+        return context.prices, None, build, job.get('_strategy') or spec.build(job['project'])
     selectedFeatures = (FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),) if data['strategy'] == 'sma' else features
     if data.get('considerSlippage', False):
         from types import SimpleNamespace
         from ..simulation.gpu.pipeline import prepare_market
-        context = prepare_market(raw, precisions, selectedFeatures, precision = get_precision(), max_bytes = analysisLimit,
+        context = prepare_market(raw, precisions, selectedFeatures, precision = dataPrecision, max_bytes = analysisLimit,
                                  include_depth = True, analysis_parameters = analysisParameters, models = models)
         job['_depth'] = context.depth
         result = SimpleNamespace(prices = context.prices, features = context.build_features(
@@ -276,7 +278,7 @@ def load_market(job, ipc, should_stop=None):
         result.timestamps = context.timestamps
         context.clear()
     else:
-        result = build_analysis(raw, precisions, selectedFeatures, precision=get_precision(), max_bytes=analysisLimit,
+        result = build_analysis(raw, precisions, selectedFeatures, precision=dataPrecision, max_bytes=analysisLimit,
                                 analysis_parameters = analysisParameters, models = models)
     if hasattr(result, 'timestamps'):
         job['_timestamps'] = torch.tensor(result.timestamps, dtype = torch.int64, device = result.prices.device)
@@ -285,14 +287,14 @@ def load_market(job, ipc, should_stop=None):
         symbols = tuple(raw)
         tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda', dtype=result.prices.dtype) for symbol in symbols])
         builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, limit)
-    return (result.prices, None if builder is not None else result.features, builder, spec.build(job['project']))
+    return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
 def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
-    from ..simulation.gpu.precision import get_precision
     symbols = tuple(symbols)
-    caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=get_precision(), max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
+    dataPrecision = 64 if prices.dtype == torch.float64 else 32
+    caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=dataPrecision, max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
 
     def build(parameters, *, should_stop=None):
         columns = []

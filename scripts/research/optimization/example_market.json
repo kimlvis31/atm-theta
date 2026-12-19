@@ -1,6 +1,7 @@
 {
   "jobCode": "market_sma_search",
   "strategy": "sma",
+  "precision": 32,
   "data": {
     "market": {
       "simulationRange": [

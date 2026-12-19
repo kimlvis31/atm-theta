@@ -100,6 +100,26 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_selected_precision_uses_safe_market_buffers(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from research.core.cli import gpu_market
+        from research.core.simulation.gpu import pipeline,strategy_registry,precision
+        spec=SimpleNamespace(features=(),build=lambda project:'strategy')
+        config=SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)
+        output=SimpleNamespace(prices=torch.ones((1,2,4)),features=torch.ones((1,2,0)))
+        job={'project':'.','kind':'simulation','configs':[config],'input':{'strategy':'mock_strategy',
+            'symbols':{'BTCUSDT':{}},'data':{'market':{'simulationRange':[0,120]}}}}
+        with patch.object(strategy_registry,'load_registry',return_value=SimpleNamespace(resolve=lambda name:spec)),\
+             patch.object(gpu_market,'fetch_rows',return_value={0:(0,59),60:(60,119)}),\
+             patch.object(pipeline,'build_analysis',return_value=output) as build,\
+             patch.object(precision,'DATATYPE_PRECISION',64):
+            for selected,storage in (('FP16',32),(32,32),(64,64)):
+                job['input']['precision']=selected
+                gpu_market.load_market(job,object())
+                self.assertEqual(build.call_args.kwargs['precision'],storage)
+
     def test_joint_indicator_and_nna_search_updates_nna_dependency_settings(self):
         from types import SimpleNamespace
         from unittest.mock import patch,Mock

@@ -131,7 +131,7 @@ class Simulation:
                                  analysis_parameters = analysis_parameters,
                                  include_configured = bool(self.__analysisExport))
         prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-            bound_features[0], precision=64, max_bytes=analysis_budget,
+            bound_features[0], precision=64 if self.__precision == 64 else 32, max_bytes=analysis_budget,
             analysis_parameters=analysis_parameters, models=models)
         if self.__analysisExport:
             from .gpu.exports import build_exports
@@ -153,7 +153,7 @@ class Simulation:
                                  dtype = torch.float64, device = prepared.prices.device)
         result = GPUSimulator().evaluate(prepared.prices, prepared.features,
             torch.tensor([parameters], dtype=torch.float64, device=prepared.prices.device), configs,
-            initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=64,
+            initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
             record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
             timestamps=torch.tensor(prepared.timestamps, dtype=torch.int64, device=prepared.prices.device))
         self.__gpuReplay = dict(timestamps = prepared.timestamps, symbols = prepared.symbols,

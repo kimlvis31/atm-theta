@@ -40,6 +40,14 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
    real p=parameters[offset];
    if(!isfinite(p)) flags|=4;
    if(positive_parameters && !(p>0)) flags|=8;
+#if THETA_HALF_VALIDATION
+   int column=(int)(i%parameter_columns);
+   if(THETA_HALF_COLUMNS(column)||THETA_HALF_POSITIVE(column)) {
+    float half_value=theta_half((float)p);
+    if(!isfinite(half_value)) flags|=16;
+    if(THETA_HALF_POSITIVE(column)&&!(half_value>0)) flags|=32;
+   }
+#endif
   }
   if(flags) atomicOr(errors,flags);
  }
@@ -48,10 +56,16 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
 
 
 def _validate_data(prices, candidates, precision, positive_parameters,
-                   parameter_buffer=None, parameter_stride=None):
+                   parameter_buffer=None, parameter_stride=None, fp16_parameters=None, fp16_positive=()):
     """Validate all input values with one four-byte reduction, no boolean history."""
     flags=torch.zeros((1,),device=prices.device,dtype=torch.int32)
-    source='typedef '+('float' if precision==32 else 'double')+' real;\n'+_VALIDATION_SOURCE
+    source='typedef '+('float' if precision==32 else 'double')+' real;\n'
+    if fp16_parameters is not None:
+        from .precision import strategy_precision_source
+        source+=strategy_precision_source(16)+'\n#define THETA_HALF_VALIDATION 1\n'
+        source+='#define THETA_HALF_COLUMNS(c) ('+('||'.join('(c)=='+str(index) for index in fp16_parameters) or '0')+')\n'
+        source+='#define THETA_HALF_POSITIVE(c) ('+('||'.join('(c)=='+str(index) for index in fp16_positive) or '0')+')\n'
+    source+=_VALIDATION_SOURCE
     kernel=compile_kernel(source,'validate_inputs',device=prices.device)
     rows=prices.numel()//4;values=candidates.numel()
     columns=candidates.shape[-1]
@@ -65,6 +79,8 @@ def _validate_data(prices, candidates, precision, positive_parameters,
     error=flags.item()
     if error&4:raise ValueError('Candidate parameters must be finite')
     if error&8:raise ValueError('example_momentum threshold and quantity must be positive')
+    if error&16:raise ValueError('FP16 strategy parameter overflows the supported half range')
+    if error&32:raise ValueError('FP16 positive threshold underflows or is not positive')
     if error&1:raise ValueError('Missing or nonpositive OHLC is not supported')
     if error&2:raise ValueError('Inconsistent OHLC bounds')
 
@@ -175,7 +191,7 @@ class GPUResult:
 class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
-                 block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None):
+                 block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation'):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -185,17 +201,19 @@ class GPUSimulator:
         Allocation uses CPU's 0.95 base allocatable ratio. Optional FP64 single
         evaluation events retain actual fills for the ordinary simulation ledger.
         """
-        if precision is None:
-            from .precision import get_precision
-            precision = get_precision()
-        if precision not in (32, 64):
-            raise ValueError('precision must be 32 or 64')
+        from .precision import resolve_precision, require_precision, strategy_precision_source, get_precision
+        from .strategy_precision import require_strategy_precision
+        strategy_bits = resolve_precision(operation, get_precision() if precision is None else precision)
+        # FP16 is confined to explicitly implemented strategy expressions. Prices,
+        # account/order arithmetic use FP32; accumulated statistics stay FP64.
+        precision = 64 if strategy_bits == 64 else 32
         if block_size is not None and (type(block_size) is not int or block_size<32 or block_size%32):
             raise ValueError('block_size must be a positive multiple of 32, or None for the default')
         if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
             raise ValueError('prices must be a CUDA tensor; no CPU fallback is performed')
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
+        strategy_bits = require_precision(operation, strategy_bits, device=prices.device)
         symbols, bars, _ = prices.shape
         automatic_block = block_size is None
         if block_size is None:
@@ -208,6 +226,7 @@ class GPUSimulator:
         if not math.isfinite(initial_balance) or initial_balance <= 0:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
+        strategy_source = require_strategy_precision(strategy, strategy_bits)
         if strategy.contract not in ('target','intent','orders'):
             raise ValueError('CUDA strategy contract must be target, intent or orders')
         if strategy.contract == 'orders' and (type(strategy.max_handlers) is not int or not 1 <= strategy.max_handlers <= 32):
@@ -248,6 +267,10 @@ class GPUSimulator:
             raise ValueError('candidates must have shape [C,P] or [C,S,P]')
         if candidates.shape[-1] != strategy.parameter_count or not candidates.shape[0]:
             raise ValueError('Candidate parameter count does not match strategy')
+        indices = getattr(strategy, 'fp16_parameter_indices', ()) if strategy_bits == 16 else None
+        positive = getattr(strategy, 'fp16_positive_parameters', ()) if strategy_bits == 16 else ()
+        if indices is not None and any(type(index) is not int or not 0 <= index < strategy.parameter_count for index in (*indices,*positive)):
+            raise ValueError('Invalid FP16 strategy parameter metadata')
         parameter_stride=strategy.parameter_count
         if parameter_stride>2147483647:
             raise ValueError('Candidate parameter count exceeds the CUDA int32 index range')
@@ -265,7 +288,7 @@ class GPUSimulator:
             candidates=candidates.contiguous()
             parameter_buffer=candidates
         _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'),
-                       parameter_buffer,parameter_stride)
+                       parameter_buffer,parameter_stride,fp16_parameters=indices,fp16_positive=positive)
         config_values=[c.values() for c in configs]
         config_tensor = tensor(config_values)
         max_tiers = max(len(c.maintenance_tiers) for c in configs)
@@ -280,8 +303,8 @@ class GPUSimulator:
             tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
-        if record_events and (count != 1 or precision != 64):
-            raise ValueError('Event replay requires one candidate and FP64 precision')
+        if record_events and count != 1:
+            raise ValueError('Event recording requires one candidate')
         if record_events:
             free_bytes, _ = torch.cuda.mem_get_info(device)
             event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract, strategy.max_handlers)
@@ -357,7 +380,7 @@ class GPUSimulator:
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
                   f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
-                  INTENT_CONTRACT + strategy.source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
+                  strategy_precision_source(strategy_bits) + INTENT_CONTRACT + strategy_source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
         if pipelined and block_size>kernel.maxBlock:
             # Automatic optimization must preserve the original default launch
@@ -383,7 +406,7 @@ class GPUSimulator:
             # invalidate already computed future model states in that schedule.
             # Recompute only affected runs with serial GPU strategy/account state.
             return self.evaluate(prices, analysis, candidates, configs,
-                initial_balance=initial_balance, strategy=strategy, precision=precision,
+                initial_balance=initial_balance, strategy=strategy, precision=strategy_bits,
                 consider_slippage=consider_slippage, trace=trace, block_size=128,
-                record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps)
+                record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps, operation=operation)
         return GPUResult(stats, positions, events, event_states, event_tracker, account_history)

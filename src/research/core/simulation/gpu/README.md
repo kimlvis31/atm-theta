@@ -67,3 +67,47 @@ truncation, avoiding premature binary division at ordinary decimal boundaries.
 CPU uses Decimal(str(...)); exact parity for all extreme operand magnitudes and
 28-digit Decimal context rounding has not been established. No numeric epsilon
 is used to move a quantity across a lot boundary.
+
+
+## Strategy precision and protected formats
+
+Optimization supports FP16/FP32; ordinary GPU Simulation supports FP16/FP32/FP64.
+The low-level evaluator keeps its existing `get_precision()` default (FP32).
+Ordinary Simulation resolves its omitted precision to FP64 and passes that value
+explicitly. The engine accepts `operation="optimization"` or `"simulation"` and
+checks actual CUDA support before execution. Unsupported selections never fall
+back to CPU or another precision.
+
+FP16 uses native PTX half arithmetic and comparisons through the shared precision
+helpers. Its carrier storage remains FP32 so raw prices, returns and monetary
+values are never globally cast to half. The supported strategy regions are:
+
+| Strategy | Native FP16 region | Protected FP32 region |
+| --- | --- | --- |
+| target / sma | Weighted exposure multiply | Direction, bounds, price, account/order calculations |
+| example_momentum | Normalized return/threshold comparisons | Return division and subtraction, baseline price, requested quantity, model clock |
+| Installed verified PATHFINDER | Bounded bias add, mode comparisons, weighted step arithmetic, swap exposure arithmetic | Raw prices, return/average-entry calculations, normalization denominators, counters and unbounded factors |
+
+The local private PATHFINDER source is read and specialized in memory only. Its
+LF-normalized SHA256 must match the verified layout. No private source is copied
+into tracked source files, written elsewhere, or modified. Unknown layouts fail
+explicitly. The original FP32 and FP64 callback sources remain unchanged.
+
+Other strategies must explicitly supply `CUDAStrategy.fp16_source` (CUDA source
+or a trusted in-memory source factory). `require_strategy_precision(strategy,
+bits)` is the authoritative preflight API. Optional `fp16_parameter_indices`
+identifies half operands; `fp16_positive_parameters` identifies thresholds that
+must remain positive after conversion. These checks run in the existing CUDA
+input-validation reduction and allocate no parameter-sized temporary tensors.
+Protected quantity parameters are excluded from blanket half-range restrictions.
+
+For FP16 and FP32 runs, account, order, price and base analysis calculations use
+FP32; FP64 runs retain double calculations. FP16 model-state fields and input
+arrays use FP32 storage, with half rounding confined to the explicit native
+expressions above. Engine timestamps and expirations remain int64. Accumulated
+statistics, event buffers, account-history buffers and report aggregation use
+FP64 in every mode. An FP64 output buffer preserves the calculated FP32 value;
+it does not recover digits already rounded by the selected arithmetic mode.
+
+Base MST/STS generation remains FP32 in low-precision modes. NNA model dtypes,
+weights and execution settings are not changed by strategy precision selection.

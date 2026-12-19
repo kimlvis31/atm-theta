@@ -115,11 +115,15 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU"):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, analysisExport, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
             raise ValueError("Simulation device must be CPU or GPU")
+        self.__precision = precision
+        if self.__device == 'GPU':
+            from .gpu.precision import resolve_precision
+            self.__precision = resolve_precision('simulation', precision)
         self.__gpuReplay = None
         self.path_project   = path_project
         self.simulatorIndex = simulatorIndex
@@ -179,6 +183,22 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
     def start(self):
         if self.__device == 'GPU':
+            try:
+                from .gpu.precision import require_precision
+                self.__precision = require_precision('simulation', self.__precision)
+                from .gpu.strategy_registry import load_registry
+                from .gpu.strategy_precision import require_strategy_precision
+                registry = load_registry(self.path_project)
+                active_configurations = {definition['tradeConfigurationCode'] for definition in self.__positions_def.values()}
+                for code in active_configurations:
+                    configuration = self.__tradeConfigurations[code]
+                    name = configuration.get('strategyType', 'tef')
+                    if name == 'tef':
+                        name = configuration['teff_functionType']
+                    require_strategy_precision(registry.resolve(name).build(self.path_project), self.__precision)
+            except Exception as error:
+                self.__raiseSimulationError(errorCause='GPU_PRECISION_ERROR: ' + str(error))
+                return
             # Full-window replay retains Python raw rows as well as CUDA inputs.
             # Reject oversized requests before requesting any historical data.
             import psutil

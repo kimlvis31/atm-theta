@@ -152,10 +152,15 @@ def _validate(data):
     dataRanges describe locally available inclusive ranges, in chronological order.
     Their availability is ultimately checked by the existing data manager/worker.
     """
-    _object(data, 'simulation', _FIELDS, optional = ('device',))
+    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision'))
     if data.get('device', 'CPU') not in ('CPU', 'GPU'):
         _error('device', 'must be CPU or GPU')
     result = copy.deepcopy(data)
+    if data.get('device', 'CPU') == 'GPU':
+        from research.core.simulation.gpu.precision import resolve_precision
+        result['precision'] = resolve_precision('simulation', data.get('precision'))
+    elif 'precision' in data:
+        _error('precision', 'applies only to GPU simulation')
     code = result['simulationCode']
     if code is not None:
         _name(code, 'simulationCode')
@@ -360,6 +365,8 @@ async def _prompt(ask):
     result['considerSlippage'] = await typed('considerSlippage true/false', True)
     result['analysisExport'] = await typed('analysisExport true/false', False)
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
+    if result['device'] == 'GPU':
+        result['precision'] = await text('GPU precision FP16/FP32/FP64', 'FP64')
     result['assets'] = {}
     for index in range(await count('assets count')):
         name = await text(f'assets entry {index + 1} name USDT/USDC', 'USDT' if index == 0 else 'USDC')

@@ -546,6 +546,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     data['positions'][symbol] = entry
                     data['tradeConfigurations'][symbol] = dict(tc, isolated = isolated)
                 del data['tradeConfigurations']['PASSIVE']
+            if iteration == 1 and os.environ.get('ATM_RESEARCH_COMPARE_PRECISION') == 'confirm':
+                import copy
+                gpuInput = copy.deepcopy(data)
             ipc = SymbolIPC(rows) if portfolio else _MemoryIPC(rows)
             params = validate(data)
             if device == 'GPU':
@@ -598,6 +601,46 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 for key in left:
                     self.assertEqual(left[key], right[key], str(key))
                 self.assertEqual(left.keys(), right.keys())
+        if os.environ.get('ATM_RESEARCH_COMPARE_PRECISION') == 'confirm':
+            import copy
+            import math
+            self.assertEqual(gpuInput['device'], 'GPU')
+            expected = saved['GPU']['simulationSummary']['USDT']['walletBalance_final']
+            for bits in (32, 16):
+                values = []
+                first = None
+                for attempt in range(repeats + 1):
+                    ipc = SymbolIPC(rows) if portfolio else _MemoryIPC(rows)
+                    params = validate(dict(copy.deepcopy(gpuInput), precision = 'FP' + str(bits)))
+                    self.assertEqual(params['precision'], bits)
+                    torch.cuda.synchronize()
+                    begin = time.perf_counter()
+                    simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = ipc,
+                                            creationTime = start, **params)
+                    simulation.start()
+                    ipc.respond()
+                    try:
+                        _complete(simulation, ipc)
+                    except AssertionError:
+                        self.fail('FP' + str(bits) + ' replay failed: ' + str(simulation._Simulation__errorMsg))
+                    torch.cuda.synchronize()
+                    elapsed = (time.perf_counter() - begin) * 1000
+                    results = [value for _, func, value in ipc.requests if func == 'saveSimulationData']
+                    self.assertEqual(len(results), 1)
+                    record = results[0]
+                    self.assertTrue(record['tradeLogs'])
+                    self.assertTrue(record['periodicReports'])
+                    balance = record['simulationSummary']['USDT']['walletBalance_final']
+                    self.assertTrue(math.isfinite(balance))
+                    if attempt == 0:
+                        first = record
+                    else:
+                        self.assertEqual(first, record)
+                        values.append(elapsed)
+                    del simulation, ipc
+                print('RESEARCH_GPU_PRECISION', bits, 'trades', len(first['tradeLogs']), 'delta_vs_fp64',
+                      round(balance - expected, 8), 'median_ms', round(median(values), 3),
+                      'KIPS', round(bars / median(values), 3))
         self._benchmarkFeatures(rows)
         if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
             self._benchmarkFiles(saved['GPU'], source)
@@ -743,8 +786,12 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertEqual(tc['teff_functionType'], 'PATHFINDER')
             self.assertEqual(tc['teff_functionParams'], values)
             self.assertNotIn('strategyParams', tc)
-            for filename in ('example.json', 'example_pathfinder_market.json'):
+            bitsList = (32, 16) if os.environ.get('ATM_RESEARCH_COMPARE_PRECISION') == 'confirm' else (32,)
+            for bits, filename in ((bits, name) for bits in bitsList
+                                   for name in ('example.json', 'example_pathfinder_market.json')):
                 job = gpu_jobs.prepare(PROJECT, filename, 'optimization')
+                if bits == 16:
+                    job['input'].update(precision = bits, jobCode = job['input']['jobCode'] + '_half')
                 job['ipcA'] = ipc
                 jobs = gpu_jobs.OptimizationJobs(root)
                 begin = time.perf_counter()
@@ -759,6 +806,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 finally:
                     jobs.close()
                 target = result.read(code)['results']['0']
+                self.assertEqual(target['config']['precision'], bits)
                 self.assertEqual(target['bestResult'], target['records'][-1])
                 tc = result.read_trade_config(code, 0)
                 if filename == 'example_pathfinder_market.json':
@@ -772,4 +820,4 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     self.assertEqual(tc['teff_functionParams'], target['bestResult']['modelParams']['strategy'])
                 else:
                     self.assertEqual(tc['strategyType'], 'sma')
-                print('RESEARCH_EXAMPLE_MS', filename, round(1000 * (time.perf_counter() - begin), 3))
+                print('RESEARCH_EXAMPLE_MS', filename, 'FP', bits, round(1000 * (time.perf_counter() - begin), 3))

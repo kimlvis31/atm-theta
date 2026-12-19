@@ -313,7 +313,7 @@ q*(cp*rate-p[1]*side(p[0])))/(q*(rate-side(p[0])));
     }
     double* row=history+(long long)index*4;
     row[0]=wallet(cross,isolated);
-    row[1]=row[0]+(isolated_upnl.result()+cross_upnl.result());
+    row[1]=(double)(wallet(cross,isolated)+(isolated_upnl.result()+cross_upnl.result()));
     row[2]=committed?rnd(commitments.result()/committed,(real)100000):THETA_NAN;
     row[3]=risked?rnd(risks.result()/risked,(real)100000):THETA_NAN;
 }

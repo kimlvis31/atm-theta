@@ -1,6 +1,7 @@
 {
   "jobCode": "market_sma_search_example",
   "strategy": "sma",
+  "precision": 32,
   "data": {
     "market": {
       "simulationRange": ["2024-07-01T00:00:00Z", "2024-07-01T04:00:00Z"]

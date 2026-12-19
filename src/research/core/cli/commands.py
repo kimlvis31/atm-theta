@@ -19,6 +19,7 @@ class ResearchCommands:
             'simulation gpu start --file NAME.json | simulation gpu status|result|stop\n'
             'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
             'optimization indicator fields: interval.analysisCode.parameter (data.market.analysisSettings)\n'
+            'GPU JSON precision: optimization FP16/FP32 (default FP32); simulation FP16/FP32/FP64\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
@@ -56,6 +57,7 @@ class ResearchCommands:
                 prepared['ipcA'] = getattr(self.console, 'ipcA', None)
                 self.console.show({'jobCode':prepared['input'].get('jobCode','gpu_job'),
                                    'kind':kind,'symbols':list(prepared['input']['symbols']),
+                                   'precision':'FP'+str(prepared['input']['precision']),
                                    'scope':'Local offline GPU job; shared quote wallet; no live trading'})
                 if (await ask('Start offline GPU '+kind+'? [y/N]: ')).strip().lower() not in ('y','yes'):
                     self.console.notify('GPU start canceled.');return True

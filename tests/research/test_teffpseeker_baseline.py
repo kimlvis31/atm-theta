@@ -357,6 +357,43 @@ class SeekerBaseline(unittest.TestCase):
         if engine is None or os.environ.get('ATM_THETA_PREFIX'):
             length = int(os.environ.get('ATM_THETA_PREFIX',prices.size(1)))
             self.assertTrue(2 <= length <= prices.shape[1])
+            if os.environ.get('ATM_THETA_COMPARE_HALF') == 'confirm':
+                self.assertIsNone(engine)
+                durations = {16: [], 32: []}
+                peaks = {16: [], 32: []}
+                reference = {}
+                for index in range(count + 1):
+                    for bits in ((32, 16) if index % 2 == 0 else (16, 32)):
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        initial = torch.cuda.memory_allocated()
+                        start = time.perf_counter_ns()
+                        result = simulator.evaluate(prices[:,:length], analysis[:,:length], params[:,2:], [config],
+                                                    initial_balance=target['balance_initial'], strategy=strategy,
+                                                    precision=bits, operation='optimization')
+                        torch.cuda.synchronize()
+                        ms = _elapsed(start)
+                        peak = torch.cuda.max_memory_allocated() - initial
+                        stats = result.stats.cpu()
+                        self.assertEqual(stats.dtype, torch.float64)
+                        self.assertTrue(torch.isfinite(stats).all().item())
+                        if not index:
+                            reference[bits] = stats
+                        else:
+                            self.assertTrue(torch.equal(stats, reference[bits]))
+                            durations[bits].append(ms)
+                            peaks[bits].append(peak)
+                        del result
+                for bits in (32, 16):
+                    stats = reference[bits]
+                    trades = stats[:, 2]
+                    _emit(stage='strategy_precision', bits=bits, rows=length, candidates=len(params),
+                          wall_ms=_summarize(durations[bits]), peak_bytes=max(peaks[bits]),
+                          kips=len(params)*length/statistics.mean(durations[bits]), trades=int(trades.sum()),
+                          sha256=hashlib.sha256(trades.numpy().tobytes()).hexdigest(),
+                          different_trade_counts=int((trades != reference[32][:, 2]).sum()),
+                          mean_abs_wallet_delta=float((stats[:, 0] - reference[32][:, 0]).abs().mean()))
+                return
             sizes = [int(v) for v in os.environ['ATM_THETA_BLOCKS'].split(',')] if 'ATM_THETA_BLOCKS' in os.environ else [None]
             reference = None
             schedule = [(i, b) for i in range(count+1) for b in (sizes if i%2 else sizes[::-1])]
