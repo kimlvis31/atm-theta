@@ -659,10 +659,16 @@ class ResearchAnalysisBenchmark(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_SCALE_INVENTORY') == 'confirm', 'Opt-in market coverage')
     def testScaleCoverage(self):
         from datetime import datetime, timezone
+        import psutil
+        print('AVAILABLE_MIB', psutil.virtual_memory().available // 2**20, flush = True)
         for date in ('2024-07-01', '2025-07-01', '2026-07-01', '2026-12-01', '2026-12-16'):
             start = int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp())
             markets = _scaleMarkets(start, 1440)
             print('COVERAGE', date, len(markets), ','.join(markets)[:560], flush=True)
+            for minutes in (31 * 1440, 60 * 1440 + 1, 730 * 1440):
+                longer = _scaleMarkets(start, minutes)
+                print('COVERAGE_WINDOW', date, minutes, len(longer), 'same50',
+                      list(longer)[:50] == list(markets)[:50] and len(longer) >= 50, flush=True)
 
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_FORMAT') == 'confirm',
                          'Opt-in Research conversion benchmark against the original DB formatter')
@@ -1224,16 +1230,36 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         bars = days * 1440 + tail
         end = start + bars * 60
         width = int(os.environ.get('ATM_RESEARCH_SCALE', '0'))
+        full_market = os.environ.get('ATM_RESEARCH_FULL_MARKET') == 'confirm'
+        mixed_margin = os.environ.get('ATM_RESEARCH_MIXED_SLIPPAGE') == 'confirm'
+        observe = os.environ.get('ATM_RESEARCH_FULL_OBSERVER') == 'confirm'
+        reference = os.environ.get('ATM_RESEARCH_REFERENCE')
+        selected = os.environ.get('ATM_RESEARCH_SCALE_DEVICE')
+        if reference:
+            self.assertTrue(observe)
+            self.assertIn(reference, ('record_cpu', 'compare_gpu'))
+            self.assertEqual(selected, 'CPU' if reference == 'record_cpu' else 'GPU64')
+        if observe:
+            self.assertTrue(full_market and mixed_margin and width == 50 and (not selected or reference))
+            self.assertIn(bars, (1440, 86401))
+        if full_market or mixed_margin or selected:
+            self.assertIn(width, (10, 30, 50))
         if width:
             self.assertIn(width, (10, 30, 50))
-            self.assertEqual(days, 1)
+            if days != 1 and not observe:
+                self.assertIn(selected, ('CPU', 'GPU64'))
             self.assertEqual(os.environ.get('ATM_RESEARCH_PROCESS_IPC'), 'confirm')
             self.assertEqual(os.environ.get('ATM_RESEARCH_VERIFY_SHARED'), 'confirm')
             markets = _scaleMarkets(start, bars)
             SYMBOLS = tuple(markets)[:width]
             self.assertEqual(len(SYMBOLS), width)
-            modes = ('GPU64', 'GPU64')
+            if selected:
+                self.assertIn(selected, ('CPU', 'GPU64'))
+            modes = (selected,) if selected else ('GPU64', 'GPU64')
+            if observe and not reference:
+                modes = ('GPU64', 'CPU')
             print('SCALE_MARKETS', width, start, end, ','.join(SYMBOLS), flush = True)
+            print('SCALE_CONFIG', 'minutes', bars, 'full_market', full_market, 'mixed_slippage', mixed_margin, flush = True)
         request = readInput(PROJECT, 'simulation', 'example.json')
         request.update(simulationRange = [start, end], considerSlippage = True)
         asset = request['assets']['USDT']
@@ -1256,6 +1282,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                          _positionSymbols_crossed = [], _positionSymbols_isolated = list(SYMBOLS))
             trade.update(postStopLossReentry = True)
             analyses['5']['MST_0_NSamples'] = 5
+        if mixed_margin:
+            request['considerSlippage'] = True
+            asset.update(_positionSymbols_crossed = list(SYMBOLS[::2]), _positionSymbols_isolated = list(SYMBOLS[1::2]))
         for symbol in SYMBOLS:
             if width:
                 digits = markets[symbol]
@@ -1278,6 +1307,25 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                                  executionThread = ipc._THREADTYPE_MT, immediateResponse = False)
         folder = TemporaryDirectory(dir = Path(__file__).parent, prefix = 'result_benchmark_')
         self.addCleanup(folder.cleanup)
+        observer = None
+        if full_market:
+            from gpu_full_market_config import MODEL_CODE, configureAll, fullMarketRegistry
+            spec = self.enterContext(fullMarketRegistry())
+            configureAll(request, MODEL_CODE)
+            if reference:
+                from gpu_market_observer import ReusableMarketObserver
+                parent = Path(__file__).resolve().parent
+                reference_dir = parent / ('result_benchmark_reference_' + str(bars))
+                if reference == 'record_cpu':
+                    reference_dir.mkdir()
+                self.assertTrue(reference_dir.is_dir() and reference_dir.resolve() == reference_dir)
+                observer = ReusableMarketObserver(SYMBOLS, start, bars, spec.features,
+                    reference_dir=reference_dir, mode=reference)
+                self.addCleanup(observer.close)
+            elif observe:
+                from gpu_market_observer import FullMarketObserver
+                observer = FullMarketObserver(SYMBOLS, start, bars, spec.features)
+                self.addCleanup(observer.close)
         worker = ResultWorker(folder.name, server)
         worker.start()
         self.addCleanup(worker.terminate)
@@ -1306,11 +1354,24 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
                                     creationTime = start, **params)
             simulation.start()
-            deadline = begin + (3600 if days == 730 else 600)
+            if observer and simulation.getStatus() != 'ERROR':
+                (observer.start_gpu if device == 'GPU' else observer.start_cpu)(simulation)
+            if full_market and simulation.getStatus() != 'ERROR':
+                active = simulation._Simulation__analyzers['SMA20']['analysisParams']
+                names = {name.split('_')[0] for by_interval in active.values() for name in by_interval}
+                self.assertEqual(len(names), 17)
+                print('FULL_ANALYSES', mode, {i:sorted(v) for i, v in active.items()}, flush=True)
+                if device == 'GPU':
+                    features = simulation._Simulation__gpuSettings['features_by_symbol']
+                    self.assertEqual(set(features), set(SYMBOLS))
+                    for group in features.values():
+                        self.assertEqual({f.analysis for f in group if f.source == 'indicator'}, names)
+                    print('FULL_GPU_FEATURES', len(features), len(features[SYMBOLS[0]]), flush=True)
+            deadline = begin + (max(3600, 300 * days) if width and (selected or observe) else 3600 if days == 730 else 600)
             checkpoint = begin + 60
             while simulation.getStatus() not in ('ERROR', 'COMPLETED') and time.perf_counter() < deadline:
                 client.processFARRs()
-                if days == 730 and time.perf_counter() >= checkpoint:
+                if (days == 730 or width) and time.perf_counter() >= checkpoint:
                     import psutil
                     print('REPLAY_PROGRESS', mode, round(time.perf_counter() - begin, 2), 's',
                           'prepared_to', simulation._Simulation__data_lastPrepared,
@@ -1325,6 +1386,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                         timings.cpu += time.perf_counter() - tick
                 else:
                     simulation.process()
+                if observer and observer.errors:
+                    self.fail(str(observer.errors[:2]))
                 server.processFARs()
                 time.sleep(.0005)
             self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
@@ -1341,6 +1404,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if device == 'GPU':
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - begin
+            if observer:
+                with self.subTest(observation=mode):
+                    (observer.stop_gpu if device == 'GPU' else observer.stop_cpu)()
             if os.environ.get('ATM_RESEARCH_VERIFY_SHARED') == 'confirm' and device == 'GPU':
                 transport = simulation.getMarketTransportStats()
                 print('MARKET_SLOTS', transport, flush = True)
@@ -1369,9 +1435,17 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 record = readResult(stream)
             result = record['result']
             outputs[run_index if compare_arrays or width else device] = result
-            if os.environ.get('ATM_RESEARCH_DIGEST') == 'confirm':
+            if selected or os.environ.get('ATM_RESEARCH_DIGEST') == 'confirm':
                 for section in sorted(result):
                     print('RESULT_DIGEST', mode, section, _fingerprintResult(result[section]), flush = True)
+            if width and selected and days > 1:
+                for day in range(days + bool(tail)):
+                    lower = start + day * 86400
+                    upper = lower + 86400
+                    logs = [r for r in result['tradeLogs'] if lower <= r['timestamp'] < upper]
+                    reports = {k:v for k,v in result['periodicReports'].items() if lower <= k < upper}
+                    print('SCALE_DAY', day, len(logs), _fingerprintResult(logs),
+                          len(reports), _fingerprintResult(reports), flush=True)
             traded = {trade['positionSymbol'] for trade in result['tradeLogs']}
             if width:
                 self.assertEqual(set(result['positions']), set(SYMBOLS))
@@ -1388,6 +1462,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             del simulation
             if width and memory:
                 memory.close()
+        if width and selected:
+            self.assertEqual(len(outputs), 1)
+            return
         if width:
             self.assertEqual(outputs[0].keys(), outputs[1].keys())
             for section in outputs[0]:

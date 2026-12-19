@@ -351,7 +351,9 @@ python tests/run_tests.py test_gpu_execution_matrix
 
 ### Research IPC·종목 수 규모 재현
 
-다음은 `test_research_launch`의 실제 process IPC 규모 경로에 필요한 opt-in과 선택적인 메모리·digest 출력을 함께 설정한 예시입니다. 기존 DB에 필요한 table과 기간의 데이터가 있어야 하며, 규모는 10·30·50종목 중 선택합니다.
+`test_research_launch`는 실제 process IPC·분석·체결·저장 경로를 사용합니다. 아래는 2024-07-01부터 **50종목·60일+1분(86,401봉)**을 재현하는 공통 설정입니다. 읽기 전용 DB에 해당 기간의 kline·depth·aggTrade·metric이 있어야 합니다.
+
+`ATM_RESEARCH_FULL_MARKET=confirm`은 `tests/research/gpu_full_market_config.py`를 통해 16개 분봉 분석과 기존 시간봉 MST를 구성합니다. 비공개 PATHFINDER 및 선택 분석의 기존 CPU/GPU 소스가 로컬에 필요합니다. NNA는 기존 `ATM_PAPER_FIXTURE_MLP_INTERVAL_CPU`의 metadata·weight 파일이 필요하며, `testOnly=True`, 미학습 FP32 **8×6 raw-kline MLP(hidden 32)**입니다. helper는 모델·비공개 소스를 생성하거나 복사하지 않습니다. `ATM_RESEARCH_MIXED_SLIPPAGE=confirm`은 CROSS/격리 혼합과 depth slippage를 활성화합니다.
 
 ```powershell
 $env:ATM_RESEARCH_BENCHMARK='confirm'
@@ -360,16 +362,34 @@ $env:ATM_RESEARCH_FILES='confirm'
 $env:ATM_PORTFOLIO_TEST='confirm'
 $env:ATM_RESEARCH_PROCESS_IPC='confirm'
 $env:ATM_RESEARCH_VERIFY_SHARED='confirm'
-$env:ATM_RESEARCH_DAYS='1'
-$env:ATM_RESEARCH_SCALE='10'
+$env:ATM_RESEARCH_DAYS='60'
+$env:ATM_RESEARCH_TAIL_MINUTES='1'
+$env:ATM_RESEARCH_SCALE='50'
+$env:ATM_RESEARCH_FULL_MARKET='confirm'
+$env:ATM_RESEARCH_MIXED_SLIPPAGE='confirm'
 $env:ATM_RESEARCH_MEMORY='confirm'
 $env:ATM_RESEARCH_DIGEST='confirm'
+```
+
+CPU 또는 GPU64 단독 실행은 다음과 같습니다. `ATM_RESEARCH_SCALE_DEVICE`를 `CPU`로 바꾸면 CPU만 실행합니다.
+
+```powershell
+Remove-Item Env:ATM_RESEARCH_FULL_OBSERVER -ErrorAction SilentlyContinue
+$env:ATM_RESEARCH_SCALE_DEVICE='GPU64'
 python tests/run_tests.py test_research_launch
 ```
 
-`ATM_RESEARCH_SCALE`을 30 또는 50으로 바꿔 독립 실행합니다. 규모 모드는 1일만 허용하며, 선택 전략·분석의 로컬 설치가 필요합니다. GPU64를 같은 입력으로 두 번 실행하여 결과 fingerprint 일치를 확인하는 경로로, CPU 대비 속도 실험과는 구분합니다. `SCALE_MARKETS`, `SCALE_RESULT`, `SCALE_MATCH`, `MARKET_SLOTS`, `REPLAY_MEMORY`·`CUDA_MEMORY`를 확인합니다. shared transport 검증은 응답 사용, 실패 0, 종료 후 active slot/bytes 0 및 peak 예산을 확인합니다.
+두 경로의 전체 분석 출력을 **한 번의 호출에서 비교**하려면 위 공통 설정에 아래를 사용합니다. harness는 GPU64→CPU 순서로 실행하며, 프로세스를 동시에 돌리는 방식은 아닙니다. observer의 결과는 계측된 정합성 진단이며 단독 성능 측정과 구분합니다.
 
-이 통합 경로는 `tests/research` 아래 관리되는 임시 결과 디렉터리를 만들고 결과 저장·읽기·정리까지 수행하므로 해당 파일 작업을 포함한 사전 승인이 필요합니다. 외부 거래소·계정 연결이나 실거래를 수행하는 테스트가 아닙니다. 선택적인 `ATM_RESEARCH_SCALE_INVENTORY=confirm`은 기간별 시장 coverage 확인용입니다. 규모 외 장기 통합 재생은 `ATM_RESEARCH_DAYS`의 허용값 1·7·30·31·60·61·730을 사용하며, 30·60일의 `ATM_RESEARCH_TAIL_MINUTES=1`은 마지막 1분 경계를 추가합니다. 730일 경로는 별도 long opt-in과 실행 mode 조건이 있으므로 규모 설정과 혼용하지 않습니다.
+```powershell
+Remove-Item Env:ATM_RESEARCH_SCALE_DEVICE -ErrorAction SilentlyContinue
+$env:ATM_RESEARCH_FULL_OBSERVER='confirm'
+python tests/run_tests.py test_research_launch
+```
+
+`FULL_OBSERVER_RESULT`의 완료 행 수·NaN 위치·허용오차 초과와 `SCALE_MATCH`를 확인합니다. `SCALE_MARKETS`, `SCALE_CONFIG`, `INTEGRATED`, `RESULT_DIGEST`, `MARKET_SLOTS`, `REPLAY_MEMORY`·`CUDA_MEMORY`도 실행 범위·시간·메모리·shared transport 해제를 보여줍니다. observer는 50종목의 1일 또는 60일+1분만 허용합니다. 일반 규모 선택은 10·30·50종목이며, 1일 기본 모드는 GPU64 두 번의 fingerprint 비교, 1일을 넘는 단독 규모 재생은 `CPU`/`GPU64` 선택이 필요합니다.
+
+이 통합 경로는 `tests/research` 아래 관리되는 임시 결과 디렉터리를 만들고 결과 저장·읽기·정리까지 수행하므로 해당 파일 작업을 포함한 사전 승인이 필요합니다. 외부 거래소·계정 연결이나 실거래를 수행하는 테스트가 아닙니다. `ATM_RESEARCH_SCALE_INVENTORY=confirm`은 기간별 시장 coverage 확인용입니다. `ATM_RESEARCH_DAYS` 허용값은 1·7·30·31·60·61·730이며, tail 1분은 30·60일에만 허용됩니다. 730일은 별도 long opt-in과 실행 mode 조건을 확인하여 독립 실행합니다.
 
 ## 7. 파라미터 최적화 엔진으로의 이식 검토
 
