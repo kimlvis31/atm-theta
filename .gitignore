@@ -119,6 +119,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/bollinger_band/__init__.py
 !sys/data/common/market-analysis/bollinger_band/analysis.py
 !sys/data/common/market-analysis/bollinger_band/analysis.cu
+!sys/data/common/market-analysis/bollinger_band/simulation_parallel.cu
 !sys/data/common/market-analysis/interpreted_volume_profile/
 !sys/data/common/market-analysis/interpreted_volume_profile/__init__.py
 !sys/data/common/market-analysis/interpreted_volume_profile/analysis.py
@@ -139,10 +140,12 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/multi_moving_average_convergence_divergence/__init__.py
 !sys/data/common/market-analysis/multi_moving_average_convergence_divergence/analysis.py
 !sys/data/common/market-analysis/multi_moving_average_convergence_divergence/analysis.cu
+!sys/data/common/market-analysis/multi_moving_average_convergence_divergence/simulation_parallel.cu
 !sys/data/common/market-analysis/directional_movement_index_average_directional_index/
 !sys/data/common/market-analysis/directional_movement_index_average_directional_index/__init__.py
 !sys/data/common/market-analysis/directional_movement_index_average_directional_index/analysis.py
 !sys/data/common/market-analysis/directional_movement_index_average_directional_index/analysis.cu
+!sys/data/common/market-analysis/directional_movement_index_average_directional_index/simulation_parallel.cu
 !sys/data/common/market-analysis/money_flow_index/
 !sys/data/common/market-analysis/money_flow_index/__init__.py
 !sys/data/common/market-analysis/money_flow_index/analysis.py
@@ -156,10 +159,12 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/weighted_order_imbalance/__init__.py
 !sys/data/common/market-analysis/weighted_order_imbalance/analysis.py
 !sys/data/common/market-analysis/weighted_order_imbalance/analysis.cu
+!sys/data/common/market-analysis/weighted_order_imbalance/simulation_parallel.cu
 !sys/data/common/market-analysis/net_execution_strength/
 !sys/data/common/market-analysis/net_execution_strength/__init__.py
 !sys/data/common/market-analysis/net_execution_strength/analysis.py
 !sys/data/common/market-analysis/net_execution_strength/analysis.cu
+!sys/data/common/market-analysis/net_execution_strength/simulation_parallel.cu
 
 !sys/data/common/trading_strategies
 sys/data/common/trading_strategies/**/*.py

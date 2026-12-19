@@ -544,7 +544,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 #[3-2]: Fetch Requests Dispatch
                 for fRange in fRanges:
                     rID = func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                                       functionID     = 'fetchMarketData', 
+                                       functionID     = 'fetchMarketDataArrays' if self.__device == 'GPU' and self.__gpuStreaming else 'fetchMarketData',
                                        functionParams = {'symbol':     symbol, 
                                                          'target':     target,
                                                          'fetchRange': fRange}, 
@@ -556,7 +556,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
         #---[3-3]: Data Fetch Group Update
         dfGroups[range_beg] = {'fetchRange': (range_beg, range_end),
-                               'rIDs':       dfGroup_rIDs}
+                               'rIDs':       dfGroup_rIDs,
+                               'arrayInput': self.__device == 'GPU' and self.__gpuStreaming}
 
     def __farr_onDataFetchResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
@@ -574,6 +575,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
         #[3]: Result Check
         if fr_result != 'SDF':
+            if self.__device == 'GPU':
+                self.__releaseGPUInputs()
             self.__raiseSimulationError(errorCause = f'DATAFETCHERROR_{fr_result}')
             return
 
@@ -586,14 +589,17 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         fgID   = fReq['fetchGroupID']
 
         #[5]: Data Record
-        dRaw_symbol_target     = self.__data_raw[symbol][target]
-        dTSs_symbol_raw_target = self.__data_timestamps[symbol]['raw'][target] if self.__device == 'CPU' else None
-        dIdx_openTime = COMMONDATAINDEXES['openTime'][target]
-        for dl in fr_data:
-            dl_openTime = dl[dIdx_openTime]
-            if dTSs_symbol_raw_target is not None and dl_openTime not in dRaw_symbol_target:
-                dTSs_symbol_raw_target.append(dl_openTime)
-            dRaw_symbol_target[dl_openTime] = dl
+        if dfGroups[fgID].get('arrayInput'):
+            dfGroups[fgID].setdefault('arrays', {}).setdefault(symbol, {}).setdefault(target, []).append(fr_data)
+        else:
+            dRaw_symbol_target     = self.__data_raw[symbol][target]
+            dTSs_symbol_raw_target = self.__data_timestamps[symbol]['raw'][target] if self.__device == 'CPU' else None
+            dIdx_openTime = COMMONDATAINDEXES['openTime'][target]
+            for dl in fr_data:
+                dl_openTime = dl[dIdx_openTime]
+                if dTSs_symbol_raw_target is not None and dl_openTime not in dRaw_symbol_target:
+                    dTSs_symbol_raw_target.append(dl_openTime)
+                dRaw_symbol_target[dl_openTime] = dl
 
         #[6]: Fetch Group Check
         del dfRIDs[requestID]
@@ -634,8 +640,14 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             dfg_fRange = dfg['fetchRange']
             dfg_rIDs   = dfg['rIDs']
             if not dfg_rIDs:
-                self.__prepareData(range_beg = dfg_fRange[0], 
-                                   range_end = dfg_fRange[1])
+                try:
+                    self.__prepareData(range_beg = dfg_fRange[0], range_end = dfg_fRange[1])
+                except Exception as error:
+                    if self.__device != 'GPU':
+                        raise
+                    self.__releaseGPUInputs()
+                    self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+                    return
                 del dfGroups[dfgID_min]
 
         if self.__device == "GPU":
@@ -725,6 +737,15 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__updateCompletion(completion = completion_new)
 
     def __prepareData(self, range_beg, range_end):
+        group = self.__data_fetchGroups.get(range_beg, {})
+        if (self.__device == 'GPU' and group.get('arrayInput') and
+                group.get('fetchRange') == (range_beg, range_end)):
+            from .gpu.market_input import build_dense_raw
+            self.__data_raw = build_dense_raw(self.__positions, range_beg, range_end,
+                group.get('arrays', {}), legacy_raw=self.__data_raw)
+            self.__data_lastPrepared = range_end
+            self.__gpuPreparedEnd = range_end
+            return
         #[1]: Instances
         positions     = self.__positions
         positions_def = self.__positions_def

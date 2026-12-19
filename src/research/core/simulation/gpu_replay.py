@@ -46,9 +46,10 @@ class Simulation:
         # Issue exactly one following time window before CUDA work starts.
         if not final and self.__data_nextFetchPoint is not None:
             self.__sendMarketDataFetchRequests()
-        raw = {symbol: {target: {ts: row for ts, row in rows.items() if ts <= end}
-                        for target, rows in tables.items()}
-               for symbol, tables in self.__data_raw.items()}
+        from .gpu.market_input import DenseMarketTable
+        dense = isinstance(next(iter(self.__data_raw.values()))['kline'], DenseMarketTable)
+        raw = self.__data_raw if dense else {symbol: {target: {ts: row for ts, row in rows.items() if ts <= end}
+                        for target, rows in tables.items()} for symbol, tables in self.__data_raw.items()}
         try:
             self.__buildGPUReplay(raw, final = final)
             from .gpu.reports import build_reports
@@ -62,11 +63,14 @@ class Simulation:
             self.__simulationSummary = reports['simulationSummary']
         finally:
             self.__gpuReplay = None
-        for tables in self.__data_raw.values():
-            for rows in tables.values():
-                for timestamp in tuple(rows):
-                    if timestamp <= end:
-                        del rows[timestamp]
+        if dense:
+            self.__data_raw = {symbol: {target: {} for target in tables} for symbol, tables in raw.items()}
+        else:
+            for tables in self.__data_raw.values():
+                for rows in tables.values():
+                    for timestamp in tuple(rows):
+                        if timestamp <= end:
+                            del rows[timestamp]
         self.__nextAnalysisTarget = end + 1
         completion = min(1.0, (end + 1 - self.__simulationRange[0]) /
                          (self.__simulationRange[1] + 1 - self.__simulationRange[0]))
@@ -193,7 +197,9 @@ class Simulation:
         strategy = spec.build(self.path_project)
         event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract,
                                          max_handlers = strategy.max_handlers)
-        timestamps = tuple(sorted(next(iter(replay_raw.values()))['kline']))
+        from .gpu.market_input import DenseMarketTable
+        first_table = next(iter(replay_raw.values()))['kline']
+        timestamps = first_table.timestamps if isinstance(first_table, DenseMarketTable) else tuple(sorted(first_table))
         report_capacity = min(bars, timestamps[-1] // 3600 - timestamps[0] // 3600 + 1)
         # reports.py allocates hourly rows, a summary, a count and int64 timestamps.
         report_bytes = (report_capacity * 30 + 22 + 1 + bars) * 8
@@ -216,12 +222,24 @@ class Simulation:
                 settings['features'], precision=64 if self.__precision == 64 else 32, max_bytes=analysis_budget,
                 analysis_parameters=analysis_parameters, models=models)
         depth = None
-        if self.__considerSlippage:
-            depth = torch.tensor([[[float('nan') if value is None else value
-                                    for value in replay_raw[symbol]['depth'][timestamp][2:14]] +
-                                   [replay_raw[symbol]['depth'][timestamp][15]]
-                                   for timestamp in prepared.timestamps] for symbol in prepared.symbols],
-                                 dtype = torch.float64, device = prepared.prices.device)
+        if self.__considerSlippage and isinstance(first_table, DenseMarketTable):
+            if any(replay_raw[symbol]['depth'].timestamps != prepared.timestamps for symbol in prepared.symbols):
+                raise ValueError('Slippage depth must align with prepared market timestamps')
+            packed_depth = torch.empty((len(prepared.symbols), len(prepared.timestamps), 13),
+                dtype=torch.float64, pin_memory=True)
+            depth_rows = packed_depth.numpy()
+            for index, symbol in enumerate(prepared.symbols):
+                rows = replay_raw[symbol]['depth'].rows
+                depth_rows[index, :, :12] = rows[:, 2:14]
+                depth_rows[index, :, 12] = rows[:, 15]
+            depth = packed_depth.to(prepared.prices.device, non_blocking=True)
+        else:
+            if self.__considerSlippage:
+                depth = torch.tensor([[[float('nan') if value is None else value
+                                        for value in replay_raw[symbol]['depth'][timestamp][2:14]] +
+                                       [replay_raw[symbol]['depth'][timestamp][15]]
+                                       for timestamp in prepared.timestamps] for symbol in prepared.symbols],
+                                     dtype = torch.float64, device = prepared.prices.device)
         prices, features, times = prepared.prices, prepared.features, prepared.timestamps
         overlap = 0
         if self.__gpuStreaming:

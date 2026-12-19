@@ -150,9 +150,9 @@ class IndicatorContinuation:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
         self.kernel = compile_kernel(source, 'generate_analysis', device = device)
-        if analysis in ('STS', 'MFI'):
+        if analysis in ('STS', 'MFI', 'MMACD', 'BOL', 'NES', 'WOI', 'DMIxADX'):
             from .parallel_analysis import ParallelIndicatorKernel
-            self.kernel = ParallelIndicatorKernel(analysis, precision, device, self.kernel)
+            self.kernel = ParallelIndicatorKernel(analysis, precision, device, self.kernel, packed)
         # Float64 also stores PSAR's integer counters exactly in float32 mode.
         self.state = torch.empty(24 if analysis == 'VOL' else 6 if analysis in _MA else len(_STATE[analysis]), dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
@@ -246,14 +246,24 @@ class StreamingAnalysis:
         for feature in specs:
             required.update(_REQUIRED.get(feature.analysis, ('kline',)) if feature.source == 'indicator' else
                             (feature.source,) if feature.source in _TABLE_COLUMNS else ())
-        # Canonical timestamps are unique. Equal length plus membership avoids
-        # sorting the same keys once per table and independently of row order.
-        if any(name not in raw or len(raw[name]) != len(timestamps) or
-               any(stamp not in raw[name] for stamp in timestamps) for name in required):
-            raise ValueError('Streaming market tables must have identical aligned timestamps')
-        if any(raw['kline'][stamp][1] != stamp + step - 1 or
-               not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
-            raise ValueError('Streaming decisions require completed canonical raw bars')
+        from .market_input import DenseMarketTable
+        dense = all(isinstance(raw.get(name), DenseMarketTable) for name in required)
+        if dense:
+            if any(len(raw[name]) != len(timestamps) or
+                   (raw[name].timestamps is not timestamps and raw[name].timestamps != timestamps) for name in required):
+                raise ValueError('Streaming market tables must have identical aligned timestamps')
+            rows = raw['kline'].rows
+            expected_close = raw['kline'].timestamp_array + step - 1
+            if not numpy.array_equal(rows[:, 1], expected_close) or bool(numpy.any(rows[:, -2] == 0)):
+                raise ValueError('Streaming decisions require completed canonical raw bars')
+        else:
+            # Dictionary callers retain their original validation and row ordering.
+            if any(name not in raw or len(raw[name]) != len(timestamps) or
+                   any(stamp not in raw[name] for stamp in timestamps) for name in required):
+                raise ValueError('Streaming market tables must have identical aligned timestamps')
+            if any(raw['kline'][stamp][1] != stamp + step - 1 or
+                   not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
+                raise ValueError('Streaming decisions require completed canonical raw bars')
         estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (self.precision // 8)
         if estimate > self.max_bytes:
             raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
@@ -261,13 +271,26 @@ class StreamingAnalysis:
         tables, sources = {}, {}
         for name in required:
             width = _TABLE_COLUMNS[name]
-            rows = [raw[name][stamp] for stamp in timestamps]
-            array = numpy.asarray([row[:width] for row in rows], dtype=dtype)
+            if dense:
+                rows = raw[name].rows
+                metadata = rows[:, width + 1]
+                if not numpy.isfinite(metadata).all() or numpy.any(metadata < -(2**63)) or numpy.any(metadata >= 2**63):
+                    raise ValueError('Research market source must fit int64')
+                # Copy directly into the final pinned staging buffers. The
+                # transport arrays stay FP64, including when analysis uses FP32.
+                tables[name] = torch.empty((len(timestamps), width), dtype=self.dtype, pin_memory=True)
+                array = tables[name].numpy()
+                array[:] = rows[:, :width]
+                sources[name] = torch.empty(len(timestamps), dtype=torch.int64, pin_memory=True)
+                sources[name].numpy()[:] = metadata
+            else:
+                rows = [raw[name][stamp] for stamp in timestamps]
+                array = numpy.asarray([row[:width] for row in rows], dtype=dtype)
+                source = numpy.fromiter((row[width + 1] for row in rows), dtype=numpy.int64, count=len(rows))
+                tables[name] = torch.from_numpy(array).pin_memory()
+                sources[name] = torch.from_numpy(source).pin_memory()
             if numpy.isinf(array).any():
                 raise ValueError('Infinite streaming market values are unsupported')
-            tables[name] = torch.from_numpy(array).pin_memory()
-            sources[name] = torch.from_numpy(numpy.fromiter(
-                (row[width + 1] for row in rows), dtype=numpy.int64, count=len(rows))).pin_memory()
         return tables, sources
 
     def _transfer_market(self, packed):
@@ -341,7 +364,9 @@ class StreamingAnalysis:
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         if tuple(raw_by_symbol) != self.symbols:
             raise ValueError('Streaming symbols or their order changed')
-        timestamps = tuple(sorted(raw_by_symbol[self.symbols[0]]['kline']))
+        from .market_input import DenseMarketTable
+        first_table = raw_by_symbol[self.symbols[0]]['kline']
+        timestamps = first_table.timestamps if isinstance(first_table, DenseMarketTable) else tuple(sorted(first_table))
         if not timestamps:
             raise ValueError('Streaming raw chunk is empty')
         if any(type(value) is not int or value < 0 for value in timestamps) or auxiliaries.getNextIntervalTickTimestamp(
@@ -509,7 +534,9 @@ class StreamingAnalysis:
             history['sources'] = {}
             start = groups[-1][0]
             for name in tables:
-                valid = any(raw[name][stamp][_TABLE_COLUMNS[name] + 1] not in
+                from .market_input import DenseMarketTable
+                valid = raw[name].has_real_source(start) if isinstance(raw[name], DenseMarketTable) else any(
+                    raw[name][stamp][_TABLE_COLUMNS[name] + 1] not in
                     (constants.FORMATTEDDATATYPE_EMPTY, constants.FORMATTEDDATATYPE_DUMMY) for stamp in timestamps[start:])
                 if len(groups) == 1 and prefix:
                     valid = valid or history.get('valid', {}).get(name, False)

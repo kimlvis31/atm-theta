@@ -58,9 +58,12 @@ class _MemoryIPC:
     def respond(self):
         pending, self.pending = self.pending, []
         for requestID, target, functionID, params, callback in pending:
-            if functionID == 'fetchMarketData':
+            if functionID in ('fetchMarketData', 'fetchMarketDataArrays'):
                 begin, end = params['fetchRange']
                 data = [row for row in self.rows.get(params['target'], ()) if begin <= row[0] <= end]
+                if functionID == 'fetchMarketDataArrays':
+                    from research.core.simulation.gpu.market_input import array_payload
+                    data = array_payload(data, params['target'])
                 result = {'result': 'SDF', 'data': copy.deepcopy(data), 'fetchRange': (begin, end)}
             elif functionID == 'saveSimulationData':
                 result = {'simulationCode': params['simulationCode'], 'saveResult': True, 'errorMsg': None}
@@ -238,6 +241,91 @@ def _prepareDirect(module, case, *, positiveRemainder = False, liquidationState 
             simulation._Simulation__simulationSummary = simulation._Simulation__generateSimulationSummary()
         return results
     return operation, simulation, ipc, params, before
+
+
+class DenseMarketInputTests(unittest.TestCase):
+    def test_complete_transport_arrays_are_reused_and_sparse_GR_dummies_match(self):
+        import numpy
+        from research.core.simulation.gpu.market_input import array_payload, build_dense_raw, DenseMarketTable
+        from research.core.simulation.simulation import DUMMYFRAMES
+        rows = _rows(4)['kline'][:4]
+        payload = array_payload(rows, 'kline')
+        positions = {_SYMBOL: {'GR': (_BEGIN, _BEGIN + 239)}}
+        raw = build_dense_raw(positions, _BEGIN, _BEGIN + 239, {_SYMBOL: {'kline': [payload]}})
+        self.assertIsInstance(raw[_SYMBOL]['kline'], DenseMarketTable)
+        self.assertIs(raw[_SYMBOL]['kline'].rows, payload['values'])
+        self.assertEqual(tuple(raw[_SYMBOL]['kline']), tuple(row[0] for row in rows))
+        self.assertEqual(raw[_SYMBOL]['kline'][_BEGIN + 60], rows[1])
+        self.assertEqual(raw[_SYMBOL]['depth'][_BEGIN + 60], (_BEGIN + 60, _BEGIN + 119) + DUMMYFRAMES['depth'])
+        self.assertEqual(raw[_SYMBOL]['depth'].rows.dtype, numpy.float64)
+        # A fetched row outside GR stays present; unqueried rows outside GR do not.
+        positions[_SYMBOL]['GR'] = (_BEGIN + 60, _BEGIN + 119)
+        sparse = array_payload([rows[0], rows[1], rows[0]], 'kline')
+        raw = build_dense_raw(positions, _BEGIN, _BEGIN + 239, {_SYMBOL: {'kline': [sparse]}})
+        self.assertEqual(tuple(raw[_SYMBOL]['kline']), (_BEGIN, _BEGIN + 60))
+        self.assertEqual(tuple(raw[_SYMBOL]['depth']), (_BEGIN + 60,))
+        self.assertFalse(raw[_SYMBOL]['depth'].has_real_source(0))
+        self.assertTrue(raw[_SYMBOL]['kline'].has_real_source(0))
+
+    def test_array_transport_rejects_invalid_shapes_keys_and_range(self):
+        import numpy
+        from research.core.simulation.gpu.market_input import array_payload, build_dense_raw
+        positions = {_SYMBOL: {'GR': (_BEGIN, _BEGIN + 239)}}
+        for change in ('dtype', 'shape', 'order', 'range'):
+            payload = array_payload(_rows(4)['kline'][:4], 'kline')
+            if change == 'dtype':
+                payload['values'] = payload['values'].astype(numpy.float32)
+            elif change == 'shape':
+                payload['values'] = payload['values'][:, :-1].copy()
+            elif change == 'order':
+                payload['timestamps'] = payload['timestamps'][::-1].copy()
+            else:
+                payload['timestamps'] += 1
+                payload['values'][:, 0] += 1
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                build_dense_raw(positions, _BEGIN, _BEGIN + 239, {_SYMBOL: {'kline': [payload]}})
+
+
+    def test_dense_GPU_inputs_match_dictionary_IVP_and_NNA_across_chunks(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        from research.core.simulation.gpu.market_input import array_payload, build_dense_raw
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        class Model:
+            def getInputs(self):
+                return [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'minmax'}]
+            def getNKlines(self): return 3
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData): return inputData[:, -1, :1] * .1 + .4
+        ivp = {'nSamples': 5, 'gammaFactor': .1, 'deltaFactor': 1.,
+               'prominence': .01, 'distance': 2, 'height': 0.}
+        features = {_SYMBOL: (
+            FeatureSpec('profile', 0, 'indicator', 'NB0', 'IVP', tuple(ivp.items())),
+            FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'saved'),), closed=False))}
+        precision = {_SYMBOL: {'price': 2, 'quantity': 3, 'quote': 2}}
+        dictionary = StreamingAnalysis(precision, features, models={'saved': Model()})
+        dense = StreamingAnalysis(precision, features, models={'saved': Model()})
+        rows, start = _rows(24)['kline'][:24], 0
+        missing = list(rows[8])
+        missing[5] = None
+        rows[8] = tuple(missing)
+        try:
+            for stop in (1, 4, 5, 13, 24):
+                chunk = rows[start:stop]
+                begin, end = chunk[0][0], chunk[-1][0] + 59
+                arrays = build_dense_raw({_SYMBOL: {'GR': (begin, end)}}, begin, end,
+                    {_SYMBOL: {'kline': [array_payload(chunk, 'kline')]}})
+                expected = dictionary.prepare({_SYMBOL: {'kline': {row[0]: row for row in chunk}}})
+                actual = dense.prepare(arrays)
+                self.assertEqual(actual.timestamps, expected.timestamps)
+                torch.testing.assert_close(actual.prices, expected.prices, rtol=0, atol=0, equal_nan=True)
+                torch.testing.assert_close(actual.features, expected.features, rtol=0, atol=0, equal_nan=True)
+                start = stop
+        finally:
+            dictionary.clear()
+            dense.clear()
 
 
 class SimulationPathsTests(unittest.TestCase):

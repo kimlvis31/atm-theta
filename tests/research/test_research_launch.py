@@ -472,11 +472,12 @@ class _ReplayTimings:
                            reports = simulation._Simulation__convertGPUReports,
                            release = simulation._Simulation__releaseGPUInputs)
         if details:
+            from research.core.market_data.market import formatMarketRowsArrays
             methods.update(borrow = Worker._Worker__getReadConnection, give_back = Worker._Worker__putReadConnection,
                            pool_get = ThreadedConnectionPool.getconn, get_locked = ThreadedConnectionPool._getconn,
                            pool_put = ThreadedConnectionPool.putconn, put_locked = ThreadedConnectionPool._putconn,
                            connect = ThreadedConnectionPool._connect, format_rows = reader.formatMarketRows,
-                           indicator = analysis.AnalysisCache.get)
+                           format_arrays = formatMarketRowsArrays, indicator = analysis.AnalysisCache.get)
         if stages:
             from research.core.simulation.gpu.streaming import IndicatorContinuation
             from research.core.simulation.gpu.runtime import compile_kernel
@@ -513,7 +514,7 @@ class _ReplayTimings:
                 torch.cuda.synchronize()
             now = time.perf_counter()
             thread = threading.get_ident()
-            if name == 'format_rows' and thread in borrowed:
+            if name in ('format_rows', 'format_arrays') and thread in borrowed:
                 self.seconds['cursor_execute_fetch'] += now - borrowed.pop(thread)
             self.first.setdefault(name, now)
             started[thread, name] = now
@@ -591,7 +592,106 @@ class _ReplayTimings:
               [round(1000 * queries[int(len(queries) * p)], 3) for p in (.5, .95)] if queries else [], flush = True)
 
 
+class _ReplayMemory:
+    """Sample only the integrated process (including the in-process DB and result workers)."""
+    def __init__(self, test):
+        import psutil
+        import threading
+        self.process = psutil.Process()
+        self.stop = threading.Event()
+        self.initial = self._sample()
+        self.peak = list(self.initial)
+        self.samples = 1
+        self.worker = threading.Thread(target = self._run, daemon = True)
+        self.worker.start()
+        test.addCleanup(self.close)
+
+    def _sample(self):
+        info = self.process.memory_info()
+        return info.rss, getattr(info, 'private', None)
+
+    def _run(self):
+        while not self.stop.wait(.02):
+            self.record()
+
+    def record(self):
+        for index, value in enumerate(self._sample()):
+            if value is not None:
+                self.peak[index] = max(self.peak[index], value)
+        self.samples += 1
+
+    def close(self):
+        self.stop.set()
+        self.worker.join()
+
+    def report(self, mode):
+        self.close()
+        self.record()
+        print('REPLAY_MEMORY', mode, 'initial_rss_private', self.initial, 'peak_rss_private', self.peak,
+              'samples', self.samples, flush = True)
+
+
 class ResearchAnalysisBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_INPUT') == 'confirm',
+                         'Opt-in database row to CUDA input benchmark')
+    def testDatabaseRowsToCUDA(self):
+        """Include queue serialization, exclude SQL execution and analysis kernels."""
+        from multiprocessing.reduction import ForkingPickler
+        import statistics
+        import torch
+        from common.market_data.reader import formatMarketRows
+        from research.core.market_data.market import formatMarketRowsArrays
+        from research.core.simulation.gpu.market_input import build_dense_raw
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows, PRECISIONS
+        symbol, bars = 'BTCUSDT', 30 * 1440
+        bounds = (0, bars * 60 - 1)
+        tables = marketRows(bars, missing = True)
+        rows = {name: [(*row[:-2], int(row[-1])) for row in values.values()] for name, values in tables.items()}
+        del tables
+        specs = tuple(FeatureSpec(name, 0, name, 2) for name in rows)
+        positions = {symbol: {'GR': bounds}}
+        for bits in (32, 64):
+            stream = StreamingAnalysis({symbol: PRECISIONS}, {symbol: specs}, precision = bits)
+            timings = {'rows': [], 'arrays': []}
+            sizes = {}
+            def measure(label):
+                dense = label == 'arrays'
+                formatter = formatMarketRowsArrays if dense else formatMarketRows
+                tables, total = {}, 0
+                torch.cuda.synchronize()
+                begin = time.perf_counter()
+                for name, records in rows.items():
+                    payload = ForkingPickler.dumps(formatter(records, name, bounds))
+                    total += len(payload)
+                    data = ForkingPickler.loads(payload)
+                    tables[name] = [data] if dense else {row[0]: row for row in data}
+                if dense:
+                    tables = build_dense_raw(positions, *bounds, {symbol: tables})[symbol]
+                    timestamps = tables['kline'].timestamps
+                else:
+                    timestamps = tuple(sorted(tables['kline']))
+                packed = stream._pack_market(tables, specs, timestamps)
+                device = stream._transfer_market(packed)
+                torch.cuda.synchronize()
+                seconds = time.perf_counter() - begin
+                sizes[label] = total
+                if trial:
+                    timings[label].append(seconds)
+                return [{key: value.cpu() for key, value in group.items()} for group in device]
+            try:
+                for trial in range(7):
+                    order = ('arrays', 'rows') if trial % 2 else ('rows', 'arrays')
+                    result = {label: measure(label) for label in order}
+                    torch.testing.assert_close(result['arrays'], result['rows'], rtol = 0, atol = 0, equal_nan = True)
+                for label, samples in timings.items():
+                    elapsed = statistics.median(samples)
+                    print('DATABASE_INPUT', bits, label, round(elapsed, 5), 's',
+                          round(bars / elapsed / 1000, 3), 'KIPS', sizes[label], 'bytes', flush = True)
+            finally:
+                stream.clear()
+
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_STREAMS') == 'confirm',
                          'Opt-in CUDA streaming comparison against the pre-parallel revision')
     def testParallelStreamingAgainstOriginal(self):
@@ -874,6 +974,26 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
             self._benchmarkFiles(saved['GPU'], source)
 
+    def _priorArraySimulation(self):
+        """Load the unedited pre-array implementation for the second replay only."""
+        import importlib
+        import subprocess
+        import sys
+        import types
+        revision = 'e6e6d20326f417477ff0df58ab5255d892d8e841'
+        for suffix in ('gpu.parallel_analysis', 'gpu.streaming', 'gpu_replay', 'simulation'):
+            name = 'research.core.simulation.' + suffix
+            current = importlib.import_module(name)
+            path = Path(current.__file__)
+            source = subprocess.check_output(['git', 'show', revision + ':' + path.relative_to(PROJECT).as_posix()],
+                                             cwd = PROJECT)
+            prior = types.ModuleType(name)
+            prior.__file__, prior.__package__ = str(path), current.__package__
+            self.addCleanup(sys.modules.__setitem__, name, current)
+            sys.modules[name] = prior
+            exec(compile(source, str(path), 'exec'), vars(prior))
+        return prior.Simulation
+
     def _integratedReplay(self, channels):
         """Run the actual fetch, analysis, trading, save and read paths independently."""
         import copy
@@ -890,12 +1010,15 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
         self.assertIn(days, (1, 7, 30, 31, 60, 61, 730))
         modes = ('CPU', 'GPU64')
+        compare_arrays = os.environ.get('ATM_RESEARCH_VERIFY_ARRAYS') == 'confirm'
+        if compare_arrays:
+            self.assertEqual(days, 730)
         if days == 730:
             # Run each long measurement in its own process so prior results do not occupy RAM.
             self.assertEqual(os.environ.get('ATM_PORTFOLIO_LONG'), 'confirm')
             mode = os.environ.get('ATM_RESEARCH_REPLAY')
             self.assertIn(mode, ('CPU', 'GPU32', 'GPU64'))
-            modes = (mode,)
+            modes = (mode, mode) if compare_arrays else (mode,)
         tail = int(os.environ.get('ATM_RESEARCH_TAIL_MINUTES', '0'))
         self.assertIn(tail, (0, 1) if days in (30, 60) else (0,))
         bars = days * 1440 + tail
@@ -945,7 +1068,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self.addCleanup(worker.terminate)
         outputs = {}
         timings = None
-        for mode in modes:
+        for run_index, mode in enumerate(modes):
+            if compare_arrays and run_index:
+                Simulation = self._priorArraySimulation()
             device = 'CPU' if mode == 'CPU' else 'GPU'
             code = 'integrated_' + mode
             settings = dict(copy.deepcopy(request), device = device, simulationCode = code)
@@ -957,8 +1082,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
-            if days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm'):
+            if not compare_arrays and (days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm')):
                 timings = _ReplayTimings(self, mode, Simulation)
+            memory = _ReplayMemory(self) if os.environ.get('ATM_RESEARCH_MEMORY') == 'confirm' else None
             begin = time.perf_counter()
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
                                     creationTime = start, **params)
@@ -990,6 +1116,11 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if device == 'GPU':
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - begin
+            if memory:
+                memory.report(mode)
+                if device == 'GPU':
+                    print('CUDA_MEMORY', mode, 'peak_allocated', torch.cuda.max_memory_allocated(),
+                          'peak_reserved', torch.cuda.max_memory_reserved(), flush = True)
             if timings:
                 timings.report(begin, elapsed)
                 if device == 'GPU':
@@ -997,10 +1128,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     for stage in ('build', 'stream', 'evaluate', 'reports'):
                         self.assertEqual(timings.calls[stage], expected, stage)
             path = worker.store.resultPath(code)
+            if memory:
+                import hashlib
+                with path.open('rb') as stream:
+                    print('REPLAY_FILE', mode, hashlib.file_digest(stream, 'sha256').hexdigest(), flush = True)
             with path.open('rb') as stream:
                 record = readResult(stream)
-            outputs[device] = record['result']
-            result = outputs[device]
+            result = record['result']
+            outputs[run_index if compare_arrays else device] = result
             self.assertEqual({trade['positionSymbol'] for trade in result['tradeLogs']}, set(SYMBOLS))
             self.assertTrue(result['periodicReports'])
             print('INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',
@@ -1008,6 +1143,22 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                   'KIPS', path.stat().st_size, 'bytes', 'wallet', result['simulationSummary']['USDT']['walletBalance_final'],
                   'peak_cuda_bytes', torch.cuda.max_memory_allocated() - base if device == 'GPU' else 0, flush = True)
             del simulation
+        if compare_arrays:
+            prior, current = outputs[1], outputs[0]
+            self.assertEqual(prior.keys(), current.keys())
+            for key in prior:
+                if key == 'tradeLogs':
+                    self.assertEqual(len(prior[key]), len(current[key]))
+                    for index, (old, new) in enumerate(zip(prior[key], current[key])):
+                        self.assertEqual(old, new, 'First different trade ' + str(index))
+                elif key == 'periodicReports':
+                    self.assertEqual(prior[key].keys(), current[key].keys())
+                    for stamp in prior[key]:
+                        self.assertEqual(prior[key][stamp], current[key][stamp], 'Report ' + str(stamp))
+                else:
+                    self.assertEqual(prior[key], current[key], key)
+            print('ARRAYS_MATCH', mode, sorted(current), flush = True)
+            return
         if days == 730:
             return
         cpu, gpu = outputs['CPU'], outputs['GPU']

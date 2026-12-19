@@ -1,12 +1,13 @@
 class MarketDataFetchHandler:
-    def __init__(self, ipcA, executionThread, executorProvider, fetchFunction, onError, canSubmit = None):
+    def __init__(self, ipcA, executionThread, executorProvider, fetchFunction, onError, canSubmit = None,
+                 functionID = 'fetchMarketData'):
         self.__ipcA             = ipcA
         self.__executorProvider = executorProvider
         self.__fetchFunction    = fetchFunction
         self.__onError          = onError
         self.__canSubmit        = canSubmit
         #[1]: Register at construction time, matching each worker's existing setup position.
-        ipcA.addFARHandler('fetchMarketData', self.__far_fetchMarketData,
+        ipcA.addFARHandler(functionID, self.__far_fetchMarketData,
                            executionThread = executionThread, immediateResponse = False)
 
     def __executeFetch(self, requester, requestID, symbol, target, fetchRange):

@@ -839,3 +839,75 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
                             torch.testing.assert_close(actual.output_tail, reference.output_tail, rtol = 0, atol = 0, equal_nan = True)
                             start = stop
                         self.assertIsNotNone(actual.kernel.stages)
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class AdditionalParallelIndicatorTests(unittest.TestCase):
+    def test_mmacd_independent_mas_and_repeated_pairs_match_serial(self):
+        periods = list(range(2, 12))
+        cases = (
+            ('MMACD', {'signal_nSamples': 4, 'activatedMAs': [3, 5, 5, 17],
+                       'activatedMAPairs': [(3, 5), (5, 17), (5, 17)], 'maxMANSamples': 17}),
+            ('MMACD', {'signal_nSamples': 3, 'activatedMAs': periods,
+                       'activatedMAPairs': [(left, right) for index, left in enumerate(periods) for right in periods[index + 1:]],
+                       'maxMANSamples': max(periods)}))
+        ParallelSimulationIndicatorTests._compare_serial(self, cases)
+
+    def test_bollinger_all_moving_averages_and_missing_window_carry_match_serial(self):
+        cases = tuple(('BOL', {'nSamples': samples, 'MAType': kind, 'bandWidth': 2.})
+                      for kind in ('SMA', 'WMA', 'EMA') for samples in (5, 63))
+        ParallelSimulationIndicatorTests._compare_serial(self, cases)
+
+    def test_execution_imbalance_and_directional_stages_match_serial(self):
+        ParallelSimulationIndicatorTests._compare_serial(self,
+            tuple((code, {'nSamples': 13}) for code in ('NES', 'WOI', 'DMIxADX')))
+
+    @unittest.skipUnless(__import__('os').environ.get('ATM_GPU_INDICATOR_BENCHMARK') == '1',
+                         'Set ATM_GPU_INDICATOR_BENCHMARK=1 for the opt-in 30-day CUDA comparison')
+    def test_same_thirty_day_inputs_serial_and_parallel_timing(self):
+        import statistics
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        cases = [('MMACD', {'signal_nSamples': 9, 'activatedMAs': [5, 13, 26, 63],
+                           'activatedMAPairs': [(5, 13), (13, 26), (26, 63)], 'maxMANSamples': 63})]
+        cases += [('BOL', {'nSamples': 63, 'MAType': kind, 'bandWidth': 2.}) for kind in ('SMA', 'WMA', 'EMA')]
+        cases += [(code, {'nSamples': 14}) for code in ('NES', 'WOI', 'DMIxADX')]
+        rows = marketRows(bars = 30 * 24 * 60)
+        for precision in (32, 64):
+            tables = cudaTables(rows, precision)
+            for code, parameters in cases:
+                with self.subTest(analysis = code, parameters = parameters, precision = precision):
+                    def make(serial):
+                        engine = IndicatorContinuation(code, parameters, PRECISIONS, precision = precision,
+                            device = 'cuda', max_bytes = 64 * 1024 * 1024)
+                        if serial:
+                            engine.kernel = engine.kernel.serial
+                        return engine
+                    # Compile and warm both paths before timing. Every measured
+                    # engine starts from the same empty recurrence and raw rows.
+                    baseline = make(True).advance(tables)
+                    warmed = make(False).advance(tables)
+                    for name in baseline:
+                        torch.testing.assert_close(warmed[name], baseline[name], rtol = 0, atol = 0, equal_nan = True)
+                    torch.cuda.synchronize()
+                    timings = {True: [], False: []}
+                    peaks = {True: 0, False: 0}
+                    for trial in range(3):
+                        for serial in ((False, True) if trial % 2 else (True, False)):
+                            engine = make(serial)
+                            began, ended = torch.cuda.Event(enable_timing = True), torch.cuda.Event(enable_timing = True)
+                            torch.cuda.synchronize()
+                            used = torch.cuda.memory_allocated()
+                            torch.cuda.reset_peak_memory_stats()
+                            began.record()
+                            result = engine.advance(tables)
+                            ended.record()
+                            ended.synchronize()
+                            timings[serial].append(began.elapsed_time(ended))
+                            peaks[serial] = max(peaks[serial], torch.cuda.max_memory_allocated() - used)
+                            for name in baseline:
+                                torch.testing.assert_close(result[name], baseline[name], rtol = 0, atol = 0, equal_nan = True)
+                            del result, engine
+                    scalar, parallel = (statistics.median(timings[serial]) for serial in (True, False))
+                    print('[indicator benchmark] analysis=%s parameters=%s precision=%d bars=%d serial_ms=%.3f parallel_ms=%.3f speedup=%.3f serial_bytes=%d parallel_bytes=%d' %
+                          (code, parameters, precision, len(rows['kline']), scalar, parallel, scalar / parallel,
+                           peaks[True], peaks[False]), flush = True)

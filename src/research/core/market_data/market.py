@@ -14,6 +14,44 @@ from psycopg2.pool import ThreadedConnectionPool
 _STATEMENT_TIMEOUT_MS = 30000
 
 
+def formatMarketRowsArrays(rows, target, fetchRange):
+    """Research GPU transport: original formatted columns in contiguous FP64."""
+    import numpy as np
+    from research.core.market_data.array_transport import MarketArrays
+    from common import auxiliaries, constants
+    prefix = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}[target]
+    open_index = constants.COMMONDATAINDEXES['openTime'][target]
+    timestamps = np.asarray(auxiliaries.getTimestampList_byRange(
+        intervalID = constants.KLINTERVAL, mrktReg = None,
+        timestamp_beg = fetchRange[0], timestamp_end = fetchRange[1],
+        lastTickInclusive = True), dtype = np.int64)
+    values = np.full((len(timestamps), prefix + 2), np.nan, dtype = np.float64)
+    values[:, 0] = timestamps
+    values[:, 1] = timestamps + constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL] - 1
+    values[:, prefix] = True
+    values[:, prefix + 1] = constants.FORMATTEDDATATYPE_DUMMY
+    # The usual complete, ordered SQL result needs no timestamp dictionary or
+    # per-row formatted tuples. Compare exact keys before any FP64 conversion.
+    complete = len(rows) == len(timestamps) and all(
+        row[open_index] == timestamp for row, timestamp in zip(rows, timestamps))
+    if rows and complete:
+        source = np.asarray(rows, dtype = np.float64)
+        values[:, :prefix] = source[:, :prefix]
+        values[:, prefix + 1] = source[:, prefix]
+    elif rows:
+        # Match formatMarketRows' final duplicate wins, irrespective of SQL
+        # ordering, and ignore rows outside the requested minute grid.
+        last = {row[open_index]: index for index, row in enumerate(rows)}
+        indices = np.fromiter((last.get(timestamp, -1) for timestamp in timestamps),
+                              dtype = np.int64, count = len(timestamps))
+        positions = np.flatnonzero(indices >= 0)
+        if len(positions):
+            source = np.asarray([rows[index] for index in indices[positions]], dtype = np.float64)
+            values[positions, :prefix] = source[:, :prefix]
+            values[positions, prefix + 1] = source[:, prefix]
+    return MarketArrays(format = 'research-market-arrays-v1', timestamps = timestamps, values = values)
+
+
 class Worker:
     #Initialization -------------------------------------------------------------------------------------
     def __init__(self, path_project, dmConfig, ipcA, portNumber, host = 'localhost', recipientProcesses = None):
@@ -63,6 +101,12 @@ class Worker:
                                                                             fetchFunction    = self.fetchMarketData,
                                                                             onError          = self.__onFetchError,
                                                                             canSubmit        = lambda: not self.__stopped.is_set())
+            self.__marketDataArrayFetchHandler = fetcher.MarketDataFetchHandler(
+                ipcA = ipcA, executionThread = ipc._THREADTYPE_AT,
+                executorProvider = lambda: self.__taskPool,
+                fetchFunction = self.fetchMarketDataArrays, onError = self.__onFetchError,
+                canSubmit = lambda: not self.__stopped.is_set(),
+                functionID = 'fetchMarketDataArrays')
             for functionID, handler in handlers.items():
                 ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_AT, immediateResponse = False)
         except BaseException:
@@ -183,6 +227,13 @@ class Worker:
         with self.__refreshLock:
             metadata = self.__marketData.copy()
         return reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange)
+
+    def fetchMarketDataArrays(self, symbol, target, fetchRange):
+        self.__refreshMetadata()
+        with self.__refreshLock:
+            metadata = self.__marketData.copy()
+        return reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange,
+                                     rowFormatter = formatMarketRowsArrays)
 
     def __onFetchError(self, error):
         self.__logger('Market data query failed', traceback.format_exc())

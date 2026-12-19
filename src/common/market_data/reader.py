@@ -48,7 +48,7 @@ def formatMarketRows(rows, target, fetchRange):
     return result
 
 
-def fetchMarketData(pgPool, marketData, symbol, target, fetchRange):
+def fetchMarketData(pgPool, marketData, symbol, target, fetchRange, rowFormatter = None):
     #[1]: Retain the established response codes and availability comparison.
     metadata = marketData.get(symbol)
     if metadata is None:
@@ -75,7 +75,7 @@ def fetchMarketData(pgPool, marketData, symbol, target, fetchRange):
         pgConn   = pgPool.getconn()
         pgCursor = pgConn.cursor()
         pgCursor.execute(PGQUERY_READFROMDB[target], (symbol, fetchRange[0], fetchRange[1]))
-        data = formatMarketRows(pgCursor.fetchall(), target, fetchRange)
+        data = (formatMarketRows if rowFormatter is None else rowFormatter)(pgCursor.fetchall(), target, fetchRange)
         return {'result': 'SDF', 'data': data, 'fetchRange': fetchRange}
     finally:
         if pgCursor is not None:
