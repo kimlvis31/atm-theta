@@ -436,7 +436,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         import threading
         from common.comm.ipc import IPCAssistant
         from research.core.market_data.data_manager import DataManager
-        channels = {name: queue.Queue() for name in ('MAIN', 'DATAMANAGER')}
+        channels = {name: queue.Queue() for name in ('MAIN', 'DATAMANAGER', 'SIMULATOR0', 'SIMULATIONMANAGER')}
         source = IPCAssistant('MAIN', channels)
         self.addCleanup(source.terminate)
         manager = IPCAssistant('DATAMANAGER', channels)
@@ -446,6 +446,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(reader.terminate, 'MAIN')
+        if os.environ.get('ATM_RESEARCH_INTEGRATED') == 'confirm':
+            self.assertEqual(os.environ.get('ATM_RESEARCH_FILES'), 'confirm')
+            self.assertEqual(os.environ.get('ATM_PORTFOLIO_TEST'), 'confirm')
+            return self._integratedReplay(channels)
+        if os.environ.get('ATM_RESEARCH_SEEK') == 'confirm':
+            self.assertEqual(os.environ.get('ATM_RESEARCH_FILES'), 'confirm')
+            from test_parameter_optimizer import measureMarketSearch
+            return measureMarketSearch(self, PROJECT, source)
         start = 1719792000
         bars = 1440 if os.environ.get('ATM_RESEARCH_DAY') == 'confirm' else 240
         portfolio = os.environ.get('ATM_RESEARCH_PORTFOLIO', '')
@@ -644,6 +652,105 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self._benchmarkFeatures(rows)
         if os.environ.get('ATM_RESEARCH_FILES') == 'confirm':
             self._benchmarkFiles(saved['GPU'], source)
+
+    def _integratedReplay(self, channels):
+        """Run the actual fetch, analysis, trading, save and read paths independently."""
+        import copy
+        from tempfile import TemporaryDirectory
+        import torch
+        from common.comm import ipc
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        from gpu_portfolio_data import SYMBOLS, _history
+        from research.core.cli.simulation_input import validate
+        from research.core.simulation.results.result_store import ResultWorker, readResult
+        from research.core.simulation.simulation import Simulation
+        from test_gpu_analysis import STS_PARAMS
+        start = 1719792000
+        days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
+        self.assertIn(days, (1, 7, 30))
+        bars = days * 1440
+        end = start + bars * 60
+        request = readInput(PROJECT, 'simulation', 'example.json')
+        request.update(simulationRange = [start, end], considerSlippage = True, analysisExport = False)
+        asset = request['assets']['USDT']
+        asset.update(_positionSymbols = list(SYMBOLS), _positionSymbols_crossed = list(SYMBOLS[:2]),
+                     _positionSymbols_isolated = list(SYMBOLS[2:]))
+        position = request['positions'].pop('BTCUSDT')
+        trade = request['tradeConfigurations'].pop('PASSIVE')
+        trade.update(orderType = 'MARKET', orderOffset = None, teff_functionType = 'PATHFINDER',
+                     teff_functionParams = [item['defaultValue'] for item in TEFFUNCTIONS_DESCRIPTORS['PATHFINDER']])
+        analyses = request['currencyAnalysisConfigurations']['SMA20']
+        analyses['5'] = dict(analyses['0'], SMA_Master = False, MST_Master = True,
+                             MST_0_LineActive = True, MST_0_NSamples = 2)
+        analyses['0'].update(SMA_Master = False, STS_Master = True,
+                             **{'STS_' + key: value for key, value in STS_PARAMS.items()})
+        for symbol in SYMBOLS:
+            _, _, digits, market = _history(symbol, start, 2)
+            _history.cache_clear()
+            isolated = symbol in asset['_positionSymbols_isolated']
+            request['positions'][symbol] = dict(position, precisions = digits, tradeConfigurationCode = symbol,
+                assumedRatio = 1 / len(SYMBOLS), weightedAssumedRatio = round(position['leverage'] / len(SYMBOLS), 3), isolated = isolated,
+                firstOpenTSs = dict.fromkeys(market, start), dataRanges = {key: [[start, end - 1]] for key in market})
+            request['tradeConfigurations'][symbol] = dict(trade, isolated = isolated)
+        client = ipc.IPCAssistant('SIMULATOR0', channels)
+        self.addCleanup(client.terminate)
+        server = ipc.IPCAssistant('SIMULATIONMANAGER', channels)
+        self.addCleanup(server.terminate)
+        updates = []
+        for name in ('onSimulationUpdate', 'onSimulationCompletion'):
+            server.addFARHandler(name, lambda requester, **event: updates.append(event),
+                                 executionThread = ipc._THREADTYPE_MT, immediateResponse = False)
+        folder = TemporaryDirectory(dir = Path(__file__).parent, prefix = 'result_benchmark_')
+        self.addCleanup(folder.cleanup)
+        worker = ResultWorker(folder.name, server)
+        worker.start()
+        self.addCleanup(worker.terminate)
+        outputs = {}
+        for device in ('CPU', 'GPU'):
+            code = 'integrated_' + device
+            params = validate(dict(copy.deepcopy(request), device = device, simulationCode = code))
+            if device == 'GPU':
+                self.assertEqual(params['precision'], 64)
+                torch.cuda.synchronize()
+                base = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+            begin = time.perf_counter()
+            simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
+                                    creationTime = start, **params)
+            simulation.start()
+            while simulation.getStatus() not in ('ERROR', 'COMPLETED') and time.perf_counter() - begin < 600:
+                client.processFARRs()
+                simulation.process()
+                server.processFARs()
+                time.sleep(.0005)
+            self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
+            server.processFARs()
+            self.assertTrue(any(event['simulationCode'] == code and 'simulationSummary' in event for event in updates))
+            if device == 'GPU':
+                torch.cuda.synchronize()
+            elapsed = time.perf_counter() - begin
+            path = worker.store.resultPath(code)
+            with path.open('rb') as stream:
+                record = readResult(stream)
+            outputs[device] = record['result']
+            result = outputs[device]
+            self.assertEqual({trade['positionSymbol'] for trade in result['tradeLogs']}, set(SYMBOLS))
+            self.assertTrue(result['periodicReports'])
+            print('INTEGRATED', device, bars, 'minutes', len(result['tradeLogs']), 'trades',
+                  len(result['periodicReports']), 'reports', round(elapsed, 4), 's', round(bars / elapsed / 1000, 3),
+                  'KIPS', path.stat().st_size, 'bytes', 'wallet', result['simulationSummary']['USDT']['walletBalance_final'],
+                  'peak_cuda_bytes', torch.cuda.max_memory_allocated() - base if device == 'GPU' else 0, flush = True)
+            del simulation
+        cpu, gpu = outputs['CPU'], outputs['GPU']
+        self.assertEqual(cpu.keys(), gpu.keys())
+        for key in cpu:
+            if key == 'tradeLogs':
+                for i, (left, right) in enumerate(zip(cpu[key], gpu[key])):
+                    self.assertEqual(left, right, 'First differing trade ' + str(i))
+                self.assertEqual(len(cpu[key]), len(gpu[key]))
+            else:
+                self.assertEqual(cpu[key], gpu[key], key)
+        print('INTEGRATED_MATCH', sorted(cpu), flush = True)
 
     def _measureIVP(self, rows):
         import subprocess

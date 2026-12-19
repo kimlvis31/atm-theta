@@ -12,6 +12,171 @@ from research.core.optimization.parameter_optimizer import (
 from research.core.simulation.gpu import precision
 
 
+def measureMarketSearch(test, project, ipc):
+    """Opt-in FP32 joint benchmark, driven by test_research_launch's read-only IPC."""
+    import os
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from statistics import median
+    from tempfile import TemporaryDirectory
+    from research.core.cli import gpu_jobs
+    from research.core.cli.gpu_market import validate_market
+    from research.core.simulation.gpu.strategy_registry import load_registry
+
+    days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
+    test.assertIn(days, (7, 30))
+    def prepare():
+        job = gpu_jobs.prepare(project, 'example_pathfinder_market.json', 'optimization')
+        job['ipcA'] = ipc
+        data = job['input']
+        data['data']['market']['simulationRange'][1] = f'2024-07-{days+1:02d}T00:00:00Z'
+        job['paths']['market'] = validate_market(data)
+        data['optimizer'].update(seeker_points = 6500, batch_size = 52000, repetitions = 2,
+                                 max_steps = 10, repopulation_interval = 3, seed = 1729)
+        test.assertEqual(gpu_jobs._require_job_precision(job, 'optimization'), 32)
+        return job
+
+    def wait(done):
+        deadline = time.monotonic() + 600
+        while not done():
+            ipc.processFARRs()
+            test.assertLess(time.monotonic(), deadline)
+            time.sleep(.001)
+
+    job = prepare()
+    data = job['input']
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    begin = time.perf_counter()
+    with ThreadPoolExecutor(max_workers = 1) as worker:
+        future = worker.submit(gpu_jobs._load_arrays, job)
+        wait(future.done)
+        prices, analysis, builder, strategy = future.result()
+    torch.cuda.synchronize()
+    bars = len(job['_timestamps'])
+    test.assertEqual(bars, days * 1440)
+    test.assertIsNone(analysis)
+    print('SEARCH_INPUT', torch.cuda.get_device_name(), bars, 'bars', round(time.perf_counter() - begin, 4),
+          's', torch.cuda.max_memory_allocated() - base, 'peak bytes', flush = True)
+    specs = [ParameterSpec(**entry) for entry in data['parameterSpecs']]
+    names = load_registry(project).resolve(data['strategy']).parameter_names
+    scoring = ScoreConfig(**data['scoring'])
+    limit = data['memoryLimitMiB'] * 1024 ** 2
+    symbol, = data['symbols']
+    def objective(space):
+        return SimulationObjective(space, prices, job['configs'], strategy_parameters = names,
+            analysis_builder = builder, strategy = strategy, scoring = scoring, initial_balance = data['initialBalance'],
+            memory_limit_bytes = limit, record_metrics = True, timestamps = job['_timestamps'], precision = 32)
+
+    def report(label, begin, count):
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - begin
+        peak = torch.cuda.max_memory_allocated() - base
+        print(label, count, 'evaluations', round(elapsed, 4), 's', round(count * (bars - 1) / elapsed / 1000, 2),
+              'KIPS', peak, 'peak bytes', torch.cuda.max_memory_reserved(), 'reserved bytes', flush = True)
+        test.assertLessEqual(peak, limit)
+        return elapsed
+
+    def bulk():
+        # The example's 4 decimal grid has only 1501 * 18 distinct points.
+        from dataclasses import replace
+        space = ParameterSpace([replace(spec, decimals = 5) if spec.name == 'MST_Deadzone' else spec
+                                for spec in specs], [symbol])
+        count = 52000
+        index = torch.arange(count, device = prices.device)
+        rows = torch.tensor(space.minimum, device = prices.device, dtype = torch.float64).repeat(count, 1)
+        rows[:, space.indices['analysis', '5.MST_0.nSamples', 'shared']] = 3 + index % 6
+        rows[:, space.indices['analysis', '0.STS.MMACDFast', 'shared']] = 3 + (index // 6) % 3
+        rows[:, space.indices['strategy', 'MST_Deadzone', 'shared']] = (5000 + (index // 18) * 5).double() / 100000
+        call = objective(space)
+        times = []
+        for repeat in range(4):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            begin = time.perf_counter()
+            scores = call(rows)
+            elapsed = report('SEARCH_BULK_' + str(repeat), begin, count)
+            test.assertEqual(call.last_plan.analysis_groups, 18)
+            test.assertTrue(torch.isfinite(scores).any().item())
+            if repeat:
+                test.assertTrue(torch.equal(scores, reference))
+                times.append(elapsed)
+            else:
+                reference = scores.clone()
+        print('SEARCH_MEDIAN', median(times), 's', 'best', float(reference.max()), flush = True)
+
+    def repeatSearch():
+        space = ParameterSpace(specs, [symbol])
+        call = objective(space)
+        optimizer = ParameterOptimizer(space, call, OptimizerConfig(**data['optimizer']),
+                                       device = prices.device, precision = 32)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        begin = time.perf_counter()
+        result = optimizer.run()
+        report('SEARCH_LOOP', begin, result.evaluations)
+        test.assertEqual(len(result.steps), 20)
+        test.assertEqual(sum(step.evaluations for step in result.steps), result.evaluations)
+        test.assertEqual(sum(step.repopulated > 0 for step in result.steps), 6)
+        test.assertEqual(result.best_score, result.records[-1]['score'])
+        test.assertEqual(result.best_parameters, dict(strategy = result.records[-1]['tradeParams'],
+                                                       analysis = result.records[-1]['modelParams']))
+        expected = []
+        for record in result.records:
+            if expected:
+                test.assertGreater(record['score'], expected[-1]['score'])
+            params = {symbol: record['modelParams']['shared']}
+            values = [record['tradeParams']['shared'][name] for name in names]
+            single = call.simulator.evaluate(prices, builder(params), [values], job['configs'],
+                initial_balance = data['initialBalance'], strategy = strategy, precision = 32,
+                operation = 'optimization', timestamps = job['_timestamps'])
+            metrics = {key: float(single.field(field)[0]) for key, field in
+                       (('nTrades', 'trade_count'), ('finalBalance', 'wallet_balance'), ('growthRate', 'log_growth'),
+                        ('volatility', 'log_volatility'), ('tradeVolume', 'trade_volume'))}
+            metrics['score'] = float(score_results(single, data['initialBalance'], scoring)[0])
+            for key, value in metrics.items():
+                test.assertEqual(record[key], value, key)
+            # Timeframe keys in persisted JSON objects are strings.
+            settings = {str(period): fields for period, fields in builder.resolve_settings(params)[symbol].items()}
+            expected.append(dict(metrics, modelParams = dict(strategy = values, analysis = settings),
+                                 repetitionIndex = record['repetitionIndex']))
+        print('SEARCH_VERIFIED', len(expected), 'records', result.best_metrics, result.best_parameters['analysis'],
+              'deadzone', result.best_parameters['strategy']['shared']['MST_Deadzone'], flush = True)
+        return expected, result.evaluations
+
+    try:
+        bulk()
+        expected, count = repeatSearch()
+    finally:
+        builder.close()
+    del prices, builder, strategy, job
+    with TemporaryDirectory(dir = Path(__file__).parent, prefix = 'result_benchmark_') as root:
+        jobs = gpu_jobs.OptimizationJobs(root)
+        try:
+            job = prepare()
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            begin = time.perf_counter()
+            code = jobs.start(job)
+            wait(lambda: jobs.status(code)['state'] in ('completed', 'failed', 'cancelled'))
+            test.assertEqual(jobs.status(code)['state'], 'completed', jobs.status(code))
+            report('SEARCH_IPC_SAVE', begin, count)
+            target = jobs.store.read(code)['results']['0']
+            tc = jobs.store.read_trade_config(code, 0)
+            test.assertEqual(len(target['records']), len(expected))
+            for actual, wanted in zip(target['records'], expected):
+                for key, value in wanted.items():
+                    test.assertEqual(actual[key], value, key)
+            test.assertEqual(target['bestResult'], target['records'][-1])
+            test.assertEqual(tc['teff_functionParams'], expected[-1]['modelParams']['strategy'])
+            test.assertEqual(target['config']['analysisParameters'], expected[-1]['modelParams']['analysis'])
+            print('SEARCH_SAVED_MATCH', len(expected), 'records', flush = True)
+        finally:
+            jobs.close()
+
+
 class OptimizationQueueTests(unittest.TestCase):
     def testPausedWorkerShutdownAndQueuedCancellationReleaseRunners(self):
         from research.core.optimization.jobs import OptimizationJobManager
