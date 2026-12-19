@@ -109,7 +109,7 @@ class Simulation:
     def __initializeGPUReplay(self):
         import torch
         from .gpu.engine import SymbolConfig
-        from .gpu.strategy_registry import load_registry, bind_analysis_features
+        from .gpu.strategy_registry import load_registry, bind_analysis_features, FeatureSpec
         from common.trade_core import fees, margin
         definitions = self.__positions_def
         quotes = {definition['quoteAsset'] for definition in definitions.values()}
@@ -147,18 +147,30 @@ class Simulation:
             raise ValueError('GPU symbols require identical active analysis parameters')
         analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
                                for symbol, definition in definitions.items()}
+        combined = {symbol: getattr(self, '_Simulation__currencyAnalysisConfigurations', {}).get(definition['currencyAnalysisConfigurationCode'], {}).get('combined', {})
+                    for symbol, definition in definitions.items()}
+        combined_models = tuple(FeatureSpec('_combined_model_' + str(index), 0, 'indicator', 'NNA', 'NNA',
+            (('nnCode', params['nnCode']),)) for index, params in enumerate(
+                params for configuration in combined.values() for params in configuration.values()
+                if params.get('analysisType') == 'NNA'))
         from .gpu.nna import load_nna_models
-        models = load_nna_models(self.path_project, bound_features[0],
+        models = load_nna_models(self.path_project, bound_features[0] + combined_models,
                                  analysis_parameters = analysis_parameters,
-                                 include_configured = False)
+                                 include_configured = any(combined.values()))
         from .gpu.streaming import supports_streaming
         features_by_symbol = dict(zip(definitions, bound_features))
         self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
                                                 precision=64 if self.__precision == 64 else 32)
         self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
-                                  analysis_parameters=analysis_parameters, models=models)
+                                  analysis_parameters=analysis_parameters, models=models, combined=combined)
         self.__gpuAnalysis = None
+        if any(combined.values()) or any(feature.source == 'combined' for features in bound_features for feature in features):
+            from .gpu.streaming_combined import CombinedStreamingAnalysis
+            self.__gpuAnalysis = CombinedStreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
+                features_by_symbol, configuration=combined, registry=registry, models=models,
+                analysis_parameters=analysis_parameters, precision=64 if self.__precision == 64 else 32)
+            self.__gpuStreaming = True
         self.__gpuContinuation = None
         self.__gpuReportState = None
         self.__gpuTail = None
@@ -216,6 +228,9 @@ class Simulation:
                     settings['features_by_symbol'], precision=64 if self.__precision == 64 else 32,
                     max_bytes=analysis_budget, include_depth=False,
                     models=models, analysis_parameters=analysis_parameters)
+            if settings.get('combined') and hasattr(self.__gpuAnalysis, 'inputs'):
+                self.__gpuAnalysis.max_bytes = analysis_budget
+                self.__gpuAnalysis.inputs.max_bytes = analysis_budget
             prepared = self.__gpuAnalysis.prepare(replay_raw)
         else:
             prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},

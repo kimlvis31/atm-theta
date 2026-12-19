@@ -15,29 +15,14 @@ import torch
 from .runtime import compile_kernel
 
 
-_PACKAGES = {
-    'SMA': ('moving_average_simple', ('SMA',)),
-    'EMA': ('moving_average_exponential', ('EMA',)),
-    'WMA': ('moving_average_weighted', ('WMA',)),
-    'VOL': ('volume', ('MA_BASE', 'MA_QUOTE', 'MA_BASETB', 'MA_QUOTETB')),
-    'BOL': ('bollinger_band', ('MA', 'BOLLOW', 'BOLHIGH')),
-    'MST': ('market_sentiment', ('OI', 'LS', 'PRICE_STR', 'OI_STR', 'LS_STR', 'TAKER_STR', 'MST_BASE', 'MST')),
-    'STS': ('short_term_scalar', ('M', 'F', 'D', 'W', 'S', 'DMI_DX')),
-    'NES': ('net_execution_strength', ('NETNOTIONAL', 'NES', 'NES_ABSMA', 'NES_ABSMAREL')),
-    'WOI': ('weighted_order_imbalance', ('IMBALANCE', 'WOI', 'WOI_ABSMA', 'WOI_ABSMAREL')),
-    'MFI': ('money_flow_index', ('TP', 'MF', 'MFI', 'MFI_DEVABSMA', 'MFI_DEVABSMAREL')),
-    'DMIxADX': ('directional_movement_index_average_directional_index', ('DX', 'ADX', 'DMIxADX', 'DMIxADX_ABSMA', 'DMIxADX_ABSMAREL')),
-    'MMACD': ('multi_moving_average_convergence_divergence', ('MMACD', 'SIGNAL', 'MSDELTA', 'MSDELTA_ABSMA', 'MSDELTA_ABSMAREL')),
-    'PSAR': ('parabolic_stop_and_reverse', ('PD', 'PDReversed', 'AF', 'EP', 'PSAR', 'DCC')),
-    'SWING': ('swing', ('LSTIMESTAMP', 'LSPRICE', 'LSTYPE')),
-    'IVP': ('interpreted_volume_profile', tuple(f'NB{index}' for index in range(10))),
-    'TPD': ('temporal_probability_distribution', ('LASTERM_PD', 'TERMSUM_INCREMENTAL', 'TERMSUM_DECREMENTAL', 'BIAS', 'TPD', 'TPD_ABSMA', 'TPD_ABSMAREL')),
-}
+from .plugins import plugins
+
+
+_PACKAGES = {code: (module.PACKAGE, module.FIELDS) for code, module in plugins().items() if code != 'NNA'}
 _STS_INTS = ('MMACDFast', 'MMACDSlow', 'MMACDSignal', 'DMIxADXNSamples', 'MFINSamples', 'WOINSamples', 'WOIBaseNSamples')
 _STS_FLOATS = ('OSCScale', 'WMMACD', 'WMFI', 'WDMIxADX', 'WWOI')
 _TABLE_COLUMNS = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}
-_REQUIRED = {'MST': ('kline', 'metric', 'aggTrade'), 'STS': ('kline', 'depth'),
-             'NES': ('aggTrade',), 'WOI': ('depth',)}
+_REQUIRED = {code: module.REQUIRED for code, module in plugins().items()}
 
 
 _HEADER = r'''
@@ -246,6 +231,12 @@ class AnalysisCache:
         values = dict(params)
         values.pop('analysisCode', None)
         values.pop('lineIndex', None)
+        plugin = plugins().get(analysisType)
+        pack = getattr(plugin, 'pack_parameters', None)
+        if pack is not None:
+            # Module callback follows the established (cache key, packed CUDA
+            # values) contract. Legacy indicators keep their validators below.
+            return pack(values, dict(self.precisions))
         if analysisType == 'TPD':
             names = ('viewLength', 'nSamples', 'nSamplesMA')
             if set(values) != set(names) or any(type(values[name]) is not int or not 1 < values[name] < 16777216 for name in names):

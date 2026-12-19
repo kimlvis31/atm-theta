@@ -632,6 +632,39 @@ class _ReplayMemory:
 
 
 class ResearchAnalysisBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_FORMAT') == 'confirm',
+                         'Opt-in Research conversion benchmark against the original DB formatter')
+    def testDenseInputConversion(self):
+        import statistics
+        import subprocess
+        import numpy as np
+        from research.core.market_data import market
+        from test_gpu_analysis import marketRows
+        path = 'src/research/core/market_data/market.py'
+        source = subprocess.check_output(['git', 'show', 'c08cb394947e8f5e22cbd26325f21d00dcdfc26a:' + path], cwd = PROJECT)
+        original = {'__file__': str(PROJECT / path), '__name__': 'test_original_formatter'}
+        exec(compile(source, path, 'exec'), original)
+        functions = {'before': original['formatMarketRowsArrays'], 'after': market.formatMarketRowsArrays}
+        bars = 43200
+        rows = {name: [tuple(row[:-2]) + (int(row[-1]),) for row in records.values()]
+                for name, records in marketRows(bars, missing = True).items()}
+        for end in ((bars - 1) * 60, bars * 60 - 1):
+            timings = {key: [] for key in functions}
+            for trial in range(7):
+                result = {}
+                for key in (tuple(functions) if trial % 2 else tuple(reversed(functions))):
+                    start = time.perf_counter()
+                    result[key] = [functions[key](records, name, (0, end)) for name, records in rows.items()]
+                    elapsed = time.perf_counter() - start
+                    if trial:
+                        timings[key].append(elapsed)
+                for prior, current in zip(result['before'], result['after']):
+                    for field in ('timestamps', 'values'):
+                        np.testing.assert_array_equal(prior[field], current[field])
+            for key, values in timings.items():
+                elapsed = statistics.median(values)
+                print('DB_FORMAT', end, key, round(elapsed, 5), round(bars / elapsed / 1000, 3), 'KIPS', flush=True)
+
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_INPUT') == 'confirm',
                          'Opt-in database row to CUDA input benchmark')
     def testDatabaseRowsToCUDA(self):
@@ -749,6 +782,116 @@ class ResearchAnalysisBenchmark(unittest.TestCase):
                 print('ANALYSIS_30D', bits, label, round(seconds, 4), 's', round(bars / seconds / 1000, 3),
                       'KIPS', 'peak_cuda_bytes', peaks[label], 'samples', samples, flush = True)
 
+def _marketTransferReceiver(inbox, replies, buffer):
+    """Return the slot only after the receiver owns the result."""
+    import hashlib
+    import numpy as np
+    replies.put('ready')
+    while True:
+        payload = inbox.get()
+        if payload is None:
+            return
+        values, check = payload
+        if isinstance(values, tuple):
+            values = np.frombuffer(buffer, dtype = np.float64, count = values[0] * values[1]).reshape(values).copy()
+        else:
+            values = values['values']
+        replies.put(hashlib.sha256(values.tobytes()).digest() if check else values.shape)
+
+
+class ResearchTransportBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_TRANSPORT') == 'confirm',
+                         'Opt-in bounded queue and shared-slot transport comparison')
+    def testMarketArrayTransport(self):
+        import hashlib
+        import multiprocessing
+        import statistics
+        import numpy as np
+        from research.core.market_data.market import formatMarketRowsArrays
+        from test_gpu_analysis import marketRows
+        context = multiprocessing.get_context('spawn')
+        inbox, replies = context.Queue(), context.Queue()
+        buffer = context.RawArray('d', 60 * 1440 * 16)
+        process = context.Process(target = _marketTransferReceiver, args = (inbox, replies, buffer))
+        process.start()
+        try:
+            self.assertEqual(replies.get(timeout = 60), 'ready')
+            for days in (7, 15, 30, 60):
+                bars = days * 1440
+                arrays = [formatMarketRowsArrays([(*row[:-2], int(row[-1])) for row in values.values()],
+                          name, (0, bars * 60 - 1)) for name, values in marketRows(bars, missing = True).items()]
+                timings = {'queue': [], 'shared': []}
+                for trial in range(7):
+                    for key in (tuple(timings) if trial % 2 else tuple(reversed(timings))):
+                        start = time.perf_counter()
+                        for array in arrays:
+                            values = array['values']
+                            if key == 'shared':
+                                np.frombuffer(buffer, dtype = np.float64, count = values.size)[:] = values.ravel()
+                                inbox.put((values.shape, not trial))
+                            else:
+                                inbox.put((array, not trial))
+                            answer = replies.get(timeout = 30)
+                            self.assertEqual(answer, values.shape if trial else hashlib.sha256(values.tobytes()).digest())
+                        if trial:
+                            timings[key].append(time.perf_counter() - start)
+                for key, values in timings.items():
+                    seconds = statistics.median(values)
+                    print('TRANSFER', days, key, round(seconds * 1000, 4), round(bars / seconds / 1000, 3), 'KIPS', flush=True)
+        finally:
+            inbox.put(None)
+            process.join(15)
+            if process.is_alive():
+                process.terminate()
+                process.join(10)
+            for channel in (inbox, replies):
+                channel.cancel_join_thread()
+                channel.close()
+        self.assertEqual(process.exitcode, 0)
+
+
+def _readOnlyMarketProcess(channels, ready, stop):
+    """Use the existing read-only Research worker and actual queue transport."""
+    import threading
+    from common.comm.ipc import IPCAssistant
+    from research.core.market_data.data_manager import DataManager
+    manager = IPCAssistant('DATAMANAGER', channels)
+    try:
+        reader = DataManager(PROJECT, manager)
+        thread = threading.Thread(target = reader.start, daemon = True)
+        thread.start()
+        try:
+            ready.set()
+            stop.wait()
+        finally:
+            reader.terminate('MAIN')
+            thread.join(10)
+            if thread.is_alive():
+                raise RuntimeError('Research market loop did not stop')
+    finally:
+        manager.terminate()
+
+
+def _fingerprintResult(value):
+    """Compare independently saved runs without pickle ordering or identity differences."""
+    import hashlib
+    def canonical(item):
+        if isinstance(item, dict):
+            return ['map', [(canonical(key), canonical(item[key])) for key in sorted(item, key = repr)]]
+        if isinstance(item, (list, tuple)):
+            return [type(item).__name__, [canonical(part) for part in item]]
+        if isinstance(item, (set, frozenset)):
+            return ['set', [canonical(part) for part in sorted(item, key = repr)]]
+        if isinstance(item, float) and item.is_integer():
+            return int(item)
+        return item
+    digest = hashlib.sha256()
+    for item in (value if isinstance(value, list) else [value]):
+        digest.update(json.dumps(canonical(item), separators = (',', ':'), default = repr).encode())
+        digest.update(b'\n')
+    return digest.hexdigest()
+
+
 @unittest.skipUnless(os.environ.get('ATM_RESEARCH_BENCHMARK') == 'confirm',
                      'Opt-in Research replay and result storage benchmark')
 class ResearchIntegrationBenchmark(unittest.TestCase):
@@ -757,6 +900,31 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         import threading
         from common.comm.ipc import IPCAssistant
         from research.core.market_data.data_manager import DataManager
+        if os.environ.get('ATM_RESEARCH_PROCESS_IPC') == 'confirm':
+            import multiprocessing
+            for key in ('ATM_RESEARCH_INTEGRATED', 'ATM_RESEARCH_FILES', 'ATM_PORTFOLIO_TEST'):
+                self.assertEqual(os.environ.get(key), 'confirm')
+            context = multiprocessing.get_context('spawn')
+            channels = {name: context.Queue() for name in ('MAIN', 'DATAMANAGER', 'SIMULATOR0', 'SIMULATIONMANAGER')}
+            ready, stop = context.Event(), context.Event()
+            process = context.Process(target = _readOnlyMarketProcess, args = (channels, ready, stop))
+            process.start()
+            def finish():
+                stop.set()
+                process.join(30)
+                if process.is_alive():
+                    process.terminate()
+                    process.join(10)
+                for channel in channels.values():
+                    channel.cancel_join_thread()
+                    channel.close()
+                self.assertEqual(process.exitcode, 0, 'Research market process failed or would not drain')
+            self.addCleanup(finish)
+            source = IPCAssistant('MAIN', channels)
+            self.addCleanup(source.terminate)
+            self.assertTrue(ready.wait(60), 'Read-only worker failed to initialize')
+            print('RESEARCH_PROCESS_IPC', process.pid, flush = True)
+            return self._integratedReplay(channels)
         channels = {name: queue.Queue() for name in ('MAIN', 'DATAMANAGER', 'SIMULATOR0', 'SIMULATIONMANAGER')}
         source = IPCAssistant('MAIN', channels)
         self.addCleanup(source.terminate)
@@ -1136,6 +1304,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 record = readResult(stream)
             result = record['result']
             outputs[run_index if compare_arrays else device] = result
+            if os.environ.get('ATM_RESEARCH_DIGEST') == 'confirm':
+                for section in sorted(result):
+                    print('RESULT_DIGEST', mode, section, _fingerprintResult(result[section]), flush = True)
             self.assertEqual({trade['positionSymbol'] for trade in result['tradeLogs']}, set(SYMBOLS))
             self.assertTrue(result['periodicReports'])
             print('INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',

@@ -147,3 +147,143 @@ extern "C" __global__ void ivp_boundaries(const double *smooth, int *candidates,
         position++;
     }
 }
+
+// Streaming helpers mirror the existing entry-point arithmetic verbatim.
+__device__ double ivp_profile_value(const double *klines,const double *previous,double *output,
+                                              int index,int stride,int samples,int bins,int previousBins,
+                                              double height,double oldHeight,int digits,int mode,double decay,int bin) {
+    double value=0;
+    if(mode==0) {
+        for(int j=0;j<samples;++j) {
+            int row=(index-j)*stride;
+            value=profile_add(value,bin,bins,klines[row+7],klines[row+4],klines[row+3],height,digits);
+        }
+    } else {
+        if(mode==1) value=previous[bin];
+        else for(int j=0;j<previousBins;++j) {
+            double low=decimal_round(oldHeight*j,digits),high=decimal_round(oldHeight*(j+1),digits);
+            value=profile_add(value,bin,bins,previous[j],low,high,height,digits);
+        }
+        value*=decay;
+        int row=index*stride;
+        double volume=klines[row+7],low=klines[row+4],high=klines[row+3];
+        if(!isnan(volume)&&!isnan(low)&&!isnan(high)) value=profile_add(value,bin,bins,volume,low,high,height,digits);
+    }
+    return value;
+}
+__device__ double ivp_filter_value(const double *profile,int bins,double sigma,int i) {
+    int radius=(int)(4.*sigma+.5);double total=0,weight_sum=0;
+    for(int j=-radius;j<=radius;j++) {
+        double weight=exp(-.5*(j/sigma)*(j/sigma));int source=i+j;
+        while(source<0||source>=bins){if(source<0)source=-source-1;else source=2*bins-source-1;}
+        total+=profile[source]*weight;weight_sum+=weight;
+    }
+    return total/weight_sum;
+}
+__device__ void ivp_boundary_values(const double *smooth, int *candidates, unsigned char *selected,
+    double *output,int bars,int index,int bins,double division,double opened,int digits,
+    double prominence,int distance,double height) {
+    double maximum=0;for(int i=0;i<bins;i++)maximum=fmax(maximum,smooth[i]);
+    for(int i=0;i<bins;i++)selected[i]=0;
+    for(int direction=1;direction>=-1;direction-=2) {
+        int count=0;
+        for(int i=1;i<bins-1;i++) {
+            double value=direction*smooth[i];
+            if(value<=direction*smooth[i-1])continue;
+            int last=i;while(last+1<bins&&smooth[last+1]==smooth[i])last++;
+            if(last==bins-1||value<=direction*smooth[last+1]){i=last;continue;}
+            int peak=(i+last)/2;i=last;
+            double threshold=direction==1?maximum*height:-maximum*(1.-height);
+            if(value>=threshold)candidates[count++]=peak;
+        }
+        // Greedy peak distance suppression precedes prominence, as in SciPy.
+        for(int left=0;left<count;left++) {
+            int best=left;
+            for(int right=left+1;right<count;right++) {
+                if(candidates[right]<0)continue;
+                if(candidates[best]<0 || direction*smooth[candidates[right]]>direction*smooth[candidates[best]] ||
+                    (smooth[candidates[right]]==smooth[candidates[best]]&&candidates[right]>candidates[best]))best=right;
+            }
+            int temp=candidates[left];candidates[left]=candidates[best];candidates[best]=temp;
+            int peak=candidates[left];if(peak<0)continue;
+            for(int right=left+1;right<count;right++)if(candidates[right]>=0&&abs(candidates[right]-peak)<distance)candidates[right]=-1;
+            double value=direction*smooth[peak],lowleft=value,lowright=value;
+            for(int j=peak-1;j>=0;j--){double v=direction*smooth[j];if(v>value)break;lowleft=fmin(lowleft,v);}
+            for(int j=peak+1;j<bins;j++){double v=direction*smooth[j];if(v>value)break;lowright=fmin(lowright,v);}
+            double required=maximum*prominence*(direction==1?1.:.5);
+            if(value-fmax(lowleft,lowright)>=required)selected[peak]=1;
+        }
+    }
+    int total=0,nearest=-1;double opening_bin=floor(opened/division);
+    for(int i=0;i<bins;i++)if(selected[i]){if(nearest<0&&opening_bin<=i)nearest=total;total++;}
+    int upper=nearest<0?total:nearest,lower=upper-5,position=0;
+    for(int i=0;i<bins;i++)if(selected[i]) {
+        if(position>=lower&&position<lower+5)output[(position-lower)*bars+index]=decimal_round((i+.5)*division,digits);
+        if(position>=upper&&position<upper+5)output[(5+position-upper)*bars+index]=decimal_round((i+.5)*division,digits);
+        position++;
+    }
+}
+
+// Research streaming only: one block preserves bar recurrence and serial peak
+// selection, while independent bins use the same arithmetic as the entry points.
+extern "C" __global__ void ivp_stream_profiles(const double *history,const double *metadata,
+    const double *previous,double *profiles,double *smooth,int *candidates,unsigned char *selected,
+    double *output,int *state,int bars,int stride,int retained,int samples,int digits,int capacity,
+    int begin,int end,int previous_bins,double previous_height,double decay,double delta,double prominence,int distance,double height) {
+    if(blockIdx.x)return;
+    if(begin&&state[2])return;
+    __shared__ int old_bins,slot,valid,nonzero,last_index;
+    __shared__ double old_height;
+    if(threadIdx.x==0) {
+        old_bins=begin?state[0]:previous_bins;slot=begin?state[3]:0;last_index=begin?state[1]:-1;
+        old_height=last_index>=0?metadata[last_index*3]:previous_height;
+        if(!begin) {state[0]=0;state[1]=-1;state[2]=0;state[3]=0;}
+    }
+    if(!begin) for(int bin=threadIdx.x;bin<previous_bins;bin+=blockDim.x) profiles[bin]=previous[bin];
+    __syncthreads();
+    for(int index=begin;index<end;index++) {
+        int bins=(int)metadata[index*3+1],row=retained+index;
+        double division=metadata[index*3],opened=metadata[index*3+2];
+        if(threadIdx.x==0) {
+            valid=bins>0;nonzero=0;
+            if(bins==0) old_bins=0;
+            if(valid&&old_bins==0) {
+                for(int j=0;j<samples;j++) {
+                    int offset=(row-j)*stride;
+                    if(isnan(history[offset+7])||isnan(history[offset+4])||isnan(history[offset+3])) {valid=0;break;}
+                }
+            }
+        }
+        __syncthreads();
+        if(valid) {
+            const double *prior=profiles+(long long)slot*capacity;
+            double *current=profiles+(long long)(slot^1)*capacity;
+            int mode=old_bins==0?0:(old_bins==bins&&old_height==division?1:2);
+            for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x) {
+                double value=ivp_profile_value(history,prior,current,row,stride,samples,bins,old_bins,
+                    division,old_height,digits,mode,decay,bin);
+                current[bin]=value;
+                // profile_add clamps every contribution to a nonnegative
+                // profile and decay is positive. Therefore sum()!=0 is true
+                // exactly when any value is nonzero (including NaN), without
+                // changing or reducing any profile arithmetic.
+                if(isnan(opened)&&value!=0) atomicOr(&nonzero,1);
+            }
+            __syncthreads();
+            if(nonzero) {
+                if(threadIdx.x==0) {state[2]=1;state[3]=index;}
+                return;
+            }
+            for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x)
+                smooth[bin]=ivp_filter_value(current,bins,delta,bin);
+            __syncthreads();
+            if(threadIdx.x==0) {
+                ivp_boundary_values(smooth,candidates,selected,output,bars,index,bins,division,opened,
+                    digits,prominence,distance,height);
+                slot^=1;old_bins=bins;old_height=division;last_index=index;
+            }
+        }
+        __syncthreads();
+    }
+    if(threadIdx.x==0) {state[0]=old_bins;state[1]=last_index;state[3]=slot;}
+}

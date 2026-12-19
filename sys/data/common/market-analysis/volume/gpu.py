@@ -1,0 +1,21 @@
+"""Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
+
+CODE = 'VOL'
+FIELDS = ('MA_BASE', 'MA_QUOTE', 'MA_BASETB', 'MA_QUOTETB')
+REQUIRED = ('kline',)
+STATE = ()
+MOVING_AVERAGE = True
+STATE_SIZE = 24
+PARALLEL = {'source': 'simulation_parallel.cu', 'scratch': 12, 'stages': ('parallel_prepare', 'parallel_recurrence', 'parallel_finalize'), 'launches': ('fields', 'serial', 'fields')}
+SOURCE_REPLACEMENTS = ()
+
+
+def lookback(parameters):
+    return parameters.get('nSamples', 2) + 1
+
+PREVIEW_FIELDS = 4
+
+
+def build_parallel_source():
+    from research.core.simulation.gpu.parallel_sources import build_moving_average_source
+    return build_moving_average_source(CODE, PATH / PARALLEL['source'], fields = 4)

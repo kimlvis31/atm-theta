@@ -21,10 +21,20 @@ def formatMarketRowsArrays(rows, target, fetchRange):
     from common import auxiliaries, constants
     prefix = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}[target]
     open_index = constants.COMMONDATAINDEXES['openTime'][target]
-    timestamps = np.asarray(auxiliaries.getTimestampList_byRange(
-        intervalID = constants.KLINTERVAL, mrktReg = None,
-        timestamp_beg = fetchRange[0], timestamp_end = fetchRange[1],
-        lastTickInclusive = True), dtype = np.int64)
+    begin, end = fetchRange
+    # In this epoch range float division cannot round the integer seconds across
+    # a minute boundary. Match the canonical truncation for both minute starts
+    # and inclusive minute-end timestamps; retain the helper outside this range.
+    exact_minutes = constants.KLINTERVAL == constants.KLINE_INTERVAL_ID_1m and all(
+        isinstance(value, (int, np.integer)) and 0 <= value <= 2**32 - 1
+        for value in (begin, end))
+    if exact_minutes:
+        timestamps = np.arange(int(begin) // 60 * 60, int(end) // 60 * 60 + 1, 60, dtype = np.int64)
+    else:
+        timestamps = np.asarray(auxiliaries.getTimestampList_byRange(
+            intervalID = constants.KLINTERVAL, mrktReg = None,
+            timestamp_beg = begin, timestamp_end = end,
+            lastTickInclusive = True), dtype = np.int64)
     values = np.full((len(timestamps), prefix + 2), np.nan, dtype = np.float64)
     values[:, 0] = timestamps
     values[:, 1] = timestamps + constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL] - 1
@@ -32,8 +42,14 @@ def formatMarketRowsArrays(rows, target, fetchRange):
     values[:, prefix + 1] = constants.FORMATTEDDATATYPE_DUMMY
     # The usual complete, ordered SQL result needs no timestamp dictionary or
     # per-row formatted tuples. Compare exact keys before any FP64 conversion.
-    complete = len(rows) == len(timestamps) and all(
-        row[open_index] == timestamp for row, timestamp in zip(rows, timestamps))
+    complete = False
+    if len(rows) and len(rows) == len(timestamps):
+        # Object comparison preserves exact SQL keys before numeric conversion:
+        # float coercion could otherwise turn a nonmatching large/fractional
+        # timestamp into a matching integer. No Python per-row matching loop.
+        from operator import itemgetter
+        keys = np.fromiter(map(itemgetter(open_index), rows), dtype = object, count = len(rows))
+        complete = np.array_equal(keys, timestamps)
     if rows and complete:
         source = np.asarray(rows, dtype = np.float64)
         values[:, :prefix] = source[:, :prefix]

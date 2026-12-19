@@ -795,11 +795,11 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
         serial.assert_called_once_with(grid = 1, block = 32, args = arguments)
         self.assertIsNone(kernel.stages)
 
-    def _compare_serial(self, cases):
+    def _compare_serial(self, cases, rows = None):
         from research.core.simulation.gpu.streaming import IndicatorContinuation, _continuation_source
         from research.core.simulation.gpu.parallel_analysis import ParallelIndicatorKernel
         from research.core.simulation.gpu.runtime import compile_kernel
-        rows = marketRows(bars = 1024, missing = True)
+        rows = marketRows(bars = 1024, missing = True) if rows is None else rows
         # Delayed MA/WOI initialization must still scan historical raw rows when
         # the first valid window arrives in a later chunk.
         for index in range(30):
@@ -843,24 +843,8 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class AdditionalParallelIndicatorTests(unittest.TestCase):
-    def test_mmacd_independent_mas_and_repeated_pairs_match_serial(self):
-        periods = list(range(2, 12))
-        cases = (
-            ('MMACD', {'signal_nSamples': 4, 'activatedMAs': [3, 5, 5, 17],
-                       'activatedMAPairs': [(3, 5), (5, 17), (5, 17)], 'maxMANSamples': 17}),
-            ('MMACD', {'signal_nSamples': 3, 'activatedMAs': periods,
-                       'activatedMAPairs': [(left, right) for index, left in enumerate(periods) for right in periods[index + 1:]],
-                       'maxMANSamples': max(periods)}))
-        ParallelSimulationIndicatorTests._compare_serial(self, cases)
 
-    def test_bollinger_all_moving_averages_and_missing_window_carry_match_serial(self):
-        cases = tuple(('BOL', {'nSamples': samples, 'MAType': kind, 'bandWidth': 2.})
-                      for kind in ('SMA', 'WMA', 'EMA') for samples in (5, 63))
-        ParallelSimulationIndicatorTests._compare_serial(self, cases)
 
-    def test_execution_imbalance_and_directional_stages_match_serial(self):
-        ParallelSimulationIndicatorTests._compare_serial(self,
-            tuple((code, {'nSamples': 13}) for code in ('NES', 'WOI', 'DMIxADX')))
 
     @unittest.skipUnless(__import__('os').environ.get('ATM_GPU_INDICATOR_BENCHMARK') == '1',
                          'Set ATM_GPU_INDICATOR_BENCHMARK=1 for the opt-in 30-day CUDA comparison')
@@ -911,3 +895,33 @@ class AdditionalParallelIndicatorTests(unittest.TestCase):
                     print('[indicator benchmark] analysis=%s parameters=%s precision=%d bars=%d serial_ms=%.3f parallel_ms=%.3f speedup=%.3f serial_bytes=%d parallel_bytes=%d' %
                           (code, parameters, precision, len(rows['kline']), scalar, parallel, scalar / parallel,
                            peaks[True], peaks[False]), flush = True)
+
+
+
+from gpu_indicators.sma import SMAParallelTests
+
+from gpu_indicators.ema import EMAParallelTests
+
+from gpu_indicators.wma import WMAParallelTests
+
+from gpu_indicators.volume import VolumeParallelTests
+
+from gpu_indicators.tpd import TPDParallelTests
+
+from gpu_indicators.psar import PSARParallelTests
+
+from gpu_indicators.swing import SwingParallelTests
+
+from gpu_indicators.mst import MSTParallelTests
+
+from gpu_indicators.mmacd import MMACDParallelTests
+
+from gpu_indicators.bollinger import BollingerParallelTests
+
+from gpu_indicators.nes import NESParallelTests
+
+from gpu_indicators.woi import WOIParallelTests
+
+from gpu_indicators.dmi_adx import DMIxADXParallelTests
+
+from gpu_indicators.parameters import ModuleParameterPackingTests

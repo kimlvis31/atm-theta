@@ -14,7 +14,7 @@ def _dependencies(features_by_symbol, models, analysis_parameters):
     from common.neural_networks.features import validateInputs, _fieldIndexes
     dependencies, bindings, requests = {}, {}, {}
     for symbol, features in features_by_symbol.items():
-        selected, columns, scores = [], {}, {}
+        selected, columns, scores, shared = [], {}, {}, {}
         for feature in features:
             if feature.source != 'indicator' or feature.analysis != 'NNA':
                 continue
@@ -55,9 +55,13 @@ def _dependencies(features_by_symbol, models, analysis_parameters):
                     source, field, parameters = 'indicator', spec['field'], tuple(configured.items())
                 else:
                     raise ValueError('GPU NNA combined result inputs require a supported CUDA scheduler')
-                columns[code].append(len(selected))
-                selected.append(FeatureSpec('nna_' + str(len(selected)), interval, source, field,
-                                            analysis, parameters, closed = False))
+                from .streaming import _parameter_key
+                key = (interval, source, field, analysis, _parameter_key(parameters))
+                if key not in shared:
+                    shared[key] = len(selected)
+                    selected.append(FeatureSpec('nna_' + str(len(selected)), interval, source, field,
+                                                analysis, parameters, closed = False))
+                columns[code].append(shared[key])
         dependencies[symbol], bindings[symbol], requests[symbol] = tuple(selected), columns, scores
     # PreparedAnalysis stacks symbol features; model input counts may differ
     # between symbols even though their strategy output counts are identical.
@@ -109,20 +113,43 @@ class StreamingNNA:
                   'typedef ' + ('double' if precision == 64 else 'float') + ' score_type;\n' +
                   _HEADER + path.read_text(encoding = 'utf-8'))
         self.score = compile_kernel(source, 'score_nna', device = device)
+        self.window = compile_kernel(source + r'''
+extern "C" __global__ void gather_nna_column(const real *current, const real *past,
+    const long long *counts, real *out, int start, int rows, int window,
+    int fields, int column, int completed) {
+    int index=blockIdx.x*blockDim.x+threadIdx.x;
+    if(index>=rows*window) return;
+    int row=index/window, position=index%window;
+    real value=NA;
+    if(position==window-1) value=current[start+row];
+    else if(completed) {
+        long long previous=counts[start+row]-(window-1-position);
+        if(previous>=0) value=past[previous];
+    }
+    out[index*fields+column]=value;
+}
+''', 'gather_nna_column', device = device)
 
     def prepare(self, raw_by_symbol, *, should_stop = None):
-        from common import auxiliaries
+        from common import auxiliaries, constants
+        step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         prepared = self.inputs.prepare(raw_by_symbol)
         timestamps, results, pending = prepared.timestamps, {}, {}
         # Group openings and closing decisions are shared across every model.
         intervals = {feature.interval for features in self.dependencies.values() for feature in features}
         groups = {}
         for interval in intervals:
+            if interval == constants.KLINTERVAL:
+                # StreamingAnalysis already validated contiguous completed raw
+                # bars. Their openings and completions are the input timestamps.
+                groups[interval] = timestamps, None, None
+                continue
             openings = tuple(auxiliaries.getNextIntervalTickTimestamp(interval, stamp, nTicks = 0)
                              for stamp in timestamps)
             complete = [index for index, (stamp, opening) in enumerate(zip(timestamps, openings))
-                        if stamp + 60 == auxiliaries.getNextIntervalTickTimestamp(interval, opening, nTicks = 1)]
-            groups[interval] = openings, complete
+                        if stamp + step == auxiliaries.getNextIntervalTickTimestamp(interval, opening, nTicks = 1)]
+            indices = self.inputs._device_values(complete, dtype=torch.int64)
+            groups[interval] = openings, complete, indices
         for symbol_index, symbol in enumerate(prepared.symbols):
             results[symbol] = {}
             model_requests = {}
@@ -140,37 +167,42 @@ class StreamingNNA:
                 for column, dependency in enumerate(self.bindings[symbol][code]):
                     feature = self.dependencies[symbol][dependency]
                     current = prepared.features[symbol_index, :, dependency]
-                    openings, complete = groups[feature.interval]
+                    openings, complete, indices = groups[feature.interval]
                     past_openings, past = history.get(column, ((), current[:0]))
-                    completed_openings = past_openings + tuple(openings[index] for index in complete)
-                    completed = torch.cat((past, current[complete]))
+                    raw = feature.interval == constants.KLINTERVAL
+                    completed_openings = past_openings + (openings if raw else tuple(openings[index] for index in complete))
+                    completed_current = current if raw else current.index_select(0, indices)
+                    completed = torch.cat((past, completed_current)) if len(past) else completed_current.contiguous()
                     # Strictly earlier groups exclude today's forming value,
                     # including when the current decision also closes its bar.
                     from bisect import bisect_left
                     count_key = (feature.interval, past_openings)
                     if count_key not in count_cache:
-                        count_cache[count_key] = current.new_tensor(
-                            [bisect_left(completed_openings, opening) for opening in openings], dtype = torch.int64)
+                        if raw:
+                            count_cache[count_key] = torch.arange(len(past_openings),
+                                len(past_openings) + len(timestamps), dtype=torch.int64, device=current.device)
+                        else:
+                            count_cache[count_key] = self.inputs._device_values(
+                                [bisect_left(completed_openings, opening) for opening in openings], dtype = torch.int64)
                     counts = count_cache[count_key]
-                    vectors.append((current, completed, counts))
+                    vectors.append((current.contiguous(), completed, counts))
                     keep = min(window - 1, len(completed_openings))
                     updates[column] = (completed_openings[-keep:] if keep else (),
                                        completed[-keep:].clone() if keep else completed[:0].clone())
                 outputs = {key: prepared.prices.new_full((len(timestamps),), float('nan'))
                            for key in score_keys}
                 output = outputs[score_keys[0]]
-                offsets = torch.arange(window - 1, 0, -1, device = output.device)
                 for start in range(0, len(timestamps), capacity):
                     if should_stop is not None and should_stop():
                         from ...optimization.parameter_optimizer import OptimizationCancelled
                         raise OptimizationCancelled()
                     stop = min(len(timestamps), start + capacity)
-                    windows = output.new_full((stop - start, window, fields), float('nan'))
+                    windows = output.new_empty((stop - start, window, fields))
                     for column, (current, completed, counts) in enumerate(vectors):
-                        if window > 1 and len(completed):
-                            positions = counts[start:stop, None] - offsets[None, :]
-                            windows[:, :-1, column] = completed[positions.clamp(min = 0)].masked_fill(positions < 0, float('nan'))
-                        windows[:, -1, column] = current[start:stop]
+                        self.window(((stop-start)*window + 127)//128, 128,
+                            (current, completed, counts, windows,
+                             *(ctypes.c_int(value) for value in (start, stop-start, window,
+                                                               fields, column, len(completed)))))
                     predictions, valid = infer_windows(model, windows)
                     count = stop - start
                     for key, score_output in outputs.items():

@@ -70,10 +70,22 @@ __device__ real explicit_order_quantity(const OrderIntent* h,const real* p,const
     real value=h->quantity;
     if(!isfinite(value)||value<0||!isfinite(current)||current<=0) return 0;
     OrderDecimal v=order_decimal(value),q=order_decimal(fabs(p[0]));
+#if THETA_SIMULATION_LEDGER
+    // Construct only pure decimal operands used by this handler. All fraction
+    // operations below retain their original order and binary arithmetic.
+    bool needs_committed=h->action==1||h->size_type==3;
+    OrderDecimal lev=needs_committed||h->size_type==1?order_decimal(THETA_CONFIG(c,0)):OrderDecimal{0,1};
+    OrderDecimal cp=h->size_type==1||(h->size_type==3&&h->action==1)?order_decimal(current):OrderDecimal{0,1};
+    OrderDecimal allocation=needs_committed?order_decimal(allocated):OrderDecimal{0,1};
+    OrderDecimal funds=h->action==1?order_decimal(available):OrderDecimal{0,1};
+    OrderDecimal entry=needs_committed?order_decimal(p[1]):OrderDecimal{0,1},quantity={0,1};
+    OrderDecimal committed=p[0]==0||!needs_committed?OrderDecimal{0,1}:order_div(order_mul(q,entry),lev);
+#else
     OrderDecimal lev=order_decimal(THETA_CONFIG(c,0)),cp=order_decimal(current);
     OrderDecimal allocation=order_decimal(allocated),funds=order_decimal(available);
     OrderDecimal entry=order_decimal(p[1]),quantity={0,1};
     OrderDecimal committed=p[0]==0?OrderDecimal{0,1}:order_div(order_mul(q,entry),lev);
+#endif
     if(h->size_type==0) quantity=v;
     else if(h->size_type==1) quantity=order_div(order_mul(v,lev),cp);
     else if(h->size_type==2&&h->action==3&&value<=1) quantity=order_mul(q,v);

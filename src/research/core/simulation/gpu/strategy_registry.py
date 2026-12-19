@@ -54,9 +54,33 @@ class StrategySpec:
         return result
 
 
+@dataclass(frozen = True)
+class CombinedSpec:
+    """Trusted CUDA callback returning declared fields as scalar CUDA tensors.
+
+    The callback receives the established timestamp/dataRaw/dataAggregated/
+    dataCombined keyword arguments and configured params. Input histories contain
+    immutable GPU rows, indexed like their corresponding CPU market rows.
+    """
+    name: str
+    fields: tuple
+    generate: object
+
+
 class StrategyRegistry:
     def __init__(self):
         self._strategies = {}
+        self.combined = {}
+
+    def register_combined(self, spec):
+        if not isinstance(spec, CombinedSpec) or not spec.name or not callable(spec.generate):
+            raise ValueError('A named CombinedSpec with a trusted CUDA callable is required')
+        if not spec.fields or len(set(spec.fields)) != len(spec.fields) or any(not isinstance(field, str) or not field for field in spec.fields):
+            raise ValueError('Combined CUDA fields must be unique nonempty strings')
+        if spec.name in self.combined:
+            raise ValueError('Combined CUDA analysis is already registered: ' + spec.name)
+        self.combined[spec.name] = spec
+        return spec
 
     def register(self, spec):
         if not isinstance(spec, StrategySpec) or not spec.name or not callable(spec.factory):
@@ -127,6 +151,7 @@ def load_registry(project_path):
     from common.trade_strat.strategy_loader import normalizeStrategyType
     local = StrategyRegistry()
     local._strategies.update(registry._strategies)
+    local.combined.update(registry.combined)
     root = Path(project_path).resolve() / 'sys/data/common/trading_strategies'
     for directory in sorted(root.iterdir()):
         if not directory.is_dir():
@@ -144,4 +169,13 @@ def load_registry(project_path):
         if descriptor.name == 'example_momentum':
             local._strategies.pop('example_momentum', None)
         local.register(descriptor)
+    root = Path(project_path).resolve() / 'sys/data/common/market-analysis'
+    for path in sorted(root.glob('*/gpu.py')):
+        if path.parent.is_symlink() or path.is_symlink() or path.resolve().parent.parent != root:
+            raise ValueError('GPU combined module escapes its trusted directory')
+        spec = importlib.util.spec_from_file_location('_atm_gpu_combined_' + path.parent.name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        for descriptor in getattr(module, 'GPU_COMBINED', ()):
+            local.register_combined(descriptor)
     return local

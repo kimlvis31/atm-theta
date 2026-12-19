@@ -117,6 +117,43 @@ class StreamingIVP:
         self._update = compile_kernel(source, 'update_ivp_profile', device = self.device)
         self._filter = compile_kernel(source, 'ivp_filter', device = self.device)
         self._boundaries = compile_kernel(source, 'ivp_boundaries', device = self.device)
+        self._profiles = compile_kernel(source, 'ivp_stream_profiles', device = self.device)
+
+    def _advance_profiles(self, history, metadata, layouts, output, retained, fixed_bytes, previous_bytes):
+        """Bounded launch fusion; None selects the original per-bar path."""
+        counts = [int(layout[1]) for layout in layouts]
+        old_bins = 0 if self.previous_profile is None else self.previous_profile.numel()
+        capacity = max(1, old_bins, max(counts))
+        # Keep oversized/error handling on the existing path. Scratch consists
+        # of two profiles, smoothing, peak indices/mask and the final copy.
+        work_per_bar = capacity * (capacity + max(self.samples, 85))
+        if (min(counts) < 0 or capacity > 4096 or work_per_bar > 8000000 or
+                fixed_bytes + previous_bytes + capacity * 37 + 16 > self.max_bytes):
+            return None
+        bars = len(layouts)
+        profiles = torch.empty((2, capacity), dtype = torch.float64, device = self.device)
+        smooth = torch.empty(capacity, dtype = torch.float64, device = self.device)
+        candidates = torch.empty(capacity, dtype = torch.int32, device = self.device)
+        selected = torch.empty(capacity, dtype = torch.uint8, device = self.device)
+        state = torch.empty(4, dtype = torch.int32, device = self.device)
+        # Bound each launch for Windows' display-driver watchdog. This upper
+        # work estimate includes worst-case profile remapping/peak scans and
+        # initialization; launches reuse the same bounded buffers and state.
+        tile_bars = max(1, min(256, 8000000 // work_per_bar))
+        for begin in range(0, bars, tile_bars):
+            self._profiles(1, 128, (history, metadata, self._empty if self.previous_profile is None else self.previous_profile,
+                profiles, smooth, candidates, selected, output, state,
+                *(ctypes.c_int(value) for value in (bars, history.shape[1], retained, self.samples, self.digits,
+                    capacity, begin, min(bars, begin + tile_bars), old_bins)),
+                ctypes.c_double(self._division), ctypes.c_double(1 - 1 / self.samples), ctypes.c_double(self.delta),
+                ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
+        bins, last, error, slot = state.cpu().tolist()
+        if error:
+            raise TypeError('IVP opening price is missing')
+        previous = profiles[slot, :bins].clone() if bins else None
+        division = layouts[last][0] if last >= 0 else self._division
+        profile_metadata = metadata[last, :2].clone() if bins and last >= 0 else None
+        return previous, division, profile_metadata
 
     def advance(self, tables, *, commit = True):
         """Return NB0..NB9 vectors; commit=False performs an isolated preview."""
@@ -150,43 +187,47 @@ class StreamingIVP:
         output = torch.full((10, bars), float('nan'), dtype = torch.float64, device = self.device)
         previous, old_height = self.previous_profile, self._division
         profile_metadata = self.profile_metadata
-        for index, (division, bin_count, opened) in enumerate(layouts):
-            bins = int(bin_count)
-            if bins < 0:
-                raise ValueError('math domain error: IVP requires positive logarithm arguments')
-            if bins == 0:
-                previous, profile_metadata = None, None
-                continue
-            if bins > 2147483647:
-                raise ValueError('IVP profile exceeds the CUDA index limit')
-            # The committed profile stays alive during the whole transaction,
-            # including previews and calls that resize it more than once.
-            required = bins * (8 + 8 + 4 + 1) + previous_bytes
-            if previous is not None and previous is not self.previous_profile:
-                required += previous.numel() * 8
-            if fixed_bytes + required > self.max_bytes:
-                raise ValueError('IVP continuation profiles and peak workspace exceed max_bytes')
-            row = retained + index
-            if previous is None and bool(torch.isnan(history[row - self.samples + 1:row + 1][:, [7, 4, 3]]).any()):
-                continue
-            mode = 0 if previous is None else 1 if previous.numel() == bins and old_height == division else 2
-            current = torch.empty(bins, dtype = torch.float64, device = self.device)
-            self._update((bins + 127) // 128, 128, (history, self._empty if previous is None else previous, current,
-                *(ctypes.c_int(value) for value in (row, stride, self.samples, bins, 0 if previous is None else previous.numel())),
-                ctypes.c_double(division), ctypes.c_double(old_height), ctypes.c_int(self.digits), ctypes.c_int(mode),
-                ctypes.c_double(1 - 1 / self.samples)))
-            if opened != opened and bool(current.sum() != 0):
-                raise TypeError('IVP opening price is missing')
-            smooth = torch.empty_like(current)
-            candidates = torch.empty(bins, dtype = torch.int32, device = self.device)
-            selected = torch.empty(bins, dtype = torch.uint8, device = self.device)
-            self._filter((bins + 127) // 128, 128, (current, smooth, ctypes.c_int(bins), ctypes.c_double(self.delta)))
-            self._boundaries(1, 1, (smooth, candidates, selected, output,
-                *(ctypes.c_int(value) for value in (bars, index, bins)), ctypes.c_double(division), ctypes.c_double(opened),
-                ctypes.c_int(self.digits), ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
-            previous, old_height = current, division
-            profile_metadata = metadata[index, :2].clone()
-            del current, smooth, candidates, selected
+        fused = self._advance_profiles(history, metadata, layouts, output, retained, fixed_bytes, previous_bytes)
+        if fused is not None:
+            previous, old_height, profile_metadata = fused
+        else:
+            for index, (division, bin_count, opened) in enumerate(layouts):
+                bins = int(bin_count)
+                if bins < 0:
+                    raise ValueError('math domain error: IVP requires positive logarithm arguments')
+                if bins == 0:
+                    previous, profile_metadata = None, None
+                    continue
+                if bins > 2147483647:
+                    raise ValueError('IVP profile exceeds the CUDA index limit')
+                # The committed profile stays alive during the whole transaction,
+                # including previews and calls that resize it more than once.
+                required = bins * (8 + 8 + 4 + 1) + previous_bytes
+                if previous is not None and previous is not self.previous_profile:
+                    required += previous.numel() * 8
+                if fixed_bytes + required > self.max_bytes:
+                    raise ValueError('IVP continuation profiles and peak workspace exceed max_bytes')
+                row = retained + index
+                if previous is None and bool(torch.isnan(history[row - self.samples + 1:row + 1][:, [7, 4, 3]]).any()):
+                    continue
+                mode = 0 if previous is None else 1 if previous.numel() == bins and old_height == division else 2
+                current = torch.empty(bins, dtype = torch.float64, device = self.device)
+                self._update((bins + 127) // 128, 128, (history, self._empty if previous is None else previous, current,
+                    *(ctypes.c_int(value) for value in (row, stride, self.samples, bins, 0 if previous is None else previous.numel())),
+                    ctypes.c_double(division), ctypes.c_double(old_height), ctypes.c_int(self.digits), ctypes.c_int(mode),
+                    ctypes.c_double(1 - 1 / self.samples)))
+                if opened != opened and bool(current.sum() != 0):
+                    raise TypeError('IVP opening price is missing')
+                smooth = torch.empty_like(current)
+                candidates = torch.empty(bins, dtype = torch.int32, device = self.device)
+                selected = torch.empty(bins, dtype = torch.uint8, device = self.device)
+                self._filter((bins + 127) // 128, 128, (current, smooth, ctypes.c_int(bins), ctypes.c_double(self.delta)))
+                self._boundaries(1, 1, (smooth, candidates, selected, output,
+                    *(ctypes.c_int(value) for value in (bars, index, bins)), ctypes.c_double(division), ctypes.c_double(opened),
+                    ctypes.c_int(self.digits), ctypes.c_double(self.prominence), ctypes.c_int(self.distance), ctypes.c_double(self.height)))
+                previous, old_height = current, division
+                profile_metadata = metadata[index, :2].clone()
+                del current, smooth, candidates, selected
         if commit:
             self.tail = history[-self.lookback:].clone()
             self.metadata_state = metadata_state

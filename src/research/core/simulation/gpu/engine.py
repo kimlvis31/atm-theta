@@ -134,15 +134,20 @@ class SymbolConfig:
                 int(self.post_stop_loss_reentry))
 
 
-def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4):
+def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4, *, account_snapshots=None):
     """Exact bytes for event, shared-model, metadata and per-bar account outputs.
 
-    Report aggregation scratch space is owned by the report implementation.
+    Includes independent account-history snapshots for up to four symbols by
+    default. Other operations may request account_snapshots=False. Report
+    aggregation scratch space is owned by the report implementation.
     """
     if contract not in ('intent', 'target', 'orders'):
         raise ValueError('Unknown CUDA strategy contract')
+    if account_snapshots is None:
+        account_snapshots = symbols <= 4
     slots = max_handlers + 2 if contract == 'orders' else (2 if contract == 'intent' else 3)
-    return bars * (symbols * (slots * 17 + model_state_size + 3) + 4) * 8
+    return bars * (symbols * (slots * 17 + model_state_size + 3) + 4 +
+                   (symbols * 4 + 2 if account_snapshots else 0)) * 8
 
 
 @dataclass
@@ -340,11 +345,13 @@ class GPUSimulator:
             tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
+        split_account_history = record_events and operation == 'simulation' and symbols <= 4
         if record_events and count != 1:
             raise ValueError('Event recording requires one candidate')
         if record_events:
             free_bytes, _ = torch.cuda.mem_get_info(device)
-            event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract, strategy.max_handlers)
+            event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract, strategy.max_handlers,
+                                             account_snapshots=split_account_history)
             if event_bytes > free_bytes * 0.8:
                 raise MemoryError('GPU fill event trace exceeds available device memory budget')
         event_slots = strategy.max_handlers + 2 if strategy.contract == 'orders' else (2 if strategy.contract == 'intent' else 3)
@@ -352,6 +359,7 @@ class GPUSimulator:
         event_states = torch.empty((bars, symbols, strategy.state_size), dtype=torch.float64, device=device) if record_events else None
         event_tracker = torch.empty((bars, symbols, 3), dtype=torch.float64, device=device) if record_events else None
         account_history = torch.empty((bars, 4), dtype=torch.float64, device=device) if record_events else None
+        account_snapshots = torch.empty((bars, symbols * 4 + 2), dtype=torch.float64, device=device) if split_account_history else None
         if trace is not None:
             if (count!=1 or not isinstance(trace,torch.Tensor) or
                     trace.device!=device or trace.dtype!=torch.float64 or
@@ -439,6 +447,8 @@ class GPUSimulator:
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_PIPELINED {int(pipelined)}\n' +
+                  f'#define THETA_SIMULATION_LEDGER {int(record_events and operation == "simulation")}\n' +
+                  f'#define THETA_ACCOUNT_HISTORY_SPLIT {int(split_account_history)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract in ("intent","orders"))}\n#define STRATEGY_ORDERS {int(strategy.contract == "orders")}\n#define MAX_HANDLERS {strategy.max_handlers}\n' +
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
                   f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
@@ -459,14 +469,22 @@ class GPUSimulator:
             continuation_buffer if continuation_buffer is not None else stats,
             ctypes.c_int(continuation is not None), ctypes.c_int(return_continuation), ctypes.c_int(bar_offset))
             if continuing else ())
+        account_arguments = (account_snapshots,) if split_account_history else ()
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
                event_states if event_states is not None else stats, event_tracker if event_tracker is not None else stats,
-               account_history if account_history is not None else stats,
+               account_history if account_history is not None else stats) + account_arguments + (
                ctypes.c_int(count), ctypes.c_int(symbols), ctypes.c_int(bars),
                ctypes.c_int(strategy.feature_count), ctypes.c_int(parameter_stride),
                ctypes.c_int(parameter_symbols), ctypes.c_int(state_size), ctypes.c_int(max_tiers),
                scalar(initial_balance)) + continuation_arguments)
+        if split_account_history:
+            account_kernel = compile_kernel(source, 'finish_account_history', device=device)
+            start_bar = int(continuation is None)
+            account_block = min(128, account_kernel.maxBlock)
+            account_kernel((bars - start_bar + account_block - 1) // account_block, account_block,
+                (account_snapshots, account_history, prices, config_tensor, tier_tensor,
+                 ctypes.c_int(bars), ctypes.c_int(start_bar)))
         if strategy.contract == 'orders' and not bool(torch.isfinite(stats).all().item()):
             raise RuntimeError('CUDA order strategy emitted invalid handler count or nonfinite execution result')
         if pipelined and stats[0, STAT_FIELDS.index('liquidation_count')].item() > 0:

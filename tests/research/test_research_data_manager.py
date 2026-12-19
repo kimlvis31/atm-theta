@@ -337,6 +337,7 @@ class ResearchMarketWorkerTests(unittest.TestCase):
         taskPool.return_value.shutdown.assert_called_once_with(wait = True, cancel_futures = True)
         pool.closeall.assert_called_once()
 
+
     def testExecutorCreationFailureClosesAllocatedPool(self):
         module = loadMarketWorker()
         pool = mock.Mock()
@@ -358,3 +359,36 @@ class ResearchMarketWorkerTests(unittest.TestCase):
                 module.Worker('memory-project', config, mock.Mock(), 14567)
         taskPool.return_value.shutdown.assert_called_once_with(wait = True, cancel_futures = True)
         pool.closeall.assert_called_once()
+
+
+class ResearchArrayFormattingFastPathTests(unittest.TestCase):
+    def test_exact_minute_grid_uses_array_generation_and_matches_reader(self):
+        import numpy as np
+        from common import auxiliaries
+        module = loadMarketWorker()
+        for bounds in ((0, 0), (0, 180), (180, 60), (60, 240), (0, 239), (61, 239)):
+            rows = [(stamp, stamp + 59, 1., None, 2., 3) for stamp in range(0, 300, 60)]
+            expected = module.reader.formatMarketRows(rows, 'metric', bounds)
+            with mock.patch.object(auxiliaries, 'getTimestampList_byRange', side_effect = AssertionError('slow grid')):
+                actual = module.formatMarketRowsArrays(rows, 'metric', bounds)
+            np.testing.assert_array_equal(actual['timestamps'], [row[0] for row in expected])
+            expected_values = np.asarray(expected, dtype = np.float64) if expected else np.empty((0, 7))
+            np.testing.assert_array_equal(actual['values'], expected_values)
+
+    def test_vectorized_matching_keeps_duplicates_sparse_and_fractional_keys(self):
+        from decimal import Decimal
+        import numpy as np
+        module = loadMarketWorker()
+        def row(stamp, value = 1.): return (stamp, 59, value, None, 2., 3)
+        variants = ([row(0), row(60), row(120)],
+                    [row(0), row(60), row(60, 9.)],
+                    [row(120), row(0), row(60)],
+                    [row(60)],
+                    [row(0), row(Decimal('60.00000000000000000001')), row(120)])
+        for rows in variants:
+            for bounds in ((0, 120), (1, 121), (-61, 61)):
+                with self.subTest(rows = rows, bounds = bounds):
+                    expected = module.reader.formatMarketRows(rows, 'metric', bounds)
+                    actual = module.formatMarketRowsArrays(rows, 'metric', bounds)
+                    np.testing.assert_array_equal(actual['timestamps'], [row[0] for row in expected])
+                    np.testing.assert_array_equal(actual['values'], np.asarray(expected, dtype = np.float64))

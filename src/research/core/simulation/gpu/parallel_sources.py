@@ -14,7 +14,7 @@ def build_source(analysis, path):
         source = _replace_anchor(source, before, after, analysis)
 
     replace('void generate_analysis(', 'void parallel_recurrence(')
-    start = 'start' if analysis == 'BOL' else 'stream_start'
+    start = 'start' if analysis in ('BOL', 'SMA', 'EMA', 'WMA', 'VOL') else 'stream_start'
     replace(f'INPUTS, double *state, int {start}, int offset)',
             f'INPUTS, double *state, int {start}, int offset, real *scratch)')
     if analysis in ('NES', 'WOI'):
@@ -50,5 +50,38 @@ def build_source(analysis, path):
         replace(source[begin:end], '        if (low!=0) flags[i]=ready ? (real)1 : (real)0;')
         replace('p[5],state,start,offset);', 'p[5],state,start,offset,scratch);')
     else:
-        raise ValueError('Unknown parallel continuation: ' + str(analysis))
+        raise ValueError('Unknown legacy parallel continuation: ' + str(analysis))
+    return source + '\n' + path.read_text(encoding = 'utf-8')
+
+
+def build_hook_source(analysis, path):
+    """Enable module-owned compile-time hooks with the common continuation ABI.
+
+    These two replacements adapt the entry-point ABI only. Indicator arithmetic
+    and stage implementations stay in the indicator's own CUDA files. A plugin
+    can also return standalone CUDA in build_parallel_source(), bypassing this
+    helper and the legacy source assembly entirely.
+    """
+    from .streaming import _continuation_source, _replace_anchor
+    source = _continuation_source(analysis)
+    source = _replace_anchor(source, 'void generate_analysis(', 'void parallel_recurrence(', analysis)
+    source = _replace_anchor(source, 'INPUTS, double *state, int stream_start, int offset)',
+        'INPUTS, double *state, int stream_start, int offset, real *scratch)', analysis)
+    return '#define ATM_RESEARCH_PARALLEL\n' + source + '\n' + path.read_text(encoding = 'utf-8')
+
+
+def build_moving_average_source(analysis, path, *, fields = 1, feedback = False):
+    """Legacy adapter for the common moving_average helper in _HEADER.
+
+    This shared helper predates plugin-owned source builders. Its guarded
+    substitutions preserve the original window sums and rounded EMA feedback.
+    New plugins may supply standalone CUDA instead of using this adapter.
+    """
+    from .streaming import _continuation_source, _replace_anchor
+    from .parallel_remaining import adapt_moving_average
+    source = _continuation_source(analysis)
+    source = _replace_anchor(source, 'void generate_analysis(', 'void parallel_recurrence(', analysis)
+    source = _replace_anchor(source, 'INPUTS, double *state, int start, int offset)',
+        'INPUTS, double *state, int start, int offset, real *scratch)', analysis)
+    source = adapt_moving_average(analysis, source, fields = fields, feedback = feedback)
     return source + '\n' + path.read_text(encoding = 'utf-8')

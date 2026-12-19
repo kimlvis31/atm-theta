@@ -1,9 +1,8 @@
 """Simulation-only independent indicator work around ordered recurrences."""
-from pathlib import Path
-
 import torch
 
-from .analysis import _HEADER, _PACKAGES
+from .analysis import _HEADER
+from .plugins import get_plugin
 from .runtime import compile_kernel
 
 
@@ -19,11 +18,19 @@ class ParallelIndicatorKernel:
 
     def __init__(self, analysis, precision, device, serial, parameters = None):
         self.analysis, self.precision, self.device, self.serial = analysis, precision, device, serial
-        package = _PACKAGES[analysis][0]
-        self.path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis' / package / 'simulation_parallel.cu'
-        self.parallel_available = analysis != 'STS' or self.path.is_file()
-        self.scratch_rows = {'STS': 5, 'MFI': 0, 'BOL': 1, 'DMIxADX': 3,
-                             'WOI': 0, 'NES': 0}.get(analysis, int(parameters[1]) if parameters is not None and analysis == 'MMACD' else 0)
+        plugin = get_plugin(analysis)
+        self.source_builder = getattr(plugin, 'build_parallel_source', None)
+        self.metadata = plugin.PARALLEL
+        source_name = self.metadata.get('source')
+        self.path = plugin.PATH / source_name if source_name is not None else None
+        self.parallel_available = self.path.is_file() if self.path is not None else self.source_builder is not None
+        scratch = self.metadata.get('scratch', 0)
+        if callable(scratch):
+            self.scratch_rows = scratch(parameters)
+        elif isinstance(scratch, int):
+            self.scratch_rows = scratch
+        else:
+            self.scratch_rows = int(parameters[int(scratch)]) if parameters is not None else 0
         self.stages = None
 
     def workspace_bytes(self, total, count):
@@ -36,33 +43,31 @@ class ParallelIndicatorKernel:
             self.serial(grid = grid, block = block, args = args)
             return
         if self.stages is None:
-            if self.analysis in ('STS', 'MFI'):
+            if self.source_builder is not None:
+                # Standalone plugins provide their complete CUDA body directly;
+                # no canonical source substitutions are required for extensions.
+                body = self.source_builder()
+            elif self.analysis in ('STS', 'MFI'):
                 header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
                 header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
                 header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
                 body = header + self.path.read_text(encoding = 'utf-8')
-                names = ('sts_prepare', 'sts_recurrences', 'sts_finalize') if self.analysis == 'STS' else (
-                    'mfi_prepare', 'mfi_recurrence', 'mfi_finalize')
             else:
                 from .parallel_sources import build_source
                 body = build_source(self.analysis, self.path)
-                names = ('parallel_prepare', 'parallel_recurrence', 'parallel_finalize')
-                if self.analysis == 'MMACD':
-                    names = ('parallel_prepare', 'parallel_pairs', 'parallel_recurrence', 'parallel_finalize')
-                elif self.analysis == 'BOL':
-                    names = ('parallel_recurrence', 'parallel_deviation', 'parallel_fill')
+            names = self.metadata['stages']
             source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
             self.stages = tuple(compile_kernel(source, name, device = self.device) for name in names)
         output = args[4]
         scratch = torch.empty((self.scratch_rows, total), dtype = output.dtype, device = output.device) if self.scratch_rows else output.new_empty(0)
         arguments = (*args, scratch)
-        bars_grid = (count + 127) // 128
-        if self.analysis == 'MMACD':
-            launches = ((10, 32), (bars_grid, 128), (1, 32), (bars_grid, 128))
-        elif self.analysis == 'BOL':
-            launches = ((1, 32), (bars_grid, 128), (1, 32))
-        else:
-            launches = (((total + 127) // 128 if self.analysis in ('STS', 'DMIxADX') else bars_grid, 128),
-                        (4 if self.analysis == 'STS' else 1, 32), (bars_grid, 128))
+        sizes = {'bars': ((count + 127) // 128, 128),
+                 'allbars': ((total + 127) // 128, 128),
+                 'fields': ((count * 4 + 127) // 128, 128),
+                 'serial': (1, 32), 'four': (4, 32), 'ten': (10, 32)}
+        schedule = self.metadata['launches']
+        launches = tuple(schedule(total, count)) if callable(schedule) else tuple(sizes[name] for name in schedule)
+        if len(launches) != len(self.stages):
+            raise ValueError('Parallel CUDA stage/launch count mismatch: ' + str(self.analysis))
         for kernel, (stage_grid, stage_block) in zip(self.stages, launches):
             kernel(grid = stage_grid, block = stage_block, args = arguments)

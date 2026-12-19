@@ -1,5 +1,6 @@
 """Exact report-kernel parity against the unchanged pre-optimization Git source."""
 import ctypes
+import math
 from pathlib import Path
 import subprocess
 import unittest
@@ -71,3 +72,41 @@ class GPUReportTileTests(unittest.TestCase):
                     new_last = self._run(self.current, 128, events[split - 1:], history[split - 1:],
                                          times[split - 1:], new_first, 1)
                     self._equal(new_last, old_last)
+
+    def test_packed_report_conversion_matches_original_for_snapshot_layouts(self):
+        from research.core.simulation.gpu.engine import GPUResult
+        from research.core.simulation.gpu.reports import build_reports
+        project = Path(__file__).resolve().parents[2]
+        baseline = subprocess.check_output(
+            ['git', 'show', '93ec55e:src/research/core/simulation/gpu/reports.py'],
+            cwd = project, encoding = 'utf-8')
+        namespace = {'__package__': 'research.core.simulation.gpu',
+                     '__file__': str(project / 'src/research/core/simulation/gpu/reports.py')}
+        exec(compile(baseline, namespace['__file__'], 'exec'), namespace)
+        for layout in (None, 3, 4):
+            for empty in (True, False):
+                with self.subTest(layout = layout, empty = empty):
+                    bars, symbols, slots = 257, 2, 3
+                    times = tuple(3540 + t * 60 for t in range(bars))
+                    history = torch.tensor([[1000., 1000., float('nan'), float('nan')]] * bars,
+                                           device = 'cuda', dtype = torch.float64)
+                    events = torch.zeros((bars, symbols, slots, 17), device = 'cuda', dtype = torch.float64)
+                    if not empty:
+                        for t, symbol, slot in ((1, 0, 0), (1, 0, 2), (255, 1, 1), (256, 1, 2)):
+                            events[t, symbol, slot] = torch.tensor(
+                                [1,t,symbol,slot,1,100,.1,0,0,0,0,0,.1,100,1000,0,float('nan')],
+                                device = 'cuda', dtype = torch.float64)
+                    count = 0 if empty else 4
+                    stats = torch.tensor([[1000,1000,count,0,0,0,0,0,0,0]], device = 'cuda', dtype = torch.float64)
+                    shape = (bars, symbols) if layout == 3 else (bars, symbols, slots)
+                    states = torch.arange(math.prod(shape) * 2, device = 'cuda', dtype = torch.float64).reshape(*shape, 2) if layout else None
+                    trackers = torch.zeros((*shape, 3), device = 'cuda', dtype = torch.float64) if layout else None
+                    result = GPUResult(stats, None, events, states, trackers, history)
+                    kwargs = dict(symbols = ('A', 'B'), quote = 'Q', initial_balance = 1000,
+                                  quote_precision = 8, simulation_end = times[-1] + 60)
+                    actual = build_reports(result, times, **kwargs)
+                    expected = namespace['build_reports'](result, times, **kwargs)
+                    for key in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+                        self.assertEqual(actual[key], expected[key])
+                    self._equal((actual['continuation']['values'], actual['continuation']['times']),
+                                (expected['continuation']['values'], expected['continuation']['times']))

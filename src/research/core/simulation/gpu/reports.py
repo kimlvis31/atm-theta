@@ -131,30 +131,9 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
         ctypes.c_int(bars), ctypes.c_int(len(symbols)), ctypes.c_int(events.shape[2]), ctypes.c_int(events.shape[3]),
         ctypes.c_double(initial_balance), ctypes.c_double(10.0 ** quote_precision), ctypes.c_longlong(simulation_end),
         carry, carryTimes, ctypes.c_int(continuation is not None), ctypes.c_int(start_bar)))
-    periodic = {}
-    for row in computed[:int(count.item())].cpu().tolist():
-        record = {name: int(value) for name, value in zip(_COUNTS, row[1:14])}
-        for index, field in enumerate(('walletBalance', 'marginBalance', 'commitmentRate', 'riskLevel')):
-            for suffix, value in zip(('open', 'min', 'max', 'close'), row[14 + index*4:18 + index*4]):
-                record[field + '_' + suffix] = value
-        record['_intervalID'] = 5
-        periodic[int(row[0])] = {quote: record}
-    values = summary.cpu().tolist()
-    total = {name: int(value) for name, value in zip(_SUMMARY_COUNTS, values[:12])}
-    assetSummary = dict(total)
-    assetSummary.update({name: _optional(value) for name, value in zip(_SUMMARY_VALUES, values[12:])})
-    assetSummary['wbta_KLINTERVAL_S'] = int(assetSummary['wbta_KLINTERVAL_S'])
-    # Resolve sparse valid slots once, then reuse their indices for every trace.
+    # Resolve sparse valid slots once, preserving chronological symbol/phase
+    # order for both reports and tracker snapshots.
     indices = torch.nonzero(events[..., 0], as_tuple = True)
-    expectedTrades = int(result.field('trade_count')[0].item())
-    previousTrades = continuation.get('trade_count', 0) if continuation is not None else 0
-    if len(indices[0]) != expectedTrades - previousTrades or total['nTrades_total'] != expectedTrades:
-        raise RuntimeError('GPU report trade count does not match engine result.')
-    if not torch.equal(history[-1, 0:1], result.field('wallet_balance')[0:1]):
-        raise RuntimeError('GPU report final wallet does not match engine result.')
-    if assetSummary['walletBalance_final'] != float(result.field('wallet_balance')[0].item()):
-        raise RuntimeError('GPU summary final wallet does not match engine result.')
-    eventRows = events[indices].cpu().tolist()
     states = getattr(result, 'event_states', None)
     trackers = getattr(result, 'event_tracker', None)
     for name, tensor in (('event_states', states), ('event_tracker', trackers)):
@@ -168,8 +147,56 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     if trackers is not None and trackers.shape[-1] != 3:
         raise ValueError('GPU event_tracker must contain three metadata fields.')
     sharedIndices = indices[:2]
-    stateRows = states[sharedIndices if states.ndim == 3 else indices].cpu().tolist() if states is not None else [[] for _ in eventRows]
-    trackerRows = trackers[sharedIndices if trackers.ndim == 3 else indices].cpu().tolist() if trackers is not None else [None for _ in eventRows]
+    eventColumns = events.shape[-1]
+    stateColumns = states.shape[-1] if states is not None else 0
+    trackerColumns = trackers.shape[-1] if trackers is not None else 0
+    # Transfer the reports, invariants and sparse traces together. This does no
+    # account arithmetic and preserves every selected FP64 value verbatim.
+    header = computed.numel() + summary.numel() + 4
+    trades = len(indices[0])
+    packedBytes = (header + trades * (eventColumns + stateColumns + trackerColumns)) * 8
+    freeBytes, _ = torch.cuda.mem_get_info(events.device)
+    # Sparse output packing must not consume the remaining trace/analysis
+    # budget. Under memory pressure retain separate, short-lived GPU gathers.
+    packOnDevice = packedBytes * 2 <= freeBytes * .8
+    def output(tensor):
+        return tensor if packOnDevice else tensor.cpu()
+    outputs = [output(computed.reshape(-1)), output(summary), output(count.to(dtype = torch.float64)),
+        output(result.field('trade_count')[0:1]), output(result.field('wallet_balance')[0:1]), output(history[-1, 0:1]),
+        output(events[indices].reshape(-1))]
+    if states is not None:
+        outputs.append(output(states[sharedIndices if states.ndim == 3 else indices].reshape(-1)))
+    if trackers is not None:
+        outputs.append(output(trackers[sharedIndices if trackers.ndim == 3 else indices].reshape(-1)))
+    packed = torch.cat(outputs).cpu()
+    del outputs
+    reportCount, expectedTrades, finalWallet, historyWallet = packed[header - 4:header].tolist()
+    expectedTrades = int(expectedTrades)
+    periodic = {}
+    for row in packed[:int(reportCount) * 30].reshape(-1, 30).tolist():
+        record = {name: int(value) for name, value in zip(_COUNTS, row[1:14])}
+        for index, field in enumerate(('walletBalance', 'marginBalance', 'commitmentRate', 'riskLevel')):
+            for suffix, value in zip(('open', 'min', 'max', 'close'), row[14 + index*4:18 + index*4]):
+                record[field + '_' + suffix] = value
+        record['_intervalID'] = 5
+        periodic[int(row[0])] = {quote: record}
+    values = packed[computed.numel():computed.numel() + 22].tolist()
+    total = {name: int(value) for name, value in zip(_SUMMARY_COUNTS, values[:12])}
+    assetSummary = dict(total)
+    assetSummary.update({name: _optional(value) for name, value in zip(_SUMMARY_VALUES, values[12:])})
+    assetSummary['wbta_KLINTERVAL_S'] = int(assetSummary['wbta_KLINTERVAL_S'])
+    previousTrades = continuation.get('trade_count', 0) if continuation is not None else 0
+    if trades != expectedTrades - previousTrades or total['nTrades_total'] != expectedTrades:
+        raise RuntimeError('GPU report trade count does not match engine result.')
+    if historyWallet != finalWallet:
+        raise RuntimeError('GPU report final wallet does not match engine result.')
+    if assetSummary['walletBalance_final'] != finalWallet:
+        raise RuntimeError('GPU summary final wallet does not match engine result.')
+    offset = header + trades * eventColumns
+    eventRows = packed[header:offset].reshape(trades, eventColumns).tolist()
+    end = offset + trades * stateColumns
+    stateRows = packed[offset:end].reshape(trades, stateColumns).tolist() if states is not None else [[] for _ in eventRows]
+    trackerRows = packed[end:].reshape(trades, trackerColumns).tolist() if trackers is not None else [None for _ in eventRows]
     logs = []
     configurations = configurations or {}
     for event, state, metadata in zip(eventRows, stateRows, trackerRows):

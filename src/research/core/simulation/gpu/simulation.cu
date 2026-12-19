@@ -324,6 +324,40 @@ q*(cp*rate-p[1]*side(p[0])))/(q*(rate-side(p[0])));
     row[2]=committed?rnd(commitments.result()/committed,(real)100000):THETA_NAN;
     row[3]=risked?rnd(risks.result()/risked,(real)100000):THETA_NAN;
 }
+#if THETA_ACCOUNT_HISTORY_SPLIT
+// The ledger is output only. Capture exactly the account values at the original
+// call site, before allocation reduction, and evaluate independent bars later.
+__device__ void capture_account(double* snapshots,int index,const real* prices,int bars,
+    const real* pos,const real* cfg,const real* tiers,int symbols,int nt,real cross,real isolated) {
+    double* row=snapshots+(long long)index*(FIXED_SYMBOLS*4+2);
+    for(int symbol=0;symbol<FIXED_SYMBOLS;symbol++)
+        for(int field=0;field<4;field++) row[symbol*4+field]=(double)pos[symbol*8+field];
+    row[FIXED_SYMBOLS*4]=(double)cross;row[FIXED_SYMBOLS*4+1]=(double)isolated;
+}
+extern "C" __global__ void finish_account_history(const double* snapshots,double* history,
+    const real* prices,const real* cfg,const real* tiers_input,int bars,int start_bar) {
+    int index=blockIdx.x*blockDim.x+threadIdx.x+start_bar;
+    if(index>=bars)return;
+#if THETA_SPECIALIZED
+    const real* tiers=theta_specialized_tiers;
+#elif THETA_MULTI_TIERS
+    const real* tiers=theta_multi_tiers;
+#else
+    const real* tiers=tiers_input;
+#endif
+    const double* row=snapshots+(long long)index*(FIXED_SYMBOLS*4+2);
+    real pos[FIXED_SYMBOLS*8]={0};
+    for(int symbol=0;symbol<FIXED_SYMBOLS;symbol++)
+        for(int field=0;field<4;field++) pos[symbol*8+field]=(real)row[symbol*4+field];
+    record_account(history,index,prices,bars,pos,cfg,tiers,FIXED_SYMBOLS,FIXED_TIERS,
+        (real)row[FIXED_SYMBOLS*4],(real)row[FIXED_SYMBOLS*4+1]);
+}
+#define THETA_RECORD_ACCOUNT capture_account
+#define THETA_ACCOUNT_OUTPUT account_snapshots
+#else
+#define THETA_RECORD_ACCOUNT record_account
+#define THETA_ACCOUNT_OUTPUT account_history
+#endif
 __device__ void capture_tracker(double* event,double* snapshots,double* trackers,long long row,bool first,
     const real* state,const real* tracker,int sl_side,int sl_index) {
     event[15]=sl_side;event[16]=sl_index<0?THETA_NAN:(double)sl_index;
@@ -380,7 +414,11 @@ __launch_bounds__(256,3)
 #endif
 void simulate_candidates(
     const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
-    real* positions,real* states,double* results,const real* depth,const long long* timestamps,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,int count,int symbols_arg,int bars,int features,
+    real* positions,real* states,double* results,const real* depth,const long long* timestamps,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,
+#if THETA_ACCOUNT_HISTORY_SPLIT
+    double* account_snapshots,
+#endif
+    int count,int symbols_arg,int bars,int features,
     // parameters is the row stride; strategy parameter count stays in its
     // source contract. Single-symbol 2D rows may include unexamined padding.
     int parameters,int parameter_symbols,int state_size_arg,int nt_arg,real initial
@@ -488,7 +526,7 @@ void simulate_candidates(
 #endif
         previous_stop_side=saved->previous_stop_side;stop_prices_valid=saved->stop_prices_valid;
 #endif
-        record_account(account_history,0,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+        THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,0,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
     }
 #endif
 #if WRITE_TRACE
@@ -913,7 +951,7 @@ void simulate_candidates(
                         event[10]=profit;event[11]=fee;event[12]=0;event[13]=THETA_NAN;event[14]=wallet(cross,isolated_total);
                         tracker_side[s]=0;tracker_index[s]=-1;
                         for(int k=0;k<3;k++) tracker_values[s*3+k]=0;
-                        record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+                        THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
                         volume+=(double)q;trades+=1;liqs+=1;
                         if(first<0) first=t+1+THETA_BAR_OFFSET;
@@ -957,7 +995,7 @@ void simulate_candidates(
                     );
 #if WRITE_EVENTS
                     if(phase==2) {tracker_side[s]=oldside;tracker_index[s]=t+1+THETA_BAR_OFFSET;}
-                    record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+                    THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
 #if STRATEGY_ORDERS
                     if(phase==0) pending[s].action=0;
@@ -976,7 +1014,7 @@ void simulate_candidates(
         }
 #if WRITE_EVENTS
         if(t<bars-1&&!account_updated)
-            record_account(account_history,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+            THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
         if(t<bars-1 && !account_updated && allocation_pending)
             allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);

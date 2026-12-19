@@ -155,6 +155,163 @@ class GPUSimulationTests(unittest.TestCase):
             self._assert_streaming_splits(prices,analysis,[[1.]],[SymbolConfig(quantity_precision=2)],
                 order_batch_strategy(),bits,timestamps=timestamps,initial_balance=100000)
 
+    def test_fused_streaming_ivp_matches_per_bar_chunks_profiles_and_preview(self):
+        from unittest.mock import patch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters=dict(nSamples=3,gammaFactor=.1,deltaFactor=1.,prominence=.1,distance=2,height=.1)
+        market=torch.zeros((19,11),device='cuda',dtype=torch.float64)
+        for index in range(19):
+            price=(100.,105.,90.,140.,95.)[index%5]
+            market[index,2:6]=torch.tensor([price,price+3,price-3,price],device='cuda',dtype=torch.float64)
+            market[index,7]=index+1
+        market[0,7]=float('nan')
+        market[9,4]=float('nan')
+        def instance(max_bytes=1<<20):
+            return StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=max_bytes)
+        optimized,reference=instance(),instance()
+        def equal(left,right):
+            for key in left:
+                torch.testing.assert_close(left[key],right[key],rtol=0,atol=0,equal_nan=True)
+        def checkpoint_equal():
+            self.assertEqual(optimized.processed,reference.processed)
+            self.assertEqual(optimized._division,reference._division)
+            for name in ('tail','metadata_state','previous_profile','profile_metadata'):
+                left,right=getattr(optimized,name),getattr(reference,name)
+                if right is None:
+                    self.assertIsNone(left)
+                else:
+                    torch.testing.assert_close(left,right,rtol=0,atol=0,equal_nan=True)
+        begin=0
+        for end in (1,3,8,10,19):
+            tables={'kline':market[begin:end]}
+            with patch.object(reference,'_advance_profiles',return_value=None):
+                expected_preview=reference.advance(tables,commit=False)
+            equal(optimized.advance(tables,commit=False),expected_preview)
+            checkpoint_equal()
+            with patch.object(reference,'_advance_profiles',return_value=None):
+                expected=reference.advance(tables)
+            equal(optimized.advance(tables),expected)
+            checkpoint_equal()
+            begin=end
+        full=instance().advance({'kline':market})
+        expected=instance()
+        with patch.object(expected,'_advance_profiles',return_value=None):
+            equal(full,expected.advance({'kline':market}))
+
+        long_market=market.repeat((15,1))
+        tiled=instance()
+        with patch.object(tiled,'_profiles',wraps=tiled._profiles) as kernels:
+            actual=tiled.advance({'kline':long_market})
+            self.assertGreater(kernels.call_count,1)
+        serial=instance()
+        with patch.object(serial,'_advance_profiles',return_value=None):
+            equal(actual,serial.advance({'kline':long_market}))
+        torch.testing.assert_close(tiled.previous_profile,serial.previous_profile,rtol=0,atol=0,equal_nan=True)
+
+    def test_fused_streaming_ivp_keeps_memory_fallback_and_opening_error(self):
+        from unittest.mock import patch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters=dict(nSamples=3,gammaFactor=.1,deltaFactor=1.,prominence=.1,distance=2,height=.1)
+        market=torch.zeros((7,11),device='cuda',dtype=torch.float64)
+        market[:,2:6]=torch.tensor([100.,101.,99.,100.],device='cuda',dtype=torch.float64)
+        market[:,7]=1
+        limited=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=9000)
+        with patch.object(limited,'_profiles',wraps=limited._profiles) as fused:
+            result=limited.advance({'kline':market})
+            fused.assert_not_called()
+        reference=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
+        expected=reference.advance({'kline':market})
+        for name in result:
+            torch.testing.assert_close(result[name],expected[name],rtol=0,atol=0,equal_nan=True)
+        market[:,2]=float('nan')
+        for fallback in (False,True):
+            broken=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
+            context=patch.object(broken,'_advance_profiles',return_value=None) if fallback else patch.object(broken,'_profiles',wraps=broken._profiles)
+            with context,self.assertRaisesRegex(TypeError,'opening price is missing'):
+                broken.advance({'kline':market})
+            self.assertEqual(broken.processed,0)
+            self.assertIsNone(broken.previous_profile)
+
+    def test_account_history_split_matches_original_timing_all_precisions(self):
+        from unittest.mock import Mock, patch
+        from research.core.simulation.gpu import engine
+        closes=(100.,103.,90.,110.,70.,95.,105.,85.,100.)
+        original_compile=engine.compile_kernel
+        def direct_history(source,name,**kwargs):
+            if name=='finish_account_history':
+                return Mock(maxBlock=128)
+            source=source.replace('#define THETA_RECORD_ACCOUNT capture_account',
+                                  '#define THETA_RECORD_ACCOUNT record_account')
+            source=source.replace('#define THETA_ACCOUNT_OUTPUT account_snapshots',
+                                  '#define THETA_ACCOUNT_OUTPUT account_history')
+            return original_compile(source,name,**kwargs)
+        for symbols in (1,3,5):
+            prices=torch.tensor([[[v,v+2,v-2,v] for v in closes]]*symbols,
+                                device='cuda',dtype=torch.float64)
+            configs=[SymbolConfig(allocation_ratio=1/symbols,isolated=s%2==0,leverage=10,
+                fsl_immediate=.05,fsl_close=.03) for s in range(symbols)]
+            target=torch.tensor([[[1 if t<4 else -1,(.4,.8,.2,0.,.7,.3,.9,.1,.5)[t]]
+                for t in range(9)]]*symbols,device='cuda',dtype=torch.float64)
+            times=torch.arange(9,device='cuda',dtype=torch.float64).view(1,9,1).expand(symbols,-1,-1)
+            cases=[(target_strategy(),target,[[1.]]),(momentum_strategy(),times,[[.015,.15]])]
+            directory=_PROJECT/'sys/data/common/trading_strategies/tef/functions'
+            if (directory/'teff_PATHFINDER.py').is_file() and (directory/'pathfinder_gpu.cuh').is_file():
+                model=_load(directory/'teff_PATHFINDER.py','_gpu_account_pathfinder_reference')
+                parameters=[entry['defaultValue'] for entry in model.DESCRIPTOR]
+                features=torch.tensor([[[1,1,v,.8 if t<4 else -.8,(-.9,-.6,.3,.8,.1)[t%5]]
+                    for t,v in enumerate(closes)]]*symbols,device='cuda',dtype=torch.float64)
+                cases.append((pathfinder_strategy(_PROJECT),features,[[parameters for _ in range(symbols)]]))
+            for bits in (32,64):
+                for strategy,analysis,parameters in cases:
+                    def evaluate():
+                        return engine.GPUSimulator().evaluate(prices,analysis,parameters,configs,
+                            strategy=strategy,precision=bits,record_events=True)
+                    with patch.object(engine,'compile_kernel',side_effect=direct_history):
+                        expected=evaluate()
+                    actual=evaluate()
+                    if strategy.name!='PATHFINDER':
+                        self.assertGreater(actual.field('trade_count').item(),0)
+                    for field in ('stats','positions','events','account_history'):
+                        torch.testing.assert_close(getattr(actual,field),getattr(expected,field),
+                                                   rtol=0,atol=0,equal_nan=True)
+
+    def test_recorded_order_decimal_operands_match_unoptimized_kernel(self):
+        from unittest.mock import patch
+        from research.core.simulation.gpu import engine
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        prices=torch.tensor([[[100+t,102+t,98+t,100+t] for t in range(9)]]*2,
+                            device='cuda',dtype=torch.float64)
+        analysis=torch.zeros((2,9,32),device='cuda',dtype=torch.float64)
+        handlers=((1,1,.2,0,0,0,0,0),(3,-1,.25,0,0,2,0,1),
+                  (1,1,25,0,0,1,0,0),(3,-1,.1,0,0,3,0,1),
+                  (1,1,.7,0,0,3,0,0),(3,-1,.1,0,0,0,0,1),
+                  (2,-1,0,0,0,0,0,1))
+        for t,handler in enumerate(handlers):
+            analysis[:,t,:8]=torch.tensor(handler,device='cuda',dtype=torch.float64)
+        timestamps=torch.arange(9,device='cuda',dtype=torch.int64)*60+1767225600
+        configurations=[SymbolConfig(allocation_ratio=.5,isolated=True,leverage=3),
+                        SymbolConfig(allocation_ratio=.5,isolated=False,leverage=3)]
+        original_compile=engine.compile_kernel
+        def unoptimized(source,name,**kwargs):
+            return original_compile(source.replace('#if THETA_SIMULATION_LEDGER\n    // Construct only pure decimal',
+                                                   '#if 0\n    // Construct only pure decimal'),name,**kwargs)
+        for bits in (32,64):
+            def evaluate():
+                return engine.GPUSimulator().evaluate(prices,analysis,[[1.]],configurations,
+                    strategy=order_batch_strategy(),precision=bits,record_events=True,
+                    timestamps=timestamps,initial_balance=100000)
+            with patch.object(engine,'compile_kernel',side_effect=unoptimized):
+                expected=evaluate()
+            actual=evaluate()
+            self.assertGreater(actual.field('trade_count').item(),0)
+            for field in ('stats','positions','events','account_history'):
+                torch.testing.assert_close(getattr(actual,field),getattr(expected,field),
+                                           rtol=0,atol=0,equal_nan=True)
+            active=(actual.events[...,0]!=0).any(-1)
+            for field in ('event_states','event_tracker'):
+                torch.testing.assert_close(getattr(actual,field)[active],getattr(expected,field)[active],
+                                           rtol=0,atol=0,equal_nan=True)
+
     def test_streaming_liquidation_and_depth_boundary(self):
         prices=torch.tensor([[[100.,100.,100.,100.],[100.,100.,100.,100.],
                               [100.,101.,40.,50.],[50.,55.,45.,50.],

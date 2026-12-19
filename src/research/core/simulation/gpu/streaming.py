@@ -5,31 +5,18 @@ this module. Unsupported configurations must select that pipeline before raw
 history is split; a stream never silently substitutes another indicator.
 """
 import ctypes
-from pathlib import Path
 import re
 
 import torch
 
 from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS
 from .pipeline import PreparedAnalysis, _aggregate_cuda
+from .plugins import get_plugin, plugins
 from .runtime import compile_kernel
 
 
-_STATE = {
-    'STS': ('fast slow signal msPrevious msAbsolute plusSum minusSum rangeSum adx '
-            'dmiPrevious dmiAbsolute mfiPrevious mfiAbsolute woi woiAbsolute woiBase '
-            'fastReady slowReady woiReady').split(),
-    'MST': 'oi ls priceMA oiMA lsMA buyMA sellMA priceAbs oiAbs lsAbs takerAbs ready'.split(),
-    'NES': 'average absolute ready'.split(),
-    'WOI': 'average absolute ready'.split(),
-    'MFI': 'previous absolute'.split(),
-    'DMIxADX': 'plusSum minusSum rangeSum adx previous absolute'.split(),
-    'MMACD': ['signal', 'previous', 'absolute'] + [f'values[{j}]' for j in range(10)] + [f'ready[{j}]' for j in range(10)],
-    'PSAR': 'direction af ep psar mode dcc'.split(),
-    'SWING': 'maximum minimum maxTime minTime lastTime lastPrice lastType ready lastHigh'.split(),
-    'TPD': 'increase decrease value absolute'.split(),
-}
-_MA = {'SMA', 'EMA', 'WMA', 'VOL', 'BOL'}
+_STATE = {code: module.STATE for code, module in plugins().items() if module.STATE}
+_MA = {code for code, module in plugins().items() if module.MOVING_AVERAGE}
 
 
 def _parameter_key(parameters):
@@ -47,6 +34,7 @@ def supports_streaming(features_by_symbol, *, models = None, analysis_parameters
     ordinary = all(feature.source in (*_TABLE_COLUMNS, 'timestamp', 'closed', 'indicator') and
         (feature.source != 'closed' or feature.closed) and
         (feature.source != 'indicator' or feature.analysis in _STATE or feature.analysis in _MA or
+         callable(getattr(plugins().get(feature.analysis), 'build_continuation_source', None)) or
          feature.analysis in ('IVP', 'NNA'))
         for features in features_by_symbol.values() for feature in features)
     if not ordinary or (precision != 64 and any(feature.source == 'indicator' and feature.analysis == 'IVP'
@@ -76,8 +64,11 @@ def _continuation_source(analysis):
     Previous output lookbacks (ADX/MST/TPD) are restored beside input lookbacks.
     This avoids copying arithmetic into a second implementation.
     """
-    root = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis'
-    source = (root / _PACKAGES[analysis][0] / 'analysis.cu').read_text(encoding = 'utf-8')
+    plugin = get_plugin(analysis)
+    builder = getattr(plugin, 'build_continuation_source', None)
+    if builder is not None:
+        return builder()
+    source = (plugin.PATH / 'analysis.cu').read_text(encoding = 'utf-8')
     header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
     header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
     header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
@@ -113,15 +104,16 @@ def _continuation_source(analysis):
     source = _replace_anchor(source, '    for(int i=stream_start', load + '    for(int i=stream_start', analysis)
     position = source.rfind('}')
     source = source[:position] + ''.join(f'state[{j}]={name};' for j, name in enumerate(names)) + source[position:]
-    # MMACD declares ten slots but initializes only the active moving averages.
-    source = source.replace('real values[10];bool ready[10];', 'real values[10]={};bool ready[10]={};')
+    # Module-owned adaptations preserve canonical local initialization.
+    for anchor, replacement in plugin.SOURCE_REPLACEMENTS:
+        source = _replace_anchor(source, anchor, replacement, analysis)
     return (header + source).replace('real *state', 'double *state')
 
 
 class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
     def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes):
-        if analysis not in _STATE and analysis not in _MA:
+        if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
         self.analysis, self.precision, self.device = analysis, precision, torch.device(device)
         self.dtype = torch.float64 if precision == 64 else torch.float32
@@ -135,14 +127,8 @@ class IndicatorContinuation:
         values = dict(parameters)
         # All historical scans are bounded by these calculation periods. Keep
         # one additional predecessor for directional and money-flow inputs.
-        if analysis == 'STS':
-            self.lookback = max(values[name] for name in ('MMACDFast', 'MMACDSlow', 'DMIxADXNSamples', 'MFINSamples', 'WOINSamples')) + 1
-        elif analysis == 'MMACD':
-            self.lookback = max(values['activatedMAs']) + 1
-        elif analysis == 'TPD':
-            self.lookback = max(values['viewLength'], values['nSamples'], values['nSamplesMA']) + 1
-        else:
-            self.lookback = values.get('nSamples', 2) + 1
+        plugin = get_plugin(analysis)
+        self.lookback = plugin.lookback(values)
         self.names = _PACKAGES[analysis][1]
         self.required = _REQUIRED.get(analysis, ('kline',))
         size = self.lookback * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (precision // 8)
@@ -150,13 +136,25 @@ class IndicatorContinuation:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
         self.kernel = compile_kernel(source, 'generate_analysis', device = device)
-        if analysis in ('STS', 'MFI', 'MMACD', 'BOL', 'NES', 'WOI', 'DMIxADX'):
+        if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel
             self.kernel = ParallelIndicatorKernel(analysis, precision, device, self.kernel, packed)
         # Float64 also stores PSAR's integer counters exactly in float32 mode.
-        self.state = torch.empty(24 if analysis == 'VOL' else 6 if analysis in _MA else len(_STATE[analysis]), dtype = torch.float64, device = device)
+        self.state = torch.empty(plugin.STATE_SIZE, dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
         self.max_bytes = max_bytes
+
+    def preview(self, tables):
+        plugin = get_plugin(self.analysis)
+        if callable(getattr(plugin, 'build_continuation_source', None)) and not callable(getattr(plugin, 'build_preview_source', None)):
+            pieces = {}
+            for index in range(next(iter(tables.values())).shape[0]):
+                values = self.advance({name: value[index:index+1] for name, value in tables.items()}, commit=False)
+                for name, value in values.items():
+                    pieces.setdefault(name, []).append(value)
+            return {name: torch.cat(values) for name, values in pieces.items()}
+        from .streaming_preview import preview
+        return preview(self, tables)
 
     def advance(self, tables, *, commit = True):
         count = next(iter(tables.values())).shape[0]
@@ -336,24 +334,34 @@ class StreamingAnalysis:
                     held[(feature.interval, key)] = previous.clone()
                 vector = aligned
             columns[index] = vector
-        for interval in {feature.interval for _, feature in ordinary_specs}:
+        work = []
+        for interval in sorted({feature.interval for _, feature in ordinary_specs}):
             selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
-            if interval == constants.KLINTERVAL:
-                computed = {}
-                for index, feature in selected:
-                    if feature.source == 'timestamp':
-                        columns[index] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
-                    elif feature.source == 'closed':
-                        columns[index] = tables['kline'].new_ones(len(timestamps))
-                    elif feature.source == 'indicator':
-                        engine = self._engine(state, interval, True, feature)
-                        if id(engine) not in computed:
-                            computed[id(engine)] = engine.advance(tables)
-                        columns[index] = computed[id(engine)][feature.field]
-                    else:
-                        columns[index] = tables[feature.source][:, feature.field]
-            else:
-                self._higher(state, interval, selected, timestamps, tables, sources, raw, columns)
+            if interval != constants.KLINTERVAL:
+                work.append(lambda interval=interval, selected=selected:
+                    self._higher(state, interval, selected, timestamps, tables, sources, raw, columns))
+                continue
+            indicator_groups = {}
+            for index, feature in selected:
+                if feature.source == 'timestamp':
+                    columns[index] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
+                elif feature.source == 'closed':
+                    columns[index] = tables['kline'].new_ones(len(timestamps))
+                elif feature.source == 'indicator':
+                    key = (feature.analysis, _parameter_key(feature.parameters))
+                    indicator_groups.setdefault(key, []).append((index, feature))
+                else:
+                    columns[index] = tables[feature.source][:, feature.field]
+            for selected in indicator_groups.values():
+                def compute(selected=selected, interval=interval):
+                    engine = self._engine(state, interval, True, selected[0][1])
+                    values = engine.advance(tables)
+                    for index, feature in selected:
+                        columns[index] = values[feature.field]
+                work.append(compute)
+        from .streaming_work import record_tensors, run_work
+        run_work(self, work, (tables, sources), state)
+        record_tensors(columns, torch.cuda.current_stream(self.device))
         prices = tables['kline'][:, 2:6]
         features = torch.stack(columns, dim=-1) if columns else prices.new_empty((len(timestamps), 0))
         depth = torch.cat((tables['depth'][:, 2:14], sources['depth'][:, None].to(self.dtype)), dim=1) if self.include_depth else None
@@ -380,7 +388,8 @@ class StreamingAnalysis:
         scores = self.nna.prepare(raw_by_symbol) if self.nna is not None else {}
         caller = torch.cuda.current_stream(self.device)
         if not hasattr(self, '_streams'):
-            self._streams = {symbol: torch.cuda.Stream(device=self.device) for symbol in self.symbols} if len(self.symbols) > 1 else {}
+            pool = tuple(torch.cuda.Stream(device=self.device) for _ in range(min(4, len(self.symbols)))) if len(self.symbols) > 1 else ()
+            self._streams = {symbol: pool[index % len(pool)] for index, symbol in enumerate(self.symbols)} if pool else {}
         outputs, used = [], []
         try:
             for symbol in self.symbols:
@@ -422,30 +431,18 @@ class StreamingAnalysis:
         """Batch independent prefixes; leave indicator commits chronological."""
         count = groups[-1][1]
         width = sum(value.shape[1] for value in inputs.values())
-        # The temporary batches plus their concatenation must fit this share.
+        # The prefix kernel writes directly to its sole output allocation.
+        # Its six-int64 bounds per candle are the only additional workspace.
         budget = self.max_bytes // 8 // max(1, len(self.symbols))
-        if count * width * (self.precision // 8) * 2 > budget:
+        if count * width * (self.precision // 8) + len(groups) * 6 * 8 > budget:
             return None
-        pieces = {name: [] for name in inputs}
-        batch, work = [], 0
-        def flush():
-            if batch:
-                bounds = self._device_values(batch, dtype=torch.int64)
-                for name, value in inputs.items():
-                    pieces[name].append(_aggregate_cuda(value, sources[name], bounds, name, precisions))
-                batch.clear()
-        for number, (start, stop, opening, ending) in enumerate(groups):
-            beginning = start + (prefix if number else 0)
-            for index in range(start, stop):
-                end = index + prefix + 1
-                # Long monthly prefixes retain bounded batches and work per launch.
-                if batch and (len(batch) >= 4096 or work + end - beginning > 2_000_000):
-                    flush()
-                    work = 0
-                batch.append([beginning, end, opening, ending - 1])
-                work += end - beginning
-        flush()
-        return {name: torch.cat(values, dim=0) for name, values in pieces.items()}
+        from .streaming_aggregate import forming_tables
+        return forming_tables(self, groups, prefix, inputs, sources, precisions)
+
+    def _forming_capacity(self, inputs):
+        budget = self.max_bytes // 8 // max(1, len(self.symbols))
+        width = sum(value.shape[1] for value in inputs.values())
+        return max(0, (budget - 6 * 8) // (width * (self.precision // 8)))
 
     def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns):
         from common import auxiliaries, constants
@@ -471,64 +468,112 @@ class StreamingAnalysis:
         closing_rows = self._device_values([groups[number][1] - 1 for number in closed_numbers], dtype=torch.int64)
         # Gather held completed values without per-candle Python slice launches.
         latest = torch.searchsorted(closing_rows, torch.arange(len(timestamps), device=self.device), right=True)
-        computed = {}
         previous_values = dict(history['last'])
         forming = None
         if any(not feature.closed and feature.source != 'timestamp' for _, feature in selected):
             forming = self._forming_tables(groups, prefix, inputs, source_inputs, state['precisions'])
+        batches = {}
         for column, feature in selected:
-            if feature.source == 'timestamp':
-                columns[column] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
-                continue
-            vector = tables['kline'].new_full((len(timestamps),), float('nan'))
-            if feature.closed:
-                if feature.source == 'closed':
-                    vector.zero_()
-                    vector[closing_rows] = 1
-                else:
-                    if feature.source == 'indicator':
-                        engine = self._engine(state, interval, True, feature)
-                        if id(engine) not in computed and closed_numbers:
-                            computed[id(engine)] = engine.advance({name: value.index_select(0, closed_indices) for name, value in aggregates.items()})
-                        values = computed.get(id(engine), {}).get(feature.field)
+            key = (feature.source, feature.analysis, _parameter_key(feature.parameters), feature.closed)
+            batches.setdefault(key, []).append((column, feature))
+            if feature.source == 'indicator':
+                self._engine(state, interval, feature.closed, feature)
+        def process(selected, columns, history):
+            computed = {}
+            for column, feature in selected:
+                if feature.source == 'timestamp':
+                    columns[column] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
+                    continue
+                vector = tables['kline'].new_full((len(timestamps),), float('nan'))
+                if feature.closed:
+                    if feature.source == 'closed':
+                        vector.zero_()
+                        vector[closing_rows] = 1
                     else:
-                        values = aggregates[feature.source].index_select(0, closed_indices)[:, feature.field]
-                    last_key = (feature.source, feature.analysis, feature.field, _parameter_key(feature.parameters))
-                    previous = previous_values.get(last_key)
-                    if closed_numbers:
-                        if previous is not None:
-                            vector = torch.cat((previous.reshape(1), values))[latest]
+                        if feature.source == 'indicator':
+                            engine = self._engine(state, interval, True, feature)
+                            if id(engine) not in computed and closed_numbers:
+                                computed[id(engine)] = engine.advance({name: value.index_select(0, closed_indices) for name, value in aggregates.items()})
+                            values = computed.get(id(engine), {}).get(feature.field)
                         else:
-                            vector = values[(latest - 1).clamp(min=0)].masked_fill(latest == 0, float('nan'))
-                        history['last'][last_key] = values[-1].clone()
-                    elif previous is not None:
-                        vector = previous.expand(len(timestamps)).clone()
-                columns[column] = vector
-            else:
-                # Prefix previews share a committed recurrence; the current
-                # candle is committed once, at its actual closing decision.
-                preview_key = (feature.source, feature.analysis, _parameter_key(feature.parameters))
-                if preview_key not in computed:
-                    per_field = {}
-                    engine = self._engine(state, interval, False, feature) if feature.source == 'indicator' else None
-                    if engine is None and forming is not None:
-                        computed[preview_key] = {field: forming[feature.source][:, field]
-                            for field in range(forming[feature.source].shape[1])}
-                    else:
-                        for number, (start, stop, opening, ending) in enumerate(groups):
-                            for index in range(start, stop):
-                                if forming is not None:
-                                    current = {name: value[index:index + 1] for name, value in forming.items()}
-                                else:
-                                    one_bound = self._device_values([[start + (prefix if number else 0),
-                                        index + prefix + 1, opening, ending - 1]], dtype=torch.int64)
-                                    current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
-                                values = engine.advance(current, commit = timestamps[index] + step == ending) if engine else {
-                                    field: current[feature.source][:, field] for field in range(current[feature.source].shape[1])}
+                            values = aggregates[feature.source].index_select(0, closed_indices)[:, feature.field]
+                        last_key = (feature.source, feature.analysis, feature.field, _parameter_key(feature.parameters))
+                        previous = previous_values.get(last_key)
+                        if closed_numbers:
+                            if previous is not None:
+                                vector = torch.cat((previous.reshape(1), values))[latest]
+                            else:
+                                vector = values[(latest - 1).clamp(min=0)].masked_fill(latest == 0, float('nan'))
+                            history['last'][last_key] = values[-1].clone()
+                        elif previous is not None:
+                            vector = previous.expand(len(timestamps)).clone()
+                    columns[column] = vector
+                else:
+                    # Prefix previews share a committed recurrence; the current
+                    # candle is committed once, at its actual closing decision.
+                    preview_key = (feature.source, feature.analysis, _parameter_key(feature.parameters))
+                    if preview_key not in computed:
+                        per_field = {}
+                        engine = self._engine(state, interval, False, feature) if feature.source == 'indicator' else None
+                        if engine is None and forming is not None:
+                            computed[preview_key] = {field: forming[feature.source][:, field]
+                                for field in range(forming[feature.source].shape[1])}
+                        elif forming is not None and hasattr(engine, 'preview'):
+                            for start, stop, opening, ending in groups:
+                                current = {name: value[start:stop] for name, value in forming.items()}
+                                values = engine.preview(current)
                                 for field, value in values.items():
-                                    per_field.setdefault(field, []).append(value[0])
-                        computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
-                columns[column] = computed[preview_key][feature.field]
+                                    per_field.setdefault(field, []).append(value)
+                                if timestamps[stop - 1] + step == ending:
+                                    engine.advance({name: value[stop - 1:stop] for name, value in forming.items()})
+                            computed[preview_key] = {field: torch.cat(values) for field, values in per_field.items()}
+                        elif forming is None and (engine is None or hasattr(engine, 'preview')) and self._forming_capacity(inputs):
+                            from .streaming_aggregate import forming_tables
+                            capacity = self._forming_capacity(inputs)
+                            for number, (start, stop, opening, ending) in enumerate(groups):
+                                for begin in range(start, stop, capacity):
+                                    end = min(stop, begin + capacity)
+                                    current = forming_tables(self, groups, prefix, inputs, source_inputs,
+                                        state['precisions'], row_start=begin, row_stop=end, group_number=number)
+                                    values = engine.preview(current) if engine else {
+                                        field: current[feature.source][:, field].clone()
+                                        for field in range(current[feature.source].shape[1])}
+                                    for field, value in values.items():
+                                        per_field.setdefault(field, []).append(value)
+                                    if engine and end == stop and timestamps[stop - 1] + step == ending:
+                                        engine.advance({name: value[-1:] for name, value in current.items()})
+                                    del current
+                            computed[preview_key] = {field: torch.cat(values) for field, values in per_field.items()}
+                        else:
+                            for number, (start, stop, opening, ending) in enumerate(groups):
+                                for index in range(start, stop):
+                                    if forming is not None:
+                                        current = {name: value[index:index + 1] for name, value in forming.items()}
+                                    else:
+                                        one_bound = self._device_values([[start + (prefix if number else 0),
+                                            index + prefix + 1, opening, ending - 1]], dtype=torch.int64)
+                                        current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
+                                    values = engine.advance(current, commit = timestamps[index] + step == ending) if engine else {
+                                        field: current[feature.source][:, field] for field in range(current[feature.source].shape[1])}
+                                    for field, value in values.items():
+                                        per_field.setdefault(field, []).append(value[0])
+                            computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
+                    columns[column] = computed[preview_key][feature.field]
+        work, results = [], []
+        for batch in batches.values():
+            local_columns, local_history = {}, {'last': {}}
+            results.append((local_columns, local_history))
+            work.append(lambda batch=batch, local_columns=local_columns, local_history=local_history:
+                process(batch, local_columns, local_history))
+        from .streaming_work import record_tensors, run_work
+        run_work(self, work, (tables, source_inputs, aggregates, forming, previous_values,
+            closed_indices, closing_rows, latest), state, pool_name='_higher_streams')
+        caller = torch.cuda.current_stream(self.device)
+        for local_columns, local_history in results:
+            record_tensors((local_columns, local_history), caller)
+            for column, value in local_columns.items():
+                columns[column] = value
+            history['last'].update(local_history['last'])
         if groups[-1][1] - 1 == len(timestamps) - 1 and len(groups) - 1 not in complete:
             history['carry'] = {name: value[-1:].clone() for name, value in aggregates.items()}
             history['sources'] = {}
