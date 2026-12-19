@@ -82,6 +82,12 @@ class IndicatorProfile(unittest.TestCase):
               max(peaks), max(rss), reference, flush = True)
 
     def test_profiles(self):
+        if os.environ.get('ATM_PROFILE_MA') == 'confirm':
+            return self.moving_averages()
+        if os.environ.get('ATM_PROFILE_ACCOUNT') == 'confirm':
+            return self.account_history()
+        if os.environ.get('ATM_PROFILE_IVP_LAYOUT') == 'confirm':
+            return self.ivp_layout()
         if os.environ.get('ATM_PROFILE_LONG') == 'confirm':
             return self.long_profiles()
         if os.environ.get('ATM_PROFILE_PAIRED') in ('confirm', 'ivp'):
@@ -90,11 +96,16 @@ class IndicatorProfile(unittest.TestCase):
         self.assertEqual(set(cases), set(_PACKAGES) | {'NNA'})
         count = int(os.environ.get('ATM_PROFILE_BARS', 43200))
         self.assertIn(count, (1440, 4320, 43200))
+        only = os.environ.get('ATM_PROFILE_MODULE')
+        if only:
+            self.assertIn(only, (*cases, 'ALL'))
         rows = marketRows(count)
         model = ProfileModel()
         for precision in (32, 64):
             tables = cudaTables(rows, precision)
             for code, params in cases.items():
+                if only and only != code:
+                    continue
                 if code == 'IVP' and precision != 64:
                     continue
                 with self.subTest(code = code, precision = precision):
@@ -107,7 +118,110 @@ class IndicatorProfile(unittest.TestCase):
                                   IndicatorContinuation(code, params, PRECISIONS, **options))
                         return engine.advance(tables)
                     self.measure(code, precision, count, run)
-            self.multi('ALL', precision, {k: v for k, v in cases.items() if precision == 64 or k != 'IVP'}, rows, model)
+            if not only or only == 'ALL':
+                self.multi('ALL', precision, {k: v for k, v in cases.items() if precision == 64 or k != 'IVP'}, rows, model)
+
+    def moving_averages(self):
+        """Benchmark both unedited adapter revisions in alternating order on identical inputs."""
+        from pathlib import Path
+        import subprocess
+        import sys
+        import types
+        from research.core.simulation.gpu import parallel_remaining
+        root = Path(__file__).resolve().parents[2]
+        filename = Path(parallel_remaining.__file__)
+        revision = '689a44dffef6f9af9228c9b0e10882101aceee8d'
+        source = subprocess.check_output(['git', 'show', revision + ':' + filename.relative_to(root).as_posix()],
+                                         cwd = root)
+        name = parallel_remaining.__name__
+        prior = types.ModuleType(name)
+        prior.__package__, prior.__file__ = parallel_remaining.__package__, str(filename)
+        exec(compile(source, prior.__file__, 'exec'), vars(prior))
+        cases, rows = settings(), marketRows(43200)
+        for bits in (32, 64):
+            tables = cudaTables(rows, bits)
+            for code in ('SMA', 'EMA', 'WMA', 'VOL'):
+                timings = {prior: [], parallel_remaining: []}
+                for trial in range(7):
+                    outputs = {}
+                    for module in (tuple(timings) if trial % 2 else tuple(reversed(timings))):
+                        sys.modules[name] = module
+                        try:
+                            indicator = IndicatorContinuation(code, cases[code], PRECISIONS, precision = bits,
+                                device = 'cuda', max_bytes = 128 * 1024 * 1024)
+                            torch.cuda.synchronize()
+                            start = time.perf_counter()
+                            outputs[module] = indicator.advance(tables)
+                            torch.cuda.synchronize()
+                            if trial:
+                                timings[module].append((time.perf_counter() - start) * 1000)
+                        finally:
+                            sys.modules[name] = parallel_remaining
+                    torch.testing.assert_close(outputs[prior], outputs[parallel_remaining], rtol = 0, atol = 0, equal_nan = True)
+                print('MA_PAIRED', code, bits, *(round(statistics.median(v), 4) for v in timings.values()), flush = True)
+
+    def account_history(self):
+        """Compare the snapshot dispatch with the previous inline ledger on the same GPU."""
+        from pathlib import Path
+        import subprocess
+        import types
+        from research.core.simulation.gpu import engine
+        root = Path(__file__).resolve().parents[2]
+        filename = Path(engine.__file__)
+        revision = '689a44dffef6f9af9228c9b0e10882101aceee8d'
+        source = subprocess.check_output(['git', 'show', revision + ':' + filename.relative_to(root).as_posix()],
+                                         cwd = root)
+        prior = types.ModuleType(engine.__name__ + '_prior')
+        prior.__package__, prior.__file__ = engine.__package__, str(filename)
+        exec(compile(source, prior.__file__, 'exec'), vars(prior))
+        bars, symbols = 4320, 5
+        times = torch.arange(bars, device = 'cuda', dtype = torch.float64)
+        base = 100 + (times % 17 - 8) / 8
+        prices = torch.stack((base, base+2, base-2, base), -1).expand(symbols,-1,-1).contiguous()
+        signals = torch.stack((torch.where(times % 73 < 38, 1., -1.), (times % 9) / 10), -1)
+        signals = signals.expand(symbols,-1,-1).contiguous()
+        configs = [engine.SymbolConfig(allocation_ratio = 1/symbols, isolated = index % 2 == 0,
+                                       leverage = 2) for index in range(symbols)]
+        for bits in (32, 64):
+            timings = {prior: [], engine: []}
+            peaks = dict.fromkeys(timings, 0)
+            for trial in range(5):
+                results = {}
+                for module in ((prior, engine) if trial % 2 else (engine, prior)):
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                    used = torch.cuda.memory_allocated()
+                    start = time.perf_counter()
+                    results[module] = module.GPUSimulator().evaluate(prices, signals, [[1.]], configs,
+                        precision = bits, record_events = True, initial_balance = 100000.)
+                    torch.cuda.synchronize()
+                    if trial:
+                        timings[module].append((time.perf_counter() - start) * 1000)
+                        peaks[module] = max(peaks[module], torch.cuda.max_memory_allocated() - used)
+                for field in ('account_history', 'stats', 'positions', 'events'):
+                    torch.testing.assert_close(getattr(results[prior], field), getattr(results[engine], field),
+                                               rtol = 0, atol = 0, equal_nan = True)
+                self.assertGreater(results[engine].field('trade_count').item(), 0)
+                del results
+            print('ACCOUNT', bits, bars, symbols, *(round(statistics.median(v), 4) for v in timings.values()),
+                  *peaks.values(), flush = True)
+
+    def ivp_layout(self):
+        """Inspect the production metadata pass without changing any input or kernel."""
+        import ctypes
+        rows = marketRows(43200)
+        candles = cudaTables(rows, 64)['kline'].contiguous()
+        engine = StreamingIVP(settings()['IVP'], PRECISIONS, precision = 64,
+                              device = 'cuda', max_bytes = 128 * 1024 * 1024)
+        bars, stride = candles.shape
+        metadata = candles.new_empty((bars, 3))
+        engine._metadata(1, 1, (candles, metadata, engine.metadata_state.clone(),
+            *(ctypes.c_int(i) for i in (bars, stride, engine.samples, engine.digits)), ctypes.c_double(engine.gamma)))
+        layout = metadata.cpu().tolist()
+        counts = [int(bins) for _, bins, _ in layout]
+        self.assertGreater(max(counts), 0)
+        print('IVP_LAYOUT', bars, min(counts), statistics.median(counts), max(counts),
+              'resizes', sum(a[:2] != b[:2] for a, b in zip(layout, layout[1:])), flush = True)
 
     def paired_profiles(self):
         """Alternate the prior dispatcher and current one on identical resident inputs."""

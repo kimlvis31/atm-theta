@@ -81,6 +81,9 @@ class Simulation:
 
     def __releaseGPUInputs(self):
         # Saved results do not reference market history or CPU analysis caches.
+        close_transport = getattr(self, 'closeMarketTransport', None)
+        if close_transport is not None:
+            close_transport()
         analysis = getattr(self, '_Simulation__gpuAnalysis', None)
         if analysis is not None:
             analysis.clear()
@@ -206,9 +209,11 @@ class Simulation:
         if not torch.cuda.is_available():
             raise RuntimeError('GPU Simulation requires an available CUDA device')
         free_device_bytes, _ = torch.cuda.mem_get_info()
+        allocated_before_analysis = torch.cuda.memory_allocated()
         strategy = spec.build(self.path_project)
         event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract,
-                                         max_handlers = strategy.max_handlers)
+                                         max_handlers = strategy.max_handlers,
+                                         account_snapshots = len(definitions) <= 4)
         from .gpu.market_input import DenseMarketTable
         first_table = next(iter(replay_raw.values()))['kline']
         timestamps = first_table.timestamps if isinstance(first_table, DenseMarketTable) else tuple(sorted(first_table))
@@ -269,6 +274,12 @@ class Simulation:
             self.__gpuTail = None if final else (prices[:, -1:].clone(), features[:, -1:].clone(),
                 depth[:, -1:].clone() if depth is not None else None, times[-1])
         options = dict(continuation=self.__gpuContinuation, return_continuation=not final) if self.__gpuStreaming else {}
+        if len(definitions) > 4:
+            # Preserve the original analysis budget. Only optional account
+            # snapshots use space left after actual input/analysis allocation;
+            # the engine retains serial recording when the full buffer cannot fit.
+            allocated_growth = max(0, torch.cuda.memory_allocated(prices.device) - allocated_before_analysis)
+            options['_account_snapshot_max_bytes'] = max(0, device_budget - event_bytes - allocated_growth)
         result = GPUSimulator().evaluate(prices, features,
             torch.tensor([parameters], dtype=torch.float64, device=prices.device), configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',

@@ -117,12 +117,12 @@ class Worker:
                                                                             fetchFunction    = self.fetchMarketData,
                                                                             onError          = self.__onFetchError,
                                                                             canSubmit        = lambda: not self.__stopped.is_set())
-            self.__marketDataArrayFetchHandler = fetcher.MarketDataFetchHandler(
+            from research.core.market_data.shared_transport import ArrayFetchHandler
+            self.__marketDataArrayFetchHandler = ArrayFetchHandler(
                 ipcA = ipcA, executionThread = ipc._THREADTYPE_AT,
                 executorProvider = lambda: self.__taskPool,
                 fetchFunction = self.fetchMarketDataArrays, onError = self.__onFetchError,
-                canSubmit = lambda: not self.__stopped.is_set(),
-                functionID = 'fetchMarketDataArrays')
+                canSubmit = lambda: not self.__stopped.is_set())
             for functionID, handler in handlers.items():
                 ipcA.addFARHandler(functionID, handler, executionThread = ipc._THREADTYPE_AT, immediateResponse = False)
         except BaseException:
@@ -244,12 +244,21 @@ class Worker:
             metadata = self.__marketData.copy()
         return reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange)
 
-    def fetchMarketDataArrays(self, symbol, target, fetchRange):
+    def fetchMarketDataArrays(self, symbol, target, fetchRange, shared = None):
         self.__refreshMetadata()
         with self.__refreshLock:
             metadata = self.__marketData.copy()
-        return reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange,
-                                     rowFormatter = formatMarketRowsArrays)
+        result = reader.fetchMarketData(self.__readPool, metadata, symbol, target, fetchRange,
+                                       rowFormatter = formatMarketRowsArrays)
+        if shared is not None and result['result'] == 'SDF':
+            from research.core.market_data.shared_transport import write_shared
+            try:
+                result = dict(result, data = write_shared(result['data'], shared))
+            except Exception as error:
+                # Keep the original arrays on partial writes or attachment
+                # failure. The consumer owns and releases its reserved slot.
+                result = dict(result, sharedFallback = type(error).__name__)
+        return result
 
     def __onFetchError(self, error):
         self.__logger('Market data query failed', traceback.format_exc())

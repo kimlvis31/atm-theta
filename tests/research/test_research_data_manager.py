@@ -392,3 +392,261 @@ class ResearchArrayFormattingFastPathTests(unittest.TestCase):
                     actual = module.formatMarketRowsArrays(rows, 'metric', bounds)
                     np.testing.assert_array_equal(actual['timestamps'], [row[0] for row in expected])
                     np.testing.assert_array_equal(actual['values'], np.asarray(expected, dtype = np.float64))
+
+
+def _writeSharedMarketChild(descriptor, connection):
+    """Spawn-safe producer: send only the completion descriptor through IPC."""
+    from research.core.market_data.shared_transport import write_shared
+    import numpy as np
+    count, columns = descriptor['count'], descriptor['columns']
+    payload = dict(format = 'research-market-arrays-v1', timestamps = np.arange(count, dtype = np.int64) * 60,
+                   values = np.arange(count * columns, dtype = np.float64).reshape(count, columns))
+    try:
+        connection.send(write_shared(payload, descriptor))
+    finally:
+        connection.close()
+
+
+class ResearchSharedMarketTransportTests(unittest.TestCase):
+    def test_shared_completion_transfers_exact_bits_and_releases_consumer_slot(self):
+        import numpy as np
+        from multiprocessing import shared_memory
+        from multiprocessing.reduction import ForkingPickler
+        from research.core.market_data.shared_transport import SharedMarketSlots, write_shared
+        slots = SharedMarketSlots()
+        descriptor = slots.reserve(128, 13)
+        self.assertIsNotNone(descriptor)
+        payload = dict(format = 'research-market-arrays-v1', timestamps = np.arange(128, dtype = np.int64) * 60,
+                       values = np.arange(128 * 13, dtype = np.float64).reshape(128, 13))
+        payload['values'][3, 4] = float('nan')
+        payload['values'][5, 6] = -0.
+        try:
+            completion = write_shared(payload, descriptor)
+            self.assertLess(len(ForkingPickler.dumps(completion)), 512)
+            actual = slots.receive(descriptor, completion)
+            for field in ('timestamps', 'values'):
+                np.testing.assert_array_equal(actual[field].view(np.uint64), payload[field].view(np.uint64))
+                self.assertTrue(actual[field].flags.owndata)
+            self.assertEqual(slots.stats()['shared_responses'], 1)
+            self.assertEqual(slots.stats()['shared_bytes'], descriptor['size'])
+            self.assertEqual(slots.stats()['active_slots'], 0)
+            with self.assertRaises(FileNotFoundError):
+                shared_memory.SharedMemory(name = descriptor['name'])
+        finally:
+            slots.close()
+
+    def test_spawned_producer_attaches_to_consumer_owned_slot(self):
+        import multiprocessing
+        import numpy as np
+        from research.core.market_data.shared_transport import SharedMarketSlots
+        slots = SharedMarketSlots()
+        descriptor = slots.reserve(64, 7)
+        self.assertIsNotNone(descriptor)
+        context = multiprocessing.get_context('spawn')
+        incoming, outgoing = context.Pipe(duplex = False)
+        child = context.Process(target = _writeSharedMarketChild, args = (descriptor, outgoing))
+        try:
+            child.start()
+            outgoing.close()
+            self.assertTrue(incoming.poll(10), 'Shared market producer did not respond')
+            actual = slots.receive(descriptor, incoming.recv())
+            child.join(10)
+            self.assertEqual(child.exitcode, 0)
+            np.testing.assert_array_equal(actual['timestamps'], np.arange(64, dtype = np.int64) * 60)
+            np.testing.assert_array_equal(actual['values'], np.arange(64 * 7, dtype = np.float64).reshape(64, 7))
+            self.assertEqual(slots.stats()['active_bytes'], 0)
+        finally:
+            incoming.close()
+            outgoing.close()
+            if child.pid is not None and child.is_alive():
+                child.terminate()
+                child.join(10)
+            slots.close()
+
+    def test_bounded_slots_allocation_failure_and_close_are_queue_safe(self):
+        from multiprocessing import shared_memory
+        from research.core.market_data import shared_transport as transport
+        slots = transport.SharedMarketSlots(max_slots = 1, max_bytes = 1024)
+        descriptor = slots.reserve(8, 7)
+        self.assertIsNotNone(descriptor)
+        try:
+            self.assertIsNone(slots.reserve(8, 7))
+            self.assertEqual(slots.stats()['active_slots'], 1)
+            slots.close()
+            slots.close()
+            self.assertEqual(slots.stats()['active_slots'], 0)
+            self.assertIsNone(slots.reserve(8, 7))
+            with self.assertRaises(FileNotFoundError):
+                shared_memory.SharedMemory(name = descriptor['name'])
+        finally:
+            slots.close()
+        with mock.patch.object(transport, '_allocate', side_effect = OSError('capacity')):
+            other = transport.SharedMarketSlots()
+            try:
+                self.assertIsNone(other.reserve(8, 7))
+                self.assertEqual(other.stats()['allocation_failures'], 1)
+            finally:
+                other.close()
+
+    def test_queue_fallback_discards_partial_shared_writes(self):
+        import numpy as np
+        from research.core.market_data import shared_transport as transport
+        module = loadMarketWorker()
+        slots = transport.SharedMarketSlots()
+        descriptor = slots.reserve(2, 7)
+        self.assertIsNotNone(descriptor)
+        payload = dict(format = 'research-market-arrays-v1', timestamps = np.array([0, 60], dtype = np.int64),
+                       values = np.arange(14, dtype = np.float64).reshape(2, 7))
+        config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}
+        with mock.patch.object(module, 'ThreadedConnectionPool', return_value = mock.Mock()):
+            worker = module.Worker('memory-project', config, mock.Mock(), 14567)
+            try:
+                native_array = transport.np.ndarray
+                calls = [0]
+                def partial_write(*args, **kwargs):
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        raise OSError('mapping write failed')
+                    return native_array(*args, **kwargs)
+                with mock.patch.object(worker, '_Worker__refreshMetadata'), \
+                     mock.patch.object(module.reader, 'fetchMarketData', return_value = {'result': 'SDF', 'data': payload}), \
+                     mock.patch.object(transport.np, 'ndarray', side_effect = partial_write):
+                    result = worker.fetchMarketDataArrays('TEST', 'metric', (0, 119), shared = descriptor)
+                self.assertEqual(result['sharedFallback'], 'OSError')
+                actual = slots.receive(descriptor, result['data'])
+                self.assertIs(actual, payload)
+                self.assertEqual(slots.stats()['queue_responses'], 1)
+                self.assertEqual(slots.stats()['active_slots'], 0)
+            finally:
+                worker.terminate()
+                slots.close()
+
+    def test_wrong_response_and_bounds_never_read_another_mapping(self):
+        from research.core.market_data import shared_transport as transport
+        slots = transport.SharedMarketSlots()
+        descriptor = slots.reserve(2, 7)
+        self.assertIsNotNone(descriptor)
+        try:
+            wrong = dict(descriptor, count = 3)
+            with self.assertRaises(ValueError):
+                slots.receive(descriptor, wrong)
+            self.assertEqual(slots.stats()['active_slots'], 0)
+            self.assertEqual(slots.stats()['receive_failures'], 1)
+            with self.assertRaises(ValueError):
+                transport.write_shared({}, dict(descriptor, name = '../unowned'))
+            self.assertIsNone(slots.reserve(2**62, 7))
+        finally:
+            slots.close()
+
+    def test_linux_small_shm_and_failed_backing_reservation_fall_back_before_writes(self):
+        from research.core.market_data import shared_transport as transport
+        slots = transport.SharedMarketSlots()
+        try:
+            with mock.patch.object(transport.os, 'name', 'posix'), \
+                 mock.patch.object(transport.sys, 'platform', 'linux'), \
+                 mock.patch.object(transport.os, 'posix_fallocate', create = True), \
+                 mock.patch.object(transport.os, 'statvfs', create = True,
+                                   return_value = types.SimpleNamespace(f_bavail = 0, f_frsize = 4096)), \
+                 mock.patch.object(transport.shared_memory, 'SharedMemory') as allocate:
+                self.assertIsNone(slots.reserve(8, 7))
+                allocate.assert_not_called()
+            memory = mock.Mock(name = 'allocated')
+            memory.name = 'atm_research_' + 'a' * 32
+            with mock.patch.object(transport.os, 'name', 'posix'), \
+                 mock.patch.object(transport.sys, 'platform', 'linux'), \
+                 mock.patch.object(transport.os, 'posix_fallocate', create = True, side_effect = OSError('ENOSPC')), \
+                 mock.patch.object(transport.os, 'statvfs', create = True,
+                                   return_value = types.SimpleNamespace(f_bavail = 1024, f_frsize = 4096)), \
+                 mock.patch.object(transport.os, 'O_NOFOLLOW', 0, create = True), \
+                 mock.patch.object(transport.os, 'open', return_value = 99), \
+                 mock.patch.object(transport.os, 'close') as close_fd, \
+                 mock.patch.object(transport.shared_memory, 'SharedMemory', return_value = memory):
+                self.assertIsNone(slots.reserve(8, 7))
+                memory.close.assert_called_once()
+                memory.unlink.assert_called_once()
+                close_fd.assert_called_once_with(99)
+            self.assertEqual(slots.stats()['active_slots'], 0)
+        finally:
+            slots.close()
+
+
+class ResearchSharedMarketLifecycleTests(unittest.TestCase):
+    def pending(self):
+        import numpy as np
+        from research.core.simulation.simulation import Simulation
+        from research.core.market_data.shared_transport import SharedMarketSlots
+        sim = object.__new__(Simulation)
+        slots = SharedMarketSlots()
+        self.addCleanup(slots.close)
+        descriptor = slots.reserve(2, 7)
+        self.assertIsNotNone(descriptor)
+        sim.ipcA = mock.Mock()
+        sim.ipcA.sendFAR.return_value = 2
+        sim._Simulation__status = 'PROCESSING'
+        sim._Simulation__device = 'GPU'
+        sim._Simulation__simulationCode = 'shared-test'
+        sim._Simulation__simulationSummary = None
+        sim._Simulation__marketSharedSlots = slots
+        sim._Simulation__marketTransportClosed = False
+        sim._Simulation__data_fetchRIDs = {1: dict(symbol = 'TEST', target = 'metric', fetchGroupID = 0,
+                                                shared = descriptor, fetchRange = (0, 119))}
+        sim._Simulation__data_fetchGroups = {0: dict(arrayInput = True, rIDs = {1})}
+        payload = dict(format = 'research-market-arrays-v1', timestamps = np.array([0, 60], dtype = np.int64),
+                       values = np.arange(14, dtype = np.float64).reshape(2, 7))
+        return sim, slots, descriptor, payload
+
+    def test_failed_shared_read_retries_queue_once_and_late_original_replies_are_ignored(self):
+        sim, slots, descriptor, payload = self.pending()
+        response = sim._Simulation__farr_onDataFetchResponse
+        response('DATAMANAGER', 1, {'result': 'SDF', 'data': dict(descriptor, count = 3)})
+        sim.ipcA.sendFAR.assert_called_once()
+        request = sim.ipcA.sendFAR.call_args.kwargs
+        self.assertEqual(request['functionID'], 'fetchMarketDataArrays')
+        self.assertEqual(request['functionParams'], {'symbol': 'TEST', 'target': 'metric', 'fetchRange': (0, 119)})
+        self.assertEqual(set(sim._Simulation__data_fetchRIDs), {2})
+        self.assertEqual(sim._Simulation__data_fetchGroups[0]['rIDs'], {2})
+        self.assertEqual(slots.stats()['active_slots'], 0)
+        for old_result in ({'result': 'SDF', 'data': descriptor}, {'result': 'UEO', 'data': None}):
+            response('DATAMANAGER', 1, old_result)
+        self.assertEqual(sim.ipcA.sendFAR.call_count, 1)
+        self.assertEqual(sim.getStatus(), 'PROCESSING')
+        response('DATAMANAGER', 2, {'result': 'SDF', 'data': payload})
+        self.assertEqual(sim._Simulation__data_fetchGroups[0]['rIDs'], set())
+        self.assertIs(sim._Simulation__data_fetchGroups[0]['arrays']['TEST']['metric'][0], payload)
+        self.assertEqual(slots.stats()['queue_responses'], 1)
+        self.assertEqual(sim.ipcA.sendFAR.call_count, 1)
+
+    def test_error_completion_and_gpu_release_close_pending_slots_and_suppress_late_fetches(self):
+        for status in ('ERROR', 'COMPLETED', 'GPU_RELEASE'):
+            with self.subTest(status = status):
+                sim, slots, descriptor, payload = self.pending()
+                if status == 'GPU_RELEASE':
+                    sim._Simulation__releaseGPUInputs()
+                else:
+                    sim._Simulation__updateStatus(status)
+                self.assertEqual(slots.stats()['active_slots'], 0)
+                sim.ipcA.sendFAR.reset_mock()
+                sim._Simulation__farr_onDataFetchResponse('DATAMANAGER', 1, {'result': 'SDF', 'data': descriptor})
+                sim._Simulation__sendMarketDataFetchRequests()
+                sim.ipcA.sendFAR.assert_not_called()
+
+    def test_manual_remove_and_simulator_terminate_release_slots_and_block_late_retries(self):
+        from collections import deque
+        from research.core.simulation.simulator import Simulator
+        for action in ('remove', 'terminate'):
+            with self.subTest(action = action):
+                sim, slots, descriptor, payload = self.pending()
+                manager = object.__new__(Simulator)
+                manager.ipcA = mock.Mock()
+                manager._Simulator__simulations = {'shared-test': sim}
+                manager._Simulator__simulations_currentlyHandling = 'shared-test'
+                manager._Simulator__simulations_handlingQueue = deque()
+                manager._Simulator__simulations_removalQueue = deque()
+                if action == 'remove':
+                    manager._Simulator__far_removeSimulation('SIMULATIONMANAGER', 'shared-test')
+                else:
+                    manager.terminate('MAIN')
+                self.assertEqual(slots.stats()['active_slots'], 0)
+                sim._Simulation__farr_onDataFetchResponse('DATAMANAGER', 1, {'result': 'SDF', 'data': descriptor})
+                sim._Simulation__sendMarketDataFetchRequests()
+                sim.ipcA.sendFAR.assert_not_called()

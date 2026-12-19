@@ -73,6 +73,8 @@ class Simulator:
     
     def terminate(self, requester):
         self.__processLoopContinue = False
+        for sim in self.__simulations.values():
+            sim.closeMarketTransport()
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -170,6 +172,7 @@ class Simulator:
         rQueue = self.__simulations_removalQueue
         if simulationCode in sims:
             sim = sims[simulationCode]
+            sim.closeMarketTransport()
             sim_status = sim.getStatus()
             #[2-1]: Queue Update
             rQueue.append(simulationCode)

@@ -153,6 +153,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__data_nextFetchPoint = None
         self.__data_fetchRIDs      = dict()
         self.__data_fetchGroups    = dict()
+        self.__marketSharedSlots   = None
+        self.__marketTransportClosed = False
         self.__data_lastPrepared   = None
         self.__aggregators         = {'kline':    aggregators.aggregator_kline,
                                       'depth':    aggregators.aggregator_depth,
@@ -437,6 +439,16 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
     #State Control --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def getStatus(self):
         return self.__status
+
+    def closeMarketTransport(self):
+        self.__marketTransportClosed = True
+        slots = getattr(self, '_Simulation__marketSharedSlots', None)
+        if slots is not None:
+            slots.close()
+
+    def getMarketTransportStats(self):
+        slots = getattr(self, '_Simulation__marketSharedSlots', None)
+        return slots.stats() if slots is not None else {}
     
     def setActivation(self, activation):
         if activation: status_new = 'PROCESSING'
@@ -466,6 +478,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         if self.__status == status:
             return
         self.__status = status
+        if status in ('ERROR', 'COMPLETED'):
+            self.closeMarketTransport()
 
         #[2]: New Status Announcement
         self.ipcA.sendFAR(targetProcess  = 'SIMULATIONMANAGER', 
@@ -496,6 +510,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
     
     #IPCs -----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __sendMarketDataFetchRequests(self):
+        if getattr(self, '_Simulation__marketTransportClosed', False):
+            return
         #[1]: Instance
         sRange        = self.__simulationRange
         positions_def = self.__positions_def
@@ -543,15 +559,32 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
                 #[3-2]: Fetch Requests Dispatch
                 for fRange in fRanges:
-                    rID = func_sendFAR(targetProcess  = 'DATAMANAGER', 
-                                       functionID     = 'fetchMarketDataArrays' if self.__device == 'GPU' and self.__gpuStreaming else 'fetchMarketData',
-                                       functionParams = {'symbol':     symbol, 
-                                                         'target':     target,
-                                                         'fetchRange': fRange}, 
-                                       farrHandler    = func_odfr)
+                    array_input = self.__device == 'GPU' and self.__gpuStreaming
+                    parameters = {'symbol': symbol, 'target': target, 'fetchRange': fRange}
+                    shared = None
+                    if array_input:
+                        from research.core.market_data.shared_transport import SharedMarketSlots
+                        if getattr(self, '_Simulation__marketSharedSlots', None) is None:
+                            self.__marketSharedSlots = SharedMarketSlots()
+                        if (KLINTERVAL == KLINE_INTERVAL_ID_1m and
+                                all(type(value) is int and 0 <= value <= 2**32 - 1 for value in fRange)):
+                            count = fRange[1] // 60 - fRange[0] // 60 + 1
+                            columns = {'kline': 13, 'depth': 16, 'aggTrade': 10, 'metric': 7}[target]
+                            shared = self.__marketSharedSlots.reserve(count, columns)
+                            if shared is not None:
+                                parameters['shared'] = shared
+                    try:
+                        rID = func_sendFAR(targetProcess = 'DATAMANAGER',
+                                          functionID = 'fetchMarketDataArrays' if array_input else 'fetchMarketData',
+                                          functionParams = parameters, farrHandler = func_odfr)
+                    except Exception:
+                        self.closeMarketTransport()
+                        raise
                     dfRIDs[rID] = {'symbol':       symbol,
                                    'target':       target,
                                    'fetchGroupID': range_beg}
+                    if shared is not None:
+                        dfRIDs[rID].update(shared = shared, fetchRange = fRange)
                     dfGroup_rIDs.add(rID)
 
         #---[3-3]: Data Fetch Group Update
@@ -561,7 +594,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
 
     def __farr_onDataFetchResponse(self, responder, requestID, functionResult):
         #[1]: Source Check
-        if self.__status in ('ERROR', 'COMPLETED'):
+        if self.__status in ('ERROR', 'COMPLETED') or getattr(self, '_Simulation__marketTransportClosed', False):
             return
         if responder != 'DATAMANAGER':
             return
@@ -569,6 +602,9 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         #[2]: Instances
         dfRIDs   = self.__data_fetchRIDs
         dfGroups = self.__data_fetchGroups
+        fReq = dfRIDs.get(requestID)
+        if fReq is None:
+            return
         fr_result     = functionResult['result']
         fr_data       = functionResult['data']
         fr_fetchRange = functionResult.get('fetchRange', None)
@@ -581,15 +617,33 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             return
 
         #[4]: Request ID Check
-        fReq = dfRIDs.get(requestID, None)
-        if fReq is None:
-            return
         symbol = fReq['symbol']
         target = fReq['target']
         fgID   = fReq['fetchGroupID']
 
         #[5]: Data Record
         if dfGroups[fgID].get('arrayInput'):
+            slots = getattr(self, '_Simulation__marketSharedSlots', None)
+            if slots is not None:
+                try:
+                    fr_data = slots.receive(fReq.get('shared'), fr_data)
+                except Exception as receive_error:
+                    # A failed local read never consumes partial data. Retry
+                    # this request through the existing queue path once.
+                    if fReq.get('shared') is None:
+                        self.__raiseSimulationError(errorCause = 'MARKETTRANSPORTERROR: ' + str(receive_error))
+                        return
+                    try:
+                        retry = self.ipcA.sendFAR(targetProcess = 'DATAMANAGER', functionID = 'fetchMarketDataArrays',
+                            functionParams = {'symbol': symbol, 'target': target, 'fetchRange': fReq['fetchRange']},
+                            farrHandler = self.__farr_onDataFetchResponse)
+                        dfRIDs[retry] = {key: fReq[key] for key in ('symbol', 'target', 'fetchGroupID')}
+                        dfGroups[fgID]['rIDs'].remove(requestID)
+                        dfGroups[fgID]['rIDs'].add(retry)
+                        del dfRIDs[requestID]
+                    except Exception as error:
+                        self.__raiseSimulationError(errorCause = 'MARKETTRANSPORTERROR: ' + str(error))
+                    return
             dfGroups[fgID].setdefault('arrays', {}).setdefault(symbol, {}).setdefault(target, []).append(fr_data)
         else:
             dRaw_symbol_target     = self.__data_raw[symbol][target]

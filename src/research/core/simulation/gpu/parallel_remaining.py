@@ -30,4 +30,31 @@ def adapt_moving_average(analysis, source, *, fields = 1, feedback = False):
     # Each VOL field owns three scratch vectors and six state scalars.
     suffix = 'state+field*6,start,offset);' if fields > 1 else 'state,start,offset);'
     replace(suffix, suffix[:-2] + (',scratch+field*3*N);' if fields > 1 else ',scratch);'))
-    return source
+    return _hoist_moving_average_round_scale(analysis, source)
+
+
+def _hoist_moving_average_round_scale(analysis, source):
+    """Reuse the original rounding arithmetic with one invariant scale per MA.
+
+    This adapter owns only Research simulation's generated source. The common
+    header, scalar/optimization kernels and rounded feedback remain unchanged.
+    """
+    from .streaming import _replace_anchor
+    first = source.index('__device__ double decimal_round(')
+    last = source.index('__device__ real rounded(', first)
+    rounding = source[first:last]
+    rounding = _replace_anchor(rounding, 'decimal_round(double x, int digits)',
+        'research_decimal_round_scaled(double x, double scale)', analysis)
+    rounding = _replace_anchor(rounding,
+        '    double scale = 1.0;\n    for (int j=0; j<digits; ++j) scale *= 10.0;\n', '', analysis)
+    rounding += ('__device__ real research_rounded_scaled(real x, double scale) { '
+                 'return (real)research_decimal_round_scaled((double)x,scale); }\n')
+    first = source.index('__device__ void moving_average(')
+    last = source.index('__device__ real typical_price(', first)
+    moving = source[first:last]
+    moving = _replace_anchor(moving, '    real alpha=(real)2/(samples+1);',
+        '    real alpha=(real)2/(samples+1);\n'
+        '    double round_scale=1.0;\n'
+        '    for(int j=0;j<digits;++j) round_scale*=10.0;', analysis)
+    moving = moving.replace('rounded(', 'research_rounded_scaled(').replace(',digits)', ',round_scale)')
+    return source[:first] + rounding + moving + source[last:]

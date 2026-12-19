@@ -134,17 +134,15 @@ class SymbolConfig:
                 int(self.post_stop_loss_reentry))
 
 
-def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4, *, account_snapshots=None):
+def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4, *, account_snapshots=True):
     """Exact bytes for event, shared-model, metadata and per-bar account outputs.
 
-    Includes independent account-history snapshots for up to four symbols by
-    default. Other operations may request account_snapshots=False. Report
+    Includes independent account-history snapshots when requested. Callers
+    reserving only required outputs use account_snapshots=False. Report
     aggregation scratch space is owned by the report implementation.
     """
     if contract not in ('intent', 'target', 'orders'):
         raise ValueError('Unknown CUDA strategy contract')
-    if account_snapshots is None:
-        account_snapshots = symbols <= 4
     slots = max_handlers + 2 if contract == 'orders' else (2 if contract == 'intent' else 3)
     return bars * (symbols * (slots * 17 + model_state_size + 3) + 4 +
                    (symbols * 4 + 2 if account_snapshots else 0)) * 8
@@ -218,7 +216,7 @@ class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
                  block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation',
-                 continuation = None, return_continuation = False):
+                 continuation = None, return_continuation = False, _account_snapshot_max_bytes = None):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -234,6 +232,8 @@ class GPUSimulator:
         from .precision import resolve_precision, require_precision, strategy_precision_source, get_precision
         from .strategy_precision import require_strategy_precision
         continuing = continuation is not None or return_continuation
+        if _account_snapshot_max_bytes is not None and (type(_account_snapshot_max_bytes) is not int or _account_snapshot_max_bytes < 0):
+            raise ValueError('_account_snapshot_max_bytes must be a nonnegative integer or None')
         if type(return_continuation) is not bool:
             raise ValueError('return_continuation must be a boolean')
         if continuing and (operation != 'simulation' or not record_events):
@@ -345,15 +345,20 @@ class GPUSimulator:
             tiers.append(rows + [rows[-1]]*(max_tiers-len(rows)))
         tier_tensor = tensor(tiers)
         count = candidates.shape[0]
-        split_account_history = record_events and operation == 'simulation' and symbols <= 4
+        split_account_history = False
         if record_events and count != 1:
             raise ValueError('Event recording requires one candidate')
         if record_events:
             free_bytes, _ = torch.cuda.mem_get_info(device)
             event_bytes = event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract, strategy.max_handlers,
-                                             account_snapshots=split_account_history)
+                                             account_snapshots=False)
             if event_bytes > free_bytes * 0.8:
                 raise MemoryError('GPU fill event trace exceeds available device memory budget')
+            snapshot_bytes = bars * (symbols * 4 + 2) * 8
+            snapshot_budget = int(free_bytes * 0.8) - event_bytes
+            if _account_snapshot_max_bytes is not None:
+                snapshot_budget = min(snapshot_budget, _account_snapshot_max_bytes)
+            split_account_history = operation == 'simulation' and snapshot_bytes <= snapshot_budget
         event_slots = strategy.max_handlers + 2 if strategy.contract == 'orders' else (2 if strategy.contract == 'intent' else 3)
         events = torch.zeros((bars, symbols, event_slots, 17), dtype=torch.float64, device=device) if record_events else None
         event_states = torch.empty((bars, symbols, strategy.state_size), dtype=torch.float64, device=device) if record_events else None

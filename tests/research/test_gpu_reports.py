@@ -172,3 +172,72 @@ class GPUStreamingIVPExactTests(unittest.TestCase):
                     torch.testing.assert_close(result, prior, rtol = 0, atol = 0, equal_nan = True)
                     self._equal_state(actual, expected)
                     begin = end
+
+
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
+class GPUAccountHistorySplitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        import types
+        from unittest.mock import patch
+        project = Path(__file__).resolve().parents[2]
+        path = 'src/research/core/simulation/gpu/engine.py'
+        source = subprocess.check_output(['git', 'show', '689a44d:' + path], cwd = project, encoding = 'utf-8')
+        name = 'research.core.simulation.gpu._account_exact_baseline'
+        module = types.ModuleType(name)
+        module.__package__ = 'research.core.simulation.gpu'
+        module.__file__ = str(project / path)
+        with patch.dict(sys.modules, {name: module}):
+            exec(compile(source, module.__file__, 'exec'), vars(module))
+        cls.reference = module.GPUSimulator
+
+    def test_five_symbol_split_and_memory_fallback_match_prior_engine(self):
+        from unittest.mock import patch
+        from research.core.simulation.gpu import engine
+        from research.core.simulation.gpu.strategies import target_strategy, momentum_strategy
+        closes = (100., 104., 90., 110., 70., 95., 105., 85., 100.)
+        symbols, bars = 5, len(closes)
+        prices = torch.tensor([[[v,v+2,v-2,v] for v in closes]] * symbols,
+                              device = 'cuda', dtype = torch.float64)
+        configurations = [engine.SymbolConfig(allocation_ratio = 1 / symbols, isolated = index % 2 == 0,
+            leverage = 10, fsl_immediate = .05, fsl_close = .03) for index in range(symbols)]
+        targets = torch.tensor([[[1 if index < 4 else -1, (.4,.8,.2,0.,.7,.3,.9,.1,.5)[index]]
+            for index in range(bars)]] * symbols, device = 'cuda', dtype = torch.float64)
+        timestamps = torch.arange(bars, device = 'cuda', dtype = torch.float64).view(1,bars,1).expand(symbols,-1,-1)
+        compile_current = engine.compile_kernel
+        for bits in (32, 64):
+            for strategy, analysis, parameters in ((target_strategy(), targets, [[1.]]),
+                    (momentum_strategy(), timestamps, [[.015,.15]])):
+                options = dict(strategy = strategy, precision = bits, record_events = True)
+                expected = self.reference().evaluate(prices, analysis, parameters, configurations, **options)
+                base = engine.event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract,
+                                                 account_snapshots = False)
+                complete = engine.event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract)
+                self.assertEqual(complete - base, bars * (symbols * 4 + 2) * 8)
+                for mode in ('enabled', 'caller_budget', 'free_memory'):
+                    with self.subTest(bits = bits, strategy = strategy.name, mode = mode):
+                        names = []
+                        def observe(source, name, **kwargs):
+                            names.append(name)
+                            return compile_current(source, name, **kwargs)
+                        arguments = dict(options)
+                        if mode == 'caller_budget':
+                            arguments['_account_snapshot_max_bytes'] = 0
+                        with patch.object(engine, 'compile_kernel', side_effect = observe):
+                            if mode == 'free_memory':
+                                # The required original trace fits, but an additional
+                                # complete snapshot buffer does not. No allocation
+                                # failure or change of simulation behavior is allowed.
+                                with patch.object(torch.cuda, 'mem_get_info', return_value = (int(base / .8) + 1, 1 << 30)):
+                                    actual = engine.GPUSimulator().evaluate(prices, analysis, parameters, configurations, **arguments)
+                            else:
+                                actual = engine.GPUSimulator().evaluate(prices, analysis, parameters, configurations, **arguments)
+                        self.assertEqual('finish_account_history' in names, mode == 'enabled')
+                        for field in ('stats', 'positions', 'events', 'account_history'):
+                            torch.testing.assert_close(getattr(actual, field), getattr(expected, field),
+                                                       rtol = 0, atol = 0, equal_nan = True)
+                        active = (actual.events[...,0] != 0).any(-1)
+                        for field in ('event_states', 'event_tracker'):
+                            torch.testing.assert_close(getattr(actual, field)[active], getattr(expected, field)[active],
+                                                       rtol = 0, atol = 0, equal_nan = True)

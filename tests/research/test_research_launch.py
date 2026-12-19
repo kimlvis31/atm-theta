@@ -1279,11 +1279,27 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 server.processFARs()
                 time.sleep(.0005)
             self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
+            # The simulator changes state before its completion notification
+            # crosses the queue and reaches the manager's main-thread deque.
+            notified_at = time.perf_counter()
             server.processFARs()
-            self.assertTrue(any(event['simulationCode'] == code and 'simulationSummary' in event for event in updates))
+            while not any(event['simulationCode'] == code and 'simulationSummary' in event for event in updates):
+                if time.perf_counter() - notified_at >= 5:
+                    self.fail('No manager completion notification after saved simulation ' + code)
+                time.sleep(.0005)
+                server.processFARs()
+            print('COMPLETION_DELIVERY_MS', mode, round((time.perf_counter() - notified_at) * 1000, 3), flush = True)
             if device == 'GPU':
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - begin
+            if os.environ.get('ATM_RESEARCH_VERIFY_SHARED') == 'confirm' and device == 'GPU':
+                transport = simulation.getMarketTransportStats()
+                print('MARKET_SLOTS', transport, flush = True)
+                self.assertGreater(transport['shared_responses'], 0)
+                self.assertEqual(transport['receive_failures'], 0)
+                self.assertEqual(transport['active_slots'], 0)
+                self.assertEqual(transport['active_bytes'], 0)
+                self.assertLessEqual(transport['peak_bytes'], 128 * 1024 * 1024)
             if memory:
                 memory.report(mode)
                 if device == 'GPU':
