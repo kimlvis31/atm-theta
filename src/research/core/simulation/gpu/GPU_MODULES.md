@@ -257,7 +257,7 @@ GPU_STRATEGY = StrategySpec(
 
 ## 6. 테스트 등록과 실행
 
-테스트 실행은 프로젝트 지침에 따라 세부 변경·실행 모듈을 먼저 보고하고 승인을 받은 뒤, 리포지터리의 `tests/run_tests.py`를 사용합니다. 임시 benchmark 파일이나 대체 수식을 만들어 원본을 변형하지 않습니다. 실거래·주문 전송·외부 가격 수집은 테스트 범위에 포함하지 않습니다.
+테스트 실행은 프로젝트 지침에 따라 세부 변경·실행 모듈을 먼저 보고하고 승인을 받은 뒤, 리포지터리의 `tests/run_tests.py`를 사용합니다. 임시 benchmark 파일이나 대체 수식을 만들어 원본을 변형하지 않습니다. 실거래·주문 전송·외부 거래소 가격 수집은 테스트 범위에 포함하지 않습니다.
 
 일반 지표별 테스트는 `tests/research/gpu_indicators/<module>.py`의 `unittest.TestCase`에 작성하고 `test_gpu_analysis.py`에서 해당 클래스를 import해야 현재 runner가 수집합니다. 공개 예시는 다음과 같습니다.
 
@@ -351,7 +351,7 @@ python tests/run_tests.py test_gpu_execution_matrix
 
 ### Research IPC·종목 수 규모 재현
 
-`test_research_launch`의 실제 process IPC 규모 경로는 다음 설정을 모두 요구합니다. 기존 DB에 필요한 table과 기간의 데이터가 있어야 하며, 규모는 10·30·50종목 중 선택합니다.
+다음은 `test_research_launch`의 실제 process IPC 규모 경로에 필요한 opt-in과 선택적인 메모리·digest 출력을 함께 설정한 예시입니다. 기존 DB에 필요한 table과 기간의 데이터가 있어야 하며, 규모는 10·30·50종목 중 선택합니다.
 
 ```powershell
 $env:ATM_RESEARCH_BENCHMARK='confirm'
