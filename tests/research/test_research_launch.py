@@ -428,6 +428,113 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertNotIn('private-control-key', output.getvalue())
 
 
+class _ReplayTimings:
+    """Observe existing Research calls. Worker durations overlap the main timeline."""
+    def __init__(self, test, mode, simulation):
+        import sys
+        import threading
+        from collections import Counter
+        from psycopg2.pool import ThreadedConnectionPool
+        from common.market_data import reader
+        from research.core.market_data.market import Worker
+        from research.core.simulation.results.result_store import ResultStore
+        from research.core.simulation.gpu import analysis, engine, pipeline
+        import torch
+
+        self.mode = mode
+        self.seconds = Counter()
+        self.calls = Counter()
+        self.first = {}
+        self.last = {}
+        self.queries = []
+        self.cpu = 0.
+        details = os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm'
+        methods = {'prepare': simulation._Simulation__prepareData,
+                   'receive': simulation._Simulation__farr_onDataFetchResponse,
+                   'dispatch': simulation._Simulation__sendMarketDataFetchRequests,
+                   'save': simulation._Simulation__saveGPUCompatibleResults,
+                   'file': ResultStore.save, 'query': reader.fetchMarketData}
+        if mode == 'CPU':
+            methods.update(analysis = simulation._Simulation__generateAnalysis,
+                           strategy = simulation._Simulation__handleAnalysisResults,
+                           trend = simulation._Simulation__updateWalletBalanceTrendAnalysis,
+                           periodic = simulation._Simulation__updatePeriodicReport)
+        else:
+            methods.update(build = simulation._Simulation__buildGPUReplay,
+                           market = pipeline.prepare_market, analysis = pipeline.PreparedMarket.build_features,
+                           evaluate = engine.GPUSimulator.evaluate,
+                           reports = simulation._Simulation__convertGPUReports,
+                           release = simulation._Simulation__releaseGPUInputs)
+        if details:
+            methods.update(borrow = Worker._Worker__getReadConnection, give_back = Worker._Worker__putReadConnection,
+                           pool_get = ThreadedConnectionPool.getconn, get_locked = ThreadedConnectionPool._getconn,
+                           pool_put = ThreadedConnectionPool.putconn, put_locked = ThreadedConnectionPool._putconn,
+                           connect = ThreadedConnectionPool._connect, format_rows = reader.formatMarketRows,
+                           indicator = analysis.AnalysisCache.get)
+        names = {method.__code__: name for name, method in methods.items()}
+        started = {}
+        borrowed = {}
+        def enter(code, offset):
+            name = names[code]
+            now = time.perf_counter()
+            thread = threading.get_ident()
+            if name == 'format_rows' and thread in borrowed:
+                self.seconds['cursor_execute_fetch'] += now - borrowed.pop(thread)
+            self.first.setdefault(name, now)
+            started[thread, name] = now
+        def leave(code, offset, result):
+            name = names[code]
+            if mode != 'CPU' and name in ('market', 'analysis', 'evaluate', 'reports', 'indicator'):
+                torch.cuda.synchronize()
+            now = time.perf_counter()
+            thread = threading.get_ident()
+            duration = now - started.pop((thread, name))
+            if name == 'indicator':
+                name = 'indicator_' + ('MST' if 'MST' in result else 'STS' if 'DMI_DX' in result else 'other')
+            elif name == 'borrow' and (thread, 'query') in started:
+                borrowed[thread] = now
+            elif name in ('borrow', 'give_back', 'pool_get', 'get_locked', 'pool_put', 'put_locked', 'connect'):
+                if (thread, 'query') not in started:
+                    return
+            self.seconds[name] += duration
+            self.calls[name] += 1
+            self.last[name] = now
+            if name == 'query':
+                self.queries.append(duration)
+            if name in ('market', 'evaluate', 'reports') or (name == 'analysis' and mode != 'CPU'):
+                print('REPLAY_STAGE', mode, name, round(duration, 4), 's', flush = True)
+
+        monitor = sys.monitoring
+        slot = monitor.PROFILER_ID
+        monitor.use_tool_id(slot, 'Research replay timings')
+        events = monitor.events
+        def close():
+            for code in names:
+                monitor.set_local_events(slot, code, 0)
+            for event in (events.PY_START, events.PY_RETURN):
+                monitor.register_callback(slot, event, None)
+            monitor.free_tool_id(slot)
+        test.addCleanup(close)
+        monitor.register_callback(slot, events.PY_START, enter)
+        monitor.register_callback(slot, events.PY_RETURN, leave)
+        for code in names:
+            monitor.set_local_events(slot, code, events.PY_START | events.PY_RETURN)
+
+    def report(self, begin, elapsed):
+        times = dict(self.seconds)
+        times['save_to_ack'] = elapsed - (self.first['save'] - begin)
+        times['startup'] = self.first['dispatch'] - begin
+        times['last_prepare_at'] = self.last['prepare'] - begin
+        if self.mode == 'CPU':
+            times['active_process'] = self.cpu
+        else:
+            times['input_to_build'] = self.first['build'] - begin
+        queries = sorted(self.queries)
+        print('REPLAY_TIMINGS', self.mode, json.dumps({key: round(value, 5) for key, value in times.items()}),
+              'calls', dict(self.calls), 'query_median_p95_ms',
+              [round(1000 * queries[int(len(queries) * p)], 3) for p in (.5, .95)] if queries else [], flush = True)
+
+
 @unittest.skipUnless(os.environ.get('ATM_RESEARCH_BENCHMARK') == 'confirm',
                      'Opt-in Research replay and result storage benchmark')
 class ResearchIntegrationBenchmark(unittest.TestCase):
@@ -721,6 +828,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         worker.start()
         self.addCleanup(worker.terminate)
         outputs = {}
+        timings = None
         for mode in modes:
             device = 'CPU' if mode == 'CPU' else 'GPU'
             code = 'integrated_' + mode
@@ -733,6 +841,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
+            if days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm'):
+                timings = _ReplayTimings(self, mode, Simulation)
             begin = time.perf_counter()
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
                                     creationTime = start, **params)
@@ -748,7 +858,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                           'completion', simulation._Simulation__completion,
                           'available_MiB', psutil.virtual_memory().available // 2**20, flush = True)
                     checkpoint = time.perf_counter() + 60
-                simulation.process()
+                if timings and device == 'CPU':
+                    cursor = simulation._Simulation__nextAnalysisTarget
+                    tick = time.perf_counter()
+                    simulation.process()
+                    if cursor != simulation._Simulation__nextAnalysisTarget:
+                        timings.cpu += time.perf_counter() - tick
+                else:
+                    simulation.process()
                 server.processFARs()
                 time.sleep(.0005)
             self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
@@ -757,6 +874,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if device == 'GPU':
                 torch.cuda.synchronize()
             elapsed = time.perf_counter() - begin
+            if timings:
+                timings.report(begin, elapsed)
             path = worker.store.resultPath(code)
             with path.open('rb') as stream:
                 record = readResult(stream)
