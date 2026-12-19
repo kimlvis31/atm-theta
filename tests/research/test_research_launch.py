@@ -631,7 +631,39 @@ class _ReplayMemory:
               'samples', self.samples, flush = True)
 
 
+def _scaleMarkets(start, minutes):
+    from contextlib import closing
+    from test_live_multisymbol_recheck import connect
+    from common.trade_core import margin
+    if os.environ.get('ATM_PORTFOLIO_TEST') != 'confirm':
+        raise ValueError('Read-only market verification is opt-in')
+    with closing(connect()) as connection, connection.cursor() as cur:
+        cur.execute('SHOW transaction_read_only')
+        if cur.fetchone()[0] != 'on':
+            raise RuntimeError('Read-only connection required')
+        cur.execute("""SELECT symbol, contracttype, precisions, klines_availableranges,
+                              depths_availableranges, aggtrades_availableranges, metrics_availableranges
+                       FROM descriptors WHERE symbol LIKE '%USDT' ORDER BY symbol""")
+        rows = cur.fetchall()
+    eligible = {}
+    last = start + (minutes-1) * 60
+    for symbol, contract, precision, *ranges in rows:
+        if contract != 'PERPETUAL' or symbol not in margin._LEVERAGEMARGINTABLE:
+            continue
+        if all(any(left <= start and right >= last for left, right in spans or ()) for spans in ranges):
+            eligible[symbol] = precision
+    return eligible
+
+
 class ResearchAnalysisBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_SCALE_INVENTORY') == 'confirm', 'Opt-in market coverage')
+    def testScaleCoverage(self):
+        from datetime import datetime, timezone
+        for date in ('2024-07-01', '2025-07-01', '2026-07-01', '2026-12-01', '2026-12-16'):
+            start = int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp())
+            markets = _scaleMarkets(start, 1440)
+            print('COVERAGE', date, len(markets), ','.join(markets)[:560], flush=True)
+
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_COMPARE_FORMAT') == 'confirm',
                          'Opt-in Research conversion benchmark against the original DB formatter')
     def testDenseInputConversion(self):
@@ -1191,6 +1223,17 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self.assertIn(tail, (0, 1) if days in (30, 60) else (0,))
         bars = days * 1440 + tail
         end = start + bars * 60
+        width = int(os.environ.get('ATM_RESEARCH_SCALE', '0'))
+        if width:
+            self.assertIn(width, (10, 30, 50))
+            self.assertEqual(days, 1)
+            self.assertEqual(os.environ.get('ATM_RESEARCH_PROCESS_IPC'), 'confirm')
+            self.assertEqual(os.environ.get('ATM_RESEARCH_VERIFY_SHARED'), 'confirm')
+            markets = _scaleMarkets(start, bars)
+            SYMBOLS = tuple(markets)[:width]
+            self.assertEqual(len(SYMBOLS), width)
+            modes = ('GPU64', 'GPU64')
+            print('SCALE_MARKETS', width, start, end, ','.join(SYMBOLS), flush = True)
         request = readInput(PROJECT, 'simulation', 'example.json')
         request.update(simulationRange = [start, end], considerSlippage = True)
         asset = request['assets']['USDT']
@@ -1205,7 +1248,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                              MST_0_LineActive = True, MST_0_NSamples = 2)
         analyses['0'].update(SMA_Master = False, STS_Master = True,
                              **{'STS_' + key: value for key, value in STS_PARAMS.items()})
-        if days == 730:
+        if days == 730 or width:
             # Match the standalone two-year PATHFINDER benchmark.
             from test_gpu_portfolio_pathfinder import _INITIAL
             request['considerSlippage'] = False
@@ -1214,8 +1257,12 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             trade.update(postStopLossReentry = True)
             analyses['5']['MST_0_NSamples'] = 5
         for symbol in SYMBOLS:
-            _, _, digits, market = _history(symbol, start, 2)
-            _history.cache_clear()
+            if width:
+                digits = markets[symbol]
+                market = ('kline', 'aggTrade', 'depth', 'metric')
+            else:
+                _, _, digits, market = _history(symbol, start, 2)
+                _history.cache_clear()
             isolated = symbol in asset['_positionSymbols_isolated']
             request['positions'][symbol] = dict(position, precisions = digits, tradeConfigurationCode = symbol,
                 assumedRatio = 1 / len(SYMBOLS), weightedAssumedRatio = round(position['leverage'] / len(SYMBOLS), 3), isolated = isolated,
@@ -1241,6 +1288,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 Simulation = self._priorArraySimulation()
             device = 'CPU' if mode == 'CPU' else 'GPU'
             code = 'integrated_' + mode
+            if width:
+                code += '_' + str(run_index)
             settings = dict(copy.deepcopy(request), device = device, simulationCode = code)
             if device == 'GPU':
                 settings['precision'] = int(mode[3:])
@@ -1250,7 +1299,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
-            if not compare_arrays and (days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm')):
+            if not width and not compare_arrays and (days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm')):
                 timings = _ReplayTimings(self, mode, Simulation)
             memory = _ReplayMemory(self) if os.environ.get('ATM_RESEARCH_MEMORY') == 'confirm' else None
             begin = time.perf_counter()
@@ -1319,17 +1368,32 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             with path.open('rb') as stream:
                 record = readResult(stream)
             result = record['result']
-            outputs[run_index if compare_arrays else device] = result
+            outputs[run_index if compare_arrays or width else device] = result
             if os.environ.get('ATM_RESEARCH_DIGEST') == 'confirm':
                 for section in sorted(result):
                     print('RESULT_DIGEST', mode, section, _fingerprintResult(result[section]), flush = True)
-            self.assertEqual({trade['positionSymbol'] for trade in result['tradeLogs']}, set(SYMBOLS))
+            traded = {trade['positionSymbol'] for trade in result['tradeLogs']}
+            if width:
+                self.assertEqual(set(result['positions']), set(SYMBOLS))
+                self.assertTrue(traded and traded <= set(SYMBOLS))
+                print('SCALE_RESULT', width, run_index, 'traded', len(traded), 'symbol_KIPS',
+                      round(bars * width / elapsed / 1000, 3), flush = True)
+            else:
+                self.assertEqual(traded, set(SYMBOLS))
             self.assertTrue(result['periodicReports'])
             print('INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',
                   len(result['periodicReports']), 'reports', round(elapsed, 4), 's', round(bars / elapsed / 1000, 3),
                   'KIPS', path.stat().st_size, 'bytes', 'wallet', result['simulationSummary']['USDT']['walletBalance_final'],
                   'peak_cuda_bytes', torch.cuda.max_memory_allocated() - base if device == 'GPU' else 0, flush = True)
             del simulation
+            if width and memory:
+                memory.close()
+        if width:
+            self.assertEqual(outputs[0].keys(), outputs[1].keys())
+            for section in outputs[0]:
+                self.assertEqual(_fingerprintResult(outputs[0][section]), _fingerprintResult(outputs[1][section]), section)
+            print('SCALE_MATCH', width, sorted(outputs[0]), flush = True)
+            return
         if compare_arrays:
             prior, current = outputs[1], outputs[0]
             self.assertEqual(prior.keys(), current.keys())

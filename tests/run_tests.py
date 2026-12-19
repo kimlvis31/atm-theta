@@ -84,6 +84,8 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_gpu_reports': Path('research/test_gpu_reports.py'),
                          'test_gpu_analysis': Path('research/test_gpu_analysis.py'),
                          'test_gpu_indicator_profile': Path('research/test_gpu_indicator_profile.py'),
+                         'test_gpu_market_indicators': Path('research/test_gpu_market_indicators.py'),
+                         'test_gpu_execution_matrix': Path('research/test_gpu_execution_matrix.py'),
                          'test_parameter_optimizer': Path('research/test_parameter_optimizer.py'),
                          'test_gpu_jobs': Path('research/test_gpu_jobs.py'),
                          'test_teffpseeker_baseline': Path('research/test_teffpseeker_baseline.py'),
