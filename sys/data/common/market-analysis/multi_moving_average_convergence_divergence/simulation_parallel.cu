@@ -22,8 +22,9 @@ extern "C" __global__ void parallel_pairs(STREAM_INPUTS) {
     if(i>=N) return;
     real mmacd=NA;
     if(i+offset>=(int)p[3]-1) {
-        mmacd=0;
-        for(int j=0;j<(int)p[2];++j) mmacd+=scratch[(int)p[15+j*2]*N+i]-scratch[(int)p[16+j*2]*N+i];
+        mmacd=0;real correction=0;
+        for(int j=0;j<(int)p[2];++j) python_sum_add(&mmacd,&correction,scratch[(int)p[15+j*2]*N+i]-scratch[(int)p[16+j*2]*N+i]);
+        mmacd=python_sum_result(mmacd,correction);
     }
     out[i]=mmacd;
 }

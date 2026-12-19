@@ -1,5 +1,16 @@
 // Each bin receives contributions in precisely the CPU source order. No atomic
 // additions reorder the profile arithmetic. Metadata, filtering and peaks run on CUDA.
+__device__ double ivp_floor_divide(double opened,double division) {
+    // CPU boundary classification uses float //, whose remainder-based
+    // quotient can differ from floor(opened/division) at decimal bin edges.
+    // Preserve CPython's quotient reconstruction and integer correction.
+    double remainder=fmod(opened,division);
+    double quotient=(opened-remainder)/division;
+    if(remainder!=0 && ((division<0)!=(remainder<0))) quotient-=1.0;
+    if(quotient==0) return copysign(0.0,opened/division);
+    double integral=floor(quotient);
+    return quotient-integral>0.5?integral+1.0:integral;
+}
 __device__ double profile_add(double value,int bin,int bins,double weight,double low,double high,double height,int digits) {
     int floorIndex=(int)(low/height),ceilingIndex=(int)(high/height);
     if(floorIndex==ceilingIndex) {
@@ -138,7 +149,7 @@ extern "C" __global__ void ivp_boundaries(const double *smooth, int *candidates,
             if(value-fmax(lowleft,lowright)>=required)selected[peak]=1;
         }
     }
-    int total=0,nearest=-1;double opening_bin=floor(opened/division);
+    int total=0,nearest=-1;double opening_bin=ivp_floor_divide(opened,division);
     for(int i=0;i<bins;i++)if(selected[i]){if(nearest<0&&opening_bin<=i)nearest=total;total++;}
     int upper=nearest<0?total:nearest,lower=upper-5,position=0;
     for(int i=0;i<bins;i++)if(selected[i]) {
@@ -227,7 +238,7 @@ __device__ void ivp_boundary_values(const double *smooth, int *candidates, unsig
             if(value-fmax(lowleft,lowright)>=required)selected[peak]=1;
         }
     }
-    int total=0,nearest=-1;double opening_bin=floor(opened/division);
+    int total=0,nearest=-1;double opening_bin=ivp_floor_divide(opened,division);
     for(int i=0;i<bins;i++)if(selected[i]){if(nearest<0&&opening_bin<=i)nearest=total;total++;}
     int upper=nearest<0?total:nearest,lower=upper-5,position=0;
     for(int i=0;i<bins;i++)if(selected[i]) {

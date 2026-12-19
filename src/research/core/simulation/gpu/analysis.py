@@ -8,6 +8,7 @@ start. Returned fields are contiguous vectors and are shared across candidates.
 from collections import OrderedDict
 import ctypes
 import math
+import sys
 from pathlib import Path
 
 import torch
@@ -25,7 +26,7 @@ _TABLE_COLUMNS = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}
 _REQUIRED = {code: module.REQUIRED for code, module in plugins().items()}
 
 
-_HEADER = r'''
+_HEADER = ('#define RESEARCH_PYTHON_SUM_312 %d\n' % (sys.version_info >= (3, 12))) + r'''
 #define NA ((real)nan(""))
 #define INPUTS const real *k, const real *d, const real *a, const real *m, real *out, int N, int KS, int DS, int AS, int MS, const real *p
 // Python's round uses the exact binary value, including decimal half-way cases.
@@ -44,6 +45,21 @@ __device__ double decimal_round(double x, int digits) {
     return integer/scale;
 }
 __device__ real rounded(real x, int digits) { return (real)decimal_round((double)x,digits); }
+// CPython 3.12+ sum(float) uses this ordered Neumaier correction. Match only
+// explicitly selected FP64 reductions; FP32/FP16 retain their original +=.
+__device__ __forceinline__ void python_sum_add(real *sum, real *correction, real value, bool enabled=true) {
+    if(RESEARCH_PYTHON_SUM_312 && sizeof(real)==sizeof(double) && enabled) {
+        double previous=(double)*sum,x=(double)value,total=__dadd_rn(previous,x);
+        double error=fabs(previous)>=fabs(x) ? __dadd_rn(__dsub_rn(previous,total),x) : __dadd_rn(__dsub_rn(x,total),previous);
+        *correction=(real)__dadd_rn((double)*correction,error);
+        *sum=(real)total;
+    } else *sum+=value;
+}
+__device__ __forceinline__ real python_sum_result(real sum, real correction) {
+    // CPython skips a zero/nonfinite correction, preserving zero sign and Inf.
+    return RESEARCH_PYTHON_SUM_312 && sizeof(real)==sizeof(double) && correction!=0 && isfinite(correction)
+        ? (real)__dadd_rn((double)sum,(double)correction) : sum;
+}
 __device__ real absolute_ma(real value, real previous, real average, real alpha) {
     if (isnan(value) || isnan(previous)) return NA;
     return fabs(value)*alpha + (isnan(average) ? fabs(previous) : average)*((real)1-alpha);
@@ -77,15 +93,18 @@ __device__ void moving_average(const real *data, int N, int stride, int column,
     for (int i=0;i<N;++i) {
         real current=data[i*stride+column];
         if (!ready) {
+            real sumCorrection=0,weightedCorrection=0;
             bool complete=i>=samples-1;
             real sum=0, wsum=0;
             if (complete) for (int j=0;j<samples;++j) {
                 real value=data[(i-j)*stride+column];
                 if (isnan(value)) { complete=false; break; }
-                sum+=value; wsum+=value*(samples-j);
+                bool compensate=kind==0 || low!=0 || resetMissing;
+                python_sum_add(&sum,&sumCorrection,value,compensate);
+                python_sum_add(&wsum,&weightedCorrection,value*(samples-j),compensate);
             }
             if (complete) {
-                simple=sum; weighted=wsum;
+                simple=python_sum_result(sum,sumCorrection); weighted=python_sum_result(wsum,weightedCorrection);
                 average=rounded(kind==1 ? weighted/((real)samples*(samples+1)/2) : simple/samples,digits);
                 ready=true;
             }
@@ -105,8 +124,9 @@ __device__ void moving_average(const real *data, int N, int stride, int column,
         output[i]=average;
         if (low!=0) {
             if(ready) {
-                real squares=0;
-                for(int j=0;j<samples;++j) { real delta=data[(i-j)*stride+column]-average; squares+=pow(delta,(real)2); }
+                real squares=0,squareCorrection=0;
+                for(int j=0;j<samples;++j) { real delta=data[(i-j)*stride+column]-average; python_sum_add(&squares,&squareCorrection,pow(delta,(real)2)); }
+                squares=python_sum_result(squares,squareCorrection);
                 real deviation=sqrt(squares/samples);
                 lower=rounded(average-deviation*width,digits); upper=rounded(average+deviation*width,digits);
             }
@@ -133,9 +153,9 @@ __device__ real money_flow(const real *data,int stride,int i,int samples) {
     real value=valid==0 ? (real)0.5 : (minus==0 ? (real)1 : (real)1-(real)1/((real)1+plus/minus));
     return (real)0.5+(value-(real)0.5)*((real)valid/samples);
 }
-__device__ real close_ema(const real *data,int stride,int i,int samples,int digits,real previous,bool *ready) {
+__device__ real close_ema(const real *data,int stride,int i,int samples,int digits,real previous,bool *ready,int offset=0) {
     if(!*ready) {
-        if(i<samples-1) return previous;
+        if(i+offset<samples-1) return previous;
         real sum=0;
         for(int j=0;j<samples;++j) {
             real value=data[(i-j)*stride+5];
@@ -147,6 +167,20 @@ __device__ real close_ema(const real *data,int stride,int i,int samples,int digi
     }
     real value=data[i*stride+5],alpha=(real)2/(samples+1);
     return isnan(value) ? previous : rounded(value*alpha+previous*((real)1-alpha),digits);
+}
+// MMACD alone selects this seed; other close_ema callers retain their existing
+// arithmetic. Rounded feedback still calls the original EMA implementation.
+__device__ real close_ema_python_sum(const real *data,int stride,int i,int samples,int digits,real previous,bool *ready,int offset=0) {
+    if(sizeof(real)!=sizeof(double) || *ready) return close_ema(data,stride,i,samples,digits,previous,ready,offset);
+    if(i+offset<samples-1) return previous;
+    real sum=0,correction=0;
+    for(int j=0;j<samples;++j) {
+        real value=data[(i-j)*stride+5];
+        if(isnan(value)) return previous;
+        python_sum_add(&sum,&correction,value);
+    }
+    *ready=true;
+    return rounded(python_sum_result(sum,correction)/samples,digits);
 }
 __device__ void directional(const real *data,int stride,int i,real *plus,real *minus,real *range) {
     *plus=NA;*minus=NA;*range=NA;

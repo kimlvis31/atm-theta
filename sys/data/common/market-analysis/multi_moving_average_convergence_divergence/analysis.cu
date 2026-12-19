@@ -1,3 +1,5 @@
+// Select CPython's FP64 seed summation without affecting other EMA users.
+#define close_ema close_ema_python_sum
 extern "C" __global__ void generate_analysis(INPUTS) {
     if(blockIdx.x || threadIdx.x) return;
     int signalSamples=(int)p[0],nMAs=(int)p[1],nPairs=(int)p[2],maxSamples=(int)p[3],digits=(int)p[4];
@@ -8,8 +10,9 @@ extern "C" __global__ void generate_analysis(INPUTS) {
         for(int j=0;j<nMAs;++j) values[j]=close_ema(k,KS,i,(int)p[5+j],digits,values[j],&ready[j]);
         real mmacd=NA;
         if(i>=maxSamples-1) {
-            mmacd=0;
-            for(int j=0;j<nPairs;++j) mmacd+=values[(int)p[15+j*2]]-values[(int)p[16+j*2]];
+            mmacd=0;real correction=0;
+            for(int j=0;j<nPairs;++j) python_sum_add(&mmacd,&correction,values[(int)p[15+j*2]]-values[(int)p[16+j*2]]);
+            mmacd=python_sum_result(mmacd,correction);
         }
         if(i<maxSamples+signalSamples-1) signal=NA;
         else signal=isnan(signal) ? mmacd : mmacd*alpha+signal*((real)1-alpha);

@@ -13,13 +13,15 @@ extern "C" __global__ void parallel_prepare(STREAM_INPUTS) {
     if(i>=samples && isnan(k[(i-samples)*KS+column])) candidate=true;
     if(i>samples && isnan(k[(i-samples-1)*KS+column])) candidate=true;
     if(!candidate) return;
-    real sum=0,wsum=0;
+    real sum=0,wsum=0,sumCorrection=0,weightedCorrection=0;
     for(int j=0;j<samples;++j) {
         real value=k[(i-j)*KS+column];
         if(isnan(value)) return;
-        sum+=value;wsum+=value*(samples-j);
+        python_sum_add(&sum,&sumCorrection,value);
+        python_sum_add(&wsum,&weightedCorrection,value*(samples-j));
     }
-    scratch[i]=sum;scratch[N+i]=wsum;scratch[2*N+i]=1;
+    scratch[i]=python_sum_result(sum,sumCorrection);
+    scratch[N+i]=python_sum_result(wsum,weightedCorrection);scratch[2*N+i]=1;
 }
 extern "C" __global__ void parallel_finalize(STREAM_INPUTS) {
     int index=blockIdx.x*blockDim.x+threadIdx.x,count=N-stream_start;
