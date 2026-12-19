@@ -21,6 +21,28 @@ def loadMarketWorker():
 
 
 class ResearchMarketWorkerTests(unittest.TestCase):
+    def testRepeatedReadBurstsReuseAllPoolConnections(self):
+        module = loadMarketWorker()
+        connections = [mock.Mock(closed = False) for index in range(12)]
+        for connection in connections:
+            connection.info.transaction_status = 0
+        config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}
+        with mock.patch('psycopg2.connect', side_effect = connections) as connect:
+            worker = module.Worker('memory-project', config, mock.Mock(), 14567)
+            try:
+                for burst in range(3):
+                    borrowed = [worker._Worker__readPool.getconn() for index in range(12)]
+                    self.assertEqual(len(set(borrowed)), 12)
+                    for connection in borrowed:
+                        worker._Worker__readPool.putconn(connection)
+                    self.assertEqual(connect.call_count, 12)
+                    for connection in connections:
+                        connection.close.assert_not_called()
+            finally:
+                worker.terminate()
+        for connection in connections:
+            connection.close.assert_called_once()
+
     def testManagerUsesExistingResearchConfigurationAndFallsBackOnlyWhenAbsent(self):
         from common.market_data.data_manager import BaseDataManager
         workers = types.ModuleType('research.core.market_data')
@@ -61,6 +83,8 @@ class ResearchMarketWorkerTests(unittest.TestCase):
                     self.assertTrue(worker._Worker__initialized.wait(2.0))
                     self.assertTrue(worker.initialTaskComplete())
                 for call in factory.call_args_list:
+                    self.assertEqual(call.kwargs['minconn'], 12)
+                    self.assertEqual(call.kwargs['maxconn'], 12)
                     self.assertEqual(call.kwargs['password'], config['pg_password'])
                     self.assertEqual(call.kwargs['options'], '-c default_transaction_read_only=on -c statement_timeout=30000')
                     self.assertEqual(call.kwargs['port'], 14567)
@@ -185,5 +209,27 @@ class ResearchMarketWorkerTests(unittest.TestCase):
              mock.patch.object(module, 'ThreadPoolExecutor') as taskPool:
             with self.assertRaisesRegex(RuntimeError, 'handler registration failed'):
                 module.Worker('memory-project', config, ipcA, 14567)
+        taskPool.return_value.shutdown.assert_called_once_with(wait = True, cancel_futures = True)
+        pool.closeall.assert_called_once()
+
+    def testExecutorCreationFailureClosesAllocatedPool(self):
+        module = loadMarketWorker()
+        pool = mock.Mock()
+        config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}
+        with mock.patch.object(module, 'ThreadedConnectionPool', return_value = pool), \
+             mock.patch.object(module, 'ThreadPoolExecutor', side_effect = RuntimeError('executor failed')):
+            with self.assertRaisesRegex(RuntimeError, 'executor failed'):
+                module.Worker('memory-project', config, mock.Mock(), 14567)
+        pool.closeall.assert_called_once()
+
+    def testMetadataThreadCreationFailureClosesAllocatedResources(self):
+        module = loadMarketWorker()
+        pool = mock.Mock()
+        config = {'pg_dbName': 'existing', 'pg_user': 'user', 'pg_password': 'password'}
+        with mock.patch.object(module, 'ThreadedConnectionPool', return_value = pool), \
+             mock.patch.object(module, 'ThreadPoolExecutor') as taskPool, \
+             mock.patch.object(module.threading, 'Thread', side_effect = RuntimeError('thread failed')):
+            with self.assertRaisesRegex(RuntimeError, 'thread failed'):
+                module.Worker('memory-project', config, mock.Mock(), 14567)
         taskPool.return_value.shutdown.assert_called_once_with(wait = True, cancel_futures = True)
         pool.closeall.assert_called_once()

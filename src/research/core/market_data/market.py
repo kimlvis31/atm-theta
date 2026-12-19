@@ -30,7 +30,8 @@ class Worker:
         self.__connectionLock = threading.RLock()
         self.__activeConnections = set()
         self.initializationError = None
-        self.__pgPool = ThreadedConnectionPool(minconn  = 1,
+        #[2]: Retain the full pool between bursts; psycopg2 closes returns above minconn.
+        self.__pgPool = ThreadedConnectionPool(minconn  = 12,
                                                maxconn  = 12,
                                                dbname   = dmConfig['pg_dbName'],
                                                user     = dmConfig.get('pg_readUser', dmConfig['pg_user']),
@@ -40,8 +41,16 @@ class Worker:
                                                options  = f'-c default_transaction_read_only=on -c statement_timeout={_STATEMENT_TIMEOUT_MS}',
                                                connect_timeout = 10)
         self.__readPool = SimpleNamespace(getconn = self.__getReadConnection, putconn = self.__putReadConnection)
-        self.__taskPool = ThreadPoolExecutor(max_workers = 10, thread_name_prefix = 'research_market_read')
-        self.__thread   = threading.Thread(target = self.__processLoop, name = 'research_market_metadata')
+        try:
+            self.__taskPool = ThreadPoolExecutor(max_workers = 10, thread_name_prefix = 'research_market_read')
+            try:
+                self.__thread = threading.Thread(target = self.__processLoop, name = 'research_market_metadata')
+            except BaseException:
+                self.__taskPool.shutdown(wait = True, cancel_futures = True)
+                raise
+        except BaseException:
+            self.__pgPool.closeall()
+            raise
 
         #[2]: Only query and subscription operations are exposed.
         handlers = {'readMarketDBStatus':                 self.__far_readMarketDBStatus,
