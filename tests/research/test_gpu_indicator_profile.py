@@ -132,7 +132,7 @@ class IndicatorCoverage(unittest.TestCase):
                     engine.clear()
 
 
-def ordinary_scalar_reference(code,parameters,rows,precision,*,tag='scalar',inspect_ptx=False):
+def ordinary_scalar_reference(code,parameters,rows,precision,*,tag='scalar',inspect_ptx=False,precisions=None):
     """Compile the module's canonical scalar body without a cache/stream adapter."""
     import ctypes
     from unittest import mock
@@ -142,7 +142,7 @@ def ordinary_scalar_reference(code,parameters,rows,precision,*,tag='scalar',insp
     carrier=64 if precision==64 else 32
     tables=cudaTables(rows,carrier)
     validator=object.__new__(AnalysisCache)
-    validator.precisions=PRECISIONS
+    validator.precisions=PRECISIONS if precisions is None else precisions
     _,packed=validator._parameters(code,parameters)
     fields=_PACKAGES[code][1]
     count=len(rows['kline'])
@@ -392,6 +392,101 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
         self.assertEqual(logs,expected.fill_events())
         self.assertTrue(any(log['price']!=float(torch.tensor(log['price'],dtype=torch.float32)) for log in logs))
         self.assertTrue(any(log['quantity']!=float(torch.tensor(log['quantity'],dtype=torch.float32)) for log in logs))
+
+
+def _independent_half_wma(prices,samples,digits):
+    """Direct newest-first windows using CPU binary16 mantissas and FP32 exponents."""
+    def add(left,right):
+        exponent=torch.frexp(torch.maximum(left.abs(),right.abs()))[1]
+        result=(torch.ldexp(left,-exponent).half()+torch.ldexp(right,-exponent).half()).float()
+        return torch.ldexp(result,exponent)
+    def multiply(left,right):
+        lm,le=torch.frexp(left);rm,re=torch.frexp(right)
+        return torch.ldexp((lm.half()*rm.half()).float(),le+re)
+    def divide(left,right):
+        lm,le=torch.frexp(left);rm,re=torch.frexp(right)
+        return torch.ldexp((lm.half()/rm.half()).float(),le-re)
+    values=prices.detach().cpu().float()
+    windows=values.unfold(0,samples,1)
+    weighted=torch.zeros(len(windows),dtype=torch.float32)
+    for j in range(samples):
+        weight=torch.tensor(float(samples-j),dtype=torch.float32)
+        weighted=add(weighted,multiply(windows[:,samples-1-j],weight))
+    denominator=divide(multiply(torch.tensor(float(samples),dtype=torch.float32),
+        torch.tensor(float(samples+1),dtype=torch.float32)),torch.tensor(2.,dtype=torch.float32))
+    average=divide(weighted,denominator)
+    output=torch.full((len(values),),float('nan'),dtype=torch.float32)
+    output[samples-1:]=torch.tensor([round(value,digits) for value in average.tolist()],dtype=torch.float32)
+    return output
+
+
+@unittest.skipUnless(torch.cuda.is_available(),'CUDA required; no CPU fallback')
+class WMAWindowStabilityTests(unittest.TestCase):
+    def test_half_wma_positive_price_windows_are_bounded_and_chunk_exact(self):
+        """Regression for seven-day rolling-half cancellation producing negative WMA."""
+        samples,bars=14,10080
+        index=torch.arange(bars,dtype=torch.float64)
+        cases={
+            'rising':(100.+index*.004,8),
+            'falling':(200.-index*.004,8),
+            'large':(1e20*(1.+.1*torch.sin(index*.013)),5),
+            'small':(1e-8*(1.+.1*torch.sin(index*.017)),12),
+            'constant_positive':(torch.full_like(index,123.456789123),8),
+            'long_positive':(100.+index*.04+3.*torch.sin(index/3.),8),
+        }
+        parameters={'nSamples':samples}
+        for name,(prices,digits) in cases.items():
+            with self.subTest(pattern=name):
+                rows={'kline':{i*60:[i*60,i*60+59,float(value),float(value),float(value),float(value),
+                    1.,1.,1.,.5,.5,1.,0.] for i,value in enumerate(prices.tolist())}}
+                precisions=dict(PRECISIONS,price=digits)
+                tables=cudaTables(rows,32)
+                expected=_independent_half_wma(prices,samples,digits)
+                canonical,_=ordinary_scalar_reference('WMA',parameters,rows,16,tag=self.id()+name,precisions=precisions)
+                torch.testing.assert_close(canonical['WMA'].cpu(),expected,rtol=0,atol=0,equal_nan=True)
+                engine=IndicatorContinuation('WMA',parameters,precisions,precision=16,device='cuda',max_bytes=64*2**20)
+                full=engine.advance(tables)['WMA']
+                torch.testing.assert_close(full.cpu(),expected,rtol=0,atol=0,equal_nan=True)
+                self.assertTrue(bool(torch.isnan(full[:samples-1]).all()))
+                values=full[samples-1:].cpu().double()
+                self.assertTrue(bool(torch.isfinite(values).all()))
+                self.assertTrue(bool((values>0).all()),'Positive price windows must never produce negative/zero WMA')
+                windows=prices.unfold(0,samples,1)
+                low,high=windows.amin(dim=1),windows.amax(dim=1)
+                # A positive weighted mean is in [min,max]. For binary16
+                # mantissas, u=2^-11; at most 4*n+8 rounding steps cover both
+                # operand conversions, every multiply/add, and the divisor.
+                # gamma_k=k*u/(1-k*u), plus FP32 input and decimal formatting,
+                # gives an explicit forward-error bound, independent of run length.
+                unit=2.**-11
+                steps=4*samples+8
+                gamma=steps*unit/(1-steps*unit)
+                budget=high.abs()*(gamma+2.**-24)+.5*10.**(-digits)
+                self.assertTrue(bool((values>=low-budget).all()),name+' fell below the half-rounding price bound')
+                self.assertTrue(bool((values<=high+budget).all()),name+' exceeded the half-rounding price bound')
+                weights=torch.arange(1,samples+1,dtype=torch.float64)
+                mathematical=(windows*weights).sum(dim=1)/weights.sum()
+                self.assertTrue(bool(((values-mathematical).abs()<=budget).all()))
+                split=IndicatorContinuation('WMA',parameters,precisions,precision=16,device='cuda',max_bytes=64*2**20)
+                chunks=[];begin=0
+                for end in (1,13,14,15,128,129,153,513,1024,4096,8192,bars):
+                    piece={target:table[begin:end] for target,table in tables.items()}
+                    state=split.state.clone()
+                    preview=split.advance(piece,commit=False)['WMA']
+                    torch.testing.assert_close(split.state,state,rtol=0,atol=0,equal_nan=True)
+                    observed=split.advance(piece)['WMA']
+                    torch.testing.assert_close(preview,full[begin:end],rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(observed,full[begin:end],rtol=0,atol=0,equal_nan=True)
+                    chunks.append(observed);begin=end
+                torch.testing.assert_close(torch.cat(chunks),full,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(split.state,engine.state,rtol=0,atol=0,equal_nan=True)
+                relative=(values-mathematical).abs()/mathematical
+                print('WMA_HALF_BOUNDS',json.dumps(dict(pattern=name,bars=bars,nSamples=samples,price_digits=digits,
+                    minimum_price=float(prices.min()),maximum_price=float(prices.max()),
+                    minimum_wma=float(values.min()),maximum_wma=float(values.max()),
+                    maximum_relative_error_percent=float(relative.max()*100),
+                    gamma_bound_percent=gamma*100,rounding_steps=steps,
+                    independent_window_oracle_exact=True,scalar_stream_chunk_preview_exact=True)),flush=True)
 
 
 @unittest.skipUnless(os.environ.get('ATM_PROFILE_INDICATORS') == 'confirm' and torch.cuda.is_available(),
