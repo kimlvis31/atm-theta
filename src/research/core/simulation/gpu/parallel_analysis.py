@@ -48,7 +48,11 @@ class ParallelIndicatorKernel:
         else:
             from .parallel_sources import build_source
             body = build_source(self.analysis,self.path)
-        return 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
+        source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
+        if self.precision==16:
+            from .analysis_fp16 import apply_fp16_source
+            source = apply_fp16_source(source,self.analysis,kind='parallel')
+        return source
 
     def prepare_required_pair(self, serial_source):
         """Only callers with a proven first parallel batch may prepare both."""

@@ -138,6 +138,9 @@ class IndicatorContinuation:
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
+        if precision==16:
+            from .analysis_fp16 import apply_fp16_source
+            source = apply_fp16_source(source,analysis,kind='continuation')
         if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel
             parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
@@ -192,6 +195,9 @@ class IndicatorContinuation:
         strides = tuple(ctypes.c_int(inputs[name].shape[1] if name in inputs else 0) for name in ('kline', 'depth', 'aggTrade', 'metric'))
         self.kernel(grid = 1, block = 32, args = (*arguments, output, ctypes.c_int(total), *strides,
             self.parameters, state, ctypes.c_int(retained), ctypes.c_int(self.processed - retained)))
+        if self.precision==16:
+            from .analysis_fp16 import validate_fp16_result
+            validate_fp16_result(output[:,retained:],self.analysis)
         if commit:
             keep = min(self.lookback, total)
             self.tail = {name: value[-keep:].clone() for name, value in inputs.items()}
@@ -253,7 +259,7 @@ class StreamingAnalysis:
                     max_bytes=self.max_bytes // max(1, len(self.symbols)))
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
-                    state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
+                    state['precisions'], precision = self.precision, device = self.device,
                     max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars,
                     defer_serial_compile=self.defer_serial_compile)
         return state['engines'][key]

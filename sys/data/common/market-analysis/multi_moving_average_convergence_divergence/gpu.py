@@ -1,6 +1,13 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'MMACD'
+
+def _fp16_source(source, *, kind):
+    from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
+    return fp16_source(source,kind=kind)
+
+FP16_SOURCE = _fp16_source
+
 FIELDS = ('MMACD', 'SIGNAL', 'MSDELTA', 'MSDELTA_ABSMA', 'MSDELTA_ABSMAREL')
 REQUIRED = ('kline',)
 STATE = ('signal', 'previous', 'absolute', 'values[0]', 'values[1]', 'values[2]', 'values[3]', 'values[4]', 'values[5]', 'values[6]', 'values[7]', 'values[8]', 'values[9]', 'ready[0]', 'ready[1]', 'ready[2]', 'ready[3]', 'ready[4]', 'ready[5]', 'ready[6]', 'ready[7]', 'ready[8]', 'ready[9]')

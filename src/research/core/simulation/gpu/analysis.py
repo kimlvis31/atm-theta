@@ -442,6 +442,9 @@ class AnalysisCache:
         if not path.is_file():
             raise NotImplementedError('CUDA source is unavailable for ' + analysisType + ': ' + str(path))
         source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        if self.precision==16:
+            from .analysis_fp16 import apply_fp16_source
+            source = apply_fp16_source(source,analysisType,kind='scalar')
         kernel = compile_kernel(source, 'generate_analysis', device = self.device)
         output = torch.empty((len(fields), bars), dtype = self.dtype, device = self.device)
         from .streaming_work import stage_values
@@ -450,6 +453,9 @@ class AnalysisCache:
         strides = tuple(ctypes.c_int(tables[name].shape[1] if name in tables else 0)
                         for name in ('kline', 'depth', 'aggTrade', 'metric'))
         kernel(grid = 1, block = 32, args = (*arguments, output, ctypes.c_int(bars), *strides, parameters))
+        if self.precision==16:
+            from .analysis_fp16 import validate_fp16_result
+            validate_fp16_result(output,analysisType)
         result = {name: output[index] for index, name in enumerate(fields)}
         self._entries[key] = (result, size)
         self.nbytes += size

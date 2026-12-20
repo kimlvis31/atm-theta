@@ -49,6 +49,9 @@ def preview(engine, tables):
     }
     '''.replace('PREVIEW_FIELDS', str(plugin.PREVIEW_FIELDS)).replace('OUTPUT_FIELDS', str(fields)).replace('STATE_SIZE', str(plugin.STATE_SIZE))
         source = 'typedef ' + ('double' if engine.precision == 64 else 'float') + ' real;\n' + source
+        if engine.precision==16:
+            from .analysis_fp16 import apply_fp16_source
+            source = apply_fp16_source(source,engine.analysis,kind='preview')
         engine._preview_kernel = compile_kernel(source, 'preview_batch', device = engine.device)
     result = torch.empty((fields, count), dtype = engine.dtype, device = engine.device)
     for start in range(0, count, capacity):
@@ -74,4 +77,7 @@ def preview(engine, tables):
             (*args, output, ctypes.c_int(total), *strides, engine.parameters, state,
              ctypes.c_int(retained), ctypes.c_int(engine.processed - retained), ctypes.c_int(rows)))
         result[:, start:stop] = output[:, :, retained].transpose(0, 1)
+    if engine.precision==16:
+        from .analysis_fp16 import validate_fp16_result
+        validate_fp16_result(result,engine.analysis)
     return {name: result[index] for index, name in enumerate(engine.names)}

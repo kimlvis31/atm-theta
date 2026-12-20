@@ -1,6 +1,13 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'VOL'
+
+def _fp16_source(source, *, kind):
+    from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
+    return fp16_source(source,kind=kind)
+
+FP16_SOURCE = _fp16_source
+
 FIELDS = ('MA_BASE', 'MA_QUOTE', 'MA_BASETB', 'MA_QUOTETB')
 REQUIRED = ('kline',)
 STATE = ()

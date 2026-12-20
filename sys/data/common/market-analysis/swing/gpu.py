@@ -1,6 +1,14 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'SWING'
+
+def _fp16_source(source, *, kind):
+    from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
+    return fp16_source(source,kind=kind,
+        protected_variables=('timestamp','maxTime','minTime','lastTime'))
+
+FP16_SOURCE = _fp16_source
+
 FIELDS = ('LSTIMESTAMP', 'LSPRICE', 'LSTYPE')
 REQUIRED = ('kline',)
 STATE = ('maximum', 'minimum', 'maxTime', 'minTime', 'lastTime', 'lastPrice', 'lastType', 'ready', 'lastHigh')

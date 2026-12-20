@@ -1,6 +1,13 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'PSAR'
+
+def _fp16_source(source, *, kind):
+    from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
+    return fp16_source(source,kind=kind)
+
+FP16_SOURCE = _fp16_source
+
 FIELDS = ('PD', 'PDReversed', 'AF', 'EP', 'PSAR', 'DCC')
 # CPU linearize hides DCC until PSAR exists; generate/state retains the counter.
 LINEARIZED_VALIDITY = {'DCC': ('PSAR',)}
