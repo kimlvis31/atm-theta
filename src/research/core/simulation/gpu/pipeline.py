@@ -4,7 +4,7 @@ import ctypes
 
 import torch
 
-from .analysis import AnalysisCache, _REQUIRED
+from .analysis import AnalysisCache, _REQUIRED, select_indicator_field
 
 
 @dataclass
@@ -201,7 +201,8 @@ class PreparedMarket:
                         if feature.source == 'indicator':
                             cache = AnalysisCache({feature.interval: tables}, self.precisions[symbol],
                                 precision = self.precision, max_bytes = self.max_bytes // 2)
-                            values.append(cache.get(feature.interval, feature.analysis, dict(feature.parameters))[feature.field][-1])
+                            values.append(select_indicator_field(feature,
+                                cache.get(feature.interval, feature.analysis, dict(feature.parameters)))[-1])
                             cache.clear()
                         elif feature.source in tables:
                             values.append(tables[feature.source][-1, feature.field])
@@ -218,7 +219,8 @@ class PreparedMarket:
                     continue
                 indices = torch.searchsorted(closes, state['decision'], right = True) - 1
                 if feature.source == 'indicator':
-                    vector = state['cache'].get(feature.interval, feature.analysis, dict(feature.parameters))[feature.field]
+                    vector = select_indicator_field(feature,
+                        state['cache'].get(feature.interval, feature.analysis, dict(feature.parameters)))
                 elif feature.source in state['market'][feature.interval]:
                     vector = state['market'][feature.interval][feature.source][:, feature.field]
                 elif feature.source == 'closed':

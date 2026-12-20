@@ -102,6 +102,9 @@ class _Runtime:
         self.contexts = {}
         self.kernels = {}
         self.modules = {}
+        self._options_by_device = {}
+        self._supported_arches = None
+        self.nvrtc_version = None
         try:
             loader = ctypes.WinDLL if os.name == 'nt' else ctypes.CDLL
             self.driver = loader('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
@@ -133,6 +136,11 @@ class _Runtime:
             _bind(self.nvrtc, f'nvrtcGet{suffix}', [pointer, pointer])
         _bind(self.nvrtc, 'nvrtcGetNumSupportedArchs', [ctypes.POINTER(integer)])
         _bind(self.nvrtc, 'nvrtcGetSupportedArchs', [ctypes.POINTER(integer)])
+        if hasattr(self.nvrtc, 'nvrtcVersion'):
+            version = _bind(self.nvrtc, 'nvrtcVersion', [ctypes.POINTER(integer),ctypes.POINTER(integer)])
+            major,minor = integer(),integer()
+            if version(ctypes.byref(major),ctypes.byref(minor)) == 0:
+                self.nvrtc_version = (major.value,minor.value)
         self.checkDriver(self.driver.cuInit(0), 'cuInit')
 
     def checkDriver(self, result, operation):
@@ -170,7 +178,65 @@ class _Runtime:
                 if popped.value != context.value:
                     raise RuntimeError('CUDA context changed during the kernel operation.')
 
-    def compile(self, source, name, index):
+    def _compiler_options(self, index):
+        if index not in self._options_by_device:
+            major,minor = self.torch.cuda.get_device_capability(index)
+            if self._supported_arches is None:
+                count = ctypes.c_int()
+                self.checkNvrtc(self.nvrtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)), 'nvrtcGetNumSupportedArchs')
+                supported = (ctypes.c_int * count.value)()
+                self.checkNvrtc(self.nvrtc.nvrtcGetSupportedArchs(supported), 'nvrtcGetSupportedArchs')
+                self._supported_arches = tuple(supported)
+            compatible = [arch for arch in self._supported_arches if arch <= major*10+minor]
+            if not compatible:
+                raise RuntimeError(f'NVRTC does not support CUDA compute capability {major}.{minor}.')
+            self._options_by_device[index] = (f'--gpu-architecture=compute_{max(compatible)}'.encode('ascii'),
+                b'--std=c++14', b'--fmad=false', b'--prec-div=true', b'--prec-sqrt=true', b'--ftz=false')
+        return self._options_by_device[index]
+
+    def _compile_ptx(self, source, name, option_values):
+        # Each worker owns its program, buffers and errors. Options/source are
+        # immutable and identical to the ordinary serial compilation path.
+        options = (ctypes.c_char_p * len(option_values))(*option_values)
+        program = ctypes.c_void_p()
+        self.checkNvrtc(self.nvrtc.nvrtcCreateProgram(ctypes.byref(program), source.encode('utf-8'),
+            b'research_kernel.cu',0,None,None), 'nvrtcCreateProgram')
+        try:
+            result = self.nvrtc.nvrtcCompileProgram(program,len(options),options)
+            if result:
+                logSize = ctypes.c_size_t()
+                self.checkNvrtc(self.nvrtc.nvrtcGetProgramLogSize(program,ctypes.byref(logSize)), 'nvrtcGetProgramLogSize')
+                log = ctypes.create_string_buffer(logSize.value)
+                self.checkNvrtc(self.nvrtc.nvrtcGetProgramLog(program,log), 'nvrtcGetProgramLog')
+                detail = self.nvrtc.nvrtcGetErrorString(result).decode('utf-8',errors='replace')
+                raise RuntimeError(f'NVRTC compilation failed for {name!r}: {detail} ({result})\n'+log.value.decode('utf-8',errors='replace'))
+            size = ctypes.c_size_t()
+            self.checkNvrtc(self.nvrtc.nvrtcGetPTXSize(program,ctypes.byref(size)), 'nvrtcGetPTXSize')
+            ptx = ctypes.create_string_buffer(size.value)
+            self.checkNvrtc(self.nvrtc.nvrtcGetPTX(program,ptx), 'nvrtcGetPTX')
+            return ptx.value
+        finally:
+            self.checkNvrtc(self.nvrtc.nvrtcDestroyProgram(ctypes.byref(program)), 'nvrtcDestroyProgram')
+
+    def compile_pair(self, requests, index):
+        """Only proven cold independent units overlap; no detached workers."""
+        from concurrent.futures import ThreadPoolExecutor
+        with self.lock:
+            if (self.nvrtc_version is None or self.nvrtc_version < (12,3) or
+                    len({source for source,_ in requests}) != 2 or
+                    any((index,source) in self.modules for source,_ in requests)):
+                return tuple(self.compile(source,name,index) for source,name in requests)
+            options = self._compiler_options(index)
+            # Holding the publication lock prevents another caller compiling
+            # these units again. Workers only touch their private NVRTC programs,
+            # never the CUDA context, module dictionaries, or this lock.
+            with ThreadPoolExecutor(max_workers=2,thread_name_prefix='research-nvrtc') as workers:
+                futures = [workers.submit(self._compile_ptx,source,name,options) for source,name in requests]
+                compiled = [future.result() for future in futures]
+            return tuple(self.compile(source,name,index,_ptx=ptx)
+                         for (source,name),ptx in zip(requests,compiled))
+
+    def compile(self, source, name, index, *, _ptx=None):
         with self.lock:
             key = (index, source, name)
             if key in self.kernels:
@@ -192,39 +258,7 @@ class _Runtime:
                 signatures[name] = sizes
                 self.kernels[key] = kernel
                 return kernel
-            major, minor = self.torch.cuda.get_device_capability(index)
-            count = ctypes.c_int()
-            self.checkNvrtc(self.nvrtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)),
-                            'nvrtcGetNumSupportedArchs')
-            supported = (ctypes.c_int * count.value)()
-            self.checkNvrtc(self.nvrtc.nvrtcGetSupportedArchs(supported), 'nvrtcGetSupportedArchs')
-            compatible = [arch for arch in supported if arch <= major * 10 + minor]
-            if not compatible:
-                raise RuntimeError(f'NVRTC does not support CUDA compute capability {major}.{minor}.')
-            options = (ctypes.c_char_p * 6)(f'--gpu-architecture=compute_{max(compatible)}'.encode('ascii'),
-                                            b'--std=c++14', b'--fmad=false', b'--prec-div=true',
-                                            b'--prec-sqrt=true', b'--ftz=false')
-            program = ctypes.c_void_p()
-            self.checkNvrtc(self.nvrtc.nvrtcCreateProgram(ctypes.byref(program), source.encode('utf-8'),
-                                                        b'research_kernel.cu', 0, None, None),
-                            'nvrtcCreateProgram')
-            try:
-                result = self.nvrtc.nvrtcCompileProgram(program, len(options), options)
-                if result:
-                    logSize = ctypes.c_size_t()
-                    self.checkNvrtc(self.nvrtc.nvrtcGetProgramLogSize(program, ctypes.byref(logSize)),
-                                    'nvrtcGetProgramLogSize')
-                    log = ctypes.create_string_buffer(logSize.value)
-                    self.checkNvrtc(self.nvrtc.nvrtcGetProgramLog(program, log), 'nvrtcGetProgramLog')
-                    detail = self.nvrtc.nvrtcGetErrorString(result).decode('utf-8', errors = 'replace')
-                    raise RuntimeError(f'NVRTC compilation failed for {name!r}: {detail} ({result})\n'
-                                       + log.value.decode('utf-8', errors = 'replace'))
-                size = ctypes.c_size_t()
-                self.checkNvrtc(self.nvrtc.nvrtcGetPTXSize(program, ctypes.byref(size)), 'nvrtcGetPTXSize')
-                ptx = ctypes.create_string_buffer(size.value)
-                self.checkNvrtc(self.nvrtc.nvrtcGetPTX(program, ptx), 'nvrtcGetPTX')
-            finally:
-                self.checkNvrtc(self.nvrtc.nvrtcDestroyProgram(ctypes.byref(program)), 'nvrtcDestroyProgram')
+            ptx = ctypes.create_string_buffer(self._compile_ptx(source,name,self._compiler_options(index)) if _ptx is None else _ptx)
             entries = _entryParameters(ptx.value)
             if name not in entries:
                 raise ValueError(f'CUDA kernel {name!r} was not found; declare it extern "C" __global__.')
@@ -297,17 +331,14 @@ class _Kernel:
                 f'cuLaunchKernel({self.name})')
 
 
-def compile_kernel(source: str, name: str, *, device = None):
-    """Return a cached callable ``kernel(grid: int, block: int, args: tuple)``.
-
-    ``device`` accepts a CUDA torch.device, a CUDA device string, an integer
-    device index, or None for torch's current CUDA device. Tensor dtypes and
-    scalar signedness must match the CUDA C++ signature supplied by the caller.
-    """
+def _validate_compile_request(source, name):
     if not isinstance(source, str) or not source.strip() or '\0' in source:
         raise ValueError('CUDA source must be a nonempty string without NUL characters.')
     if not isinstance(name, str) or re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', name) is None:
         raise ValueError('CUDA kernel name must be a C identifier.')
+
+
+def _runtime_device(device):
     import torch
     if isinstance(device, bool):
         raise ValueError('CUDA device must be a device index or a CUDA torch.device/string.')
@@ -327,4 +358,53 @@ def compile_kernel(source: str, name: str, *, device = None):
     with _runtimeLock:
         if _runtime is None or _runtime.pid != os.getpid():
             _runtime = _Runtime(torch)
-    return _runtime.compile(source, name, index)
+    return _runtime,index
+
+
+def compile_kernel(source: str, name: str, *, device = None):
+    """Return a cached callable ``kernel(grid: int, block: int, args: tuple)``.
+
+    ``device`` accepts a CUDA torch.device, a CUDA device string, an integer
+    device index, or None for torch's current CUDA device. Tensor dtypes and
+    scalar signedness must match the C++ parameter types supplied by the caller.
+    """
+    _validate_compile_request(source,name)
+    selected,index = _runtime_device(device)
+    return selected.compile(source,name,index)
+
+
+def compile_pair(requests, *, device=None):
+    """Prepare two required independent units, with at most two joined workers."""
+    if (not isinstance(requests,(tuple,list)) or len(requests)!=2 or
+            any(not isinstance(item,(tuple,list)) or len(item)!=2 for item in requests)):
+        raise ValueError('Exactly two (CUDA source, kernel name) requests are required')
+    for source,name in requests:
+        _validate_compile_request(source,name)
+    selected,index = _runtime_device(device)
+    return selected.compile_pair(tuple(requests),index)
+
+
+def context_identity(device):
+    """Identify the active CUDA context without loading NVRTC or compiling."""
+    import torch
+    selected = torch.device(device)
+    if selected.type != 'cuda':
+        raise ValueError('CUDA execution scopes require a CUDA device.')
+    index = torch.cuda.current_device() if selected.index is None else selected.index
+    torch.cuda.init()
+    with torch.cuda.device(index):
+        torch.cuda.current_stream(index)
+        driver = _runtime.driver if _runtime is not None and _runtime.pid == os.getpid() else (
+            (ctypes.WinDLL if os.name == 'nt' else ctypes.CDLL)('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1'))
+        current = ctypes.c_void_p()
+        query = _bind(driver,'cuCtxGetCurrent',[ctypes.POINTER(ctypes.c_void_p)])
+        status = query(ctypes.byref(current))
+        if status == 0 and current.value is None:
+            # A new host thread may see existing CUDA tensors before it has
+            # issued a runtime operation. Initialize its primary context without
+            # allocating tensor storage or synchronizing another job.
+            torch.cuda.Event().record(torch.cuda.current_stream(index))
+            status = query(ctypes.byref(current))
+        if status or current.value is None:
+            raise RuntimeError('Cannot identify the current CUDA execution context: '+str(status))
+        return index,current.value

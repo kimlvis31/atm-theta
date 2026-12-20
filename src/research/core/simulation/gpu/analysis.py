@@ -26,6 +26,26 @@ _TABLE_COLUMNS = {'kline': 11, 'depth': 14, 'aggTrade': 8, 'metric': 5}
 _REQUIRED = {code: module.REQUIRED for code, module in plugins().items()}
 
 
+def select_indicator_field(feature, values):
+    """Select a raw field or its declared CPU-linearized visibility.
+
+    Indicator output/state is immutable. Missing-data gates belong only to the
+    consumer's view; NNA raw-analysis inputs keep the original numeric counters.
+    """
+    vector = values[feature.field]
+    if type(feature.linearized) is not bool:
+        raise ValueError('Feature linearized must be a boolean')
+    if not feature.linearized:
+        return vector
+    required = getattr(plugins()[feature.analysis], 'LINEARIZED_VALIDITY', {}).get(feature.field, ())
+    if not required:
+        return vector
+    missing = torch.isnan(values[required[0]])
+    for field in required[1:]:
+        missing = missing | torch.isnan(values[field])
+    return vector.masked_fill(missing, float('nan'))
+
+
 _HEADER = ('#define RESEARCH_PYTHON_SUM_312 %d\n' % (sys.version_info >= (3, 12))) + r'''
 #define NA ((real)nan(""))
 #define INPUTS const real *k, const real *d, const real *a, const real *m, real *out, int N, int KS, int DS, int AS, int MS, const real *p

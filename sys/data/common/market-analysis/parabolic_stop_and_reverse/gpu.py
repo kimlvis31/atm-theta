@@ -2,6 +2,8 @@
 
 CODE = 'PSAR'
 FIELDS = ('PD', 'PDReversed', 'AF', 'EP', 'PSAR', 'DCC')
+# CPU linearize hides DCC until PSAR exists; generate/state retains the counter.
+LINEARIZED_VALIDITY = {'DCC': ('PSAR',)}
 REQUIRED = ('kline',)
 STATE = ('direction', 'af', 'ep', 'psar', 'mode', 'dcc')
 MOVING_AVERAGE = False

@@ -96,6 +96,9 @@ class FullMarketObserver:
         self._cpu_finite = np.zeros_like(self._checked)
         self._gpu_finite = np.zeros_like(self._checked)
         self._maximum = np.zeros((50, 74), dtype=np.float64)
+        # Diagnostic cutoffs only. Never feed them into the actual strategy.
+        self._nna_thresholds = {level:0 for level in (0.,.0001,.0002,.0003,.0004,.0005,.0006,.0007,.0008,.0009,.001,.01,.1)}
+        self._nna_valid = 0
         self.first_exact, self.first_failure, self.errors = [], [], []
         self._first_failure_by_field = {}
         self._first_failure_seen = np.zeros((50, 74), dtype=np.bool_)
@@ -345,6 +348,17 @@ class FullMarketObserver:
         exact = (cpu == gpu) | (nan_cpu & nan_gpu)
         finite_cpu, finite_gpu = np.isfinite(cpu), np.isfinite(gpu)
         finite = finite_cpu & finite_gpu
+        index = self.groups['NNA'][0]
+        valid = finite[:,:,index]
+        self._nna_valid += int(valid.sum())
+        changed = valid & ~exact[:,:,index]
+        if changed.any():
+            left, right = cpu[:,:,index][changed], gpu[:,:,index][changed]
+            for threshold in self._nna_thresholds:
+                # Three states, long / neutral / short. Both boundaries included.
+                def state(values):
+                    return np.sign(values) * (np.abs(values) >= threshold)
+                self._nna_thresholds[threshold] += int(np.count_nonzero(state(left) != state(right)))
         absolute = np.zeros_like(cpu)
         with np.errstate(over='ignore', invalid='ignore'):
             np.subtract(gpu, cpu, out=absolute, where=finite)
@@ -462,6 +476,8 @@ class FullMarketObserver:
             mst_alignment='NaN before first eligible hour close, then closing original result held until next close',
             tolerances={code: dict(rtol=float(self._rtol[indices[0]]), atol=float(self._atol[indices[0]]))
                         for code, indices in self.groups.items()})
+        _emit('NNA_DECISION_SENSITIVITY', valid=self._nna_valid, discrepancies=self._nna_thresholds,
+              diagnostic_only=True, policy='sign if abs(score) >= cutoff else neutral')
         _emit('FULL_OBSERVER_RESULT', **report)
         if (self.errors or self.cpu_rows != self.bars or not np.all(self._checked == self.bars) or
                 len(self.cpu_windows) != len(self.gpu_windows) or self._nan.any() or self._outside.any() or

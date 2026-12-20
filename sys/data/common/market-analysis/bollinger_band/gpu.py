@@ -2,6 +2,8 @@
 
 CODE = 'BOL'
 FIELDS = ('MA', 'BOLLOW', 'BOLHIGH')
+# CPU linearize exposes MA only together with a defined band pair.
+LINEARIZED_VALIDITY = {'MA': ('BOLLOW', 'BOLHIGH')}
 REQUIRED = ('kline',)
 STATE = ()
 MOVING_AVERAGE = True

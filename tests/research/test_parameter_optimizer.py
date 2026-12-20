@@ -258,6 +258,43 @@ class OptimizationQueueTests(unittest.TestCase):
 
 
 class ParameterOptimizerTests(unittest.TestCase):
+    def test_execution_scope_reuses_only_idle_roles_in_the_bound_context(self):
+        from research.core.optimization.execution_scope import ExecutionScope
+        import research.core.optimization.execution_scope as execution
+        scope = ExecutionScope()
+        first,second = object(),object()
+        caller,event = mock.Mock(),mock.Mock()
+        workers = [mock.Mock() for _ in range(4)]
+        with mock.patch.object(execution,'context_identity',return_value=(0,123)), \
+             mock.patch('torch.cuda.current_stream',return_value=caller), \
+             mock.patch('torch.cuda.Stream',side_effect=workers) as create, \
+             mock.patch('torch.cuda.Event',return_value=event):
+            with scope.use('evaluation',first,'cuda:0'):
+                pool = scope.streams('evaluation',first,'cuda:0')
+                with self.assertRaisesRegex(RuntimeError,'already active'):
+                    with scope.use('evaluation',second,'cuda:0'):
+                        self.fail('Concurrent scope role was accepted')
+            with scope.use('evaluation',second,'cuda:0'):
+                self.assertIs(scope.streams('evaluation',second,'cuda:0'),pool)
+            self.assertEqual(create.call_count,2)
+            caller.wait_event.assert_called_with(event)
+            with scope.use('preparation',first,'cuda:0'):
+                self.assertIsNot(scope.streams('preparation',first,'cuda:0'),pool)
+            self.assertEqual(create.call_count,4)
+            with self.assertRaises(OptimizationCancelled):
+                with scope.use('evaluation',first,'cuda:0'):
+                    raise OptimizationCancelled()
+            caller.synchronize.assert_called_once()
+            self.assertEqual(scope._active,{})
+            with mock.patch.object(execution,'context_identity',return_value=(0,456)):
+                with self.assertRaisesRegex(RuntimeError,'context'):
+                    with scope.use('evaluation',first,'cuda:0'):
+                        self.fail('Changed context was accepted')
+            with mock.patch.object(execution.threading,'current_thread',return_value=object()):
+                with self.assertRaisesRegex(RuntimeError,'thread'):
+                    with scope.use('evaluation',first,'cuda:0'):
+                        self.fail('Changed thread was accepted')
+
     def setUp(self):
         patch = mock.patch.object(precision, 'DATATYPE_PRECISION', 32)
         patch.start()
@@ -518,6 +555,11 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         caller.wait_stream(alternate)
         torch.testing.assert_close(moved,expected,rtol=0,atol=0)
         self.assertIs(parallel._streams,pool)
+        fresh = SimulationObjective(space,prices,configs,strategy_parameters=('scale',),
+            analysis_builder=parallel.analysisBuilder,record_metrics=True)
+        torch.testing.assert_close(fresh(candidates),expected,rtol=0,atol=0)
+        self.assertIs(fresh.execution_scope,parallel.execution_scope)
+        self.assertIs(fresh._streams,pool)
         with self.assertRaisesRegex(ValueError,'CUDA price device'):
             parallel(candidates.cpu())
         limited = objective(True)
@@ -991,6 +1033,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         build = mock.Mock()
         limited = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
                                       analysis_builder = build, memory_limit_bytes = 1)
+        self.assertNotIn('execution_scope',build._mock_children)
         with self.assertRaisesRegex(MemoryError, 'Estimated additional CUDA allocation'):
             limited(torch.tensor([[0.5]], device = prices.device))
         build.assert_not_called()
@@ -1005,6 +1048,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         build = mock.Mock()
         objective = SimulationObjective(space, prices, configs, strategy_parameters = ['scale'],
                                         analysis_builder = build, plan_callback = plans.append)
+        self.assertNotIn('execution_scope',build._mock_children)
         with self.assertRaises(OptimizationCancelled):
             objective(candidates, should_stop = lambda: bool(plans))
         build.assert_not_called()

@@ -9,7 +9,7 @@ import re
 
 import torch
 
-from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS
+from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS, select_indicator_field
 from .pipeline import PreparedAnalysis, _aggregate_cuda
 from .plugins import get_plugin, plugins
 from .runtime import compile_kernel
@@ -111,7 +111,7 @@ def _continuation_source(analysis):
 
 class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
-    def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes):
+    def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0):
         if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
         self.analysis, self.precision, self.device = analysis, precision, torch.device(device)
@@ -134,10 +134,19 @@ class IndicatorContinuation:
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
-        self.kernel = compile_kernel(source, 'generate_analysis', device = device)
         if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel
-            self.kernel = ParallelIndicatorKernel(analysis, precision, device, self.kernel, packed)
+            parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
+            first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*(precision//8)
+            first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
+                          first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
+            if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
+                parallel.prepare_required_pair(source)
+            else:
+                parallel.serial = compile_kernel(source,'generate_analysis',device=device)
+            self.kernel = parallel
+        else:
+            self.kernel = compile_kernel(source,'generate_analysis',device=device)
         # Float64 also stores PSAR's integer counters exactly in float32 mode.
         self.state = torch.empty(plugin.STATE_SIZE, dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
@@ -220,7 +229,7 @@ class StreamingAnalysis:
             self.nna = StreamingNNA(precisions, features_by_symbol, models=models,
                 analysis_parameters=analysis_parameters, precision=precision, device=device, max_bytes=max_bytes)
 
-    def _engine(self, state, interval, closed, feature):
+    def _engine(self, state, interval, closed, feature, *, first_batch_bars=0):
         key = (interval, closed, feature.analysis, _parameter_key(feature.parameters))
         if key not in state['engines']:
             if feature.analysis == 'IVP':
@@ -231,7 +240,7 @@ class StreamingAnalysis:
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
                     state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
-                    max_bytes = self.max_bytes // max(1, len(self.symbols)))
+                    max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars)
         return state['engines'][key]
 
     def _pack_market(self, raw, specs, timestamps):
@@ -354,10 +363,10 @@ class StreamingAnalysis:
                     columns[index] = tables[feature.source][:, feature.field]
             for selected in indicator_groups.values():
                 def compute(selected=selected, interval=interval):
-                    engine = self._engine(state, interval, True, selected[0][1])
+                    engine = self._engine(state,interval,True,selected[0][1],first_batch_bars=len(timestamps))
                     values = engine.advance(tables)
                     for index, feature in selected:
-                        columns[index] = values[feature.field]
+                        columns[index] = select_indicator_field(feature, values)
                 work.append(compute)
         from .streaming_work import record_tensors, run_work
         run_work(self, work, (tables, sources), state)
@@ -501,7 +510,8 @@ class StreamingAnalysis:
             key = (feature.source, feature.analysis, _parameter_key(feature.parameters), feature.closed)
             batches.setdefault(key, []).append((column, feature))
             if feature.source == 'indicator':
-                self._engine(state, interval, feature.closed, feature)
+                self._engine(state,interval,feature.closed,feature,
+                    first_batch_bars=len(closed_numbers) if feature.closed else 0)
         def process(selected, columns, history):
             computed = {}
             for column, feature in selected:
@@ -518,10 +528,11 @@ class StreamingAnalysis:
                             engine = self._engine(state, interval, True, feature)
                             if id(engine) not in computed and closed_numbers:
                                 computed[id(engine)] = engine.advance({name: value.index_select(0, closed_indices) for name, value in aggregates.items()})
-                            values = computed.get(id(engine), {}).get(feature.field)
+                            generated = computed.get(id(engine), {})
+                            values = select_indicator_field(feature, generated) if generated else None
                         else:
                             values = aggregates[feature.source].index_select(0, closed_indices)[:, feature.field]
-                        last_key = (feature.source, feature.analysis, feature.field, _parameter_key(feature.parameters))
+                        last_key = (feature.source, feature.analysis, feature.field, _parameter_key(feature.parameters), feature.linearized)
                         previous = previous_values.get(last_key)
                         if closed_numbers:
                             if previous is not None:
@@ -582,7 +593,10 @@ class StreamingAnalysis:
                                     for field, value in values.items():
                                         per_field.setdefault(field, []).append(value[0])
                             computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
-                    columns[column] = computed[preview_key][feature.field]
+                    if feature.source == 'indicator':
+                        columns[column] = select_indicator_field(feature, computed[preview_key])
+                    else:
+                        columns[column] = computed[preview_key][feature.field]
         work, results = [], []
         for batch in batches.values():
             local_columns, local_history = {}, {'last': {}}

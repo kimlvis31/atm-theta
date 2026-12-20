@@ -18,6 +18,7 @@
 | GPU 평가 | `engine.py` | 가격·분석 tensor와 후보 전략 파라미터의 평가 |
 | 최적화 분석 준비 | `../../cli/gpu_market.py` | 분석 설정 바인딩, 전체 이력 context와 analysis builder |
 | 최적화 이력 재사용 | `../../optimization/market_analysis.py` | 불변 모듈 이력, 의존성별 종합분석 cache, 제한된 CUDA 준비 stream |
+| 최적화 실행 범위 | `../../optimization/execution_scope.py` | 동일 실행 범위의 준비·평가 stream 재사용과 동시 사용 검증 |
 | 후보 검색·그룹 평가 | `../../optimization/parameter_optimizer.py` | `ParameterOptimizer`, `SimulationObjective` |
 
 파일명은 이 문서가 있는 `simulation/gpu` 디렉터리를 기준으로 합니다. 최적화의 market 경로는 `prepare_market()`으로 불변 시장 이력을 준비하고, 지원 모듈에는 새 streaming engine을 사용합니다. 종합분석은 그룹별 scheduler와 완료 이력 cache를 연결합니다. simulation의 chunk continuation을 optimization 후보 사이에 이어 쓰는 구조는 아닙니다.
@@ -51,6 +52,8 @@ FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 
 ### CUDA 실행
 
 `compile_kernel(source, name, device=...)`는 현재 프로세스·CUDA device의 컴파일 결과를 재사용합니다. 공개 kernel 진입점은 `extern "C" __global__`로 선언합니다. 전략 함수는 평가 kernel에 삽입되는 `__device__` 함수이므로 별도 규약을 따릅니다.
+
+동일 원문 소스의 여러 entry는 컴파일된 모듈을 공유합니다. 병렬 구현이 있는 지표의 첫 완료 batch가 128봉 이상이고 기존 메모리·인덱스 한도에 맞으면, 실제로 필요한 serial·parallel 소스 두 개를 `compile_pair()`로 준비합니다. NVRTC 12.3 이상이고 서로 다른 두 소스가 모두 미컴파일 상태일 때만 최대 두 worker를 사용하며, 모두 종료한 뒤 기존 ABI 검증·모듈 등록을 진행합니다. 구버전·버전 미상·캐시 적중은 순차 경로를 유지합니다. 작은 batch와 forming preview에는 이 사전 준비를 적용하지 않으며, 별도 디스크 캐시나 수치 옵션 변경도 추가하지 않습니다.
 
 호출 인자는 contiguous CUDA tensor 또는 C++ 형식과 크기가 일치하는 `ctypes` scalar의 tuple이어야 합니다. 모든 tensor의 device가 kernel device와 같아야 합니다. 런타임은 인자 수·바이트 크기·contiguity를 확인하지만, 잘못 지정한 tensor dtype의 의미까지 자동 변환하지는 않습니다.
 
@@ -120,6 +123,8 @@ extern "C" __global__ void generate_analysis(
 `KS/DS/AS/MS`는 각 입력의 실제 행 stride입니다. 필요 없는 입력은 빈 tensor와 stride 0이 전달됩니다. 이를 역참조하면 안 됩니다. `out[field*N+i]`와 `FIELDS[field]`가 일치해야 합니다. `analysis.cu`에는 cache가 덧붙이는 `_HEADER`와 중복되는 typedef/helper를 넣지 않도록 주의합니다.
 
 cache 입력은 수명 중 불변입니다. 입력 tensor를 수정하면 version 검증에서 거부됩니다. cache key에는 interval·지표·정규화된 파라미터가 포함되며, 후보의 scoring 기간을 넣어 동일 이력을 불필요하게 다시 계산하면 안 됩니다.
+
+`FeatureSpec.linearized`의 기본값은 `False`로, 생성된 지표 필드를 그대로 읽습니다. `True`는 CPU `linearize()`의 결측 표시가 필요한 소비자용이며, 모듈의 선택적 `LINEARIZED_VALIDITY`가 선언한 의존 field 중 NaN이 있으면 해당 출력만 NaN으로 가립니다. 생성 결과·점화식 state는 수정하지 않고, 일반 NNA의 raw 분석 입력도 그대로 유지합니다. TEF 열 자동 바인딩은 이 값을 켜며, 직접 등록하는 feature는 소비 규약에 맞춰 선택합니다. 완성 출력 cache와 higher-interval 유지 값의 key에도 이 구분을 포함합니다.
 
 ### standalone continuation과 상태
 
@@ -466,6 +471,8 @@ python tests/run_tests.py test_research_launch
 ### 제한된 동시성과 예산
 
 builder 호출과 설정 바인딩은 host에서 순서대로 진행합니다. 안전성이 확인된 독립 심볼·모듈 준비와 순수 종합분석 심볼은 최대 두 CUDA stream에 배정하며, 심볼 내부의 시간 진행과 dependency 순서는 유지합니다. cache 항목에는 준비 event를 연결하고 소비 stream이 기다립니다. 입력·출력의 `record_stream()`으로 allocator 수명을 추적하고 오류·취소 시 제출한 작업을 정리합니다.
+
+`ExecutionScope`는 동일 scope의 순차 호출에서 `preparation`·`evaluation` 역할별 두 stream을 재사용합니다. 최초 사용 시 프로세스·호출 thread·device·실제 CUDA context에 결합되며, 다른 실행 환경이나 같은 역할의 동시 재진입은 거부합니다. 준비와 평가는 중첩할 수 있지만 동시에 활성화되는 별도 작업은 scope도 분리해야 합니다. builder와 objective는 명시적으로 같은 scope를 전달하거나 상속하며, scope는 후보·분석 tensor를 보관하지 않습니다. 역할 완료 event를 다음 소비 stream이 기다리고 오류 시 제출 작업을 정리합니다.
 
 `SimulationObjective`는 안전 builder와 기본 GPU 평가기에서 최대 두 분석 그룹을 활성화할 수 있습니다. 이전 그룹 평가와 다음 그룹 준비 또는 독립 평가를 가능한 범위에서 겹칩니다. 결과·승자 지표는 기존 최초 등장 그룹 순서대로 회수하며 원래 후보 index와 canonical rank로 동률을 처리합니다. 완료가 먼저 된 그룹을 우승자로 고르는 방식이 아닙니다. 사용자 정의 평가기나 안전성이 확인되지 않은 builder는 기존 순차 경로를 사용합니다.
 

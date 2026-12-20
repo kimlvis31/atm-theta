@@ -36,6 +36,9 @@ class RuntimeImportTests(unittest.TestCase):
             with self.subTest(source = source, name = name):
                 with self.assertRaises(ValueError):
                     runtime.compile_kernel(source, name)
+        for requests in ((),(('x','a'),),(('x','a'),('', 'b')),(('x','a'),('x','invalid-name'))):
+            with self.assertRaises(ValueError):
+                runtime.compile_pair(requests)
 
     def testPrecisionHasOneValidatedGlobalSetting(self):
         for value in (32, 64):
@@ -49,6 +52,86 @@ class RuntimeImportTests(unittest.TestCase):
                 with mock.patch.object(precision, 'DATATYPE_PRECISION', value):
                     with self.assertRaises(ValueError):
                         precision.get_precision()
+
+
+class RequiredPairSchedulingTests(unittest.TestCase):
+    def fake_runtime(self, version=(12,3)):
+        import threading
+        selected = object.__new__(runtime._Runtime)
+        selected.lock = threading.RLock()
+        selected.modules = {}
+        selected.nvrtc_version = version
+        selected._compiler_options = mock.Mock(return_value=(b'--fmad=false',))
+        selected.compile = mock.Mock(side_effect=lambda source,name,index,**options:(source,name,index,options.get('_ptx')))
+        return selected
+
+    def test_two_required_cold_units_overlap_and_join_before_publication(self):
+        import threading
+        selected = self.fake_runtime()
+        barrier = threading.Barrier(2)
+        workers = []
+        def compile_ptx(source,name,options):
+            workers.append(threading.current_thread())
+            barrier.wait(timeout=3)
+            return source.encode()
+        selected._compile_ptx = mock.Mock(side_effect=compile_ptx)
+        result = selected.compile_pair((('first','a'),('second','b')),0)
+        self.assertEqual(len(result),2)
+        self.assertEqual(selected._compile_ptx.call_count,2)
+        self.assertEqual(len(set(workers)),2)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        self.assertEqual([call.kwargs['_ptx'] for call in selected.compile.call_args_list],[b'first',b'second'])
+
+    def test_failure_joins_both_workers_and_does_not_publish_success(self):
+        import threading
+        selected = self.fake_runtime()
+        barrier = threading.Barrier(2)
+        workers = []
+        def compile_ptx(source,name,options):
+            workers.append(threading.current_thread())
+            barrier.wait(timeout=3)
+            if source == 'first': raise RuntimeError('paired compiler failure')
+            return source.encode()
+        selected._compile_ptx = mock.Mock(side_effect=compile_ptx)
+        with self.assertRaisesRegex(RuntimeError,'paired compiler failure'):
+            selected.compile_pair((('first','a'),('second','b')),0)
+        self.assertTrue(all(not worker.is_alive() for worker in workers))
+        selected.compile.assert_not_called()
+        self.assertEqual(selected.modules,{})
+
+    def test_old_unknown_or_cached_environment_keeps_serial_path(self):
+        for version,cached in ((None,False),((12,2),False),((12,3),True)):
+            selected = self.fake_runtime(version)
+            if cached: selected.modules[0,'first'] = object()
+            selected._compile_ptx = mock.Mock(side_effect=AssertionError('Unexpected parallel compilation'))
+            selected.compile_pair((('first','a'),('second','b')),0)
+            selected._compile_ptx.assert_not_called()
+            self.assertEqual([call.args[:2] for call in selected.compile.call_args_list],[('first','a'),('second','b')])
+
+    def test_all_parallel_indicator_descriptors_use_the_same_pair_preparation(self):
+        from research.core.simulation.gpu import parallel_analysis
+        from research.core.simulation.gpu.analysis import AnalysisCache
+        from research.core.simulation.gpu.plugins import get_plugin
+        from test_gpu_indicator_profile import settings
+        validator=object.__new__(AnalysisCache)
+        validator.precisions={'price':2,'quantity':3,'quote':8}
+        checked=[]
+        for code,parameters in settings().items():
+            plugin=get_plugin(code)
+            if not plugin.PARALLEL: continue
+            _,packed=validator._parameters(code,parameters)
+            selected=parallel_analysis.ParallelIndicatorKernel(code,64,'cuda',None,packed)
+            self.assertTrue(selected.parallel_available,code)
+            with mock.patch.object(runtime,'compile_pair',return_value=('serial','first')) as pair, \
+                 mock.patch.object(parallel_analysis,'compile_kernel',side_effect=lambda source,name,**options:name):
+                selected.prepare_required_pair('unchanged-serial-source')
+            requests=pair.call_args.args[0]
+            self.assertEqual(requests[0],('unchanged-serial-source','generate_analysis'))
+            self.assertEqual(requests[1][1],plugin.PARALLEL['stages'][0])
+            self.assertEqual(len(selected.stages),len(plugin.PARALLEL['stages']))
+            self.assertEqual(selected.serial,'serial')
+            checked.append(code)
+        self.assertTrue({'STS','MST','EMA'} <= set(checked))
 
 
 class CudaRuntimeTests(unittest.TestCase):
@@ -262,6 +345,40 @@ class ModuleReuseRuntimeTests(unittest.TestCase):
 extern "C" __global__ void module_first(float* output, float value){output[0]=value+1;}
 extern "C" __global__ void module_second(float* output, int value){output[0]=value*2;}
 ''' + '\n// '+label+' '+str(id(self))+'\n'
+
+    def test_required_pair_uses_real_compiler_and_preserves_precise_options(self):
+        sources=(self.source('required_pair_first'),self.source('required_pair_second'))
+        first,second=runtime.compile_pair(((sources[0],'module_first'),(sources[1],'module_second')),device=self.device)
+        output=self.torch.empty(1,device=self.device)
+        first(1,1,(output,ctypes.c_float(2.5)))
+        self.assertEqual(output.item(),3.5)
+        second(1,1,(output,ctypes.c_int(7)))
+        self.assertEqual(output.item(),14.)
+        options=runtime._runtime._compiler_options(self.device)
+        self.assertEqual(options[1:],(b'--std=c++14',b'--fmad=false',b'--prec-div=true',b'--prec-sqrt=true',b'--ftz=false'))
+        self.assertIs(options,runtime._runtime._compiler_options(self.device))
+        again=runtime.compile_pair(((sources[0],'module_first'),(sources[1],'module_second')),device=self.device)
+        self.assertIs(again[0],first)
+        self.assertIs(again[1],second)
+
+    def test_actual_first_parallel_batches_prefetch_but_small_batches_do_not(self):
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        from test_gpu_analysis import cudaTables,marketRows,PRECISIONS
+        from test_gpu_indicator_profile import settings
+        parameters=settings()
+        tables=cudaTables(marketRows(128),precision=64)
+        for code in ('EMA','MST','STS'):
+            with mock.patch.object(runtime,'compile_pair',wraps=runtime.compile_pair) as pair:
+                prepared=IndicatorContinuation(code,parameters[code],PRECISIONS,
+                    precision=64,device=self.device,max_bytes=128*2**20,first_batch_bars=128)
+                self.assertEqual(pair.call_count,1)
+                actual=prepared.advance(tables)
+            with mock.patch.object(runtime,'compile_pair',wraps=runtime.compile_pair) as pair:
+                serial_preparation=IndicatorContinuation(code,parameters[code],PRECISIONS,
+                    precision=64,device=self.device,max_bytes=128*2**20,first_batch_bars=127)
+                self.assertEqual(pair.call_count,0)
+                expected=serial_preparation.advance(tables)
+            self.torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
 
     def test_one_source_compiles_loads_and_parses_once_for_distinct_entries(self):
         source = self.source('shared_entries')

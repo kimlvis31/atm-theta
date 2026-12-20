@@ -193,7 +193,8 @@ class SimulationObjective:
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
                  plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
-                 timestamps = None, precision = None, partial_limit_fills = False, liquidity = None):
+                 timestamps = None, precision = None, partial_limit_fills = False, liquidity = None,
+                 execution_scope = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.precision = resolve_precision('optimization', precision)
@@ -255,7 +256,17 @@ class SimulationObjective:
             raise ValueError('SimulationObjective requires CUDA prices.')
         self._stream_device = prices.device
         self._streams = ()
-        self._call_ready = None
+        from .execution_scope import ExecutionScope
+        from types import FunctionType
+        # Scope inheritance is explicit metadata. Dynamic __getattr__ (including
+        # an unconfigured Mock builder) must not manufacture a scope or run code.
+        inherited_scope = inspect.getattr_static(analysis_builder,'execution_scope',None)
+        selected_scope = execution_scope if execution_scope is not None else inherited_scope
+        self.execution_scope = ExecutionScope() if selected_scope is None else selected_scope
+        if not isinstance(self.execution_scope,ExecutionScope):
+            raise TypeError('execution_scope must be an optimization ExecutionScope.')
+        if isinstance(analysis_builder,FunctionType) and inherited_scope is None:
+            analysis_builder.execution_scope = self.execution_scope
         self._evaluation_lock = threading.Lock()
         if prices.shape[0] != len(space.symbols) or len(self.configs) != len(space.symbols):
             raise ValueError('Symbol order must match prices and configs.')
@@ -294,22 +305,8 @@ class SimulationObjective:
             if self.prices.device != self._stream_device:
                 raise ValueError('SimulationObjective cannot change its CUDA price device.')
             with torch.cuda.device(self._stream_device):
-                caller = torch.cuda.current_stream(self._stream_device)
-                if self._call_ready is not None:
-                    caller.wait_event(self._call_ready)
-                try:
-                    result = self._evaluate(candidates,should_stop=should_stop)
-                except BaseException as error:
-                    try:
-                        caller.synchronize()
-                    except Exception as cleanup_error:
-                        if hasattr(error,'add_note'):
-                            error.add_note('Optimization caller stream cleanup failed: '+str(cleanup_error))
-                    raise
-                if self._call_ready is None:
-                    self._call_ready = torch.cuda.Event()
-                self._call_ready.record(caller)
-                return result
+                with self.execution_scope.use('evaluation',self,self._stream_device):
+                    return self._evaluate(candidates,should_stop=should_stop)
         finally:
             self._evaluation_lock.release()
 
@@ -376,7 +373,7 @@ class SimulationObjective:
         scores = torch.empty(len(candidates), device = candidates.device, dtype = torch.float64)
         caller = torch.cuda.current_stream(candidates.device)
         if concurrency>1 and not self._streams:
-            self._streams = tuple(torch.cuda.Stream(device=self._stream_device) for _ in range(2))
+            self._streams = self.execution_scope.streams('evaluation',self,self._stream_device)
         streams = self._streams[:concurrency] if concurrency>1 else ()
         pending = deque()
         def capture(item):

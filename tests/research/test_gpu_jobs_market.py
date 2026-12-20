@@ -440,6 +440,12 @@ class MarketTests(unittest.TestCase):
             previous = model.calls
             history.build_features({'BTC':changed})
             self.assertGreater(model.calls,previous)
+            peer = MarketAnalysisBuilder(context,raw,registry=registry,combined={'BTC':configuration})
+            try:
+                torch.testing.assert_close(peer.build_features({'BTC':changed}),reference(changed),rtol=0,atol=0,equal_nan=True)
+                self.assertIs(peer._streams,history._streams)
+            finally:
+                peer.clear()
             # Unmarked custom models retain a fresh scheduler and inference.
             model.optimization_cache_safe = False
             previous = model.calls

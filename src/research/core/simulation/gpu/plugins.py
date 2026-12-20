@@ -6,6 +6,8 @@ pack_parameters(values, precisions) returns (normalized_cache_key, packed_values
 build_continuation_source() returns the complete generate_analysis continuation
 CUDA body; build_parallel_source() supplies complete module-specific stage code;
 build_preview_source() supplies preview_batch with the streaming preview ABI.
+LINEARIZED_VALIDITY optionally maps an exposed field to fields that must be
+defined under the original CPU linearize contract; raw histories are unchanged.
 The runtime prepends the selected real typedef to each source. Modules without
 a custom preview builder use isolated serial previews for custom continuations.
 GPU_COMBINED is an optional tuple of trusted CombinedSpec registrations.

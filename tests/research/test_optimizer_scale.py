@@ -5,6 +5,7 @@ ATM_OPT_SCALE_WIDTH=1|3|10|50, DAYS=1|7|30, GROUPS=2, CANDIDATES=16,
 BITS=32,16, REPEATS=1, MEMORY_MIB=1024 (all prefixed ATM_OPT_SCALE_).
 COMBINED=ON|OFF (default ON), CHANGES=all|single (default all).
 LEDGER=confirm also compares the winner with a recorded standalone simulation.
+PROFILE=confirm measures per-module host and stream spans for the first group.
 single changes only one analysis setting per group from the baseline; all
 changes every setting together. Use the same seed/input settings for paired runs.
 No saved model or trading policy is claimed: the existing seeded ProfileModel
@@ -24,6 +25,57 @@ from concurrent.futures import ThreadPoolExecutor
 
 def _emit(event, **values):
     print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
+
+
+def _profile_first_group(builder, selected, should_stop, bits):
+    """Observe actual preparations. Stream spans include host dispatch gaps and can overlap."""
+    from unittest.mock import patch
+    from contextlib import ExitStack
+    from research.core.optimization.market_analysis import PreparedStreamingAnalysis
+    from research.core.simulation.gpu.ivp import StreamingIVP
+    import sys
+    import torch
+    samples = []
+    ivp = []
+    def ivp_return(frame, event, result):
+        if event == 'return':
+            ivp.append(dict(fallback=result is None, **{k:frame.f_locals.get(k)
+                for k in ('capacity','staged','tile_bars')}))
+        return ivp_return
+    def trace(frame, event, arg):
+        if event == 'call' and frame.f_code is StreamingIVP._advance_profiles.__code__:
+            frame.f_trace_lines = False
+            return ivp_return
+    def timed(method, label):
+        def observe(obj, *args, **kwargs):
+            name = label or obj.features[obj.symbols[0]][0].analysis
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            start.record()
+            tick = time.perf_counter()
+            result = method(obj, *args, **kwargs)
+            elapsed = time.perf_counter()-tick
+            end.record()
+            samples.append((name,elapsed,start,end))
+            return result
+        return observe
+    with ExitStack() as stack:
+        if sys.gettrace() is None:
+            stack.callback(sys.settrace, None)
+            sys.settrace(trace)
+        for cls, method, label in ((PreparedStreamingAnalysis,'prepare',None),
+                                   (type(builder),'_nna_scores','NNA'),
+                                   (type(builder),'_combined_uncached','combined')):
+            stack.enter_context(patch.object(cls,method,timed(getattr(cls,method),label)))
+        values = builder.build_features(selected, should_stop=should_stop)
+    torch.cuda.synchronize()
+    totals = {}
+    for name,elapsed,start,end in samples:
+        row = totals.setdefault(name,dict(calls=0,host_s=0.,stream_s=0.))
+        row['calls'] += 1
+        row['host_s'] += elapsed
+        row['stream_s'] += start.elapsed_time(end)/1000
+    _emit('OPT_SCALE_FIRST_GROUP',bits=bits,cache_misses=builder.misses,modules=totals,ivp=ivp)
+    return values
 
 
 def measure_optimizer_scale(test, project, ipc, coverage):
@@ -201,7 +253,11 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             tick = time.perf_counter()
             context.analysis_parameters = {s: binding.resolve(parameters[s]) for s in symbols}
             builder.combined = {s: binding.resolve_combined(parameters[s]) for s in symbols}
-            values = builder.build_features({s: binding.bind(parameters[s]) for s in symbols}, should_stop=should_stop)
+            selected_features = {s: binding.bind(parameters[s]) for s in symbols}
+            if not checked and os.environ.get('ATM_OPT_SCALE_PROFILE') == 'confirm':
+                values = _profile_first_group(builder, selected_features, should_stop, bits)
+            else:
+                values = builder.build_features(selected_features, should_stop=should_stop)
             torch.cuda.synchronize()
             phase['analysis'] += time.perf_counter()-tick
             if not checked:

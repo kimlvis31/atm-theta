@@ -415,7 +415,8 @@ def load_market(job, ipc, should_stop=None):
         context = prepare_market(raw, precisions, preparationFeatures, precision = selectedPrecision, max_bytes = analysisLimit,
                                  include_depth = data.get('considerSlippage', False),
                                  analysis_parameters = analysisParameters, models = models)
-        history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']))
+        history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']),
+                                        execution_scope=job.get('_executionScope'))
         job['_timestamps'] = torch.tensor(context.timestamps, dtype = torch.int64, device = context.prices.device)
         _partial_limit_liquidity(job, raw, context.symbols, context.timestamps, context.prices)
         if context.depth is not None:
@@ -445,6 +446,7 @@ def load_market(job, ipc, should_stop=None):
             context.clear()
         build.close = close
         build.history = history
+        build.execution_scope = history.execution_scope
         history.combined = {symbol:binding.resolve_combined({}) for symbol in context.symbols}
         build.overlap_safe = history.overlap_safe({symbol:binding.bind({}) for symbol in context.symbols})
         def configure_parallelism(capacity):
@@ -488,10 +490,11 @@ def load_market(job, ipc, should_stop=None):
     if data['strategy'] == 'sma':
         symbols = tuple(raw)
         tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda', dtype=result.prices.dtype) for symbol in symbols])
-        builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, limit)
+        builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, limit,
+                                     execution_scope=job.get('_executionScope'))
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
-def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
+def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None):
     from collections import OrderedDict
     from threading import Lock
     import torch
@@ -508,6 +511,10 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
     stream_device = prices.device
     build_lock = Lock()
     build_ready = None
+    from ..optimization.execution_scope import ExecutionScope
+    scope = execution_scope or ExecutionScope()
+    if not isinstance(scope,ExecutionScope):
+        raise TypeError('execution_scope must be an optimization ExecutionScope.')
 
     def column(index,symbol,parameters):
         values = parameters[symbol]
@@ -539,7 +546,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
         columns = []
         caller = torch.cuda.current_stream(prices.device) if prices.is_cuda else None
         if parallelism>1 and not streams:
-            streams = tuple(torch.cuda.Stream(device=prices.device) for _ in range(parallelism))
+            streams = scope.streams('preparation',build,stream_device)
         used = streams[:parallelism] if parallelism>1 else ()
         try:
             for stream in used:
@@ -577,7 +584,9 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
             if caller is not None and build_ready is not None:
                 caller.wait_event(build_ready)
             try:
-                output = calculate(parameters,should_stop=should_stop)
+                from contextlib import nullcontext
+                with scope.use('preparation',build,stream_device) if prices.is_cuda else nullcontext():
+                    output = calculate(parameters,should_stop=should_stop)
             except BaseException as error:
                 if caller is not None:
                     try:
@@ -598,6 +607,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
             history.clear()
         caches.clear()
     build.close = close
+    build.execution_scope = scope
     build.overlap_safe = True
     def configure_parallelism(capacity):
         nonlocal parallelism

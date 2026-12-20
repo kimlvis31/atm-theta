@@ -6,12 +6,14 @@ import threading
 import torch
 
 from ..simulation.gpu.streaming import StreamingAnalysis
+from .execution_scope import ExecutionScope
 
 
 class PreparedStreamingAnalysis(StreamingAnalysis):
     """Streaming kernels over an already validated immutable prepared market."""
     def __init__(self, context, symbol, features, max_bytes):
         self.prepared_state = context.states[symbol]
+        self.prepared_timestamps = context.timestamps
         super().__init__({symbol: context.precisions[symbol]}, {symbol: features},
             analysis_parameters={symbol: context.analysis_parameters.get(symbol, {})},
             precision=context.precision, device=context.prices.device, max_bytes=max_bytes)
@@ -36,6 +38,28 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
     def _transfer_market(self, packed):
         return packed
 
+    def prepare(self, raw_by_symbol):
+        """Use the immutable context's validated grid without repacking a chunk.
+
+        This adapter owns one fresh symbol/module continuation. Market/context
+        validation still happens once in prepare_market, before any search.
+        """
+        from ..simulation.gpu.pipeline import PreparedAnalysis
+        if tuple(raw_by_symbol) != self.symbols or self.last_timestamp is not None:
+            raise ValueError('Prepared module requires one fresh, matching symbol history')
+        symbol = self.symbols[0]
+        timestamps = self.prepared_timestamps
+        self.first_timestamp = timestamps[0]
+        tables,sources = self._pack_market(raw_by_symbol[symbol],self.features[symbol],timestamps)
+        prices,features,depth = self._prepare_symbol(symbol,raw_by_symbol[symbol],timestamps,tables,sources,{})
+        self.last_timestamp = timestamps[-1]
+        # These are single-symbol views of the exact module-owned buffers.
+        # Avoid allocating a second full history merely to add its symbol axis.
+        output = PreparedAnalysis(self.symbols,timestamps,prices.unsqueeze(0),features.unsqueeze(0))
+        self.depth = depth.unsqueeze(0) if depth is not None else None
+        output.depth = self.depth
+        return output
+
 
 def freeze(value):
     if isinstance(value, dict):
@@ -51,7 +75,7 @@ class MarketAnalysisBuilder:
     Stateful schedulers are never shared. Only completed tensor histories are
     cached; unknown callbacks retain their original sequential execution.
     """
-    def __init__(self, context, raw, *, registry=None, combined=None):
+    def __init__(self, context, raw, *, registry=None, combined=None, execution_scope=None):
         from ..simulation.gpu.market_input import DenseMarketTable, array_payload
         self.context, self.raw = context, {}
         # Pack the read-only host input once across all parameter groups.
@@ -73,6 +97,14 @@ class MarketAnalysisBuilder:
         self.cache_limit = context.max_bytes // 8
         self.workspace_limit = context.max_bytes // 4
         self.parallelism = 2 if context.prices.is_cuda else 1
+        previous_scope = getattr(context,'execution_scope',None)
+        if execution_scope is not None and previous_scope is not None and previous_scope is not execution_scope:
+            raise ValueError('Prepared market already belongs to another execution scope.')
+        self.execution_scope = (execution_scope or previous_scope or ExecutionScope()) if context.prices.is_cuda else None
+        if self.execution_scope is not None:
+            if not isinstance(self.execution_scope,ExecutionScope):
+                raise TypeError('execution_scope must be an optimization ExecutionScope.')
+            context.execution_scope = self.execution_scope
         self._stream_device = context.prices.device
         self._streams = ()
         self._build_ready = None
@@ -134,7 +166,7 @@ class MarketAnalysisBuilder:
         if self.context.prices.device != self._stream_device:
             raise ValueError('Prepared analysis cannot change its CUDA price device.')
         if not self._streams:
-            self._streams = tuple(torch.cuda.Stream(device=self._stream_device) for _ in range(2))
+            self._streams = self.execution_scope.streams('preparation',self,self._stream_device)
         return self._streams
 
     @staticmethod
@@ -183,7 +215,8 @@ class MarketAnalysisBuilder:
         dependencies = self._prediction_key(symbol, dict(feature.parameters)) if nna else None
         return (symbol, feature.interval, feature.source, feature.analysis,
                 freeze(dict(feature.parameters)), feature.closed,
-                None if feature.source in (*_TABLE_COLUMNS, 'indicator') else feature.field, freeze(dependencies))
+                None if feature.source in (*_TABLE_COLUMNS, 'indicator') else feature.field,
+                freeze(dependencies), feature.linearized)
 
     def _prediction_key(self, symbol, parameters):
         code = parameters.get('nnCode')
@@ -470,7 +503,9 @@ class MarketAnalysisBuilder:
             if caller is not None and self._build_ready is not None:
                 caller.wait_event(self._build_ready)
             try:
-                output = self._build_features(features_by_symbol,should_stop=should_stop)
+                from contextlib import nullcontext
+                with self.execution_scope.use('preparation',self,self._stream_device) if self.execution_scope is not None else nullcontext():
+                    output = self._build_features(features_by_symbol,should_stop=should_stop)
             except BaseException as error:
                 if caller is not None:
                     try:

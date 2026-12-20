@@ -190,10 +190,6 @@ class ScalarTEF:
                     raise ValueError('TEF CUDA literal must be finite')
                 return '((real)' + repr(value) + ')'
         if isinstance(node, ast.Name):
-            if node.id == 'reversed' and node.id not in self.locals:
-                # The installed Python function tests the builtin object.
-                # Its truth value is True; do not silently repair the model.
-                return '((real)1)'
             if node.id in self.parameters:
                 return 'parameters[' + str(self.parameters[node.id]) + ']'
             if node.id in self.local_names:
@@ -346,7 +342,7 @@ def _feature(key):
     if len(matches) != 1:
         raise ValueError('Installed TEF analysis field is not registered: ' + key)
     return FeatureSpec(key, int(interval), 'indicator', matches[0], code,
-                       (('analysisCode', analysis_code),), closed=False)
+                       (('analysisCode', analysis_code),), closed=False, linearized=True)
 
 
 def register_tefs(registry, project_path):

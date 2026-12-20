@@ -16,6 +16,8 @@ class FeatureSpec:
     NNA indicators bind nnCode/alpha/beta from the existing analysis settings;
     the saved model metadata supplies each feature's timeframe and window.
     closed=False includes the current forming interval without future rows.
+    linearized=True selects the original CPU linearize visibility contract;
+    raw analysis/NNA inputs retain the generated indicator fields by default.
     """
     name: str
     interval: int
@@ -24,6 +26,7 @@ class FeatureSpec:
     analysis: str = None
     parameters: tuple = ()
     closed: bool = True
+    linearized: bool = False
 
 
 @dataclass(frozen = True)

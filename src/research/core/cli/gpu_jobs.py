@@ -266,7 +266,8 @@ def _load_arrays(job, should_stop = None):
             if analysis.ndim==2:analysis=analysis.unsqueeze(0)
     if name=='sma':
         from .gpu_market import build_sma_analysis
-        builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit)
+        builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit,
+                                     execution_scope=job.get('_executionScope'))
     if prices.ndim!=3 or prices.shape[0]!=len(job['configs']):
         raise ValueError('prices symbol count does not match symbol settings')
     return prices,analysis,builder,strategy
@@ -357,8 +358,10 @@ class OptimizationJobs:
     """Optimization queue separate from simulation and neural network training."""
     def __init__(self, project):
         from ..optimization.jobs import OptimizationJobManager
+        from ..optimization.execution_scope import ExecutionScope
         self.manager = OptimizationJobManager()
         self.project = project
+        self._executionScope = ExecutionScope()
         self._precisions = {}
 
     @property
@@ -382,6 +385,7 @@ class OptimizationJobs:
                 job.pop('_timestamps', None)
                 job.pop('_strategy', None)
                 job.pop('_strategySpec', None)
+                job.pop('_executionScope', None)
         self.manager.submit(code, run)
         self._precisions[code] = bits
         return code
@@ -431,6 +435,7 @@ class OptimizationJobs:
             raise OptimizationCancelled()
         begin = time.time()
         allocationStart = torch.cuda.memory_allocated()
+        job['_executionScope'] = self._executionScope
         prices, analysis, builder, strategy = _load_arrays(job, should_stop = should_stop)
         data = job['input']
         space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']))
@@ -451,7 +456,7 @@ class OptimizationJobs:
             memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
-            timestamps = job.get('_timestamps'), precision = bits)
+            timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope)
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
         try:

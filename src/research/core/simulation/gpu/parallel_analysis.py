@@ -36,6 +36,27 @@ class ParallelIndicatorKernel:
     def workspace_bytes(self, total, count):
         return total * self.scratch_rows * (self.precision // 8) if self.parallel_available and count >= self.minimum_bars else 0
 
+    def _source(self):
+        if self.source_builder is not None:
+            body = self.source_builder()
+        elif self.analysis in ('STS', 'MFI'):
+            header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
+            header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
+            header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
+            body = header + self.path.read_text(encoding='utf-8')
+        else:
+            from .parallel_sources import build_source
+            body = build_source(self.analysis,self.path)
+        return 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
+
+    def prepare_required_pair(self, serial_source):
+        """Only callers with a proven first parallel batch may prepare both."""
+        from .runtime import compile_pair
+        source = self._source()
+        names = self.metadata['stages']
+        self.serial,first = compile_pair(((serial_source,'generate_analysis'),(source,names[0])),device=self.device)
+        self.stages = (first,) + tuple(compile_kernel(source,name,device=self.device) for name in names[1:])
+
     def __call__(self, grid, block, args):
         total, start = args[5].value, args[-2].value
         count = total - start
@@ -43,20 +64,8 @@ class ParallelIndicatorKernel:
             self.serial(grid = grid, block = block, args = args)
             return
         if self.stages is None:
-            if self.source_builder is not None:
-                # Standalone plugins provide their complete CUDA body directly;
-                # no canonical source substitutions are required for extensions.
-                body = self.source_builder()
-            elif self.analysis in ('STS', 'MFI'):
-                header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
-                header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
-                header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
-                body = header + self.path.read_text(encoding = 'utf-8')
-            else:
-                from .parallel_sources import build_source
-                body = build_source(self.analysis, self.path)
             names = self.metadata['stages']
-            source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
+            source = self._source()
             self.stages = tuple(compile_kernel(source, name, device = self.device) for name in names)
         output = args[4]
         scratch = torch.empty((self.scratch_rows, total), dtype = output.dtype, device = output.device) if self.scratch_rows else output.new_empty(0)
