@@ -278,7 +278,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
     include_combined = combined_mode == 'ON'
     test.assertIn(width, (1, 3, 10, 50))
     test.assertIn(days, (1, 7, 30))
-    test.assertTrue(1 <= groups <= min(256, count) and 0 <= repeats <= 10 and count <= 1000000)
+    test.assertTrue(1 <= groups <= min(256, count) and 0 <= repeats <= 40 and count <= 1000000)
     test.assertTrue(bits_list and len(set(bits_list)) == len(bits_list) and set(bits_list) <= {16, 32})
     test.assertTrue(128 * 2**20 <= limit <= 16384 * 2**20)
     bars, start = days * 1440, 1719792000
