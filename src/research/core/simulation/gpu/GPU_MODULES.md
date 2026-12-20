@@ -61,13 +61,17 @@
 
 | 지표 영역 | 선택 16의 실제 계산·저장 |
 |---|---|
-| SMA·EMA·WMA·VOL·BOL·MST·NES·WOI·MFI·DMIxADX·STS·PSAR·SWING·TPD·MMACD | 기존 FP32 시장 집계·파라미터·수치 연산·출력, continuation 상태 저장 FP64; 별도 half 수식이나 고정 파라미터 일괄 변환 없음 |
+| 공통 smoothing 계수를 쓰는 일반 점화식 지표 | `alpha` 계수는 native half 변환, `1-alpha`는 두 계수의 FP32 합이 정확히 1일 때만 native half 뺄셈 사용. 가격·금액을 곱하고 합산하는 점화식과 출력은 FP32, continuation 상태 저장은 FP64 |
+| BOL·PSAR·SWING 및 등록 모듈의 명시적 스케일·가중치 | band 폭, 가속 계수, swing 비율, 선언한 스케일·가중치만 guarded native half 변환. PSAR start/maximum이 half에서 같아지면 두 경계의 기존 FP32 값을 보존 |
+| SMA·WMA | 가격합·정수 기간·정수 가중치·분모의 기존 FP32 연산 유지. 별도로 half로 줄일 독립적인 실수 계수가 없어 적용하지 않음. VOL도 SMA/WMA 선택에서는 smoothing 계수 변환이 사용되지 않음 |
 | IVP | 분배 비율·감쇠 계수는 native half 변환. Gaussian 비율은 half 변환하고 그 제곱과 `-0.5` 곱은 native half 연산; 지수 함수 자체는 FP32이고 결과 계수는 half 변환. 거래량 profile 누적·가중 곱·평활 합산은 FP32, 가격 격자·metadata·경계 가격 계산은 FP64 |
 | NNA | 신경망 연산은 독립 `inferencePrecision` 선택을 따르며 일반 지표의 16 선택만으로 half 신경망을 만들지 않음; score 출력 carrier는 FP32 |
 
-탐색 엔진 16이 허용한 변동 실수 파라미터만 앞서 설명한 안전 조건으로 half 변환한 뒤 각 지표에 전달합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 추가로 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다.
+분석 그룹 16의 위 계수 정책은 탐색 엔진 16의 변동 실수 파라미터 변환과 별개입니다. 계수·파라미터가 유한하지 않거나 0 이외의 half 정상 범위 밖이면 기존 FP32 값을 사용합니다. 작은 alpha의 half 보수가 1로 반올림돼 점화식을 증폭하는 경우에도 보수 연산은 FP32를 유지합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 일괄 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다. 같은 source adapter를 전체 이력·병렬 stages·forming preview에 적용하며, FP32/FP64 선택은 기존 소스를 그대로 사용합니다.
 
 분석 입력과 체결 입력은 별도로 보존합니다. 엔진 64 또는 명시적 탐색 엔진 16에서는 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier의 실제 바이트 크기를 반영합니다.
+
+`PreparedMarket.memory_plan`은 실제 시간봉별 행수와 carrier, 공유 원본/IVP buffer, 순차 symbol 준비의 임시 피크, 최종 feature stack, forming/NNA prefix와 cache·두 준비 workspace를 구분합니다. 모든 시간봉에 raw 행수를 반복해서 곱하거나 NNA가 있다는 이유로 입력 전체를 두 배로 계산하지 않습니다. generic/NNA indicator cache는 이 상주·작업 영역을 제외한 잔여 예산을 나눠 사용하며, 단일 필수 이력조차 맞지 않으면 CUDA 입력 할당 전에 거절합니다. 모델 가중치는 loader가 분석 한도에서 이미 차감하므로 별도 항목으로 표시하고 중복 차감하지 않습니다. NNA fixed/행당 workspace metadata와 bounded batch도 반영하며, metadata가 불완전한 사용자 모델은 `models_without_complete_memory_metadata`에 표시합니다. 이 경우 임의 사용자 forward의 추가 메모리를 정확히 예측했다는 뜻은 아닙니다.
 
 Research는 CPU 모델을 CPU에, GPU 모델을 CUDA에 직접 생성하며 프로세스 공통 모델 cache를 사용하지 않습니다. 엔진 FP64도 신경망은 기본 FP32이고, FP16/8은 별도 명시 선택입니다. 지원하지 않는 장치·모델은 조용히 다른 정밀도로 실행하지 않고 오류를 반환합니다. v1은 원래 6열 interval 입력, v2는 기존 interval/combined 입력 규약을 사용하며 v1에 임의 입력 metadata나 combined scope를 추가하지 않습니다. Live의 추론 경로는 변경하지 않습니다.
 
