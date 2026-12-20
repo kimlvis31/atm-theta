@@ -13,18 +13,99 @@ is synthetic, and an explicit commodity adapter turns actual values of all 17
 indicators plus combined/combined-NNA into target_strategy inputs. Nonfinite
 indicator values contribute zero in that test policy; market rows are untouched.
 All data are fetched once through the existing Research IPC route and reused.
-No files, private strategy copies, result stores, or Live components are used.
+The optional public market archive contains only market rows and symbol precisions.
 """
 import copy
 import hashlib
 import json
 import os
 import time
+import unittest
+import zipfile
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 
 def _emit(event, **values):
     print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
+
+
+_ARCHIVE = Path(__file__).resolve().parent / 'result_benchmark_public_7d' / 'market.zip'
+_START = 1719792000
+_TARGETS = ('kline', 'depth', 'metric', 'aggTrade')
+
+
+def export_public_market(test, ipc, coverage):
+    """Write seven days of public quotes via the read-only Research data manager."""
+    from research.core.cli.gpu_market import fetch_rows
+    markets = coverage(_START, 10080)
+    symbols = list(markets)[:50]
+    test.assertEqual(len(symbols), 50)
+    precision = {s: {k: markets[s][k] for k in ('price','quantity','quote')} for s in symbols}
+    _ARCHIVE.parent.mkdir(exist_ok=True)
+    with zipfile.ZipFile(_ARCHIVE, 'x', zipfile.ZIP_DEFLATED, compresslevel=1) as out, ThreadPoolExecutor(1) as worker:
+        for i, symbol in enumerate(symbols, 1):
+            test.assertRegex(symbol, r'^\w+USDT$')
+            for target in _TARGETS:
+                for day in range(7):
+                    first = _START + day * 86400
+                    request = worker.submit(fetch_rows, ipc, symbol, target, [first,first+1439*60], 90)
+                    while not request.done():
+                        ipc.processFARRs()
+                        time.sleep(.001)
+                    payload = json.dumps(list(request.result().values()), separators=(',',':'), allow_nan=False)
+                    out.writestr(f'{symbol}/{target}/{day}.json', payload)
+            if i % 10 == 0:
+                _emit('PUBLIC_EXPORT', symbols=i)
+        out.writestr('manifest.json', json.dumps(dict(start=_START, markets=precision)))
+    with _ARCHIVE.open('rb') as data:
+        _emit('PUBLIC_ARCHIVE', bytes=_ARCHIVE.stat().st_size, sha256=hashlib.file_digest(data,'sha256').hexdigest())
+
+
+class _PublicMarket:
+    def __init__(self, archive):
+        self.archive = archive
+        manifest = json.loads(archive.read('manifest.json'))
+        self.markets = manifest['markets']
+        if manifest['start'] != _START or len(self.markets) != 50:
+            raise ValueError('Expected 50 public markets starting 2024-07-01 UTC')
+
+    def coverage(self, start, bars):
+        if start != _START or bars > 10080:
+            raise ValueError('Outside archived market range')
+        return self.markets
+
+    def processFARRs(self):
+        pass
+
+    def sendFAR(self, *, targetProcess, functionID, functionParams, farrHandler, farrHandlerThread):
+        symbol, target = functionParams['symbol'], functionParams['target']
+        first, last = functionParams['fetchRange']
+        day, offset = divmod(first-_START, 86400)
+        if (targetProcess != 'DATAMANAGER' or functionID != 'fetchMarketData' or
+                symbol not in self.markets or target not in _TARGETS or not 0 <= day < 7 or
+                offset or not first <= last < first+86400):
+            raise ValueError('Expected a single day of archived public data')
+        rows = json.loads(self.archive.read(f'{symbol}/{target}/{day}.json'))
+        farrHandler('DATAMANAGER', 1, dict(result='SDF', data=[tuple(row) for row in rows if row[0] <= last]))
+        return 1
+
+
+class PublicMarketReplayTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_PUBLIC_REPLAY') == 'confirm', 'Opt-in public market benchmark')
+    def testRegisteredStrategies(self):
+        with zipfile.ZipFile(_ARCHIVE) as archive:
+            ipc = _PublicMarket(archive)
+            measure_registered_search(self, Path(__file__).resolve().parents[2], ipc, ipc.coverage)
+
+
+def _peak_rss():
+    if os.name == 'nt':
+        import psutil
+        return psutil.Process().memory_info().peak_wset
+    import resource
+    import sys
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1024 if sys.platform.startswith('linux') else 1)
 
 
 def observe_registered_inputs(test):
@@ -187,7 +268,6 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
 
 def measure_registered_search(test, project, ipc, coverage):
     """Opt in with ATM_RESEARCH_REGISTERED_SEARCH. Same ordered candidates, own strategy per symbol."""
-    import psutil
     import torch
     from common.trade_core import margin
     from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
@@ -250,6 +330,9 @@ def measure_registered_search(test, project, ipc, coverage):
         memoryLimitMiB=limit,data=dict(market=dict(simulationRange=[start,start+bars*60],
         timeoutSeconds=120,analysisSettingsBySymbol=settings)))
     mixed_engine = os.environ.get('ATM_OPT_SCALE_ENGINE')=='16'
+    paired = os.environ.get('ATM_OPT_SCALE_ENGINE')=='paired'
+    if paired:
+        test.assertEqual(set(bits_list),{32,16})
     if mixed_engine:
         test.assertEqual(bits_list,(16,))
         data.update(enginePrecision=16,analysisPrecision=16,inferencePrecision=16)
@@ -306,9 +389,10 @@ def measure_registered_search(test, project, ipc, coverage):
             replay = create()
             test.assertEqual(float(scores[winner]),float(replay(candidates[winner:winner+1])[0]))
             test.assertEqual(metrics,replay.best_metrics)
-            _emit('REGISTERED_RESULT',bits=bits,bars=bars,width=width,count=count,streamed=stream is not None,
+            _emit('REGISTERED_RESULT',bits=bits,engine_bits=data.get('enginePrecision',32),
+                  bars=bars,width=width,count=count,streamed=stream is not None,
                   prepare_s=prepared-t,seconds=elapsed,symbol_kips=bars*width*count/elapsed/1000,
-                  cuda_peak_bytes=peak,peak_rss=getattr(psutil.Process().memory_info(),'peak_wset',None),
+                  cuda_peak_bytes=peak,peak_rss=_peak_rss(),
                   winner=winner,metrics=metrics,top10=scores.argsort(descending=True,stable=True)[:10].tolist(),
                   single_replay_exact=True)
             return scores.cpu()
@@ -318,6 +402,8 @@ def measure_registered_search(test, project, ipc, coverage):
     results = {}
     with ThreadPoolExecutor(max_workers=1) as worker:
         for bits in bits_list:
+            if paired:
+                data.update(enginePrecision=bits,analysisPrecision=bits,inferencePrecision=bits)
             pending = worker.submit(evaluate,bits)
             while not pending.done():
                 ipc.processFARRs()
@@ -327,7 +413,12 @@ def measure_registered_search(test, project, ipc, coverage):
         fp32, fp16 = results[32],results[16]
         best = int(fp32.argmax())
         delta = (fp32-fp16).abs()
+        nonzero = fp32 != 0
+        relative = delta[nonzero] / fp32[nonzero].abs() * 100
         _emit('REGISTERED_PRECISION',same_winner=best==int(fp16.argmax()),
+            mean_error_percent=float(relative.mean()) if relative.numel() else None,
+            max_error_percent=float(relative.max()) if relative.numel() else None,
+            changed_zero_reference=int(((~nonzero)&(delta!=0)).sum()),
             different_scores=int((delta!=0).sum()),max_score_delta=float(delta.max()),
             winner_regret_percent=100*float(fp32[best]-fp32[fp16.argmax()])/max(abs(float(fp32[best])),1e-30))
 

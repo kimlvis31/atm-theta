@@ -1603,6 +1603,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(reader.terminate, 'MAIN')
+        if os.environ.get('ATM_RESEARCH_EXPORT_PUBLIC') == 'confirm':
+            from test_optimizer_scale import export_public_market
+            return export_public_market(self, source, _scaleMarkets)
         if os.environ.get('ATM_RESEARCH_REGISTERED_SEARCH') == 'confirm':
             from test_optimizer_scale import measure_registered_search
             return measure_registered_search(self, PROJECT, source, _scaleMarkets)
