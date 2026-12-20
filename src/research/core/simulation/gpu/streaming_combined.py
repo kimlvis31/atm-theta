@@ -234,9 +234,15 @@ class CombinedStreamingAnalysis:
             return {'NNA': output[0]}
         return generate
 
-    def prepare(self, raw_by_symbol):
+    def prepare(self, raw_by_symbol, *, should_stop=None):
         from common import auxiliaries, constants
+        def check_stop():
+            if should_stop is not None and should_stop():
+                from ...optimization.parameter_optimizer import OptimizationCancelled
+                raise OptimizationCancelled()
+        check_stop()
         prepared = self.inputs.prepare(raw_by_symbol)
+        check_stop()
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         prepared_rows = self._prepare_rows(prepared)
         outputs = []
@@ -244,6 +250,7 @@ class CombinedStreamingAnalysis:
             engine, histories = self.engines[symbol], self.series[symbol]
             combined = {index: [] for index, feature in enumerate(self.features[symbol]) if feature.source == 'combined'}
             for row, timestamp in enumerate(prepared.timestamps):
+                check_stop()
                 engine.advanceBefore(timestamp + step, returnSnapshot=False)
                 if engine.errors:
                     raise ValueError('GPU combined analysis failed: ' + repr(engine.errors))

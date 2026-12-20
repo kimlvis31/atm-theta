@@ -3,6 +3,27 @@ from research.core.cli.gpu_market import validate_market,fetch_rows
 
 
 class AnalysisBindingTests(unittest.TestCase):
+    def test_combined_callback_and_nna_binding_preserve_configuration(self):
+        from research.core.cli.gpu_market import AnalysisParameterBinding
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.optimization.parameter_optimizer import ParameterSpec
+        configuration = {
+            'VIEW': {'analysisType':'Echo','minInterval':90,'dependencies':[
+                {'source':'analysis','target':'SMA_0','intervalID':0,'referenceLength':2}], 'params':{'scale':1.0}},
+            'MODEL': {'analysisType':'NNA','nnCode':'saved','alpha':.5,'beta':2}}
+        binding = AnalysisParameterBinding((FeatureSpec('view',0,'combined','value','VIEW'),),
+            {0:{'SMA_0':{'nSamples':3}}}, configuration)
+        binding.validate_specs([ParameterSpec('combined.VIEW.params.scale',.5,2,kind='analysis'),
+            ParameterSpec('combined.MODEL.beta',2,4,decimals=0,kind='analysis'),
+            ParameterSpec('0.SMA_0.nSamples',2,4,decimals=0,kind='analysis')])
+        resolved = binding.resolve_combined({'combined.VIEW.params.scale':1.5,'combined.MODEL.beta':4})
+        self.assertEqual(resolved['VIEW']['params']['scale'],1.5)
+        self.assertEqual(resolved['VIEW']['minInterval'],90)
+        self.assertEqual(resolved['MODEL']['nnCode'],'saved')
+        self.assertEqual(configuration['VIEW']['params']['scale'],1.0)
+        with self.assertRaises(ValueError):
+            binding.resolve_combined({'combined.MODEL.nnCode':2})
+
     def binding(self):
         from research.core.cli.gpu_market import AnalysisParameterBinding
         from research.core.simulation.gpu.strategy_registry import registry
@@ -100,6 +121,241 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_module_history_cache_is_bounded_and_cancellable(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.optimization.parameter_optimizer import OptimizationCancelled
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        context = SimpleNamespace(symbols=('BTC',),max_bytes=4096,precisions={'BTC':{}},analysis_parameters={},precision=32,
+            prices=torch.zeros((1,4,4)),timestamps=(0,60,120,180))
+        feature = FeatureSpec('close',0,'kline',5)
+        history = MarketAnalysisBuilder(context, {'BTC':{}})
+        class Engine:
+            def __init__(self,*args,**kwargs): pass
+            def prepare(self,raw): return SimpleNamespace(features=torch.arange(4.)[None,:,None])
+            def clear(self): pass
+        with patch('research.core.optimization.market_analysis.PreparedStreamingAnalysis',side_effect=Engine) as engine:
+            first = history.build_features({'BTC':(feature,)})
+            second = history.build_features({'BTC':(feature,)})
+            self.assertTrue(torch.equal(first,second))
+            self.assertEqual(engine.call_count,1)
+            self.assertEqual((history.hits,history.misses),(1,1))
+            with self.assertRaises(OptimizationCancelled):
+                history.build_features({'BTC':(feature,)},should_stop=lambda:True)
+        history.cache_limit=0
+        history._remember(('evict',),torch.ones(10))
+        self.assertEqual(history.nbytes,0)
+        history.clear()
+        self.assertEqual(len(history.entries),0)
+        self.assertEqual(history.entry_fields,{})
+
+    def test_module_history_selected_fields_order_extension_and_budget(self):
+        from dataclasses import replace
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        context = SimpleNamespace(symbols=('BTC','ETH'),max_bytes=4096,
+            precisions={'BTC':{},'ETH':{}},analysis_parameters={},precision=32,
+            prices=torch.zeros((2,4,4)),timestamps=(0,60,120,180))
+        history = MarketAnalysisBuilder(context, {'BTC':{},'ETH':{}})
+        calls, cleared = [], []
+        class Engine:
+            def __init__(self,context,symbol,features,max_bytes):
+                self.symbol,self.features = symbol,features
+                calls.append((symbol,tuple(feature.field for feature in features)))
+            def prepare(self,raw):
+                # Return a view of wider storage to exercise compact ownership.
+                base = torch.empty((4,len(self.features)+3))
+                for index, feature in enumerate(self.features):
+                    base[:,index] = (100 if self.symbol == 'ETH' else 0) + feature.field
+                return SimpleNamespace(features=base[:,:len(self.features)][None])
+            def clear(self): cleared.append(self.symbol)
+        feature = FeatureSpec('close',0,'kline',5)
+        def build(fields):
+            features = tuple(replace(feature,name=str(index),field=field) for index,field in enumerate(fields))
+            # Mapping insertion order must not reorder the prepared symbols.
+            return history.build_features({'ETH':features,'BTC':features})
+        with patch('research.core.optimization.market_analysis.PreparedStreamingAnalysis',side_effect=Engine):
+            first = build((5,5))
+            torch.testing.assert_close(first[:,:,0],torch.tensor([[5.]*4,[105.]*4]))
+            torch.testing.assert_close(first[:,:,0],first[:,:,1])
+            self.assertEqual(len(calls),2)
+            self.assertEqual(history.nbytes,2*4*4)
+            build((7,5))
+            self.assertEqual(calls[-2:],[('BTC',(5,7)),('ETH',(5,7))])
+            expected = torch.tensor([[[7.,5.]]*4,[[107.,105.]]*4])
+            torch.testing.assert_close(build((7,5)),expected)
+            build((5,))
+            self.assertEqual(len(calls),4)
+            # Returned tensors cannot mutate histories used by later groups.
+            first.fill_(-1)
+            torch.testing.assert_close(build((7,5)),expected)
+            for values in history.entries.values():
+                self.assertEqual(values.untyped_storage().nbytes(),values.numel()*values.element_size())
+            # Oversized new histories preserve smaller reusable entries.
+            history._remember(('oversized',),torch.empty(history.cache_limit//4+1))
+            self.assertEqual(len(history.entries),2)
+            history.cache_limit=0
+            before=len(calls)
+            torch.testing.assert_close(build((7,5,7)),expected[:,:,[0,1,0]])
+            self.assertEqual(len(calls),before)  # Existing entries remain valid until eviction.
+            history._remember(('trim',),torch.ones(1))
+            before=len(calls)
+            torch.testing.assert_close(build((7,5,7)),expected[:,:,[0,1,0]])
+            self.assertEqual(len(calls),before+2)
+            self.assertEqual(history.nbytes,0)
+            self.assertEqual(history.entry_fields,{})
+            self.assertEqual(len(cleared),len(calls))
+        history.clear()
+
+    def test_module_history_nna_reuses_predictions_with_exact_scores_and_dependency_isolation(self):
+        from dataclasses import replace
+        from unittest.mock import patch
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.optimization.parameter_optimizer import OptimizationCancelled
+        from research.core.simulation.gpu.nna import precompute_market_nna
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        class Model:
+            def getDevice(self): return 'cuda'
+            def getNKlines(self): return 4
+            def getInputs(self): return [
+                {'source':'raw','target':'kline','field':'CLOSEPRICE','normalization':'minmax'},
+                {'source':'analysis','target':'SMA_0','intervalID':0,'field':'SMA','normalization':'maxabs'}]
+            def forward(self,inputData): return torch.sigmoid(inputData.mean(dim=(1,2)))[:,None]
+        model = Model()
+        raw = {'BTC':marketRows(257,missing=True)}
+        feature = FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','saved'),),closed=False)
+        context = prepare_market(raw,{'BTC':{'price':8,'quantity':8,'quote':8}},(feature,),
+            precision=32,max_bytes=128*1024*1024,models={'saved':model},
+            analysis_parameters={'BTC':{0:{'SMA_0':{'nSamples':3}}}})
+        history = MarketAnalysisBuilder(context,raw)
+        def build(alpha,beta):
+            selected = replace(feature,parameters=(('nnCode','saved'),('alpha',alpha),('beta',beta)))
+            expected = precompute_market_nna(context,'BTC',dict(selected.parameters))['NNA']
+            with patch.object(model,'forward',wraps=model.forward) as forward:
+                actual = history.build_features({'BTC':(selected,)})[0,:,0]
+            if forward.call_count:
+                self.assertEqual([call.kwargs['inputData'].shape[0] for call in forward.call_args_list],[128,128,1])
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+            self.assertLessEqual(history.nbytes,history.cache_limit)
+            return forward.call_count
+        try:
+            self.assertEqual(build(.5,2),3)
+            self.assertEqual(build(.7,3),0)
+            self.assertEqual(history.inference_hits,1)
+            self.assertEqual(history.inference_misses,1)
+            context.analysis_parameters['BTC'][0]['SMA_0']['nSamples']=5
+            self.assertEqual(build(.7,3),3)
+            # Unrelated analysis settings do not invalidate the input prediction.
+            context.analysis_parameters['BTC'][0]['EMA_0']={'nSamples':9}
+            self.assertEqual(build(.6,4),0)
+            # A replacement model must not reuse the previous model's prediction.
+            model = Model()
+            context.models['saved']=model
+            self.assertEqual(build(.6,4),3)
+            history.clear()
+            self.assertEqual(history.nbytes,0)
+            self.assertEqual(history.entries,{})
+            # Cancellation during inference must not publish a partial cache.
+            history = MarketAnalysisBuilder(context,raw)
+            with patch.object(model,'forward',wraps=model.forward) as forward:
+                with self.assertRaises(OptimizationCancelled):
+                    history.build_features({'BTC':(feature,)},should_stop=lambda:forward.call_count>0)
+            self.assertEqual(history.entries,{})
+            self.assertEqual(history.nbytes,0)
+        finally:
+            history.clear()
+            context.clear()
+
+    def test_streamed_histories_match_full_prefix_reference_and_reuse_other_parameters(self):
+        import torch
+        from dataclasses import replace
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required')
+        tables = marketRows(180,missing=True)
+        # Start in a partial higher candle; include its first and last prefixes.
+        tables = {name:{stamp:row for stamp,row in rows.items() if stamp >= 60} for name,rows in tables.items()}
+        features = (FeatureSpec('raw',0,'indicator','SMA','SMA',(('nSamples',3),)),
+            FeatureSpec('closed',1,'indicator','SMA','SMA',(('nSamples',3),)),
+            FeatureSpec('forming',1,'indicator','SMA','SMA',(('nSamples',3),),closed=False),
+            FeatureSpec('volume',1,'kline',7,closed=False))
+        context = prepare_market({'BTC':tables},{'BTC':{'price':8,'quantity':8,'quote':8}},features,
+            precision=32,max_bytes=128*1024*1024)
+        history = MarketAnalysisBuilder(context,{'BTC':tables})
+        try:
+            reference = context.build_features({'BTC':features})
+            actual = history.build_features({'BTC':features})
+            torch.testing.assert_close(actual,reference,rtol=0,atol=0,equal_nan=True)
+            misses = history.misses
+            changed = (replace(features[0],parameters=(('nSamples',5),)), *features[1:])
+            actual = history.build_features({'BTC':changed})
+            torch.testing.assert_close(actual,context.build_features({'BTC':changed}),rtol=0,atol=0,equal_nan=True)
+            self.assertEqual(history.misses,misses+1)
+            self.assertGreaterEqual(history.hits,3)
+            self.assertLessEqual(history.nbytes,history.cache_limit)
+        finally:
+            history.clear()
+            context.clear()
+
+    def test_combined_scheduler_matches_streaming_and_is_fresh_for_each_group(self):
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec, CombinedSpec, StrategyRegistry
+        from research.core.simulation.gpu.streaming_combined import CombinedStreamingAnalysis
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        from common import constants
+        registry = StrategyRegistry()
+        def generate(timestamp,dataRaw,dataAggregated,dataCombined,scale):
+            row = next(reversed(dataRaw['kline'].values()))
+            return {'value':row[constants.KLINDEX_CLOSEPRICE] * scale}
+        registry.register_combined(CombinedSpec('Echo',('value',),generate))
+        configuration = {'VIEW':{'analysisType':'Echo','minInterval':90,'dependencies':[
+            {'source':'raw','target':'kline','referenceLength':1}],'params':{'scale':1.0}},
+            'MODEL':{'analysisType':'NNA','nnCode':'saved','alpha':.5,'beta':2}}
+        class Model:
+            def getAnalysisScope(self): return 'combined'
+            def getDevice(self): return 'cuda'
+            def getMinInterval(self): return 90
+            def getNKlines(self): return 2
+            def getInputs(self): return [dict(source='combined',target='VIEW',field='value',normalization='minmax')]
+            def forward(self,inputData): return inputData[:,-1,:1] * .25 + .5
+        models = {'saved':Model()}
+        features = {'BTC':(FeatureSpec('combined',0,'combined','value','VIEW'),
+                           FeatureSpec('score',0,'combined','NNA','MODEL'))}
+        raw, precisions = {'BTC':marketRows(12)}, {'BTC':{'price':8,'quantity':8,'quote':8}}
+        context = prepare_market(raw,precisions,features['BTC'],models=models,precision=32,max_bytes=128*1024*1024)
+        history = MarketAnalysisBuilder(context,raw,registry=registry,combined={'BTC':configuration})
+        try:
+            baseline = CombinedStreamingAnalysis(precisions,features,configuration={'BTC':configuration},registry=registry,
+                models=models,precision=32,max_bytes=128*1024*1024)
+            try: expected = baseline.prepare(raw).features
+            finally: baseline.clear()
+            actual = history.build_features(features)
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+            again = history.build_features(features)
+            torch.testing.assert_close(again,expected,rtol=0,atol=0,equal_nan=True)
+            self.assertGreater(history.hits,0)
+            history.combined['BTC']['VIEW']['params']['scale']=2.0
+            doubled = history.build_features(features)
+            torch.testing.assert_close(doubled[:,:,0],expected[:,:,0]*2,rtol=0,atol=0,equal_nan=True)
+        finally:
+            history.clear()
+            context.clear()
+
     def test_selected_precision_uses_safe_market_buffers(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -115,7 +371,7 @@ class MarketTests(unittest.TestCase):
              patch.object(gpu_market,'fetch_rows',return_value={0:(0,59),60:(60,119)}),\
              patch.object(pipeline,'build_analysis',return_value=output) as build,\
              patch.object(precision,'DATATYPE_PRECISION',64):
-            for selected,storage in (('FP16',32),(32,32),(64,64)):
+            for selected,storage in (('FP16',16),(32,32),(64,64)):
                 job['input']['precision']=selected
                 gpu_market.load_market(job,object())
                 self.assertEqual(build.call_args.kwargs['precision'],storage)
@@ -126,12 +382,13 @@ class MarketTests(unittest.TestCase):
         import torch
         from research.core.cli import gpu_market
         from research.core.simulation.gpu import pipeline,nna,strategy_registry
+        from test_gpu_analysis import marketRows
         features = (strategy_registry.FeatureSpec('indicator',0,'indicator','MST','MST'),
                     strategy_registry.FeatureSpec('signal',0,'indicator','NNA','NNA'))
         spec = SimpleNamespace(features=features,build=lambda project:'strategy')
         configs = [SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)]
         context = SimpleNamespace(symbols=('BTCUSDT',),timestamps=(0,60),depth=None,
-            prices=torch.ones((1,2,4)),clear=Mock())
+            prices=torch.ones((1,2,4)),clear=Mock(),max_bytes=256*1024*1024)
         def calculate(selected,should_stop=None):
             parameters = context.analysis_parameters['BTCUSDT'][0]
             self.assertEqual(parameters['MST_0']['nSamples'],7)
@@ -147,8 +404,10 @@ class MarketTests(unittest.TestCase):
              patch.object(nna,'load_nna_models',return_value={'saved_model':object()}),\
              patch.object(nna,'nna_requirements',return_value=({'kline'}, {0})),\
              patch.object(torch.cuda,'memory_allocated',return_value=0),\
-             patch.object(gpu_market,'fetch_rows',return_value={0:(0,59),60:(60,119)}),\
-             patch.object(pipeline,'prepare_market',return_value=context):
+             patch.object(gpu_market,'fetch_rows',side_effect=lambda ipc,symbol,target,*args:marketRows(2)[target]),\
+             patch.object(pipeline,'prepare_market',return_value=context),\
+             patch('research.core.optimization.market_analysis.MarketAnalysisBuilder.build_features',
+                   side_effect=lambda selected,should_stop=None: context.build_features(selected,should_stop=should_stop)):
             _,analysis,builder,_ = gpu_market.load_market(job,object())
             self.assertIsNone(analysis)
             builder({'BTCUSDT':{'0.MST_0.nSamples':7.,'0.NNA_0.alpha':.25}})
@@ -260,3 +519,134 @@ class MarketTests(unittest.TestCase):
         with patch.object(gpu_market.time, 'monotonic', side_effect=[0, 100]):
             self.assertEqual(list(fetch_rows(ipc, 'BTCUSDT', 'kline', [0, 0], 1, resume)), [0])
         self.assertFalse(hasattr(ipc, 'detached'))
+
+
+class MarketAnalysisFullCoverageTests(unittest.TestCase):
+    """Compare optimization histories with the existing full-history CUDA path."""
+
+    def test_all_17_analysis_fp16_fp32_match_legacy_cache_and_search(self):
+        import copy
+        import torch
+        from research.core.cli.gpu_market import AnalysisParameterBinding
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.optimization.parameter_optimizer import ParameterSpec
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import PRECISIONS, marketRows
+        from test_gpu_indicator_profile import ProfileModel, settings
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required')
+
+        cases = copy.deepcopy(settings())
+        cases['NNA'].update(alpha=.5, beta=2)
+        self.assertEqual(len(cases), 17)
+        self.assertEqual(set(cases), set(_PACKAGES) | {'NNA'})
+        changes = {code: ('nSamples', 9) for code in cases if 'nSamples' in cases[code]}
+        changes.update(IVP=('nSamples', 7), STS=('OSCScale', 1.25),
+                       PSAR=('acceleration', .01), SWING=('swingRange', .04),
+                       MMACD=('signal_nSamples', 6), NNA=('alpha', .75))
+        self.assertEqual(set(changes), set(cases))
+        specs, columns = [], {}
+        for code in cases:
+            fields = ('NNA',) if code == 'NNA' else _PACKAGES[code][1]
+            columns[code] = slice(len(specs), len(specs) + len(fields))
+            specs.extend(FeatureSpec(code + '_' + field, 0, 'indicator', field, code,
+                         tuple(cases[code].items()), closed=code != 'NNA') for field in fields)
+        self.assertEqual(len(specs), 74)
+        binding = AnalysisParameterBinding(specs, {0: {code + '_0': params for code, params in cases.items()}})
+        ranges = []
+        for code, (parameter, changed) in changes.items():
+            default = cases[code][parameter]
+            ranges.append(ParameterSpec('0.' + code + '_0.' + parameter,
+                min(default, changed), max(default, changed),
+                decimals=0 if type(default) is int else 3, kind='analysis'))
+        binding.validate_specs(ranges)
+        raw = {'TEST': marketRows(96)}
+        models = {'profile': ProfileModel()}
+        base_settings = binding.resolve({})
+        base_features = {'TEST': binding.bind({})}
+
+        def compare(actual, expected, precision, phase, report):
+            self.assertEqual(tuple(actual.shape), (1, 96, len(specs)))
+            self.assertEqual(actual.dtype, torch.float32)
+            for code, selection in columns.items():
+                with self.subTest(precision=precision, phase=phase, analysis=code):
+                    left, right = actual[:, :, selection], expected[:, :, selection]
+                    finite = torch.isfinite(left) & torch.isfinite(right)
+                    delta = (left[finite] - right[finite]).abs()
+                    maximum = delta.max().item() if delta.numel() else 0.
+                    nan_mismatch = int((torch.isnan(left) != torch.isnan(right)).sum().item())
+                    if code in report:
+                        print('MARKET_ANALYSIS_PARITY', 'precision=' + str(precision),
+                              'phase=' + phase, 'module=' + code,
+                              'fields=' + str(left.shape[-1]), 'finite=' + str(int(finite.sum().item())),
+                              'max_abs_diff=' + str(maximum), 'nan_mismatch=' + str(nan_mismatch), flush=True)
+                    torch.testing.assert_close(left, right, rtol=0, atol=0, equal_nan=True,
+                        msg='precision=%s phase=%s module=%s' % (precision, phase, code))
+
+        for precision in (16, 32):
+            with self.subTest(precision=precision):
+                context = prepare_market(raw, {'TEST': PRECISIONS}, base_features['TEST'],
+                    precision=precision, models=models, analysis_parameters={'TEST': base_settings},
+                    max_bytes=128 * 1024 * 1024)
+                builder = MarketAnalysisBuilder(context, raw)
+                try:
+                    expected = context.build_features(base_features)
+                    initial = builder.build_features(base_features)
+                    compare(initial, expected, precision, 'initial', cases)
+                    # Every module, including IVP, must exercise actual values.
+                    for code, selection in columns.items():
+                        self.assertTrue(bool(torch.isfinite(expected[:, :, selection]).any()), code)
+                    self.assertEqual(builder.misses, 17)
+                    self.assertEqual(builder.hits, 0)
+                    self.assertEqual((builder.inference_hits, builder.inference_misses), (0, 1))
+                    misses, hits = builder.misses, builder.hits
+                    compare(builder.build_features(base_features), expected, precision, 'cache', cases)
+                    self.assertEqual(builder.misses, misses)
+                    self.assertEqual(builder.hits - hits, len(cases))
+                    original_entries = dict(builder.entries)
+                    for code, (parameter, value) in changes.items():
+                        name = '0.' + code + '_0.' + parameter
+                        selected = {name: value}
+                        resolved = binding.resolve(selected)
+                        self.assertEqual(resolved[0][code + '_0'][parameter], value)
+                        self.assertEqual(binding.settings, base_settings)
+                        context.analysis_parameters = {'TEST': resolved}
+                        changed_features = {'TEST': binding.bind(selected)}
+                        misses, hits = builder.misses, builder.hits
+                        inference_hits = builder.inference_hits
+                        changed = builder.build_features(changed_features)
+                        compare(changed, context.build_features(changed_features), precision,
+                                'change:' + name, {code, 'NNA'})
+                        # NNA keys include the complete resolved dependency
+                        # settings, so every other module change also refreshes
+                        # its score. Raw-only ProfileModel inputs keep inference
+                        # reusable across all these analysis/alpha changes.
+                        new_modules = 1 if code == 'NNA' else 2
+                        self.assertEqual(builder.misses - misses, new_modules)
+                        self.assertEqual(builder.hits - hits, len(cases) - new_modules)
+                        self.assertEqual(builder.inference_misses, 1)
+                        self.assertEqual(builder.inference_hits - inference_hits, 1)
+                        self.assertTrue(bool(torch.isfinite(changed[:, :, columns[code]]).any()), code)
+                        for key, output in original_entries.items():
+                            self.assertIs(builder.entries[key], output)
+                        misses, hits = builder.misses, builder.hits
+                        inference_hits = builder.inference_hits
+                        compare(builder.build_features(changed_features), changed, precision,
+                                'changed-cache:' + name, {code})
+                        self.assertEqual(builder.misses, misses)
+                        self.assertEqual(builder.hits - hits, len(cases))
+                        self.assertEqual(builder.inference_hits, inference_hits)
+                        context.analysis_parameters = {'TEST': binding.resolve({})}
+                        hits = builder.hits
+                        compare(builder.build_features(base_features), expected, precision,
+                                'restore:' + name, {code})
+                        self.assertEqual(builder.misses, misses)
+                        self.assertEqual(builder.hits - hits, len(cases))
+                        self.assertEqual(builder.inference_hits, inference_hits)
+                        self.assertEqual(builder.inference_misses, 1)
+                    self.assertLessEqual(builder.nbytes, builder.cache_limit)
+                finally:
+                    builder.clear()
+                    context.clear()

@@ -133,7 +133,8 @@ def prepare(project, name, kind):
             if 'market' not in paths:
                 raise ValueError('Indicator parameter search requires data.market raw histories; fixed exports cannot be recalculated')
             from .gpu_market import AnalysisParameterBinding
-            binding = AnalysisParameterBinding(strategySpec.features, paths['market'].get('analysisSettings'))
+            binding = AnalysisParameterBinding(strategySpec.features, paths['market'].get('analysisSettings', {}),
+                                               paths['market'].get('combinedSettings'))
             binding.validate_specs(space.specs)
         if data['strategy']=='sma':
             samples=[spec for spec in space.specs if spec.kind=='analysis']
@@ -458,6 +459,8 @@ class OptimizationJobs:
             for record in result.records:
                 strategyParams = {**record['tradeParams'].get('shared', {}), **record['tradeParams'].get(symbol, {})}
                 analysisParams = {**record['modelParams'].get('shared', {}), **record['modelParams'].get(symbol, {})}
+                combinedParams = (builder.resolve_combined_settings({symbol: analysisParams})[symbol]
+                    if builder is not None and callable(getattr(builder, 'resolve_combined_settings', None)) else {})
                 if builder is not None and callable(getattr(builder, 'resolve_settings', None)):
                     analysisParams = builder.resolve_settings({symbol: analysisParams})[symbol]
                 records.append({**record,
@@ -470,6 +473,9 @@ class OptimizationJobs:
                     settings['analysisParameters'] = analysisParams
                 else:
                     settings['analysisParameters'] = analysisParams
+                if combinedParams:
+                    records[-1]['modelParams']['combined'] = combinedParams
+                    settings['combinedParameters'] = combinedParams
             descriptor = {}
             if 'exports' in job['paths']:
                 descriptor = read_json(job['paths']['exports'][index][1])

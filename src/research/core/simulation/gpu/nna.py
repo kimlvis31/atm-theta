@@ -159,8 +159,7 @@ def infer_windows(model, windows):
     return predictions.to(torch.float32).contiguous(), valid.to(torch.uint8)
 
 
-def precompute_market_nna(context, symbol, params, *, should_stop = None,
-                          batch_size = 128, max_batch_bytes = 16 * 1024 * 1024):
+def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
     code = params.get('nnCode')
     model = context.models.get(code)
     if model is None:
@@ -178,6 +177,40 @@ def precompute_market_nna(context, symbol, params, *, should_stop = None,
     capacity = min(batch_size, max_batch_bytes // (window * fields * 24 + 8))
     if capacity < 1:
         raise MemoryError('GPU NNA window exceeds batch memory budget')
+    return model, capacity
+
+
+def precompute_market_nna_predictions(context, symbol, params, *, should_stop = None,
+                                      batch_size = 128, max_batch_bytes = 16 * 1024 * 1024):
+    """Retain inference results without changing the canonical inference batches."""
+    model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
+    predictions = torch.empty((len(context.timestamps), 1), dtype=torch.float32, device=context.prices.device)
+    valid = torch.empty(len(context.timestamps), dtype=torch.uint8, device=context.prices.device)
+    for start in range(0, len(context.timestamps), capacity):
+        if should_stop is not None and should_stop():
+            from ...optimization.parameter_optimizer import OptimizationCancelled
+            raise OptimizationCancelled()
+        count = min(capacity, len(context.timestamps) - start)
+        windows = market_windows(context, symbol, model, range(start, start + count), should_stop=should_stop)
+        predicted, usable = infer_windows(model, windows)
+        predictions[start:start+count] = predicted
+        valid[start:start+count] = usable
+    return predictions, valid
+
+
+def precompute_market_nna(context, symbol, params, *, should_stop = None,
+                          batch_size = 128, max_batch_bytes = 16 * 1024 * 1024,
+                          predictions = None):
+    model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
+    alpha, beta = params.get('alpha', .5), params.get('beta', 2)
+    if predictions is not None:
+        if (not isinstance(predictions, tuple) or len(predictions) != 2 or
+                any(not isinstance(value, torch.Tensor) for value in predictions) or
+                predictions[0].shape != (len(context.timestamps), 1) or
+                predictions[1].shape != (len(context.timestamps),) or
+                predictions[0].dtype != torch.float32 or predictions[1].dtype != torch.uint8 or
+                any(value.device != context.prices.device or not value.is_contiguous() for value in predictions)):
+            raise ValueError('GPU NNA predictions require aligned contiguous float32 predictions and uint8 validity')
     output = context.prices.new_full((len(context.timestamps),), float('nan'))
     path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
     source = ('typedef ' + ('double' if context.precision == 64 else 'float') + ' real;\n' +
@@ -185,9 +218,15 @@ def precompute_market_nna(context, symbol, params, *, should_stop = None,
               _HEADER + path.read_text(encoding = 'utf-8'))
     score = compile_kernel(source, 'score_nna', device = output.device)
     for start in range(0, len(context.timestamps), capacity):
+        if should_stop is not None and should_stop():
+            from ...optimization.parameter_optimizer import OptimizationCancelled
+            raise OptimizationCancelled()
         count = min(capacity, len(context.timestamps) - start)
-        windows = market_windows(context, symbol, model, range(start, start + count), should_stop = should_stop)
-        predictions, valid = infer_windows(model, windows)
-        score((count + 127) // 128, 128, (predictions, valid, output, ctypes.c_int(count), ctypes.c_int(start),
+        if predictions is None:
+            windows = market_windows(context, symbol, model, range(start, start + count), should_stop = should_stop)
+            predicted, valid = infer_windows(model, windows)
+        else:
+            predicted, valid = (values[start:start+count] for values in predictions)
+        score((count + 127) // 128, 128, (predicted, valid, output, ctypes.c_int(count), ctypes.c_int(start),
               ctypes.c_double(alpha), ctypes.c_int(beta)))
     return {'NNA': output}

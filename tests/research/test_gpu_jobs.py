@@ -12,6 +12,58 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_nna_dependency_binding_accepts_saved_settings_for_shared_and_symbol_scopes(self):
+        import json
+        from research.core.cli.gpu_market import AnalysisParameterBinding
+        from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        settings = {'0':{'NNA_0':{'nnCode':'saved','alpha':.5,'beta':2},'SMA_0':{'nSamples':3}}}
+        combined = {'MODEL':{'analysisType':'NNA','nnCode':'saved','alpha':.5,'beta':2}}
+        for is_combined in (False,True):
+            features = ((FeatureSpec('score',0,'combined','NNA','MODEL'),) if is_combined else
+                        (FeatureSpec('score',0,'indicator','NNA','NNA'),))
+            binding = AnalysisParameterBinding(features,settings,combined if is_combined else {})
+            specs = [ParameterSpec('0.SMA_0.nSamples',2,5,decimals=0,kind='analysis',scope=symbol)
+                     for symbol in ('BTC','ETH')]
+            score_name = 'combined.MODEL.alpha' if is_combined else '0.NNA_0.alpha'
+            specs.append(ParameterSpec(score_name,.1,.9,kind='analysis'))
+            space = ParameterSpace(specs,('BTC','ETH'))
+            binding.validate_specs(space.specs)
+            values = space.for_symbols([3,5,.7],'analysis')
+            for symbol,period in (('BTC',3),('ETH',5)):
+                resolved = binding.resolve(values[symbol])
+                resolved_combined = binding.resolve_combined(values[symbol])
+                self.assertEqual(resolved[0]['SMA_0']['nSamples'],period)
+                rebound = AnalysisParameterBinding(features,json.loads(json.dumps(resolved)),
+                    json.loads(json.dumps(resolved_combined)))
+                self.assertEqual(rebound.resolve({}),resolved)
+                self.assertEqual(rebound.resolve_combined({}),resolved_combined)
+            self.assertEqual(settings['0']['SMA_0']['nSamples'],3)
+            self.assertEqual(combined['MODEL']['alpha'],.5)
+
+    def test_combined_market_search_validates_callback_parameter_binding(self):
+        from types import SimpleNamespace
+        from research.core.simulation.gpu import strategy_registry
+        from research.core.simulation.gpu.strategies import target_strategy
+        project = Path(__file__).resolve().parents[2]
+        path = project/'scripts/research/optimization/example.json'
+        feature = strategy_registry.FeatureSpec('view',0,'combined','value','VIEW')
+        spec = SimpleNamespace(features=(feature,),parameter_names=('scale',),build=lambda project:target_strategy())
+        data = {'strategy':'combined_test','symbols':{'BTCUSDT':{}},'parameterSpecs':[
+            {'name':'scale','minimum':.1,'maximum':1},
+            {'name':'combined.VIEW.params.scale','minimum':.5,'maximum':2,'kind':'analysis'}],
+            'data':{'market':{'simulationRange':[0,600], 'combinedSettings':{
+                'VIEW':{'analysisType':'Echo','minInterval':90,'dependencies':[
+                    {'source':'raw','target':'kline','referenceLength':1}],'params':{'scale':1.0}}}}}}
+        with mock.patch.object(gpu_jobs,'safe_path',return_value=path),\
+             mock.patch.object(gpu_jobs,'read_json',return_value=data),\
+             mock.patch.object(strategy_registry,'load_registry',return_value=SimpleNamespace(resolve=lambda name:spec)):
+            job = gpu_jobs.prepare(project,'example.json','optimization')
+            self.assertEqual(job['kind'],'optimization')
+            data['parameterSpecs'][1]['name']='combined.VIEW.params.missing'
+            with self.assertRaises(ValueError):
+                gpu_jobs.prepare(project,'example.json','optimization')
+
     def test_explicit_precision_and_defaults_are_independent_of_global_precision(self):
         from research.core.simulation.gpu import precision
         project=Path(__file__).resolve().parents[2]
@@ -116,6 +168,80 @@ class GPUJobLifecycleTests(unittest.TestCase):
 
 
 class GPUActualWorkerTests(unittest.TestCase):
+    def test_market_cli_strategy_only_and_joint_search_save_reusable_symbol_settings(self):
+        from copy import deepcopy
+        import time
+        import torch
+        from research.core.cli.gpu_market import AnalysisParameterBinding
+        from research.core.simulation.gpu.strategy_registry import load_registry, StrategySpec, FeatureSpec
+        from research.core.simulation.gpu.strategies import target_strategy
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available():self.skipTest('CUDA is required')
+        project = Path(__file__).resolve().parents[2]
+        registry = load_registry(project)
+        features = (FeatureSpec('direction',0,'kline',5), FeatureSpec('exposure',0,'indicator','SMA','SMA'))
+        registry.register(StrategySpec('indicator_target',lambda project:target_strategy(),('scale',),features))
+        rows = marketRows(160)
+        class IPC:
+            def sendFAR(self, **request):
+                params = request['functionParams']
+                first,last = params['fetchRange']
+                request['farrHandler']('DATAMANAGER',1,{'result':'SDF',
+                    'data':[row for stamp,row in rows[params['target']].items() if first<=stamp<=last]})
+                return 1
+        console = mock.Mock();console.pathProject=str(project);console.ipcA=IPC()
+        console._closed=threading.Event();console._shutdownRequested=threading.Event();console._commands=queue.Queue()
+        commands = ResearchCommands(console)
+        self.addCleanup(commands.cancelInputs)
+        async def ask(prompt):return 'yes'
+        for mode in ('strategy_only','joint_shared','joint_symbols'):
+            with self.subTest(mode=mode):
+                specs = [{'name':'scale','minimum':.001,'maximum':.005,'decimals':3}]
+                if mode == 'joint_shared':
+                    specs.append({'name':'0.SMA_0.nSamples','minimum':3,'maximum':5,'decimals':0,'kind':'analysis'})
+                elif mode == 'joint_symbols':
+                    specs += [{'name':'0.SMA_0.nSamples','minimum':period,'maximum':period,'decimals':0,
+                               'kind':'analysis','scope':symbol} for symbol,period in (('BTCUSDT',3),('ETHUSDT',5))]
+                data = {'jobCode':'market_'+mode,'strategy':'indicator_target','precision':32,
+                    'symbols':{symbol:{'allocation_ratio':.5,'market_fee':0,'limit_fee':0}
+                               for symbol in ('BTCUSDT','ETHUSDT')},'parameterSpecs':specs,
+                    'data':{'market':{'simulationRange':[0,160*60],
+                                     'analysisSettings':{'0':{'SMA_0':{'nSamples':3}}}}},
+                    'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1},
+                    'memoryLimitMiB':256}
+                original = deepcopy(data)
+                # Only the file/storage boundary and trusted metadata are supplied
+                # in memory; CLI validation, IPC adapter, indicators, optimizer and
+                # account kernels run through their existing public interfaces.
+                with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name),\
+                     mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)),\
+                     mock.patch('research.core.simulation.gpu.strategy_registry.load_registry',return_value=registry),\
+                     mock.patch('research.core.optimization.results.OptimizationResultStore.exists',return_value=False),\
+                     mock.patch('research.core.optimization.results.OptimizationResultStore.save',
+                                side_effect=lambda code,time,results:{'rCode':code,'time':time,'results':results}):
+                    self.assertTrue(asyncio.run(commands.readCommand('optimization start --file memory_market.json',ask)))
+                    event,token=console._commands.get_nowait()
+                    self.assertEqual(event,'research-launch')
+                    commands.dispatchLaunch(token)
+                    manager=commands._optimization.manager
+                    deadline=time.monotonic()+60
+                    while manager.status()['state'] not in ('completed','failed','cancelled') and time.monotonic()<deadline:
+                        threading.Event().wait(.01)
+                    self.assertEqual(manager.status()['state'],'completed',manager.status())
+                    saved=commands._optimization.result()
+                for index,symbol in enumerate(data['symbols']):
+                    target=saved['results'][str(index)]
+                    resolved=target['config']['analysisParameters']
+                    self.assertEqual(target['bestResult']['modelParams']['analysis'],resolved)
+                    # The saved existing settings format can be rebound directly.
+                    import json
+                    rebound=AnalysisParameterBinding(features,json.loads(json.dumps(resolved)))
+                    self.assertEqual(rebound.resolve({}),resolved)
+                    if mode != 'joint_shared':
+                        self.assertEqual(resolved[0]['SMA_0']['nSamples'],5 if mode=='joint_symbols' and index==1 else 3)
+                    self.assertGreater(target['bestResult']['score'],0)
+                self.assertEqual(data,original)
+
     def test_existing_export_sma_worker_from_memory_npy(self):
         import numpy
         import torch

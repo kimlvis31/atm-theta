@@ -171,7 +171,8 @@ class SimulationPlan:
     largest_group: int
     analysis_tensor_bytes: int
     estimated_gpu_additional_bytes: int
-    estimation_note: str = 'Excludes analysis-builder scratch, kernel-local order scratch, CUDA compilation, and allocator overhead.'
+    builder_workspace_bytes: int = 0
+    estimation_note: str = 'Includes declared builder workspace; excludes undeclared builder scratch, kernel-local order scratch, CUDA compilation, and allocator overhead.'
 
 
 class SimulationObjective:
@@ -264,9 +265,12 @@ class SimulationObjective:
         configurationBytes = symbols * (14 + 4 * tiers) * itemSize
         priceCopy = 0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else (
             self.prices.numel() * itemSize)
-        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy
+        workspace = inspect.getattr_static(self.analysisBuilder, 'workspace_bytes', 0)
+        if type(workspace) is not int or workspace < 0:
+            raise ValueError('Analysis builder workspace_bytes must be a nonnegative integer.')
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy + workspace
         return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None else len(sizes) * symbols * bars,
-                              largest, analysisBytes, additional)
+                              largest, analysisBytes, additional, workspace)
 
     def __call__(self, candidates, *, should_stop = None):
         def checkStop():

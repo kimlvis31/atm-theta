@@ -655,6 +655,189 @@ def _scaleMarkets(start, minutes):
     return eligible
 
 
+def _originalMarketLoader():
+    """Read the unmodified reference builder without changing the checkout."""
+    import subprocess
+    path = 'src/research/core/cli/gpu_market.py'
+    source = subprocess.check_output(['git','show','f672cb9:'+path], cwd=PROJECT)
+    original = dict(__name__='research.core.cli.original_gpu_market', __package__='research.core.cli')
+    exec(compile(source, path, 'exec'), original)
+    print('PORTFOLIO_SEARCH_BUILDER f672cb9', flush=True)
+    return original['load_market']
+
+
+def _measurePortfolioSearch(test, ipc, width):
+    """Time a complete, identical multi-market objective before and after changes."""
+    from concurrent.futures import ThreadPoolExecutor
+    from statistics import median
+    import hashlib
+    import torch
+    from research.core.cli import gpu_jobs
+    from research.core.cli.gpu_market import validate_market
+    from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec, ScoreConfig, SimulationObjective
+    from research.core.simulation.gpu.engine import SymbolConfig
+    from research.core.simulation.gpu.strategy_registry import load_registry
+    test.assertIn(width, (10, 30, 50))
+    bits = int(os.environ.get('ATM_RESEARCH_SEARCH_BITS', '32'))
+    test.assertIn(bits, (16, 32))
+    bars, count = 1440, 52000
+    markets = _scaleMarkets(1719792000, bars)
+    symbols = list(markets)[:width]
+    test.assertEqual(len(symbols), width)
+    job = gpu_jobs.prepare(PROJECT, 'example_pathfinder_market.json', 'optimization')
+    job['ipcA'] = ipc
+    data = job['input']
+    data['symbols'] = {s:dict(isolated=True, leverage=1, allocation_ratio=1/width,
+        price_precision=markets[s]['price'], quantity_precision=markets[s]['quantity'],
+        quote_precision=markets[s]['quote']) for s in symbols}
+    data['precision'] = bits
+    data['initialBalance'] = 100000.
+    data['data']['market']['simulationRange'][1] = '2024-07-02T00:00:00Z'
+    job['configs'] = [SymbolConfig(**settings) for settings in data['symbols'].values()]
+    for config in job['configs']:
+        config.values()
+    job['paths']['market'] = validate_market(data)
+    test.assertEqual(gpu_jobs._require_job_precision(job, 'optimization'), bits)
+    from research.core.cli.gpu_market import load_market
+    paired = os.environ.get('ATM_RESEARCH_PAIRED_BUILDERS') == 'confirm'
+    if paired or os.environ.get('ATM_RESEARCH_ORIGINAL_BUILDER') == 'confirm':
+        original = _originalMarketLoader()
+        if not paired:
+            load_market = original
+    torch.cuda.synchronize()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        future = worker.submit(load_market, job, ipc)
+        while not future.done():
+            ipc.processFARRs()
+            test.assertLess(time.perf_counter()-start, 600)
+            time.sleep(.001)
+        prices, analysis, builder, strategy = future.result()
+    if callable(getattr(builder, 'close', None)):
+        test.addCleanup(builder.close)
+    test.assertIsNone(analysis)
+    test.assertEqual(tuple(prices.shape), (width,bars,4))
+    names = load_registry(PROJECT).resolve(data['strategy']).parameter_names
+    specs = [ParameterSpec(**(dict(item, decimals=5) if item['name']=='MST_Deadzone' else item))
+             for item in data['parameterSpecs']]
+    space = ParameterSpace(specs, symbols)
+    limit = data['memoryLimitMiB'] * 1024**2
+    def guard(plan):
+        free, _ = torch.cuda.mem_get_info()
+        test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(int(free*.75),
+            limit-(torch.cuda.memory_allocated()-base)))
+    call = SimulationObjective(space, prices, job['configs'], strategy_parameters=names,
+        analysis_builder=builder, strategy=strategy, scoring=ScoreConfig(**data['scoring']),
+        initial_balance=data['initialBalance'], memory_limit_bytes=limit, plan_callback=guard,
+        record_metrics=True, timestamps=job['_timestamps'], precision=bits)
+    if callable(getattr(builder, 'close', None)):
+        builder.memory_check = lambda: guard(call.last_plan)
+    index = torch.arange(count, device='cuda')
+    rows = torch.tensor(space.minimum, device='cuda', dtype=torch.float64).repeat(count,1)
+    rows[:,space.indices['analysis','5.MST_0.nSamples','shared']] = 3 + index % 6
+    rows[:,space.indices['analysis','0.STS.MMACDFast','shared']] = 3 + (index // 6) % 3
+    rows[:,space.indices['strategy','MST_Deadzone','shared']] = (5000+(index//18)*5).double()/100000
+    torch.cuda.synchronize()
+    prepared = time.perf_counter()-start
+    times = []
+    print('PORTFOLIO_SEARCH_INPUT', width, bits, prepared, symbols, flush=True)
+    if paired:
+        # Interleave unchanged objectives on the same device. Keep every candidate,
+        # configuration and row, including the original ordering inside each group.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(original, job, ipc)
+            while not future.done():
+                ipc.processFARRs()
+                test.assertLess(time.perf_counter()-start, 600)
+                time.sleep(.001)
+            previous_prices, _, previous_builder, previous_strategy = future.result()
+        test.addCleanup(previous_builder.close)
+        test.assertTrue(torch.equal(prices, previous_prices))
+        previous = SimulationObjective(space, previous_prices, job['configs'], strategy_parameters=names,
+            analysis_builder=previous_builder, strategy=previous_strategy, scoring=ScoreConfig(**data['scoring']),
+            initial_balance=data['initialBalance'], memory_limit_bytes=limit, plan_callback=guard,
+            record_metrics=True, timestamps=job['_timestamps'], precision=bits)
+        previous_builder.memory_check = lambda: guard(previous.last_plan)
+        def measured(objective, candidates):
+            torch.cuda.synchronize()
+            tick = time.perf_counter()
+            values = objective(candidates)
+            torch.cuda.synchronize()
+            return values, time.perf_counter()-tick
+        # First pass includes fresh analysis. Reverse the order for each group on the second cycle.
+        first, cold_old = measured(previous, rows)
+        current, cold_new = measured(call, rows)
+        test.assertTrue(torch.equal(first, current))
+        print('PAIRED_FIRST', bits, cold_old, cold_new, flush=True)
+        grouped = [rows[i::18].contiguous() for i in range(18)]
+        for cycle in range(2):
+            timing = [0., 0.]
+            for group, candidates in enumerate(grouped):
+                pair = [None, None]
+                for which in ((group+cycle)%2, (group+cycle+1)%2):
+                    pair[which], duration = measured((previous, call)[which], candidates)
+                    timing[which] += duration
+                test.assertTrue(torch.equal(pair[0], pair[1]))
+                test.assertTrue(torch.equal(pair[1], first[group::18]))
+            print('PAIRED_GROUPS', bits, cycle, *timing, flush=True)
+        return
+    for repeat in range(4):
+        tick = time.perf_counter()
+        scores = call(rows)
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter()-tick
+        test.assertEqual(call.last_plan.analysis_groups, 18)
+        test.assertTrue(torch.isfinite(scores).any().item())
+        if repeat:
+            test.assertTrue(torch.equal(scores, reference))
+            times.append(elapsed)
+        else:
+            reference = scores.clone()
+            first = elapsed
+        print('PORTFOLIO_SEARCH_STEP', width, bits, repeat, elapsed, flush=True)
+    peak = torch.cuda.max_memory_allocated()-base
+    test.assertLessEqual(peak, limit)
+    if hasattr(builder, 'history'):
+        print('PORTFOLIO_SEARCH_CACHE', builder.history.hits, builder.history.misses,
+              builder.history.nbytes, flush=True)
+    print('PORTFOLIO_SEARCH', width, bits, count, 'first_total', prepared+first, 'median', median(times),
+          'symbol_KIPS', count*(bars-1)*width/median(times)/1000, 'peak_bytes', peak,
+          'best', scores.max().item(), 'index', scores.argmax().item(),
+          'digest', hashlib.sha256(scores.cpu().numpy().tobytes()).hexdigest(), flush=True)
+    if os.environ.get('ATM_RESEARCH_SEARCH_STEP') == 'confirm':
+        from research.core.optimization.parameter_optimizer import OptimizerConfig, ParameterOptimizer, score_results
+        # Three variable coordinates: 6 neighbours plus the original and final positions.
+        config = OptimizerConfig(seeker_points=6500, batch_size=count, max_steps=1, seed=1729)
+        optimizer = ParameterOptimizer(space, call, config, device=prices.device, precision=bits)
+        del scores, reference, index, rows
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        tick = time.perf_counter()
+        result = optimizer.run()
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter()-tick
+        peak = torch.cuda.max_memory_allocated()-base
+        test.assertLessEqual(peak, limit)
+        test.assertEqual(result.evaluations, count)
+        test.assertEqual(result.best_score, result.records[-1]['score'])
+        chosen = result.best_parameters
+        settings = {symbol:chosen['analysis']['shared'] for symbol in symbols}
+        values = [chosen['strategy']['shared'][name] for name in names]
+        winner = call.simulator.evaluate(prices, builder(settings), [values], job['configs'],
+            strategy=strategy, initial_balance=data['initialBalance'], operation='optimization',
+            precision=bits, timestamps=job['_timestamps'])
+        test.assertEqual(result.best_metrics['nTrades'], float(winner.field('trade_count')[0]))
+        test.assertEqual(result.best_metrics['finalBalance'], float(winner.field('wallet_balance')[0]))
+        test.assertEqual(result.best_score, float(score_results(winner, data['initialBalance'], call.scoring)[0]))
+        print('PORTFOLIO_OPTIMIZER', width, bits, result.evaluations, 'seconds', elapsed,
+              'symbol_KIPS', result.evaluations*(bars-1)*width/elapsed/1000, 'peak_bytes', peak,
+              'best', result.best_score, 'trades', int(result.best_metrics['nTrades']),
+              'balance', result.best_metrics['finalBalance'], 'analysis', chosen['analysis']['shared'],
+              'deadzone', chosen['strategy']['shared']['MST_Deadzone'], flush=True)
+
+
 class ResearchAnalysisBenchmark(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_SCALE_INVENTORY') == 'confirm', 'Opt-in market coverage')
     def testScaleCoverage(self):
@@ -978,8 +1161,19 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertEqual(os.environ.get('ATM_PORTFOLIO_TEST'), 'confirm')
             return self._integratedReplay(channels)
         if os.environ.get('ATM_RESEARCH_SEEK') == 'confirm':
+            if os.environ.get('ATM_RESEARCH_SEARCH_WIDTH'):
+                return _measurePortfolioSearch(self, source, int(os.environ['ATM_RESEARCH_SEARCH_WIDTH']))
             self.assertEqual(os.environ.get('ATM_RESEARCH_FILES'), 'confirm')
             from test_parameter_optimizer import measureMarketSearch
+            if os.environ.get('ATM_RESEARCH_ORIGINAL_BUILDER') == 'confirm':
+                from research.core.cli import gpu_market
+                # Both the objective and the IPC job import the loader at call time.
+                active = gpu_market.load_market
+                try:
+                    gpu_market.load_market = _originalMarketLoader()
+                    return measureMarketSearch(self, PROJECT, source)
+                finally:
+                    gpu_market.load_market = active
             return measureMarketSearch(self, PROJECT, source)
         start = 1719792000
         bars = 1440 if os.environ.get('ATM_RESEARCH_DAY') == 'confirm' else 240

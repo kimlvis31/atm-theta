@@ -26,6 +26,7 @@ def measureMarketSearch(test, project, ipc):
 
     days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
     test.assertIn(days, (7, 30))
+    profile_start = os.environ.get('ATM_RESEARCH_SEEK_PROFILE') == 'confirm'
     def prepare():
         job = gpu_jobs.prepare(project, 'example_pathfinder_market.json', 'optimization')
         job['ipcA'] = ipc
@@ -92,12 +93,40 @@ def measureMarketSearch(test, project, ipc):
         rows[:, space.indices['strategy', 'MST_Deadzone', 'shared']] = (5000 + (index // 18) * 5).double() / 100000
         call = objective(space)
         times = []
-        for repeat in range(4):
+        for repeat in range(2 if profile_start else 4):
+            if profile_start:
+                import sys
+                from research.core.simulation.gpu import runtime
+                durations, loaded = [], []
+                compile_code = runtime._Runtime.compile.__code__
+                def trace_kernel(frame, event, result):
+                    if frame.f_code is compile_code:
+                        if event == 'call':
+                            durations.append(time.perf_counter())
+                        elif event == 'return':
+                            elapsed = time.perf_counter() - durations.pop()
+                            loaded.append((frame.f_locals['name'], elapsed))
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             begin = time.perf_counter()
-            scores = call(rows)
+            if profile_start:
+                previous = sys.getprofile()
+                try:
+                    sys.setprofile(trace_kernel)
+                    scores = call(rows)
+                finally:
+                    sys.setprofile(previous)
+            else:
+                scores = call(rows)
             elapsed = report('SEARCH_BULK_' + str(repeat), begin, count)
+            if profile_start:
+                compile_time = sum(duration for _, duration in loaded)
+                print('SEARCH_KERNELS', repeat, 'compile_and_load_s', round(compile_time, 5),
+                      'cached', len(runtime._runtime.kernels), flush=True)
+                if not repeat:
+                    for name, duration in loaded:
+                        if duration > .01:
+                            print('SEARCH_HOT', name, round(duration, 5), flush=True)
             test.assertEqual(call.last_plan.analysis_groups, 18)
             test.assertTrue(torch.isfinite(scores).any().item())
             if repeat:
@@ -148,6 +177,8 @@ def measureMarketSearch(test, project, ipc):
 
     try:
         bulk()
+        if profile_start:
+            return
         expected, count = repeatSearch()
     finally:
         builder.close()
@@ -444,6 +475,49 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
+    def test_sma_builder_parallel_history_matches_existing_cache_and_reuses_periods(self):
+        from research.core.cli.gpu_market import build_sma_analysis
+        from research.core.simulation.gpu.analysis import AnalysisCache
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        from test_gpu_analysis import marketRows, cudaTables
+        for bits in (32, 64):
+            with self.subTest(precision=bits):
+                table = cudaTables(marketRows(160, missing=True), precision=bits)['kline']
+                raw = torch.stack((table, table.clone()))
+                prices = raw[:, :, 2:6].contiguous()
+                configs = [SymbolConfig(), SymbolConfig()]
+                symbols = ('BTC', 'ETH')
+                builder = build_sma_analysis(raw, prices, configs, symbols, 64*1024*1024)
+                self.addCleanup(builder.close)
+                references = [AnalysisCache({0:{'kline':raw[index]}},
+                    {'price':config.price_precision,'quantity':config.quantity_precision,'quote':config.quote_precision},
+                    precision=bits) for index,config in enumerate(configs)]
+                original = IndicatorContinuation.advance
+                with mock.patch.object(IndicatorContinuation, 'advance', autospec=True, side_effect=original) as advance:
+                    for periods in ((3,5), (7,5), (3,5)):
+                        parameters = {symbol:{'nSamples':period} for symbol,period in zip(symbols,periods)}
+                        actual = builder(parameters)
+                        expected = []
+                        for index,period in enumerate(periods):
+                            sma = references[index].get(0,'SMA',{'nSamples':period})['SMA']
+                            expected.append(torch.stack((torch.where(prices[index,:,3]>=sma,1.,-1.),
+                                torch.isfinite(sma).to(prices.dtype)),dim=-1))
+                        torch.testing.assert_close(actual,torch.stack(expected),rtol=0,atol=0)
+                    self.assertEqual(advance.call_count,3)
+
+    def test_builder_workspace_is_reserved_before_evaluation(self):
+        prices, configs = self.market()
+        space = ParameterSpace((ParameterSpec('scale',0,1),),('BTCUSDT',))
+        def build(parameters):
+            self.fail('Workspace guard must precede analysis preparation')
+        build.workspace_bytes = 1024*1024
+        objective = SimulationObjective(space,prices,configs,strategy_parameters=('scale',),
+            analysis_builder=build,memory_limit_bytes=1024)
+        with self.assertRaises(MemoryError):
+            objective(torch.tensor([[.5]],device=prices.device))
+        self.assertEqual(objective.last_plan.builder_workspace_bytes,1024*1024)
+
     @classmethod
     def setUpClass(cls):
         if not torch.cuda.is_available():

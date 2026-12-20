@@ -33,9 +33,10 @@ def normalize_analysis_settings(settings):
 
 class AnalysisParameterBinding:
     """Numeric search fields address interval.analysisCode.parameter exactly."""
-    def __init__(self, features, settings):
+    def __init__(self, features, settings, combined_settings=None):
         self.features = tuple(features)
         self.settings = normalize_analysis_settings(settings)
+        self.combined = normalize_combined_settings(combined_settings or {})
         self.selected = {}
         for feature in self.features:
             if feature.source != 'indicator':
@@ -46,6 +47,55 @@ class AnalysisParameterBinding:
             if len(matches) != 1:
                 raise ValueError('Select exactly one active analysis configuration for ' + feature.name)
             self.selected[(feature.interval, matches[0])] = feature.analysis
+        for configuration in self.combined.values():
+            for dependency in configuration.get('dependencies', ()):
+                if dependency['source'] == 'analysis':
+                    interval, code = dependency['intervalID'], dependency['target']
+                    if code not in self.settings.get(interval, {}):
+                        raise ValueError('Missing combined indicator dependency: ' + code)
+                    self.selected[(interval, code)] = code.split('_')[0]
+        if ('NNA' in self.selected.values() or
+                any(configuration['analysisType'] == 'NNA' for configuration in self.combined.values())):
+            for interval, entries in self.settings.items():
+                for code in entries:
+                    self.selected[(interval, code)] = code.split('_')[0]
+
+    def _combined_target(self, name):
+        pieces = name.split('.')
+        if (len(pieces) == 3 and pieces[0] == 'combined' and pieces[1] in self.combined and
+                self.combined[pieces[1]]['analysisType'] != 'NNA' and pieces[2] == 'minInterval'):
+            return pieces[1], pieces[2], float
+        if (len(pieces) == 3 and pieces[0] == 'combined' and pieces[1] in self.combined and
+                self.combined[pieces[1]]['analysisType'] == 'NNA' and pieces[2] in ('alpha', 'beta')):
+            return pieces[1], pieces[2], int if pieces[2] == 'beta' else float
+        if (len(pieces) != 4 or pieces[0] != 'combined' or pieces[2] != 'params' or
+                pieces[1] not in self.combined or self.combined[pieces[1]]['analysisType'] == 'NNA' or
+                pieces[3] not in self.combined[pieces[1]]['params']):
+            raise ValueError('Combined search field must be combined.code.params.parameter: ' + name)
+        original = self.combined[pieces[1]]['params'][pieces[3]]
+        if type(original) not in (int, float):
+            raise ValueError('Only numeric combined callback parameters can be searched: ' + name)
+        return pieces[1], pieces[3], type(original)
+
+    def resolve_combined(self, values):
+        result = deepcopy(self.combined)
+        for name, value in values.items():
+            if not name.startswith('combined.'):
+                continue
+            code, parameter, targetType = self._combined_target(name)
+            if type(value) not in (int, float) or not math.isfinite(value) or (targetType is int and int(value) != value):
+                raise ValueError('Combined search values must be finite and preserve integer parameters: ' + name)
+            if name == 'combined.' + code + '.minInterval':
+                if value < 0:
+                    raise ValueError('Combined minInterval must remain nonnegative seconds')
+                result[code][parameter] = value
+            elif result[code]['analysisType'] == 'NNA':
+                if not (.01 <= value <= 1 if parameter == 'alpha' else 2 <= value <= 20):
+                    raise ValueError('Combined NNA alpha/beta are outside their supported range')
+                result[code][parameter] = targetType(value)
+            else:
+                result[code]['params'][parameter] = targetType(value)
+        return result
 
     def _target(self, name):
         pieces = name.split('.')
@@ -58,13 +108,16 @@ class AnalysisParameterBinding:
         if type(original) not in (int, float):
             raise ValueError('Only numeric scalar analysis parameters can be searched: ' + name)
         from ..simulation.gpu.analysis import _STS_INTS
-        integerFields = {'nSamples', 'viewLength', 'nSamplesMA', 'signal_nSamples', 'maxMANSamples', 'beta'}
+        integerFields = {'nSamples', 'viewLength', 'nSamplesMA', 'signal_nSamples', 'maxMANSamples', 'beta', 'distance'}
         integer = parameter in (_STS_INTS if self.selected[(interval, code)] == 'STS' else integerFields)
         return interval, code, parameter, int if integer else float
 
     def resolve(self, values):
         settings = deepcopy(self.settings)
         for name, value in values.items():
+            if name.startswith('combined.'):
+                self.resolve_combined({name: value})
+                continue
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise ValueError('Analysis search values must be finite numbers')
             interval, code, parameter, targetType = self._target(name)
@@ -96,6 +149,13 @@ class AnalysisParameterBinding:
         for spec in specs:
             if spec.kind != 'analysis':
                 continue
+            if spec.name.startswith('combined.'):
+                _, _, targetType = self._combined_target(spec.name)
+                if targetType is int and (spec.decimals != 0 or spec.minimum != int(spec.minimum) or spec.maximum != int(spec.maximum)):
+                    raise ValueError('Integer combined parameters require integer bounds and decimals=0')
+                for value in (spec.minimum, spec.maximum):
+                    self.resolve_combined({spec.name: value})
+                continue
             interval, code, parameter, targetType = self._target(spec.name)
             if targetType is int and (spec.decimals != 0 or spec.minimum != int(spec.minimum) or spec.maximum != int(spec.maximum)):
                 raise ValueError('Integer analysis parameters require integer bounds and decimals=0')
@@ -109,8 +169,6 @@ class AnalysisParameterBinding:
                 for (interval, code), analysis in self.selected.items():
                     if (interval, code) not in changed:
                         continue
-                    if analysis == 'IVP':
-                        raise ValueError('IVP parameter search is unavailable in FP32 optimization; exact IVP requires FP64')
                     if analysis == 'NNA':
                         parameters = settings[interval][code]
                         if any(self._target(name)[2] not in ('alpha', 'beta') for name in active
@@ -137,13 +195,43 @@ class AnalysisParameterBinding:
                 if analysis == 'PSAR' and edge('start', 1) >= edge('maximum', 0):
                     raise ValueError('PSAR search requires maximum start < minimum maximum')
 
+def normalize_combined_settings(settings):
+    if not isinstance(settings, dict):
+        raise ValueError('combinedSettings must map codes to callback configurations')
+    result = deepcopy(settings)
+    for code, configuration in result.items():
+        if (not isinstance(code, str) or not code or '.' in code or not isinstance(configuration, dict) or
+                set(configuration) - {'analysisType', 'minInterval', 'dependencies', 'params', 'nnCode', 'alpha', 'beta'} or
+                not isinstance(configuration.get('analysisType'), str) or
+                type(configuration.get('minInterval', 0)) not in (int, float) or
+                not math.isfinite(configuration.get('minInterval', 0)) or configuration.get('minInterval', 0) < 0 or
+                not isinstance(configuration.get('dependencies', []), list) or
+                not isinstance(configuration.get('params', {}), dict)):
+            raise ValueError('Invalid combinedSettings configuration: ' + str(code))
+        if configuration['analysisType'] == 'NNA':
+            if (not isinstance(configuration.get('nnCode'), str) or not configuration['nnCode'] or
+                    type(configuration.get('alpha', .5)) not in (int, float) or not .01 <= configuration.get('alpha', .5) <= 1 or
+                    type(configuration.get('beta', 2)) is not int or not 2 <= configuration.get('beta', 2) <= 20):
+                raise ValueError('Combined NNA requires fixed nnCode and valid alpha/beta')
+        configuration.setdefault('dependencies', [])
+        configuration.setdefault('params', {})
+        for dependency in configuration['dependencies']:
+            if (not isinstance(dependency, dict) or dependency.get('source') not in ('raw', 'aggregated', 'analysis', 'combined') or
+                    not isinstance(dependency.get('target'), str) or
+                    type(dependency.get('referenceLength')) is not int or dependency['referenceLength'] < 1 or
+                    (dependency['source'] in ('aggregated', 'analysis') and type(dependency.get('intervalID')) is not int)):
+                raise ValueError('Invalid combinedSettings dependency: ' + code)
+    return result
+
+
 def validate_market(data):
     source = data.get('data', {})
     if set(source) != {'market'} or not isinstance(source['market'], dict):
         raise ValueError('data requires only market settings')
     market = source['market']
-    if set(market) - {'simulationRange', 'timeoutSeconds', 'analysisSettings'}:
+    if set(market) - {'simulationRange', 'timeoutSeconds', 'analysisSettings', 'combinedSettings'}:
         raise ValueError('Unknown market settings')
+    normalize_combined_settings(market.get('combinedSettings', {}))
     from .simulation_input import _range
     span = list(_range(market.get('simulationRange'), 'data.market.simulationRange'))
     if any((v % 60 for v in span)):
@@ -199,13 +287,18 @@ def load_market(job, ipc, should_stop=None):
     from ..simulation.gpu.analysis import _REQUIRED
     data = job['input']
     selectedPrecision = resolve_precision(job.get('kind', 'simulation'), data.get('precision', 32))
-    dataPrecision = 64 if selectedPrecision == 64 else 32
     market = validate_market(data)
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
     spec = job.get('_strategySpec') or load_registry(job['project']).resolve(data['strategy'])
     features = spec.features
-    settings = {}
+    settings = normalize_analysis_settings(market.get('analysisSettings', {}))
+    combined = normalize_combined_settings(market.get('combinedSettings', {}))
+    hasCombined = any(feature.source == 'combined' for feature in features)
+    if hasCombined and not combined:
+        raise ValueError('Combined strategy features require market combinedSettings')
+    if combined and not hasCombined:
+        raise ValueError('combinedSettings requires a strategy with combined features')
     if data['strategy'] != 'sma' and any((f.source == 'external' for f in features)):
         raise ValueError('Strategy requires external features unavailable from market data')
     if any((feature.source == 'indicator' for feature in features)):
@@ -213,19 +306,66 @@ def load_market(job, ipc, should_stop=None):
             raise ValueError('Indicator strategies require explicit market analysisSettings')
         settings = normalize_analysis_settings(market['analysisSettings'])
         features = bind_analysis_features(features, settings)
+    preparationFeatures = list(features)
+    if combined:
+        from ..simulation.gpu.plugins import get_plugin
+        for configuration in combined.values():
+            for dependency in configuration['dependencies']:
+                source, target = dependency['source'], dependency['target']
+                if source == 'combined':
+                    continue
+                interval = 0 if source == 'raw' else dependency['intervalID']
+                if source == 'analysis':
+                    parameters = settings.get(interval, {}).get(target)
+                    if parameters is None:
+                        raise ValueError('Missing combined analysis dependency: ' + target)
+                    preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval,
+                        'indicator', get_plugin(target.split('_')[0]).FIELDS[0], target.split('_')[0], tuple(parameters.items()), closed=False))
+                else:
+                    preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval, target, 2, closed=False))
     models = {}
     modelBytes = 0
-    if any(feature.source == 'indicator' and feature.analysis == 'NNA' for feature in features):
+    modelFeatures = list(preparationFeatures)
+    for configuration in combined.values():
+        if configuration['analysisType'] == 'NNA':
+            modelFeatures.append(FeatureSpec('_combined_model_' + str(len(modelFeatures)), 0,
+                'indicator', 'NNA', 'NNA', (('nnCode', configuration['nnCode']),)))
+    if any(feature.source == 'indicator' and feature.analysis == 'NNA' for feature in modelFeatures):
         from ..simulation.gpu.nna import load_nna_models, nna_requirements
         allocationStart = torch.cuda.memory_allocated()
-        models = load_nna_models(job['project'], features)
+        modelOptions = {'analysis_parameters': {symbol: settings for symbol in data['symbols']},
+                        'include_configured': True} if hasCombined else {}
+        models = load_nna_models(job['project'], modelFeatures, **modelOptions)
         modelBytes = torch.cuda.memory_allocated() - allocationStart
+        for configuration in combined.values():
+            if configuration['analysisType'] != 'NNA':
+                continue
+            model = models[configuration['nnCode']]
+            configuration['dependencies'] = [{**item, 'referenceLength': model.getNKlines()} for item in model.getInputs()]
+            configuration['minInterval'] = model.getMinInterval()
+            for dependency in configuration['dependencies']:
+                if dependency['source'] == 'combined':
+                    continue
+                interval = 0 if dependency['source'] == 'raw' else dependency['intervalID']
+                target = dependency['target']
+                if dependency['source'] == 'analysis':
+                    parameters = settings.get(interval, {}).get(target)
+                    if parameters is None:
+                        raise ValueError('Missing combined NNA indicator dependency: ' + target)
+                    from ..simulation.gpu.plugins import get_plugin
+                    preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval,
+                        'indicator', get_plugin(target.split('_')[0]).FIELDS[0], target.split('_')[0], tuple(parameters.items()), closed=False))
+                else:
+                    preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval, target, 2, closed=False))
     targets = {'kline'}
     if data.get('considerSlippage', False):
         targets.add('depth')
     if models:
-        targets.update(nna_requirements(models)[0])
-    for feature in features:
+        ordinaryModels = {code: model for code, model in models.items()
+                          if code not in {entry.get('nnCode') for entry in combined.values()}}
+        if ordinaryModels:
+            targets.update(nna_requirements(ordinaryModels)[0])
+    for feature in preparationFeatures:
         if feature.source == 'indicator':
             targets.update(_REQUIRED.get(feature.analysis, ('kline',)))
         elif feature.source in ('depth', 'metric', 'aggTrade'):
@@ -247,30 +387,48 @@ def load_market(job, ipc, should_stop=None):
         raise MemoryError('GPU inference model leaves insufficient memory for market analysis')
     analysisParameters = {symbol: settings for symbol in data['symbols']}
     analysisSpecs = [entry for entry in data.get('parameterSpecs', ()) if entry.get('kind', 'strategy') == 'analysis']
-    if analysisSpecs and data['strategy'] != 'sma':
+    optimizeIndicators = job.get('kind') == 'optimization' and any(
+        feature.source == 'indicator' for feature in spec.features)
+    if (analysisSpecs or hasCombined or optimizeIndicators) and data['strategy'] != 'sma':
         from ..simulation.gpu.pipeline import prepare_market
-        binding = AnalysisParameterBinding(spec.features, market['analysisSettings'])
-        context = prepare_market(raw, precisions, features, precision = dataPrecision, max_bytes = analysisLimit,
+        from ..optimization.market_analysis import MarketAnalysisBuilder
+        binding = AnalysisParameterBinding(spec.features, market.get('analysisSettings', {}), combined)
+        context = prepare_market(raw, precisions, preparationFeatures, precision = selectedPrecision, max_bytes = analysisLimit,
                                  include_depth = data.get('considerSlippage', False),
                                  analysis_parameters = analysisParameters, models = models)
+        history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']))
         job['_timestamps'] = torch.tensor(context.timestamps, dtype = torch.int64, device = context.prices.device)
         if context.depth is not None:
             job['_depth'] = context.depth
         def build(parameters, *, should_stop = None):
             context.analysis_parameters = {symbol: binding.resolve(parameters[symbol]) for symbol in context.symbols}
             selected = {symbol: binding.bind(parameters[symbol]) for symbol in context.symbols}
-            output = context.build_features(selected, should_stop = should_stop)
+            history.combined = {symbol: binding.resolve_combined(parameters[symbol]) for symbol in context.symbols}
+            history.memory_check = getattr(build, 'memory_check', None)
+            output = history.build_features(selected, should_stop = should_stop)
             if callable(getattr(build, 'memory_check', None)):
                 build.memory_check()
             return output
         build.resolve_settings = lambda parameters: {symbol: binding.resolve(values) for symbol, values in parameters.items()}
-        build.close = context.clear
+        build.resolve_combined_settings = lambda parameters: {symbol: binding.resolve_combined(values) for symbol, values in parameters.items()}
+        def close():
+            history.clear()
+            context.clear()
+        build.close = close
+        build.history = history
+        build.workspace_bytes = history.workspace_limit
+        if job.get('kind', 'optimization') == 'simulation':
+            try:
+                output = build({symbol: {} for symbol in context.symbols}, should_stop=should_stop)
+            finally:
+                close()
+            return context.prices, output, None, job.get('_strategy') or spec.build(job['project'])
         return context.prices, None, build, job.get('_strategy') or spec.build(job['project'])
     selectedFeatures = (FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),) if data['strategy'] == 'sma' else features
     if data.get('considerSlippage', False):
         from types import SimpleNamespace
         from ..simulation.gpu.pipeline import prepare_market
-        context = prepare_market(raw, precisions, selectedFeatures, precision = dataPrecision, max_bytes = analysisLimit,
+        context = prepare_market(raw, precisions, selectedFeatures, precision = selectedPrecision, max_bytes = analysisLimit,
                                  include_depth = True, analysis_parameters = analysisParameters, models = models)
         job['_depth'] = context.depth
         result = SimpleNamespace(prices = context.prices, features = context.build_features(
@@ -278,7 +436,7 @@ def load_market(job, ipc, should_stop=None):
         result.timestamps = context.timestamps
         context.clear()
     else:
-        result = build_analysis(raw, precisions, selectedFeatures, precision=dataPrecision, max_bytes=analysisLimit,
+        result = build_analysis(raw, precisions, selectedFeatures, precision=selectedPrecision, max_bytes=analysisLimit,
                                 analysis_parameters = analysisParameters, models = models)
     if hasattr(result, 'timestamps'):
         job['_timestamps'] = torch.tensor(result.timestamps, dtype = torch.int64, device = result.prices.device)
@@ -290,11 +448,16 @@ def load_market(job, ipc, should_stop=None):
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
 def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
+    from collections import OrderedDict
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
+    from ..simulation.gpu.streaming import IndicatorContinuation
     symbols = tuple(symbols)
     dataPrecision = 64 if prices.dtype == torch.float64 else 32
     caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=dataPrecision, max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
+    histories = [OrderedDict() for symbol in symbols]
+    sizes = [0 for symbol in symbols]
+    workspace = memory_limit // 4
 
     def build(parameters, *, should_stop=None):
         columns = []
@@ -305,8 +468,28 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
             values = parameters[symbol]
             if set(values) != {'nSamples'} or int(values['nSamples']) != values['nSamples'] or values['nSamples'] < 2:
                 raise ValueError('SMA requires integer nSamples >=2')
-            sma = caches[index].get(0, 'SMA', {'nSamples': int(values['nSamples'])})['SMA']
+            samples = int(values['nSamples'])
+            history, cache = histories[index], caches[index]
+            if samples in history:
+                sma = history.pop(samples)
+                history[samples] = sma
+            else:
+                engine = IndicatorContinuation('SMA', {'nSamples': samples}, cache.precisions,
+                    precision=dataPrecision, device=prices.device, max_bytes=workspace)
+                sma = engine.advance(cache.market[0])['SMA']
+                size = sma.numel() * sma.element_size()
+                while history and (sizes[index] + size > cache.max_bytes or len(history) >= cache.max_entries):
+                    _, removed = history.popitem(last=False)
+                    sizes[index] -= removed.numel() * removed.element_size()
+                if size <= cache.max_bytes:
+                    history[samples] = sma
+                    sizes[index] += size
             columns.append(torch.stack((torch.where(prices[index, :, 3] >= sma, 1.0, -1.0), torch.isfinite(sma).to(prices.dtype)), dim=-1))
         return torch.stack(columns)
-    build.close = caches.clear
+    def close():
+        for history in histories:
+            history.clear()
+        caches.clear()
+    build.close = close
+    build.workspace_bytes = workspace
     return build

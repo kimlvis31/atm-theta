@@ -399,27 +399,35 @@ python tests/run_tests.py test_research_launch
 
 `gpu_market.load_market` 경로는 analysis parameter를 `AnalysisParameterBinding`으로 바인딩하고 `prepare_market()`으로 가격·시장 이력을 한 번 준비합니다. `SimulationObjective`는 analysis parameter가 동일한 후보를 묶고, analysis builder의 `[S,T,F]` 결과를 그 그룹에 공유합니다. 순수 전략 파라미터만 다른 후보마다 지표 이력을 다시 계산하는 구조가 아닙니다.
 
-모듈 metadata·parameter packing·`AnalysisCache`·CUDA runtime·전략 registry·평가 engine은 이미 공통 경로에서 사용됩니다. 반면 streaming continuation, forming prefix tile/preview, bounded worker pools, 종합분석 wrapper는 현재 최적화 market builder에 자동 연결되지 않습니다. 공유 코드의 변경 효과와 streaming 전용 변경 효과를 분리해서 평가해야 합니다.
+분석 파라미터 검색 market builder는 `optimization/market_analysis.py`의 `MarketAnalysisBuilder`를 사용합니다. 지원되는 일반 지표는 새 `StreamingAnalysis`로 전체 이력을 준비하므로 독립 지표 stages와 forming prefix tile/preview를 재사용합니다. continuation을 지원하지 않는 custom plugin은 기존 전체 이력 ABI를 유지합니다. NNA는 기존 `precompute_market_nna()`의 window·추론 batch·score 경로를 유지합니다.
+
+일반 지표 설정은 고정하고 전략 파라미터만 검색하는 market 최적화도 같은 builder를 사용합니다. 따라서 지표 파라미터를 검색하지 않아도 기존 병렬 준비 단계와 완성 이력 재사용, 전체 분석 설정 저장이 적용됩니다. 공개 `sma` 전략의 market·원본 배열·기존 export 입력은 `build_sma_analysis()`에서 새 `IndicatorContinuation`으로 period별 SMA를 준비하고 기존 심볼별 cache 한도에서 완성 출력을 재사용합니다. `가격 >= SMA` 방향과 유한값 노출 변환 규칙은 유지합니다. 이 경로도 단일 준비 workspace를 평가 계획에 예약합니다.
+
+완성된 모듈 출력은 `(심볼, interval, source, 지표, 파라미터, closed/forming)`별 LRU로 재사용합니다. 다른 지표 파라미터만 바뀐 그룹도 기존 출력을 사용할 수 있으며, 같은 지표의 여러 field는 한 번에 생성합니다. raw table의 여러 열도 한 번에 생성합니다. 준비된 CUDA 시장 tensor를 읽기 전용으로 공급하여 모듈·그룹마다 host-to-device 시장 재전송을 반복하지 않습니다. NNA key에는 해당 심볼의 분석 설정도 포함합니다. cache 소유 한도는 analysis budget의 1/8, 단일 준비 workspace는 1/4이며 workspace 예약량은 `SimulationObjective` 계획에 포함됩니다. 실제 CLI resident/free-VRAM 검사도 모듈 준비 전후에 적용됩니다. 이 수치는 CUDA allocator나 모델 내부 workspace의 정확한 최대 사용량을 보장하는 측정값은 아닙니다.
+
+`data.market.combinedSettings`는 기존 combined 설정(`analysisType`, `dependencies`, `minInterval`, `params`; NNA는 `nnCode`, `alpha`, `beta`)을 받습니다. 종합분석 feature는 `FeatureSpec(..., source='combined', analysis='<설정 코드>')`를 사용합니다. 검색 이름은 일반 지표의 기존 `interval.analysisCode.parameter`, callback의 `combined.<code>.params.<parameter>`, 일반 callback scheduler의 `combined.<code>.minInterval`, 종합 NNA의 `combined.<code>.alpha/beta`입니다. 모델 선택·weight·NNA minimum interval은 고정합니다. dependency 일반 지표도 기존 이름으로 검색할 수 있습니다.
+
+종합분석 그룹마다 새 `CombinedStreamingAnalysis` scheduler를 생성하고 dependency 입력만 불변 이력 cache에서 공급합니다. dirty/ready·deadline·history는 그룹 사이에 공유하지 않습니다. 종합 NNA도 기존 CUDA callback과 모델 metadata를 사용합니다. 등록되지 않은 callback, 순환 dependency, 다른 combined NNA를 참조하는 dependency 등 기존 지원 제한은 유지됩니다. 그룹 순서는 기존 최초 등장 순서이며 그룹을 동시에 평가하지 않습니다. 취소/일시정지 callback은 모듈 경계와 종합분석 row마다 확인합니다. 저장 결과는 해석된 일반·종합 분석 설정과 우승 metrics를 보존합니다.
 
 ### 이식 판단
 
 | 대상 | 판단 | 필요한 조건 |
 |---|---|---|
 | 모듈 metadata와 packing | 이미 공유 | cache key·파라미터 형식·기존 등록 결과의 회귀 확인 |
-| 독립 입력 준비·지표 병렬 stages | 이식 후보 | 전체 이력 ABI의 adapter, 동일 연산 순서·상태·출력 검증 |
-| forming prefix 집계/preview | 이식 후보 | `PreparedMarket.build_features()`의 per-prefix 계산과 exact 대조; 동일 초기 partial·closed semantics |
+| 독립 입력 준비·지표 병렬 stages | 지원 모듈에 연결 | 새 continuation으로 시작하고 전체 이력 기준과 대조 |
+| forming prefix 집계/preview | 지원 모듈에 연결 | `PreparedMarket.build_features()`의 per-prefix 계산과 exact 대조; 동일 초기 partial·closed semantics |
 | NNA higher clock·window 준비 | 이식 후보 | mixed-interval window를 기존 `market_windows()`와 exact 비교; weight·normalization·score 보존 |
-| 종합분석 flag batching | 별도 연결 필요 | 최적화 builder의 combined 설정·dependency schema·후보별 scheduler 격리부터 마련 |
+| 종합분석 flag batching | combinedSettings 경로에 연결 | 그룹별 새 scheduler, 불변 dependency 이력만 재사용 |
 | 심볼·지표 worker pools | 조건부 후보 | candidate 병렬화와 자원 경합·scratch 포함 예산 확인; 후보 간 상태 공유 금지 |
 | raw replay chunk continuation | 직접 적용 불가 | 현재 `GPUSimulator` continuation은 event-recorded simulation 전용이며 optimization에서 거부 |
 
-`ParallelIndicatorKernel`은 현재 serial continuation ABI에 state/start/offset을 포함한 wrapper입니다. `AnalysisCache.get()`는 상태 인자가 없는 전체 이력 ABI를 호출합니다. 같은 kernel 이름이라는 이유로 wrapper를 그대로 교체해서는 안 됩니다.
+`ParallelIndicatorKernel`은 serial continuation ABI에 state/start/offset을 포함한 wrapper입니다. `AnalysisCache.get()`의 전체 이력 kernel을 치환하지 않고, optimizer의 독립 준비에서 새 streaming engine을 사용합니다.
 
 일반 지표의 점화식 state는 `(심볼, interval, closed/forming, 지표, 파라미터, 정밀도)`에 맞춰 격리해야 합니다. 후보의 period가 바뀌었는데 이전 후보의 누적 state를 이어 쓰면 다른 분석이 됩니다. 서로 다른 후보가 같은 파라미터로 묶일 때는 완성된 불변 출력 이력을 공유하고, mutable state의 공유와 구분합니다.
 
-종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있습니다. 현재 최적화 CLI의 analysis settings와 builder가 `source='combined'`를 일반 streaming replay처럼 처리한다고 가정하면 안 됩니다. combined callback 등록만 추가해서 후보별 scheduler 지원이 완성되지는 않습니다.
+종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있으므로 candidate 분석 그룹마다 scheduler를 새로 생성합니다. 같은 분석 파라미터 그룹 안의 전략 후보는 완성된 최종 feature tensor를 공유합니다.
 
-최적화에서는 실제로 서로 다른 분석 파라미터 그룹의 계산량을 제거할 수 없습니다. 여러 그룹을 동시에 준비하면 현행 메모리 계획에 포함되지 않는 builder scratch·모델 workspace·동시 history가 늘어납니다. `SimulationObjective._plan()`의 추정은 builder scratch를 제외하므로, 실행 전 예산·중단·해제 계획을 함께 검토해야 합니다.
+최적화에서는 실제로 서로 다른 분석 파라미터의 계산량을 제거할 수 없습니다. 각 그룹을 순서대로 준비하고 이전 그룹의 mutable state를 해제합니다. `SimulationObjective._plan()`은 builder가 선언한 `workspace_bytes`를 추가 예약하지만 CUDA 컴파일·allocator overhead와 모델 내부 작업공간은 실측 검사가 필요합니다.
 
 현재 streaming의 각 symbol/work/higher stream pool은 각각 최대 4개이며, 전체 실행에 CUDA stream이 단 4개만 있다는 뜻은 아닙니다. 중첩 NNA 입력 engine도 자체 pool을 가질 수 있습니다. 최적화 후보 동시 실행에 그대로 곱하여 적용하지 않습니다.
 
@@ -428,10 +436,12 @@ python tests/run_tests.py test_research_launch
 1. 기존 공개 SMA와 고정 시장 입력에서 전체 이력 `AnalysisCache` 대비 stage adapter를 검증합니다. 후보 그룹 순서와 builder 호출 횟수를 먼저 고정합니다.
 2. closed 경로를 유지한 채 forming feature 준비만 교체하고, 초기 partial·다양한 기간·chunk 경계·missing 값을 exact 대조합니다.
 3. NNA 입력 준비를 별도로 대조합니다. 추론 batch 크기 변화는 모델 output의 수치적 영향까지 검증하기 전에는 도입하지 않습니다.
-4. 종합분석은 최적화 설정 계약·파라미터 바인딩·후보별 scheduler 격리를 설계한 뒤 별도 단계로 연결합니다.
+4. 연결된 종합분석의 최적화 설정 계약·파라미터 바인딩·후보별 scheduler 격리를 검증합니다. 일반 지표의 하위 의존성 변경과 종합 NNA의 설정 변경도 별도로 대조합니다.
 5. 최적화 취소·pause·memory guard·동률 후보의 canonical 순서·winning metrics가 기존과 같음을 확인한 뒤 실제 시간·메모리를 비교합니다.
 
 실행 추천 회귀는 `test_parameter_optimizer`, `test_gpu_jobs_market`, `test_gpu_jobs`, `test_gpu_analysis`, `test_simulation_paths`입니다. 특히 analysis grouping, family/tie 순서, cancellation, builder memory budget, NNA window·score 정합성을 함께 확인합니다. 후보 수가 큰 기존 테스트의 실행 시간은 별도로 확보합니다. 이식 후 성능은 해당 변경을 적용한 동일 입력·정밀도 실험 결과로 판단합니다.
+
+짧은 관리 회귀에는 `test_gpu_jobs`의 실제 CLI→읽기 전용 market IPC→GPU 최적화→저장 payload 경로(전략만 검색·공통 분석 검색·심볼별 분석 설정)와 `test_parameter_optimizer`의 공개 SMA 변환 exact 대조·period 재사용 검증이 있습니다. 파일 입출력 경계만 메모리로 공급하며 가짜 연산 엔진을 사용하지 않습니다. 저장된 `analysisParameters`와 `combinedParameters`는 기존 `analysisSettings`와 `combinedSettings` 형식입니다. 다중 심볼별 설정을 한 입력에서 재사용하는 새 입력 형식은 추가하지 않습니다. 이 문서의 회귀 항목 나열은 실행 성공이나 성능 개선의 실측 보고가 아닙니다.
 
 ## 8. 공개 배포와 범위
 
