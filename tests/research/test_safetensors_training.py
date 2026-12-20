@@ -36,10 +36,10 @@ def modelData(kind = 'MLP', version = 2, trainingLogs = None):
     return model_store._decodeInferenceData(save(model.state_dict(), metadata = {'metadata': json.dumps(metadata)}), 'SOURCE')
 
 
-def trainerFor(data, output = 'OUTPUT', device = 'cpu'):
+def trainerFor(data, output = 'OUTPUT', device = 'cpu', trainingPrecision = 32):
     with mock.patch.object(safetensors_training, 'loadInferenceData', return_value = data), \
          mock.patch.object(Path, 'exists', return_value = False):
-        return safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', output, device = device)
+        return safetensors_training.SafetensorsTrainer('memory-project', 'SOURCE', output, device = device,trainingPrecision=trainingPrecision)
 
 
 def jobsFor():
@@ -65,6 +65,124 @@ def jobsFor():
 
 
 class SafetensorsTrainingTests(unittest.TestCase):
+    def testResearchLegacyFP32AdapterPreservesOriginalWeightsBatchesAndEvaluation(self):
+        from common.neural_networks.neural_networks import neuralNetwork_MLP
+        from research.core.training.legacy_training import ResearchMLP
+        options = dict(nKlines=2,hiddenLayers=[dict(size=3,type='RELU',params={})],
+                       outputLayer=dict(type='SIGMOID',params={}),device='cpu')
+        original,selected = neuralNetwork_MLP(**options),ResearchMLP(**options)
+        selected._neuralNetwork_MLP__nnModel.load_state_dict(original._neuralNetwork_MLP__nnModel.state_dict())
+        rows = numpy.arange(39,dtype=numpy.float32).reshape(3,13)/100
+        rows[:,0] = (0,1,0)
+        selected.setTrainingPrecision(32)
+        for model in (original,selected):
+            model.setOptimizer(.01,dict(type='Adam',params={}))
+            model.setLossFunction(dict(type='BCE',params={}))
+            model.loadDataSet(rows,batch_size=2,shuffle=False)
+            model.setTrainMode()
+            model.trainOnBatch()
+            model.trainOnBatch()
+            model.setEvaluationMode()
+        self.assertEqual(selected.evaluateBatch(),original.evaluateBatch())
+        for actual,expected in zip(selected._neuralNetwork_MLP__nnModel.parameters(),original._neuralNetwork_MLP__nnModel.parameters()):
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+
+    def testMixedPrecisionProtectsOutputLossMasterOptimizerAndSavedWeights(self):
+        supported = 0
+        for device in ('cpu',)+(('cuda',) if torch.cuda.is_available() else ()):
+            for kind in ('MLP','CNN','RNN'):
+                with self.subTest(device=device,kind=kind):
+                    data = modelData(kind)
+                    source = {name:value.clone() for name,value in data['stateDict'].items()}
+                    try:
+                        trainer = trainerFor(data,device=device,trainingPrecision=16)
+                    except RuntimeError as error:
+                        self.assertIn('trainingPrecision=16',str(error))
+                        print('TRAINING_FP16_UNAVAILABLE',device,kind,str(error),flush=True)
+                        continue
+                    supported += 1
+                    try:
+                        trainer.setOptimizer(.01,dict(type='Adam',params={}))
+                        trainer.setLossFunction(dict(type='BCE',params={}))
+                        rows = torch.tensor([[0.,.1,.2,.3,.4],[1.,.4,.3,.2,.1],[1.,.2,.3,.4,.5]])
+                        trainer.loadDataSet(rows,2,shuffle=False)
+                        inputs,_ = trainer._batch()
+                        output = trainer._training_precision.forward(trainer.model,inputs)
+                        self.assertEqual(output.dtype,torch.float32)
+                        self.assertTrue(trainer._training_precision.scaler.is_enabled())
+                        trainer.resetIterator()
+                        for _ in range(3):trainer.trainOnBatch()
+                        self.assertTrue(any(not torch.equal(source[name],value.cpu()) for name,value in trainer.model.state_dict().items()))
+                        self.assertTrue(all(value.dtype==torch.float32 for value in trainer.model.parameters()))
+                        for state in trainer._optimizer.state.values():
+                            self.assertEqual(state['exp_avg'].dtype,torch.float32)
+                            self.assertEqual(state['exp_avg_sq'].dtype,torch.float32)
+                        trainer.setEvaluationMode()
+                        self.assertTrue(numpy.isfinite(trainer.evaluateBatch()))
+                        def saveMemory(project,code,metadata,model,overwrite):
+                            return model_store._decodeInferenceData(save(model.state_dict(),metadata={'metadata':json.dumps(metadata)}),code)
+                        with mock.patch.object(safetensors_training,'saveInferenceModel',side_effect=saveMemory):
+                            saved = trainer.save(dict(lossAverage=.25))
+                        self.assertTrue(all(value.dtype==torch.float32 for value in saved['stateDict'].values()))
+                        self.assertEqual(saved['trainingPrecision'],16)
+                        self.assertTrue(all(torch.equal(source[name],value) for name,value in data['stateDict'].items()))
+                    finally:
+                        trainer.close()
+        if not supported:self.skipTest('Available devices explicitly rejected FP16 training; no fallback was used')
+
+    def testResearchLegacyFP16PreservesBatchCycleAndFP32ConnectionStorage(self):
+        from research.core.training.legacy_training import ResearchMLP
+        model = ResearchMLP(nKlines=2,hiddenLayers=[dict(size=3,type='RELU',params={})],
+                            outputLayer=dict(type='SIGMOID',params={}),device='cpu')
+        try:model.setTrainingPrecision(16)
+        except RuntimeError as error:self.skipTest(str(error))
+        model.setOptimizer(.01,dict(type='Adam',params={}))
+        model.setLossFunction(dict(type='BCE',params={}))
+        rows = numpy.arange(39,dtype=numpy.float32).reshape(3,13)/100
+        rows[:,0] = (0,1,0)
+        self.assertEqual(model.loadDataSet(rows,2,shuffle=False),2)
+        before = [value.clone() for value in model._neuralNetwork_MLP__nnModel.parameters()]
+        for _ in range(3):model.trainOnBatch()
+        self.assertEqual(model._neuralNetwork_MLP__dataSet_batchIndex,1)
+        self.assertTrue(any(not torch.equal(actual,expected) for actual,expected in zip(model._neuralNetwork_MLP__nnModel.parameters(),before)))
+        self.assertTrue(all(value.dtype==torch.float32 for value in model._neuralNetwork_MLP__nnModel.parameters()))
+        model.setEvaluationMode()
+        self.assertTrue(numpy.isfinite(model.evaluateBatch()))
+        connections = model.getConnections()
+        model.importConnectionsData(connections)
+        model.setTrainingPrecision(32)
+        self.assertEqual(model.trainingPrecision,32)
+
+    def testMixedPrecisionOverflowSkipsUpdateAndBacksOffScale(self):
+        from research.core.training.precision import TrainingPrecision
+        try:policy = TrainingPrecision(16,'cpu')
+        except RuntimeError as error:self.skipTest(str(error))
+        model = torch.nn.Sequential(torch.nn.Linear(1,1,bias=False),torch.nn.ReLU(),torch.nn.Linear(1,1,bias=False))
+        with torch.no_grad():
+            for parameter in model.parameters():parameter.fill_(1.)
+        optimizer = torch.optim.SGD(model.parameters(),lr=.1)
+        before = [value.clone() for value in model.parameters()]
+        scale = policy.scaler.get_scale()
+        output = policy.forward(model,torch.full((1,1),10000.))
+        loss = output.square().mean()
+        self.assertTrue(torch.isfinite(loss).item())
+        policy.step(loss,optimizer)
+        self.assertLess(policy.scaler.get_scale(),scale)
+        for actual,expected in zip(model.parameters(),before):torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+        optimizer.zero_grad(set_to_none=True)
+        policy.step(policy.forward(model,torch.full((1,1),.01)).square().mean(),optimizer)
+        self.assertTrue(any(not torch.equal(actual,expected) for actual,expected in zip(model.parameters(),before)))
+
+    def testUnsupportedAMPFailsExplicitlyAndInvalidPrecisionNeverLoadsSource(self):
+        from research.core.training.precision import TrainingPrecision
+        with mock.patch.object(torch.amp.autocast_mode,'is_autocast_available',return_value=False), \
+             self.assertRaisesRegex(RuntimeError,'trainingPrecision=16 is unsupported'):
+            TrainingPrecision(16,'cpu')
+        with mock.patch.object(safetensors_training,'loadInferenceData') as load, \
+             self.assertRaisesRegex(ValueError,'trainingPrecision'):
+            safetensors_training.SafetensorsTrainer('memory-project','SOURCE','OUTPUT',trainingPrecision=64)
+        load.assert_not_called()
+
     def testAllArchitecturesTrainAndPersistCompleteInferenceStateWithoutChangingSource(self):
         for kind in ('MLP', 'CNN', 'RNN'):
             with self.subTest(kind = kind):
@@ -283,6 +401,10 @@ class SafetensorsDeviceTests(unittest.TestCase):
         confirmed({'responseOn': 'RUNTRAININGREQUEST', 'result': False,
                    'message': 'CUDA was explicitly requested, but CUDA is unavailable'})
         self.assertIn('Choose trainingDevice cpu or auto', console.notify.call_args.args[0])
+        confirmed({'responseOn':'RUNTRAININGREQUEST','result':False,
+                   'message':'trainingPrecision=16 is unsupported on this device: private-secret'})
+        self.assertIn('Select trainingPrecision FP32',console.notify.call_args.args[0])
+        self.assertNotIn('private-secret',console.notify.call_args.args[0])
         confirmed({'responseOn': 'RUNTRAININGREQUEST', 'result': False, 'message': 'private-secret'})
         self.assertNotIn('private-secret', console.notify.call_args.args[0])
 
@@ -467,7 +589,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
         commands = ResearchCommands(console)
         answers = iter(['safetensors:SOURCE', 'OUTPUT', 'cpu', '', 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
-                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', 'yes'])
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', '16', 'yes'])
 
         async def ask(label, **options):
             self.assertFalse(options.get('secret', False))
@@ -481,11 +603,12 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params['outputNeuralNetworkCode'], 'OUTPUT')
         self.assertEqual(params['trainingDevice'], 'cpu')
         self.assertEqual(params['controlKey'], '')
+        self.assertEqual(params['trainingPrecision'],16)
 
     async def testPrefixAddsOutputDeviceAndOptionalAnalysisQuestionsWithoutKey(self):
         answers = iter(['safetensors:SOURCE', 'OUTPUT', '', '', 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
-                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', ''])
         labels = []
 
         async def ask(label):
@@ -494,7 +617,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
 
         result = training_input.validate(await training_input.prompt(ask))
         self.assertEqual(labels[0], 'Existing model code (model list): ')
-        self.assertEqual(len(labels), 19)
+        self.assertEqual(len(labels), 20)
         self.assertEqual(result['neuralNetworkCode'], 'SOURCE')
         self.assertEqual(result['outputNeuralNetworkCode'], 'OUTPUT')
         self.assertEqual(result['controlKey'], '')
@@ -504,7 +627,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
 
     async def testOrdinaryModelPreservesAllOriginalQuestions(self):
         answers = iter(['SOURCE', 'BTCUSDT', '2024/01/01 00:00', '2024/02/01 00:00',
-                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', ''])
         labels = []
 
         async def ask(label):
@@ -512,7 +635,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
             return next(answers)
 
         result = await training_input.prompt(ask)
-        self.assertEqual(len(labels), 16)
+        self.assertEqual(len(labels), 17)
         self.assertEqual(labels[:2], ['Existing model code (model list): ',
                                      'Target currency symbol (for example BTCUSDT): '])
         self.assertNotIn('outputNeuralNetworkCode', result)
@@ -524,7 +647,7 @@ class SafetensorsPromptTests(unittest.IsolatedAsyncioTestCase):
                                 'MMACD', 'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')}}
         answers = iter(['safetensors:SOURCE', 'OUTPUT', '', json.dumps(configuration), 'BTCUSDT',
                         '2024/01/01 00:00', '2024/02/01 00:00',
-                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01'])
+                        'Adam', '', '', '', '', '', 'MSE', '', '1', '2', '0.001', '0.01', ''])
 
         async def ask(label):
             return next(answers)

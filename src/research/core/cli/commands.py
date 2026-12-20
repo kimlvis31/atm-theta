@@ -187,6 +187,8 @@ class ResearchCommands:
                     guidance = 'Check currency analysis settings: indicator parameters may be invalid or no indicator lines are active.'
                 elif kind == 'training' and result.get('message') == 'CUDA was explicitly requested, but CUDA is unavailable':
                     guidance = 'CUDA was requested but is unavailable. Choose trainingDevice cpu or auto, or check the CUDA installation.'
+                elif kind == 'training' and isinstance(result.get('message'),str) and result['message'].startswith('trainingPrecision=16 '):
+                    guidance = 'FP16 training is unavailable for this device or model. Select trainingPrecision FP32 or a supported CPU/CUDA AMP device.'
                 else:
                     guidance = ('Check duplicate simulation codes and simulator enable/status.' if kind == 'simulation' else
                                 'Check the existing model, control key, market data and whether this model is already training.')
@@ -292,10 +294,10 @@ class ResearchCommands:
             raise ValueError(self.help)
         fields = ('type', 'nKlines', 'generationTime', 'status', 'completion', 'completion_ETC_s',
                   'safetensors', 'formatVersion', 'analysisScope', 'sourceNeuralNetworkCode',
-                  'headerStatus', 'weightsValidated', 'trainingDevice') if command == 'model' else (
+                  'headerStatus', 'weightsValidated', 'trainingDevice', 'trainingPrecision') if command == 'model' else (
             'processType', 'neuralNetworkCode', 'status', 'completion', 'completion_ETC_s', 'symbol', 'targetCurrencySymbol',
             'nEpochs', 'batchSize', 'learningRate', 'generationTime', 'sourceNeuralNetworkCode',
-            'trainingDevice', 'trainingDeviceResolved')
+            'trainingDevice', 'trainingDeviceResolved', 'trainingPrecision')
 
         def show(result):
             if not isinstance(result, dict) or not result.get('result'):

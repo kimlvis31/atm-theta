@@ -16,7 +16,8 @@ class SafetensorsTrainer:
 
     Feature histories use the same input builder as common inference.
     """
-    def __init__(self, path_project, neuralNetworkCode, outputNeuralNetworkCode, device = 'auto'):
+    def __init__(self, path_project, neuralNetworkCode, outputNeuralNetworkCode, device = 'auto', trainingPrecision = 32):
+        trainingPrecision = training_input.resolve_training_precision(trainingPrecision)
         self.device = _resolveDevice(device)
         self.path_project = path_project
         self.outputCode = outputNeuralNetworkCode
@@ -48,6 +49,13 @@ class SafetensorsTrainer:
         self._optimizer = None
         self._loss = None
         self._features = None
+        self.setTrainingPrecision(trainingPrecision)
+
+    def setTrainingPrecision(self, precision):
+        from .precision import TrainingPrecision
+        policy = TrainingPrecision(precision,self.device)
+        policy.validate_model(self.model,(1,self.getNKlines(),self.inputSize))
+        self.trainingPrecision,self._training_precision = policy.bits,policy
 
     def getNKlines(self):
         return self.metadata['nKlines']
@@ -118,6 +126,7 @@ class SafetensorsTrainer:
         self._features = None
         self._optimizer = None
         self._loss = None
+        self._training_precision = None
         self.model = None
 
     def setTrainMode(self):
@@ -140,25 +149,29 @@ class SafetensorsTrainer:
             raise ValueError('Training optimizer must be configured')
         inputs, labels = self._batch()
         self._optimizer.zero_grad(set_to_none = True)
-        loss = self._loss(self.model(inputs), labels)
+        loss = self._loss(self._training_precision.forward(self.model,inputs), labels)
         if not torch.isfinite(loss).item():
             raise ValueError('Training loss is not finite; checkpoint was not saved')
-        loss.backward()
-        if any(parameter.grad is not None and not torch.isfinite(parameter.grad).all().item()
-               for parameter in self.model.parameters()):
-            raise ValueError('Training gradients are not finite; checkpoint was not saved')
-        self._optimizer.step()
+        if self.trainingPrecision==16:
+            self._training_precision.step(loss,self._optimizer)
+        else:
+            loss.backward()
+            if any(parameter.grad is not None and not torch.isfinite(parameter.grad).all().item()
+                   for parameter in self.model.parameters()):
+                raise ValueError('Training gradients are not finite; checkpoint was not saved')
+            self._optimizer.step()
 
     def evaluateBatch(self):
         inputs, labels = self._batch()
         with torch.inference_mode():
-            loss = self._loss(self.model(inputs), labels)
+            loss = self._loss(self._training_precision.forward(self.model,inputs), labels)
         if not torch.isfinite(loss).item():
             raise ValueError('Evaluation loss is not finite; checkpoint was not saved')
         return float(loss.item())
 
     def save(self, trainingLog):
         metadata = deepcopy(self.metadata)
+        metadata['trainingPrecision'] = self.trainingPrecision
         metadata['trainingSource'] = {'neuralNetworkCode': self.sourceCode,
                                       'revision': self.sourceRevision}
         metadata['trainingLogs'] = [*metadata.get('trainingLogs', []), deepcopy(trainingLog)]

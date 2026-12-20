@@ -243,7 +243,7 @@ class ResearchLaunchTests(unittest.TestCase):
     def testTrainingStepByStepUsesRealPromptAndExistingWorkerParameters(self):
         console, ipc, output, _ = self.console()
         answers = ['BTCUSDT_MLP', 'BTCUSDT', '2024/01/01 00:00', '2024/02/01 00:00',
-                   'Adam', '', '', '', '', '', 'MSE', '', '10', '64', '0.001', '0.01']
+                   'Adam', '', '', '', '', '', 'MSE', '', '10', '64', '0.001', '0.01', '']
 
         async def exercise(pipe, sessions, waitFor):
             pipe.send_text('training start\n')
@@ -266,6 +266,7 @@ class ResearchLaunchTests(unittest.TestCase):
             self.assertEqual(params['optimizer']['params']['betas'], (0.9, 0.999))
             self.assertEqual(params['controlKey'], 'interactive-private-key')
             self.assertEqual(params['nEpochs'], 10)
+            self.assertEqual(params['trainingPrecision'],32)
             ipc.reply({'responseOn': 'RUNTRAININGREQUEST', 'result': True})
             await waitFor(lambda: 'accepted into the manager queue' in output.getvalue())
 

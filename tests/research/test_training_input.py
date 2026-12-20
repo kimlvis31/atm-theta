@@ -31,6 +31,15 @@ def productionClass(relative, name, **dependencies):
 
 
 class TrainingInputTests(unittest.TestCase):
+    def testTrainingPrecisionDefaultsTo32AcceptsExplicit16AndRejectsOtherFormats(self):
+        self.assertEqual(training_input.validate(example(),False)['trainingPrecision'],32)
+        for value,expected in ((16,16),(32,32),('FP16',16),('32',32)):
+            result = training_input.validate(dict(example(),trainingPrecision=value),False)
+            self.assertEqual(result['trainingPrecision'],expected)
+        for value in (8,64,True,16.,None,'BF16','FP64'):
+            with self.subTest(value=value),self.assertRaisesRegex(ValueError,'^trainingPrecision:'):
+                training_input.validate(dict(example(),trainingPrecision=value),False)
+
     def testExampleHasNoKeyAndNormalizesToCoreArguments(self):
         data = example()
         original = copy.deepcopy(data)
@@ -132,7 +141,7 @@ class TrainingInputTests(unittest.TestCase):
 class TrainingPromptTests(unittest.IsolatedAsyncioTestCase):
     async def testPromptsOneFieldAtATimeWithoutControlKey(self):
         answers = iter(['BTCUSDT_MLP', 'BTCUSDT', '2024/01/01 00:00', '2024/02/01 00:00',
-                        'Adam', '', '', '', '', '', 'MSE', '', '10', '64', '0.001', '0.01'])
+                        'Adam', '', '', '', '', '', 'MSE', '', '10', '64', '0.001', '0.01', ''])
         labels = []
 
         async def ask(label):
@@ -140,13 +149,14 @@ class TrainingPromptTests(unittest.IsolatedAsyncioTestCase):
             return next(answers)
 
         data = await training_input.prompt(ask)
-        self.assertEqual(len(labels), 16)
+        self.assertEqual(len(labels), 17)
         self.assertTrue(all(label.endswith(': ') for label in labels))
         self.assertTrue(all('control' not in label.lower() for label in labels))
         self.assertNotIn('controlKey', data)
         self.assertEqual(type(data['nEpochs']), int)
         self.assertEqual(type(data['learningRate']), float)
         self.assertEqual(training_input.validate(data, False)['batchSize'], 64)
+        self.assertEqual(data['trainingPrecision'],32)
 
 
 class TrainingRequesterTests(unittest.TestCase):
@@ -201,6 +211,21 @@ class TrainingRequesterTests(unittest.TestCase):
         unknown = dict(self.params, neuralNetworkCode = 'missing')
         self.assertFalse(handler('MAIN', 3, **unknown)['result'])
         self.assertEqual(self.jobs._ResearchJobs__neuralNetwork_processQueues, [])
+
+    def testExplicitPrecisionReachesLegacyQueueAndUnsupportedDeviceNeverQueues(self):
+        validate = mock.Mock(side_effect=RuntimeError('trainingPrecision=16 is unsupported on this device'))
+        self.jobs._ResearchJobs__neuralNetworks['BTCUSDT_MLP']['instance'] = types.SimpleNamespace(validateTrainingPrecision=validate)
+        handler = self.jobs._ResearchJobs__far_runTraining
+        settings = dict(self.params,trainingPrecision=16)
+        result = handler('MAIN',1,**settings)
+        self.assertFalse(result['result'])
+        self.assertIn('trainingPrecision=16',result['message'])
+        self.assertEqual(self.jobs._ResearchJobs__neuralNetwork_processQueues,[])
+        validate.side_effect = None
+        self.assertTrue(handler('MAIN',2,**settings)['result'])
+        process = next(iter(self.jobs._ResearchJobs__neuralNetwork_processes.values()))
+        self.assertEqual(process['trainingPrecision'],16)
+        validate.assert_called_with(16)
 
     def testDeferredHandlerAcceptsMainOnlyAfterOwnerExecutesIt(self):
         commands = queue.Queue()

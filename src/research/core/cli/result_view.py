@@ -6,7 +6,7 @@ from itertools import islice
 
 TRADE_FIELDS = ('timestamp', 'positionSymbol', 'logicSource', 'side', 'quantity', 'price',
                 'profit', 'tradingFee', 'totalQuantity', 'entryPrice', 'walletBalance')
-TRAINING_FIELDS = ('startTime', 'endTime', 'target', 'lossAverage')
+TRAINING_FIELDS = ('startTime', 'endTime', 'target', 'lossAverage', 'trainingPrecision')
 
 
 def scalarFields(value, fields):

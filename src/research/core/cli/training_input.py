@@ -4,7 +4,8 @@ Dates use UTC (``YYYY/MM/DD HH:MM`` or an ISO date with a UTC offset).
 The returned dictionary is suitable for TRADEMANAGER's ``runTraining`` FAR.
 Model existence, its control key and locally available data remain core checks.
 Interactive ``safetensors:SOURCE`` asks for a new output code, a CPU/CUDA device
-and optional analysis configuration JSON; ordinary DB model codes retain their questions.
+and optional analysis configuration JSON. Both flows select trainingPrecision
+(default FP32; explicit FP16 requires a supported CPU/CUDA AMP backend).
 """
 import math
 import json
@@ -21,7 +22,19 @@ _OPTIMIZERS = {
 _LOSSES = ('MSE', 'MAE', 'BCE')
 _FIELDS = {'neuralNetworkCode', 'controlKey', 'targetCurrencySymbol', 'targetRange',
            'optimizer', 'lossFunction', 'swingRange', 'nEpochs', 'batchSize', 'learningRate'}
-_OPTIONAL_FIELDS = {'outputNeuralNetworkCode', 'analysisConfig', 'trainingDevice'}
+_OPTIONAL_FIELDS = {'outputNeuralNetworkCode', 'analysisConfig', 'trainingDevice', 'trainingPrecision'}
+
+
+def resolve_training_precision(value=32):
+    if isinstance(value,str):
+        value = value.strip().upper()
+        if value.startswith('FP'):value = value[2:]
+        if value not in ('16','32'):
+            _error('trainingPrecision','must be FP16 or FP32')
+        value = int(value)
+    if type(value) is not int or value not in (16,32):
+        _error('trainingPrecision','must be FP16 or FP32')
+    return value
 
 
 def _error(field, reason):
@@ -121,7 +134,7 @@ def validate(data, requireControlKey = True):
     for field in sorted(_FIELDS - {'controlKey'}):
         if field not in data:
             _error(field, 'is required')
-    result = {}
+    result = {'trainingPrecision':resolve_training_precision(data.get('trainingPrecision',32))}
     if 'outputNeuralNetworkCode' in data:
         from research.core.cli.simulation_input import _name
         result['outputNeuralNetworkCode'] = _name(data['outputNeuralNetworkCode'], 'outputNeuralNetworkCode')
@@ -261,4 +274,6 @@ async def prompt(ask):
     data['batchSize'] = await integer('Batch size (positive integer): ', 'batchSize')
     data['learningRate'] = await number('Learning rate (>0.000001, <=1): ', 'learningRate')
     data['swingRange'] = await number('Swing range (0.001 to 0.05; 0.01 means 1%): ', 'swingRange')
+    rawPrecision = await ask('Training precision (FP16, FP32) [FP32] (Enter for default): ')
+    data['trainingPrecision'] = resolve_training_precision(rawPrecision.strip() or 32)
     return data

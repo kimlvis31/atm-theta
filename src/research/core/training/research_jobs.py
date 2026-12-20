@@ -517,6 +517,7 @@ class ResearchJobs:
                                 _dataSet = _cpi['dataSet'][_cpi['feature_validIndexes']]
                                 _cpi['dataSet'] = _dataSet
                             #[2-5-3-1]: Dataset loading & network setup
+                            _neuralNetwork['instance'].setTrainingPrecision(_process.get('trainingPrecision',32))
                             _neuralNetwork['instance'].setLossFunction(lossFunctionDescription = _process['lossFunction'])
                             _cpi['dataSet_batchIndex'] = 0
                             if (_cpi['type'] == _PROCESS_TYPE_TRAINING):
@@ -624,7 +625,8 @@ class ResearchJobs:
                                         'endTime':     time.time(),
                                         'target':      _process['targetCurrencySymbol'],
                                         'targetRange': _process['targetRange'],
-                                        'lossAverage': _lossAverage}
+                                        'lossAverage': _lossAverage,
+                                        'trainingPrecision': _process.get('trainingPrecision',32)}
                         if _neuralNetwork.get('safetensors'):
                             _saved = _neuralNetwork['instance'].save(_trainingLog)
                             _neuralNetwork['revision'] = _saved['revision']
@@ -721,7 +723,9 @@ class ResearchJobs:
         except Exception as e: return {'result': False, 'message': "Neural Network '{:s}' Generation Failed. Could Not Hash The Control Key. '{:s}'".format(neuralNetworkCode, str(e))}
         #[5]: Neural Network Generation
         try:
-            if (neuralNetworkType == 'MLP'): _neuralNetworkInstance = neural_networks.neuralNetwork_MLP(nKlines = nKlines, hiddenLayers = hiddenLayers, outputLayer = outputLayer, initialization = initialization)
+            if (neuralNetworkType == 'MLP'):
+                from research.core.training.legacy_training import ResearchMLP
+                _neuralNetworkInstance = ResearchMLP(nKlines = nKlines, hiddenLayers = hiddenLayers, outputLayer = outputLayer, initialization = initialization)
             _generationTime      = int(time.time())
             _trainingLogs        = list()
             _performanceTestLogs = list()
@@ -779,7 +783,9 @@ class ResearchJobs:
         _status              = 'STANDBY'
         _completion          = None
         _completion_ETC_s    = None
-        if (_neuralNetworkType == 'MLP'): _neuralNetworkInstance = neural_networks.neuralNetwork_MLP(nKlines = _nKlines, hiddenLayers = _hiddenLayers, outputLayer = _outputLayer)
+        if (_neuralNetworkType == 'MLP'):
+            from research.core.training.legacy_training import ResearchMLP
+            _neuralNetworkInstance = ResearchMLP(nKlines = _nKlines, hiddenLayers = _hiddenLayers, outputLayer = _outputLayer)
         _neuralNetworkInstance.importConnectionsData(connections = _connections)
         _neuralNetwork = {'instance':            _neuralNetworkInstance,
                           'type':                _neuralNetworkType,
@@ -839,7 +845,7 @@ class ResearchJobs:
 
     def __queueSafetensorsTraining(self, neuralNetworkCode, outputNeuralNetworkCode, controlKey,
                                    targetCurrencySymbol, targetRange, optimizer, lossFunction,
-                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice):
+                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice, trainingPrecision):
         from common.neural_networks.model_store import loadModelDescriptions
         from research.core.cli import training_input
         from research.core.training.safetensors_training import SafetensorsTrainer
@@ -851,7 +857,7 @@ class ResearchJobs:
                             controlKey = controlKey, targetCurrencySymbol = targetCurrencySymbol, targetRange = targetRange,
                             optimizer = optimizer, lossFunction = lossFunction, swingRange = swingRange,
                             nEpochs = nEpochs, batchSize = batchSize, learningRate = learningRate,
-                            trainingDevice = trainingDevice)
+                            trainingDevice = trainingDevice, trainingPrecision = trainingPrecision)
             if analysisConfig is not None:
                 settings['analysisConfig'] = analysisConfig
             settings = training_input.validate(settings)
@@ -870,7 +876,7 @@ class ResearchJobs:
             if not self.__checkCurrencyDataRange(targetCurrencySymbol, settings['targetRange']):
                 raise ValueError('Check target symbol and available data ranges')
             trainer = SafetensorsTrainer(self.path_project, neuralNetworkCode, outputNeuralNetworkCode,
-                                         device = settings['trainingDevice'])
+                                         device = settings['trainingDevice'], trainingPrecision = settings['trainingPrecision'])
             if trainer.metadata['formatVersion'] == 1 and analysisConfig is not None:
                 raise ValueError('Version 1 models use the established six-column input normalization')
             targets = getTrainingTargets(trainer.metadata, settings.get('analysisConfig'),
@@ -885,7 +891,7 @@ class ResearchJobs:
                      'formatVersion': trainer.metadata['formatVersion'],
                      'nKlines': trainer.getNKlines(), 'trainingLogs': list(trainer.trainingLogs), 'performanceTestLogs': [],
                      'sourceNeuralNetworkCode': neuralNetworkCode, 'status': 'QUEUED',
-                     'trainingDevice': trainer.device,
+                     'trainingDevice': trainer.device, 'trainingPrecision': trainer.trainingPrecision,
                      'completion': None, 'completion_ETC_s': None}
             if trainer.metadata['formatVersion'] == 2:
                 model['analysisScope'] = trainer.metadata['analysisScope']
@@ -913,11 +919,16 @@ class ResearchJobs:
                 trainer.close()
             return {'result': False, 'message': str(error)}
 
-    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto'):
+    def __runTraining(self, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto', trainingPrecision = 32):
+        from research.core.cli.training_input import resolve_training_precision
+        try:
+            trainingPrecision = resolve_training_precision(trainingPrecision)
+        except ValueError as error:
+            return {'result': False, 'message': str(error)}
         if outputNeuralNetworkCode is not None:
             return self.__queueSafetensorsTraining(neuralNetworkCode, outputNeuralNetworkCode, controlKey,
                                                    targetCurrencySymbol, targetRange, optimizer, lossFunction,
-                                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice)
+                                                   swingRange, nEpochs, batchSize, learningRate, analysisConfig, trainingDevice, trainingPrecision)
         if trainingDevice != 'auto':
             return {'result': False, 'message': 'trainingDevice requires a separately named safetensors output model'}
         if analysisConfig is not None:
@@ -930,6 +941,11 @@ class ResearchJobs:
             _controlKeyTest = bcrypt.checkpw(controlKey.encode(encoding = "utf-8"), _neuralNetwork['hashedControlKey'])
             if (_controlKeyTest == True):
                 if (self.__checkCurrencyDataRange(targetCurrencySymbol = targetCurrencySymbol, targetRange = targetRange)):
+                    if trainingPrecision==16:
+                        try:
+                            _neuralNetwork['instance'].validateTrainingPrecision(trainingPrecision)
+                        except (ValueError,RuntimeError,TypeError) as error:
+                            return {'result': False, 'message': str(error)}
                     #Neural Network Status Update
                     if (_neuralNetwork['status'] == 'STANDBY'): 
                         _neuralNetwork['status'] = 'QUEUED'
@@ -946,6 +962,7 @@ class ResearchJobs:
                                 'nEpochs':                       nEpochs,
                                 'batchSize':                     batchSize,
                                 'learningRate':                  learningRate,
+                                'trainingPrecision':             trainingPrecision,
                                 'swingRange':                    swingRange,
                                 'status':                        'QUEUED',
                                 'completion':                    None,
@@ -1202,7 +1219,7 @@ class ResearchJobs:
         if self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__removeNeuralNetwork(neuralNetworkCode = neuralNetworkCode, controlKey = controlKey)
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'REMOVENEURALNETWORKREQUEST', 'result': _result['result'], 'message': _result['message']}
-    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto'):
+    def __far_runTraining(self, requester, requestID, neuralNetworkCode, controlKey, targetCurrencySymbol, targetRange, optimizer, lossFunction, swingRange, nEpochs, batchSize, learningRate, outputNeuralNetworkCode = None, analysisConfig = None, trainingDevice = 'auto', trainingPrecision = 32):
         if requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)):
             _result = self.__runTraining(neuralNetworkCode    = neuralNetworkCode, 
                                          controlKey           = controlKey, 
@@ -1216,7 +1233,8 @@ class ResearchJobs:
                                          learningRate         = learningRate,
                                          **({'outputNeuralNetworkCode': outputNeuralNetworkCode, 'analysisConfig': analysisConfig,
                                              'trainingDevice': trainingDevice}
-                                            if outputNeuralNetworkCode is not None or analysisConfig is not None or trainingDevice != 'auto' else {}))
+                                            if outputNeuralNetworkCode is not None or analysisConfig is not None or trainingDevice != 'auto' else {}),
+                                         **({'trainingPrecision':trainingPrecision} if trainingPrecision!=32 else {}))
             return {'neuralNetworkCode': neuralNetworkCode, 'responseOn': 'RUNTRAININGREQUEST',
                     **_result}
     def __far_runPerformanceTest(self, requester, requestID, neuralNetworkCode, targetCurrencySymbol, targetRange, lossFunction, swingRange):
