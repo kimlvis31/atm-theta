@@ -27,10 +27,169 @@ def _emit(event, **values):
     print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
 
 
+def observe_registered_inputs(test):
+    """Observe a prior FP32 result by balance and count. No inputs are replaced in either run."""
+    from unittest.mock import patch
+    from functools import wraps
+    import torch
+    from research.core.simulation.gpu.engine import GPUSimulator
+    evaluate = GPUSimulator.evaluate
+    captured = {}
+    balance = float(os.environ['ATM_RESEARCH_OBSERVE_BALANCE'])
+    trades = int(os.environ['ATM_RESEARCH_OBSERVE_TRADES'])
+    @wraps(evaluate)
+    def observed(self,prices,analysis,candidates,configs,**options):
+        result = evaluate(self,prices,analysis,candidates,configs,**options)
+        if options.get('precision')!=32:
+            return result
+        searching = options.get('operation')=='optimization'
+        if searching:
+            matches = ((result.field('wallet_balance')==balance) &
+                       (result.field('trade_count')==trades)).nonzero().flatten()
+            if not len(matches) or captured:
+                return result
+            number = int(matches[0])
+        else:
+            number = 0
+        values = dict(prices=prices,analysis=analysis,parameters=candidates[number],timestamps=options.get('timestamps'))
+        snapshot = {key:value.detach().cpu().clone() for key,value in values.items() if value is not None}
+        snapshot['configs'] = [vars(c).copy() for c in configs]
+        snapshot['options'] = {k:options.get(k) for k in ('initial_balance','precision','engine_precision',
+            'analysis_precision','inference_precision','consider_slippage','partial_limit_fills')}
+        if searching:
+            captured.update(snapshot)
+            captured['symbols'] = tuple(configs)
+            _emit('WINNER_INPUT_CAPTURE',index=number,group_size=len(candidates))
+        elif captured:
+            for index,(left,right) in enumerate(zip(captured['configs'],snapshot['configs'])):
+                fields=[key for key in left if left[key]!=right.get(key)]
+                if fields:_emit('WINNER_CONFIG_DIFF',symbol_index=index,fields=fields)
+            _emit('WINNER_OPTIONS',search=captured['options'],replay=snapshot['options'])
+            for key,actual in snapshot.items():
+                if not isinstance(actual,torch.Tensor):
+                    continue
+                expected=captured[key]
+                differences=[]
+                if expected.shape==actual.shape:
+                    unequal=~((expected==actual)|(expected.isnan()&actual.isnan()))
+                    for index in unequal.nonzero()[:6].tolist():
+                        differences.append((index,str(float(expected[tuple(index)])),str(float(actual[tuple(index)]))))
+                    count=int(unequal.sum())
+                else:
+                    count=None
+                _emit('WINNER_INPUT_DIFF',field=key,count=count,search_shape=list(expected.shape),
+                      replay_shape=list(actual.shape),types=[str(expected.dtype),str(actual.dtype)],examples=differences)
+            # Separate diagnostic calls using the production kernel. Keep their
+            # observations independent of the saved search and replay results.
+            test.assertTrue(torch.equal(captured['parameters'],snapshot['parameters']))
+            test.assertTrue(torch.equal(captured['prices'],snapshot['prices']))
+            for label,features in [('search',captured['analysis'].to(analysis.device)),('replay',analysis)]:
+                for model,settings in [('search',captured['symbols']),('replay',configs)]:
+                    check=evaluate(self,prices,features,candidates,settings,**options)
+                    _emit('WINNER_ISOLATION',analysis=label,margin=model,
+                          balance=float(check.field('wallet_balance')[0]),trades=int(check.field('trade_count')[0]))
+        return result
+    test.enterContext(patch.object(GPUSimulator,'evaluate',observed))
+
+
+def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
+    """Exercise the real queue, result store and TC handoff on the same ordered input."""
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    from research.core.cli.gpu_jobs import OptimizationJobs
+    import torch
+    steps = int(os.environ.get('ATM_OPT_SCALE_STEPS','12'))
+    test.assertTrue(3 <= steps <= 100)
+    test.assertIn(bits,(16,32))
+    settings = dict(seeker_points=points,batch_size=min(52000,points*7),max_steps=steps,
+                    repetitions=1,seed=1729,scoring_samples=min(5,steps-1),
+                    termination_threshold=.0001,repopulation_interval=3)
+    code = 'registered_' + str(bits)
+    data = dict(data,precision=bits,optimizer=settings,jobCode=code)
+    mixed_engine = data.get('enginePrecision')==16
+    with TemporaryDirectory(dir=Path(__file__).parent,prefix='result_benchmark_') as directory:
+        jobs = OptimizationJobs(directory)
+        def job(name):
+            return dict(kind='optimization',input=dict(data,jobCode=name),project=str(project),
+                        ipcA=ipc,paths={'market':data['data']['market']},configs=configs)
+        def poll():
+            ipc.processFARRs()
+            time.sleep(.001)
+        try:
+            torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            jobs.start(job(code))
+            queued = jobs.start(job(code+'_discard'))
+            test.assertEqual(jobs.pause(queued)['state'],'paused')
+            test.assertEqual(jobs.resume(queued)['state'],'queued')
+            jobs.cancel(queued)
+            test.assertEqual(jobs.status(queued)['state'],'cancelled')
+            observed, paused = [], False
+            while True:
+                poll()
+                state = jobs.status(code)
+                test.assertLess(time.perf_counter()-start,7200)
+                progress = state['progress']
+                if progress and (not observed or observed[-1]['step'] != progress['step']):
+                    observed.append(progress)
+                    _emit('REGISTERED_STEP',bits=bits,**progress)
+                    if not paused and not progress['stopped'] and progress['step']<steps and state['state']=='running':
+                        test.assertEqual(jobs.pause(code)['state'],'paused')
+                        for _ in range(10):
+                            poll()
+                        test.assertEqual(jobs.resume(code)['state'],'running')
+                        paused = True
+                if state['state'] in ('completed','cancelled','failed'):
+                    test.assertEqual(state['state'],'completed',state.get('error'))
+                    break
+            elapsed = time.perf_counter()-start
+            test.assertTrue(paused)
+            test.assertEqual([row['step'] for row in observed],list(range(1,observed[-1]['step']+1)))
+            test.assertTrue(observed[-1]['stopped'] or observed[-1]['step']==steps)
+            test.assertEqual(jobs.store.list(),[code])
+            saved = jobs.store.read(code)['results']
+            test.assertEqual(len(saved),len(assignments))
+            trades, mst = {}, {}
+            scores = [r['score'] for r in saved['0']['records']]
+            test.assertEqual(sorted(set(scores)),scores)
+            test.assertEqual(scores[-1],observed[-1]['best_score'])
+            best = saved['0']['bestResult']
+            for i,(symbol,name) in enumerate(assignments.items()):
+                entry = saved[str(i)]
+                if mixed_engine:
+                    test.assertEqual([entry['config'][key] for key in
+                        ('enginePrecision','analysisPrecision','inferencePrecision')],[16,16,16])
+                test.assertEqual(entry['positionSymbol'],symbol)
+                test.assertEqual(entry['bestResult'],entry['records'][-1])
+                test.assertEqual(scores,[r['score'] for r in entry['records']])
+                tc = jobs.store.read_trade_config(code,i)
+                test.assertEqual(tc.get('teff_functionType',tc.get('strategyType')),name)
+                params = entry['bestResult']['modelParams']
+                test.assertEqual(tc.get('teff_functionParams',tc.get('strategyParams')),
+                                 params['strategy'] if isinstance(params,dict) else params)
+                trades[symbol] = tc
+                if name=='PATHFINDER':
+                    mst[symbol] = entry['config']['analysisParameters']['5']['MST_0']['nSamples']
+            total = sum(row['evaluations'] for row in observed)
+            span = data['data']['market']['simulationRange']
+            _emit('REGISTERED_EVOLUTION',bits=bits,steps=len(observed),points=points,evaluations=total,
+                  stopped=observed[-1]['stopped'],repopulated=sum(v['repopulated'] for v in observed),
+                  initial_score=observed[0]['best_score'],score=best['score'],records=len(scores),
+                  seconds=elapsed,symbol_kips=total*len(assignments)*(span[1]-span[0])/60/elapsed/1000,
+                  cuda_peak_bytes=torch.cuda.max_memory_allocated(),balance=best['finalBalance'],
+                  trades=best['nTrades'],saved_targets=len(trades),pause_resume=paused)
+            return dict(assignments=assignments,trades=trades,mst=mst,precision=bits,span=span,
+                        mixed_engine=mixed_engine,
+                        initial=data['initialBalance'],best=best)
+        finally:
+            jobs.close()
+
+
 def measure_registered_search(test, project, ipc, coverage):
     """Opt in with ATM_RESEARCH_REGISTERED_SEARCH. Same ordered candidates, own strategy per symbol."""
     import psutil
     import torch
+    from common.trade_core import margin
     from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
     from research.core.cli import gpu_jobs
     from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec, SimulationObjective
@@ -59,6 +218,9 @@ def measure_registered_search(test, project, ipc, coverage):
         precision = markets[symbol]
         inputs[symbol] = dict(isolated=True, leverage=1, allocation_ratio=1/width,
             price_precision=precision['price'], quantity_precision=precision['quantity'], quote_precision=precision['quote'])
+        if os.environ.get('ATM_RESEARCH_DEFAULT_TIERS')!='confirm':
+            inputs[symbol]['maintenance_tiers'] = tuple((r[1],r[2],r[4],r[5])
+                for r in margin._LEVERAGEMARGINTABLE[symbol])
         if name == 'example_momentum':
             values = dict(threshold=.0005, quantity=1.)
         else:
@@ -82,12 +244,23 @@ def measure_registered_search(test, project, ipc, coverage):
     first = next(symbol for symbol,name in assignments.items() if name == 'PATHFINDER')
     specs = list(definitions.values()) + [dict(name='5.MST_0.nSamples',minimum=3,maximum=6,
         decimals=0,scope=first,kind='analysis')]
+    limit = int(os.environ.get('ATM_OPT_SCALE_MEMORY_MIB', 2048))
+    test.assertIn(limit,(2048,4096,6144,8192))
     data = dict(strategy=assignments,symbols=inputs,parameterSpecs=specs,initialBalance=100000.,
-        memoryLimitMiB=2048,data=dict(market=dict(simulationRange=[start,start+bars*60],
+        memoryLimitMiB=limit,data=dict(market=dict(simulationRange=[start,start+bars*60],
         timeoutSeconds=120,analysisSettingsBySymbol=settings)))
-    _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,
+    mixed_engine = os.environ.get('ATM_OPT_SCALE_ENGINE')=='16'
+    if mixed_engine:
+        test.assertEqual(bits_list,(16,))
+        data.update(enginePrecision=16,analysisPrecision=16,inferencePrecision=16)
+    _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,memory_limit_mib=limit,
+          engine_bits=data.get('enginePrecision',32),
           indicators={name:sorted({f.analysis for f in registry.resolve(name).features if f.source=='indicator'})
                       for name in names})
+    if os.environ.get('ATM_RESEARCH_EVOLVE') == 'confirm':
+        test.assertEqual(len(bits_list),1)
+        return _evolve_registered(test,project,ipc,data,assignments,count,bits_list[0],
+            [SymbolConfig(**row) for row in inputs.values()])
 
     def evaluate(bits):
         job = dict(kind='optimization',input=dict(data,precision=bits),project=str(project),ipcA=ipc,
@@ -117,7 +290,9 @@ def measure_registered_search(test, project, ipc, coverage):
                 return SimulationObjective(space,prices,job['configs'],strategy_parameters=fields,
                     analysis=analysis,analysis_builder=builder,strategy=strategy,initial_balance=data['initialBalance'],
                     record_metrics=True,memory_limit_bytes=data['memoryLimitMiB']*2**20,
-                    timestamps=job.get('_timestamps'),precision=bits,market_stream=stream)
+                    timestamps=job.get('_timestamps'),precision=bits,market_stream=stream,
+                    engine_precision=data.get('enginePrecision'),analysis_precision=data.get('analysisPrecision'),
+                    inference_precision=data.get('inferencePrecision'))
             objective = create()
             torch.cuda.synchronize()
             prepared = time.perf_counter()

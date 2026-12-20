@@ -562,7 +562,7 @@ class _LedgerAB:
         test.assertFalse(self.inputs['return_continuation'])
         test.assertTrue(all(c.order_type == 'MARKET' for c in self.inputs['configs']))
         revision = os.environ.get('ATM_RESEARCH_LEDGER_BASE', '17ad6e9')
-        test.assertIn(revision, ('17ad6e9','e2027c3','8ec1d8c','3d97aee'))
+        test.assertIn(revision, ('17ad6e9','e2027c3','8ec1d8c','3d97aee','dccf188'))
         directory = 'src/research/core/simulation/gpu/'
         def blob(name):
             return subprocess.check_output(['git','show',revision+':'+directory+name], cwd=PROJECT).decode('utf-8-sig')
@@ -1583,6 +1583,13 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.addCleanup(source.terminate)
             self.assertTrue(ready.wait(60), 'Read-only worker failed to initialize')
             print('RESEARCH_PROCESS_IPC', process.pid, flush = True)
+            if os.environ.get('ATM_RESEARCH_EVOLVE') == 'confirm':
+                from test_optimizer_scale import measure_registered_search
+                if os.environ.get('ATM_RESEARCH_OBSERVE_WINNER') == 'confirm':
+                    from test_optimizer_scale import observe_registered_inputs
+                    observe_registered_inputs(self)
+                self.saved_winner = measure_registered_search(self,PROJECT,source,_scaleMarkets)
+                self.assertIsNotNone(self.saved_winner)
             if os.environ.get('ATM_RESEARCH_SLOT_TIMING') == 'confirm':
                 return self._compareMarketSlots(channels)
             return self._integratedReplay(channels)
@@ -2010,6 +2017,16 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         if os.environ.get('ATM_RESEARCH_MIX_STRATEGIES') == 'confirm':
             self.assertTrue(width and check_orders and not full_market and not ledger_ab_enabled)
             mixed_assignments = self._mixedReplaySettings(request, SYMBOLS, start, bars)
+        if hasattr(self,'saved_winner'):
+            winner = self.saved_winner
+            self.assertEqual(mixed_assignments,winner['assignments'])
+            self.assertEqual([start,end],winner['span'])
+            self.assertFalse(request['considerSlippage'])
+            self.assertEqual(asset['initialWalletBalance'],winner['initial'])
+            request['tradeConfigurations'] = winner['trades']
+            for symbol, samples in winner['mst'].items():
+                request['currencyAnalysisConfigurations'][symbol]['5']['MST_0_NSamples'] = samples
+            modes = ('GPU64','CPU','GPU64' if winner['mixed_engine'] else 'GPU'+str(winner['precision']))
         client = ipc.IPCAssistant('SIMULATOR0', channels)
         self.addCleanup(client.terminate)
         server = ipc.IPCAssistant('SIMULATIONMANAGER', channels)
@@ -2059,11 +2076,20 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if width:
                 code += '_' + str(run_index)
             settings = dict(copy.deepcopy(request), device = device, simulationCode = code)
+            if observe:
+                settings['inferencePrecision'] = 32
             if device == 'GPU':
                 settings['precision'] = int(mode[3:])
+                if run_index==2 and hasattr(self,'saved_winner') and self.saved_winner['mixed_engine']:
+                    settings.pop('precision')
+                    settings.update(enginePrecision=64,analysisPrecision=16,inferencePrecision=16)
             params = validate(settings)
             if device == 'GPU':
-                self.assertEqual(params['precision'], int(mode[3:]))
+                if 'enginePrecision' in settings:
+                    self.assertEqual([params[key] for key in
+                        ('enginePrecision','analysisPrecision','inferencePrecision')],[64,16,16])
+                else:
+                    self.assertEqual(params['precision'], int(mode[3:]))
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
@@ -2162,6 +2188,17 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             with path.open('rb') as stream:
                 record = readResult(stream)
             result = record['result']
+            # Validate GPU-only settings against the request before comparing
+            # every common field, including NN precision, to the CPU reference.
+            if device == 'GPU' and not historical:
+                self.assertEqual(result['enginePrecision'],params['enginePrecision'])
+                self.assertEqual(result['analysisPrecision'],params['analysisPrecision'])
+                print('SAVED_PRECISIONS', mode, result['enginePrecision'],result['analysisPrecision'],
+                      result['inferencePrecision'],flush=True)
+                result = {key:value for key,value in result.items()
+                          if key not in ('enginePrecision','analysisPrecision')}
+            if not historical:
+                self.assertEqual(result['inferencePrecision'],params['inferencePrecision'])
             outputs[run_index if compare_arrays or width else device] = result
             if selected or os.environ.get('ATM_RESEARCH_DIGEST') == 'confirm':
                 for section in sorted(result):
@@ -2175,6 +2212,17 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     print('SCALE_DAY', day, len(logs), _fingerprintResult(logs),
                           len(reports), _fingerprintResult(reports), flush=True)
             traded = {trade['positionSymbol'] for trade in result['tradeLogs']}
+            if hasattr(self,'saved_winner'):
+                actual = result['simulationSummary']['USDT']['walletBalance_final']
+                best = self.saved_winner['best']
+                print('WINNER_REPLAY', mode, json.dumps(dict(balance=actual,nTrades=len(result['tradeLogs']),
+                    same_evaluation=run_index==2,analysis_bits=params.get('analysisPrecision',params.get('precision')),
+                    delta_balance_percent=100*(actual/best['finalBalance']-1),
+                    delta_trade_percent=100*(len(result['tradeLogs'])/best['nTrades']-1)
+                        if best['nTrades'] else None)),flush=True)
+                if run_index==2:
+                    self.assertEqual(len(result['tradeLogs']),best['nTrades'])
+                    self.assertEqual(actual,round(best['finalBalance'],8))
             if mixed_assignments is not None:
                 from collections import Counter
                 counts = Counter(mixed_assignments[row['positionSymbol']] for row in result['tradeLogs'])

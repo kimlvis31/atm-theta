@@ -628,6 +628,7 @@ class ReusableMarketObserver(FullMarketObserver):
         # writer and reader without treating a temporary project path as input.
         return json.loads(json.dumps(dict(analysis_parameters=settings, precisions=precisions,
             models_sha256=models, cpu_sources_sha256=sources,
+            inference_precision=simulation._Simulation__inferencePrecision,
             runtime=dict(python=sys.version, numpy=np.__version__, torch=str(torch.__version__))),
             sort_keys=True, allow_nan=False))
 
