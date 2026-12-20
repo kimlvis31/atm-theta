@@ -1659,12 +1659,15 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
             rows['kline'][index * 60][7] = 0.
         partitions = ((1, 2, 4, 7, 19, 20, 31, 128, 129, 600, 601, 1023, 1024),
                       (513, 514, 1023, 1024))
-        for precision in (32, 64):
-            tables = cudaTables(rows, precision)
+        for precision in (16, 32, 64):
+            tables = cudaTables(rows, 64 if precision==64 else 32)
             for code, parameters in cases:
                 # Compile the existing scalar continuation directly as the
                 # reference; product code and canonical kernels are unchanged.
                 source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(code)
+                if precision==16:
+                    from research.core.simulation.gpu.analysis_fp16 import apply_fp16_source
+                    source=apply_fp16_source(source,code,kind='continuation')
                 serial_kernel = compile_kernel(source, 'generate_analysis', device = 'cuda')
                 for stops in partitions:
                     with self.subTest(analysis = code, parameters = parameters, precision = precision, stops = stops):

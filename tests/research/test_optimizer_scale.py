@@ -92,6 +92,10 @@ class _PublicMarket:
 
 
 class PublicMarketReplayTests(unittest.TestCase):
+    _input_fields = dict(SMA='SMA',EMA='EMA',WMA='WMA',VOL='MA_BASE',BOL='MA',MST='MST',NES='NES',
+                         WOI='WOI',MFI='MFI',DMIxADX='ADX',MMACD='MMACD',PSAR='PSAR',TPD='TPD',
+                         SWING='LSPRICE',STS='S')
+
     def _markets(self):
         from research.core.cli.gpu_market import fetch_rows
         symbols = ('BTCUSDT','ADAUSDT','XRPUSDT')
@@ -118,9 +122,7 @@ class PublicMarketReplayTests(unittest.TestCase):
         from research.core.simulation.gpu.streaming import StreamingAnalysis
         from test_gpu_indicator_profile import settings
         symbols,raw,precisions = self._markets()
-        fields = dict(SMA='SMA',EMA='EMA',WMA='WMA',VOL='MA_BASE',BOL='MA',MST='MST',NES='NES',
-                      WOI='WOI',MFI='MFI',DMIxADX='ADX',MMACD='MMACD',PSAR='PSAR',TPD='TPD',
-                      SWING='LSPRICE',STS='S')
+        fields = self._input_fields
         params = {k+'_0':v for k,v in settings().items() if k not in ('IVP','NNA')}
         self.assertEqual(set(params),{code+'_0' for code in fields})
         inputs = [dict(source='analysis',target=code+'_0',field=field,intervalID=0,normalization='minmax')
@@ -172,6 +174,8 @@ class PublicMarketReplayTests(unittest.TestCase):
                     _emit('PUBLIC_NNA',network=network,bits=bits,inference=inference,seconds=wall,samples=times,
                           symbols=symbols,bars=10080,peak_bytes=max(peaks),symbol_kips=len(symbols)*10.08/wall,
                           finite=int(both.sum()),missing=int((reference.isnan()!=values.isnan()).sum()),
+                          only_reference=int((reference.isfinite()&values.isnan()).sum()),
+                          only_actual=int((reference.isnan()&values.isfinite()).sum()),
                           direction_agreement_percent=float((reference[both].sign()==values[both].sign()).double().mean()*100),
                           relative_l2_percent=float((values[both]-reference[both]).norm()/norm*100),
                           digest=hashlib.sha256(values.contiguous().numpy().tobytes()).hexdigest())
@@ -237,7 +241,17 @@ class PublicMarketReplayTests(unittest.TestCase):
             self.assertTrue(bool(both.any()),code)
             delta = (actual[both]-baseline[both]).norm()
             norm = baseline[both].norm()
+            field = self._input_fields[code]
+            index = _PACKAGES[code][1].index(field)
+            good = both[:,:,index]
+            ref,observed = baseline[:,:,index][good],actual[:,:,index][good]
+            self.assertGreater(ref.numel(),0)
             _emit('PUBLIC_INDICATOR_ERROR',module=code,checked=actual.numel(),finite=int(both.sum()),
+                  field=field,field_pairs=ref.numel(),field_negative=int((observed<0).sum()),
+                  field_l2_percent=float((observed-ref).norm()/ref.norm()*100) if ref.norm() else None,
+                  field_flips=int((observed.sign()!=ref.sign()).sum()),
+                  field_only_reference=int((baseline[:,:,index].isfinite()&actual[:,:,index].isnan()).sum()),
+                  field_only_actual=int((baseline[:,:,index].isnan()&actual[:,:,index].isfinite()).sum()),
                   changed=int(((baseline!=actual)&both).sum()),
                   flips=int(((baseline.sign()!=actual.sign())&both).sum()),
                   missing=int((actual.isnan()!=baseline.isnan()).sum()),

@@ -63,11 +63,15 @@
 
 | 지표 영역 | 선택 16의 실제 계산·저장 |
 |---|---|
-| 일반 지표 15개(IVP·NNA 제외) | 기존 FP32 시장 집계·계수·파라미터·수치 연산·출력, continuation 상태 저장 FP64; 분석 그룹 16이 추가로 계수·보수·가중치·비율을 half 변환하지 않음 |
+| 일반 지표 15개(IVP·NNA 제외) | 모듈의 `FP16_SOURCE`가 누산·차이·가중곱·비교 등 실제 계산을 scaled native half 연산으로 연결. 입력·출력 tensor ABI는 FP32, continuation 상태 저장은 기존 FP64이며 시간·카운터·정수 제어는 별도 보호 |
 | IVP | 분배 비율·감쇠 계수는 native half 변환. Gaussian 비율은 half 변환하고 그 제곱과 `-0.5` 곱은 native half 연산; 지수 함수 자체는 FP32이고 결과 계수는 half 변환. 거래량 profile 누적·가중 곱·평활 합산은 FP32, 가격 격자·metadata·경계 가격 계산은 FP64 |
 | NNA | 신경망 연산은 독립 `inferencePrecision` 선택을 따르며 일반 지표의 16 선택만으로 half 신경망을 만들지 않음; score 출력 carrier는 FP32 |
 
-탐색 엔진 16이 허용한 변동 실수 파라미터만 앞서 설명한 안전 조건으로 half 변환한 뒤 각 지표에 전달합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 추가로 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다. 같은 정책을 전체 이력·병렬 stages·forming preview에 적용하며, FP32/FP64 선택은 기존 소스를 그대로 사용합니다.
+분석 그룹 16의 일반 15지표는 계수 변환이나 최종 출력 cast만 수행하는 경로가 아닙니다. FP16 전용 `AnalysisHalf`의 산술·복합대입·비교 연산자가 `ah_*` helper를 호출하며, add/sub/mul과 비교는 PTX f16 명령을 사용합니다. 원본 모듈 수식과 32/64 소스는 유지하고, 완성 source에 16 선택의 모듈 hook만 적용합니다. 같은 정책을 전체 이력·serial continuation·병렬 stages·forming preview와 NNA 입력용 일반 분석에도 적용합니다. 탐색 엔진 16의 변동 실수 파라미터 변환과 신경망의 독립 추론 정밀도는 별도 정책입니다.
+
+큰 거래량·가격과 작은 값이 half 포맷 범위 때문에 즉시 Inf나 0이 되지 않도록 유한한 산술 입력을 정확한 2의 거듭제곱으로 정규화합니다. add/sub/비교는 두 값의 공통 exponent, mul/div는 각 값의 exponent를 사용하며 half 주연산 후 FP32 범위로 scale을 복원합니다. 따라서 순수 IEEE-half 저장과는 다르고, half 유효숫자 수준의 연산 오차가 누적되거나 분기·부호·peak 선택을 바꿀 수 있습니다. half 전용 하드웨어 명령이 없는 div/sqrt/exp/log/tanh/pow는 half 유효값의 FP32 primitive와 연산별 half 반올림을 사용하며, 제곱은 native half 곱입니다. FP32 carrier 범위까지 넘는 결과 Inf는 명시적 오류로 알리고 임의 clamp나 유한값의 FP32 산술 대체를 하지 않습니다. warmup·결측 NaN은 기존 전파 규칙을 따릅니다.
+
+`AnalysisHalf`의 저장 크기·정렬은 float와 같고 scalar load/store 자체는 재양자화하지 않습니다. 원본 시장·금융 FP64는 분석 계산과 분리하며, SWING의 시간 변수와 정수 loop/index/period/counter는 모듈이 선언한 기존 표현을 유지합니다. 시간 표시를 half로 줄이지 않습니다. 지표 tensor·lookback·preview workspace는 여전히 원소당 4바이트로 계획하므로 FP16 선택이 VRAM을 절반 사용하거나 항상 빨라진다는 뜻은 아닙니다. 32/64·IVP 계산과 신경망 연산은 이 wrapper로 바꾸지 않습니다.
 
 분석 입력과 체결 입력은 별도로 보존합니다. GPU simulation과 optimization은 기본·명시 선택 모두에서 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier와 금융 입력 buffer의 실제 바이트 크기를 반영합니다. 엔진 32의 `engineArithmetic`은 `FP32_PARAMETERS_FP64_ACCOUNTS`이며, 분석·전략 파라미터 선택을 계좌 연산 dtype으로 해석하지 않습니다.
 
@@ -123,8 +127,11 @@ GPU 대화형 입력은 엔진·지표/전략·NN 세 선택만 묻고, 기존 J
 | `PARALLEL` | 병렬 stages metadata; 미사용 시 `None`으로 선언 |
 | `SOURCE_REPLACEMENTS` | legacy continuation adapter의 명시적인 source 치환 tuple |
 | `PREVIEW_FIELDS` | 기존 preview adapter의 field별 반복 수 |
+| `FP16_SOURCE(source, *, kind)` | 선택 16의 실제 산술 source hook; kind는 scalar/continuation/parallel/preview이며 시간·카운터 보호를 모듈이 선언 |
 
 loader는 `PACKAGE`와 `PATH`를 등록된 실제 디렉터리로 설정합니다. 이를 사용하는 source builder는 함수가 호출될 때 `PATH`를 읽도록 작성합니다. import 시점에 CUDA를 초기화하거나 kernel을 미리 실행하지 않습니다. 검색 대상은 고정된 로컬 디렉터리이며 symlink/path escape는 거부됩니다. JSON에서 Python 함수나 임의 소스 경로를 받는 방식은 지원 계약이 아닙니다.
+
+FP16 hook은 기존 source 조립과 정확 anchor 치환이 끝난 뒤 호출합니다. 공통 `analysis_fp16_sources.fp16_source()`는 4바이트 `real` wrapper와 모듈의 보호 변수 선언을 적용하고, `analysis_fp16.apply_fp16_source()`가 그 뒤 공통 산술 helper 정의를 앞에 붙입니다. helper 본문을 다시 변환하거나 원본 수식을 공개 공통 코드에 복사하지 않습니다. hook이 없는 모듈은 16 실행을 명시적으로 거절합니다.
 
 공개 SMA의 metadata 발췌는 다음과 같습니다. 별도 디렉터리에 같은 `CODE='SMA'`를 중복 등록하는 예제가 아닙니다.
 

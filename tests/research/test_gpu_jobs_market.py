@@ -111,7 +111,7 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNone(analysis)
             space = ParameterSpace(specs,('BTCUSDT',))
             objective = SimulationObjective(space,prices,job['configs'],strategy_parameters=strategy.parameter_names,
-                analysis_builder=builder,strategy=model,memory_limit_bytes=256*1024*1024,record_metrics=True)
+                analysis_builder=builder,strategy=model,record_metrics=True)
             result = ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=4,max_steps=1),device='cuda').run()
             self.assertGreater(result.evaluations,0)
             selected = {**result.best_parameters['analysis'].get('shared',{})}
@@ -265,33 +265,39 @@ class MarketTests(unittest.TestCase):
                     if context is not None:context.clear()
                     if plain is not None:plain.clear()
 
-    def test_fp16_ordinary_indicators_keep_fp32_arithmetic_and_large_fields(self):
+    def test_fp16_ordinary_indicators_match_independent_half_scalar_and_protect_large_fields(self):
         import torch
         from research.core.simulation.gpu.analysis import _PACKAGES
         from research.core.simulation.gpu.streaming import StreamingAnalysis
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        from test_gpu_analysis import marketRows,PRECISIONS
-        from test_gpu_indicator_profile import settings
+        from test_gpu_analysis import PRECISIONS
+        from test_gpu_indicator_profile import settings,ordinary_scalar_reference,ordinary_protected_rows
         if not torch.cuda.is_available():self.skipTest('CUDA required')
-        raw = marketRows(96)
-        origin = 1719792000
-        raw = {name:{timestamp+origin:[row[0]+origin,row[1]+origin,*row[2:]]
-                     for timestamp,row in table.items()} for name,table in raw.items()}
+        raw = ordinary_protected_rows(160)
         cases = {code:parameters for code,parameters in settings().items() if code not in ('IVP','NNA')}
         features = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()))
             for code,parameters in cases.items() for field in _PACKAGES[code][1])
         self.assertEqual(len(cases),15)
-        outputs = []
-        for bits in (16,32):
-            engine = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=bits,max_bytes=64*2**20)
-            try:
-                values = engine.prepare({'BTC':raw}).features
-                self.assertEqual(values.dtype,torch.float32)
-                outputs.append(values)
-            finally:engine.clear()
-        torch.testing.assert_close(outputs[0],outputs[1],rtol=0,atol=0,equal_nan=True)
+        engine = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=16,max_bytes=64*2**20)
+        try:
+            prepared=engine.prepare({'BTC':raw})
+            values=prepared.features
+            self.assertEqual(values.dtype,torch.float32)
+            self.assertEqual(prepared.prices.dtype,torch.float64)
+            expected_prices=torch.tensor([[[float('nan') if value is None else value for value in row[2:6]]
+                for row in raw['kline'].values()]],device='cuda',dtype=torch.float64)
+            torch.testing.assert_close(prepared.prices,expected_prices,rtol=0,atol=0,equal_nan=True)
+            offset=0
+            for code,parameters in cases.items():
+                expected,_=ordinary_scalar_reference(code,parameters,raw,16,tag=self.id())
+                for field,reference in expected.items():
+                    torch.testing.assert_close(values[0,:,offset],reference,rtol=0,atol=0,equal_nan=True,
+                        msg=code+'.'+field)
+                    offset+=1
+            self.assertEqual(offset,values.shape[-1])
+        finally:engine.clear()
         column = next(index for index,feature in enumerate(features) if feature.name=='SWING_LSTIMESTAMP')
-        timestamps = outputs[0][0,:,column]
+        timestamps = values[0,:,column]
         timestamps = timestamps[torch.isfinite(timestamps)]
         self.assertGreater(len(timestamps),0)
         self.assertTrue(bool((timestamps>torch.finfo(torch.float16).max).all()))
