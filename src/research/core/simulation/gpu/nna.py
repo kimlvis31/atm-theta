@@ -298,8 +298,15 @@ def infer_windows(model, windows):
         normalized[:, :, index] = torch.where(scale == 0, 0, (column - offset) / scale)
     for kind, indices in groups.items():
         all_columns = len(indices) == windows.shape[2]
-        selected = None if all_columns else torch.tensor(indices, dtype=torch.int64, device=windows.device)
-        column = windows if all_columns else windows.index_select(2, selected)
+        consecutive = indices[-1] - indices[0] + 1 == len(indices)
+        selected = None
+        if all_columns:
+            column = windows
+        elif consecutive:
+            column = windows[:, :, indices[0]:indices[-1]+1]
+        else:
+            selected = torch.tensor(indices, dtype=torch.int64, device=windows.device)
+            column = windows.index_select(2, selected)
         if kind == 'minmax':
             offset = column.amin(dim=1, keepdim=True)
             scale = column.amax(dim=1, keepdim=True) - offset
@@ -309,8 +316,14 @@ def infer_windows(model, windows):
         values = torch.where(scale == 0, 0, (column - offset) / scale)
         if all_columns:
             normalized = values
+        elif consecutive:
+            normalized[:, :, indices[0]:indices[-1]+1].copy_(values)
         else:
             normalized.index_copy_(2, selected, values)
+        # Grouped FP64 copies must not survive the FP32 boundary and overlap
+        # the network's promoted input and activations. Their CUDA consumers
+        # have already been queued on the owning stream.
+        del column, values, offset, scale, selected
     normalized = normalized.to(torch.float32)
     valid = valid & torch.isfinite(normalized).all(dim = (1, 2))
     normalized = torch.where(valid[:, None, None], normalized, 0)

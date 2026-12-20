@@ -1072,6 +1072,67 @@ class NNAIndicatorInputTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class StreamingNNATests(unittest.TestCase):
+    def testResearchSmallContiguousNormalizationUsesOriginalValuesWithoutDeviceIndexTransfer(self):
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu.nna import infer_windows
+        fields = ('OPENPRICE','HIGHPRICE','LOWPRICE','CLOSEPRICE','VOLBASE','VOLQUOTE')
+        inputs = [dict(source='raw',target='kline',field=field,normalization='zscore' if index<4 else 'maxabs')
+                  for index,field in enumerate(fields)]
+        metadata = dict(formatVersion=2,analysisScope='interval',neuralNetworkType='MLP',nKlines=8,
+                        hiddenSize=8,inputs=inputs,device='cpu')
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(933)
+            metadata['stateDict'] = createModel(metadata).state_dict()
+        model = create_research_inference_model(metadata,device='cuda')
+        windows = torch.arange(5*8*6,dtype=torch.float64,device='cuda').reshape(5,8,6)
+        windows[1] = 0
+        windows[2,0,0] = float('nan')
+        reference = windows.clone()
+        valid = torch.isfinite(windows).all(dim=(1,2))
+        for index,spec in enumerate(inputs):
+            values = windows[:,:,index]
+            if spec['normalization']=='zscore':
+                offset,scale = values.mean(dim=1,keepdim=True),values.std(dim=1,unbiased=False,keepdim=True)
+            else:
+                offset,scale = 0,values.abs().amax(dim=1,keepdim=True)
+            reference[:,:,index] = torch.where(scale==0,0,(values-offset)/scale)
+        reference = reference.to(torch.float32)
+        valid &= torch.isfinite(reference).all(dim=(1,2))
+        reference = torch.where(valid[:,None,None],reference,0)
+        expected = model.forward(inputData=reference)
+        captured = []
+        original = model.forward
+        def capture(inputData):
+            captured.append(inputData.clone())
+            return original(inputData=inputData)
+        with mock.patch.object(model,'forward',side_effect=capture),\
+             mock.patch('torch.tensor',side_effect=AssertionError('Contiguous groups require no device indices')):
+            predicted,usable = infer_windows(model,windows)
+        self.assertTrue(torch.equal(captured[0],reference))
+        self.assertTrue(torch.equal(predicted,expected))
+        self.assertTrue(torch.equal(usable,valid.to(torch.uint8)))
+
+    def testResearchNormalizationReleasesFP64CopiesBeforeInference(self):
+        from research.core.simulation.gpu.nna import infer_windows
+        observed = []
+        class Model:
+            inference_precision = 64
+            def getInputs(self):
+                return [dict(normalization='minmax') for _ in range(300)]
+            def forward(self,inputData):
+                observed.append(torch.cuda.memory_allocated(inputData.device))
+                return torch.sigmoid(inputData.mean(dim=(1,2)))[:,None]
+        windows = torch.arange(16*100*300,dtype=torch.float64,device='cuda').reshape(16,100,300)
+        torch.cuda.synchronize()
+        baseline = torch.cuda.memory_allocated(windows.device)
+        predicted,valid = infer_windows(Model(),windows)
+        self.assertEqual(tuple(predicted.shape),(16,1))
+        self.assertTrue(bool(valid.all()))
+        # Only the FP32 prepared inputs and small validity buffers should be
+        # live at model entry, rather than a second full FP64 window matrix.
+        self.assertLessEqual(observed[0]-baseline,windows.numel()*4+1024*1024)
+
     def testResearchBatchCapacityUsesRemainingBudgetAndFreeVRAMOnlyForFP64CUDA(self):
         from types import SimpleNamespace
         from research.core.simulation.gpu.nna import inference_batch_capacity
