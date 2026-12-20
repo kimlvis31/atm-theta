@@ -63,6 +63,7 @@ class Simulation:
             self.__simulationSummary = reports['simulationSummary']
         finally:
             self.__gpuReplay = None
+            replay = None
         if dense:
             self.__data_raw = {symbol: {target: {} for target in tables} for symbol, tables in raw.items()}
         else:
@@ -71,6 +72,9 @@ class Simulation:
                     for timestamp in tuple(rows):
                         if timestamp <= end:
                             del rows[timestamp]
+        # Dense host tables and the completed CUDA trace must not remain alive
+        # through final result serialization via this frame's local references.
+        raw = None
         self.__nextAnalysisTarget = end + 1
         completion = min(1.0, (end + 1 - self.__simulationRange[0]) /
                          (self.__simulationRange[1] + 1 - self.__simulationRange[0]))

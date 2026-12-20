@@ -159,17 +159,29 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     # Sparse output packing must not consume the remaining trace/analysis
     # budget. Under memory pressure retain separate, short-lived GPU gathers.
     packOnDevice = packedBytes * 2 <= freeBytes * .8
-    def output(tensor):
-        return tensor if packOnDevice else tensor.cpu()
-    outputs = [output(computed.reshape(-1)), output(summary), output(count.to(dtype = torch.float64)),
-        output(result.field('trade_count')[0:1]), output(result.field('wallet_balance')[0:1]), output(history[-1, 0:1]),
-        output(events[indices].reshape(-1))]
-    if states is not None:
-        outputs.append(output(states[sharedIndices if states.ndim == 3 else indices].reshape(-1)))
-    if trackers is not None:
-        outputs.append(output(trackers[sharedIndices if trackers.ndim == 3 else indices].reshape(-1)))
-    packed = torch.cat(outputs).cpu()
-    del outputs
+    def outputs():
+        yield computed.reshape(-1)
+        yield summary
+        yield count.to(dtype = torch.float64)
+        yield result.field('trade_count')[0:1]
+        yield result.field('wallet_balance')[0:1]
+        yield history[-1, 0:1]
+        yield events[indices].reshape(-1)
+        if states is not None:
+            yield states[sharedIndices if states.ndim == 3 else indices].reshape(-1)
+        if trackers is not None:
+            yield trackers[sharedIndices if trackers.ndim == 3 else indices].reshape(-1)
+    if packOnDevice:
+        packed = torch.cat(tuple(outputs())).cpu()
+    else:
+        # Write each gather into its final host slice instead of retaining all
+        # CPU copies alongside a second concatenated full trace.
+        packed = torch.empty(packedBytes // 8, dtype = torch.float64, device = 'cpu')
+        offset = 0
+        for tensor in outputs():
+            packed[offset:offset + tensor.numel()].copy_(tensor)
+            offset += tensor.numel()
+        del tensor
     reportCount, expectedTrades, finalWallet, historyWallet = packed[header - 4:header].tolist()
     expectedTrades = int(expectedTrades)
     periodic = {}
@@ -193,18 +205,24 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     if assetSummary['walletBalance_final'] != finalWallet:
         raise RuntimeError('GPU summary final wallet does not match engine result.')
     offset = header + trades * eventColumns
-    eventRows = packed[header:offset].reshape(trades, eventColumns).tolist()
+    eventRows = packed[header:offset].reshape(trades, eventColumns)
     end = offset + trades * stateColumns
-    stateRows = packed[offset:end].reshape(trades, stateColumns).tolist() if states is not None else [[] for _ in eventRows]
-    trackerRows = packed[end:].reshape(trades, trackerColumns).tolist() if trackers is not None else [None for _ in eventRows]
+    stateRows = packed[offset:end].reshape(trades, stateColumns) if states is not None else None
+    trackerRows = packed[end:].reshape(trades, trackerColumns) if trackers is not None else None
     logs = []
     configurations = configurations or {}
-    for event, state, metadata in zip(eventRows, stateRows, trackerRows):
-        symbol = symbols[int(event[2])]
-        logs.append({'timestamp': timestamps[int(event[1])], 'positionSymbol': symbol,
-            'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
-            'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
-            'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
-            'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
+    # Keep the packed CPU tensor as the only full trace copy. Materializing all
+    # three tables as Python floats duplicates the history while logs grow.
+    for begin in range(0, trades, 1024):
+        eventBatch = eventRows[begin:begin + 1024].tolist()
+        stateBatch = stateRows[begin:begin + 1024].tolist() if stateRows is not None else [[] for _ in eventBatch]
+        trackerBatch = trackerRows[begin:begin + 1024].tolist() if trackerRows is not None else [None for _ in eventBatch]
+        for event, state, metadata in zip(eventBatch, stateBatch, trackerBatch):
+            symbol = symbols[int(event[2])]
+            logs.append({'timestamp': timestamps[int(event[1])], 'positionSymbol': symbol,
+                'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
+                'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
+                'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
+                'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
     return {'continuation': {'values': carry, 'times': carryTimes, 'trade_count': expectedTrades}, 'tradeLogs': logs, 'periodicReports': periodic,
             'simulationSummary': {'total': total, quote: assetSummary}}

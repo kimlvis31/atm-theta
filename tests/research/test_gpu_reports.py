@@ -74,6 +74,7 @@ class GPUReportTileTests(unittest.TestCase):
                     self._equal(new_last, old_last)
 
     def test_packed_report_conversion_matches_original_for_snapshot_layouts(self):
+        from unittest import mock
         from research.core.simulation.gpu.engine import GPUResult
         from research.core.simulation.gpu.reports import build_reports
         project = Path(__file__).resolve().parents[2]
@@ -86,17 +87,21 @@ class GPUReportTileTests(unittest.TestCase):
         for layout in (None, 3, 4):
             for empty in (True, False):
                 with self.subTest(layout = layout, empty = empty):
-                    bars, symbols, slots = 257, 2, 3
+                    # Cross the bounded Python decoding batch without changing
+                    # the baseline reference or the snapshot layout coverage.
+                    bars, symbols, slots = 1031, 2, 3
                     times = tuple(3540 + t * 60 for t in range(bars))
                     history = torch.tensor([[1000., 1000., float('nan'), float('nan')]] * bars,
                                            device = 'cuda', dtype = torch.float64)
                     events = torch.zeros((bars, symbols, slots, 17), device = 'cuda', dtype = torch.float64)
                     if not empty:
-                        for t, symbol, slot in ((1, 0, 0), (1, 0, 2), (255, 1, 1), (256, 1, 2)):
+                        active_slots = [(t, t % symbols, t % slots) for t in range(1, bars)]
+                        active_slots.extend(((1, 0, 0), (1, 0, 2), (255, 1, 1), (256, 1, 2)))
+                        for t, symbol, slot in active_slots:
                             events[t, symbol, slot] = torch.tensor(
                                 [1,t,symbol,slot,1,100,.1,0,0,0,0,0,.1,100,1000,0,float('nan')],
                                 device = 'cuda', dtype = torch.float64)
-                    count = 0 if empty else 4
+                    count = int(torch.count_nonzero(events[..., 0]).item())
                     stats = torch.tensor([[1000,1000,count,0,0,0,0,0,0,0]], device = 'cuda', dtype = torch.float64)
                     shape = (bars, symbols) if layout == 3 else (bars, symbols, slots)
                     states = torch.arange(math.prod(shape) * 2, device = 'cuda', dtype = torch.float64).reshape(*shape, 2) if layout else None
@@ -105,11 +110,16 @@ class GPUReportTileTests(unittest.TestCase):
                     kwargs = dict(symbols = ('A', 'B'), quote = 'Q', initial_balance = 1000,
                                   quote_precision = 8, simulation_end = times[-1] + 60)
                     actual = build_reports(result, times, **kwargs)
+                    # Force only the packing-budget branch; account/report
+                    # arithmetic and the reference outputs remain unchanged.
+                    with mock.patch.object(torch.cuda, 'mem_get_info', return_value = (0, 0)):
+                        host_packed = build_reports(result, times, **kwargs)
                     expected = namespace['build_reports'](result, times, **kwargs)
-                    for key in ('tradeLogs', 'periodicReports', 'simulationSummary'):
-                        self.assertEqual(actual[key], expected[key])
-                    self._equal((actual['continuation']['values'], actual['continuation']['times']),
-                                (expected['continuation']['values'], expected['continuation']['times']))
+                    for converted in (actual, host_packed):
+                        for key in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+                            self.assertEqual(converted[key], expected[key])
+                        self._equal((converted['continuation']['values'], converted['continuation']['times']),
+                                    (expected['continuation']['values'], expected['continuation']['times']))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')

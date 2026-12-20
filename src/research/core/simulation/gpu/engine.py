@@ -185,8 +185,7 @@ class GPUResult:
         """
         if self.events is None:
             raise ValueError('This evaluation did not record fill events')
-        rows = self.events.detach().cpu().numpy().reshape(-1, self.events.shape[-1])
-        active = rows[rows[:, 0] != 0].tolist()
+        active = self.events[self.events[..., 0] != 0].detach().cpu().tolist()
         previous = 0 if self.previous_trade_count is None else self.previous_trade_count.item()
         if len(active) != int(self.field('trade_count')[0].item() - previous):
             raise ValueError('GPU fill trace count does not match execution statistics')
