@@ -59,7 +59,7 @@ def prepare(project, name, kind):
     if not path.is_relative_to(base):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','precision'}
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     from ..simulation.gpu.precision import resolve_precision
@@ -76,22 +76,24 @@ def prepare(project, name, kind):
             raise ValueError('Each symbol needs a name and settings object')
         config=SymbolConfig(**settings)
         config.values();configs.append(config)
-        if data['strategy']=='example_momentum' and config.order_type!='MARKET':
-            raise ValueError('The CUDA example_momentum example supports MARKET orders only')
     if type(data.get('considerSlippage', False)) is not bool:
         raise ValueError('considerSlippage must be boolean')
+    if type(data.get('partialLimitFills', False)) is not bool:
+        raise ValueError('partialLimitFills must be boolean')
     if getattr(registeredStrategy, 'contract', 'target') != 'orders' and any(getattr(c, 'direction', 'BOTH') != 'BOTH' for c in configs):
         raise ValueError('Directional restrictions require a registered orders strategy')
     if sum(c.allocation_ratio for c in configs)>1+1e-12:
         raise ValueError('Symbol allocation ratios must sum to <= 1')
     source=data.get('data')
-    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports','market','depth','timestamps'}:
+    if not isinstance(source,dict) or set(source)-{'prices','analysis','kline','exports','market','depth','timestamps','liquidity'}:
         raise ValueError('data requires prices+analysis, prices+kline (sma), or exports')
     paths={}
     if 'market' in source:
         from .gpu_market import validate_market
         paths = {'market': validate_market(data)}
     elif 'exports' in source:
+        if data.get('partialLimitFills'):
+            raise ValueError('partialLimitFills requires data.market or explicit data.liquidity; exports lack volume source metadata')
         if data.get('considerSlippage'):
             raise ValueError('Slippage requires data.market or explicit depth arrays')
         if set(source)!={'exports'} or not isinstance(source['exports'],list) or len(source['exports'])!=len(configs):
@@ -107,6 +109,10 @@ def prepare(project, name, kind):
             required.add('timestamps')
         if data.get('considerSlippage'):
             required.add('depth')
+        if data.get('partialLimitFills'):
+            if 'liquidity' not in source:
+                raise ValueError('partialLimitFills requires data.liquidity [symbols,bars,3]: volume, taker-buy volume, source')
+            required.add('liquidity')
         if set(source)!=required:
             raise ValueError('data fields must be '+', '.join(sorted(required)))
         paths={key:safe_path(project,value,'.npy') for key,value in source.items()}
@@ -168,14 +174,21 @@ def _load_arrays(job, should_stop = None):
         if array.dtype.kind not in ('f','i','u') or array.size>250_000_000:
             raise ValueError('GPU input must be a numeric .npy array with <=250 million elements')
         return array
-    def tensor(array):
+    def tensor(array, selected_dtype = None):
+        selected_dtype = dtype if selected_dtype is None else selected_dtype
         # Copy a read-only memory map once into owned contiguous device storage.
         free,_=torch.cuda.mem_get_info(device)
-        needed=array.size*(4 if dtype==torch.float32 else 8)
+        needed=array.size*(4 if selected_dtype==torch.float32 else 8)
         resident=torch.cuda.memory_allocated(device)-allocation_start
         if needed*2>min(int(free*.75),memory_limit-resident):
             raise MemoryError('GPU input conversion/stack estimate exceeds the job memory limit or 75% of free VRAM')
-        return torch.tensor(numpy.asarray(array),dtype=dtype,device=device).contiguous()
+        return torch.tensor(numpy.asarray(array),dtype=selected_dtype,device=device).contiguous()
+    if data.get('partialLimitFills'):
+        if 'liquidity' not in paths:
+            raise ValueError('partialLimitFills requires explicit data.liquidity for local arrays')
+        job['_liquidity'] = tensor(load(paths['liquidity']), torch.float64)
+        if job['_liquidity'].ndim == 2:
+            job['_liquidity'] = job['_liquidity'].unsqueeze(0)
     if 'depth' in paths:
         job['_depth'] = tensor(load(paths['depth']))
         if job['_depth'].ndim == 2:
@@ -189,17 +202,21 @@ def _load_arrays(job, should_stop = None):
         job['_timestamps'] = torch.tensor(numpy.asarray(times), dtype = torch.int64, device = device)
     name=data['strategy']
     from ..simulation.gpu.strategy_registry import load_registry
-    strategy=job.get('_strategy') or load_registry(job['project']).resolve(name).build(job['project'])
+    spec=job.get('_strategySpec') or load_registry(job['project']).resolve(name)
+    strategy=job.get('_strategy') or spec.build(job['project'])
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
         prices=[];analyses=[];raws=[];timestamps=None
         keys=(['CLOSED_5','CLOSED_0','KLINE_CLOSEPRICE','5_MST_0_MST','0_STS_S'] if name=='PATHFINDER' else
+              [feature.name for feature in spec.features] if spec.tef_function_type is not None else
               ['OPENTIME'] if name=='example_momentum' else ['GPU_DIRECTION','GPU_TARGET'])
         for symbol,(npy,desc) in zip(data['symbols'],paths['exports']):
             array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
             if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
                 raise ValueError('Export descriptor symbol must match the requested symbol')
             def columns(names):
+                if any(key not in mapping for key in names):
+                    raise ValueError('Export descriptor is missing registered columns: '+', '.join(key for key in names if key not in mapping))
                 indices=[mapping[key] for key in names]
                 if array.ndim!=2 or any(type(i) is not int or i<0 or i>=array.shape[1] for i in indices):
                     raise ValueError('Export descriptor has invalid column indices')
@@ -315,6 +332,7 @@ class GPUJobs:
                 result=GPUSimulator().evaluate(prices,analysis,data['parameters'],job['configs'],
                     initial_balance=initial,strategy=strategy, depth=job.get('_depth'),
                     consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'),
+                    **({'partial_limit_fills': True, 'liquidity': job.get('_liquidity')} if data.get('partialLimitFills') else {}),
                     precision=bits, operation='simulation')
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
@@ -329,6 +347,7 @@ class GPUJobs:
             if builder is not None and callable(getattr(builder, 'close', None)):
                 builder.close()
             job.pop('_depth', None)
+            job.pop('_liquidity', None)
             job.pop('_timestamps', None)
             job.pop('_strategy', None)
             job.pop('_strategySpec', None)
@@ -359,6 +378,7 @@ class OptimizationJobs:
                 return self._run(job, code, **callbacks)
             finally:
                 job.pop('_depth', None)
+                job.pop('_liquidity', None)
                 job.pop('_timestamps', None)
                 job.pop('_strategy', None)
                 job.pop('_strategySpec', None)
@@ -415,7 +435,9 @@ class OptimizationJobs:
         data = job['input']
         space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']))
         from ..simulation.gpu.strategy_registry import load_registry
-        names = load_registry(job['project']).resolve(data['strategy']).parameter_names
+        strategySpec = load_registry(job['project']).resolve(data['strategy'])
+        names = strategySpec.parameter_names
+        tefFunction = strategySpec.tef_function_type
         limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
         def plan_update(plan):
             free, _ = torch.cuda.mem_get_info(prices.device)
@@ -428,6 +450,7 @@ class OptimizationJobs:
             scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
             memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
+            partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
             timestamps = job.get('_timestamps'), precision = bits)
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
@@ -451,10 +474,12 @@ class OptimizationJobs:
                 scoring = data.get('scoring', {}), initialBalance = data.get('initialBalance', 1000.),
                 symbols = data['symbols'], data = data['data'])
             settings['considerSlippage'] = data.get('considerSlippage', False)
+            if data.get('partialLimitFills'):
+                settings['partialLimitFills'] = True
             settings['precision'] = bits
-            if data['strategy'] == 'PATHFINDER':
+            if tefFunction is not None:
                 settings.pop('strategyType')
-                settings['exitFunctionType'] = 'PATHFINDER'
+                settings['exitFunctionType'] = tefFunction
             records = []
             for record in result.records:
                 strategyParams = {**record['tradeParams'].get('shared', {}), **record['tradeParams'].get(symbol, {})}
@@ -466,7 +491,7 @@ class OptimizationJobs:
                 records.append({**record,
                     'tradeParams': [config.fsl_immediate, config.fsl_close],
                     'modelParams': {'strategy': strategyParams, 'analysis': analysisParams}})
-                if data['strategy'] == 'PATHFINDER':
+                if tefFunction is not None:
                     records[-1]['modelParams'] = [strategyParams[name] for name in names]
                     if analysisParams:
                         records[-1]['modelParams'] = {'strategy': records[-1]['modelParams'], 'analysis': analysisParams}

@@ -10,8 +10,41 @@ def _pack_strategy_parameters(spec, configuration):
             raise ValueError('TEF parameter count must match registered CUDA descriptor: ' + spec.name)
         values = dict(zip(spec.parameter_names, values))
     else:
-        values = configuration.get('strategyParams', {})
+        values = dict(configuration.get('strategyParams', {}))
+        if spec.name == 'sma':
+            samples = values.pop('nSamples', None)
+            if type(samples) is not int or not 2 <= samples <= 16777215:
+                raise ValueError('SMA requires an explicit integer nSamples >=2')
     return spec.pack_parameters(values)
+
+
+def _load_external_inputs(project, symbol, configuration, fields, start, end):
+    """Read trusted local recorded arrays; never synthesize missing controls."""
+    import numpy as np
+    from ..cli.gpu_jobs import safe_path
+    source = configuration.get('gpuInputs')
+    if not isinstance(source, dict) or set(source) != {'symbol', 'analysis', 'timestamps'} or source['symbol'] != symbol:
+        raise ValueError('gpuInputs must explicitly match this position symbol')
+    arrays = {}
+    for name in ('analysis', 'timestamps'):
+        path = safe_path(project, source[name], '.npy')
+        values = np.load(path, allow_pickle=False, mmap_mode='r')
+        if values.dtype.kind not in ('f', 'i', 'u') or values.size > 250_000_000:
+            raise ValueError('GPU input must be a bounded numeric .npy array')
+        arrays[name] = values
+    times, values = arrays['timestamps'], arrays['analysis']
+    if times.ndim != 1 or times.dtype.kind not in ('i', 'u') or np.any(times < 0) or np.any(times >= 2**63):
+        raise ValueError('gpuInputs timestamps require nonnegative int64 UTC seconds')
+    count = (end-start)//60
+    if (start % 60 or end % 60 or count < 1 or len(times) != count or
+            times[0] != start or times[-1] != end-60 or not np.all(np.diff(times.astype(np.int64)) == 60)):
+        raise ValueError('gpuInputs timestamps must exactly match the simulation minute grid and order')
+    if values.shape != (count, len(fields)) or not np.isfinite(values).all():
+        raise ValueError('gpuInputs analysis must contain one finite row per timestamp in registered field order')
+    if tuple(fields) == ('GPU_DIRECTION', 'GPU_TARGET'):
+        if not np.isin(values[:,0], (-1,0,1)).all() or np.any((values[:,1] < 0) | (values[:,1] > 1)):
+            raise ValueError('Target inputs require direction -1/0/1 and exposure in [0,1]')
+    return times, values
 
 
 class Simulation:
@@ -149,13 +182,30 @@ class Simulation:
         if len({spec.name for spec in specifications}) != 1:
             raise ValueError('GPU Simulation requires the same registered strategy for all symbols')
         spec = specifications[0]
-        bound_features = [bind_analysis_features(spec.features, self.__analyzers[d['currencyAnalysisConfigurationCode']]['analysisParams']) for d in definitions.values()]
-        if any(features != bound_features[0] for features in bound_features):
+        external_inputs = {}
+        if spec.name == 'target':
+            fields = tuple(feature.field for feature in spec.features)
+            for symbol, definition in definitions.items():
+                external_inputs[symbol] = _load_external_inputs(self.path_project, symbol,
+                    self.__tradeConfigurations[definition['tradeConfigurationCode']], fields,
+                    self.__simulationRange[0], self.__lastAnalysisTarget)
+            # Canonical market preparation remains responsible for prices and
+            # timestamps; explicit external values are joined after preparation.
+            bound_features = [(FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),)] * len(definitions)
+        elif spec.name == 'sma':
+            bound_features = [(FeatureSpec('SMA', 0, 'indicator', 'SMA', 'SMA',
+                (('nSamples', self.__tradeConfigurations[d['tradeConfigurationCode']]['strategyParams']['nSamples']),)),)
+                for d in definitions.values()]
+        else:
+            bound_features = [bind_analysis_features(spec.features, self.__analyzers[d['currencyAnalysisConfigurationCode']]['analysisParams']) for d in definitions.values()]
+        if spec.name != 'sma' and any(features != bound_features[0] for features in bound_features):
             raise ValueError('GPU symbols require identical active analysis parameters')
         analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
                                for symbol, definition in definitions.items()}
         combined = {symbol: getattr(self, '_Simulation__currencyAnalysisConfigurations', {}).get(definition['currencyAnalysisConfigurationCode'], {}).get('combined', {})
                     for symbol, definition in definitions.items()}
+        if spec.name in ('target', 'sma') and any(combined.values()):
+            raise ValueError('target/sma do not consume combined configurations')
         combined_models = tuple(FeatureSpec('_combined_model_' + str(index), 0, 'indicator', 'NNA', 'NNA',
             (('nnCode', params['nnCode']),)) for index, params in enumerate(
                 params for configuration in combined.values() for params in configuration.values()
@@ -170,7 +220,8 @@ class Simulation:
                                                 precision=64 if self.__precision == 64 else 32)
         self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
-                                  analysis_parameters=analysis_parameters, models=models, combined=combined)
+                                  analysis_parameters=analysis_parameters, models=models, combined=combined,
+                                  external_inputs=external_inputs)
         self.__gpuAnalysis = None
         if any(combined.values()) or any(feature.source == 'combined' for features in bound_features for feature in features):
             from .gpu.streaming_combined import CombinedStreamingAnalysis
@@ -215,9 +266,9 @@ class Simulation:
         free_device_bytes, _ = torch.cuda.mem_get_info()
         allocated_before_analysis = torch.cuda.memory_allocated()
         strategy = spec.build(self.path_project)
-        partial_intent = self.__partialLimitFills and strategy.contract == 'intent'
-        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, 'orders' if partial_intent else strategy.contract,
-                                         max_handlers = 1 if partial_intent else strategy.max_handlers,
+        persistent_intent = strategy.contract == 'intent' and (self.__partialLimitFills or any(config.order_type != 'MARKET' for config in configs))
+        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, 'orders' if persistent_intent else strategy.contract,
+                                         max_handlers = 1 if persistent_intent else strategy.max_handlers,
                                          account_snapshots = len(definitions) <= 4)
         from .gpu.market_input import DenseMarketTable
         first_table = next(iter(replay_raw.values()))['kline']
@@ -246,6 +297,25 @@ class Simulation:
             prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
                 settings['features'], precision=self.__precision, max_bytes=analysis_budget,
                 analysis_parameters=analysis_parameters, models=models)
+        if spec.name == 'target':
+            import numpy as np
+            needed = len(prepared.symbols) * len(prepared.timestamps) * 2 * prepared.prices.element_size()
+            if needed > analysis_budget:
+                raise MemoryError('External target inputs exceed the GPU analysis budget')
+            columns = []
+            for symbol in prepared.symbols:
+                external_times, external_values = settings['external_inputs'][symbol]
+                indices = np.searchsorted(external_times, prepared.timestamps)
+                if (np.any(indices >= len(external_times)) or
+                        not np.array_equal(external_times[indices], prepared.timestamps)):
+                    raise ValueError('Target inputs do not match prepared symbol timestamps')
+                columns.append(torch.tensor(np.asarray(external_values[indices]),
+                    dtype=prepared.prices.dtype, device=prepared.prices.device))
+            prepared.features = torch.stack(columns)
+        elif spec.name == 'sma':
+            sma = prepared.features[:, :, 0]
+            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3] >= sma, 1., -1.),
+                torch.isfinite(sma).to(prepared.prices.dtype)), dim=-1)
         depth = None
         if self.__considerSlippage and isinstance(first_table, DenseMarketTable):
             if any(replay_raw[symbol]['depth'].timestamps != prepared.timestamps for symbol in prepared.symbols):

@@ -61,11 +61,12 @@ __device__ void strategy_step(const real* prices, const real* analysis,
 
 
 def momentum_strategy():
-    """Public example_momentum decision port for one-bar MARKET requests.
+    """Public example_momentum decision port with inherited order settings.
 
     Parameters are [threshold, quantity]; analysis is [relative OPENTIME]. Its baseline,
     duplicate timestamp handling, entry/hold/opposite-clear rules follow the
-    existing Python example. This example does not implement resting orders.
+    existing Python example. The engine retains LIMIT/ADAPTIVE requests as
+    pending orders when those order settings are selected.
     """
     from .strategy_precision import momentum_fp16_source
     return CUDAStrategy('example_momentum','''

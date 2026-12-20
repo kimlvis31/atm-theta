@@ -34,6 +34,32 @@ def loadNode(relativePath, name, **dependencies):
 
 
 class SimulationInputTests(unittest.TestCase):
+    def testPublicGpuStrategiesKeepCpuBoundaryAndRequireExplicitTargetFiles(self):
+        for strategy in ('target', 'sma'):
+            source = self.example()
+            tc = source['tradeConfigurations']['PASSIVE']
+            tc.update(strategyType=strategy, strategyParams={'scale': .5})
+            if strategy == 'sma':
+                tc['strategyParams']['nSamples'] = 7
+            else:
+                tc['gpuInputs'] = dict(symbol='BTCUSDT', analysis='recorded.npy', timestamps='minutes.npy')
+            with self.subTest(strategy=strategy), self.assertRaises(ValueError):
+                validate(source)  # GPU-only registrations do not alter CPU/Live loading.
+            source['device'] = 'GPU'
+            with mock.patch('research.core.cli.gpu_jobs.safe_path', return_value=_PROJECT / 'recorded.npy'):
+                self.assertEqual(validate(source)['tradeConfigurations']['PASSIVE']['strategyParams'], tc['strategyParams'])
+                if strategy == 'target':
+                    tc['gpuInputs']['symbol'] = 'ETHUSDT'
+                    with self.assertRaisesRegex(ValueError, 'symbol'):
+                        validate(source)
+                    del tc['gpuInputs']
+                    with self.assertRaisesRegex(ValueError, 'gpuInputs'):
+                        validate(source)
+                else:
+                    tc['strategyParams']['nSamples'] = 1
+                    with self.assertRaisesRegex(ValueError, 'nSamples'):
+                        validate(source)
+
     def testPartialLimitFillsIsOptionalBoolean(self):
         source = self.example()
         baseline = validate(source)

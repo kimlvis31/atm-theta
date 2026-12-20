@@ -272,7 +272,7 @@ class GPUSimulator:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
         strategy_source = require_strategy_precision(strategy, strategy_bits)
-        if partial_limit_fills and strategy.contract == 'intent':
+        if strategy.contract == 'intent' and (partial_limit_fills or any(config.order_type != 'MARKET' for config in configs)):
             # Preserve the strategy's calculations and explicit handler type.
             # An unspecified type inherits the per-symbol user configuration.
             order_types = ''.join(f'symbol=={index}?{("MARKET", "LIMIT", "ADAPTIVE").index(config.order_type)}:'

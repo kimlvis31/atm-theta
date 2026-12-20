@@ -279,6 +279,25 @@ def fetch_rows(ipc, symbol, target, span, timeout, should_stop=None):
         if not ready.is_set():
             ipc.cancelFAR(request)
 
+def _partial_limit_liquidity(job, raw, symbols, timestamps, prices):
+    """Preserve simulator execution-bar volume and provenance in FP64."""
+    if not job['input'].get('partialLimitFills', False):
+        return
+    import torch
+    needed = len(symbols) * len(timestamps) * 3 * 8
+    free, _ = torch.cuda.mem_get_info(prices.device)
+    if needed * 2 > min(int(free * .75), job['input'].get('memoryLimitMiB', 1024) * 1024 * 1024):
+        raise MemoryError('Partial LIMIT liquidity conversion exceeds the job memory limit or 75% of free VRAM')
+    rows = []
+    for symbol in symbols:
+        table = raw[symbol]['kline']
+        if any(timestamp not in table or len(table[timestamp]) <= 12 for timestamp in timestamps):
+            raise ValueError('Partial LIMIT fills require aligned kline volume, taker-buy volume and source metadata')
+        rows.append([[float('nan') if table[timestamp][column] is None else table[timestamp][column]
+                      for column in (7, 9, 12)] for timestamp in timestamps])
+    job['_liquidity'] = torch.tensor(rows, dtype = torch.float64, device = prices.device)
+
+
 def load_market(job, ipc, should_stop=None):
     import torch
     from ..simulation.gpu.strategy_registry import load_registry, bind_analysis_features, FeatureSpec
@@ -398,6 +417,7 @@ def load_market(job, ipc, should_stop=None):
                                  analysis_parameters = analysisParameters, models = models)
         history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']))
         job['_timestamps'] = torch.tensor(context.timestamps, dtype = torch.int64, device = context.prices.device)
+        _partial_limit_liquidity(job, raw, context.symbols, context.timestamps, context.prices)
         if context.depth is not None:
             job['_depth'] = context.depth
         def build(parameters, *, should_stop = None):
@@ -440,6 +460,10 @@ def load_market(job, ipc, should_stop=None):
                                 analysis_parameters = analysisParameters, models = models)
     if hasattr(result, 'timestamps'):
         job['_timestamps'] = torch.tensor(result.timestamps, dtype = torch.int64, device = result.prices.device)
+    if data.get('partialLimitFills', False):
+        if not hasattr(result, 'timestamps'):
+            raise ValueError('Partial LIMIT fills require aligned market timestamps')
+        _partial_limit_liquidity(job, raw, tuple(raw), result.timestamps, result.prices)
     builder = None
     if data['strategy'] == 'sma':
         symbols = tuple(raw)

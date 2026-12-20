@@ -475,6 +475,65 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
+    def test_momentum_search_inherits_limit_and_adaptive_without_partial_fills(self):
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        from research.core.simulation.gpu.strategies import momentum_strategy
+        prices = torch.tensor([[[100,101,99,100],[101,102,100,101],
+                                [102,103,100,102],[103,104,102,103]]],device='cuda',dtype=torch.float32)
+        analysis = torch.tensor([[[0],[60],[120],[180]]],device='cuda',dtype=torch.float32)
+        space = ParameterSpace((ParameterSpec('threshold',.005,.005,fixed=.005),
+                                ParameterSpec('quantity',.1,.1,fixed=.1)),('BTCUSDT',))
+        simulator = GPUSimulator()
+        strategy = momentum_strategy()
+        for order_type in ('LIMIT','ADAPTIVE'):
+            with self.subTest(order_type=order_type):
+                configs = [SymbolConfig(order_type=order_type)]
+                objective = SimulationObjective(space,prices,configs,strategy_parameters=('threshold','quantity'),
+                    analysis=analysis,strategy=strategy,simulator=simulator,record_metrics=True)
+                result = ParameterOptimizer(space,objective,OptimizerConfig(max_steps=1),device='cuda').run()
+                expected = simulator.evaluate(prices,analysis,[[.005,.1]],configs,strategy=strategy,
+                    precision=32,record_events=True)
+                events = expected.fill_events()
+                self.assertTrue(events)
+                self.assertEqual(events[0]['order_type'],'LIMIT')
+                self.assertEqual(events[0]['price'],101)
+                self.assertEqual(result.best_metrics['finalBalance'],float(expected.field('wallet_balance')[0]))
+                self.assertEqual(result.best_score,float(score_results(expected)[0]))
+
+    def test_partial_limit_search_forwards_fp64_liquidity_and_matches_winner(self):
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        prices, _ = self.market()
+        configs = [SymbolConfig(order_type='LIMIT',quantity_precision=3)]
+        analysis = torch.ones((1,prices.shape[1],2),device='cuda',dtype=torch.float32)
+        liquidity = torch.tensor([[[.003,.001,0.]]*prices.shape[1]],device='cuda',dtype=torch.float64)
+        space = ParameterSpace((ParameterSpec('scale',.2,.6,decimals=2),),('BTCUSDT',))
+        simulator = GPUSimulator()
+        common = dict(strategy_parameters=['scale'],analysis=analysis,simulator=simulator)
+        for value in (None, 1, 'true'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError,'partial_limit_fills'):
+                SimulationObjective(space,prices,configs,partial_limit_fills=value,**common)
+        for invalid in (None,liquidity.float(),liquidity[:,:,:2]):
+            with self.assertRaisesRegex(ValueError,'FP64 liquidity'):
+                SimulationObjective(space,prices,configs,partial_limit_fills=True,liquidity=invalid,**common)
+        objective = SimulationObjective(space,prices,configs,partial_limit_fills=True,
+            liquidity=liquidity,record_metrics=True,**common)
+        with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as calls:
+            result = ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=3,max_steps=1),
+                device='cuda').run()
+        for call in calls.call_args_list:
+            self.assertIs(call.kwargs['liquidity'],liquidity)
+            self.assertIs(call.kwargs['partial_limit_fills'],True)
+        best = [[result.best_parameters['strategy']['shared']['scale']]]
+        expected = simulator.evaluate(prices,analysis,best,configs,precision=32,
+            partial_limit_fills=True,liquidity=liquidity)
+        self.assertEqual(result.best_metrics['finalBalance'],float(expected.field('wallet_balance')[0]))
+        self.assertEqual(result.best_score,float(score_results(expected)[0]))
+        legacy = SimulationObjective(space,prices,configs,**common)
+        with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as calls:
+            legacy(torch.tensor([[.4]],device='cuda',dtype=torch.float64))
+        self.assertNotIn('partial_limit_fills',calls.call_args.kwargs)
+        self.assertNotIn('liquidity',calls.call_args.kwargs)
+
     def test_sma_builder_parallel_history_matches_existing_cache_and_reuses_periods(self):
         from research.core.cli.gpu_market import build_sma_analysis
         from research.core.simulation.gpu.analysis import AnalysisCache

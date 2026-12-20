@@ -143,6 +143,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__positions_def                  = positions
         self.__currencyAnalysisConfigurations = currencyAnalysisConfigurations
         self.__tradeConfigurations            = tradeConfigurations
+        if self.__device == 'CPU' and any('gpuInputs' in tc for tc in tradeConfigurations.values()):
+            raise ValueError('gpuInputs applies only to an explicit GPU simulation')
         self.__creationTime                   = creationTime
 
         #---[2-2]: Simulation Control

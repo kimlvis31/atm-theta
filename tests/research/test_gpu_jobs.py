@@ -12,6 +12,66 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_momentum_job_accepts_inherited_limit_and_adaptive_orders(self):
+        from copy import deepcopy
+        project = Path(__file__).resolve().parents[2]
+        data = {'strategy':'example_momentum','symbols':{'BTCUSDT':{}},
+                'data':{'prices':'prices.npy','analysis':'analysis.npy'},
+                'parameterSpecs':[{'name':'threshold','minimum':.001,'maximum':.01},
+                                  {'name':'quantity','minimum':.1,'maximum':1}]}
+        with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name), \
+             mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+            for order_type in ('MARKET','LIMIT','ADAPTIVE'):
+                data['symbols']['BTCUSDT']['order_type'] = order_type
+                with self.subTest(order_type=order_type):
+                    job = gpu_jobs.prepare(project,'momentum.json','optimization')
+                    self.assertEqual(job['configs'][0].order_type,order_type)
+
+    def test_partial_limit_requires_boolean_and_explicit_local_liquidity(self):
+        from copy import deepcopy
+        project = Path(__file__).resolve().parents[2]
+        data = {'strategy':'target','symbols':{'BTCUSDT':{}},
+                'data':{'prices':'prices.npy','analysis':'analysis.npy'},'parameters':[[1]]}
+        with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name), \
+             mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+            baseline = gpu_jobs.prepare(project,'partial.json','simulation')
+            self.assertNotIn('partialLimitFills',baseline['input'])
+            for value in (None, 0, 1, 'true'):
+                data['partialLimitFills'] = value
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError,'partialLimitFills'):
+                    gpu_jobs.prepare(project,'partial.json','simulation')
+            data['partialLimitFills'] = True
+            with self.assertRaisesRegex(ValueError,'data.liquidity'):
+                gpu_jobs.prepare(project,'partial.json','simulation')
+            data['data']['liquidity'] = 'liquidity.npy'
+            prepared = gpu_jobs.prepare(project,'partial.json','simulation')
+            self.assertEqual(prepared['paths']['liquidity'],project/'liquidity.npy')
+            data['data'] = {'exports':[{'data':'a.npy','descriptor':'a.json'}]}
+            with self.assertRaisesRegex(ValueError,'source metadata'):
+                gpu_jobs.prepare(project,'partial.json','simulation')
+
+    def test_market_partial_limit_preserves_execution_volume_and_source_in_fp64(self):
+        import torch
+        from types import SimpleNamespace
+        from research.core.cli.gpu_market import _partial_limit_liquidity
+        def row(volume, taker, source):
+            result = [0] * 13
+            result[7], result[9], result[12] = volume, taker, source
+            return result
+        raw = {'BTC':{'kline':{60:row(.123456789123,.012345678912,0),
+                               0:row(None,None,1)}}}
+        job = {'input':{'partialLimitFills':True}}
+        with mock.patch('torch.cuda.mem_get_info',return_value=(2**30,2**30)):
+            _partial_limit_liquidity(job,raw,('BTC',),(0,60),SimpleNamespace(device='cpu'))
+            self.assertEqual(job['_liquidity'].dtype,torch.float64)
+            self.assertTrue(bool(torch.isnan(job['_liquidity'][0,0,:2]).all()))
+            self.assertEqual(job['_liquidity'][0,1].tolist(),[.123456789123,.012345678912,0])
+            with self.assertRaisesRegex(ValueError,'source metadata'):
+                _partial_limit_liquidity(job,raw,('BTC',),(120,),SimpleNamespace(device='cpu'))
+        disabled = {'input':{}}
+        _partial_limit_liquidity(disabled,None,None,None,None)
+        self.assertNotIn('_liquidity',disabled)
+
     def test_nna_dependency_binding_accepts_saved_settings_for_shared_and_symbol_scopes(self):
         import json
         from research.core.cli.gpu_market import AnalysisParameterBinding
@@ -168,6 +228,67 @@ class GPUJobLifecycleTests(unittest.TestCase):
 
 
 class GPUActualWorkerTests(unittest.TestCase):
+    def test_tef_metadata_saves_legacy_function_type_and_ordered_parameters(self):
+        from dataclasses import replace
+        import numpy
+        import torch
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        if not torch.cuda.is_available():self.skipTest('CUDA is required')
+        project = Path(__file__).resolve().parents[2]
+        registry = load_registry(project)
+        # Reuse the tiny target kernel to isolate descriptor-driven serialization.
+        registry.register(replace(registry.resolve('target'),name='tef_metadata_fixture',
+                                  tef_function_type='SPDDEFAULT'))
+        names = ('OPENTIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE','direction','target')
+        descriptor = {'positionSymbol':'BTCUSDT','indexIdentifier':dict(zip(names,range(len(names))))}
+        array = numpy.array([[t*60,100+t,101+t,99+t,100+t,1,1] for t in range(8)],dtype=numpy.float64)
+        job = {'kind':'optimization','project':str(project),'configs':[SymbolConfig()],
+               'paths':{'exports':[('array.npy','descriptor.json')]},
+               'input':{'strategy':'tef_metadata_fixture','symbols':{'BTCUSDT':{}},
+                        'data':{'exports':[{'data':'array.npy','descriptor':'descriptor.json'}]},
+                        'parameterSpecs':[{'name':'scale','minimum':.4,'maximum':.4,'fixed':.4}],
+                        'optimizer':{'max_steps':1}}}
+        jobs = gpu_jobs.OptimizationJobs(project)
+        self.addCleanup(jobs.close)
+        with mock.patch('research.core.simulation.gpu.strategy_registry.load_registry',return_value=registry), \
+             mock.patch('numpy.load',return_value=array), \
+             mock.patch.object(gpu_jobs,'read_json',return_value=descriptor), \
+             mock.patch('research.core.optimization.results.OptimizationResultStore.save',
+                        side_effect=lambda code,time,results:results):
+            saved = jobs._run(job,'metadata',should_stop=lambda:False,progress=lambda summary:None)
+        target = saved['0']
+        self.assertEqual(target['config']['exitFunctionType'],'SPDDEFAULT')
+        self.assertNotIn('strategyType',target['config'])
+        self.assertEqual(target['bestResult']['modelParams'],[.4])
+
+    def test_partial_limit_local_arrays_keep_fp64_liquidity_and_reach_simulation(self):
+        import numpy
+        import torch
+        from research.core.simulation.gpu.engine import SymbolConfig, STAT_FIELDS
+        if not torch.cuda.is_available():self.skipTest('CUDA is required')
+        project = Path(__file__).resolve().parents[2]
+        volume = .003123456789
+        arrays = {'prices':numpy.array([[100+t,101+t,99+t,100+t] for t in range(8)],dtype=numpy.float64),
+                  'analysis':numpy.ones((8,2)),
+                  'liquidity':numpy.array([[volume,.001,0]]*8,dtype=numpy.float64)}
+        job = {'kind':'simulation','project':str(project),'configs':[SymbolConfig(order_type='LIMIT',quantity_precision=3)],
+               'input':{'strategy':'target','symbols':{'BTCUSDT':{}},'parameters':[[.4]],'partialLimitFills':True},
+               'paths':{name:name for name in arrays}}
+        jobs = gpu_jobs.GPUJobs()
+        from research.core.simulation.gpu.engine import GPUSimulator
+        original = GPUSimulator.evaluate
+        with mock.patch('numpy.load',side_effect=lambda path,**kwargs:arrays[path]), \
+             mock.patch.object(GPUSimulator,'evaluate',autospec=True,side_effect=original) as evaluate:
+            jobs._run(job)
+        self.assertEqual(jobs.status()['status'],'COMPLETED',jobs.status())
+        options = evaluate.call_args.kwargs
+        self.assertTrue(options['partial_limit_fills'])
+        self.assertEqual(options['liquidity'].dtype,torch.float64)
+        self.assertEqual(float(options['liquidity'][0,0,0]),volume)
+        self.assertNotIn('_liquidity',job)
+        self.assertEqual(jobs.result()['metrics'],list(STAT_FIELDS))
+
     def test_market_cli_strategy_only_and_joint_search_save_reusable_symbol_settings(self):
         from copy import deepcopy
         import time
@@ -209,6 +330,8 @@ class GPUActualWorkerTests(unittest.TestCase):
                                      'analysisSettings':{'0':{'SMA_0':{'nSamples':3}}}}},
                     'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1},
                     'memoryLimitMiB':256}
+                if mode == 'joint_symbols':
+                    data['partialLimitFills'] = True
                 original = deepcopy(data)
                 # Only the file/storage boundary and trusted metadata are supplied
                 # in memory; CLI validation, IPC adapter, indicators, optimizer and
@@ -231,6 +354,7 @@ class GPUActualWorkerTests(unittest.TestCase):
                     saved=commands._optimization.result()
                 for index,symbol in enumerate(data['symbols']):
                     target=saved['results'][str(index)]
+                    self.assertEqual(target['config'].get('partialLimitFills',False),mode=='joint_symbols')
                     resolved=target['config']['analysisParameters']
                     self.assertEqual(target['bestResult']['modelParams']['analysis'],resolved)
                     # The saved existing settings format can be rebound directly.

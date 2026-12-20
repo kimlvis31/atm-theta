@@ -106,23 +106,48 @@ def _json_tree(value, field):
     _error(field, 'contains unsupported JSON types')
 
 
-def _strategy_settings(tc):
+def _strategy_settings(tc, *, device='CPU'):
     strategyType = tc.get('strategyType', 'tef')
     if 'strategyType' in tc:
         try:
             from common.trade_strat.strategy_loader import getStrategy, normalizeStrategyType
             normalized = normalizeStrategyType(strategyType)
-            getStrategy(strategyType)
+            if device == 'GPU' and normalized in ('target', 'sma'):
+                from research.core.simulation.gpu.strategy_registry import registry
+                registry.resolve(normalized)
+            else:
+                getStrategy(strategyType)
         except Exception:
             _error('tradeConfigurations strategyType', 'unsupported trading strategy')
         params = tc.get('strategyParams', {} if normalized == 'tef' else None)
         _object(params, 'tradeConfigurations strategyParams')
         _json_tree(params, 'tradeConfigurations strategyParams')
         tc['strategyParams'] = params
+        if device == 'GPU' and normalized in ('target', 'sma'):
+            tc['strategyType'] = normalized
+            expected = {'scale', 'nSamples'} if normalized == 'sma' else {'scale'}
+            if set(params) != expected:
+                _error('tradeConfigurations strategyParams', 'requires ' + ', '.join(sorted(expected)))
+            _number(params['scale'], 'tradeConfigurations scale', 0)
+            if normalized == 'sma':
+                _number(params['nSamples'], 'tradeConfigurations nSamples', 2, 16777215, integer=True)
+        if 'gpuInputs' in tc:
+            if device != 'GPU' or normalized != 'target':
+                _error('tradeConfigurations gpuInputs', 'requires a GPU strategy with external input')
+            inputs = _object(tc['gpuInputs'], 'tradeConfigurations gpuInputs', ('symbol','analysis','timestamps'))
+            _name(inputs['symbol'], 'tradeConfigurations gpuInputs symbol')
+            from pathlib import Path
+            from .gpu_jobs import safe_path
+            for field in ('analysis', 'timestamps'):
+                safe_path(Path(__file__).resolve().parents[4], inputs[field], '.npy')
+        elif device == 'GPU' and normalized == 'target':
+            _error('tradeConfigurations gpuInputs', 'explicit recorded external inputs are required')
         if normalized != 'tef':
             return
     elif 'strategyParams' in tc:
         _error('tradeConfigurations strategyParams', 'requires strategyType')
+    elif 'gpuInputs' in tc:
+        _error('tradeConfigurations gpuInputs', 'requires explicit GPU target strategyType')
     for field in ('teff_functionType', 'teff_functionParams'):
         if field not in tc:
             _error('tradeConfigurations ' + field, 'is required for the TEF strategy')
@@ -218,7 +243,7 @@ def _validate(data):
     for tcCode, tc in tcs.items():
         _name(tcCode, 'tradeConfigurations code')
         _object(tc, 'tradeConfigurations settings', tcFields,
-                ('teff_functionType', 'teff_functionParams', 'strategyType', 'strategyParams'))
+                ('teff_functionType', 'teff_functionParams', 'strategyType', 'strategyParams', 'gpuInputs'))
         _number(tc['leverage'], 'tradeConfigurations leverage', 1, 20, integer = True)
         for field in ('isolated', 'postStopLossReentry'):
             _boolean(tc[field], 'tradeConfigurations ' + field)
@@ -234,7 +259,7 @@ def _validate(data):
         for field in ('fullStopLossImmediate', 'fullStopLossClose'):
             if tc[field] is not None:
                 _number(tc[field], 'tradeConfigurations ' + field, 0, 1)
-        _strategy_settings(tc)
+        _strategy_settings(tc, device=data.get('device', 'CPU'))
 
     positionFields = ('contractType', 'quoteAsset', 'precisions', 'dataRanges', 'currencyAnalysisConfigurationCode',
                       'tradeConfigurationCode', 'isolated', 'leverage', 'assumedRatio', 'weightedAssumedRatio',
@@ -253,6 +278,8 @@ def _validate(data):
         if position['tradeConfigurationCode'] not in tcs:
             _error('positions tradeConfigurationCode', 'must reference a supplied configuration')
         tc = tcs[position['tradeConfigurationCode']]
+        if 'gpuInputs' in tc and tc['gpuInputs']['symbol'] != symbol:
+            _error('tradeConfigurations gpuInputs symbol', 'must match its position symbol')
         _boolean(position['isolated'], 'positions isolated')
         _number(position['leverage'], 'positions leverage', 1, 20, integer = True)
         if position['isolated'] != tc['isolated'] or position['leverage'] != tc['leverage']:

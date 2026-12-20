@@ -32,6 +32,7 @@ class StrategySpec:
     factory: object
     parameter_names: tuple
     features: tuple
+    tef_function_type: str = None
 
     def build(self, project_path):
         strategy = self.factory(project_path)
@@ -116,7 +117,7 @@ PATHFINDER_PARAMETERS = ('MST_Deadzone', 'MST_Bias', 'Swap_Ratio_S', 'Swap_Ratio
 registry.register(StrategySpec('PATHFINDER', pathfinder_strategy, PATHFINDER_PARAMETERS,
     (FeatureSpec('closed_1h', 5, 'closed', 0), FeatureSpec('closed_1m', 0, 'closed', 0),
      FeatureSpec('close', 0, 'kline', 5), FeatureSpec('MST', 5, 'indicator', 'MST', 'MST'),
-     FeatureSpec('STS', 0, 'indicator', 'S', 'STS'))))
+     FeatureSpec('STS', 0, 'indicator', 'S', 'STS')), tef_function_type='PATHFINDER'))
 for _name in ('target', 'sma'):
     registry.register(StrategySpec(_name, lambda project_path: target_strategy(), ('scale',),
         (FeatureSpec('direction', 0, 'external', 'GPU_DIRECTION'),
@@ -152,6 +153,8 @@ def load_registry(project_path):
     local = StrategyRegistry()
     local._strategies.update(registry._strategies)
     local.combined.update(registry.combined)
+    from .tef import register_tefs
+    register_tefs(local, project_path)
     root = Path(project_path).resolve() / 'sys/data/common/trading_strategies'
     for directory in sorted(root.iterdir()):
         if not directory.is_dir():

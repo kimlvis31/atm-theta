@@ -190,7 +190,7 @@ class SimulationObjective:
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
                  plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
-                 timestamps = None, precision = None):
+                 timestamps = None, precision = None, partial_limit_fills = False, liquidity = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.precision = resolve_precision('optimization', precision)
@@ -207,6 +207,14 @@ class SimulationObjective:
         if type(consider_slippage) is not bool:
             raise ValueError('consider_slippage must be boolean.')
         self.considerSlippage = consider_slippage
+        if type(partial_limit_fills) is not bool:
+            raise ValueError('partial_limit_fills must be boolean.')
+        self.partialLimitFills = partial_limit_fills
+        self.liquidity = liquidity
+        if partial_limit_fills and (not isinstance(liquidity, torch.Tensor) or
+                not isinstance(prices, torch.Tensor) or liquidity.device != prices.device or
+                liquidity.shape != (*prices.shape[:2], 3) or liquidity.dtype != torch.float64):
+            raise ValueError('Partial LIMIT fills require FP64 liquidity [symbols,bars,3] on the price device: volume, taker-buy volume, source')
         self.initialBalance = initial_balance
         self.simulator = simulator or GPUSimulator()
         self.memoryLimit = memory_limit_bytes
@@ -342,6 +350,8 @@ class SimulationObjective:
                 'depth': self.depth, 'consider_slippage': self.considerSlippage}
             if self.timestamps is not None:
                 options['timestamps'] = self.timestamps
+            if self.partialLimitFills:
+                options.update(partial_limit_fills = True, liquidity = self.liquidity)
             result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
                                                initial_balance = self.initialBalance,
                                                strategy = self.strategy, precision = precision,

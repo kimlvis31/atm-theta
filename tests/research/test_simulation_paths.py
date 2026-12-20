@@ -29,6 +29,76 @@ _BEGIN = 1767225600
 _SYMBOL = 'BTCUSDT'
 
 
+class PublicGpuInputTests(unittest.TestCase):
+    def testRecordedTargetsRequireExactSymbolTimeOrderAndFiniteExposure(self):
+        import numpy as np
+        from research.core.simulation.gpu_replay import _load_external_inputs
+        configuration = {'gpuInputs': dict(symbol=_SYMBOL, analysis='recorded.npy', timestamps='minutes.npy')}
+        fields = ('GPU_DIRECTION', 'GPU_TARGET')
+        times = np.arange(_BEGIN, _BEGIN + 180, 60, dtype=np.int64)
+        values = np.array([[1., .25], [-1., .5], [0., 0.]])
+        def load(timestamps, analysis):
+            with mock.patch('research.core.cli.gpu_jobs.safe_path', return_value=_PROJECT / 'recorded.npy'), \
+                 mock.patch('numpy.load', side_effect=(analysis, timestamps)) as read:
+                result = _load_external_inputs(_PROJECT, _SYMBOL, configuration, fields, _BEGIN, _BEGIN+180)
+                self.assertTrue(all(call.kwargs == dict(allow_pickle=False, mmap_mode='r') for call in read.call_args_list))
+                return result
+        actual_times, actual_values = load(times, values)
+        np.testing.assert_array_equal(actual_times, times)
+        np.testing.assert_array_equal(actual_values, values)
+        for invalid in (times[::-1], times[:-1], times.astype(float), times+60):
+            with self.subTest(timestamps=invalid), self.assertRaises(ValueError):
+                load(invalid, values)
+        for invalid in (np.array([[1., float('nan')]] * 3), np.array([[1., 1.1]] * 3), values[:,:1]):
+            with self.subTest(values=invalid), self.assertRaises(ValueError):
+                load(times, invalid)
+        with self.assertRaisesRegex(ValueError, 'symbol'):
+            _load_external_inputs(_PROJECT, 'ETHUSDT', configuration, fields, _BEGIN, _BEGIN+180)
+
+    def testStandaloneTargetAndSmaMatchExistingGpuEvaluator(self):
+        import numpy as np
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        from research.core.simulation.simulation import Simulation
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.strategies import target_strategy
+        from research.core.cli.gpu_market import build_sma_analysis
+        ticks = 32
+        times = np.arange(_BEGIN, _BEGIN+ticks*60, 60, dtype=np.int64)
+        recorded = np.array([[1. if i < 16 else -1., .25] for i in range(ticks)])
+        for strategy in ('target', 'sma'):
+            params = _configuration(ticks=ticks)
+            params.update(device='GPU', precision=64)
+            tc = params['tradeConfigurations']['PASSIVE']
+            tc.update(strategyType=strategy, strategyParams={'scale': .5})
+            if strategy == 'sma': tc['strategyParams']['nSamples'] = 7
+            else: tc['gpuInputs'] = dict(symbol=_SYMBOL, analysis='recorded.npy', timestamps='minutes.npy')
+            ipc = _MemoryIPC(_rows(ticks))
+            simulation = Simulation(str(_PROJECT), 0, ipc, creationTime=_BEGIN, **params)
+            # Only recorded-file IO is replaced. Price preparation, strategy,
+            # analysis, CUDA execution and reporting are the real implementations.
+            with mock.patch('research.core.simulation.gpu_replay._load_external_inputs', return_value=(times, recorded)):
+                simulation.start()
+            self.assertEqual(simulation.getStatus(), 'PROCESSING', simulation._Simulation__errorMsg)
+            configs = simulation._Simulation__gpuSettings['configs']
+            candles = torch.tensor([_rows(ticks)['kline'][:ticks]], dtype=torch.float64, device='cuda')[:, :, :11]
+            prices = candles[:, :, 2:6].contiguous()
+            if strategy == 'sma':
+                build = build_sma_analysis(candles, prices, configs, (_SYMBOL,), 64*2**20)
+                try: features = build({_SYMBOL: {'nSamples': 7}})
+                finally: build.close()
+            else:
+                features = torch.tensor(recorded[None], dtype=torch.float64, device='cuda')
+            expected = GPUSimulator().evaluate(prices, features, [[.5]], configs,
+                strategy=target_strategy(), initial_balance=params['assets']['USDT']['initialWalletBalance'],
+                precision=64, timestamps=torch.tensor(times, device='cuda'))
+            _complete(simulation, ipc)
+            saved = next(payload for _,function,payload in ipc.requests if function=='saveSimulationData')
+            self.assertTrue(saved['tradeLogs'])
+            self.assertEqual(saved['simulationSummary']['USDT']['walletBalance_final'], float(expected.field('wallet_balance')[0]))
+
+
 def _originalModule(revision = _REVISION):
     source = subprocess.check_output(
         ['git', '--no-replace-objects', 'show', revision + ':' + _SOURCE],
