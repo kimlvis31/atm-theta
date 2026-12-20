@@ -210,8 +210,10 @@ class StreamingAnalysis:
     defer_serial_compile = False
 
     def __init__(self, precisions, features_by_symbol, *, precision = 64, device = 'cuda',
-                 max_bytes = 512 * 1024 * 1024, include_depth = False,
+                 max_bytes = None, include_depth = False,
                  models = None, analysis_parameters = None, engine_precision = None):
+        from .market_memory import resolve_memory_budget
+        max_bytes = resolve_memory_budget(max_bytes,device)
         if precision not in (16, 32, 64) or max_bytes <= 0:
             raise ValueError('Invalid streaming precision or memory budget')
         if not supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters, precision=precision):

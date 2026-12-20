@@ -1056,11 +1056,10 @@ def _measurePortfolioSearch(test, ipc, width):
     specs = [ParameterSpec(**(dict(item, decimals=5) if item['name']=='MST_Deadzone' else item))
              for item in data['parameterSpecs']]
     space = ParameterSpace(specs, symbols)
-    limit = data['memoryLimitMiB'] * 1024**2
+    limit = torch.cuda.mem_get_info()[0]
     def guard(plan):
         free, _ = torch.cuda.mem_get_info()
-        test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(int(free*.75),
-            limit-(torch.cuda.memory_allocated()-base)))
+        test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(free,limit))
     call = SimulationObjective(space, prices, job['configs'], strategy_parameters=names,
         analysis_builder=builder, strategy=strategy, scoring=ScoreConfig(**data['scoring']),
         initial_balance=data['initialBalance'], memory_limit_bytes=limit, plan_callback=guard,

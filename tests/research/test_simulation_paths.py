@@ -1065,14 +1065,39 @@ class GPUFormingPrefixBudgetTests(unittest.TestCase):
 
 
 
+def _gpuSchedulingModules689():
+    """Keep the historical producer and consumers together, without source edits."""
+    package='research.core.simulation._gpu_scheduling_689a44d'
+    if package not in sys.modules:
+        parent=types.ModuleType(package)
+        parent.__path__=[str(_PROJECT/'src/research/core/simulation/gpu')]
+        sys.modules[package]=parent
+        # Shared numeric kernels are unchanged by the scheduling comparison.
+        # Historical scheduling helpers must use their own historical owner API.
+        historical=('streaming_work','streaming_aggregate','streaming_preview',
+                    'streaming','streaming_nna','streaming_combined')
+        shared=('analysis','pipeline','plugins','runtime','strategy_registry',
+                'parallel_analysis','market_input','ivp','nna')
+        for name in shared:
+            sys.modules[package+'.'+name]=importlib.import_module('research.core.simulation.gpu.'+name)
+        try:
+            for name in historical:
+                source=subprocess.check_output(['git','--no-replace-objects','show',
+                    '689a44d:src/research/core/simulation/gpu/'+name+'.py'],cwd=_PROJECT).decode('utf-8-sig')
+                module=types.ModuleType(package+'.'+name)
+                module.__file__=str(_PROJECT/'src/research/core/simulation/gpu'/(name+'.py'))
+                module.__package__=package
+                sys.modules[module.__name__]=module
+                exec(compile(source,module.__file__,'exec'),module.__dict__)
+        except BaseException:
+            for name in (*historical,*shared):sys.modules.pop(package+'.'+name,None)
+            sys.modules.pop(package,None)
+            raise
+    return {name:sys.modules[package+'.'+name] for name in ('streaming','streaming_nna','streaming_combined')}
+
+
 def _gpuCombinedModule689():
-    source = subprocess.check_output(['git', '--no-replace-objects', 'show',
-        '689a44d:src/research/core/simulation/gpu/streaming_combined.py'], cwd=_PROJECT).decode('utf-8-sig')
-    module = types.ModuleType('research.core.simulation.gpu._combined_689a44d')
-    module.__file__ = str(_PROJECT / 'src/research/core/simulation/gpu/streaming_combined.py')
-    module.__package__ = 'research.core.simulation.gpu'
-    exec(compile(source, module.__file__, 'exec'), module.__dict__)
-    return module
+    return _gpuSchedulingModules689()['streaming_combined']
 
 
 def _combinedSchedulingCase(module, precision, *, mutate=False):
@@ -1262,11 +1287,7 @@ class GPUStreamingNNAGroupedClockTests(unittest.TestCase):
         from research.core.simulation.gpu import streaming_nna
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
         from test_gpu_analysis import PRECISIONS, marketRows
-        source = subprocess.check_output(['git', '--no-replace-objects', 'show',
-            '689a44d:src/research/core/simulation/gpu/streaming_nna.py'], cwd=_PROJECT).decode('utf-8-sig')
-        prior = types.ModuleType('research.core.simulation.gpu._nna_689a44d')
-        prior.__file__, prior.__package__ = streaming_nna.__file__, streaming_nna.__package__
-        exec(compile(source, prior.__file__, 'exec'), prior.__dict__)
+        prior = _gpuSchedulingModules689()['streaming_nna']
         interval = constants.KLINE_INTERVAL_ID_3m
         class Model:
             def getInputs(self):
@@ -1377,7 +1398,7 @@ class GPUStreamingOutputOwnershipTests(unittest.TestCase):
                             for name in ('prices','features','depth'):
                                 values = getattr(actual,name)
                                 self.assertTrue(values.is_contiguous())
-                                self.assertEqual(values.dtype,torch.float64 if precision==64 else torch.float32)
+                                self.assertEqual(values.dtype,torch.float64 if name in ('prices','depth') or precision==64 else torch.float32)
                                 torch.testing.assert_close(values,torch.cat([getattr(value,name) for value in expected]),
                                     rtol=0,atol=0,equal_nan=True)
                             # A previous PreparedAnalysis remains independent;

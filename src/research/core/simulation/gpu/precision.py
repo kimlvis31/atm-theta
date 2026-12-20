@@ -29,7 +29,7 @@ class PrecisionGroups:
 
     @property
     def engine_carrier(self):
-        return 64 if self.engine in (16,64) else 32
+        return 64
 
     @property
     def analysis_carrier(self):
@@ -37,7 +37,8 @@ class PrecisionGroups:
 
     def metadata(self):
         return dict(enginePrecision=self.engine,analysisPrecision=self.analysis,inferencePrecision=self.inference,
-            engineArithmetic='FP16_CANDIDATES_FP64_ACCOUNTS' if self.engine==16 else 'FP'+str(self.engine),
+            engineArithmetic=('FP16_CANDIDATES_FP64_ACCOUNTS' if self.engine==16 else
+                              'FP32_PARAMETERS_FP64_ACCOUNTS' if self.engine==32 else 'FP64'),
             engineHalfOperations=['declared_safe_float_candidate_conversion'] if self.engine==16 else [],
             protectedEngineFields=['prices','quantities','balances','margin','fees','time','statistics'])
 

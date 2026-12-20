@@ -51,8 +51,10 @@ For STS, the largest fast period must be below the smallest slow period. Use
 `scope: shared` (the default) or define each symbol's scope independently.
 
 Analysis groups share prices and aggregated histories; each distinct parameter
-group computes its required indicator values. `memoryLimitMiB` limits managed
-device inputs and evaluation estimates. The winning full analysis settings are
+group computes its required indicator values. Input preparation uses the GPU's
+current free memory; evaluation checks it again after inputs and models are
+resident. Concurrent work and chunk sizes adapt within the existing per-module
+workspace and batch rules. No fixed job memory ceiling is applied. The winning full analysis settings are
 saved in the existing result's `config.analysisParameters`. Pause/resume exists
 only while the Research process is running; no disk checkpoint is written.
 

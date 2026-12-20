@@ -1952,7 +1952,7 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
             with self.subTest(kind=kind,engine=engine,analysis=analysis,inference=inference):
                 request=dict(strategy='target',symbols={'BTCUSDT':dict(market_fee=0,limit_fee=0)},
                     data=dict(prices='prices.npy',analysis='analysis.npy'),enginePrecision=engine,
-                    analysisPrecision=analysis,inferencePrecision=inference,initialBalance=1000.,memoryLimitMiB=128)
+                    analysisPrecision=analysis,inferencePrecision=inference,initialBalance=1000.)
                 if kind=='simulation':request['parameters']=[[.5]]
                 else:request['parameterSpecs']=[dict(name='scale',minimum=.4,maximum=.6,decimals=4)]
                 shown,notices=[],[]
@@ -1976,7 +1976,7 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                 gpu_jobs._require_job_precision(job,kind)
                 prepared=build_analysis({'BTCUSDT':raw},{'BTCUSDT':PRECISIONS},feature,
                     precision=analysis,engine_precision=engine)
-                self.assertEqual(prepared.prices.dtype,torch.float64 if engine in (16,64) else torch.float32)
+                self.assertEqual(prepared.prices.dtype,torch.float64)
                 self.assertEqual(prepared.features.dtype,torch.float64 if analysis==64 else torch.float32)
                 inputs=prepared.prices[0,:,3:4].to(torch.float32)
                 scores=precompute_nna(models[inference],inputs,precision=analysis,batch_size=8)['NNA']

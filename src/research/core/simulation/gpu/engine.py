@@ -224,6 +224,8 @@ class GPUContinuation:
     last_timestamp: torch.Tensor
     trade_count: torch.Tensor
     last_liquidity: torch.Tensor = None
+    financial_parameters: torch.Tensor = None
+    last_financial_analysis: torch.Tensor = None
 
 
 @dataclass
@@ -326,8 +328,7 @@ class GPUSimulator:
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
         require_precision(operation,engine_bits,device=prices.device)
-        if engine_bits==16:
-            require_precision('simulation',64,device=prices.device)
+        require_precision('simulation',64,device=prices.device)
         strategy_bits = require_precision(operation,strategy_bits,device=prices.device)
         symbols, bars, _ = prices.shape
         if continuing and bar_offset+bars > 2147483647:
@@ -385,6 +386,24 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         strategy_dtype = torch.float64 if strategy_bits == 64 else torch.float32
         bridge = dtype != strategy_dtype
         device = prices.device
+        from .financial_inputs import financial_input_layout,financial_input_bytes,pack_financial_inputs,financial_feature_row
+        raw_candidates,raw_analysis = candidates,analysis
+        candidate_shape = candidates.shape if isinstance(candidates,torch.Tensor) else torch.as_tensor(candidates,dtype=torch.float64).shape
+        if (len(candidate_shape) not in (2,3) or not candidate_shape[0] or
+                candidate_shape[-1]!=strategy.parameter_count or len(candidate_shape)==3 and candidate_shape[1]!=symbols):
+            raise ValueError('candidates must have shape [C,P] or [C,S,P] matching the strategy')
+        analysis_shape = analysis.shape if isinstance(analysis,torch.Tensor) else torch.as_tensor(analysis,dtype=torch.float64).shape
+        if tuple(analysis_shape)!=(symbols,bars,strategy.feature_count):
+            raise ValueError('analysis shape does not match strategy feature contract')
+        parameter_symbols = symbols if len(candidate_shape)==3 else 1
+        financial_layout = financial_input_layout(strategy,symbols,parameter_symbols)
+        financial_active = bridge and bool(financial_layout['parameter_count'] or financial_layout['feature_count'])
+        financial_parameters = financial_analysis = None
+        if financial_active:
+            required = financial_input_bytes(strategy,symbols,bars,candidate_shape[0],parameter_symbols,continuing=continuing)
+            if required>torch.cuda.mem_get_info(device)[0]:
+                raise MemoryError('Original financial input buffers exceed available CUDA memory')
+            financial_parameters,financial_analysis = pack_financial_inputs(financial_layout,candidates,analysis,device=device)
         def tensor(value):
             return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
         prices=tensor(prices)
@@ -416,6 +435,15 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             if not bool((timestamps[1:] > timestamps[:-1]).all().item()):
                 raise ValueError('Order timestamps must increase strictly')
         candidates=torch.as_tensor(candidates,dtype=strategy_dtype,device=device)
+        if financial_active and financial_layout['parameter_count']:
+            if isinstance(raw_candidates,torch.Tensor) and candidates.data_ptr()==raw_candidates.data_ptr():
+                candidates=candidates.clone()
+            # Financial callback slots are supplied through their original FP64
+            # sidecar, never the selected-precision parameter array.
+            for symbol,indices in enumerate(financial_layout['parameter_indices']):
+                if indices:
+                    if candidates.ndim==2:candidates[:,list(indices)]=1
+                    else:candidates[:,symbol,list(indices)]=1
         if analysis.shape != (symbols, bars, strategy.feature_count):
             raise ValueError('analysis shape does not match strategy feature contract')
         if candidates.ndim == 2:
@@ -517,6 +545,8 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                      strategy_bits,engine_bits,groups.inference,tuple(config_values),tuple(c.direction for c in configs),
                      tuple(tuple(tuple(row) for row in table) for table in tiers),
                      initial_balance, consider_slippage, tuple(candidates.shape), str(device)) if continuing else None
+        if continuing:
+            signature += ('account_carrier',precision,financial_layout['parameter_indices'],financial_layout['feature_indices'])
         if continuing and partial_limit_fills:
             signature += ('partial_limit_fills',)
         if continuing and operation == 'optimization':
@@ -534,6 +564,11 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 return left.shape == right.shape and bool(((left == right) | (torch.isnan(left) & torch.isnan(right))).all().item())
             if not same(candidates, continuation.candidates):
                 raise ValueError('Continuation candidate parameters changed')
+            if financial_active:
+                if (continuation.financial_parameters is None or continuation.last_financial_analysis is None or
+                        not same(financial_parameters,continuation.financial_parameters) or
+                        not same(financial_feature_row(financial_layout,financial_analysis,bars,0),continuation.last_financial_analysis)):
+                    raise ValueError('Continuation original financial inputs changed')
             if not same(prices[:,0], continuation.last_prices) or not same(analysis[:,0], continuation.last_analysis):
                 raise ValueError('Continuation requires the previous final price and analysis bar as overlap')
             if consider_slippage and not same(depth[:,0], continuation.last_depth):
@@ -602,6 +637,10 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   'typedef '+('double' if strategy_bits==64 else 'float')+' strategy_real;\n'+
                   f'#define THETA_ENGINE_PRECISION {engine_bits}\n#define THETA_STRATEGY_TYPED 1\n#define THETA_STRATEGY_BRIDGE {int(bridge)}\n'+
+                  f'#define THETA_FINANCIAL_INPUTS {int(financial_active)}\n#define FINANCIAL_PARAMETER_COUNT {financial_layout["parameter_count"]}\n'+
+                  '#define FINANCIAL_PARAMETER_OFFSET(s) ('+''.join(f'(s)=={i}?{offset}:' for i,offset in enumerate(financial_layout['parameter_offsets']))+'-1)\n'+
+                  '#define FINANCIAL_FEATURE_OFFSET(s) ('+''.join(f'(s)=={i}?{offset}:' for i,offset in enumerate(financial_layout['feature_offsets']))+'0)\n'+
+                  '#define FINANCIAL_FEATURE_COUNT(s) ('+''.join(f'(s)=={i}?{width}:' for i,width in enumerate(financial_layout['feature_counts']))+'0)\n'+
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_TARGET_ALL_MARKET {int(target_all_market)}\n' +
@@ -638,6 +677,8 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             continuation_arguments += (liquidity,)
         if bridge:
             continuation_arguments += (strategy_prices,)
+        if financial_active:
+            continuation_arguments += (financial_parameters,financial_analysis)
         account_arguments = (account_snapshots,) if split_account_history else ()
         kernel((count+block_size-1)//block_size, block_size, (prices, execution_analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
@@ -674,6 +715,8 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 depth[:,-1].clone() if consider_slippage else None,
                 timestamps[-1:].clone() if timestamps is not None else None,
                 (stats[0,STAT_FIELDS.index('trade_count')] if count==1 else stats[:,STAT_FIELDS.index('trade_count')]).clone(),
-                liquidity[:,-1].clone() if partial_limit_fills else None)
+                liquidity[:,-1].clone() if partial_limit_fills else None,
+                financial_parameters.clone() if financial_active else None,
+                financial_feature_row(financial_layout,financial_analysis,bars,bars-1) if financial_active else None)
         return GPUResult(stats, positions, events, event_states, event_tracker, account_history,
                          saved, continuation.trade_count if continuation is not None else None)

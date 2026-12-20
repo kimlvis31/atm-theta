@@ -14,7 +14,6 @@
   "symbols": {"BTCUSDT": {"isolated": true, "leverage": 1, "allocation_ratio": 1,
     "price_precision": 1, "quantity_precision": 3, "quote_precision": 8}},
   "initialBalance": 1000,
-  "memoryLimitMiB": 1024,
   "parameterSpecs": [
     {"name": "MST_Deadzone", "minimum": 0.05, "maximum": 0.2, "decimals": 4},
     {"name": "MST_Bias", "minimum": 0, "maximum": 0, "decimals": 4},

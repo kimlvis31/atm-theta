@@ -20,18 +20,22 @@ class StreamingMarketAnalysis:
     """
     def __init__(self, raw_by_symbol, precisions, *, features_by_symbol,
                  analysis_parameters=None, models=None, registry=None, combined=None,
-                 precision=32, device='cuda', max_bytes=512*1024*1024,
+                 precision=32, device='cuda', max_bytes=None,
                  include_depth=False, partial_limit_fills=False, engine_precision=None):
         from common import constants
         if type(precision) is not int or precision not in (16,32,64):
             raise ValueError('Streaming market precision must be 16, 32 or 64')
-        if type(max_bytes) is not int or max_bytes<=0:
-            raise ValueError('Streaming market memory budget must be a positive integer')
         if type(include_depth) is not bool or type(partial_limit_fills) is not bool:
             raise ValueError('Streaming depth and partial LIMIT options must be booleans')
         self.device = torch.device(device)
         if self.device.type!='cuda':
             raise ValueError('Streaming optimization requires CUDA; CPU fallback is disabled')
+        if max_bytes is None:
+            max_bytes=int(torch.cuda.mem_get_info(self.device)[0])
+            if max_bytes<=0:
+                raise MemoryError('No free CUDA memory is available for streaming market preparation')
+        if type(max_bytes) is not int or max_bytes<=0:
+            raise ValueError('Streaming market memory budget must be a positive integer or available CUDA memory')
         self.symbols = tuple(raw_by_symbol)
         if not self.symbols or tuple(features_by_symbol)!=self.symbols:
             raise ValueError('Streaming features must preserve the exact market symbol order')

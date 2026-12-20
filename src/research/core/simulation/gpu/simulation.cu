@@ -460,6 +460,9 @@ void simulate_candidates(
 #if THETA_STRATEGY_BRIDGE
     ,const strategy_real* strategy_prices
 #endif
+#if THETA_FINANCIAL_INPUTS
+    ,const double* financial_parameters,const double* financial_analysis
+#endif
     ) {
 #if !THETA_STRATEGY_BRIDGE
     const strategy_real* strategy_prices=prices;
@@ -631,6 +634,11 @@ void simulate_candidates(
             available=portfolio_available(cross,pos,cfg,tiers,symbols,nt,prices,bars,t);
 #endif
             AccountSnapshot account={p[0],p[1],p[2],p[3],cross,wallet(cross,isolated_total),available,current,THETA_CONFIG(c,0),p[4]};
+#if THETA_FINANCIAL_INPUTS
+            int financial_offset=FINANCIAL_PARAMETER_OFFSET(s),financial_width=FINANCIAL_FEATURE_COUNT(s);
+            account.financial_parameters=financial_offset<0?0:financial_parameters+(long long)candidate*FINANCIAL_PARAMETER_COUNT+financial_offset;
+            account.financial_analysis=financial_width?financial_analysis+(long long)bars*FINANCIAL_FEATURE_OFFSET(s)+(long long)t*financial_width:0;
+#endif
 #if WRITE_EVENTS && TRACE_MOMENTUM
             strategy_real previous_close=(strategy_real)st[s*state_size],previous_timestamp=(strategy_real)st[s*state_size+1];
             strategy_real decision_timestamp=analysis[((long long)s*bars+t)*features];

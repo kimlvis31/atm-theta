@@ -12,6 +12,36 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_deprecated_memory_limit_is_ignored_and_not_reintroduced_by_prepare(self):
+        from copy import deepcopy
+        project=Path(__file__).resolve().parents[2]
+        for kind in ('simulation','optimization'):
+            for legacy in ('absent',16,1024,65536,0,None,'ignored'):
+                with self.subTest(kind=kind,legacy=legacy):
+                    data=dict(strategy='target',symbols={'BTCUSDT':{}},
+                        data=dict(prices='prices.npy',analysis='analysis.npy'))
+                    if kind=='simulation':data['parameters']=[[.5]]
+                    else:data['parameterSpecs']=[dict(name='scale',minimum=.25,maximum=.75)]
+                    if legacy!='absent':data['memoryLimitMiB']=legacy
+                    original=deepcopy(data)
+                    with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name),\
+                         mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+                        job=gpu_jobs.prepare(project,'memory_compatibility.json',kind)
+                    self.assertNotIn('memoryLimitMiB',job['input'])
+                    self.assertEqual(data,original)
+
+    def test_current_free_vram_is_read_again_for_every_job_stage_without_a_fixed_cap(self):
+        import torch
+        total=12*2**30
+        available=(6*2**30,3*2**30,2*2**30,768*2**20)
+        job={'input':{'memoryLimitMiB':16}}
+        with mock.patch.object(torch.cuda,'mem_get_info',side_effect=[(free,total) for free in available]) as query:
+            for stage,free in zip(('input','market','analysis','evaluation'),available):
+                self.assertEqual(gpu_jobs._available_gpu_bytes(job,stage),free)
+                self.assertEqual(job['_memoryAvailability'][stage]['freeBytes'],free)
+                self.assertEqual(job['_memoryAvailability'][stage]['totalBytes'],total)
+        self.assertEqual(query.call_count,4)
+
     def test_symbol_maintenance_defaults_preserve_explicit_and_unknown_contracts(self):
         from research.core.simulation.gpu.engine import SymbolConfig,resolve_symbol_config
         from common.trade_core import margin
@@ -93,6 +123,8 @@ class GPUInputTests(unittest.TestCase):
         legacy['precision']=32
         changed=gpu_jobs._job_precision_groups(legacy,'optimization')
         self.assertEqual((changed.engine,changed.analysis,changed.inference),(32,32,32))
+        self.assertEqual(changed.engine_carrier,64)
+        self.assertEqual(changed.metadata()['engineArithmetic'],'FP32_PARAMETERS_FP64_ACCOUNTS')
         explicit={'enginePrecision':16,'analysisPrecision':32,'inferencePrecision':32}
         original=deepcopy(explicit)
         with self.assertWarns(UserWarning):
@@ -488,7 +520,7 @@ class GPUActualWorkerTests(unittest.TestCase):
                 {'name':'quantity','minimum':.01,'maximum':.02,'decimals':2},
                 {'name':'nSamples','minimum':3,'maximum':5,'decimals':0,'kind':'analysis','scope':'BTC'}],
             'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1},
-            'memoryLimitMiB':256,'partialLimitFills':True}
+            'partialLimitFills':True}
         original = deepcopy(data)
         jobs = gpu_jobs.OptimizationJobs(project)
         self.addCleanup(jobs.close)
@@ -643,8 +675,7 @@ class GPUActualWorkerTests(unittest.TestCase):
                                for symbol in ('BTCUSDT','ETHUSDT')},'parameterSpecs':specs,
                     'data':{'market':{'simulationRange':[0,160*60],
                                      'analysisSettings':{'0':{'SMA_0':{'nSamples':3}}}}},
-                    'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1},
-                    'memoryLimitMiB':256}
+                    'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1}}
                 if mode == 'joint_symbols':
                     data['partialLimitFills'] = True
                 original = deepcopy(data)

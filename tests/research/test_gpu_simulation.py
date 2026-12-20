@@ -40,6 +40,11 @@ class GPUSettingsTests(unittest.TestCase):
         self.assertEqual(capped.engine_carrier,64)
         self.assertEqual(len(capped.adjustments),2)
         self.assertEqual(capped.metadata()['engineArithmetic'],'FP16_CANDIDATES_FP64_ACCOUNTS')
+        for kind in ('simulation','optimization'):
+            selected32=resolve_precision_groups(kind,engine_precision=32,analysis_precision=32,inference_precision=32)
+            self.assertEqual(selected32.engine_carrier,64)
+            self.assertEqual(selected32.analysis_carrier,32)
+            self.assertEqual(selected32.metadata()['engineArithmetic'],'FP32_PARAMETERS_FP64_ACCOUNTS')
         self.assertEqual(resolve_precision_groups('simulation',inference_precision=8).inference,8)
         for kind,options in (('simulation',{'engine_precision':16}),('optimization',{'engine_precision':64}),
                              ('simulation',{'inference_precision':64})):
@@ -95,6 +100,165 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_engine32_preserves_original_fp64_momentum_quantity_parameter(self):
+        quantity=.1234567891
+        levels=(100.1234567891,101.1234567891,101.1234567891,101.1234567891,101.1234567891)
+        prices=torch.tensor([[[value,value+1,value-1,value] for value in levels]],device='cuda',dtype=torch.float64)
+        analysis=torch.arange(5,device='cuda',dtype=torch.float32).reshape(1,5,1)*60
+        parameters=torch.tensor([[.001,quantity]],device='cuda',dtype=torch.float64)
+        configs=[SymbolConfig(price_precision=10,quantity_precision=10,quote_precision=10)]
+        self.assertNotEqual(quantity,float(parameters[0,1].float()))
+        engine=GPUSimulator()
+        def evaluate(bits):
+            return engine.evaluate(prices,analysis,parameters,configs,strategy=momentum_strategy(),
+                engine_precision=bits,analysis_precision=32,inference_precision=32,
+                initial_balance=1000.1234567891,record_events=True)
+        actual,expected=evaluate(32),evaluate(64)
+        logs=actual.fill_events()
+        self.assertEqual(len(logs),1)
+        self.assertEqual(logs[0]['quantity'],quantity)
+        self.assertEqual(actual.positions[0,0,0].item(),quantity)
+        self.assertEqual(logs,expected.fill_events())
+        for name in ('stats','positions','account_history'):
+            self.assertEqual(getattr(actual,name).dtype,torch.float64)
+            torch.testing.assert_close(getattr(actual,name),getattr(expected,name),rtol=0,atol=0,equal_nan=True)
+
+    def test_engine32_preserves_original_fp64_external_order_payload_and_snapshot_finances(self):
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        quantity,limit=.1234567891,100.1234567891
+        prices=torch.tensor([[[100.1234567893,101.1234567893,99.1234567893,100.1234567893]]*6],
+            device='cuda',dtype=torch.float64)
+        orders=torch.zeros((1,6,8),device='cuda',dtype=torch.float64)
+        orders[0,0]=torch.tensor([1,1,quantity,1,limit,0,180,0],device='cuda',dtype=torch.float64)
+        orders[0,3]=torch.tensor([2,-1,0,0,0,0,0,1],device='cuda',dtype=torch.float64)
+        times=torch.arange(6,device='cuda',dtype=torch.int64)*60+1767225600
+        configs=[SymbolConfig(price_precision=10,quantity_precision=10,quote_precision=10)]
+        simulator=GPUSimulator()
+        def evaluate(bits,strategy,features,parameters):
+            return simulator.evaluate(prices,features,parameters,configs,strategy=strategy,
+                timestamps=times,engine_precision=bits,analysis_precision=32,inference_precision=32,
+                initial_balance=1000.1234567891,record_events=True)
+        actual=evaluate(32,order_batch_strategy(1),orders,[[1.]])
+        expected=evaluate(64,order_batch_strategy(1),orders,[[1.]])
+        logs=actual.fill_events()
+        self.assertGreaterEqual(len(logs),2)
+        self.assertEqual(logs[0]['quantity'],quantity)
+        self.assertEqual(logs[0]['price'],limit)
+        self.assertEqual(logs[0]['order_type'],'LIMIT')
+        self.assertEqual(logs,expected.fill_events())
+        for name in ('stats','positions','account_history'):
+            torch.testing.assert_close(getattr(actual,name),getattr(expected,name),rtol=0,atol=0,equal_nan=True)
+        # This callback performs FP32 signal arithmetic, then reads/writes the
+        # financial snapshot/order doubles without an intermediate real cast.
+        source='''
+__device__ void strategy_intent(const real* prices,const real* analysis,const real* p,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
+ if(t==0) {order->action=1;order->direction=1;order->quantity=0.1234567891;return;}
+ if(account->quantity!=0 && t==2) {
+  if(account->quantity!=0.1234567891 || account->current_price!=100.1234567893 ||
+     account->wallet_balance==(double)(float)account->wallet_balance ||
+     account->entry_price==(double)(float)account->entry_price ||
+     account->isolated_wallet==(double)(float)account->isolated_wallet ||
+     account->allocated_balance==(double)(float)account->allocated_balance) {
+   order->action=1;order->direction=7;order->quantity=1;return;
+  }
+  order->action=2;order->direction=-1;order->quantity=account->quantity;order->reduce_only=1;
+ }
+}'''
+        strategy=CUDAStrategy('financial_snapshot_fp32_signal_fixture',source,1,1,1,contract='intent')
+        signal=torch.zeros((1,6,1),device='cuda',dtype=torch.float32)
+        actual=evaluate(32,strategy,signal,[[1.]])
+        expected=evaluate(64,strategy,signal,[[1.]])
+        logs=actual.fill_events()
+        self.assertEqual(len(logs),2)
+        self.assertEqual([entry['quantity'] for entry in logs],[quantity,quantity])
+        self.assertEqual(actual.positions[0,0,0].item(),0.)
+        self.assertEqual(logs,expected.fill_events())
+        for name in ('stats','positions','account_history'):
+            torch.testing.assert_close(getattr(actual,name),getattr(expected,name),rtol=0,atol=0,equal_nan=True)
+
+    def test_engine32_preserves_fp64_prices_quantities_wallet_orders_and_checkpoints(self):
+        """Real simulator calls; both engine selections consume the same FP32 strategy."""
+        class TargetCheckpoint(ctypes.Structure):
+            # simulation.cu SimulationContinuation: FIXED_SYMBOLS=1,
+            # FIXED_STATE_SIZE=1, STRATEGY_ORDERS=0, WRITE_EVENTS=1.
+            _fields_=[(name,ctypes.c_double) for name in (
+                'cross','isolated_total','margin','allocatable','allocated_total','trades','volume',
+                'liqs','sy','sxy','syy','mdd','peak','previous_balance','cached_log_balance')]+[
+                ('first',ctypes.c_int),('allocation_pending',ctypes.c_int),('log_balance_valid',ctypes.c_int),
+                ('positions',ctypes.c_double*8),('states',ctypes.c_double),
+                ('tracker_side',ctypes.c_int),('tracker_index',ctypes.c_int),
+                ('tracker_values',ctypes.c_double*3),('previous_stop_entry',ctypes.c_double),
+                ('cached_stop_im',ctypes.c_double),('cached_stop_cl',ctypes.c_double),
+                ('previous_stop_side',ctypes.c_int),('stop_prices_valid',ctypes.c_int)]
+        def compare_checkpoint(left,right):
+            self.assertEqual(left.buffer.dtype,torch.uint8)
+            self.assertEqual(right.buffer.dtype,torch.uint8)
+            self.assertGreaterEqual(left.buffer.numel(),ctypes.sizeof(TargetCheckpoint))
+            for name,field_type in TargetCheckpoint._fields_:
+                # Both configured stops are None: THETA_SAME_STOPS=1 skips
+                # cached_stop_cl on both save and restore. Padding and the
+                # conservative allocation tail are never CUDA state fields.
+                if name=='cached_stop_cl':continue
+                begin=getattr(TargetCheckpoint,name).offset
+                end=begin+ctypes.sizeof(field_type)
+                self.assertTrue(torch.equal(left.buffer[begin:end],right.buffer[begin:end]),name)
+        levels=(100000000.13,100000000.37,100000000.19,100000000.61,
+                100000000.43,100000000.29,100000000.71,100000000.53,
+                100000000.89,100000000.47,100000000.31,100000000.67)
+        prices=torch.tensor([[[value,value+1.,value-1.,value] for value in levels]],device='cuda',dtype=torch.float64)
+        analysis=torch.tensor([[[1.,.375],[1.,.625],[1.,.25],[1.,.5],[-1.,.375],[-1.,.625],
+            [-1.,.25],[-1.,.5],[1.,.375],[1.,.625],[1.,.25],[1.,.5]]],device='cuda',dtype=torch.float32)
+        initial=1000000000.1234567
+        self.assertFalse(torch.equal(prices,prices.float().double()))
+        self.assertNotEqual(initial,float(torch.tensor(initial,dtype=torch.float32)))
+        self.assertEqual(analysis.dtype,torch.float32)
+        simulator=GPUSimulator()
+        for order_type in ('MARKET','LIMIT','ADAPTIVE'):
+            with self.subTest(order_type=order_type):
+                config=SymbolConfig(leverage=3,allocation_ratio=.75,max_allocation=123456789.12345678,
+                    price_precision=8,quantity_precision=8,quote_precision=8,order_type=order_type,
+                    market_fee=.000500000013,limit_fee=.000200000007,
+                    maintenance_tiers=((0.,1e30,.005000000013,.13),))
+                def evaluate(engine,begin=0,end=12,continuation=None):
+                    return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],[[.5]],[config],
+                        initial_balance=initial,strategy=target_strategy(),engine_precision=engine,
+                        analysis_precision=32,inference_precision=32,record_events=True,
+                        return_continuation=True,continuation=continuation)
+                expected=evaluate(64)
+                actual=evaluate(32)
+                for name in ('stats','positions','events','account_history'):
+                    left,right=getattr(actual,name),getattr(expected,name)
+                    self.assertEqual(left.dtype,torch.float64)
+                    torch.testing.assert_close(left,right,rtol=0,atol=0,equal_nan=True)
+                active=actual.events[...,0].ne(0).any(dim=-1)
+                for name in ('event_states','event_tracker'):
+                    self.assertEqual(getattr(actual,name).dtype,torch.float64)
+                    torch.testing.assert_close(getattr(actual,name)[active],getattr(expected,name)[active],
+                        rtol=0,atol=0,equal_nan=True)
+                logs=actual.fill_events()
+                self.assertGreater(len(logs),0)
+                self.assertEqual(logs,expected.fill_events())
+                self.assertEqual(logs[0]['price'],levels[0])
+                self.assertTrue(any(row['quantity']!=float(torch.tensor(row['quantity'],dtype=torch.float32))
+                    for row in logs),'Fixture must exercise quantities that FP32 cannot retain')
+                self.assertNotEqual(actual.field('wallet_balance').item(),
+                    float(actual.field('wallet_balance').float().item()))
+                self.assertEqual(actual.continuation.buffer.dtype,torch.uint8)
+                self.assertEqual(actual.continuation.last_prices.dtype,torch.float64)
+                compare_checkpoint(actual.continuation,expected.continuation)
+                first=evaluate(32,end=6)
+                first64=evaluate(64,end=6)
+                compare_checkpoint(first.continuation,first64.continuation)
+                resumed=evaluate(32,begin=5,continuation=first.continuation)
+                resumed64=evaluate(64,begin=5,continuation=first64.continuation)
+                self.assertEqual(resumed.fill_events(),resumed64.fill_events())
+                compare_checkpoint(resumed.continuation,resumed64.continuation)
+                for name in ('stats','positions'):
+                    torch.testing.assert_close(getattr(resumed,name),getattr(actual,name),rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(torch.cat((first.account_history,resumed.account_history[1:])),
+                    actual.account_history,rtol=0,atol=0,equal_nan=True)
+
     def test_fp64_accounts_execute_actual_fp32_callback_state_and_protect_market_prices(self):
         # 2**24+1 distinguishes genuine FP32 recurrence from a FP64 callback
         # that merely carries a lower-precision label.
@@ -1126,7 +1290,7 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
         self.assertTrue(torch.equal(native.stats,expected.stats))
         self.assertNotEqual(native.positions[0,0,0].item(),full.positions[0,0,0].item())
         self.assertEqual(native.stats.dtype,torch.float64)
-        self.assertEqual(native.positions.dtype,torch.float32)
+        self.assertEqual(native.positions.dtype,torch.float64)
         with self.assertRaisesRegex(ValueError,'optimization precision'):
             GPUSimulator().evaluate(prices,analysis,[[.3]],[config],precision=64,operation='optimization')
 

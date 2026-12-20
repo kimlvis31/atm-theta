@@ -247,11 +247,6 @@ def validate_market(data, *, streaming=False):
     timeout = market.get('timeoutSeconds', 60)
     if type(timeout) not in (int, float) or not 0 < timeout <= 600:
         raise ValueError('timeoutSeconds must be positive and <=600')
-    long_search = streaming and data.get('parameterSpecs') is not None and (span[1] - span[0]) // 60 > 43200
-    # Host-backed long search checks the actual source widths before fetching.
-    # Full-context/custom strategies retain the original conservative gate.
-    if not long_search and (span[1] - span[0]) // 60 + 1 > data.get('memoryLimitMiB', 1024) * 1024 * 1024 // 4096 // len(data['symbols']):
-        raise ValueError('Market range exceeds conservative host/device memory budget; full-context strategies must declare continuation_safe before chunking')
     if data['strategy'] == 'PATHFINDER' and (not isinstance(market.get('analysisSettings'), dict)):
         raise ValueError('PATHFINDER requires explicit analysisSettings keyed by interval')
     return dict(market, simulationRange=span)
@@ -296,9 +291,10 @@ def _partial_limit_liquidity(job, raw, symbols, timestamps, prices):
         return
     import torch
     needed = len(symbols) * len(timestamps) * 3 * 8
-    free, _ = torch.cuda.mem_get_info(prices.device)
-    if needed * 2 > min(int(free * .75), job['input'].get('memoryLimitMiB', 1024) * 1024 * 1024):
-        raise MemoryError('Partial LIMIT liquidity conversion exceeds the job memory limit or 75% of free VRAM')
+    from .gpu_jobs import _available_gpu_bytes
+    free=_available_gpu_bytes(job,'liquidity',prices.device)
+    if needed * 2 > free:
+        raise MemoryError('Partial LIMIT liquidity conversion exceeds currently available CUDA memory')
     rows = []
     for symbol in symbols:
         table = raw[symbol]['kline']
@@ -316,6 +312,8 @@ def load_market(job, ipc, should_stop=None):
     from ..simulation.gpu.precision import resolve_precision
     from ..simulation.gpu.analysis import _REQUIRED
     data = job['input']
+    from .gpu_jobs import _available_gpu_bytes
+    _available_gpu_bytes(job,'market')
     if (isinstance(data['strategy'], dict) or any(key in data['data']['market'] for key in
             ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs')) or
             (job.get('kind') == 'optimization' and
@@ -363,7 +361,6 @@ def load_market(job, ipc, should_stop=None):
                 else:
                     preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval, target, 2, closed=False))
     models = {}
-    modelBytes = 0
     modelFeatures = list(preparationFeatures)
     for configuration in combined.values():
         if configuration['analysisType'] == 'NNA':
@@ -371,11 +368,9 @@ def load_market(job, ipc, should_stop=None):
                 'indicator', 'NNA', 'NNA', (('nnCode', configuration['nnCode']),)))
     if any(feature.source == 'indicator' and feature.analysis == 'NNA' for feature in modelFeatures):
         from ..simulation.gpu.nna import load_nna_models, nna_requirements
-        allocationStart = torch.cuda.memory_allocated()
         modelOptions = {'analysis_parameters': {symbol: settings for symbol in data['symbols']},
                         'include_configured': True} if hasCombined else {}
         models = load_nna_models(job['project'], modelFeatures,inference_precision=groups.inference, **modelOptions)
-        modelBytes = torch.cuda.memory_allocated() - allocationStart
         for configuration in combined.values():
             if configuration['analysisType'] != 'NNA':
                 continue
@@ -420,10 +415,8 @@ def load_market(job, ipc, should_stop=None):
                 rows.update(fetch_rows(ipc, symbol, target, [first, min(end, first + 1440 * 60) - 60], market.get('timeoutSeconds', 60), should_stop))
             raw[symbol][target] = rows
         precisions[symbol] = {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}
-    limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
-    analysisLimit = limit - modelBytes
-    if analysisLimit < limit // 4:
-        raise MemoryError('GPU inference model leaves insufficient memory for market analysis')
+    limit = _available_gpu_bytes(job,'analysis')
+    analysisLimit = limit
     analysisParameters = {symbol: settings for symbol in data['symbols']}
     analysisSpecs = [entry for entry in data.get('parameterSpecs', ()) if entry.get('kind', 'strategy') == 'analysis']
     optimizeIndicators = job.get('kind') == 'optimization' and any(
@@ -511,7 +504,7 @@ def load_market(job, ipc, should_stop=None):
         symbols = tuple(raw)
         tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda',
             dtype=torch.float64 if selectedPrecision==64 else torch.float32) for symbol in symbols])
-        builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, limit,
+        builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, _available_gpu_bytes(job,'analysis'),
                                      execution_scope=job.get('_executionScope'),analysis_precision=selectedPrecision)
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 

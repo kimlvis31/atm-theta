@@ -99,7 +99,7 @@ class AnalysisBindingTests(unittest.TestCase):
         specs += [ParameterSpec('5.MST_0.nSamples',3,5,decimals=0,kind='analysis'),
                   ParameterSpec('0.STS.MMACDFast',2,4,decimals=0,kind='analysis')]
         job = {'project':str(project),'configs':[SymbolConfig()], 'input':{
-            'strategy':'PATHFINDER','symbols':{'BTCUSDT':{}},'memoryLimitMiB':256,
+            'strategy':'PATHFINDER','symbols':{'BTCUSDT':{}},
             'parameterSpecs':[dict(name=s.name,minimum=s.minimum,maximum=s.maximum,decimals=s.decimals,kind=s.kind) for s in specs],
             'data':{'market':{'simulationRange':[0,720*60],
                 'analysisSettings':{'5':{'MST_0':{'nSamples':5}},'0':{'STS':dict(STS_PARAMS)}}}}}}
@@ -348,7 +348,7 @@ class MarketTests(unittest.TestCase):
         expected_prices = torch.tensor([[row[2:6] for row in raw['BTC']['kline'].values()]],dtype=torch.float64,device='cuda')
         expected_depth = torch.tensor([[row[2:14]+[row[15]] for row in raw['BTC']['depth'].values()]],dtype=torch.float64,device='cuda')
         self.assertFalse(torch.equal(expected_prices,expected_prices.float().double()))
-        for bits,engine_bits in ((16,16),(32,64),(64,64)):
+        for bits,engine_bits in ((16,16),(16,32),(32,32),(32,64),(64,64)):
             with self.subTest(analysis=bits,engine=engine_bits):
                 base = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,max_bytes=64*2**20)
                 context = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,engine_precision=engine_bits,
@@ -358,6 +358,9 @@ class MarketTests(unittest.TestCase):
                     engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
                 try:
                     expected = base.build_features({'BTC':features})
+                    self.assertEqual(base.prices.dtype,torch.float64)
+                    self.assertEqual(context.prices.dtype,torch.float64)
+                    self.assertEqual(context.depth.dtype,torch.float64)
                     torch.testing.assert_close(context.prices,expected_prices,rtol=0,atol=0)
                     torch.testing.assert_close(context.depth,expected_depth,rtol=0,atol=0)
                     torch.testing.assert_close(context.build_features({'BTC':features}),expected,rtol=0,atol=0,equal_nan=True)
@@ -1337,7 +1340,8 @@ class NNAHigherWindowVectorizationTests(unittest.TestCase):
         from research.core.simulation.gpu.analysis import AnalysisCache
         state=context.states['TEST']
         inputs=model.getInputs()
-        output=context.prices.new_full((len(indices),model.getNKlines(),len(inputs)),float('nan'))
+        output=torch.full((len(indices),model.getNKlines(),len(inputs)),float('nan'),
+            dtype=context.dtype,device=context.prices.device)
         for column,spec in enumerate(inputs):
             interval=0 if spec['source']=='raw' else spec['intervalID']
             field=_fieldIndexes(spec['target'])[spec['field'].upper()] if spec['source'] in ('raw','aggregated') else spec['field']

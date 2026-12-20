@@ -9,7 +9,6 @@
     "XRPUSDT": {"allocation_ratio": 0.3, "price_precision": 4, "quantity_precision": 1}
   },
   "initialBalance": 1000,
-  "memoryLimitMiB": 1024,
   "parameterSpecs": [
     {"name": "scale", "minimum": 0.2, "maximum": 1, "decimals": 2},
     {"name": "threshold", "minimum": 0.001, "maximum": 0.01, "decimals": 4},

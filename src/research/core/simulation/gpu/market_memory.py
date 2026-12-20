@@ -6,6 +6,18 @@ before passing max_bytes. Temporary symbol buffers do not multiply by symbols.
 import inspect
 
 
+def resolve_memory_budget(max_bytes,device='cuda'):
+    """Use current device availability when no internal sub-budget was passed."""
+    if max_bytes is None:
+        import torch
+        selected = torch.device('cuda',device) if type(device) is int else torch.device(device)
+        if selected.type!='cuda':raise ValueError('Research GPU memory budget requires a CUDA device')
+        max_bytes = int(torch.cuda.mem_get_info(selected)[0])
+    if type(max_bytes) is not int or max_bytes<=0:
+        raise ValueError('GPU memory budget must be a positive available byte count')
+    return max_bytes
+
+
 def _integer_attribute(value,name):
     selected = inspect.getattr_static(value,name,0)
     return selected if type(selected) is int and selected>=0 else 0

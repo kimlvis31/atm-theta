@@ -242,7 +242,8 @@ class Simulation:
         # These objects are immutable during a run. Model state remains in the
         # engine continuation, separate from the trusted strategy descriptor.
         self.__gpuSettings.update(strategy=strategy,
-            candidates=torch.tensor([parameters], dtype=torch.float64 if precision_groups.analysis_carrier == 64 else torch.float32,
+            candidates=torch.tensor([parameters], dtype=torch.float64 if precision_groups.analysis_carrier == 64 or any(
+                value.protected_parameter_indices for value in (strategy.symbol_strategies or (strategy,))) else torch.float32,
                                     device='cuda'),
             report_configurations={symbol:self.__tradeConfigurations[definition['tradeConfigurationCode']]
                                    for symbol,definition in definitions.items()})
@@ -303,7 +304,7 @@ class Simulation:
         # reports.py allocates hourly rows, a summary, a count and int64 timestamps.
         report_bytes = (report_capacity * 30 + 22 + 1 + bars) * 8
         event_bytes += report_bytes
-        device_budget = int(free_device_bytes * 0.7)
+        device_budget = int(free_device_bytes)
         if event_bytes >= device_budget:
             raise MemoryError('GPU replay event trace exceeds current available CUDA-memory budget')
         # Reserve trace allocation before allowing analysis intermediates to grow.

@@ -2,7 +2,7 @@
 
 Enable ATM_RESEARCH_BENCHMARK=confirm and ATM_RESEARCH_OPTIMIZER_SCALE=confirm.
 ATM_OPT_SCALE_WIDTH=1|3|10|50, DAYS=1|7|30, GROUPS=2, CANDIDATES=16,
-BITS=32,16, REPEATS=1, MEMORY_MIB=1024 (all prefixed ATM_OPT_SCALE_).
+BITS=32,16, REPEATS=1 (all prefixed ATM_OPT_SCALE_).
 COMBINED=ON|OFF (default ON), CHANGES=all|single (default all).
 LEDGER=confirm also compares the winner with a recorded standalone simulation.
 PROFILE=confirm measures per-module host and stream spans for the first group.
@@ -237,6 +237,8 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
             best = saved['0']['bestResult']
             for i,(symbol,name) in enumerate(assignments.items()):
                 entry = saved[str(i)]
+                test.assertEqual(entry['config']['engineArithmetic'],
+                    'FP16_CANDIDATES_FP64_ACCOUNTS' if mixed_engine else 'FP32_PARAMETERS_FP64_ACCOUNTS')
                 if mixed_engine:
                     test.assertEqual([entry['config'][key] for key in
                         ('enginePrecision','analysisPrecision','inferencePrecision')],[16,16,16])
@@ -324,10 +326,8 @@ def measure_registered_search(test, project, ipc, coverage):
     first = next(symbol for symbol,name in assignments.items() if name == 'PATHFINDER')
     specs = list(definitions.values()) + [dict(name='5.MST_0.nSamples',minimum=3,maximum=6,
         decimals=0,scope=first,kind='analysis')]
-    limit = int(os.environ.get('ATM_OPT_SCALE_MEMORY_MIB', 2048))
-    test.assertIn(limit,(2048,4096,6144,8192))
     data = dict(strategy=assignments,symbols=inputs,parameterSpecs=specs,initialBalance=100000.,
-        memoryLimitMiB=limit,data=dict(market=dict(simulationRange=[start,start+bars*60],
+        data=dict(market=dict(simulationRange=[start,start+bars*60],
         timeoutSeconds=120,analysisSettingsBySymbol=settings)))
     mixed_engine = os.environ.get('ATM_OPT_SCALE_ENGINE')=='16'
     paired = os.environ.get('ATM_OPT_SCALE_ENGINE')=='paired'
@@ -336,7 +336,7 @@ def measure_registered_search(test, project, ipc, coverage):
     if mixed_engine:
         test.assertEqual(bits_list,(16,))
         data.update(enginePrecision=16,analysisPrecision=16,inferencePrecision=16)
-    _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,memory_limit_mib=limit,
+    _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,
           engine_bits=data.get('enginePrecision',32),
           indicators={name:sorted({f.analysis for f in registry.resolve(name).features if f.source=='indicator'})
                       for name in names})
@@ -369,14 +369,22 @@ def measure_registered_search(test, project, ipc, coverage):
         try:
             stream = job.get('_marketStream')
             test.assertEqual(stream is not None,bars>43200)
+            available = gpu_jobs._available_gpu_bytes(job,'evaluation')
+            def guard(plan):
+                free = gpu_jobs._available_gpu_bytes(job,'evaluation')
+                if plan.estimated_gpu_additional_bytes > free:
+                    raise MemoryError('Planned evaluation exceeds available GPU memory')
             def create():
                 return SimulationObjective(space,prices,job['configs'],strategy_parameters=fields,
                     analysis=analysis,analysis_builder=builder,strategy=strategy,initial_balance=data['initialBalance'],
-                    record_metrics=True,memory_limit_bytes=data['memoryLimitMiB']*2**20,
+                    record_metrics=True,plan_callback=guard,
                     timestamps=job.get('_timestamps'),precision=bits,market_stream=stream,
                     engine_precision=data.get('enginePrecision'),analysis_precision=data.get('analysisPrecision'),
                     inference_precision=data.get('inferencePrecision'))
             objective = create()
+            test.assertEqual(objective.precisionGroups.engine_carrier,64)
+            if stream is None:
+                test.assertEqual(prices.dtype,torch.float64)
             torch.cuda.synchronize()
             prepared = time.perf_counter()
             scores = objective(candidates)
@@ -391,6 +399,9 @@ def measure_registered_search(test, project, ipc, coverage):
             test.assertEqual(metrics,replay.best_metrics)
             host_scores = scores.detach().cpu().contiguous()
             _emit('REGISTERED_RESULT',bits=bits,engine_bits=data.get('enginePrecision',32),
+                  account_bits=objective.precisionGroups.engine_carrier,
+                  free_before_evaluation=available,
+                  price_dtype=str(prices.dtype) if stream is None else 'stream',
                   bars=bars,width=width,count=count,streamed=stream is not None,
                   concurrent_groups=objective.last_plan.concurrent_groups,
                   planned_additional_bytes=objective.last_plan.estimated_gpu_additional_bytes,
@@ -540,7 +551,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
     width, days = setting('WIDTH', 1), setting('DAYS', 1)
     groups, count, repeats = setting('GROUPS', 2), setting('CANDIDATES', 16), setting('REPEATS', 1)
     bits_list = tuple(int(value) for value in os.environ.get('ATM_OPT_SCALE_BITS', '32,16').split(','))
-    limit = setting('MEMORY_MIB', 1024) * 2**20
+    limit = torch.cuda.mem_get_info()[0]
     combined_mode = os.environ.get('ATM_OPT_SCALE_COMBINED', 'ON').upper()
     change_mode = os.environ.get('ATM_OPT_SCALE_CHANGES', 'all').lower()
     test.assertIn(combined_mode, ('ON', 'OFF'))
@@ -550,7 +561,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
     test.assertIn(days, (1, 7, 30))
     test.assertTrue(1 <= groups <= min(256, count) and 0 <= repeats <= 40 and count <= 1000000)
     test.assertTrue(bits_list and len(set(bits_list)) == len(bits_list) and set(bits_list) <= {16, 32})
-    test.assertTrue(128 * 2**20 <= limit <= 16384 * 2**20)
+    test.assertGreater(limit,0)
     bars, start = days * 1440, 1719792000
     eligible = coverage(start, bars)
     symbols = tuple(eligible)[:width]
@@ -729,7 +740,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
                 return result
         def guard(plan):
             free, _ = torch.cuda.mem_get_info()
-            test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(limit, int(free*.75)))
+            test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(limit, free))
         objective = SimulationObjective(space, context.prices, configs, strategy_parameters=('scale',),
             analysis_builder=analysis, strategy=target_strategy(), scoring=ScoreConfig(),
             initial_balance=100000., memory_limit_bytes=limit, plan_callback=guard,

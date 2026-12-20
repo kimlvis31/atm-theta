@@ -46,6 +46,18 @@ def _job_precision_groups(data,kind,*,announce=False):
     return groups
 
 
+def _available_gpu_bytes(job,stage,device='cuda'):
+    """Use actual free memory at this stage, never a user-supplied ceiling."""
+    import torch
+    job['input'].pop('memoryLimitMiB',None)  # Compatibility input, intentionally ineffective.
+    free,total=torch.cuda.mem_get_info(device)
+    free,total=int(free),int(total)
+    job.setdefault('_memoryAvailability',{})[stage]={'freeBytes':free,'totalBytes':total}
+    if free<=0:
+        raise MemoryError('No free CUDA memory is available for '+stage)
+    return free
+
+
 def _require_job_precision(job, kind):
     """Reject unavailable hardware/strategy modes before reading market data."""
     from ..simulation.gpu.precision import require_precision
@@ -57,6 +69,10 @@ def _require_job_precision(job, kind):
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():
         require_strategy_precision(component, groups.analysis)
+    # The selection is a parameter/analysis grade. Financial arithmetic always
+    # requires an actual FP64 device path, including enginePrecision=32.
+    require_precision('simulation',groups.engine_carrier)
+    job['input'].pop('memoryLimitMiB',None)
     _bind_account_symbols(job)
     if isinstance(job['input']['strategy'], dict):
         from ..simulation.gpu.mixed_strategies import mixed_strategy
@@ -114,6 +130,7 @@ def prepare(project, name, kind):
     allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','inferencePrecision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
+    data.pop('memoryLimitMiB',None)
     groups=_job_precision_groups(data,kind,announce=True)
     from ..simulation.gpu.precision import resolve_precision
     data['precision']=resolve_precision(kind,data.get('precision',32))
@@ -182,9 +199,6 @@ def prepare(project, name, kind):
     initial=data.get('initialBalance',1000.)
     if type(initial) not in (int,float) or not math.isfinite(initial) or initial<=0:
         raise ValueError('initialBalance must be positive and finite')
-    memory=data.get('memoryLimitMiB',1024)
-    if type(memory) is not int or not 16<=memory<=65536:
-        raise ValueError('memoryLimitMiB must be an integer from 16 to 65536')
     if kind=='simulation' and ('parameters' not in data or 'parameterSpecs' in data):
         raise ValueError('GPU simulation requires explicit parameters rows')
     if kind=='optimization' and ('parameterSpecs' not in data or 'parameters' in data):
@@ -238,30 +252,37 @@ def _load_arrays(job, should_stop = None):
     groups=_job_precision_groups(data,job['kind'])
     dtype=torch.float64 if groups.analysis_carrier==64 else torch.float32
     price_dtype=torch.float64 if groups.engine_carrier==64 else torch.float32
-    allocation_start=torch.cuda.memory_allocated(device)
-    memory_limit=data.get('memoryLimitMiB',1024)*1024*1024
+    _available_gpu_bytes(job,'input',device)
     def load(path):
         array=numpy.load(path,allow_pickle=False,mmap_mode='r')
         if array.dtype.kind not in ('f','i','u') or array.size>250_000_000:
             raise ValueError('GPU input must be a numeric .npy array with <=250 million elements')
         return array
-    def tensor(array, selected_dtype = None):
+    def tensor(array, selected_dtype = None, financial_field = None):
         selected_dtype = dtype if selected_dtype is None else selected_dtype
+        if financial_field is not None and array.dtype.kind=='f' and array.dtype.itemsize<8:
+            note=(financial_field+' input was '+str(array.dtype)+
+                  '; promoted to FP64, but precision already lost in the input cannot be recovered.')
+            notes=job.setdefault('_inputPrecisionNotes',[])
+            if note not in notes:
+                import warnings
+                notes.append(note)
+                warnings.warn('[Research precision] '+note,UserWarning,stacklevel=2)
         # Copy a read-only memory map once into owned contiguous device storage.
-        free,_=torch.cuda.mem_get_info(device)
+        free=_available_gpu_bytes(job,'input',device)
         needed=array.size*(4 if selected_dtype==torch.float32 else 8)
-        resident=torch.cuda.memory_allocated(device)-allocation_start
-        if needed*2>min(int(free*.75),memory_limit-resident):
-            raise MemoryError('GPU input conversion/stack estimate exceeds the job memory limit or 75% of free VRAM')
+        if needed*2>free:
+            raise MemoryError('GPU input conversion/stack requires '+str(needed*2)+
+                              ' bytes; available CUDA memory is '+str(free))
         return torch.tensor(numpy.asarray(array),dtype=selected_dtype,device=device).contiguous()
     if data.get('partialLimitFills'):
         if 'liquidity' not in paths:
             raise ValueError('partialLimitFills requires explicit data.liquidity for local arrays')
-        job['_liquidity'] = tensor(load(paths['liquidity']), torch.float64)
+        job['_liquidity'] = tensor(load(paths['liquidity']), torch.float64,financial_field='liquidity')
         if job['_liquidity'].ndim == 2:
             job['_liquidity'] = job['_liquidity'].unsqueeze(0)
     if 'depth' in paths:
-        job['_depth'] = tensor(load(paths['depth']),price_dtype)
+        job['_depth'] = tensor(load(paths['depth']),price_dtype,financial_field='depth')
         if job['_depth'].ndim == 2:
             job['_depth'] = job['_depth'].unsqueeze(0)
     if 'timestamps' in paths:
@@ -281,6 +302,9 @@ def _load_arrays(job, should_stop = None):
         job['_strategy'] = mixed_strategy(tuple(components.values()), job['configs'])
     spec=next(iter(specifications.values())) if mixed else job.get('_strategySpec') or load_registry(job['project']).resolve(name)
     strategy=job.get('_strategy') or spec.build(job['project'])
+    protected_features=any(getattr(component,'protected_feature_indices',()) for component in
+                           (getattr(strategy,'symbol_strategies',()) or (strategy,)))
+    analysis_input_dtype=torch.float64 if protected_features else dtype
     raw_by_symbol = {}
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
@@ -295,13 +319,13 @@ def _load_arrays(job, should_stop = None):
             array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
             if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
                 raise ValueError('Export descriptor symbol must match the requested symbol')
-            def columns(names,selected_dtype=None):
+            def columns(names,selected_dtype=None,financial_field=None):
                 if any(key not in mapping for key in names):
                     raise ValueError('Export descriptor is missing registered columns: '+', '.join(key for key in names if key not in mapping))
                 indices=[mapping[key] for key in names]
                 if array.ndim!=2 or any(type(i) is not int or i<0 or i>=array.shape[1] for i in indices):
                     raise ValueError('Export descriptor has invalid column indices')
-                return tensor(array[:,indices],selected_dtype)
+                return tensor(array[:,indices],selected_dtype,financial_field=financial_field)
             time_index=mapping.get('OPENTIME')
             if type(time_index) is not int or array.ndim!=2 or not 0<=time_index<array.shape[1]:
                 raise ValueError('Export requires a valid OPENTIME column')
@@ -317,7 +341,8 @@ def _load_arrays(job, should_stop = None):
             if timestamps is not None and not numpy.array_equal(timestamps,times):
                 raise ValueError('All symbol exports must have identical OPENTIME timestamps')
             timestamps=times;array=array[order]
-            prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE'],price_dtype))
+            prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE'],price_dtype,
+                                  financial_field='prices'))
             if selectedName=='sma':
                 value = columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
                     'KLINE_CLOSEPRICE','KLINE_NTRADES','KLINE_VOLBASE','KLINE_VOLQUOTE',
@@ -331,7 +356,8 @@ def _load_arrays(job, should_stop = None):
                 # Preserve minute ordering in FP32: Unix seconds near 2e9 have
                 # an ULP larger than one minute. Relative seconds do not.
                 analyses.append(tensor(numpy.asarray(array[:,[mapping['OPENTIME']]],dtype=numpy.float64)-times[0]))
-            else:analyses.append(columns(keys))
+            else:analyses.append(columns(keys,analysis_input_dtype,
+                                        financial_field='order payload' if protected_features else None))
             if mixed and analyses[-1].shape[1] < strategy.feature_count:
                 analyses[-1] = torch.nn.functional.pad(analyses[-1], (0,strategy.feature_count-analyses[-1].shape[1]))
         prices=torch.stack(prices)
@@ -339,7 +365,7 @@ def _load_arrays(job, should_stop = None):
         if name=='sma':raw=torch.stack(raws)
         else:analysis=torch.stack(analyses)
     else:
-        prices=tensor(load(paths['prices']),price_dtype)
+        prices=tensor(load(paths['prices']),price_dtype,financial_field='prices')
         if prices.ndim==2:
             prices=prices.unsqueeze(0)
         if name=='sma':
@@ -356,7 +382,7 @@ def _load_arrays(job, should_stop = None):
                     for index,symbol in enumerate(data['symbols']):
                         if name[symbol]=='example_momentum':
                             values[index,:,0] -= values[index,0,0]
-            analysis=tensor(values)
+            analysis=tensor(values,analysis_input_dtype,financial_field='order payload' if protected_features else None)
             if analysis.ndim==2:analysis=analysis.unsqueeze(0)
             if mixed:
                 if analysis.ndim != 3 or analysis.shape[:2] != prices.shape[:2] or analysis.shape[2] != strategy.feature_count:
@@ -369,7 +395,7 @@ def _load_arrays(job, should_stop = None):
                     raw_by_symbol = {symbol:raw[index] for index,symbol in enumerate(data['symbols']) if name[symbol]=='sma'}
     if name=='sma':
         from .gpu_market import build_sma_analysis
-        builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit,
+        builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), _available_gpu_bytes(job,'analysis',device),
                                      execution_scope=job.get('_executionScope'),analysis_precision=groups.analysis)
     elif mixed and raw_by_symbol:
         from .gpu_market_mixed import build_local_sma
@@ -448,7 +474,10 @@ class GPUJobs:
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
                 output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits),
-                        **groups.metadata()}
+                        **groups.metadata(),'memoryPolicy':'available_device_memory',
+                        'memoryAvailability':{stage:dict(values) for stage,values in job.get('_memoryAvailability',{}).items()}}
+                if job.get('_inputPrecisionNotes'):
+                    output['inputPrecisionNotes']=list(job['_inputPrecisionNotes'])
             with self._lock:
                 self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
         except Exception as error:
@@ -554,7 +583,6 @@ class OptimizationJobs:
         if should_stop():
             raise OptimizationCancelled()
         begin = time.time()
-        allocationStart = torch.cuda.memory_allocated()
         job['_executionScope'] = self._executionScope
         prices, analysis, builder, strategy = _load_arrays(job, should_stop = should_stop)
         data = job['input']
@@ -566,17 +594,15 @@ class OptimizationJobs:
             **({'strategy_parameters': names} if mixed else {}))
         stream = job.get('_marketStream')
         device = prices.device if prices is not None else stream.device
-        limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
         def plan_update(plan):
-            free, _ = torch.cuda.mem_get_info(device)
-            if plan.estimated_gpu_additional_bytes > int(free * .75):
-                raise MemoryError('Planned GPU evaluation exceeds 75% of current free VRAM')
-            if plan.estimated_gpu_additional_bytes + torch.cuda.memory_allocated(device) - allocationStart > limit:
-                raise MemoryError('Resident inputs plus planned GPU evaluation exceed memoryLimitMiB')
+            free=_available_gpu_bytes(job,'evaluation',device)
+            if plan.estimated_gpu_additional_bytes > free:
+                raise MemoryError('Planned GPU evaluation requires '+str(plan.estimated_gpu_additional_bytes)+
+                                  ' additional bytes; current free CUDA memory is '+str(free))
         objective = SimulationObjective(space, prices, job['configs'], strategy_parameters = names,
             analysis = analysis, analysis_builder = builder, strategy = strategy,
             scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
-            memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
+            plan_callback = plan_update, record_metrics = True,
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
             timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope,
@@ -614,6 +640,11 @@ class OptimizationJobs:
                 settings['partialLimitFills'] = True
             settings['precision'] = bits
             settings.update(groups.metadata())
+            settings['memoryPolicy']='available_device_memory'
+            settings['memoryAvailability']={stage:dict(values) for stage,values in job.get('_memoryAvailability',{}).items()}
+            notes=list(dict.fromkeys((*job.get('_inputPrecisionNotes',()),*objective.input_precision_notes)))
+            if notes:
+                settings['inputPrecisionNotes']=notes
             if tefFunction is not None:
                 settings.pop('strategyType')
                 settings['exitFunctionType'] = tefFunction

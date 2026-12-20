@@ -100,7 +100,7 @@ def mixed_strategy(strategies, configs):
                     lines.append('real* tv=state+' + str(tracker) + ';tv[0]=(real)nan("");tv[1]=0;tv[2]=0;'
                         'real stamp=component_analysis[((long long)symbol*bars+t)*' + str(value.feature_count) + '];'
                         'if(previous_close!=0){if(stamp<=previous_timestamp)tv[1]=1;else{'
-                        'tv[0]=account->current_price/previous_close-(real)1;tv[1]=2;'
+                        'tv[0]=(real)account->current_price/previous_close-(real)1;tv[1]=2;'
                         'if(account->pending_action!=0)tv[1]=3;'
                         'else if(account->quantity!=0){tv[1]=intent.action==2?4:5;if(intent.action==2)tv[2]=2;}'
                         'else if(intent.action==1){tv[1]=intent.direction>0?6:7;tv[2]=intent.direction;}}}')

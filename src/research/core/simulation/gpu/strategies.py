@@ -26,26 +26,32 @@ class CUDAStrategy:
     # Trusted opt-in: current input row plus saved state is sufficient after a
     # chunk boundary; no local-t initialization or preceding-array access.
     continuation_safe: bool = False
+    # Original FP64 amount/price/time slots. Callbacks read their compact row
+    # through AccountSnapshot; nonfinancial parameters/features keep their dtype.
+    protected_parameter_indices: tuple = ()
+    protected_feature_indices: tuple = ()
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
 # are shared across every symbol in the candidate. Intents expire each bar.
 INTENT_CONTRACT = '''
 struct AccountSnapshot {
- real quantity, entry_price, isolated_wallet, allocated_balance;
- real cross_wallet, wallet_balance, available_balance, current_price, leverage;
- real stop_side;
+ double quantity, entry_price, isolated_wallet, allocated_balance;
+ double cross_wallet, wallet_balance, available_balance, current_price, leverage;
+ double stop_side;
  // Persistent-orders ABI only; zero for the original intent ABI.
- real pending_action, pending_direction, pending_quantity, pending_price;
- real pending_order_type;
+ double pending_action, pending_direction, pending_quantity, pending_price;
+ double pending_order_type;
  long long timestamp;
+ const double* financial_parameters;
+ const double* financial_analysis;
 };
 struct OrderIntent {
  int action; // 0 HOLD, 1 ENTRY, 2 CLEAR, 3 EXIT, 4 CANCEL
  int direction; // ENTER: +1 BUY, -1 SELL
- real quantity;
+ double quantity;
  int order_type; // 0 MARKET, 1 LIMIT
- real price; // LIMIT: <=0 selects configured offset; MARKET uses decision close
+ double price; // LIMIT: <=0 selects configured offset; MARKET uses decision close
  int size_type; // 0 QUANTITY, 1 AMOUNT, 2 POSITION_RATIO, 3 TARGET_EXPOSURE
  long long expiration; // absolute epoch seconds; 0 means no handler expiration
  int reduce_only;
@@ -89,10 +95,11 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
   return;
  }
  if(change>=p[0] || change<=-p[0]) {
-  order->action=1;order->direction=change>=p[0]?1:-1;order->quantity=p[1];
+  order->action=1;order->direction=change>=p[0]?1:-1;
+  order->quantity=account->financial_parameters?account->financial_parameters[0]:(double)p[1];
  }
 }''',2,1,2,contract='intent',fp16_source=momentum_fp16_source,
-        fp16_parameter_indices=(0,),fp16_positive_parameters=(0,),continuation_safe=True)
+        fp16_parameter_indices=(0,),fp16_positive_parameters=(0,),continuation_safe=True,protected_parameter_indices=(1,))
 
 
 def pathfinder_strategy(project_path):
@@ -136,11 +143,15 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         if(input[0]==0) break;
         OrderIntent* output=handlers+k;
         output->action=(int)input[0];output->direction=(int)input[1];
-        output->quantity=input[2];output->order_type=(int)input[3];output->price=input[4];
+        const double* financial=account->financial_analysis?account->financial_analysis+k*3:0;
+        output->quantity=financial?financial[0]:(double)input[2];output->order_type=(int)input[3];
+        output->price=financial?financial[1]:(double)input[4];
         output->size_type=(int)input[5];
-        output->expiration=input[6]==0?0:account->timestamp+(long long)input[6];
+        double expiry=financial?financial[2]:(double)input[6];
+        output->expiration=expiry==0?0:account->timestamp+(long long)expiry;
         output->reduce_only=(int)input[7];
         (*count)++;
     }
 }
-''',1,max_handlers*8,1,contract='orders',max_handlers=max_handlers,continuation_safe=True)
+''',1,max_handlers*8,1,contract='orders',max_handlers=max_handlers,continuation_safe=True,
+    protected_feature_indices=tuple(slot*8+column for slot in range(max_handlers) for column in (2,4,6)))

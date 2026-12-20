@@ -96,8 +96,10 @@ class StreamingNNA:
     Score conversion itself is stateless in the established score_nna kernel.
     """
     def __init__(self, precisions, features_by_symbol, *, analysis_parameters = None,
-                 models = None, precision = 64, device = 'cuda', max_bytes = 512 * 1024 * 1024):
+                 models = None, precision = 64, device = 'cuda', max_bytes = None):
         from .streaming import StreamingAnalysis
+        from .market_memory import resolve_memory_budget
+        max_bytes = resolve_memory_budget(max_bytes,device)
         if torch.device(device).type != 'cuda':
             raise ValueError('Streaming NNA requires CUDA; CPU fallback is disabled')
         self.dependencies, self.bindings, self.requests = _dependencies(

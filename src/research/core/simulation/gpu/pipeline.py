@@ -16,16 +16,14 @@ class PreparedAnalysis:
 
 
 def _price_dtype(analysis_precision, engine_precision):
-    if engine_precision is None:
-        return torch.float64 if analysis_precision==64 else torch.float32
-    if type(engine_precision) is not int or engine_precision not in (16,32,64):
+    if engine_precision is not None and (type(engine_precision) is not int or engine_precision not in (16,32,64)):
         raise ValueError('Resolved engine precision must be 16, 32 or 64')
-    # Explicit optimizer FP16 protects prices/accounts/orders in FP64.
-    return torch.float64 if engine_precision in (16,64) else torch.float32
+    # Engine selection changes parameter arithmetic, never market/account data.
+    return torch.float64
 
 
 def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval = 0,
-                   precision = 64, device = 'cuda', max_bytes = 512 * 1024 * 1024,
+                   precision = 64, device = 'cuda', max_bytes = None,
                    analysis_parameters = None, models = None, include_depth = False, engine_precision = None):
     """Build [symbol, decision bar, OHLC/feature] CUDA inputs.
 
@@ -34,6 +32,8 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     Raw dictionaries must contain identical aligned timestamps for every table.
     """
     from common import auxiliaries, constants
+    from .market_memory import resolve_memory_budget
+    max_bytes = resolve_memory_budget(max_bytes,device)
 
     if precision not in (16, 32, 64) or max_bytes <= 0:
         raise ValueError('Invalid arithmetic precision or memory budget')

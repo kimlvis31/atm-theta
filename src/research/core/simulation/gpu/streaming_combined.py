@@ -55,11 +55,13 @@ class CombinedStreamingAnalysis:
     """
     def __init__(self, precisions, features_by_symbol, *, configuration, registry,
                  models=None, analysis_parameters=None, precision=64, device='cuda',
-                 max_bytes=512 * 1024 * 1024, include_depth=False, prediction_cache=None, callback_cache=None,
+                 max_bytes=None, include_depth=False, prediction_cache=None, callback_cache=None,
                  parallelism=1,streams=None,engine_precision=None):
         from common.market_analysis.combined_analysis import CombinedAnalysis
         from common.neural_networks.features import _fieldIndexes, validateInputs
         from .streaming import StreamingAnalysis
+        from .market_memory import resolve_memory_budget
+        max_bytes = resolve_memory_budget(max_bytes,device)
         self.features, self.engines, self.series, self.bindings = features_by_symbol, {}, {}, {}
         self.device, self.precision = torch.device(device), precision
         self.engine_precision = engine_precision

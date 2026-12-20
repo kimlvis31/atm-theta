@@ -8,7 +8,8 @@ def build_strategy_bridge(strategy, source, bits):
 
     State is stored in the account carrier between decisions. Each value is an
     exact widened FP32 value; the original callback only sees its own FP32
-    state, prices, features, parameters and account snapshot.
+    state, prices, features and parameters. Financial snapshot/order fields keep
+    their original double values independently of callback arithmetic.
     """
     common='const strategy_real* prices,const strategy_real* analysis,const strategy_real* parameters,real* state,int symbol,int t,int bars,int features'
     arguments='prices,analysis,parameters,local,symbol,t,bars,features'
@@ -19,7 +20,7 @@ def build_strategy_bridge(strategy, source, bits):
     fields=('quantity','entry_price','isolated_wallet','allocated_balance','cross_wallet','wallet_balance',
             'available_balance','current_price','leverage','stop_side','pending_action','pending_direction',
             'pending_quantity','pending_price','pending_order_type')
-    snapshot='theta_selected_strategy::AccountSnapshot snapshot={'+','.join('(strategy_real)account->'+name for name in fields)+',account->timestamp};'
+    snapshot='theta_selected_strategy::AccountSnapshot snapshot={'+','.join('account->'+name for name in fields)+',account->timestamp,account->financial_parameters,account->financial_analysis};'
     order_fields=('action','direction','quantity','order_type','price','size_type','expiration','reduce_only')
     copy_order=lambda dst,src: ''.join(dst+'.'+name+'='+src+'.'+name+';' for name in order_fields)
     if strategy.contract=='target':

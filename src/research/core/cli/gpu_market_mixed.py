@@ -96,10 +96,10 @@ def build_local_sma(job, prices, analysis, raw_by_symbol):
     """Recalculate only SMA rows; retain the supplied other registered inputs."""
     from .gpu_market import build_sma_analysis
     symbols = tuple(job['input']['symbols'])
-    from .gpu_jobs import _job_precision_groups
+    from .gpu_jobs import _job_precision_groups,_available_gpu_bytes
     groups=_job_precision_groups(job['input'],job['kind'])
     children = {}
-    limit = job['input'].get('memoryLimitMiB', 1024) * 1024 * 1024
+    limit = _available_gpu_bytes(job,'analysis',prices.device)
     for symbol, raw in raw_by_symbol.items():
         index = symbols.index(symbol)
         children[symbol] = build_sma_analysis(raw.unsqueeze(0), prices[index:index+1],
@@ -309,8 +309,9 @@ def load_market(job, ipc, should_stop=None):
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
     data = job['input']
-    from .gpu_jobs import _job_precision_groups
+    from .gpu_jobs import _job_precision_groups,_available_gpu_bytes
     groups=_job_precision_groups(data,job.get('kind','optimization'))
+    market_available=_available_gpu_bytes(job,'market')
     market = validate_market(data, streaming=job.get('kind')=='optimization' and job['_strategy'].continuation_safe)
     specs = job.get('_strategySpecs') or _resolve_strategies(data, job['project'])[1]
     parameter_specs = tuple(ParameterSpec(**entry) for entry in data.get('parameterSpecs', ()))
@@ -324,10 +325,8 @@ def load_market(job, ipc, should_stop=None):
     model_features = features + tuple(FeatureSpec('_combined_model_' + str(index), 0, 'indicator', 'NNA', 'NNA',
         (('nnCode', configuration['nnCode']),)) for index, configuration in enumerate(configuration
         for entries in combined.values() for configuration in entries.values() if configuration['analysisType'] == 'NNA'))
-    allocated = torch.cuda.memory_allocated()
     models = load_nna_models(job['project'], model_features, analysis_parameters=settings,inference_precision=groups.inference,
                              include_configured=any(combined.values()))
-    model_bytes = torch.cuda.memory_allocated() - allocated
     for configurations in combined.values():
         for configuration in configurations.values():
             if configuration['analysisType'] == 'NNA':
@@ -359,14 +358,14 @@ def load_market(job, ipc, should_stop=None):
     stream = (job.get('kind') == 'optimization' and (end - start) // 60 > 43200 and
               job['_strategy'].continuation_safe and eligible)
     if (end - start) // 60 > 43200 and not stream:
-        if (end - start) // 60 + 1 > data.get('memoryLimitMiB', 1024) * 1024 * 1024 // 4096 // len(data['symbols']):
+        if (end - start) // 60 + 1 > market_available // 4096 // len(data['symbols']):
             raise ValueError('Market range exceeds conservative host/device memory budget; full history is retained because the strategy or analysis does not declare continuation support')
     canonical = canonical_keys = None
     if stream:
         import numpy as np
         import psutil
         estimate = _host_market_bytes(len(data['symbols']), (end-start)//60, targets, width,
-                                      data.get('memoryLimitMiB',1024)*1024*1024)
+                                      _available_gpu_bytes(job,'analysis'))
         if estimate > int(psutil.virtual_memory().available * .75):
             raise MemoryError('Dense market sources, conversion and staging exceed 75% of available host RAM')
         canonical = np.arange(start, end, 60, dtype=np.int64)
@@ -390,10 +389,7 @@ def load_market(job, ipc, should_stop=None):
                 raw[symbol][target] = rows
         precisions[symbol] = {'price': config.price_precision, 'quantity': config.quantity_precision,
                               'quote': config.quote_precision}
-    limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
-    analysis_limit = limit - model_bytes
-    if analysis_limit < limit // 4:
-        raise MemoryError('GPU inference model leaves insufficient memory for market analysis')
+    analysis_limit = _available_gpu_bytes(job,'analysis')
     builder = SelectedMarketBuilder(job, raw, precisions, bindings, models, load_registry(job['project']),
                                     analysis_limit, stream=stream)
     if stream:

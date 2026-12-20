@@ -278,6 +278,17 @@ class SimulationObjective:
         self.analysis = analysis
         self.analysisBuilder = analysis_builder
         self.strategy = strategy
+        components=getattr(strategy,'symbol_strategies',()) or (strategy or target_strategy(),)*len(space.symbols)
+        protected=set()
+        for symbol,component in zip(space.symbols,components):
+            names=self.names[symbol] if isinstance(self.names,Mapping) else self.names
+            for index in getattr(component,'protected_parameter_indices',()):
+                if type(index) is not int or not 0<=index<len(names):
+                    raise ValueError('Protected strategy parameter metadata must match each symbol descriptor')
+                protected.update(column for column,spec in enumerate(space.specs) if spec.kind=='strategy' and
+                    spec.name==names[index] and spec.scope in ('shared',symbol))
+        self._protected_parameter_columns=frozenset(protected)
+        self._parameter_dtype=(torch.float64 if protected or self.precisionGroups.analysis_carrier==64 else torch.float32)
         self.scoring = scoring or ScoreConfig()
         self.depth = depth
         self.timestamps = timestamps
@@ -290,13 +301,22 @@ class SimulationObjective:
         self.liquidity = liquidity
         if partial_limit_fills and market_stream is None and (not isinstance(liquidity, torch.Tensor) or
                 not isinstance(prices, torch.Tensor) or liquidity.device != prices.device or
-                liquidity.shape != (*prices.shape[:2], 3) or liquidity.dtype != torch.float64):
-            raise ValueError('Partial LIMIT fills require FP64 liquidity [symbols,bars,3] on the price device: volume, taker-buy volume, source')
+                liquidity.shape != (*prices.shape[:2], 3) or liquidity.dtype not in (torch.float32,torch.float64)):
+            raise ValueError('Partial LIMIT fills require floating liquidity [symbols,bars,3] on the price device: volume, taker-buy volume, source')
+        self.input_precision_notes=[]
+        for name,value,used in (('prices',prices,market_stream is None),('depth',depth,consider_slippage),
+                                ('liquidity',liquidity,partial_limit_fills)):
+            if used and isinstance(value,torch.Tensor) and value.is_floating_point() and value.element_size()<8:
+                note=(name+' input was '+str(value.dtype)+'; promoted to FP64, but precision already lost in the input cannot be recovered.')
+                self.input_precision_notes.append(note)
+                import warnings
+                warnings.warn('[Research precision] '+note,UserWarning,stacklevel=2)
         self.initialBalance = initial_balance
         self.simulator = simulator or GPUSimulator()
         self.memoryLimit = memory_limit_bytes
         self.planCallback = plan_callback
         self.last_plan = None
+        self.last_memory_budget_bytes = None
         if type(record_metrics) is not bool:
             raise TypeError('record_metrics must be boolean.')
         self.record_metrics = record_metrics
@@ -349,12 +369,20 @@ class SimulationObjective:
                 raise ValueError('Mixed strategy_parameters must retain every symbol descriptor in kernel order')
         elif len(set(self.names)) != len(self.names) or set(self.names) != expected:
             raise ValueError('strategy_parameters must list every strategy parameter exactly once, in kernel order.')
+        parameter_rows=[]
+        for symbol in self.space.symbols:
+            names=self.names[symbol] if isinstance(self.names,Mapping) else self.names
+            parameter_rows.append(tuple(self.space.indices[('strategy',name,'shared')]
+                if ('strategy',name,'shared') in self.space.indices else self.space.indices[('strategy',name,symbol)]
+                for name in names))
+        self._parameter_symbols=1 if all(row==parameter_rows[0] for row in parameter_rows) else len(self.space.symbols)
 
     def _plan(self, count, sizes, precision, candidate_item_size, concurrent_groups=1):
         symbols, total_bars = self._market_shape[:2]
         bars = min(total_bars,self.chunkBars+1) if self._chunked else total_bars
         itemSize = self.precisionGroups.engine_carrier//8
         analysisItem = self.precisionGroups.analysis_carrier//8
+        parameterItem=8 if self._parameter_dtype==torch.float64 else 4
         features = self.strategy.feature_count if self.strategy is not None else 2
         states = self.strategy.state_size if self.strategy is not None else 1
         if self.strategy is not None and getattr(self.strategy, 'contract', 'target') in ('intent', 'orders'):
@@ -369,11 +397,17 @@ class SimulationObjective:
         groupingBytes = count * (len(self.space.specs) * candidate_item_size + 8 + 2 * 8)
         parameters = self.strategy.parameter_count if self.strategy is not None else (
             max(map(len,self.names.values())) if isinstance(self.names,dict) else len(self.names))
-        simulationBytes = largest * (symbols * ((8+states)*itemSize+parameters*analysisItem) + 10 * 8) * concurrent_groups
+        simulationBytes = largest * (symbols * ((8+states)*itemSize+parameters*parameterItem) + 10 * 8) * concurrent_groups
         tiers = max(len(config.maintenance_tiers) for config in self.configs)
         configurationBytes = symbols * (14 + 4 * tiers) * itemSize * concurrent_groups
+        engineDtype=torch.float64 if itemSize==8 else torch.float32
         priceCopy = (symbols*bars*4*itemSize if self.marketStream is not None or self._chunked else
-            0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else self.prices.numel()*itemSize)
+            0 if self.prices.is_contiguous() and self.prices.dtype==engineDtype else self.prices.numel()*itemSize)
+        protectedCopies=0
+        if not self._chunked:
+            for value,used in ((self.depth,self.considerSlippage),(self.liquidity,self.partialLimitFills)):
+                if used and isinstance(value,torch.Tensor) and (value.dtype!=torch.float64 or not value.is_contiguous()):
+                    protectedCopies+=value.numel()*8*concurrent_groups
         owner = self.marketStream if self.marketStream is not None else self.analysisBuilder
         workspace = inspect.getattr_static(owner, 'workspace_bytes', 0)
         if type(workspace) is not int or workspace < 0:
@@ -381,7 +415,7 @@ class SimulationObjective:
         checkpoint = 0
         if self._chunked:
             stride = 512 + symbols*((8+states+3)*8+128)
-            checkpoint = 2*largest*stride + largest*symbols*parameters*analysisItem
+            checkpoint = 2*largest*stride + largest*symbols*parameters*parameterItem
         mixed = getattr(self.strategy,'symbol_strategies',())
         executionCopy = 0
         if mixed and any(component.feature_count != self.strategy.feature_count for component in mixed):
@@ -389,12 +423,18 @@ class SimulationObjective:
             executionCopy = analysis_layout(mixed)[2]*bars*analysisItem*concurrent_groups
         if itemSize!=analysisItem:
             executionCopy += symbols*bars*4*analysisItem*concurrent_groups
+        if parameterItem!=analysisItem:
+            executionCopy += largest*self._parameter_symbols*parameters*analysisItem*concurrent_groups
+        from ..simulation.gpu.financial_inputs import financial_input_bytes
+        from ..simulation.gpu.strategies import target_strategy
+        executionCopy += financial_input_bytes(self.strategy or target_strategy(),symbols,bars,largest,
+            self._parameter_symbols,continuing=self._chunked)*concurrent_groups
         # A streamed chunk and its one-row-prefixed execution inputs can coexist.
         overlapInputs = (symbols*bars*((4+(13 if self.considerSlippage else 0))*itemSize+features*analysisItem)+
                          (symbols*bars*3*8 if self.partialLimitFills else 0)+bars*8) if self.marketStream is not None else 0
         chunkCopies = (symbols*bars*((13*itemSize if self.considerSlippage else 0)+
                        (3*8 if self.partialLimitFills else 0))+bars*8) if self._chunked else 0
-        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + workspace + checkpoint + executionCopy + overlapInputs + chunkCopies
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + protectedCopies + workspace + checkpoint + executionCopy + overlapInputs + chunkCopies
         windows = (total_bars+self.chunkBars-1)//self.chunkBars if self._chunked else 1
         return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None and self.marketStream is None else len(sizes)*symbols*total_bars,
                               largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups,
@@ -431,7 +471,7 @@ class SimulationObjective:
         """
         if self.enginePrecision!=16:
             return candidates
-        columns=[index for index,spec in enumerate(self.space.specs) if spec.fixed is None and
+        columns=[index for index,spec in enumerate(self.space.specs) if index not in self._protected_parameter_columns and spec.fixed is None and
                  spec.minimum<spec.maximum and spec.decimals>0]
         if not columns:
             return candidates
@@ -496,6 +536,20 @@ class SimulationObjective:
                 prices,features = prepared.prices,prepared.features
                 depth,liquidity = getattr(prepared,'depth',None),getattr(prepared,'liquidity',None)
                 times = getattr(prepared,'cuda_timestamps',None)
+                # Explicit FP32 arrays can only be widened, never repaired.
+                # All execution/checkpoint inputs still use the financial FP64
+                # carrier, including custom providers using the older layout.
+                for name,value in (('prices',prices),('depth',depth),('liquidity',liquidity)):
+                    if isinstance(value,torch.Tensor) and value.is_floating_point() and value.element_size()<8:
+                        note=(name+' input was '+str(value.dtype)+
+                              '; promoted to FP64, but precision already lost in the input cannot be recovered.')
+                        if note not in self.input_precision_notes:
+                            import warnings
+                            self.input_precision_notes.append(note)
+                            warnings.warn('[Research precision] '+note,UserWarning,stacklevel=2)
+                if isinstance(prices,torch.Tensor):prices=prices.to(torch.float64)
+                if isinstance(depth,torch.Tensor):depth=depth.to(torch.float64)
+                if isinstance(liquidity,torch.Tensor):liquidity=liquidity.to(torch.float64)
                 if self.marketStream is not None:
                     stamps = tuple(prepared.timestamps)
                     rows = len(stamps)
@@ -539,7 +593,7 @@ class SimulationObjective:
                     _allow_pipeline=False)
                 if times is not None: options['timestamps'] = times
                 if self.considerSlippage: options.update(consider_slippage=True,depth=depth)
-                if self.partialLimitFills: options.update(partial_limit_fills=True,liquidity=liquidity)
+                if self.partialLimitFills: options.update(partial_limit_fills=True,liquidity=liquidity.to(torch.float64).contiguous())
                 result = None  # Retain only the checkpoint, not the previous positions/statistics allocation.
                 result = self.simulator.evaluate(prices,features,batch,self.configs,
                     initial_balance=self.initialBalance,strategy=self.strategy,precision=self.precision,
@@ -566,7 +620,7 @@ class SimulationObjective:
             raise ValueError('Candidate batch must not be empty.')
         if not self._precisionChecked:
             require_precision('optimization',self.enginePrecision,device=candidates.device)
-            if self.enginePrecision==16: require_precision('simulation',64,device=candidates.device)
+            require_precision('simulation',self.precisionGroups.engine_carrier,device=candidates.device)
             require_precision('optimization', self.precision, device = candidates.device)
             if self.precision == 16:
                 from ..simulation.gpu.strategy_precision import require_strategy_precision
@@ -575,7 +629,7 @@ class SimulationObjective:
             self._precisionChecked = True
         candidates=self._engine_candidates(candidates)
         precision = self.precision
-        calculationDtype = torch.float64 if self.precisionGroups.analysis_carrier==64 else torch.float32
+        calculationDtype = self._parameter_dtype
         # One CPU transfer and one hash pass replace per-group CUDA mask scans
         # and per-group scalar transfers. Group construction is O(C*A), where A
         # is the number of analysis parameters, even when all rows are unique.
@@ -593,13 +647,15 @@ class SimulationObjective:
         configure = inspect.getattr_static(self.analysisBuilder,'configure_parallelism',None)
         def plan():
             self.last_plan = self._plan(len(candidates), sizes, 32, candidates.element_size(), concurrency)
+            free,_=torch.cuda.mem_get_info(candidates.device)
+            self.last_memory_budget_bytes=(int(free) if self.memoryLimit is None else min(int(free),self.memoryLimit))
             if self.planCallback is not None:
                 self.planCallback(self.last_plan)
-            if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
+            if self.last_plan.estimated_gpu_additional_bytes > self.last_memory_budget_bytes:
                 reason = (' Full history is retained because this callback does not declare continuation_safe.'
                           if not self._continuation_safe and self._market_shape[1]>self._chunk_cap else '')
                 raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
-                                  f'bytes exceeds memory_limit_bytes={self.memoryLimit}; '
+                                  f'bytes exceeds available evaluation budget={self.last_memory_budget_bytes}; '
                                   + self.last_plan.estimation_note + reason)
         if self._chunked:
             self.chunkBars = self._chunk_cap
@@ -612,14 +668,14 @@ class SimulationObjective:
             concurrency = 1
             if callable(configure):
                 configure(1)
-            if self._chunked and self.memoryLimit is not None:
+            if self._chunked and self.last_memory_budget_bytes is not None:
                 lower,upper = 2,self.chunkBars
                 best = None
                 while lower<=upper:
                     middle = (lower+upper)//2
                     self.chunkBars = middle
                     proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
-                    if proposed.estimated_gpu_additional_bytes<=self.memoryLimit:
+                    if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
                         best,lower = middle,middle+1
                     else:
                         upper = middle-1
@@ -687,7 +743,7 @@ class SimulationObjective:
                 if self.timestamps is not None:
                     options['timestamps'] = self.timestamps
                 if self.partialLimitFills:
-                    options.update(partial_limit_fills=True,liquidity=self.liquidity)
+                    options.update(partial_limit_fills=True,liquidity=self.liquidity.to(torch.float64).contiguous())
                 stream = streams[group % len(streams)] if streams else None
                 if stream is not None:
                     stream.wait_stream(caller)
