@@ -486,7 +486,8 @@ class _LedgerAB:
         test.assertIsNone(self.inputs['continuation'])
         test.assertFalse(self.inputs['return_continuation'])
         test.assertTrue(all(c.order_type == 'MARKET' for c in self.inputs['configs']))
-        revision = '17ad6e9'
+        revision = os.environ.get('ATM_RESEARCH_LEDGER_BASE', '17ad6e9')
+        test.assertIn(revision, ('17ad6e9','e2027c3'))
         directory = 'src/research/core/simulation/gpu/'
         def blob(name):
             return subprocess.check_output(['git','show',revision+':'+directory+name], cwd=PROJECT).decode('utf-8-sig')
@@ -501,13 +502,13 @@ class _LedgerAB:
                     return historical[self.path.name]
                 return self.path.read_text(**options)
             def __getattr__(self, name): return getattr(self.path, name)
-        module_name = 'research.core.simulation.gpu._ledger_ab_17ad6e9'
+        module_name = 'research.core.simulation.gpu._ledger_ab_' + revision
         test.assertNotIn(module_name, sys.modules)
         previous = types.ModuleType(module_name)
         previous.__file__, previous.__package__ = engine.__file__, engine.__package__
         sys.modules[module_name] = previous
         try:
-            exec(compile(historical['engine.py'], 'git:17ad6e9/engine.py', 'exec'), previous.__dict__)
+            exec(compile(historical['engine.py'], 'git:'+revision+'/engine.py', 'exec'), previous.__dict__)
             previous.Path = HistoricalPath
             test.assertEqual(tuple(inspect.signature(previous.GPUSimulator.evaluate).parameters)[1:], self.names)
             implementations = {'A_previous':previous.GPUSimulator(), 'B_current':engine.GPUSimulator()}
@@ -541,7 +542,7 @@ class _LedgerAB:
                     digest.update(array.tobytes())
                 return digest.hexdigest()
             print('LEDGER_AB_SCOPE', 'DIAGNOSTIC ONLY; engine evaluation on reused real input; excludes DB, analysis, reports and saving',
-                  'original_fixture_and_saved_result_are_not_speed_measurements', 'plan',self.plan,
+                  'original_fixture_and_saved_result_are_not_speed_measurements', 'baseline',revision,'plan',self.plan,
                   'input_sha256',initial_digest,flush=True)
             reference = None
             timings = dict.fromkeys(implementations)
@@ -767,7 +768,8 @@ class _ReplayTimings:
             if name in ('format_rows', 'format_arrays') and thread in borrowed:
                 self.seconds['cursor_execute_fetch'] += now - borrowed.pop(thread)
             self.first.setdefault(name, now)
-            started[thread, name] = now
+            # NNA prepares its dependencies through a nested StreamingAnalysis.
+            started.setdefault((thread, name), []).append(now)
         def leave(code, offset, result):
             name = names[code]
             if name == 'kernel':
@@ -781,7 +783,13 @@ class _ReplayTimings:
                 torch.cuda.synchronize()
             now = time.perf_counter()
             thread = threading.get_ident()
-            duration = now - started.pop((thread, name))
+            stack = started[thread, name]
+            duration = now - stack.pop()
+            if stack:
+                if name == 'stream':
+                    name = 'stream_nna_inputs'
+            else:
+                del started[thread, name]
             if name == 'kernel':
                 name = 'report_cuda'
             elif name in ('indicator', 'advance'):

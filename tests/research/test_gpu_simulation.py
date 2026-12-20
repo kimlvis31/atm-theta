@@ -365,18 +365,8 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
             self.assertIsNone(broken.previous_profile)
 
     def test_account_history_split_matches_original_timing_all_precisions(self):
-        from unittest.mock import Mock, patch
         from research.core.simulation.gpu import engine
         closes=(100.,103.,90.,110.,70.,95.,105.,85.,100.)
-        original_compile=engine.compile_kernel
-        def direct_history(source,name,**kwargs):
-            if name=='finish_account_history':
-                return Mock(maxBlock=128)
-            source=source.replace('#define THETA_RECORD_ACCOUNT capture_account',
-                                  '#define THETA_RECORD_ACCOUNT record_account')
-            source=source.replace('#define THETA_ACCOUNT_OUTPUT account_snapshots',
-                                  '#define THETA_ACCOUNT_OUTPUT account_history')
-            return original_compile(source,name,**kwargs)
         for symbols in (1,3,5):
             prices=torch.tensor([[[v,v+2,v-2,v] for v in closes]]*symbols,
                                 device='cuda',dtype=torch.float64)
@@ -393,19 +383,61 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
                 features=torch.tensor([[[1,1,v,.8 if t<4 else -.8,(-.9,-.6,.3,.8,.1)[t%5]]
                     for t,v in enumerate(closes)]]*symbols,device='cuda',dtype=torch.float64)
                 cases.append((pathfinder_strategy(_PROJECT),features,[[parameters for _ in range(symbols)]]))
-            for bits in (32,64):
+            for bits in (16,32,64):
                 for strategy,analysis,parameters in cases:
-                    def evaluate():
+                    def evaluate(**options):
                         return engine.GPUSimulator().evaluate(prices,analysis,parameters,configs,
-                            strategy=strategy,precision=bits,record_events=True)
-                    with patch.object(engine,'compile_kernel',side_effect=direct_history):
-                        expected=evaluate()
+                            strategy=strategy,precision=bits,record_events=True,**options)
+                    expected=evaluate(_account_snapshot_max_bytes=0)
                     actual=evaluate()
                     if strategy.name!='PATHFINDER':
                         self.assertGreater(actual.field('trade_count').item(),0)
                     for field in ('stats','positions','events','account_history'):
                         torch.testing.assert_close(getattr(actual,field),getattr(expected,field),
                                                    rtol=0,atol=0,equal_nan=True)
+
+    def test_mixed_partial_orders_and_liquidation_snapshot_matches_serial_across_resume(self):
+        """Exercise real account recorders through their existing memory budget API."""
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        bars,symbols=8,5
+        values=(100.,100.,100.,2.,100.,100.,100.,100.)
+        prices=torch.tensor([[[v,v+1,v-1,v] for v in values]]*symbols,device='cuda',dtype=torch.float64)
+        analysis=torch.zeros((symbols,bars,32),device='cuda',dtype=torch.float64)
+        handlers={0:((1,1,1.,0,0,0,0,0),),1:((1,1,.5,1,100.,0,0,0),),
+                  3:((1,1,1.,0,0,0,0,0),),4:((3,-1,.5,1,100.,2,0,1),),
+                  5:((4,-1,0.,0,0,0,0,0),(2,-1,0.,0,0,0,0,1))}
+        for stamp,orders in handlers.items():
+            for slot,order in enumerate(orders):
+                analysis[:,stamp,slot*8:(slot+1)*8]=torch.tensor(order,device='cuda',dtype=torch.float64)
+        depth=torch.full((symbols,bars,13),1000.,device='cuda',dtype=torch.float64)
+        depth[:,:,12]=0
+        liquidity=torch.tensor([[[.3,.2,0.]]*bars]*symbols,device='cuda',dtype=torch.float64)
+        times=torch.arange(bars,device='cuda',dtype=torch.int64)*60+1767225600
+        configs=[SymbolConfig(leverage=10,isolated=s%2==0,allocation_ratio=1/symbols,
+            quantity_precision=2,maintenance_tiers=((0.,1000.,.005,0.),(1000.,1e30,.01,5.))) for s in range(symbols)]
+        for bits in (32,64):
+            for ends in ((bars,),(4,bars)):
+                checkpoints=[]
+                for serial in (True,False):
+                    begin=0;continuation=None;observed=[]
+                    for end in ends:
+                        result=GPUSimulator().evaluate(prices[:,begin:end],analysis[:,begin:end],[[1.]],configs,
+                            strategy=order_batch_strategy(),precision=bits,operation='simulation',record_events=True,
+                            initial_balance=1000.,consider_slippage=True,depth=depth[:,begin:end],
+                            partial_limit_fills=True,liquidity=liquidity[:,begin:end],timestamps=times[begin:end],
+                            continuation=continuation,return_continuation=end!=bars,
+                            _account_snapshot_max_bytes=0 if serial else None)
+                        result.fill_events()
+                        active=(result.events[...,0]!=0).any(-1)
+                        observed.append((result.stats.clone(),result.positions.clone(),result.events.clone(),
+                            result.account_history.clone(),result.event_states[active].clone(),result.event_tracker[active].clone()))
+                        continuation=result.continuation;begin=end-1
+                    self.assertGreater(float(result.field('liquidation_count')[0]),0)
+                    if serial: checkpoints=observed
+                    else:
+                        for actual,expected in zip(observed,checkpoints):
+                            for left,right in zip(actual,expected):
+                                torch.testing.assert_close(left,right,rtol=0,atol=0,equal_nan=True)
 
     def test_recorded_order_decimal_operands_match_unoptimized_kernel(self):
         from unittest.mock import patch

@@ -114,14 +114,14 @@ __device__ __forceinline__ real allocation_limit(real balance,real ratio) {
     return fmax((real)0,rnd(balance*(real)0.95*ratio,(real)100000000));
 }
 __device__ __forceinline__ bool allocations(real cross,real isolated,real* pos,const real* cfg,
-                                           int symbols,real* limit,real* allocated_total) {
+                                           int symbols,real ratio,real* limit,real* allocated_total) {
     AccountSum allocated;
     for(int s=0;s<symbols;s++) {
         real* p=pos+s*8;
         if(p[0]==0) p[3]=0;
         allocated.add(p[3]);
     }
-    *limit=allocation_limit(wallet(cross,isolated),allocation_ratio(cfg,symbols));
+    *limit=allocation_limit(wallet(cross,isolated),ratio);
     *allocated_total=allocated.result();
     if(*allocated_total>*limit) {
         real reduction=*limit / *allocated_total,total=0;
@@ -137,10 +137,9 @@ __device__ __forceinline__ bool allocations(real cross,real isolated,real* pos,c
     return false;
 }
 __device__ __forceinline__ real allocate(real limit,real allocated_total,real* pos,
-                                        const real* cfg,int symbols,int s) {
+                                        const real* cfg,real ratio,int s) {
     real* p=pos+s*8; const real* c=cfg+s*14;
     if(p[3]>0) return p[3];
-    real ratio=allocation_ratio(cfg,symbols);
     real expected=ratio>0?limit*(THETA_CONFIG(c,2)/ratio):(real)0;
     return rnd(fmax((real)0,fmin(fmin(limit-allocated_total,expected),THETA_CONFIG(c,3))),THETA_CONFIG(c,6));
 }
@@ -196,7 +195,6 @@ __device__ void cross_totals(const real* pos,const real* cfg,const real* tiers,i
 }
 __device__ real portfolio_available(real cross,const real* pos,const real* cfg,const real* tiers,
     int symbols,int nt,const real* prices,int bars,int index) {
-#if THETA_SIMULATION_LEDGER
     // Available margin never consumes maintenance margin. Keep the exact
     // original initial/upnl sum order, without the unused tier search/rounding.
     AccountSum initial_sum,upnl_sum;
@@ -209,11 +207,6 @@ __device__ real portfolio_available(real cross,const real* pos,const real* cfg,c
         upnl_sum.add(rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6)));
     }
     return cross-initial_sum.result()+upnl_sum.result();
-#else
-    real initial,maintenance,pnl;
-    cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,index,&initial,&maintenance,&pnl);
-    return cross-initial+pnl;
-#endif
 }
 #endif
 #if THETA_SLIPPAGE
@@ -261,9 +254,12 @@ __device__ __forceinline__ real liquidation(real cross,const real* p,const real*
     *mm=rnd(n*rate-amount,THETA_CONFIG(c,6));
     real wb=THETA_CONFIG(c,1)!=0?p[2]:cross;
 #if THETA_MULTI_CROSS
-    real others_mm=THETA_CONFIG(c,1)!=0?0:cross_mm-*mm;
-    real own_upnl=rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6));
-    real others_upnl=THETA_CONFIG(c,1)!=0?0:cross_upnl-own_upnl;
+    real others_mm=0,others_upnl=0;
+    if(THETA_CONFIG(c,1)==0) {
+        others_mm=cross_mm-*mm;
+        real own_upnl=rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6));
+        others_upnl=cross_upnl-own_upnl;
+    }
     real price=(wb-others_mm+others_upnl-*mm+
 #else
     real price=(wb-*mm+
@@ -340,13 +336,20 @@ q*(cp*rate-p[1]*side(p[0])))/(q*(rate-side(p[0])));
     row[3]=risked?rnd(risks.result()/risked,(real)100000):THETA_NAN;
 }
 #if THETA_ACCOUNT_HISTORY_SPLIT
-// The ledger is output only. Capture exactly the account values at the original
-// call site, before allocation reduction, and evaluate independent bars later.
+// Allocation can change after each account observation. Retain that one field
+// at the original call site, before reduction. The remaining fields change
+// only on fills/liquidations, so the final observation's values can be copied
+// once at the end of the bar without including later unfilled reservations.
 __device__ void capture_account(double* snapshots,int index,const real* prices,int bars,
     const real* pos,const real* cfg,const real* tiers,int symbols,int nt,real cross,real isolated) {
     double* row=snapshots+(long long)index*(FIXED_SYMBOLS*4+2);
     for(int symbol=0;symbol<FIXED_SYMBOLS;symbol++)
-        for(int field=0;field<4;field++) row[symbol*4+field]=(double)pos[symbol*8+field];
+        row[symbol*4+3]=(double)pos[symbol*8+3];
+}
+__device__ void complete_account_snapshot(double* snapshots,int index,const real* pos,real cross,real isolated) {
+    double* row=snapshots+(long long)index*(FIXED_SYMBOLS*4+2);
+    for(int symbol=0;symbol<FIXED_SYMBOLS;symbol++)
+        for(int field=0;field<3;field++) row[symbol*4+field]=(double)pos[symbol*8+field];
     row[FIXED_SYMBOLS*4]=(double)cross;row[FIXED_SYMBOLS*4+1]=(double)isolated;
 }
 extern "C" __global__ void finish_account_history(const double* snapshots,double* history,
@@ -478,7 +481,11 @@ void simulate_candidates(
     real* st=states+(long long)candidate*symbols*state_size;
 #endif
     real cross=initial,isolated_total=0,margin=initial;
-    real allocatable=allocation_limit(initial,allocation_ratio(cfg,symbols)),allocated_total=0;
+    // Configuration is immutable for this candidate and across continuations.
+    // Reuse the identical ordered compensated sum instead of rebuilding it for
+    // every order proposal and account refresh.
+    const real configured_ratio=allocation_ratio(cfg,symbols);
+    real allocatable=allocation_limit(initial,configured_ratio),allocated_total=0;
     bool allocation_pending=false;
     double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,mdd=0;
 #if FIXED_SYMBOLS == 1
@@ -545,6 +552,9 @@ void simulate_candidates(
         previous_stop_side=saved->previous_stop_side;stop_prices_valid=saved->stop_prices_valid;
 #endif
         THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,0,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+#if THETA_ACCOUNT_HISTORY_SPLIT
+        complete_account_snapshot(account_snapshots,0,pos,cross,isolated_total);
+#endif
     }
 #endif
 #if WRITE_TRACE
@@ -804,7 +814,7 @@ void simulate_candidates(
                 for(int iteration=0;iteration<MAX_HANDLERS+2;iteration++) {
                     int phase=fsl?2:0;
                     if(!fsl&&pending[s].action==0) {
-                        real order_allocated=allocate(allocatable,allocated_total,pos,cfg,symbols,s);
+                        real order_allocated=allocate(allocatable,allocated_total,pos,cfg,configured_ratio,s);
                         real order_available=cross;
 #if THETA_MULTI_CROSS
                         order_available=portfolio_available(cross,pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t);
@@ -845,7 +855,7 @@ void simulate_candidates(
                     int qside=side(p[0]); real quantity=0,price=cp; bool limit=false;
                     real allocated=0,committed=0;
                     if((phase==0 && p[0]!=0) || phase==1 || (STRATEGY_INTENT && phase==0)) {
-                        allocated=allocate(allocatable,allocated_total,pos,cfg,symbols,s);
+                        allocated=allocate(allocatable,allocated_total,pos,cfg,configured_ratio,s);
                         committed=fabs(p[0])*p[1]/THETA_CONFIG(c,0);
                     }
 #if STRATEGY_INTENT
@@ -929,8 +939,12 @@ void simulate_candidates(
                     if(quantity<=0 && phase<3) continue;
                     if(liquidation_dirty) {
                         #if THETA_MULTI_CROSS
-                        real cross_initial,cross_mm,cross_pnl;
-                        cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t,&cross_initial,&cross_mm,&cross_pnl);
+                        real cross_initial=0,cross_mm=0,cross_pnl=0;
+                        // Flat positions return before consuming totals; an
+                        // isolated position's liquidation excludes other CROSS
+                        // holdings. Preserve the original sum for actual CROSS.
+                        if(p[0]!=0 && THETA_CONFIG(c,1)==0)
+                            cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t,&cross_initial,&cross_mm,&cross_pnl);
 #endif
                         cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,bar[2],bar[1],&cached_mm
 #if THETA_MULTI_CROSS
@@ -1010,7 +1024,7 @@ void simulate_candidates(
 #endif
                         volume+=(double)q;trades+=1;liqs+=1;
                         if(first<0) first=t+1+THETA_BAR_OFFSET;
-                        allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+                        allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                         account_updated=true;
                         break;
                     }
@@ -1084,7 +1098,7 @@ void simulate_candidates(
                     if(phase==2 && (STRATEGY_ORDERS||THETA_CONFIG(c,13)==0)) {p[4]=oldside;p[5]=1;}
                     current=bar[3];
                     account_updated=true;
-                    allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+                    allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                     liquidation_dirty=true;
 #if STRATEGY_ORDERS
                     if(phase==2) break;
@@ -1095,6 +1109,10 @@ void simulate_candidates(
 #if WRITE_EVENTS
         if(t<bars-1&&!account_updated)
             THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
+#if THETA_ACCOUNT_HISTORY_SPLIT
+        if(t<bars-1)
+            complete_account_snapshot(account_snapshots,t+1,pos,cross,isolated_total);
+#endif
 #endif
 #if STRATEGY_ORDERS || (!STRATEGY_INTENT && !THETA_TARGET_ALL_MARKET)
         // CPU __updateAccount releases every flat position's allocation even
@@ -1106,11 +1124,11 @@ void simulate_candidates(
             for(int s=0;s<symbols && !release_pending_allocation;s++)
                 if(pos[s*8]==0 && pos[s*8+3]!=0) release_pending_allocation=true;
             if(release_pending_allocation)
-                allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+                allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
         }
 #else
         if(t<bars-1 && !account_updated && allocation_pending)
-            allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+            allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
 #endif
         real wb=wallet(cross,isolated_total);
 #if WRITE_TRACE
