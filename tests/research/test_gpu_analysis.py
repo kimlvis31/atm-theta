@@ -1775,3 +1775,290 @@ from gpu_indicators.woi import WOIParallelTests
 from gpu_indicators.dmi_adx import DMIxADXParallelTests
 
 from gpu_indicators.parameters import ModuleParameterPackingTests
+
+
+def _native_nna_scores(predictions):
+    """Use the production CUDA score curve without modifying predictions."""
+    import ctypes
+    from research.core.simulation.gpu.analysis import _HEADER
+    from research.core.simulation.gpu.runtime import compile_kernel
+    path=PROJECT/'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
+    kernel=compile_kernel('typedef float real;\ntypedef float score_type;\n'+_HEADER+
+        path.read_text(encoding='utf-8'),'score_nna',device=predictions.device)
+    count=predictions.numel()
+    valid=torch.ones(count,device=predictions.device,dtype=torch.uint8)
+    output=torch.empty(count,device=predictions.device,dtype=torch.float32)
+    kernel((count+127)//128,128,(predictions.contiguous(),valid,output,ctypes.c_int(count),
+        ctypes.c_int(0),ctypes.c_double(.5),ctypes.c_int(2)))
+    return output
+
+
+class NativeNNAHardwareProfileTests(unittest.TestCase):
+    def testFP8FP16FP32MLPCNNRNNNativeHardwareProfile(self):
+        """Opt-in hardware acceptance: unsupported native execution is a failure."""
+        import json
+        import os
+        import time
+        from common.neural_networks.inference import createModel,createInferenceModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        if os.environ.get('ATM_RESEARCH_NATIVE_NNA')!='confirm':
+            self.skipTest('Set ATM_RESEARCH_NATIVE_NNA=confirm for native FP8/16/32 acceptance')
+        self.assertTrue(torch.cuda.is_available(),'Native hardware acceptance requires CUDA; no fallback')
+        size=os.environ.get('ATM_RESEARCH_NNA_PROFILE_SIZE','small')
+        self.assertIn(size,('small','large'))
+        large=size=='large'
+        window,fields=(100,300) if large else (8,6)
+        rows=int(os.environ.get('ATM_RESEARCH_NNA_PROFILE_ROWS','16' if large else '128'))
+        batch=int(os.environ.get('ATM_RESEARCH_NNA_PROFILE_BATCH','8' if large else '32'))
+        repeats=int(os.environ.get('ATM_RESEARCH_NNA_PROFILE_REPEATS','1' if large else '3'))
+        self.assertTrue(1<=rows<=4096 and 1<=batch<=128 and 1<=repeats<=20)
+        sizes={'MLP':833,'CNN':27716,
+            'RNN':min(range(4700,5001),key=lambda h:abs(4*(h*h+303*h+1)-100000000))} if large else dict.fromkeys(('MLP','CNN','RNN'),32)
+        values=torch.arange(rows*window*fields,device='cuda',dtype=torch.float32).reshape(rows,window,fields)
+        values=torch.sin(values*.017)*.75+torch.cos(values*.031)*.125
+        for network,hidden in sizes.items():
+            metadata=dict(formatVersion=2,analysisScope='interval',neuralNetworkType=network,
+                nKlines=window,hiddenSize=hidden,device='cpu',inputs=[dict(source='raw',target='kline',
+                    field=('OPENPRICE','HIGHPRICE','LOWPRICE','CLOSEPRICE','VOLBASE','VOLBASETAKERBUY')[i%6],
+                    normalization='none') for i in range(fields)])
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(7149)
+                metadata['stateDict']=createModel(metadata).state_dict()
+            original=createInferenceModel(metadata,device='cuda')
+            reference=torch.cat([original.forward(values[i:i+batch]) for i in range(0,rows,batch)])
+            reference_scores=_native_nna_scores(reference)
+            del original
+            torch.cuda.synchronize()
+            for bits in (32,16,8):
+                with self.subTest(network=network,precision=bits):
+                    baseline=torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    started=time.perf_counter()
+                    try:
+                        model=create_research_inference_model(metadata,device='cuda',precision=bits)
+                    except (RuntimeError,NotImplementedError) as error:
+                        print('NATIVE_NNA_PROFILE '+json.dumps(dict(network=network,precision=bits,
+                            native_execution=False,error=str(error),device=torch.cuda.get_device_name(),
+                            capability=torch.cuda.get_device_capability())),flush=True)
+                        raise
+                    torch.cuda.synchronize()
+                    load_seconds=time.perf_counter()-started
+                    inner=model._InferenceModel__model
+                    calls=0
+                    if bits==8:
+                        native=torch._scaled_mm
+                        def observed(left,right,**options):
+                            nonlocal calls
+                            self.assertEqual(left.dtype,torch.float8_e4m3fn)
+                            self.assertEqual(right.dtype,torch.float8_e4m3fn)
+                            self.assertEqual(options['out_dtype'],torch.float32)
+                            self.assertIs(options['use_fast_accum'],False)
+                            calls+=1
+                            return native(left,right,**options)
+                        with mock.patch('torch._scaled_mm',side_effect=observed):
+                            model.forward(values[:min(rows,batch)])
+                        self.assertGreater(calls,0,'FP8 must execute native E4M3 GEMM')
+                    else:
+                        dtype=torch.float16 if bits==16 else torch.float32
+                        self.assertTrue(all(p.device.type=='cuda' and p.dtype==dtype for p in inner.parameters()))
+                        def observed(module,inputs,output):
+                            nonlocal calls
+                            self.assertEqual(inputs[0].dtype,dtype)
+                            self.assertEqual(output.dtype,dtype)
+                            self.assertEqual(output.device.type,'cuda')
+                            calls+=1
+                        hook=inner.register_forward_hook(observed)
+                        try:model.forward(values[:min(rows,batch)])
+                        finally:hook.remove()
+                        self.assertGreater(calls,0)
+                    torch.cuda.synchronize()
+                    begin,end=torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                    begin.record()
+                    started=time.perf_counter()
+                    for _ in range(repeats):
+                        prediction=torch.cat([model.forward(values[i:i+batch]) for i in range(0,rows,batch)])
+                    end.record();end.synchronize()
+                    seconds=time.perf_counter()-started
+                    cuda_seconds=begin.elapsed_time(end)/1000
+                    peak=torch.cuda.max_memory_allocated()
+                    score_started=time.perf_counter()
+                    scores=_native_nna_scores(prediction)
+                    torch.cuda.synchronize()
+                    score_seconds=time.perf_counter()-score_started
+                    delta=(prediction-reference).double()
+                    errors=int((prediction!=reference).sum())
+                    score_errors=int((scores!=reference_scores).sum())
+                    self.assertTrue(bool(torch.isfinite(prediction).all()))
+                    self.assertEqual(prediction.dtype,torch.float32)
+                    print('NATIVE_NNA_PROFILE '+json.dumps(dict(network=network,precision=bits,
+                        native_execution=True,native_probe_calls=calls,size=size,rows=rows,window=window,fields=fields,
+                        input_kind='deterministic prepared FP32 GPU windows; normalization none',
+                        weights_kind='seeded synthetic saved FP32 state',seed=7149,
+                        input_values_per_row=window*fields,batch=batch,repeats=repeats,
+                        saved_fp32_weight_bytes=sum(v.numel()*v.element_size() for v in metadata['stateDict'].values()),
+                        model_bytes=model.parameter_bytes,load_seconds=load_seconds,seconds=seconds,
+                        cuda_seconds=cuda_seconds,kips=rows*repeats/seconds/1000,score_seconds=score_seconds,
+                        baseline_bytes=baseline,peak_bytes=peak,incremental_peak_bytes=peak-baseline,
+                        exact_prediction_percent=100*(1-errors/rows),prediction_mismatches=errors,
+                        prediction_error_percent=100*errors/rows,mae=float(delta.abs().mean()),
+                        rmse=float(delta.square().mean().sqrt()),maximum=float(delta.abs().max()),
+                        relative_l2_error_percent=float(delta.norm()/reference.double().norm().clamp_min(1e-30)*100),
+                        exact_score_percent=100*(1-score_errors/rows),score_mismatches=score_errors,
+                        score_maximum=float((scores-reference_scores).abs().max()),
+                        direction_agreement_percent=float((scores.sign()==reference_scores.sign()).double().mean()*100),
+                        device=torch.cuda.get_device_name(),capability=torch.cuda.get_device_capability(),
+                        torch_version=torch.__version__,cuda_version=torch.version.cuda)),flush=True)
+                    if bits==32:
+                        self.assertTrue(torch.equal(prediction,reference),'Original GPU FP32 prediction changed')
+                        self.assertTrue(torch.equal(scores,reference_scores),'Original GPU FP32 score changed')
+                    del model,inner,prediction,scores
+            del metadata,reference,reference_scores
+
+
+class NativePrecisionAcceptanceTests(unittest.TestCase):
+    def testAllEffectiveSimulationAndOptimizationPrecisionCombinationsExecute(self):
+        """23 effective groups: CLI validation, SMA, NN, fills and actual objectives."""
+        import asyncio
+        import io
+        import json
+        import os
+        import time
+        from contextlib import redirect_stdout
+        from copy import deepcopy
+        from types import SimpleNamespace
+        from research.core.cli import gpu_jobs
+        from research.core.cli.commands import ResearchCommands,precision_selection
+        from research.core.optimization.parameter_optimizer import ParameterSpace,ParameterSpec,SimulationObjective
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.analysis import precompute_nna
+        from research.core.simulation.nna_inference import create_research_inference_model
+        if os.environ.get('ATM_RESEARCH_NATIVE_PRECISIONS')!='confirm':
+            self.skipTest('Set ATM_RESEARCH_NATIVE_PRECISIONS=confirm for all native precision groups')
+        self.assertTrue(torch.cuda.is_available(),'Native acceptance requires CUDA; no fallback')
+        metadata=ResearchInferencePolicyTests.metadata('MLP')
+        models={bits:create_research_inference_model(metadata,device='cuda',precision=bits) for bits in (32,16,8)}
+        space=ParameterSpace([ParameterSpec('scale',.4,.6,decimals=4)],['BTCUSDT'])
+        candidate=torch.tensor([[.5],[.6]],device='cuda',dtype=torch.float64)
+        raw=marketRows(16)
+        feature=(FeatureSpec('mean',0,'indicator','SMA','SMA',(('nSamples',2),)),)
+        cases=[('simulation',engine,analysis,inference) for engine in (32,64)
+            for analysis in (16,32,64) if analysis<=engine for inference in (8,16,32)]
+        cases += [('optimization',engine,analysis,inference) for engine in (16,32)
+            for analysis in (16,32) if analysis<=engine for inference in (8,16,32) if inference<=engine]
+        self.assertEqual(len(cases),23)
+        for kind,engine,analysis,inference in cases:
+            with self.subTest(kind=kind,engine=engine,analysis=analysis,inference=inference):
+                request=dict(strategy='target',symbols={'BTCUSDT':dict(market_fee=0,limit_fee=0)},
+                    data=dict(prices='prices.npy',analysis='analysis.npy'),enginePrecision=engine,
+                    analysisPrecision=analysis,inferencePrecision=inference,initialBalance=1000.,memoryLimitMiB=128)
+                if kind=='simulation':request['parameters']=[[.5]]
+                else:request['parameterSpecs']=[dict(name='scale',minimum=.4,maximum=.6,decimals=4)]
+                shown,notices=[],[]
+                console=SimpleNamespace(pathProject=PROJECT,show=shown.append,notify=notices.append)
+                commands=object.__new__(ResearchCommands)
+                commands.console=console
+                async def decline(prompt):return 'n'
+                with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name),\
+                     mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(request)):
+                    command='simulation gpu start' if kind=='simulation' else 'optimization start'
+                    self.assertTrue(asyncio.run(commands.readCommand(command+' --file native_precision_acceptance.json',decline)))
+                    job=gpu_jobs.prepare(PROJECT,'native_precision_acceptance.json',kind)
+                selection=precision_selection(dict(job['input'],device='GPU'),kind=kind,
+                    requested=job['_requestedPrecisions'],groups=job['_precisionGroups'])
+                self.assertEqual([selection['selected'][name] for name in
+                    ('enginePrecision','analysisPrecision','inferencePrecision')],[engine,analysis,inference])
+                self.assertEqual(selection['adjustments'],[])
+                self.assertEqual(len(shown),1,notices)
+                self.assertEqual(shown[0]['precisionSelection'],selection)
+                self.assertEqual(notices,['GPU start canceled.'])
+                gpu_jobs._require_job_precision(job,kind)
+                prepared=build_analysis({'BTCUSDT':raw},{'BTCUSDT':PRECISIONS},feature,
+                    precision=analysis,engine_precision=engine)
+                self.assertEqual(prepared.prices.dtype,torch.float64 if engine in (16,64) else torch.float32)
+                self.assertEqual(prepared.features.dtype,torch.float64 if analysis==64 else torch.float32)
+                inputs=prepared.prices[0,:,3:4].to(torch.float32)
+                scores=precompute_nna(models[inference],inputs,precision=analysis,batch_size=8)['NNA']
+                finite=torch.isfinite(scores)&torch.isfinite(prepared.features[0,:,0])
+                controls=torch.stack((torch.where(finite,torch.ones_like(scores),torch.zeros_like(scores)),
+                    torch.where(finite,.25+scores.abs().clamp(max=.5),torch.zeros_like(scores))),dim=1).unsqueeze(0)
+                torch.cuda.synchronize()
+                started=time.perf_counter()
+                if kind=='simulation':
+                    result=GPUSimulator().evaluate(prepared.prices,controls,[[.5]],job['configs'],
+                        strategy=job['_strategy'],initial_balance=1000.,record_events=True,
+                        engine_precision=engine,analysis_precision=analysis,inference_precision=inference)
+                    balance=float(result.field('wallet_balance')[0]);trades=int(result.field('trade_count')[0])
+                    self.assertGreater(len(result.fill_events()),0)
+                else:
+                    objective=SimulationObjective(space,prepared.prices,job['configs'],strategy_parameters=('scale',),
+                        strategy=job['_strategy'],analysis=controls,initial_balance=1000.,record_metrics=True,
+                        engine_precision=engine,analysis_precision=analysis,inference_precision=inference)
+                    evaluated=objective(candidate)
+                    self.assertTrue(bool(torch.isfinite(evaluated).all()))
+                    balance=objective.best_metrics['finalBalance'];trades=objective.best_metrics['nTrades']
+                torch.cuda.synchronize()
+                self.assertTrue(math.isfinite(balance));self.assertGreater(trades,0)
+                print('NATIVE_PRECISION_ACCEPTANCE '+json.dumps(dict(kind=kind,precision_selection=selection,
+                    bars=16,candidates=1 if kind=='simulation' else 2,nn_type='MLP',
+                    balance=balance,trades=trades,seconds=time.perf_counter()-started,
+                    price_dtype=str(prepared.prices.dtype),analysis_dtype=str(prepared.features.dtype),
+                    inference_dtype=str(models[inference].inference_dtype),native_execution=True)),flush=True)
+        for kind,engine in (('simulation',32),('optimization',16)):
+            output=io.StringIO()
+            with redirect_stdout(output),self.assertWarns(UserWarning):
+                groups=gpu_jobs._job_precision_groups(dict(enginePrecision=engine,analysisPrecision=64,
+                    inferencePrecision=32),kind,announce=True)
+            self.assertIn('lowered',output.getvalue())
+            self.assertEqual(groups.analysis,engine)
+            self.assertEqual(groups.inference,min(32,engine))
+
+
+class NvrtcCUDA13DiscoveryTests(unittest.TestCase):
+    def _load(self,platform,entries,accepted):
+        from pathlib import PurePosixPath
+        from types import SimpleNamespace
+        from research.core.simulation.gpu import runtime
+        searched,attempted=[],[]
+        class LibraryPath(PurePosixPath):
+            def resolve(self):return self
+            def glob(self,pattern):
+                searched.append((str(self),pattern))
+                return [LibraryPath(path) for path in entries.get(str(self),())]
+        library=object()
+        def load(name):
+            attempted.append(name)
+            if name==accepted:return library
+            raise OSError('Unavailable fixture library')
+        platform_api=SimpleNamespace(name=platform,environ={},add_dll_directory=mock.Mock())
+        with mock.patch.object(runtime,'Path',LibraryPath),\
+             mock.patch.object(runtime,'os',platform_api),\
+             mock.patch.object(runtime,'find_library',return_value=None),\
+             mock.patch.object(runtime,'ctypes',SimpleNamespace(CDLL=load)):
+            loaded,handles=runtime._loadNvrtc(SimpleNamespace(__file__='/site-packages/torch/__init__.py'))
+        self.assertIs(loaded,library)
+        self.assertEqual(handles,[])
+        return searched,attempted
+
+    def testLinuxCUDA13WheelLibraryIsFoundWithoutLoadingBuiltins(self):
+        directory='/site-packages/nvidia/cu13/lib'
+        library=directory+'/libnvrtc.so.13'
+        searched,attempted=self._load('posix',{directory:[directory+'/libnvrtc-builtins.so.13',library]},library)
+        self.assertIn((directory,'libnvrtc.so*'),searched)
+        self.assertEqual(attempted,[library])
+
+    def testLinuxCUDA12KeepsPriorityAndCUDA13SonameIsAnAdditionalFallback(self):
+        older='/site-packages/nvidia/cuda_nvrtc/lib/libnvrtc.so.12'
+        newer='/site-packages/nvidia/cu13/lib/libnvrtc.so.13'
+        _,attempted=self._load('posix',{'/site-packages/nvidia/cuda_nvrtc/lib':[older],
+            '/site-packages/nvidia/cu13/lib':[newer]},older)
+        self.assertEqual(attempted,[older])
+        _,attempted=self._load('posix',{},'libnvrtc.so.13')
+        self.assertEqual(attempted,['libnvrtc.so','libnvrtc.so.12','libnvrtc.so.11.2','libnvrtc.so.13'])
+
+    def testWindowsKeepsItsExistingDLLCandidates(self):
+        searched,attempted=self._load('nt',{},'nvrtc64_120_0.dll')
+        self.assertEqual(attempted,['nvrtc64_120_0.dll'])
+        self.assertTrue(all('cu13' not in directory and pattern=='nvrtc64_*.dll'
+            for directory,pattern in searched))

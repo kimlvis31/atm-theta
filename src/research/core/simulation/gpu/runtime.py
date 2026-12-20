@@ -40,6 +40,8 @@ def _loadNvrtc(torch):
         if os.environ.get(variable):
             cudaDir = Path(os.environ[variable])
             directories.extend((cudaDir / 'bin', cudaDir / 'lib64'))
+    if os.name != 'nt':
+        directories.append(torchDir.parent / 'nvidia' / 'cu13' / 'lib')
     pattern = 'nvrtc64_*.dll' if os.name == 'nt' else 'libnvrtc.so*'
     def libraryOrder(path):
         standard = os.name != 'nt' or re.fullmatch(r'nvrtc64_\d+_\d+\.dll', path.name) is not None
@@ -50,7 +52,7 @@ def _loadNvrtc(torch):
     if located:
         candidates.append(located)
     candidates.extend(('nvrtc64_120_0.dll',) if os.name == 'nt' else
-                      ('libnvrtc.so', 'libnvrtc.so.12', 'libnvrtc.so.11.2'))
+                      ('libnvrtc.so', 'libnvrtc.so.12', 'libnvrtc.so.11.2', 'libnvrtc.so.13'))
     errors = []
     dllDirectories = []
     for candidate in dict.fromkeys(candidates):
