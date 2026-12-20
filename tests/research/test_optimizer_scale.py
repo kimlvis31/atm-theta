@@ -389,13 +389,17 @@ def measure_registered_search(test, project, ipc, coverage):
             replay = create()
             test.assertEqual(float(scores[winner]),float(replay(candidates[winner:winner+1])[0]))
             test.assertEqual(metrics,replay.best_metrics)
+            host_scores = scores.detach().cpu().contiguous()
             _emit('REGISTERED_RESULT',bits=bits,engine_bits=data.get('enginePrecision',32),
                   bars=bars,width=width,count=count,streamed=stream is not None,
+                  concurrent_groups=objective.last_plan.concurrent_groups,
+                  planned_additional_bytes=objective.last_plan.estimated_gpu_additional_bytes,
+                  score_sha256=hashlib.sha256(host_scores.numpy().tobytes()).hexdigest(),
                   prepare_s=prepared-t,seconds=elapsed,symbol_kips=bars*width*count/elapsed/1000,
                   cuda_peak_bytes=peak,peak_rss=_peak_rss(),
                   winner=winner,metrics=metrics,top10=scores.argsort(descending=True,stable=True)[:10].tolist(),
                   single_replay_exact=True)
-            return scores.cpu()
+            return host_scores
         finally:
             if hasattr(builder,'close'):
                 builder.close()

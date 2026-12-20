@@ -138,8 +138,6 @@ class IndicatorContinuation:
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
-        from .analysis_precision import apply_analysis_precision
-        source = apply_analysis_precision(source,analysis,precision)
         if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel
             parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
@@ -253,7 +251,7 @@ class StreamingAnalysis:
                     max_bytes=self.max_bytes // max(1, len(self.symbols)))
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
-                    state['precisions'], precision = self.precision, device = self.device,
+                    state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
                     max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars,
                     defer_serial_compile=self.defer_serial_compile)
         return state['engines'][key]

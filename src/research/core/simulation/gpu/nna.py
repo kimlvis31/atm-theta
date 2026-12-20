@@ -87,7 +87,7 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
                                   device=device, max_bytes=budget)
         else:
             engine = IndicatorContinuation(analysis_type, parameters, context.precisions[symbol],
-                precision=context.precision, device=device, max_bytes=budget)
+                precision=64 if context.precision == 64 else 32, device=device, max_bytes=budget)
     except MemoryError:
         # A large lookback may fit the original single-prefix cache but not a
         # continuation's retained inputs/outputs. Preserve that established path.

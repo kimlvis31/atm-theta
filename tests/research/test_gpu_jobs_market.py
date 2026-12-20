@@ -265,7 +265,7 @@ class MarketTests(unittest.TestCase):
                     if context is not None:context.clear()
                     if plain is not None:plain.clear()
 
-    def test_fp16_ordinary_indicators_keep_protected_carriers_and_use_safe_coefficients(self):
+    def test_fp16_ordinary_indicators_keep_fp32_arithmetic_and_large_fields(self):
         import torch
         from research.core.simulation.gpu.analysis import _PACKAGES
         from research.core.simulation.gpu.streaming import StreamingAnalysis
@@ -289,13 +289,7 @@ class MarketTests(unittest.TestCase):
                 self.assertEqual(values.dtype,torch.float32)
                 outputs.append(values)
             finally:engine.clear()
-        from research.core.simulation.gpu.analysis_precision import NO_HALF_REASON
-        for code in NO_HALF_REASON:
-            indices = [index for index,feature in enumerate(features) if feature.analysis==code]
-            torch.testing.assert_close(outputs[0][:,:,indices],outputs[1][:,:,indices],rtol=0,atol=0,equal_nan=True)
-        finite = torch.isfinite(outputs[0])&torch.isfinite(outputs[1])
-        self.assertTrue(bool((outputs[0][finite]!=outputs[1][finite]).any()))
-        self.assertFalse(bool(torch.isinf(outputs[0]).any()))
+        torch.testing.assert_close(outputs[0],outputs[1],rtol=0,atol=0,equal_nan=True)
         column = next(index for index,feature in enumerate(features) if feature.name=='SWING_LSTIMESTAMP')
         timestamps = outputs[0][0,:,column]
         timestamps = timestamps[torch.isfinite(timestamps)]

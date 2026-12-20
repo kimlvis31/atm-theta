@@ -49,8 +49,6 @@ def preview(engine, tables):
     }
     '''.replace('PREVIEW_FIELDS', str(plugin.PREVIEW_FIELDS)).replace('OUTPUT_FIELDS', str(fields)).replace('STATE_SIZE', str(plugin.STATE_SIZE))
         source = 'typedef ' + ('double' if engine.precision == 64 else 'float') + ' real;\n' + source
-        from .analysis_precision import apply_analysis_precision
-        source = apply_analysis_precision(source,engine.analysis,engine.precision)
         engine._preview_kernel = compile_kernel(source, 'preview_batch', device = engine.device)
     result = torch.empty((fields, count), dtype = engine.dtype, device = engine.device)
     for start in range(0, count, capacity):

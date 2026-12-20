@@ -85,29 +85,6 @@ class ProfileModel:
 
 
 class PrecisionProfileStatistics(unittest.TestCase):
-    def test_fp16_source_policy_covers_all_ordinary_modules_without_changing_fp32_fp64(self):
-        from research.core.simulation.gpu.analysis_precision import (
-            apply_analysis_precision,HALF_PARAMETERS,HALF_SMOOTHING,NO_HALF_REASON)
-        from research.core.simulation.gpu.parallel_analysis import ParallelIndicatorKernel
-        from research.core.simulation.gpu.streaming import _continuation_source
-        ordinary = set(settings())-{'IVP','NNA'}
-        self.assertEqual(set(HALF_PARAMETERS)|HALF_SMOOTHING|set(NO_HALF_REASON),ordinary)
-        for code in ordinary:
-            source = 'typedef float real;\n'+_continuation_source(code)
-            for bits in (32,64):
-                self.assertIs(apply_analysis_precision(source,code,bits),source)
-            actual = apply_analysis_precision(source,code,16)
-            if code in NO_HALF_REASON:self.assertIs(actual,source)
-            else:
-                self.assertIn('cvt.rn.f16.f32',actual)
-                self.assertIn('fabsf(x)>=0.00006103515625f',actual)
-                self.assertIn('fabsf(x)<=65504.0f',actual)
-                if code in HALF_SMOOTHING:self.assertIn('=research_half_coefficient((real)2/',actual)
-            kernel = ParallelIndicatorKernel(code,16,'cuda',None)
-            if kernel.parallel_available:
-                parallel = kernel._source()
-                self.assertEqual('cvt.rn.f16.f32' in parallel,code not in NO_HALF_REASON)
-
     def test_ranges_distinguish_missing_overflow_and_nonzero_values_rounded_to_zero(self):
         report = precision_range(torch.tensor([0.,1.,65504.,70000.,2.**-26,float('nan'),float('inf'),-1.],dtype=torch.float64))
         self.assertEqual((report['finite'],report['nan'],report['infinite']),(6,1,1))
@@ -127,39 +104,6 @@ class PrecisionProfileStatistics(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class IndicatorCoverage(unittest.TestCase):
-    def test_native_half_coefficients_preserve_unsafe_values_and_psar_order(self):
-        import ctypes
-        from research.core.simulation.gpu.analysis_precision import apply_analysis_precision
-        from research.core.simulation.gpu.runtime import compile_kernel
-        source = apply_analysis_precision(r'''
-extern "C" __global__ void coefficients(const float *input,float *out,int N) {
-    int i=blockIdx.x*blockDim.x+threadIdx.x;
-    if(i<N){float alpha=research_half_coefficient(input[i]);out[i]=alpha;out[N+i]=research_half_complement(alpha);}
-}
-extern "C" __global__ void psar_parameters(const float *input,float *out) {
-    int i=threadIdx.x;if(i<3)out[i]=research_psar_parameter(input,i);
-}
-''','EMA',16)
-        values = torch.tensor([2/15,.02,0.,2.**-14,2.**-20,70000.,float('nan'),float('inf')],device='cuda')
-        out = torch.empty((2,len(values)),device='cuda')
-        compile_kernel(source,'coefficients',device='cuda')(1,32,(values,out,ctypes.c_int(len(values))))
-        expected = values.clone()
-        expected[:4] = values[:4].half().float()
-        complement = 1-expected
-        proposed = (torch.ones_like(values[:4],dtype=torch.float16)-expected[:4].half()).float()
-        complement[:4] = torch.where(expected[:4]+proposed==1,proposed,complement[:4])
-        torch.testing.assert_close(out[0],expected,rtol=0,atol=0,equal_nan=True)
-        torch.testing.assert_close(out[1],complement,rtol=0,atol=0,equal_nan=True)
-        self.assertEqual((out[0,3]+out[1,3]).item(),1.)
-        # The two valid FP32 bounds collapse to one half number. Preserve their
-        # ordering while the independent acceleration still uses native half.
-        params = torch.tensor([.200001,.005,.200002],device='cuda')
-        self.assertEqual(params[0].half().item(),params[2].half().item())
-        actual = torch.empty_like(params)
-        compile_kernel(source,'psar_parameters',device='cuda')(1,32,(params,actual))
-        torch.testing.assert_close(actual[[0,2]],params[[0,2]],rtol=0,atol=0)
-        self.assertEqual(actual[1].item(),params[1].half().float().item())
-
     def test_all_registered_indicators_across_modes(self):
         """Small coverage check. No benchmark, retries, DB or model files."""
         from research.core.simulation.gpu.plugins import plugins
@@ -291,17 +235,10 @@ class IndicatorProfile(unittest.TestCase):
         print('PRECISION_INPUT_RANGE',json.dumps(raw_ranges,sort_keys=True,allow_nan=False),flush=True)
         print('PRECISION_SCOPE','unchanged production StreamingAnalysis.prepare; timing includes preparation and cleanup; '
               'checkpoint copies/casts/errors excluded from timing; half probes are observations only; '
-              'ordinary requested16 uses guarded native half coefficients with protected FP32 market arithmetic; '
-              'SMA/WMA retain32 (no independent safe floating coefficient); IVP half coefficients/FP32 accumulation/FP64 grid; '
+              'ordinary requested16 computes32; IVP half coefficients/FP32 accumulation/FP64 grid; '
               'NNA ProfileModel inference remains FP32 in every mode; no hidden-register range claim',flush=True)
         for code,parameters in cases.items():
             if only not in (None,'ALL',code): continue
-            from research.core.simulation.gpu.analysis_precision import HALF_PARAMETERS,HALF_SMOOTHING,NO_HALF_REASON
-            half_policy = dict(smoothing_coefficients=code in HALF_SMOOTHING,
-                parameter_slots=HALF_PARAMETERS.get(code,()),
-                non_application_reason=NO_HALF_REASON.get(code),
-                protected='market values, time, integer counts, accumulations and rounded feedback use selected FP32/FP64 carrier',
-                guards='finite normal half range; unit-sum smoothing complement; PSAR start<maximum')
             fields = ('NNA',) if code=='NNA' else _PACKAGES[code][1]
             specs = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()),
                                       closed=code!='NNA') for field in fields)
@@ -343,7 +280,6 @@ class IndicatorProfile(unittest.TestCase):
                 errors = {str(reference_bits):{kind:{name:precision_error(value,references[reference_bits][kind][name])
                     for name,value in values.items()} for kind,values in observation.items()} for reference_bits in references}
                 print('PRECISION_REPORT',json.dumps(dict(module=code,requested_bits=bits,bars=count,
-                    ordinary_half_policy=half_policy if code not in ('IVP','NNA') else None,
                     timing=timing,reference='FP64 GPU / FP32 GPU',checkpoint_scope='completed run only',
                     output_ranges={name:precision_range(value) for name,value in output.items()},
                     checkpoint_ranges={name:precision_range(value) for name,value in checkpoint.items()},
