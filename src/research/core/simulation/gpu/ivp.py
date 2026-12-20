@@ -153,6 +153,8 @@ class StreamingIVP:
         self._empty = torch.empty(0, dtype = self.dtype, device = self.device)
         source = _source(precision)
         self._metadata = compile_kernel(source, 'ivp_stream_metadata', device = self.device)
+        self._metadata_scan = compile_kernel(source, 'ivp_stream_metadata_scan', device = self.device)
+        self._metadata_rows = compile_kernel(source, 'ivp_stream_metadata_rows', device = self.device)
         self._update = compile_kernel(source, 'update_ivp_profile', device = self.device)
         self._filter = compile_kernel(source, 'ivp_filter', device = self.device)
         self._boundaries = compile_kernel(source, 'ivp_boundaries', device = self.device)
@@ -161,6 +163,16 @@ class StreamingIVP:
         self._finish = compile_kernel(source, 'ivp_stream_finish', device = self.device)
         self._preview_metadata = compile_kernel(source, 'ivp_preview_metadata', device = self.device)
         self._preview_profiles = compile_kernel(source, 'ivp_preview_profiles', device = self.device)
+
+    def _prepare_metadata(self, klines, metadata, state):
+        bars,stride = klines.shape
+        if bars<128:
+            self._metadata(1,1,(klines,metadata,state,
+                *(ctypes.c_int(value) for value in (bars,stride,self.samples,self.digits)),ctypes.c_double(self.gamma)))
+        else:
+            self._metadata_scan(1,1,(klines,metadata,state,ctypes.c_int(bars),ctypes.c_int(stride)))
+            self._metadata_rows((bars+127)//128,128,(metadata,state,
+                *(ctypes.c_int(value) for value in (bars,self.samples,self.digits)),ctypes.c_double(self.gamma)))
 
     def _preview_serial(self, klines):
         columns = {f'NB{index}':[] for index in range(10)}
@@ -300,8 +312,7 @@ class StreamingIVP:
             raise ValueError('IVP continuation warmup buffer exceeds the CUDA index limit')
         metadata_state = self.metadata_state.clone()
         metadata = torch.empty((bars, 3), dtype = torch.float64, device = self.device)
-        self._metadata(1, 1, (current_rows, metadata, metadata_state,
-            *(ctypes.c_int(value) for value in (bars, stride, self.samples, self.digits)), ctypes.c_double(self.gamma)))
+        self._prepare_metadata(current_rows,metadata,metadata_state)
         layouts = metadata.cpu().tolist()
         output = torch.full((10, bars), float('nan'), dtype = torch.float64, device = self.device)
         previous, old_height = self.previous_profile, self._division

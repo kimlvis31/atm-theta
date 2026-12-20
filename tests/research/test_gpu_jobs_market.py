@@ -225,6 +225,62 @@ class MarketTests(unittest.TestCase):
                     self.assertEqual(actual.processed,reference.processed)
                     self.assertEqual(actual._division,reference._division)
 
+    def test_ivp_parallel_grid_metadata_and_shared_contributions_match_original_kernels(self):
+        import ctypes
+        from unittest import mock
+        import torch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        rows = marketRows(257,missing=True)
+        for index,row in enumerate(rows['kline'].values()):
+            factor = (1.,1.7,.6)[(index//17)%3]
+            for column in range(2,6):
+                if row[column] is not None:row[column]*=factor
+        rows['kline'][31*60][7] = -5. # Preserve the original per-source nonnegative clamp.
+        table = cudaTables(rows)['kline']
+        parameters = dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        for bits in (16,32,64):
+            with self.subTest(precision=bits):
+                actual = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                reference = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                def original_metadata(klines,metadata,state):
+                    reference._metadata(1,1,(klines,metadata,state,
+                        *(ctypes.c_int(value) for value in (len(klines),klines.shape[1],reference.samples,reference.digits)),
+                        ctypes.c_double(reference.gamma)))
+                divisions = []
+                for begin,end in ((0,129),(129,257)):
+                    chunk = {'kline':table[begin:end]}
+                    expected_metadata = torch.empty((end-begin,3),dtype=torch.float64,device='cuda')
+                    metadata = torch.empty_like(expected_metadata)
+                    expected_state,state = reference.metadata_state.clone(),reference.metadata_state.clone()
+                    original_metadata(chunk['kline'],expected_metadata,expected_state)
+                    actual._prepare_metadata(chunk['kline'],metadata,state)
+                    torch.testing.assert_close(metadata,expected_metadata,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(state,expected_state,rtol=0,atol=0,equal_nan=True)
+                    divisions.append(metadata[:,0].cpu())
+                    # Original per-bar CUDA update/filter/boundary kernels are
+                    # independent of the new cooperative profile producer.
+                    with mock.patch.object(reference,'_prepare_metadata',side_effect=original_metadata), \
+                         mock.patch.object(reference,'_advance_profiles',return_value=None):
+                        expected = reference.advance(chunk)
+                    values = actual.advance(chunk)
+                    for field in expected:
+                        torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                    for name in ('metadata_state','tail','previous_profile','profile_metadata'):
+                        torch.testing.assert_close(getattr(actual,name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
+                    self.assertEqual(actual.processed,reference.processed)
+                    self.assertEqual(actual._division,reference._division)
+                grid = torch.cat(divisions)
+                grid = grid[grid>0]
+                self.assertTrue(bool((grid[1:]==grid[:-1]).any()))
+                self.assertTrue(bool((grid[1:]!=grid[:-1]).any()))
+                with mock.patch.object(reference,'_advance_profiles',return_value=None):
+                    expected = reference._preview_serial(table[80:86])
+                values = actual.preview({'kline':table[80:86]})
+                for field in expected:
+                    torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+
     def test_ivp_parallel_preview_matches_independent_advance_without_commit(self):
         from unittest import mock
         import torch
