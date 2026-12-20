@@ -4,7 +4,7 @@ No live services or CPU simulator state are accessed. Each thread evaluates one
 candidate through time. Only market/analysis inputs scale with history length.
 """
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from pathlib import Path
 
@@ -164,6 +164,7 @@ class GPUContinuation:
     last_depth: torch.Tensor
     last_timestamp: torch.Tensor
     trade_count: torch.Tensor
+    last_liquidity: torch.Tensor = None
 
 
 @dataclass
@@ -215,7 +216,8 @@ class GPUSimulator:
     def evaluate(self, prices, analysis, candidates, configs, *, initial_balance = 1000.0,
                  strategy = None, precision = None, consider_slippage = False, trace = None,
                  block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation',
-                 continuation = None, return_continuation = False, _account_snapshot_max_bytes = None):
+                 continuation = None, return_continuation = False, _account_snapshot_max_bytes = None,
+                 partial_limit_fills = False, liquidity = None):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -231,6 +233,8 @@ class GPUSimulator:
         from .precision import resolve_precision, require_precision, strategy_precision_source, get_precision
         from .strategy_precision import require_strategy_precision
         continuing = continuation is not None or return_continuation
+        if type(partial_limit_fills) is not bool:
+            raise ValueError('partial_limit_fills must be a boolean')
         if _account_snapshot_max_bytes is not None and (type(_account_snapshot_max_bytes) is not int or _account_snapshot_max_bytes < 0):
             raise ValueError('_account_snapshot_max_bytes must be a nonnegative integer or None')
         if type(return_continuation) is not bool:
@@ -268,6 +272,25 @@ class GPUSimulator:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
         strategy_source = require_strategy_precision(strategy, strategy_bits)
+        if partial_limit_fills and strategy.contract == 'intent':
+            # Preserve the strategy's calculations and explicit handler type.
+            # An unspecified type inherits the per-symbol user configuration.
+            order_types = ''.join(f'symbol=={index}?{("MARKET", "LIMIT", "ADAPTIVE").index(config.order_type)}:'
+                                  for index, config in enumerate(configs)) + '0'
+            strategy_source += '''
+__device__ void strategy_orders(const real* prices,const real* analysis,const real* parameters,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,
+ OrderIntent* handlers,int* count) {
+ OrderIntent intent={};intent.order_type=-1;
+ strategy_intent(prices,analysis,parameters,state,symbol,t,bars,features,account,&intent);
+ *count=0;
+ if(intent.action==0||(account->pending_action!=0&&intent.action!=4)) return;
+ if((intent.action==2||intent.action==3)&&intent.direction==0) intent.direction=account->quantity>0?-1:1;
+ if(intent.order_type<0) intent.order_type=THETA_INHERITED_ORDER_TYPE;
+ handlers[0]=intent;*count=1;
+}
+'''.replace('THETA_INHERITED_ORDER_TYPE', '(' + order_types + ')')
+            strategy = replace(strategy, contract='orders', max_handlers=1)
         if strategy.contract not in ('target','intent','orders'):
             raise ValueError('CUDA strategy contract must be target, intent or orders')
         if strategy.contract == 'orders' and (type(strategy.max_handlers) is not int or not 1 <= strategy.max_handlers <= 32):
@@ -279,6 +302,11 @@ class GPUSimulator:
         def tensor(value):
             return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
         prices, analysis = tensor(prices), tensor(analysis)
+        if partial_limit_fills:
+            if (not isinstance(liquidity, torch.Tensor) or liquidity.device != device or
+                    liquidity.shape != (symbols, bars, 3) or liquidity.dtype != torch.float64):
+                raise ValueError('Partial LIMIT fills require CUDA FP64 liquidity [symbols,bars,3]: volume, taker-buy volume, source')
+            liquidity = liquidity.contiguous()
         if consider_slippage:
             if not isinstance(depth, torch.Tensor) or depth.device != device or depth.shape != (symbols, bars, 13):
                 raise ValueError('Depth slippage requires CUDA depth [symbols,bars,13] on the price device')
@@ -378,6 +406,8 @@ class GPUSimulator:
                      strategy_bits, tuple(config_values), tuple(c.direction for c in configs),
                      tuple(tuple(tuple(row) for row in table) for table in tiers),
                      initial_balance, consider_slippage, tuple(candidates.shape), str(device)) if continuing else None
+        if continuing and partial_limit_fills:
+            signature += ('partial_limit_fills',)
         if continuation is not None:
             if continuation.signature != signature:
                 raise ValueError('Continuation strategy, precision, candidates or account settings changed')
@@ -393,6 +423,8 @@ class GPUSimulator:
                 raise ValueError('Continuation requires the previous final price and analysis bar as overlap')
             if consider_slippage and not same(depth[:,0], continuation.last_depth):
                 raise ValueError('Continuation depth overlap changed')
+            if partial_limit_fills and (continuation.last_liquidity is None or not same(liquidity[:,0], continuation.last_liquidity)):
+                raise ValueError('Continuation liquidity overlap changed')
             if strategy.contract == 'orders' and not torch.equal(timestamps[:1], continuation.last_timestamp):
                 raise ValueError('Continuation timestamp overlap changed')
         continuation_buffer = torch.empty((continuation_bytes,), device=device, dtype=torch.uint8) if return_continuation else None
@@ -457,6 +489,7 @@ class GPUSimulator:
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
                   f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
+                  f'#define THETA_PARTIAL_LIMIT {int(partial_limit_fills)}\n' +
                   f'#define THETA_CONTINUATION {int(continuing)}\n#define THETA_CONTINUATION_BYTES {continuation_bytes}\n' +
                   strategy_precision_source(strategy_bits) + INTENT_CONTRACT + strategy_source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
@@ -473,6 +506,8 @@ class GPUSimulator:
             continuation_buffer if continuation_buffer is not None else stats,
             ctypes.c_int(continuation is not None), ctypes.c_int(return_continuation), ctypes.c_int(bar_offset))
             if continuing else ())
+        if partial_limit_fills:
+            continuation_arguments += (liquidity,)
         account_arguments = (account_snapshots,) if split_account_history else ()
         kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
@@ -498,13 +533,15 @@ class GPUSimulator:
             return self.evaluate(prices, analysis, candidates, configs,
                 initial_balance=initial_balance, strategy=strategy, precision=strategy_bits,
                 consider_slippage=consider_slippage, trace=trace, block_size=128,
-                record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps, operation=operation)
+                record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps, operation=operation,
+                partial_limit_fills=partial_limit_fills, liquidity=liquidity)
         saved = None
         if return_continuation:
             saved = GPUContinuation(continuation_buffer, bar_offset+bars-1, signature,
                 candidates.clone(), prices[:,-1].clone(), analysis[:,-1].clone(),
                 depth[:,-1].clone() if consider_slippage else None,
                 timestamps[-1:].clone() if strategy.contract == 'orders' else None,
-                stats[0,STAT_FIELDS.index('trade_count')].clone())
+                stats[0,STAT_FIELDS.index('trade_count')].clone(),
+                liquidity[:,-1].clone() if partial_limit_fills else None)
         return GPUResult(stats, positions, events, event_states, event_tracker, account_history,
                          saved, continuation.trade_count if continuation is not None else None)

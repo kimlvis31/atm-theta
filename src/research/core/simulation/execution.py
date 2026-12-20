@@ -2,9 +2,13 @@
 
 The class name preserves Simulation's existing private state and method names.
 It is inherited by the public Simulation, never constructed independently.
+partialLimitFills defaults OFF. When enabled, LIMIT fills consume the current
+execution bar's opposite taker quantity; MARKET execution remains unchanged.
 """
 import auxiliaries
 import constants
+import math
+from decimal import Decimal
 from common.trade_core import fees, slippage, order_sizing
 from .parameters import _MARKETOPENLOSSRATE
 
@@ -105,6 +109,11 @@ class Simulation:
 
         #[4]: Order Check
         order                    = None if ocr is None else orders.get(ocr['orderCode'], None)
+        partial = getattr(self, '_Simulation__partialLimitFills', False)
+        if partial and order is not None and ocr.get('expiration') is not None and ocr['expiration'] <= timestamp:
+            self.__removeOrder(orderCode = ocr['orderCode'])
+            position['_orderCreationRequest'] = None
+            order = None
         order_execution_distance = None
         if order is not None:
             o_side      = order['side']
@@ -137,6 +146,23 @@ class Simulation:
 
         #---[6-2]: Order
         elif processTarget == 'ORDER':
+            limited = partial and o_orderType == 'LIMIT' and ocr['logicSource'] not in ('FSLIMMED', 'FSLCLOSE')
+            if limited:
+                volume, taker_buy = kline[constants.KLINDEX_VOLBASE], kline[constants.KLINDEX_VOLBASETAKERBUY]
+                used = self.__partialLimitUsed.get((symbol, o_side), (None, 0))
+                consumed = used[1] if used[0] == timestamp else 0
+                scale = 10 ** precisions['quantity']
+                capacity = (int(((Decimal(str(volume)) - Decimal(str(taker_buy))) if o_side == 'BUY' else Decimal(str(taker_buy))) * scale)
+                            if kline[constants.KLINDEX_SOURCE] in
+                            (constants.FORMATTEDDATATYPE_FETCHED, constants.FORMATTEDDATATYPE_STREAMED, constants.FORMATTEDDATATYPE_INCOMPLETE) and
+                            volume is not None and taker_buy is not None and math.isfinite(volume) and
+                            math.isfinite(taker_buy) and 0 <= taker_buy <= volume else 0.0)
+                o_quantity = min(o_quantity, max(0, capacity - consumed) / scale)
+                if o_quantity <= 0:
+                    if liquidation is not None:
+                        self.__liquidatePosition(timestamp = timestamp, symbol = symbol)
+                        return True
+                    return False
             #[6-2-1]: Trade Parameters Determination
             if   o_orderType == 'LIMIT':  t_price = o_price
             elif o_orderType == 'MARKET':
@@ -187,7 +213,12 @@ class Simulation:
                                 price     = t_price)
 
             #[6-2-3]: Clear Order
-            del orders[ocr['orderCode']]
+            if limited:
+                self.__partialLimitUsed[(symbol, o_side)] = (timestamp, consumed + round(o_quantity * scale))
+                order['quantity'] = round(order['quantity'] - o_quantity, precisions['quantity'])
+                ocr['orderParams']['quantity'] = order['quantity']
+            if not limited or order['quantity'] <= 0:
+                del orders[ocr['orderCode']]
             return True
 
         #[7]: If No Trades Are Processed, Return False

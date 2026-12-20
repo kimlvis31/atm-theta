@@ -16,6 +16,11 @@ class Simulation:
         tc           = self.__tradeConfigurations[position_def['tradeConfigurationCode']]
         tradeHandlers = position['_tradeHandlers']
         precisions    = position_def['precisions']
+        ocr = position['_orderCreationRequest']
+        if (getattr(self, '_Simulation__partialLimitFills', False) and ocr is not None and
+                ocr.get('expiration') is not None and ocr['expiration'] <= timestamp):
+            self.__removeOrder(orderCode = ocr['orderCode'])
+            position['_orderCreationRequest'] = None
 
         #[2]: Explicit Strategy Cancellations & OCR Check
         # A persistent generic order must never obstruct a newly triggered FSL.
@@ -107,7 +112,8 @@ class Simulation:
                                                      quantity        = quantity,
                                                      price           = th_price,
                                                      tcTrackerUpdate = None,
-                                                     strategyID      = th.get('strategyID'))
+                                                     strategyID      = th.get('strategyID'),
+                                                     expiration      = th.get('expiration'))
                 return
 
             #---[3-2-2]: CLEAR
@@ -130,7 +136,8 @@ class Simulation:
                                                      quantity        = quantity,
                                                      price           = th_price,
                                                      tcTrackerUpdate = None,
-                                                     strategyID      = th.get('strategyID'))
+                                                     strategyID      = th.get('strategyID'),
+                                                     expiration      = th.get('expiration'))
                 return
 
             #---[3-2-3]: EXIT
@@ -171,7 +178,8 @@ class Simulation:
                                                      quantity        = quantity,
                                                      price           = th_price,
                                                      tcTrackerUpdate = None,
-                                                     strategyID      = th.get('strategyID'))
+                                                     strategyID      = th.get('strategyID'),
+                                                     expiration      = th.get('expiration'))
                 return
 
             #---[3-2-4]: FSLIMMED & FSLCLOSE
@@ -198,10 +206,11 @@ class Simulation:
                                                      tcTrackerUpdate = {'slExited': {'onComplete': (slTriggeredSide, th_timestamp),
                                                                                      'onPartial':  (slTriggeredSide, th_timestamp),
                                                                                      'onFail':     (slTriggeredSide, th_timestamp)}},
-                                                     strategyID      = th.get('strategyID'))
+                                                     strategyID      = th.get('strategyID'),
+                                                     expiration      = th.get('expiration'))
                 return
 
-    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, strategyID = None):
+    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, strategyID = None, expiration = None):
         #[1]: Instances
         position     = self.__positions[symbol]
         position_def = self.__positions_def[symbol]
@@ -224,6 +233,8 @@ class Simulation:
                'tcTrackerUpdate':  tcTrackerUpdate,
                'orderCode':        None,
                'result':           None}
+        if getattr(self, '_Simulation__partialLimitFills', False) and orderType == 'LIMIT':
+            ocr['expiration'] = expiration
         position['_orderCreationRequest'] = ocr
 
         #[3]: Request Dispatch

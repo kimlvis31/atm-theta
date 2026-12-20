@@ -1,5 +1,5 @@
 // Only persistent-order strategies instantiate this state and arithmetic.
-#if STRATEGY_ORDERS
+#if STRATEGY_ORDERS || THETA_PARTIAL_LIMIT
 // Decimal operands are kept as reduced fractions until final lot truncation.
 // This avoids introducing binary division residuals at exact decimal lot edges.
 struct OrderDecimal {double n,d;};
@@ -65,6 +65,26 @@ __device__ real order_lot(OrderDecimal quantity,real scale) {
     double result=integer/(double)scale;
     return isfinite((real)result)?(real)result:(real)0;
 }
+#if THETA_PARTIAL_LIMIT
+// Input volumes remain FP64 even when account arithmetic uses FP32. Find a
+// decimal representation that round-trips before subtracting the taker side.
+__device__ OrderDecimal liquidity_decimal(double value) {
+    double scale=1;
+    for(int digits=0;digits<=17;digits++) {
+        double coefficient=nearbyint(value*scale);
+        if(fabs(coefficient)<=9007199254740991.0&&coefficient/scale==value) {
+            double g=order_gcd(coefficient,scale);
+            return {coefficient/g,scale/g};
+        }
+        scale*=10;
+    }
+    return {value,1};
+}
+__device__ double liquidity_units(double total,double taker,bool buy,real scale) {
+    OrderDecimal quantity=buy?order_sub(liquidity_decimal(total),liquidity_decimal(taker)):liquidity_decimal(taker);
+    return nearbyint((double)order_lot(quantity,scale)*(double)scale);
+}
+#endif
 __device__ real explicit_order_quantity(const OrderIntent* h,const real* p,const real* c,
     real allocated,real available,real current,real execution_price) {
     real value=h->quantity;
@@ -120,6 +140,9 @@ __device__ bool prepare_order(OrderIntent* pending,const OrderIntent* handler,re
     } else if(qside==0||handler->direction!=-qside) return false;
     *pending=*handler;
     int type=handler->order_type;
+#if THETA_PARTIAL_LIMIT
+    if(type<0) type=(int)THETA_CONFIG(c,9);
+#endif
     if(type==2) type=handler->action==2?0:1;
     pending->order_type=type;
     pending->price=type==1?(handler->price>0?rnd(handler->price,THETA_CONFIG(c,4)):
@@ -127,8 +150,14 @@ __device__ bool prepare_order(OrderIntent* pending,const OrderIntent* handler,re
     pending->quantity=handler->action==2?rnd(fabs(p[0]),THETA_CONFIG(c,5)):
         explicit_order_quantity(handler,p,c,allocated,available,current,pending->price);
     if(!(pending->quantity>0)||!(pending->price>0)||(type!=0&&type!=1)) {pending->action=0;return false;}
-    // Handler expiry is checked when accepted. CPU OCR retains no expiry field.
-    pending->expiration=0;pending->size_type=0;
+    // Legacy orders check expiry only on acceptance. Partial-fill requests keep
+    // their original expiry while a remainder is outstanding.
+#if !THETA_PARTIAL_LIMIT
+    pending->expiration=0;
+#else
+    if(type!=1) pending->expiration=0;
+#endif
+    pending->size_type=0;
     return true;
 }
 #endif

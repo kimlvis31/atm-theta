@@ -115,7 +115,7 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
@@ -135,6 +135,10 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__simulationRange                = (auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL, timestamp = simulationRange[0], nTicks = 0),
                                                  auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL, timestamp = simulationRange[1], nTicks = 1)-1)
         self.__considerSlippage               = considerSlippage
+        if type(partialLimitFills) is not bool:
+            raise ValueError('partialLimitFills must be a boolean')
+        self.__partialLimitFills = partialLimitFills
+        self.__partialLimitUsed = {}
         self.__assets_def                     = assets
         self.__positions_def                  = positions
         self.__currencyAnalysisConfigurations = currencyAnalysisConfigurations
@@ -1115,5 +1119,6 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                                             'creationTime':                   self.__creationTime,
                                             'tradeLogs':                      self.__tradeLogs,
                                             'periodicReports':                self.__periodicReports,
-                                            'simulationSummary':              self.__simulationSummary},
+                                            'simulationSummary':              self.__simulationSummary,
+                                            **({'partialLimitFills': True} if self.__partialLimitFills else {})},
                           farrHandler    = self.__farr_onSimulationDataSaveRequestResponse)

@@ -425,6 +425,9 @@ void simulate_candidates(
 #if THETA_CONTINUATION
     ,unsigned char* continuation_input,unsigned char* continuation_output,int resume,int defer_last,int bar_offset
 #endif
+#if THETA_PARTIAL_LIMIT
+    ,const double* liquidity
+#endif
     ) {
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
@@ -598,7 +601,11 @@ void simulate_candidates(
                 results[(long long)candidate*10]=0.0/0.0;return;
             }
             OrderIntent intent={};
-            for(int k=0;k<queued_count[s];k++) if(queued[s*MAX_HANDLERS+k].action==1) {intent=queued[s*MAX_HANDLERS+k];break;}
+            for(int k=0;k<queued_count[s];k++) if(queued[s*MAX_HANDLERS+k].action==1
+#if THETA_PARTIAL_LIMIT && TRACE_MOMENTUM
+                ||queued[s*MAX_HANDLERS+k].action==2
+#endif
+                ) {intent=queued[s*MAX_HANDLERS+k];break;}
 #else
             OrderIntent intent={0,0,0,0,0};
             strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
@@ -610,6 +617,10 @@ void simulate_candidates(
                 if(decision_timestamp<=previous_timestamp) tv[1]=1;
                 else {
                     tv[0]=current/previous_close-(real)1;tv[1]=2;
+#if THETA_PARTIAL_LIMIT && STRATEGY_ORDERS
+                if(account.pending_action!=0) tv[1]=3;
+                else
+#endif
                     if(p[0]!=0) {tv[1]=intent.action==2?4:5;if(intent.action==2)tv[2]=2;}
                     else if(intent.action==1) {tv[1]=intent.direction>0?6:7;tv[2]=intent.direction;}
                 }
@@ -753,8 +764,20 @@ void simulate_candidates(
                 // Target phase 2 fills always flatten; phase 3 then cannot fill.
                 int event_count=0;
 #endif
+#if THETA_PARTIAL_LIMIT
+                const double* liquidity_row=liquidity+((long long)s*bars+t+1)*3;
+                double base_volume=liquidity_row[0],taker_buy=liquidity_row[1],source=liquidity_row[2];
+                bool usable_liquidity=isfinite(base_volume)&&isfinite(taker_buy)&&taker_buy>=0&&taker_buy<=base_volume&&
+                    source>=0&&source<=4&&source==floor(source)&&source!=1&&source!=2;
+                double buy_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,true,THETA_CONFIG(c,5)):0;
+                double sell_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,false,THETA_CONFIG(c,5)):0;
+                double buy_consumed=0,sell_consumed=0;
+#endif
 #if STRATEGY_ORDERS
                 int handler_cursor=0;
+#if THETA_PARTIAL_LIMIT
+                if(pending[s].expiration!=0&&pending[s].expiration<=timestamps[t+1]) pending[s].action=0;
+#endif
                 if(fsl) pending[s].action=0;
                 else {
                     for(int k=0;k<queued_count[s];k++) {
@@ -893,6 +916,13 @@ void simulate_candidates(
                     }
                     real mm=cached_mm,lp=cached_lp;
                     bool liq=p[0]!=0 && lp>0 && (qside>0?bar[2]<=lp:lp<=bar[1]);
+#if THETA_PARTIAL_LIMIT
+                    if(limit&&phase!=2) {
+                        double remaining=direction>0?buy_capacity-buy_consumed:sell_capacity-sell_consumed;
+                        quantity=fmin(quantity,(real)(fmax(0.0,remaining)/(double)THETA_CONFIG(c,5)));
+                        fill=fill&&quantity>0;
+                    }
+#endif
 #if STRATEGY_ORDERS
                     real execution_price=price;
 #if THETA_SLIPPAGE
@@ -959,6 +989,9 @@ void simulate_candidates(
                         account_updated=true;
                         break;
                     }
+#if THETA_PARTIAL_LIMIT
+                    if(limit&&quantity<=0) break;
+#endif
                     if(quantity<=0) continue;
                     if(!fill) break;
 #if STRATEGY_ORDERS
@@ -1004,7 +1037,20 @@ void simulate_candidates(
                     THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
 #if STRATEGY_ORDERS
-                    if(phase==0) pending[s].action=0;
+                    if(phase==0) {
+#if THETA_PARTIAL_LIMIT
+                        if(limit) pending[s].quantity=rnd(pending[s].quantity-quantity,THETA_CONFIG(c,5));
+                        if(!limit||pending[s].quantity<=0)
+#endif
+                            pending[s].action=0;
+                    }
+#endif
+#if THETA_PARTIAL_LIMIT
+                    if(limit) {
+                        double units=nearbyint((double)quantity*(double)THETA_CONFIG(c,5));
+                        if(direction>0) buy_consumed+=units;
+                        else sell_consumed+=units;
+                    }
 #endif
                     if(first<0) first=t+1+THETA_BAR_OFFSET;
                     if(phase==2 && (STRATEGY_ORDERS||THETA_CONFIG(c,13)==0)) {p[4]=oldside;p[5]=1;}

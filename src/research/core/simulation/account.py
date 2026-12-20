@@ -202,7 +202,10 @@ class Simulation:
                                                 walletBalance = ocr_result['walletBalance'])
 
             #[2-4]: OCR Termination
-            self.__orderCreationRequest_terminate(symbol = symbol)
+            if ocr['orderCode'] in self.__orders:
+                ocr['result'] = None
+            else:
+                self.__orderCreationRequest_terminate(symbol = symbol)
 
     def __readLiquidationReport(self, symbol):
         #[1]: Instances

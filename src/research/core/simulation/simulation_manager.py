@@ -95,6 +95,8 @@ class SimulationManager:
                                                '_allocatedSimulator':            None,
                                                '_completion':                    None,
                                                '_simulationSummary':             sim['simulationSummary']}
+                if sim.get('partialLimitFills') is True:
+                    self.__simulations[simCode]['partialLimitFills'] = True
             self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATIONS', prdContent = self.__simulations)
             self.__simulators_central_recomputeNumberOfSimulationsByStatus = True
             while self.__processLoopContinue:
@@ -164,7 +166,10 @@ class SimulationManager:
                 'result':     activation, 
                 'message':    responseMessage}
     
-    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None):
+    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False):
+        if type(partialLimitFills) is not bool:
+            return {'responseOn': 'ADDREQUEST', 'result': False,
+                    'message': 'Simulation Add Failed. partialLimitFills must be a boolean.'}
         #[1]: Instances
         simulations = self.__simulations
         simulators  = self.__simulators
@@ -245,6 +250,8 @@ class SimulationManager:
                '_completion':                    None,
                '_simulationSummary':             None}
         simulations[simCode] = sim
+        if partialLimitFills:
+            sim['partialLimitFills'] = True
 
         #[6]: Simulation Generation Command
         func_sendFAR(targetProcess = simulators[simIdx_allocate]['processName'],
@@ -258,7 +265,8 @@ class SimulationManager:
                                        'positions':                      positions,
                                        'currencyAnalysisConfigurations': currencyAnalysisConfigurations,
                                        'tradeConfigurations':            tradeConfigurations,
-                                       'creationTime':                   cTime},
+                                       'creationTime':                   cTime,
+                                       **({'partialLimitFills': True} if partialLimitFills else {})},
                      farrHandler = None)
         simulators[simIdx_allocate]['allocated_simulationCodes'].add(simCode)
 
@@ -399,7 +407,7 @@ class SimulationManager:
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)
     
-    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None):
+    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False):
         #[1]: Source Check
         if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
 
@@ -413,7 +421,8 @@ class SimulationManager:
                                     tradeConfigurations            = tradeConfigurations,
                                     device                         = device,
                                     precision                      = precision,
-                                    requesterIsMain                = requester == 'MAIN')
+                                    requesterIsMain                = requester == 'MAIN',
+                                    partialLimitFills              = partialLimitFills)
     
     def __far_removeSimulation(self, requester, requestID, simulationCode):
         #[1]: Source Check

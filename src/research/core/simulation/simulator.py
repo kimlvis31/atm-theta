@@ -141,9 +141,11 @@ class Simulator:
             return
         ctSim.setActivation(activation = activation)
     
-    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None):
+    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False):
         #[1]: Requester Check
         if requester != 'SIMULATIONMANAGER': return
+        if type(partialLimitFills) is not bool:
+            raise ValueError('partialLimitFills must be a boolean')
         
         #[2]: Simulation Generation
         sim = simulation.Simulation(path_project                   = self.path_project,
@@ -158,7 +160,8 @@ class Simulator:
                                     tradeConfigurations            = tradeConfigurations, 
                                     creationTime                   = creationTime,
                                     device                         = device,
-                                    precision                      = precision)
+                                    precision                      = precision,
+                                    **({'partialLimitFills': True} if partialLimitFills else {}))
         self.__simulations[simulationCode] = sim
         self.__simulations_handlingQueue.append(simulationCode)
     

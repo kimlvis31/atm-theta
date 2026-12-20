@@ -215,8 +215,9 @@ class Simulation:
         free_device_bytes, _ = torch.cuda.mem_get_info()
         allocated_before_analysis = torch.cuda.memory_allocated()
         strategy = spec.build(self.path_project)
-        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, strategy.contract,
-                                         max_handlers = strategy.max_handlers,
+        partial_intent = self.__partialLimitFills and strategy.contract == 'intent'
+        event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, 'orders' if partial_intent else strategy.contract,
+                                         max_handlers = 1 if partial_intent else strategy.max_handlers,
                                          account_snapshots = len(definitions) <= 4)
         from .gpu.market_input import DenseMarketTable
         first_table = next(iter(replay_raw.values()))['kline']
@@ -265,6 +266,22 @@ class Simulation:
                                        for timestamp in prepared.timestamps] for symbol in prepared.symbols],
                                      dtype = torch.float64, device = prepared.prices.device)
         prices, features, times = prepared.prices, prepared.features, prepared.timestamps
+        liquidity = None
+        if self.__partialLimitFills:
+            if isinstance(first_table, DenseMarketTable):
+                packed_liquidity = torch.empty((len(prepared.symbols), len(times), 3), dtype=torch.float64)
+                liquidity_rows = packed_liquidity.numpy()
+                for index, symbol in enumerate(prepared.symbols):
+                    table = replay_raw[symbol]['kline']
+                    if table.timestamps != times:
+                        raise ValueError('Partial LIMIT volume must align with prepared market timestamps')
+                    liquidity_rows[index] = table.rows[:, (7, 9, 12)]
+                liquidity = packed_liquidity.to(prices.device)
+            else:
+                liquidity = torch.tensor([[[float('nan') if row[column] is None else row[column]
+                    for column in (7, 9, 12)] for row in
+                    (replay_raw[symbol]['kline'][timestamp] for timestamp in times)]
+                    for symbol in prepared.symbols], dtype=torch.float64, device=prices.device)
         overlap = 0
         if self.__gpuStreaming:
             if self.__gpuTail is not None:
@@ -273,11 +290,15 @@ class Simulation:
                 features = torch.cat((old_features, features), dim=1)
                 if depth is not None:
                     depth = torch.cat((old_depth, depth), dim=1)
+                if liquidity is not None:
+                    liquidity = torch.cat((self.__gpuContinuation.last_liquidity[:, None], liquidity), dim=1)
                 times = (old_time,) + tuple(times)
                 overlap = 1
             self.__gpuTail = None if final else (prices[:, -1:].clone(), features[:, -1:].clone(),
                 depth[:, -1:].clone() if depth is not None else None, times[-1])
         options = dict(continuation=self.__gpuContinuation, return_continuation=not final) if self.__gpuStreaming else {}
+        if self.__partialLimitFills:
+            options.update(partial_limit_fills=True, liquidity=liquidity)
         if len(definitions) > 4:
             # Preserve the original analysis budget. Only optional account
             # snapshots use space left after actual input/analysis allocation;

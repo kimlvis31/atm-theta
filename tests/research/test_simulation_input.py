@@ -34,6 +34,24 @@ def loadNode(relativePath, name, **dependencies):
 
 
 class SimulationInputTests(unittest.TestCase):
+    def testPartialLimitFillsIsOptionalBoolean(self):
+        source = self.example()
+        baseline = validate(source)
+        self.assertNotIn('partialLimitFills', baseline)
+        source['partialLimitFills'] = False
+        self.assertEqual(validate(source), baseline)
+        source['partialLimitFills'] = True
+        self.assertIs(validate(source)['partialLimitFills'], True)
+        for value in (0, 1, None, 'true', .01):
+            source['partialLimitFills'] = value
+            with self.subTest(value = value), self.assertRaisesRegex(ValueError, 'partialLimitFills'):
+                validate(source)
+            manager = self.manager()
+            response = manager._SimulationManager__far_addSimulation('MAIN',1,**dict(baseline,partialLimitFills=value))
+            self.assertFalse(response['result'])
+            self.assertEqual(manager._SimulationManager__simulations,{})
+            manager.ipcA.sendFAR.assert_not_called()
+
     def testGpuPrecisionSelectionUsesOneFieldAndPreservesCpuDefault(self):
         source = self.example()
         self.assertNotIn('precision',validate(source))
@@ -254,13 +272,16 @@ class SimulationInputTests(unittest.TestCase):
 
     def testDeviceFlowsThroughManagerAndSimulator(self):
         from collections import deque
-        for requested,selectedPrecision in ((None,None), ('CPU',None), ('GPU',None), ('GPU','FP16')):
-            with self.subTest(device=requested,precision=selectedPrecision):
+        for requested,selectedPrecision,partial in ((None,None,None), ('CPU',None,False), ('GPU',None,None),
+                ('GPU','FP16',None), ('CPU',None,True), ('GPU',None,True)):
+            with self.subTest(device=requested,precision=selectedPrecision,partial=partial):
                 source = self.example()
                 if requested is not None:
                     source['device'] = requested
                 if selectedPrecision is not None:
                     source['precision'] = selectedPrecision
+                if partial is not None:
+                    source['partialLimitFills'] = partial
                 params = validate(source)
                 manager = self.manager()
                 response = manager._SimulationManager__far_addSimulation('MAIN', 1, **params)
@@ -268,6 +289,11 @@ class SimulationInputTests(unittest.TestCase):
                 call = next(call for call in manager.ipcA.sendFAR.call_args_list
                             if call.kwargs['functionID'] == 'addSimulation')
                 forwarded = call.kwargs['functionParams']
+                if partial:
+                    self.assertIs(forwarded['partialLimitFills'],True)
+                    self.assertIs(manager._SimulationManager__simulations[source['simulationCode']]['partialLimitFills'],True)
+                else:
+                    self.assertNotIn('partialLimitFills',forwarded)
                 self.assertEqual(forwarded['device'], requested or 'CPU')
                 if requested == 'GPU':
                     self.assertEqual(forwarded['precision'],16 if selectedPrecision is not None else 64)
@@ -282,8 +308,17 @@ class SimulationInputTests(unittest.TestCase):
                 simulator._Simulator__simulations_handlingQueue = deque()
                 simulator._Simulator__far_addSimulation('SIMULATIONMANAGER', **forwarded)
                 self.assertEqual(factory.call_args.kwargs['device'], requested or 'CPU')
+                if partial:
+                    self.assertIs(factory.call_args.kwargs['partialLimitFills'],True)
+                else:
+                    self.assertNotIn('partialLimitFills',factory.call_args.kwargs)
                 if requested == 'GPU':
                     self.assertEqual(factory.call_args.kwargs['precision'],16 if selectedPrecision is not None else 64)
+                factory.reset_mock()
+                for value in ('false',0,1,None):
+                    with self.assertRaisesRegex(ValueError,'partialLimitFills'):
+                        simulator._Simulator__far_addSimulation('SIMULATIONMANAGER',**dict(forwarded,partialLimitFills=value))
+                factory.assert_not_called()
         source = self.example()
         source['device'] = 'INVALID'
         with self.assertRaises(ValueError):

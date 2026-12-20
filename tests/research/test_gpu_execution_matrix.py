@@ -123,6 +123,175 @@ def _cpu(symbols, times, prices, analysis, parameters, configs, name, initial, b
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required; no CPU fallback')
 class GPUExecutionMatrix(unittest.TestCase):
+    def test_registered_target_sma_and_local_pathfinder_partial_limit(self):
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        from test_gpu_simulation import _load
+        registry = load_registry(_PROJECT)
+        configs = [SymbolConfig(order_type='LIMIT',quantity_precision=3)]
+        volumes = torch.tensor([[[.003,.001,0.]]*9],device='cuda',dtype=torch.float64)
+        prices = torch.tensor([[[100.+t*.1,101.+t*.1,99.+t*.1,100.+t*.1] for t in range(9)]],
+                              device='cuda',dtype=torch.float64)
+        target = torch.tensor([[[1.,.5]]*9],device='cuda',dtype=torch.float64)
+        for name in ('target','sma'):
+            with self.subTest(strategy=name):
+                self.assertEqual(registry.resolve(name).name,name)
+                result = GPUSimulator().evaluate(prices,target,[[1.]],configs,precision=64,
+                    strategy=registry.resolve(name).build(_PROJECT),record_events=True,
+                    partial_limit_fills=True,liquidity=volumes)
+                events = result.fill_events()
+                self.assertTrue(events)
+                self.assertTrue(all(event['quantity']==.002 for event in events))
+        private = _PROJECT/'sys/data/common/trading_strategies/tef/functions'
+        if not (private/'teff_PATHFINDER.py').is_file() or not (private/'pathfinder_gpu.cuh').is_file():
+            self.skipTest('Local private PATHFINDER CPU/CUDA sources are not installed')
+        model = _load(private/'teff_PATHFINDER.py','_partial_limit_pathfinder_fixture')
+        parameters = [entry['defaultValue'] for entry in model.DESCRIPTOR]
+        parameters[2:4] = [.5,.5]
+        # Reuse the established nine-bar streaming fixture's public inputs.
+        analysis = torch.tensor([[[1,1,100.+t*.1,.8 if t<4 else -.8,
+            (-.9,-.6,.3,.8,.1)[t%5]] for t in range(9)]],device='cuda',dtype=torch.float64)
+        strategy = registry.resolve('PATHFINDER').build(_PROJECT)
+        unlimited = GPUSimulator().evaluate(prices,analysis,[parameters],configs,precision=64,
+            strategy=strategy,record_events=True)
+        limited = GPUSimulator().evaluate(prices,analysis,[parameters],configs,precision=64,
+            strategy=strategy,record_events=True,partial_limit_fills=True,liquidity=volumes)
+        events = limited.fill_events()
+        self.assertTrue(events,'The local PATHFINDER must issue actual LIMIT fills')
+        self.assertTrue(any(event['quantity']>(.002 if event['side']=='BUY' else .001)
+                            for event in unlimited.fill_events()),'Fixture must exercise the partial-fill cap')
+        totals = {}
+        for event in events:
+            self.assertEqual(event['order_type'],'LIMIT')
+            key = event['index'],event['side']
+            totals[key] = totals.get(key,0.) + event['quantity']
+        for (_,side),quantity in totals.items():
+            self.assertLessEqual(quantity,.002 if side=='BUY' else .001)
+
+    def test_limit_partial_decimal_grid_and_same_bar_budget(self):
+        import test_simulation_paths as fixture
+        from research.core.simulation import simulation as module
+        times = np.arange(4,dtype=np.int64)*60+fixture._BEGIN
+        params = fixture._configuration(ticks=4)
+        params['partialLimitFills'] = True
+        sim = module.Simulation(path_project=str(_PROJECT),simulatorIndex=0,creationTime=fixture._BEGIN,
+            ipcA=fixture._MemoryIPC({}),**params)
+        sim.start()
+        symbol = fixture._SYMBOL
+        position = sim._Simulation__positions[symbol]
+        def enqueue(quantity,timestamp):
+            position['_tradeHandlers'].append(dict(type='ENTRY',side='BUY',orderType='LIMIT',tefVal=quantity,
+                sizeType='QUANTITY',sizeValue=quantity,price=100.,reduceOnly=False,strategyID='example_momentum',
+                tradeConfigurationCode=sim._Simulation__positions_def[symbol]['tradeConfigurationCode'],expiration=None,timestamp=int(timestamp)))
+        for index,timestamp in enumerate(times):
+            timestamp = int(timestamp)
+            sim._Simulation__data_raw[symbol]['kline'][timestamp] = (
+                timestamp,timestamp+59,100.,101.,99.,100.,0,.3,30.,.2,20.,True,0)
+            sim._Simulation__updateAccount(timestamp)
+            while True:
+                sim._Simulation__processTradeHandlers(symbol,timestamp)
+                if not sim._Simulation__processTrades(symbol,timestamp): break
+                sim._Simulation__updateAccount(timestamp)
+            position['_tradeHandlers'].clear()
+            if index==0:
+                for _ in range(4): enqueue(.03,timestamp)
+            if index==1: enqueue(.08,timestamp)
+        self.assertEqual([log['quantity'] for log in sim._Simulation__tradeLogs],[.03,.03,.03,.01,.02,.08])
+        analysis = torch.zeros((1,4,32),device='cuda',dtype=torch.float64)
+        for slot in range(4):
+            analysis[0,0,slot*8:(slot+1)*8] = torch.tensor([1,1,.03,1,100,0,0,0],device='cuda',dtype=torch.float64)
+        analysis[0,1,:8] = torch.tensor([1,1,.08,1,100,0,0,0],device='cuda',dtype=torch.float64)
+        prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)
+        volumes = torch.tensor([[[.3,.2,0.]]*4],device='cuda',dtype=torch.float64)
+        definition = sim._Simulation__positions_def[symbol]
+        config = SymbolConfig(leverage=definition['leverage'],quantity_precision=definition['precisions']['quantity'],
+            price_precision=definition['precisions']['price'],quote_precision=definition['precisions']['quote'])
+        for bits in (32,64):
+            result = GPUSimulator().evaluate(prices,analysis,[[1.]], [config],strategy=order_batch_strategy(),
+                precision=bits,record_events=True,partial_limit_fills=True,liquidity=volumes)
+            quantities = [event['quantity'] for event in result.fill_events()]
+            self.assertEqual(len(quantities),6)
+            for actual,expected in zip(quantities,(.03,.03,.03,.01,.02,.08)):
+                self.assertAlmostEqual(actual,expected,places=6)
+
+    def test_limit_partial_fills_volume_cancel_expiry_market_and_overlap(self):
+        symbols = ('BTCUSDT',)
+        times = np.arange(12, dtype=np.int64) * 60 + 1767225600
+        prices = np.asarray([[[100., 101., 99., 100.]] * len(times)])
+        volumes = np.asarray([[[.407, .201, 0.]] * len(times)])
+        volumes[0, 2, 0] = np.nan
+        volumes[0, 6:8] = [.401, .131, 0.]
+        volumes[0, 8:10] = [0., 0., 0.]
+        volumes[0, 10] = [.407, .201, 2.]
+        batches = {0:[[1,1,1.,1,100.,0,0,0]],
+            2:[[4,1,0,0,0,0,0,0],[1,1,.6,1,100.,0,int(times[5]),0]],
+            5:[[3,-1,.4,1,100.,0,0,1]],
+            7:[[4,-1,0,0,0,0,0,0],[2,-1,0,0,0,0,0,1]],
+            8:[[1,1,.1,0,0,0,0,0]],9:[[3,-1,.1,1,100.,0,0,1]],
+            10:[[4,-1,0,0,0,0,0,0],[2,-1,0,0,0,0,0,1]]}
+        configs = [replace(_configs(symbols,1)[0], quantity_precision=2)]
+        simulation = create_cpu(symbols,times,configs,initial_balance=_INITIAL)
+        simulation._Simulation__partialLimitFills = True
+        position = simulation._Simulation__positions[symbols[0]]
+        pending = []
+        actions = {1:'ENTRY',2:'CLEAR',3:'EXIT',4:'CANCEL'}
+        for index,timestamp in enumerate(times):
+            timestamp = int(timestamp)
+            total,taker,source = volumes[0,index]
+            simulation._Simulation__data_raw[symbols[0]]['kline'][timestamp] = (
+                timestamp,timestamp+59,*prices[0,index],0,float(total),0.,float(taker),0.,True,int(source))
+            simulation._Simulation__handleKlines(timestamp)
+            while True:
+                simulation._Simulation__processTradeHandlers(symbols[0],timestamp)
+                if not simulation._Simulation__processTrades(symbols[0],timestamp):
+                    break
+                simulation._Simulation__updateAccount(timestamp)
+            simulation._Simulation__updateAccount(timestamp)
+            request = position['_orderCreationRequest']
+            pending.append(None if request is None else simulation._Simulation__orders[request['orderCode']]['quantity'])
+            position['_tradeHandlers'].clear()
+            for action,direction,size,kind,price,size_type,expiration,reduce_only in batches.get(index,()):
+                position['_tradeHandlers'].append(dict(type=actions[action],side='BUY' if direction>0 else 'SELL',
+                    orderType='LIMIT' if kind==1 else 'MARKET',tefVal=size,sizeType='QUANTITY',sizeValue=size,
+                    price=price or 100.,expiration=expiration or None,reduceOnly=bool(reduce_only),
+                    strategyID='example_momentum',tradeConfigurationCode=simulation._Simulation__positions_def[symbols[0]]['tradeConfigurationCode'],timestamp=timestamp))
+        logs = simulation._Simulation__tradeLogs
+        self.assertEqual([log['quantity'] for log in logs],[.2,.2,.2,.13,.13,.34,.1,.1])
+        self.assertEqual(pending[1:6],[.8,.8,.4,.2,None])
+        analysis = np.zeros((1,len(times),32))
+        for index,records in batches.items():
+            for slot,record in enumerate(records):
+                values = list(record)
+                if values[6]: values[6] -= int(times[index])
+                analysis[0,index,slot*8:(slot+1)*8] = values
+        gpu_prices = torch.as_tensor(prices,device='cuda',dtype=torch.float64)
+        gpu_analysis = torch.as_tensor(analysis,device='cuda',dtype=torch.float64)
+        gpu_times = torch.as_tensor(times,device='cuda',dtype=torch.int64)
+        liquidity = torch.as_tensor(volumes,device='cuda',dtype=torch.float64)
+        for bits in (32,64):
+            def evaluate(begin,end,continuation=None,nonfinal=False):
+                return GPUSimulator().evaluate(gpu_prices[:,begin:end],gpu_analysis[:,begin:end],[[1.]],configs,
+                    strategy=order_batch_strategy(),precision=bits,initial_balance=_INITIAL,record_events=True,
+                    timestamps=gpu_times[begin:end],partial_limit_fills=True,liquidity=liquidity[:,begin:end],
+                    continuation=continuation,return_continuation=nonfinal)
+            full = evaluate(0,len(times))
+            events = full.events[full.events[...,0]!=0].cpu().tolist()
+            self.assertEqual(len(events),len(logs))
+            for event,log in zip(events,logs):
+                self.assertEqual(int(times[int(event[1])]),log['timestamp'])
+                if bits==64:
+                    self.assertEqual(tuple(event[column] for column in (5,6,10,11,12,14)),
+                        tuple(log[field] for field in ('price','quantity','profit','tradingFee','totalQuantity','walletBalance')))
+                else:
+                    self.assertAlmostEqual(event[6],log['quantity'],places=6)
+            for split in (2,3,5,7,10,11):
+                with self.subTest(bits=bits,split=split):
+                    first = evaluate(0,split,nonfinal=True)
+                    last = evaluate(split-1,len(times),first.continuation)
+                    torch.testing.assert_close(last.stats,full.stats,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(last.positions,full.positions,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(torch.cat((first.account_history,last.account_history[1:])),
+                        full.account_history,rtol=0,atol=0,equal_nan=True)
+
     def test_partial_exit_counter_distinguishes_long_short_entries(self):
         logs = [dict(positionSymbol='TEST',totalQuantity=value)
                 for value in (-.4,-.6,-.3,0.,.5,.2,0.)]
@@ -135,7 +304,10 @@ class GPUExecutionMatrix(unittest.TestCase):
             from research.core.simulation.gpu.strategies import pathfinder_strategy
             strategy = lambda: pathfinder_strategy(_PROJECT)
         strategy = strategy()
+        import time
+        cpu_start = time.perf_counter()
         simulation,cpu_path,pending,cpu_accounts,transitions = _cpu(symbols,times,prices,analysis,parameters,configs,name,initial,batches)
+        cpu_seconds = time.perf_counter() - cpu_start
         gpu_prices = torch.as_tensor(prices,device='cuda',dtype=torch.float64)
         gpu_analysis = torch.as_tensor(analysis,device='cuda',dtype=torch.float64)
         gpu_parameters = torch.as_tensor(parameters[None],device='cuda',dtype=torch.float64)
@@ -143,9 +315,15 @@ class GPUExecutionMatrix(unittest.TestCase):
         def evaluate(bits, length=None):
             length = len(times) if length is None else length
             trace = torch.empty((length,len(symbols)+2),device='cuda',dtype=torch.float64)
+            torch.cuda.synchronize()
+            tick = time.perf_counter()
             result = GPUSimulator().evaluate(gpu_prices[:,:length],gpu_analysis[:,:length],gpu_parameters,configs,strategy=strategy,
                 precision=bits,operation='simulation',initial_balance=initial,record_events=True,
                 timestamps=device_times[:length],trace=trace)
+            torch.cuda.synchronize()
+            if dataset=='long_market':
+                _emit('LONG_EXECUTION_TIME',strategy=name,bits=bits,gpu_seconds=time.perf_counter()-tick,
+                      cpu_with_diagnostics_seconds=cpu_seconds,bars=length,symbols=symbols)
             return result,trace.cpu().numpy()[:,[0,-1,*range(1,len(symbols)+1)]]
         reference,fp64_path = evaluate(64)
         np.testing.assert_array_equal(fp64_path,cpu_path)
@@ -218,6 +396,7 @@ class GPUExecutionMatrix(unittest.TestCase):
             left,right = keys(actual_events),keys(reference_events)
             event_differences = sum(a!=b for a,b in zip(left,right))+abs(len(left)-len(right))
             _emit('PRECISION_MATRIX',dataset=dataset,strategy=name,bits=bits,bars=len(times),reference='FP64_GPU',
+                wallet_final=float(path[-1,1]),wallet_reference=float(fp64_path[-1,1]),
                 trades_fp64=int(fp64_path[-1,0]),trades=int(path[-1,0]),
                 wallet_final_abs=float(differences[-1,1]),wallet_path_max_abs=float(differences[:,1].max()),
                 wallet_path_max_relative=float((differences[:,1]/np.maximum(np.abs(fp64_path[:,1]),1e-12)).max()),
@@ -334,3 +513,25 @@ class GPUExecutionMatrix(unittest.TestCase):
             with self.subTest(strategy=name):
                 analysis,parameters = inputs(name,symbols,times,prices)
                 self._matrix('market',name,symbols,times,prices,analysis,parameters,configs)
+
+    @unittest.skipUnless(os.environ.get('ATM_EXECUTION_LONG')=='confirm' and
+                         os.environ.get('ATM_PORTFOLIO_TEST')=='confirm','Opt-in read-only 60-day replay')
+    def test_long_mixed_margin_execution(self):
+        """Hold strategy inputs fixed to isolate execution and precision on real OHLC."""
+        from gpu_portfolio_data import SYMBOLS, _history, inputs
+        times = 1719792000+np.arange(86401,dtype=np.int64)*60
+        data, configs = [], []
+        for index,symbol in enumerate(SYMBOLS):
+            chunks = []
+            for begin,end in ((0,43200),(43200,86401)):
+                block,config,_,raw = _history(symbol,int(times[begin]),end-begin)
+                chunks.append(block)
+                _history.cache_clear()
+                del raw
+            data.append(np.concatenate(chunks))
+            configs.append(replace(config,isolated=index%2==0))
+        prices = np.stack(data)
+        for name in ('target','momentum'):
+            with self.subTest(strategy=name):
+                analysis,parameters = inputs(name,SYMBOLS,times,prices)
+                self._matrix('long_market',name,SYMBOLS,times,prices,analysis,parameters,configs)

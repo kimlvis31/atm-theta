@@ -152,13 +152,17 @@ def _validate(data):
     dataRanges describe locally available inclusive ranges, in chronological order.
     Their availability is ultimately checked by the existing data manager/worker.
     """
-    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision', 'analysisExport'))
+    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision', 'analysisExport', 'partialLimitFills'))
     if data.get('device', 'CPU') not in ('CPU', 'GPU'):
         _error('device', 'must be CPU or GPU')
     if 'analysisExport' in data and data['analysisExport'] is not False:
         _error('analysisExport', 'analysis export is no longer supported')
     result = copy.deepcopy(data)
     result.pop('analysisExport', None)
+    if 'partialLimitFills' in result:
+        _boolean(result['partialLimitFills'], 'partialLimitFills')
+        if not result['partialLimitFills']:
+            result.pop('partialLimitFills')
     if data.get('device', 'CPU') == 'GPU':
         from research.core.simulation.gpu.precision import resolve_precision
         result['precision'] = resolve_precision('simulation', data.get('precision'))
@@ -366,6 +370,10 @@ async def _prompt(ask):
     template['positions']['BTCUSDT']['dataRanges'] = {target: ([result['simulationRange'].copy()] if target == 'kline' else None) for target in _TARGETS}
     template['positions']['BTCUSDT']['firstOpenTSs'] = {target: (result['simulationRange'][0] if target == 'kline' else None) for target in _TARGETS}
     result['considerSlippage'] = await typed('considerSlippage true/false', True)
+    partial = await typed('partialLimitFills (LIMIT: current-bar opposite taker volume; MARKET unchanged; default OFF) true/false', False)
+    _boolean(partial, 'partialLimitFills')
+    if partial:
+        result['partialLimitFills'] = True
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     if result['device'] == 'GPU':
         result['precision'] = await text('GPU precision FP16/FP32/FP64', 'FP64')

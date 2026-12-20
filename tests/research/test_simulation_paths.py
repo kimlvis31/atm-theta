@@ -329,6 +329,35 @@ class DenseMarketInputTests(unittest.TestCase):
 
 
 class SimulationPathsTests(unittest.TestCase):
+    def testPartialLimitSettingRunsThroughCpuWorkerAndSavedConfiguration(self):
+        from research.core.cli.simulation_input import validate
+        params = _configuration(ticks=48,orderType='LIMIT')
+        params['partialLimitFills'] = True
+        rows = _rows(48)
+        rows['kline'] = [row[:7] + (.3,row[8],.2) + row[10:] for row in rows['kline']]
+        ipc = _MemoryIPC(rows)
+        sim = self.current.Simulation(path_project=str(_PROJECT),simulatorIndex=0,creationTime=_BEGIN,ipcA=ipc,**params)
+        sim.start()
+        ipc.respond()
+        _complete(sim,ipc)
+        saved = next(payload for _,function,payload in ipc.requests if function=='saveSimulationData')
+        from research.core.simulation.results.result_store import writeResult,readResult
+        stream = io.BytesIO()
+        writeResult(stream,saved['simulationCode'],saved)
+        stream.seek(0)
+        saved = readResult(stream)['result']
+        self.assertIs(saved['partialLimitFills'],True)
+        self.assertTrue(saved['tradeLogs'])
+        totals = Counter()
+        for log in saved['tradeLogs']:
+            totals[log['timestamp'],log['side']] += log['quantity']
+        for (_,side),quantity in totals.items():
+            self.assertLessEqual(quantity,.1 if side=='BUY' else .2)
+        source = json.loads((_PROJECT / 'scripts/research/simulation/example.json').read_text(encoding='utf-8'))
+        source['partialLimitFills'] = saved['partialLimitFills']
+        reloaded = validate(json.loads(json.dumps(source)))
+        self.assertIs(reloaded['partialLimitFills'],True)
+
     @classmethod
     def setUpClass(cls):
         cls.original = _originalModule()

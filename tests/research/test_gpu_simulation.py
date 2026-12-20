@@ -78,6 +78,43 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_partial_limit_generic_intent_inheritance_and_explicit_type(self):
+        prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)
+        analysis = torch.zeros((1,4,1),device='cuda',dtype=torch.float64)
+        volumes = torch.tensor([[[.3,.2,0.]]*4],device='cuda',dtype=torch.float64)
+        for configured,explicit,expected in (('LIMIT',None,[.1,.1,.1]),('LIMIT',0,[.3]),
+                ('MARKET',1,[.1,.1,.1]),('ADAPTIVE',None,[.1,.1,.1])):
+            source = '''
+__device__ void strategy_intent(const real* prices,const real* analysis,const real* parameters,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
+ if(state[0]!=0) return;
+ state[0]=1;order->action=1;order->direction=1;order->quantity=parameters[0];
+ EXPLICIT_TYPE
+}'''.replace('EXPLICIT_TYPE','' if explicit is None else 'order->order_type='+str(explicit)+';order->price=100;')
+            strategy = CUDAStrategy('partial_intent_fixture',source,1,1,1,contract='intent')
+            for bits in (32,64):
+                with self.subTest(configured=configured,explicit=explicit,bits=bits):
+                    result = GPUSimulator().evaluate(prices,analysis,[[.3]],
+                        [SymbolConfig(order_type=configured,quantity_precision=2)],strategy=strategy,
+                        precision=bits,record_events=True,partial_limit_fills=True,liquidity=volumes)
+                    quantities = [event['quantity'] for event in result.fill_events()]
+                    self.assertEqual(len(quantities),len(expected))
+                    for actual,reference in zip(quantities,expected):
+                        self.assertAlmostEqual(actual,reference,places=6)
+
+    def test_partial_limit_target_keeps_legacy_one_bar_order_lifetime(self):
+        prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)
+        analysis = torch.tensor([[[1.,.5],[1.,.5],[1.,0.],[1.,0.]]],device='cuda',dtype=torch.float64)
+        volumes = torch.tensor([[[.3,.2,0.]]*4],device='cuda',dtype=torch.float64)
+        for bits in (32,64):
+            result = GPUSimulator().evaluate(prices,analysis,[[1.]],
+                [SymbolConfig(order_type='LIMIT',quantity_precision=2)],precision=bits,
+                record_events=True,partial_limit_fills=True,liquidity=volumes)
+            events = result.fill_events()
+            self.assertEqual([event['side'] for event in events],['BUY','BUY','SELL'])
+            for event,expected in zip(events,(.1,.1,.2)):
+                self.assertAlmostEqual(event['quantity'],expected,places=6)
+
     def _assert_streaming_splits(self, prices, analysis, candidates, configs, strategy, bits,
                                  _expect_liquidation=False, **kwargs):
         """Compare every boundary and repeated two-bar windows with one launch."""
@@ -380,16 +417,25 @@ class GPUSimulationTests(unittest.TestCase):
         forbidden.add(strategy.evaluateTradingDecision.__code__)
         forbidden.update(getattr(aggregators, 'aggregator_' + name).__code__
                          for name in ('kline', 'depth', 'aggTrade', 'metric'))
-        cases = ('empty', 'stop', 'liquidation', 'export', 'higher_export')
+        cases = ('empty', 'stop', 'liquidation', 'export', 'higher_export', 'partial_market',
+                 'partial_limit', 'partial_adaptive', 'partial_stop', 'partial_liquidation')
         for case in cases:
             with self.subTest(case = case):
                 ticks = 67
-                params = fixture._configuration(ticks = ticks, stop = .002 if case == 'stop' else None,
-                                                export = case.endswith('export'))
+                params = fixture._configuration(ticks = ticks, stop = .002 if case in ('stop','partial_stop') else None,
+                                                export = case.endswith('export'),
+                                                orderType = 'LIMIT' if case in ('partial_limit','partial_stop','partial_liquidation') else 'MARKET')
                 data = fixture._rows(ticks)
-                if case in ('stop', 'liquidation'):
+                if case.startswith('partial_'):
+                    params['partialLimitFills'] = True
+                if case == 'partial_market':
+                    data['kline'] = [tuple(None if column in (7, 9) else value for column,value in enumerate(row))
+                                     for row in data['kline']]
+                elif case.startswith('partial_'):
+                    data['kline'] = [row[:7] + (.3,row[8],.2) + row[10:] for row in data['kline']]
+                if case in ('stop', 'liquidation', 'partial_stop', 'partial_liquidation'):
                     kline = list(data['kline'][6])
-                    kline[4] = 1. if case == 'liquidation' else 99.
+                    kline[4] = 1. if case.endswith('liquidation') else 99.
                     data['kline'][6] = tuple(kline)
                 if case == 'higher_export':
                     configs = params['currencyAnalysisConfigurations']['SMA20']
@@ -397,7 +443,9 @@ class GPUSimulationTests(unittest.TestCase):
                 for tc in params['tradeConfigurations'].values():
                     tc.update(strategyType = 'example_momentum',
                               strategyParams = {'threshold': .5 if case == 'empty' else .0001,
-                                                'quantity': .001})
+                                                'quantity': .3 if case.startswith('partial_') and case != 'partial_market' else .001})
+                    if case == 'partial_adaptive':
+                        tc.update(orderType='ADAPTIVE',orderOffset=.0005)
                 outputs, exports = [], []
                 for device in ('CPU', 'GPU'):
                     ipc = fixture._MemoryIPC(data)
@@ -428,11 +476,16 @@ class GPUSimulationTests(unittest.TestCase):
                         self.assertIn('__updateAccount', calls)
                     saved = [p for _, name, p in ipc.requests if name == 'saveSimulationData']
                     self.assertEqual(len(saved), 1)
+                    if case.startswith('partial_'):
+                        self.assertIs(saved[0]['partialLimitFills'], True)
+                        self.assertTrue(saved[0]['tradeLogs'])
+                    else:
+                        self.assertNotIn('partialLimitFills', saved[0])
                     outputs.append(saved[0])
                 if case == 'empty':
                     self.assertEqual(outputs[0]['tradeLogs'], [])
-                if case in ('liquidation', 'stop'):
-                    self.assertIn('LIQUIDATION' if case == 'liquidation' else 'FSLIMMED',
+                if case in ('liquidation', 'stop', 'partial_stop', 'partial_liquidation'):
+                    self.assertIn('LIQUIDATION' if case.endswith('liquidation') else 'FSLIMMED',
                                   [log['logicSource'] for log in outputs[0]['tradeLogs']])
                 for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
                     self.assertEqual(outputs[0][field], outputs[1][field], (case, field))
