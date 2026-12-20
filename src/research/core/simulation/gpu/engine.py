@@ -314,7 +314,8 @@ class GPUSimulator:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
         require_precision(operation,engine_bits,device=prices.device)
         require_precision('simulation',64,device=prices.device)
-        require_precision(operation,analysis_bits,device=prices.device)
+        # Indicators are already computed tensors. Their module-owned arithmetic
+        # capability is checked when their CUDA kernels are compiled.
         symbols, bars, _ = prices.shape
         if continuing and bar_offset+bars > 2147483647:
             raise ValueError('Continuation exceeds CUDA int32 bar index range')

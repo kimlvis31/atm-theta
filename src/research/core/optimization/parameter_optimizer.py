@@ -587,7 +587,7 @@ class SimulationObjective:
         if not self._precisionChecked:
             require_precision('optimization',self.enginePrecision,device=candidates.device)
             require_precision('simulation',self.precisionGroups.engine_carrier,device=candidates.device)
-            require_precision('optimization', self.precision, device = candidates.device)
+            require_precision('optimization', self.precisionGroups.analysis_carrier, device = candidates.device)
             from ..simulation.gpu.strategy_precision import require_strategy_precision
             from ..simulation.gpu.strategies import target_strategy
             require_strategy_precision(self.strategy or target_strategy(), self.enginePrecision)
@@ -846,7 +846,8 @@ class ParameterOptimizer:
         batches and raises OptimizationCancelled without changing live services.
         """
         if self.device.type == 'cuda':
-            require_precision('optimization', self.precision, device = self.device)
+            required = self.objective.enginePrecision if isinstance(self.objective, SimulationObjective) else self.precision
+            require_precision('optimization', required, device = self.device)
             if isinstance(self.objective, SimulationObjective):
                 from ..simulation.gpu.strategy_precision import require_strategy_precision
                 from ..simulation.gpu.strategies import target_strategy

@@ -63,8 +63,10 @@ def _require_job_precision(job, kind):
     from ..simulation.gpu.precision import require_precision
     from ..simulation.gpu.strategy_precision import require_strategy_precision
     groups=_job_precision_groups(job['input'],kind,announce=True)
-    require_precision(kind,groups.analysis)
-    if groups.engine!=groups.analysis:
+    # Module dispatch checks its effective arithmetic precision. The requested
+    # analysis selection alone does not imply any native FP16 work will run.
+    require_precision(kind,groups.analysis_carrier)
+    if groups.engine!=groups.analysis_carrier:
         require_precision(kind,groups.engine)
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():

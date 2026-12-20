@@ -391,6 +391,11 @@ def load_market(job, ipc, should_stop=None):
                         'indicator', get_plugin(target.split('_')[0]).FIELDS[0], target.split('_')[0], tuple(parameters.items()), closed=False))
                 else:
                     preparationFeatures.append(FeatureSpec('_dependency_' + str(len(preparationFeatures)), interval, target, 2, closed=False))
+    from ..simulation.analysis_precision import announce_analysis_precision
+    if data['strategy'] != 'sma':
+        announce_analysis_precision(selectedPrecision, {symbol: features for symbol in data['symbols']},
+            analysis_parameters={symbol: settings for symbol in data['symbols']},
+            combined={symbol: combined for symbol in data['symbols']}, models=models)
     targets = {'kline'}
     if data.get('considerSlippage', False):
         targets.add('depth')
@@ -508,7 +513,7 @@ def load_market(job, ipc, should_stop=None):
                                      execution_scope=job.get('_executionScope'),analysis_precision=selectedPrecision)
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
-def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None):
+def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None,announce_precision=True):
     from collections import OrderedDict
     from threading import Lock
     import torch
@@ -516,6 +521,11 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
     from ..simulation.gpu.streaming import IndicatorContinuation
     symbols = tuple(symbols)
     dataPrecision = (64 if prices.dtype == torch.float64 else 32) if analysis_precision is None else analysis_precision
+    from ..simulation.analysis_precision import announce_analysis_precision
+    from ..simulation.gpu.plugins import effective_analysis_precision
+    if announce_precision:
+        announce_analysis_precision(dataPrecision, codes=('SMA',))
+    dataPrecision = effective_analysis_precision('SMA', dataPrecision)
     analysis_dtype=torch.float64 if dataPrecision==64 else torch.float32
     caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=dataPrecision, max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
     histories = [OrderedDict() for symbol in symbols]

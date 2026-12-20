@@ -85,6 +85,18 @@ class ProfileModel:
 
 
 class PrecisionProfileStatistics(unittest.TestCase):
+    def test_all_module_minimum_precision_declarations_and_effective_modes(self):
+        from research.core.simulation.gpu.plugins import plugins,minimum_analysis_precision,effective_analysis_precision
+        expected={code:32 for code in settings()}
+        expected['NNA']=8
+        self.assertEqual(set(expected),set(_PACKAGES)|{'NNA'})
+        for code,floor in expected.items():
+            with self.subTest(module=code):
+                self.assertEqual(plugins()[code].MIN_PRECISION,floor)
+                self.assertEqual(minimum_analysis_precision(code),floor)
+                for requested in ((8,16,32) if code=='NNA' else (16,32,64)):
+                    self.assertEqual(effective_analysis_precision(code,requested),max(floor,requested))
+
     def test_ranges_distinguish_missing_overflow_and_nonzero_values_rounded_to_zero(self):
         report = precision_range(torch.tensor([0.,1.,65504.,70000.,2.**-26,float('nan'),float('inf'),-1.],dtype=torch.float64))
         self.assertEqual((report['finite'],report['nan'],report['infinite']),(6,1,1))
@@ -134,6 +146,8 @@ class IndicatorCoverage(unittest.TestCase):
 
 def ordinary_scalar_reference(code,parameters,rows,precision,*,tag='scalar',inspect_ptx=False,precisions=None):
     """Compile the module's canonical scalar body without a cache/stream adapter."""
+    if precision not in (32,64):
+        raise ValueError('Independent production reference requires explicit FP32 or FP64')
     import ctypes
     from unittest import mock
     from research.core.simulation.gpu.analysis import AnalysisCache,_HEADER
@@ -151,9 +165,6 @@ def ordinary_scalar_reference(code,parameters,rows,precision,*,tag='scalar',insp
     values=torch.tensor(packed,device='cuda',dtype=dtype)
     path=get_plugin(code).PATH/'analysis.cu'
     source='typedef '+('double' if precision==64 else 'float')+' real;\n'+_HEADER+path.read_text(encoding='utf-8')
-    if precision==16:
-        from research.core.simulation.gpu.analysis_fp16 import apply_fp16_source
-        source=apply_fp16_source(source,code,kind='scalar')
     # A comment distinguishes this independent scalar witness from modules
     # already compiled by production; it changes no operands or instructions.
     source+='\n// independent ordinary indicator witness '+str(tag)+' '+code+' '+str(precision)+'\n'
@@ -194,7 +205,7 @@ def ordinary_protected_rows(bars=256,*,scale=4096.):
 
 
 @unittest.skipUnless(torch.cuda.is_available(),'CUDA required; no CPU fallback')
-class NativeOrdinaryFP16Tests(unittest.TestCase):
+class NativeFP16PrimitiveTests(unittest.TestCase):
     def _primitive_outputs(self,values):
         import ctypes
         from research.core.simulation.gpu.analysis_fp16 import half_source
@@ -249,8 +260,9 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
         with self.assertRaisesRegex(OverflowError,'IEEE FP16'):
             validate_fp16_result(overflow,'primitive overflow witness')
 
-    def test_all_15_modules_emit_real_half_arithmetic_and_match_scalar_streams(self):
-        import re
+@unittest.skipUnless(torch.cuda.is_available(),'CUDA required; no CPU fallback')
+class IndicatorMinimumPrecisionTests(unittest.TestCase):
+    def test_fp16_requests_all_15_modules_match_fp32_scalar_cache_parallel_chunks_and_previews(self):
         from research.core.simulation.gpu.analysis import AnalysisCache
         from research.core.simulation.gpu.parallel_analysis import ParallelIndicatorKernel
         cases={code:parameters for code,parameters in settings().items() if code not in ('IVP','NNA')}
@@ -259,12 +271,7 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
         tables=cudaTables(rows,32)
         for code,parameters in cases.items():
             with self.subTest(module=code):
-                expected,assembly=ordinary_scalar_reference(code,parameters,rows,16,tag=self.id(),inspect_ptx=True)
-                self.assertEqual(len(assembly),1,'The independent native witness must compile on this device')
-                # Conversion alone cannot satisfy this: inspect arithmetic PTX
-                # emitted for the actual module's scalar kernel.
-                half_operations=re.findall(r'\b(?:add|sub|mul|fma|min|max)(?:\.[A-Za-z0-9_]+)*\.f16(?:x2)?\b',assembly[0])
-                self.assertGreater(len(half_operations),0,'No native FP16 arithmetic emitted for '+code)
+                expected,_=ordinary_scalar_reference(code,parameters,rows,32,tag=self.id())
                 cache=AnalysisCache({0:tables},PRECISIONS,precision=16)
                 try:
                     cached=cache.get(0,code,parameters)
@@ -272,6 +279,7 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
                         torch.testing.assert_close(cached[field],expected[field],rtol=0,atol=0,equal_nan=True)
                 finally:cache.clear()
                 actual=IndicatorContinuation(code,parameters,PRECISIONS,precision=16,device='cuda',max_bytes=64*2**20)
+                self.assertEqual(actual.precision,32)
                 self.assertIsInstance(actual.kernel,ParallelIndicatorKernel)
                 chunks={field:[] for field in expected}
                 begin=0
@@ -292,7 +300,7 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
                 self.assertIsNotNone(actual.kernel.stages,'Fixture must execute the parallel stages')
                 for field in expected:
                     torch.testing.assert_close(torch.cat(chunks[field]),expected[field],rtol=0,atol=0,equal_nan=True)
-                print('NATIVE_HALF_INDICATOR',json.dumps(dict(module=code,bars=256,native_arithmetic_instructions=len(half_operations),
+                print('MINIMUM_PRECISION_INDICATOR',json.dumps(dict(module=code,bars=256,requested=16,effective=32,
                     scalar_cache_exact=True,parallel_chunk_preview_exact=True,output_dtype='torch.float32')),
                     flush=True)
 
@@ -313,29 +321,35 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
                             torch.testing.assert_close(actual[field],expected[field],rtol=0,atol=0,equal_nan=True)
             finally:cache.clear()
 
-    def test_half_preserves_timestamps_and_reports_unrepresentable_prices(self):
+    def test_fp16_request_preserves_timestamps_and_large_prices_at_fp32(self):
         from research.core.simulation.gpu.analysis import AnalysisCache
         rows=ordinary_protected_rows(48,scale=1.)
         tables=cudaTables(rows,32)
         cache=AnalysisCache({0:tables},PRECISIONS,precision=16)
         try:
             output=cache.get(0,'SWING',{'swingRange':.02})
+            reference,_=ordinary_scalar_reference('SWING',{'swingRange':.02},rows,32,tag=self.id())
+            for field in reference:
+                torch.testing.assert_close(output[field],reference[field],rtol=0,atol=0,equal_nan=True)
             times=output['LSTIMESTAMP']
             times=times[torch.isfinite(times)]
             self.assertGreater(len(times),0)
             self.assertTrue(bool(torch.isin(times,tables['kline'][:,0]).all()))
             self.assertTrue(bool((times>65504).all()))
         finally:cache.clear()
-        large=cudaTables(ordinary_protected_rows(16),32)
+        large_rows=ordinary_protected_rows(16)
+        large=cudaTables(large_rows,32)
         cache=AnalysisCache({0:large},PRECISIONS,precision=16)
         try:
-            # PSAR copies its first high/low into an output: IEEE conversion
-            # cannot represent this input, rather than preserving its exponent.
-            with self.assertRaisesRegex(OverflowError,'IEEE FP16'):
-                cache.get(0,'PSAR',dict(start=.02,acceleration=.005,maximum=.2))
+            parameters=dict(start=.02,acceleration=.005,maximum=.2)
+            output=cache.get(0,'PSAR',parameters)
+            expected,_=ordinary_scalar_reference('PSAR',parameters,large_rows,32,tag=self.id())
+            for field in expected:
+                torch.testing.assert_close(output[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                self.assertFalse(bool(torch.isinf(output[field]).any()))
         finally:cache.clear()
 
-    def test_analysis_half_keeps_engine_market_precision_independent(self):
+    def test_fp16_request_keeps_engine_market_precision_independent(self):
         from research.core.simulation.gpu.pipeline import prepare_market
         rows=ordinary_protected_rows(8)
         specs=(FeatureSpec('close',0,'kline',5),)
@@ -355,14 +369,14 @@ extern "C" __global__ void native_half_primitive_witness(const float* input,floa
 
 @unittest.skipUnless(torch.cuda.is_available(),'CUDA required; no CPU fallback')
 class WMARecurrenceTests(unittest.TestCase):
-    def test_half_wma_uses_original_ordered_moving_sums(self):
+    def test_fp16_request_wma_uses_original_fp32_ordered_moving_sums(self):
         rows=marketRows(48)
         samples=3
-        prices=[torch.tensor(row[5],dtype=torch.float16) for row in rows['kline'].values()]
-        denominator=torch.tensor(float(samples),dtype=torch.float16)*(samples+1)/2
+        prices=[torch.tensor(row[5],dtype=torch.float32) for row in rows['kline'].values()]
+        denominator=torch.tensor(float(samples),dtype=torch.float32)*(samples+1)/2
         expected=[float('nan')]*(samples-1)
-        simple=torch.tensor(0.,dtype=torch.float16)
-        weighted=torch.tensor(0.,dtype=torch.float16)
+        simple=torch.tensor(0.,dtype=torch.float32)
+        weighted=torch.tensor(0.,dtype=torch.float32)
         for j in range(samples):
             simple=simple+prices[samples-1-j]
             weighted=weighted+prices[samples-1-j]*(samples-j)
@@ -372,7 +386,7 @@ class WMARecurrenceTests(unittest.TestCase):
                 simple=(simple-prices[index-samples])+prices[index]
                 weighted=(weighted-previous)+samples*prices[index]
             average=weighted/denominator
-            expected.append(float(torch.tensor(round(float(average),PRECISIONS['price']),dtype=torch.float16)))
+            expected.append(float(torch.tensor(round(float(average),PRECISIONS['price']),dtype=torch.float32)))
         reference=torch.tensor(expected,device='cuda',dtype=torch.float32)
         tables=cudaTables(rows,32)
         engine=IndicatorContinuation('WMA',{'nSamples':samples},PRECISIONS,
@@ -465,7 +479,7 @@ class IndicatorProfile(unittest.TestCase):
                         self.multi('NNA', precision, {'NNA': params}, rows, model)
                         continue
                     def run():
-                        options = dict(precision = precision if code == 'IVP' else carrier, device = 'cuda', max_bytes = 128 * 1024 * 1024)
+                        options = dict(precision = precision, device = 'cuda', max_bytes = 128 * 1024 * 1024)
                         engine = (StreamingIVP(params, PRECISIONS, **options) if code == 'IVP' else
                                   IndicatorContinuation(code, params, PRECISIONS, **options))
                         return engine.advance(ivp_tables if code == 'IVP' else tables)
@@ -498,7 +512,7 @@ class IndicatorProfile(unittest.TestCase):
         print('PRECISION_INPUT_RANGE',json.dumps(raw_ranges,sort_keys=True,allow_nan=False),flush=True)
         print('PRECISION_SCOPE','unchanged production StreamingAnalysis.prepare; timing includes preparation and cleanup; '
               'checkpoint copies/casts/errors excluded from timing; half probes are observations only; '
-              'ordinary requested16 computes32; IVP half coefficients/FP32 accumulation/FP64 grid; '
+              'ordinary and IVP requested16 compute32; IVP retains FP64 price grid; '
               'NNA ProfileModel inference remains FP32 in every mode; no hidden-register range claim',flush=True)
         for code,parameters in cases.items():
             if only not in (None,'ALL',code): continue

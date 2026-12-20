@@ -1,6 +1,7 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'NNA'
+MIN_PRECISION = 8
 FIELDS = ('NNA',)
 REQUIRED = ('kline',)
 STATE = ()

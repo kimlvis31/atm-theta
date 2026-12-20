@@ -14,6 +14,36 @@ PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
 
 
 class StreamingEligibilityTests(unittest.TestCase):
+    def test_module_minimum_precision_preserves_requests_and_rejects_unknown_codes(self):
+        from types import SimpleNamespace
+        from research.core.simulation.gpu.plugins import (plugins, minimum_analysis_precision,
+                                                         effective_analysis_precision)
+        self.assertEqual(len(plugins()), 17)
+        for code in plugins():
+            with self.subTest(code=code):
+                self.assertEqual(minimum_analysis_precision(code), 8 if code == 'NNA' else 32)
+                self.assertEqual(effective_analysis_precision(code, 16), 16 if code == 'NNA' else 32)
+                self.assertEqual(effective_analysis_precision(code, 32), 32)
+                if code == 'NNA':
+                    self.assertEqual(effective_analysis_precision(code, 8), 8)
+                    with self.assertRaises(ValueError):
+                        effective_analysis_precision(code, 64)
+                else:
+                    self.assertEqual(effective_analysis_precision(code, 64), 64)
+        with self.assertRaises(NotImplementedError):
+            effective_analysis_precision('unknown', 16)
+        for invalid in (8, True, '16', None):
+            with self.assertRaises(ValueError):
+                effective_analysis_precision('SMA', invalid)
+        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace()):
+            self.assertEqual(effective_analysis_precision('external', 16), 32)
+        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace(MIN_PRECISION=16)):
+            self.assertEqual(effective_analysis_precision('external', 16), 16)
+            self.assertEqual(effective_analysis_precision('external', 64), 64)
+        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace(MIN_PRECISION=8)):
+            with self.assertRaises(ValueError):
+                effective_analysis_precision('external', 16)
+
     def test_engine_input_dtype_is_independent_from_analysis_dtype(self):
         from research.core.simulation.gpu.pipeline import _price_dtype
         for analysis in (16,32,64):
@@ -110,7 +140,7 @@ def marketRows(bars = 160, step = 60, missing = False):
 
 
 def cudaTables(tables, precision = 64):
-    dtype = torch.float32 if precision == 32 else torch.float64
+    dtype = torch.float64 if precision == 64 else torch.float32
     return {name: torch.tensor([[float('nan') if value is None else value for value in row]
                                for row in rows.values()], dtype = dtype, device = 'cuda')
             for name, rows in tables.items()}
@@ -215,14 +245,20 @@ class GPUStreamingAnalysisTests(unittest.TestCase):
                   ('PSAR', {'start': .02, 'acceleration': .005, 'maximum': .2}),
                   ('SWING', {'swingRange': .02}),
                   ('TPD', {'viewLength': 4, 'nSamples': 7, 'nSamplesMA': 5})]
-        for precision in (32, 64):
+        for precision in (16, 32, 64):
             tables = cudaTables(marketRows(bars = 160, missing = True), precision)
             cache = AnalysisCache({0: tables}, PRECISIONS, precision = precision)
+            fp32_cache = AnalysisCache({0: tables}, PRECISIONS, precision = 32) if precision == 16 else None
             for code, parameters in cases:
                 with self.subTest(precision = precision, analysis = code, parameters = parameters):
                     expected = cache.get(0, code, parameters)
+                    if fp32_cache is not None:
+                        fp32_expected = fp32_cache.get(0, code, parameters)
+                        for name in expected:
+                            torch.testing.assert_close(expected[name], fp32_expected[name], rtol=0, atol=0, equal_nan=True)
                     stream = IndicatorContinuation(code, parameters, PRECISIONS, precision = precision,
                         device = 'cuda', max_bytes = 64 * 1024 * 1024)
+                    self.assertEqual(stream.precision, 64 if precision == 64 else 32)
                     pieces = {name: [] for name in expected}
                     start = 0
                     for stop in (1, 2, 4, 7, 10, 13, 21, 22, 84, 159, 160):
@@ -425,9 +461,12 @@ extern "C" __global__ void test_round(const double *values,double *output,int co
                     row[column] *= 1.2
         tables = cudaTables(rows)
         profiles = []
+        histories = []
         for precision in (16, 32, 64):
             expected = precompute_ivp_hybrid(tables['kline'], PRECISIONS, parameters, precision=precision)
             stream = StreamingIVP(parameters, PRECISIONS, precision=precision, device='cuda', max_bytes=64*1024*1024)
+            self.assertEqual(stream.precision, 64 if precision == 64 else 32)
+            histories.append(expected)
             pieces = {name: [] for name in expected}
             start = 0
             for stop in (4, 5, 19, 35, 36, 80):
@@ -446,6 +485,9 @@ extern "C" __global__ void test_round(const double *values,double *output,int co
                 for value in expected[name].cpu().tolist():
                     if math.isfinite(value):
                         self.assertEqual(value, round(value, PRECISIONS['price']))
+        torch.testing.assert_close(profiles[0], profiles[1], rtol=0, atol=0, equal_nan=True)
+        for name in histories[0]:
+            torch.testing.assert_close(histories[0][name], histories[1][name], rtol=0, atol=0, equal_nan=True)
         self.assertFalse(torch.equal(profiles[0], profiles[2]))
         self.assertFalse(torch.equal(profiles[1], profiles[2]))
 
@@ -1673,8 +1715,10 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
             for code, parameters in cases:
                 # Compile the existing scalar continuation directly as the
                 # reference; product code and canonical kernels are unchanged.
-                source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(code)
-                if precision==16:
+                from research.core.simulation.gpu.plugins import effective_analysis_precision
+                effective = effective_analysis_precision(code, precision)
+                source = 'typedef ' + ('double' if effective == 64 else 'float') + ' real;\n' + _continuation_source(code)
+                if effective==16:
                     from research.core.simulation.gpu.analysis_fp16 import apply_fp16_source
                     source=apply_fp16_source(source,code,kind='continuation')
                 serial_kernel = compile_kernel(source, 'generate_analysis', device = 'cuda')
@@ -1956,6 +2000,8 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
         candidate=torch.tensor([[.5001],[.6]],device='cuda',dtype=torch.float64)
         raw=marketRows(16)
         feature=(FeatureSpec('mean',0,'indicator','SMA','SMA',(('nSamples',2),)),)
+        fp32_features=build_analysis({'BTCUSDT':raw},{'BTCUSDT':PRECISIONS},feature,
+            precision=32,engine_precision=64).features
         cases=[('simulation',engine,analysis,coefficient,inference) for engine in (32,64)
             for analysis in (16,32,64) if analysis<=engine
             for coefficient in (16,32,64) if coefficient<=engine for inference in (8,16,32)]
@@ -1996,6 +2042,8 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                     precision=analysis,engine_precision=engine)
                 self.assertEqual(prepared.prices.dtype,torch.float64 if engine==64 else torch.float32)
                 self.assertEqual(prepared.features.dtype,torch.float64 if analysis==64 else torch.float32)
+                if analysis in (16,32):
+                    torch.testing.assert_close(prepared.features,fp32_features,rtol=0,atol=0,equal_nan=True)
                 inputs=prepared.prices[0,:,3:4].to(torch.float32)
                 scores=precompute_nna(models[inference],inputs,precision=analysis,batch_size=8)['NNA']
                 self.assertEqual(models[inference].inference_precision,inference)

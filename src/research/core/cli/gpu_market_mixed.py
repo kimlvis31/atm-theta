@@ -98,13 +98,15 @@ def build_local_sma(job, prices, analysis, raw_by_symbol):
     symbols = tuple(job['input']['symbols'])
     from .gpu_jobs import _job_precision_groups,_available_gpu_bytes
     groups=_job_precision_groups(job['input'],job['kind'])
+    from ..simulation.analysis_precision import announce_analysis_precision
+    announce_analysis_precision(groups.analysis, codes=('SMA',))
     children = {}
     limit = _available_gpu_bytes(job,'analysis',prices.device)
     for symbol, raw in raw_by_symbol.items():
         index = symbols.index(symbol)
         children[symbol] = build_sma_analysis(raw.unsqueeze(0), prices[index:index+1],
             [job['configs'][index]], [symbol], limit // len(symbols), execution_scope=job.get('_executionScope'),
-            analysis_precision=groups.analysis)
+            analysis_precision=groups.analysis,announce_precision=False)
     def build(parameters, *, should_stop=None):
         result = analysis.clone()
         for symbol, child in children.items():
@@ -333,6 +335,10 @@ def load_market(job, ipc, should_stop=None):
                 model = models[configuration['nnCode']]
                 configuration['dependencies'] = [{**item, 'referenceLength': model.getNKlines()} for item in model.getInputs()]
                 configuration['minInterval'] = model.getMinInterval()
+    from ..simulation.analysis_precision import announce_analysis_precision
+    announce_analysis_precision(groups.analysis,
+        {symbol: binding.features({}, width) for symbol, binding in bindings.items()},
+        analysis_parameters=settings, combined=combined, models=models)
     features = _preparation_features(feature for symbol, binding in bindings.items() for feature in
         _dependencies(binding.features({}, width), settings[symbol], combined[symbol]))
     targets = {'kline'}

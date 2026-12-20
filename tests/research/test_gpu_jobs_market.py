@@ -266,7 +266,7 @@ class MarketTests(unittest.TestCase):
                     if context is not None:context.clear()
                     if plain is not None:plain.clear()
 
-    def test_fp16_ordinary_indicators_match_scalar_and_preserve_engine64_timestamps(self):
+    def test_fp16_requests_ordinary_indicators_match_fp32_scalar_and_preserve_engine64_timestamps(self):
         import torch
         from research.core.simulation.gpu.analysis import _PACKAGES
         from research.core.simulation.gpu.streaming import StreamingAnalysis
@@ -290,7 +290,7 @@ class MarketTests(unittest.TestCase):
             torch.testing.assert_close(prepared.prices,expected_prices,rtol=0,atol=0,equal_nan=True)
             offset=0
             for code,parameters in cases.items():
-                expected,_=ordinary_scalar_reference(code,parameters,raw,16,tag=self.id())
+                expected,_=ordinary_scalar_reference(code,parameters,raw,32,tag=self.id())
                 for field,reference in expected.items():
                     torch.testing.assert_close(values[0,:,offset],reference,rtol=0,atol=0,equal_nan=True,
                         msg=code+'.'+field)
@@ -335,7 +335,7 @@ class MarketTests(unittest.TestCase):
         self.assertFalse(history.model_cache_safe(model))
         history.clear()
 
-    def test_engine_price_depth_dtype_preserves_raw_values_without_promoting_analysis(self):
+    def test_engine_price_depth_dtype_and_fp16_request_sma_floor_preserve_large_market_values(self):
         import torch
         from research.core.optimization.market_analysis import MarketAnalysisBuilder
         from research.core.optimization.streaming_market_analysis import StreamingMarketAnalysis
@@ -343,6 +343,7 @@ class MarketTests(unittest.TestCase):
         from research.core.simulation.gpu.streaming import StreamingAnalysis
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
         from test_gpu_analysis import marketRows,PRECISIONS
+        from test_gpu_indicator_profile import ordinary_scalar_reference
         if not torch.cuda.is_available():self.skipTest('CUDA required')
         raw = {'BTC':marketRows(73)}
         for row in raw['BTC']['kline'].values():
@@ -376,28 +377,22 @@ class MarketTests(unittest.TestCase):
                     torch.testing.assert_close(context.prices,prices_reference,rtol=0,atol=0)
                     torch.testing.assert_close(context.depth,depth_reference,rtol=0,atol=0)
                     if bits==16 and magnitude=='large':
-                        # Raw engine inputs stay finite; half analysis must report overflow.
+                        # The raw fixture exceeds binary16; the module floor must
+                        # prevent its conversion to half before averaging.
                         self.assertTrue(bool(torch.isfinite(context.prices).all()))
                         self.assertTrue(bool(torch.isinf(context.prices.half()).any()))
-                        def streamed():
-                            provider=StreamingMarketAnalysis(source,{'BTC':PRECISIONS},features_by_symbol={'BTC':features},
-                                precision=bits,engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
-                            for chunk in provider.iter_chunks(chunk_bars=19):
-                                del chunk
-                        for route,compute in (('full',lambda:base.build_features({'BTC':features})),
-                                ('prepared',lambda:context.build_features({'BTC':features})),
-                                ('cached',lambda:history.build_features({'BTC':features})),
-                                ('stream',lambda:stream.prepare(source)),('provider',streamed)):
-                            with self.subTest(route=route),self.assertRaisesRegex(OverflowError,'FP16 SMA.*overflowed'):
-                                compute()
-                        torch.testing.assert_close(context.prices,prices_reference,rtol=0,atol=0)
-                        torch.testing.assert_close(context.depth,depth_reference,rtol=0,atol=0)
-                        continue
                     expected = base.build_features({'BTC':features})
                     if bits==16:
                         average=expected[0,:,1]
                         self.assertTrue(bool(torch.isfinite(average).any()))
                         self.assertFalse(bool(torch.isinf(average).any()))
+                        scalar,_=ordinary_scalar_reference('SMA',{'nSamples':5},source['BTC'],32,tag=self.id())
+                        torch.testing.assert_close(average,scalar['SMA'],rtol=0,atol=0,equal_nan=True)
+                        fp32=prepare_market(source,{'BTC':PRECISIONS},features,precision=32,
+                            engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
+                        try:
+                            torch.testing.assert_close(expected,fp32.build_features({'BTC':features}),rtol=0,atol=0,equal_nan=True)
+                        finally:fp32.clear()
                     torch.testing.assert_close(context.build_features({'BTC':features}),expected,rtol=0,atol=0,equal_nan=True)
                     cached = history.build_features({'BTC':features})
                     self.assertEqual(cached.dtype,torch.float64 if bits==64 else torch.float32)
@@ -572,7 +567,7 @@ class MarketTests(unittest.TestCase):
         small = list(_profile_tiles(stable,0,0.,500,30,7))
         self.assertTrue(all(end-begin<=7 for begin,end in small))
 
-    def test_ivp_staged_tiles_preserve_reference_profiles_and_state(self):
+    def test_ivp_fp16_floor_and_staged_tiles_preserve_fp32_fp64_profiles_and_state(self):
         from unittest import mock
         import torch
         from research.core.simulation.gpu.ivp import StreamingIVP
@@ -586,7 +581,9 @@ class MarketTests(unittest.TestCase):
         for bits in (16,32,64):
             with self.subTest(precision=bits):
                 actual = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
-                reference = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                effective=64 if bits==64 else 32
+                self.assertEqual(actual.precision,effective)
+                reference = StreamingIVP(parameters,PRECISIONS,precision=effective,device='cuda',max_bytes=64*1024*1024)
                 for begin,end in ((0,171),(171,400)):
                     with mock.patch('research.core.simulation.gpu.ivp._profile_tiles',side_effect=original_tiles):
                         expected = reference.advance({'kline':table[begin:end]})
@@ -1215,7 +1212,7 @@ class MarketTests(unittest.TestCase):
 class MarketAnalysisFullCoverageTests(unittest.TestCase):
     """Compare optimization histories with the existing full-history CUDA path."""
 
-    def test_all_17_analysis_fp16_fp32_match_legacy_cache_and_search(self):
+    def test_all_17_analysis_fp16_request_floor_fp32_and_fp64_match_legacy_cache_and_search(self):
         import copy
         import torch
         from research.core.cli.gpu_market import AnalysisParameterBinding
@@ -1260,7 +1257,7 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
 
         def compare(actual, expected, precision, phase, report):
             self.assertEqual(tuple(actual.shape), (1, 96, len(specs)))
-            self.assertEqual(actual.dtype, torch.float32)
+            self.assertEqual(actual.dtype, torch.float64 if precision==64 else torch.float32)
             for code, selection in columns.items():
                 with self.subTest(precision=precision, phase=phase, analysis=code):
                     left, right = actual[:, :, selection], expected[:, :, selection]
@@ -1276,14 +1273,19 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                     torch.testing.assert_close(left, right, rtol=0, atol=0, equal_nan=True,
                         msg='precision=%s phase=%s module=%s' % (precision, phase, code))
 
-        for precision in (16, 32):
+        for precision in (16, 32, 64):
             with self.subTest(precision=precision):
                 context = prepare_market(raw, {'TEST': PRECISIONS}, base_features['TEST'],
                     precision=precision, models=models, analysis_parameters={'TEST': base_settings},
                     max_bytes=128 * 1024 * 1024)
                 builder = MarketAnalysisBuilder(context, raw)
+                fp32 = (prepare_market(raw, {'TEST': PRECISIONS}, base_features['TEST'],
+                    precision=32, models=models, analysis_parameters={'TEST': base_settings},
+                    max_bytes=128 * 1024 * 1024) if precision==16 else None)
                 try:
                     expected = context.build_features(base_features)
+                    if fp32 is not None:
+                        compare(expected,fp32.build_features(base_features),precision,'fp32-floor',cases)
                     initial = builder.build_features(base_features)
                     compare(initial, expected, precision, 'initial', cases)
                     # Every module, including IVP, must exercise actual values.
@@ -1308,6 +1310,9 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                         misses, hits = builder.misses, builder.hits
                         inference_hits = builder.inference_hits
                         changed = builder.build_features(changed_features)
+                        if fp32 is not None:
+                            fp32.analysis_parameters={'TEST':resolved}
+                            compare(changed,fp32.build_features(changed_features),precision,'changed-fp32-floor',cases)
                         compare(changed, context.build_features(changed_features), precision,
                                 'change:' + name, {code, 'NNA'})
                         # Raw-only NNA inputs are independent of every ordinary
@@ -1340,6 +1345,7 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                 finally:
                     builder.clear()
                     context.clear()
+                    if fp32 is not None:fp32.clear()
 
 
 class NNAHigherWindowVectorizationTests(unittest.TestCase):

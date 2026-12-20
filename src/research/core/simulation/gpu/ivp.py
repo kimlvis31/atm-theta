@@ -6,6 +6,7 @@ from pathlib import Path
 import torch
 
 from .runtime import compile_kernel
+from .plugins import effective_analysis_precision
 
 
 def _profile_tiles(layouts, previous_bins, previous_height, capacity, samples, tile_bars):
@@ -37,6 +38,7 @@ def _profile_tiles(layouts, previous_bins, previous_height, capacity, samples, t
 
 
 def _source(precision):
+    precision = effective_analysis_precision('IVP', precision)
     from .analysis import _HEADER
     from .precision import strategy_precision_source
     path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
@@ -50,6 +52,10 @@ def _source(precision):
 
 
 def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_bytes, precision = 64):
+    precision = effective_analysis_precision('IVP', precision)
+    if precision == 16:
+        from .precision import require_precision
+        require_precision('simulation', precision, device=klines.device)
     values = dict(params)
     values.pop('analysisCode', None)
     samples, gamma, delta, prominence, distance, height = (values[name] for name in
@@ -111,6 +117,10 @@ class StreamingIVP:
     A preview advances private state and leaves every committed tensor untouched.
     """
     def __init__(self, parameters, precisions, *, precision, device, max_bytes):
+        precision = effective_analysis_precision('IVP', precision)
+        if precision == 16:
+            from .precision import require_precision
+            require_precision('simulation', precision, device=device)
         if type(precision) is not int or precision not in (16, 32, 64):
             raise ValueError('IVP precision must be 16, 32 or 64')
         self.precision = precision

@@ -14,9 +14,12 @@ at engine precision. Both `precision: 16` and `enginePrecision: 16` are rejected
 Select FP16 explicitly for the desired component.
 
 Optimization uses an FP32 engine. GPU simulation supports FP32 and FP64 engines.
-Choose FP16 or FP32 for indicators and strategy coefficients. FP64 is also
-available for these two settings in FP64 simulation. The engine caps them and
-reports any reductions. Candidate management and balance trend statistics stay
+Indicator and coefficient requests can be FP16 or FP32. FP64 is available
+for both in FP64 simulation. The engine reports reductions to its own precision.
+Each indicator then applies its own `MIN_PRECISION` from `gpu.py`. All 16 current
+non-neural indicators use at least FP32. An FP16 request lists the affected
+indicators before calculation. This leaves strategy coefficients and neural
+inference independent. Candidate management and balance trend statistics stay
 in FP64. Order quantities and prices follow the engine precision.
 
 Neural inference defaults to FP32. FP16 and FP8 require a compatible GPU and

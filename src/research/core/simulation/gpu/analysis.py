@@ -16,7 +16,7 @@ import torch
 from .runtime import compile_kernel
 
 
-from .plugins import plugins
+from .plugins import plugins, effective_analysis_precision
 
 
 _PACKAGES = {code: (module.PACKAGE, module.FIELDS) for code, module in plugins().items() if code != 'NNA'}
@@ -392,6 +392,7 @@ class AnalysisCache:
         """
         if analysisType not in _PACKAGES:
             raise NotImplementedError('CUDA analysis is not supported: ' + str(analysisType))
+        precision = effective_analysis_precision(analysisType, self.precision)
         if intervalID not in self.market:
             raise ValueError('Unknown market interval: ' + str(intervalID))
         if any(table._version != version for table, version in self._versions):
@@ -399,12 +400,12 @@ class AnalysisCache:
         if analysisType == 'IVP':
             normalized = dict(params)
             normalized.pop('analysisCode', None)
-            key = (intervalID, analysisType, tuple(sorted(normalized.items())))
+            key = (intervalID, analysisType, precision, tuple(sorted(normalized.items())))
             if key in self._entries:
                 self._entries.move_to_end(key)
                 return self._entries[key][0]
             result = precompute_ivp_hybrid(self.ivp_market[intervalID].to(dtype = torch.float64), self.precisions, normalized,
-                precision = self.precision, max_profile_bytes = self.max_bytes // 2,
+                precision = precision, max_profile_bytes = self.max_bytes // 2,
                 max_output_bytes = self.max_bytes // 2)
             size = sum(value.numel() * value.element_size() for value in result.values())
             while self._entries and (self.nbytes + size > self.max_bytes or len(self._entries) >= self.max_entries):
@@ -418,7 +419,7 @@ class AnalysisCache:
         smallest = limits.tiny * limits.eps
         if any(abs(value) > limits.max or (value != 0 and abs(value) <= smallest / 2) for value in packed):
             raise ValueError('Analysis parameters overflow or underflow the selected arithmetic precision')
-        key = (intervalID, analysisType, keyParams)
+        key = (intervalID, analysisType, precision, keyParams)
         if key in self._entries:
             self._entries.move_to_end(key)
             return self._entries[key][0]
@@ -441,9 +442,11 @@ class AnalysisCache:
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis' / package / 'analysis.cu'
         if not path.is_file():
             raise NotImplementedError('CUDA source is unavailable for ' + analysisType + ': ' + str(path))
-        source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
-        if self.precision==16:
+        source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        if precision==16:
             from .analysis_fp16 import apply_fp16_source
+            from .precision import require_precision
+            require_precision('simulation', precision, device=self.device)
             source = apply_fp16_source(source,analysisType,kind='scalar')
         kernel = compile_kernel(source, 'generate_analysis', device = self.device)
         output = torch.empty((len(fields), bars), dtype = self.dtype, device = self.device)
@@ -453,7 +456,7 @@ class AnalysisCache:
         strides = tuple(ctypes.c_int(tables[name].shape[1] if name in tables else 0)
                         for name in ('kline', 'depth', 'aggTrade', 'metric'))
         kernel(grid = 1, block = 32, args = (*arguments, output, ctypes.c_int(bars), *strides, parameters))
-        if self.precision==16:
+        if precision==16:
             from .analysis_fp16 import validate_fp16_result
             validate_fp16_result(output,analysisType)
         result = {name: output[index] for index, name in enumerate(fields)}
@@ -478,11 +481,12 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
     the model's own architecture-dependent workspace is managed by PyTorch.
     This function performs no model loading, market fetches or CPU inference.
     """
-    if precision == 16:
-        precision = 32
     if precision is None:
         from .precision import get_precision
         precision = get_precision()
+    # Score storage follows analysis transport; model inference is independent.
+    if precision == 16:
+        precision = 32
     if type(precision) is not int or precision not in (32, 64):
         raise ValueError('precision must be 32 or 64')
     for name, value in (('batch_size', batch_size), ('max_batch_bytes', max_batch_bytes), ('max_output_bytes', max_output_bytes)):
@@ -599,6 +603,7 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
         precision = get_precision()
     if type(precision) is not int or precision not in (16, 32, 64):
         raise ValueError('IVP precision must be 16, 32 or 64')
+    precision = effective_analysis_precision('IVP', precision)
     if (not isinstance(klines, torch.Tensor) or klines.device.type != 'cuda' or
         klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
         raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns]')

@@ -12,7 +12,7 @@ import torch
 
 from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS, select_indicator_field
 from .pipeline import PreparedAnalysis, _aggregate_cuda, _price_dtype
-from .plugins import get_plugin, plugins
+from .plugins import get_plugin, plugins, effective_analysis_precision
 from .runtime import compile_kernel
 
 
@@ -114,6 +114,7 @@ class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
     def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0,
                  defer_serial_compile=False):
+        precision = effective_analysis_precision(analysis, precision)
         if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
         self.analysis, self.precision, self.device = analysis, precision, torch.device(device)
@@ -140,6 +141,8 @@ class IndicatorContinuation:
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
         if precision==16:
             from .analysis_fp16 import apply_fp16_source
+            from .precision import require_precision
+            require_precision('simulation', precision, device=self.device)
             source = apply_fp16_source(source,analysis,kind='continuation')
         if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel

@@ -2,7 +2,7 @@
 import torch
 
 from .analysis import _HEADER
-from .plugins import get_plugin
+from .plugins import get_plugin, effective_analysis_precision
 from .runtime import compile_kernel
 
 
@@ -17,6 +17,7 @@ class ParallelIndicatorKernel:
     minimum_bars = 128
 
     def __init__(self, analysis, precision, device, serial, parameters = None):
+        precision = effective_analysis_precision(analysis, precision)
         self.analysis, self.precision, self.device, self.serial = analysis, precision, device, serial
         plugin = get_plugin(analysis)
         self.source_builder = getattr(plugin, 'build_parallel_source', None)
@@ -51,6 +52,8 @@ class ParallelIndicatorKernel:
         source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
         if self.precision==16:
             from .analysis_fp16 import apply_fp16_source
+            from .precision import require_precision
+            require_precision('simulation', self.precision, device=self.device)
             source = apply_fp16_source(source,self.analysis,kind='parallel')
         return source
 
