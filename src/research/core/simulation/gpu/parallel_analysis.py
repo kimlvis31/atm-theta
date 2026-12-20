@@ -32,6 +32,7 @@ class ParallelIndicatorKernel:
         else:
             self.scratch_rows = int(parameters[int(scratch)]) if parameters is not None else 0
         self.stages = None
+        self.serial_source = None
 
     def workspace_bytes(self, total, count):
         return total * self.scratch_rows * (self.precision // 8) if self.parallel_available and count >= self.minimum_bars else 0
@@ -61,6 +62,8 @@ class ParallelIndicatorKernel:
         total, start = args[5].value, args[-2].value
         count = total - start
         if count < self.minimum_bars or not self.parallel_available:
+            if self.serial is None:
+                self.serial = compile_kernel(self.serial_source, 'generate_analysis', device=self.device)
             self.serial(grid = grid, block = block, args = args)
             return
         if self.stages is None:

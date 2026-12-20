@@ -121,6 +121,68 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_prepared_parallel_histories_defer_unused_serial_compile_and_preserve_continuation(self):
+        from unittest import mock
+        import torch
+        from research.core.optimization.market_analysis import PreparedStreamingAnalysis
+        from research.core.simulation.gpu import parallel_analysis
+        from research.core.simulation.gpu.plugins import get_plugin
+        from research.core.simulation.gpu.streaming import IndicatorContinuation, StreamingAnalysis
+        from test_gpu_analysis import marketRows, cudaTables, PRECISIONS
+        from test_gpu_indicator_profile import settings
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        self.assertTrue(PreparedStreamingAnalysis.defer_serial_compile)
+        self.assertFalse(StreamingAnalysis.defer_serial_compile)
+        cases = {code:parameters for code,parameters in settings().items() if code not in ('IVP','NNA')}
+        for bits in (32,64):
+            tables = cudaTables(marketRows(320,missing=True),precision=bits)
+            for code,parameters in cases.items():
+                if not get_plugin(code).PARALLEL: continue
+                with self.subTest(precision=bits,analysis=code):
+                    actual = IndicatorContinuation(code,parameters,PRECISIONS,precision=bits,device='cuda',
+                        max_bytes=64*1024*1024,first_batch_bars=160,defer_serial_compile=True)
+                    self.assertIsNone(actual.kernel.serial)
+                    self.assertIsNone(actual.kernel.stages)
+                    reference = IndicatorContinuation(code,parameters,PRECISIONS,precision=bits,device='cuda',
+                        max_bytes=64*1024*1024)
+                    reference.kernel = reference.kernel.serial
+                    begin = 0
+                    with mock.patch.object(parallel_analysis,'compile_kernel',wraps=parallel_analysis.compile_kernel) as compile_calls:
+                        for end in (160,161,162,320):
+                            chunk = {name:value[begin:end] for name,value in tables.items()}
+                            expected = reference.advance(chunk)
+                            values = actual.advance(chunk)
+                            serial_calls = [call for call in compile_calls.call_args_list
+                                            if call.args[1] == 'generate_analysis']
+                            self.assertEqual(len(serial_calls),int(end>160))
+                            for field in expected:
+                                torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                            for name in ('state','output_tail'):
+                                torch.testing.assert_close(getattr(actual,name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
+                            for name in actual.tail:
+                                torch.testing.assert_close(actual.tail[name],reference.tail[name],rtol=0,atol=0,equal_nan=True)
+                            self.assertEqual(actual.processed,reference.processed)
+                            begin = end
+
+    def test_indicator_constants_on_nondefault_stream_own_their_pinned_input(self):
+        import torch
+        from research.core.simulation.gpu.streaming_work import stage_values
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        caller = torch.cuda.current_stream()
+        worker = torch.cuda.Stream(device=caller.device)
+        for dtype in (torch.float32,torch.float64):
+            original = torch.tensor([.02,14.,float('nan'),-1.,0.],dtype=dtype)
+            expected = original.clone()
+            with torch.cuda.stream(worker):
+                actual = stage_values(original,dtype=dtype,device=worker.device)
+                original.fill_(123.)
+                # Released pinned staging may be reused only after its copy.
+                for _ in range(8):
+                    torch.empty_like(original,pin_memory=True).fill_(-99.)
+            caller.wait_stream(worker)
+            actual.record_stream(caller)
+            torch.testing.assert_close(actual.cpu(),expected,rtol=0,atol=0,equal_nan=True)
+
     def test_ivp_profile_tiles_bound_work_and_reuse_stable_grid_capacity(self):
         from research.core.simulation.gpu.ivp import _profile_tiles
         stable = [[1.,500.,100.]]*600

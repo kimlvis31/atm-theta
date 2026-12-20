@@ -37,12 +37,40 @@ def _profile_first_group(builder, selected, should_stop, bits):
     import torch
     samples = []
     ivp = []
+    kernels = []
+    waits = {}
+    detailed = os.environ.get('ATM_OPT_SCALE_IVP_TIMING') == 'confirm'
+    from research.core.simulation.gpu.runtime import _Kernel
+    def transfers(frame,event,call):
+        if (frame.f_code not in (StreamingIVP.advance.__code__, StreamingIVP._advance_profiles.__code__) or
+                event not in ('c_call','c_return') or getattr(call,'__name__','') != 'cpu'):
+            return
+        name = frame.f_code.co_name
+        timing = waits.setdefault(name, dict(calls=0,seconds=0.))
+        if event == 'c_call':
+            timing['start'] = time.perf_counter()
+        elif 'start' in timing:
+            timing['seconds'] += time.perf_counter() - timing.pop('start')
+            timing['calls'] += 1
     def ivp_return(frame, event, result):
         if event == 'return':
             ivp.append(dict(fallback=result is None, **{k:frame.f_locals.get(k)
                 for k in ('capacity','staged','tile_bars')}))
         return ivp_return
     def trace(frame, event, arg):
+        if detailed and event == 'call' and frame.f_code is _Kernel.__call__.__code__:
+            name = frame.f_locals['self'].name
+            if 'ivp' in name:
+                frame.f_trace_lines = False
+                start,end = torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
+                start.record()
+                tick = time.perf_counter()
+                def finish(frame, event, result):
+                    if event == 'return':
+                        end.record()
+                        kernels.append((name,time.perf_counter()-tick,start,end))
+                    return finish
+                return finish
         if event == 'call' and frame.f_code is StreamingIVP._advance_profiles.__code__:
             frame.f_trace_lines = False
             return ivp_return
@@ -59,6 +87,9 @@ def _profile_first_group(builder, selected, should_stop, bits):
             return result
         return observe
     with ExitStack() as stack:
+        if detailed and sys.getprofile() is None:
+            stack.callback(sys.setprofile, None)
+            sys.setprofile(transfers)
         if sys.gettrace() is None:
             stack.callback(sys.settrace, None)
             sys.settrace(trace)
@@ -75,6 +106,14 @@ def _profile_first_group(builder, selected, should_stop, bits):
         row['host_s'] += elapsed
         row['stream_s'] += start.elapsed_time(end)/1000
     _emit('OPT_SCALE_FIRST_GROUP',bits=bits,cache_misses=builder.misses,modules=totals,ivp=ivp)
+    if detailed:
+        stages = {}
+        for name,elapsed,start,end in kernels:
+            row = stages.setdefault(name,dict(calls=0,host_s=0.,stream_s=0.))
+            row['calls'] += 1
+            row['host_s'] += elapsed
+            row['stream_s'] += start.elapsed_time(end)/1000
+        _emit('OPT_SCALE_IVP_TIMING', bits=bits, stages=stages,host_waits=waits)
     return values
 
 

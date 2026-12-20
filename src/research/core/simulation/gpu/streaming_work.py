@@ -3,6 +3,15 @@ import torch
 import threading
 
 
+def stage_values(values, *, dtype, device):
+    """Copy host constants on the current CUDA stream without draining it.
+
+    Pinned storage is tracked by PyTorch's host allocator until the asynchronous
+    copy completes, even when the caller retains only the returned CUDA tensor.
+    """
+    return torch.as_tensor(values, dtype=dtype, device='cpu').pin_memory().to(device, non_blocking=True)
+
+
 def record_tensors(value, stream):
     if isinstance(value, torch.Tensor):
         if value.is_cuda:

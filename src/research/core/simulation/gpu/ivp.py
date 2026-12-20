@@ -142,8 +142,9 @@ class StreamingIVP:
         self.max_bytes = max_bytes
         if self.lookback * 11 * 8 * 3 > max_bytes:
             raise ValueError('IVP continuation warmup window exceeds max_bytes')
-        self.metadata_state = torch.tensor([float('nan'), float('nan'), float('nan'), 0.],
-            dtype = torch.float64, device = self.device)
+        from .streaming_work import stage_values
+        self.metadata_state = stage_values([float('nan'), float('nan'), float('nan'), 0.],
+            dtype=torch.float64, device=self.device)
         self.device = self.metadata_state.device
         self.previous_profile = None
         self.profile_metadata = None

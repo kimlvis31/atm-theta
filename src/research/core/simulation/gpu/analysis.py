@@ -444,7 +444,8 @@ class AnalysisCache:
         source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
         kernel = compile_kernel(source, 'generate_analysis', device = self.device)
         output = torch.empty((len(fields), bars), dtype = self.dtype, device = self.device)
-        parameters = torch.tensor(packed, dtype = self.dtype, device = self.device)
+        from .streaming_work import stage_values
+        parameters = stage_values(packed, dtype=self.dtype, device=self.device)
         arguments = tuple(tables.get(name, self._empty) for name in ('kline', 'depth', 'aggTrade', 'metric'))
         strides = tuple(ctypes.c_int(tables[name].shape[1] if name in tables else 0)
                         for name in ('kline', 'depth', 'aggTrade', 'metric'))

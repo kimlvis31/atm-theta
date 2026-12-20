@@ -11,6 +11,10 @@ from .execution_scope import ExecutionScope
 
 class PreparedStreamingAnalysis(StreamingAnalysis):
     """Streaming kernels over an already validated immutable prepared market."""
+    # Search histories normally finish in one parallel batch. Compile the
+    # original scalar fallback only when a small continuation actually uses it.
+    defer_serial_compile = True
+
     def __init__(self, context, symbol, features, max_bytes):
         self.prepared_state = context.states[symbol]
         self.prepared_timestamps = context.timestamps

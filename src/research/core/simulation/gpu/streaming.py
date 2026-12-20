@@ -112,7 +112,8 @@ def _continuation_source(analysis):
 
 class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
-    def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0):
+    def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0,
+                 defer_serial_compile=False):
         if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
         self.analysis, self.precision, self.device = analysis, precision, torch.device(device)
@@ -123,7 +124,8 @@ class IndicatorContinuation:
         limits = torch.finfo(self.dtype)
         if any(abs(value) > limits.max or (value != 0 and abs(value) <= limits.tiny * limits.eps / 2) for value in packed):
             raise ValueError('Streaming indicator parameters exceed the selected precision')
-        self.parameters = torch.tensor(packed, dtype = self.dtype, device = device)
+        from .streaming_work import stage_values
+        self.parameters = stage_values(packed, dtype=self.dtype, device=device)
         values = dict(parameters)
         # All historical scans are bounded by these calculation periods. Keep
         # one additional predecessor for directional and money-flow inputs.
@@ -142,7 +144,10 @@ class IndicatorContinuation:
             first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
                           first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
             if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
-                parallel.prepare_required_pair(source)
+                if defer_serial_compile:
+                    parallel.serial_source = source
+                else:
+                    parallel.prepare_required_pair(source)
             else:
                 parallel.serial = compile_kernel(source,'generate_analysis',device=device)
             self.kernel = parallel
@@ -201,6 +206,8 @@ class StreamingAnalysis:
     existing closed path excludes an initial partial bar, while prefix analysis
     includes it. A forming preview never commits the recurrence twice.
     """
+    defer_serial_compile = False
+
     def __init__(self, precisions, features_by_symbol, *, precision = 64, device = 'cuda',
                  max_bytes = 512 * 1024 * 1024, include_depth = False,
                  models = None, analysis_parameters = None):
@@ -242,7 +249,8 @@ class StreamingAnalysis:
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
                     state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
-                    max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars)
+                    max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars,
+                    defer_serial_compile=self.defer_serial_compile)
         return state['engines'][key]
 
     def _pack_market(self, raw, specs, timestamps):
