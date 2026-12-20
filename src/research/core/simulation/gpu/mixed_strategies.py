@@ -61,13 +61,21 @@ def mixed_strategy(strategies, configs):
             declaration = ('__device__ void strategy_orders(' + common + ',const AccountSnapshot* account,'
                            'OrderIntent* handlers,int* count){\n*count=0;\n')
         head, offsets, _ = analysis_layout(strategies)
-        cases = []
+        adjustments = {}
+        for index,(value,offset) in enumerate(zip(strategies,offsets)):
+            adjustments.setdefault(head+offset-index*value.feature_count,[]).append(index)
+        if len(adjustments)==1:
+            adjustment = str(next(iter(adjustments)))
+        else:
+            adjustment = 'theta_analysis_offset(symbol)'
+            declarations.append('__device__ long long theta_analysis_offset(int symbol){switch(symbol){'+
+                ''.join(''.join('case '+str(index)+':' for index in indices)+'return '+str(offset)+'LL;'
+                        for offset,indices in adjustments.items())+'}return 0;}\n')
+        cases = {}
         for index, (value, namespace, config) in enumerate(zip(strategies, bindings, configs)):
             call = namespace + '::'
             arguments = 'prices,component_analysis,parameters,state,symbol,t,bars,' + str(value.feature_count)
-            lines = ['if(symbol==' + str(index) + '){',
-                     'const real* component_analysis=analysis+(long long)bars*(' + str(head + offsets[index]) +
-                     '-symbol*' + str(value.feature_count) + ');']
+            lines = ['const real* component_analysis=analysis+(long long)bars*(' + adjustment + ');']
             if value.contract == 'target':
                 if contract == 'target':
                     lines.append(call + 'strategy_step(' + arguments + ',direction,target);')
@@ -104,19 +112,27 @@ def mixed_strategy(strategies, configs):
             else:
                 lines.extend((call + 'strategy_orders(' + arguments + ',account,handlers,count);',
                               'if(*count<0||*count>' + str(value.max_handlers) + ')*count=-1;'))
-            lines.append('return;}')
-            cases.append('\n'.join(lines))
-        declarations.append(declaration + '\n'.join(cases) + '\n}\n')
+            lines.append('return;')
+            # Group only byte-identical wrappers after resolving namespaces,
+            # field/state dimensions, report hooks and inherited order types.
+            # Each original source factory was still evaluated above; mutable
+            # factories cannot become an implicit source-cache contract.
+            cases.setdefault('\n'.join(lines),[]).append(index)
+        declarations.append(declaration + 'switch(symbol){\n'+
+            ''.join(''.join('case '+str(index)+':\n' for index in indices)+'{\n'+body+'\n}\n'
+                    for body,indices in cases.items())+'}\n}\n')
         declarations.append('__device__ void strategy_tracker(const real* state,int symbol,real* values){'
                             'for(int k=0;k<3;k++)values[k]=state[' + str(tracker) + '+k];}\n')
-        declarations.append('__device__ void strategy_target(const real* state,int symbol,real* direction,real* target){' +
-            ''.join('if(symbol==' + str(index) + '){*direction=state[' + str(value.state_size) +
-                '];*target=state[' + str(value.state_size + 1) + '];return;}'
-                for index,value in enumerate(strategies) if contract == 'orders' and value.contract == 'target') + '}\n')
-        declarations.append('__device__ void strategy_set_target(real* state,int symbol,real direction,real target){' +
-            ''.join('if(symbol==' + str(index) + '){state[' + str(value.state_size) +
-                ']=direction;state[' + str(value.state_size + 1) + ']=target;return;}'
-                for index,value in enumerate(strategies) if contract == 'orders' and value.contract == 'target') + '}\n')
+        target_states = {}
+        for index,value in enumerate(strategies):
+            if contract=='orders' and value.contract=='target':
+                target_states.setdefault(value.state_size,[]).append(index)
+        declarations.append('__device__ void strategy_target(const real* state,int symbol,real* direction,real* target){switch(symbol){'+
+            ''.join(''.join('case '+str(index)+':' for index in indices)+'*direction=state['+str(offset)+
+                    '];*target=state['+str(offset+1)+'];return;' for offset,indices in target_states.items())+'}}\n')
+        declarations.append('__device__ void strategy_set_target(real* state,int symbol,real direction,real target){switch(symbol){'+
+            ''.join(''.join('case '+str(index)+':' for index in indices)+'state['+str(offset)+
+                    ']=direction;state['+str(offset+1)+']=target;return;' for offset,indices in target_states.items())+'}}\n')
         return ''.join(declarations)
     return CUDAStrategy('mixed_registered', source(64), max(value.parameter_count for value in strategies),
         max(value.feature_count for value in strategies), tracker + 3, contract=contract,

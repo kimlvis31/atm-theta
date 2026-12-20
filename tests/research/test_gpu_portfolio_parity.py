@@ -303,6 +303,32 @@ __device__ void strategy_step(const real* prices,const real* analysis,const real
 
 
 class MixedStrategyLayoutTests(unittest.TestCase):
+    def test_repeated_callbacks_share_only_identical_wrappers_and_preserve_source_factory_calls(self):
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from research.core.simulation.gpu.mixed_strategies import mixed_strategy
+        from research.core.simulation.gpu.strategies import momentum_strategy
+        from research.core.simulation.gpu.strategy_precision import require_strategy_precision
+        narrow = _field_iteration_strategy(2)
+        wide = replace(narrow,feature_count=3,state_size=2)
+        repeated = mixed_strategy((narrow,wide)*25,(SymbolConfig(),)*50)
+        for bits in (16,32,64):
+            self.assertEqual(require_strategy_precision(repeated,bits).count('::strategy_step('),2)
+        momentum = mixed_strategy((momentum_strategy(),)*4,
+            (SymbolConfig(order_type='MARKET'),SymbolConfig(order_type='LIMIT'))*2)
+        self.assertEqual(momentum.source.count('::strategy_intent('),2)
+        self.assertIn('intent.order_type=0;',momentum.source)
+        self.assertIn('intent.order_type=1;',momentum.source)
+        calls = []
+        def mutable_factory(original):
+            calls.append(original)
+            return narrow.fp16_source+'\n// source revision '+str(len(calls))
+        dynamic = replace(narrow,fp16_source=mutable_factory)
+        selected = mixed_strategy((dynamic,)*4,(SymbolConfig(),)*4)
+        self.assertEqual(calls,[])
+        for expected in (4,8):
+            self.assertEqual(require_strategy_precision(selected,16).count('::strategy_step('),4)
+            self.assertEqual(len(calls),expected)
+
     def test_mixed_layout_preserves_component_dimensions_and_keeps_adjusted_pointers_in_bounds(self):
         from research.core.simulation.gpu.engine import SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import analysis_layout, mixed_strategy
@@ -325,10 +351,148 @@ class MixedStrategyLayoutTests(unittest.TestCase):
 
 
 class MixedStrategyCUDARegressionTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_DISPATCH_AB')=='confirm','Opt-in CUDA compilation comparison')
+    def test_installed_50_symbol_dispatch_compilation(self):
+        """Separate fresh CUDA source compilation from warm account processing."""
+        import subprocess
+        import sys
+        import time
+        import types
+        import torch
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        from research.core.simulation.gpu import mixed_strategies, runtime
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        from test_gpu_analysis import marketRows
+        previous = types.ModuleType(mixed_strategies.__package__ + '.historical_dispatch')
+        previous.__package__ = mixed_strategies.__package__
+        content = subprocess.check_output(['git','show','3d97aee:src/research/core/simulation/gpu/mixed_strategies.py'],
+            cwd=_PROJECT).decode('utf-8-sig')
+        exec(compile(content,'3d97aee/mixed_strategies.py','exec'),previous.__dict__)
+        registry = load_registry(_PROJECT)
+        names = tuple(sorted(set(TEFFUNCTIONS_DESCRIPTORS).intersection(registry.names()))) + ('example_momentum',)
+        self.assertIn('PATHFINDER',names)
+        models = {name:registry.resolve(name).build(_PROJECT) for name in names}
+        symbols, bars = 50, 240
+        rows = marketRows(bars)['kline']
+        prices = torch.tensor([[row[2:6] for row in rows.values()]]*symbols,device='cuda',dtype=torch.float64)
+        stamps = torch.tensor(tuple(rows),device='cuda',dtype=torch.int64)
+        configs = tuple(SymbolConfig(allocation_ratio=1/symbols,quantity_precision=4,isolated=i%2==0)
+                        for i in range(symbols))
+        assigned = [names[i%len(names)] for i in range(symbols)]
+        components = [models[name] for name in assigned]
+        width = max(s.feature_count for s in components)
+        analysis = torch.full((symbols,bars,width),.125,device='cuda',dtype=torch.float64)
+        params = torch.zeros((1,symbols,max(s.parameter_count for s in components)),device='cuda',dtype=torch.float64)
+        for i,name in enumerate(assigned):
+            values = ([.001,.1] if name=='example_momentum' else
+                      [field['defaultValue'] for field in TEFFUNCTIONS_DESCRIPTORS[name]])
+            params[0,i,:len(values)] = torch.tensor(values,device='cuda',dtype=torch.float64)
+            if name=='example_momentum':
+                analysis[i,:,0] = stamps
+        reference = None
+        for label,module in (('3d97aee',previous),('current',mixed_strategies)):
+            strategy = module.mixed_strategy(components,configs)
+            spans = []
+            def trace(frame,event,arg):
+                if event=='call' and frame.f_code is runtime._Runtime._compile_ptx.__code__:
+                    tick = time.perf_counter()
+                    frame.f_trace_lines = False
+                    def end(frame,event,arg):
+                        if event=='return':
+                            spans.append((frame.f_locals['name'],time.perf_counter()-tick))
+                        return end
+                    return end
+            elapsed = []
+            for iteration in range(3):
+                torch.cuda.synchronize()
+                tick = time.perf_counter()
+                old = sys.gettrace()
+                if not iteration:
+                    sys.settrace(trace)
+                try:
+                    result = GPUSimulator().evaluate(prices,analysis,params,configs,strategy=strategy,
+                        precision=64,record_events=True,timestamps=stamps,initial_balance=INITIAL_BALANCE)
+                    torch.cuda.synchronize()
+                finally:
+                    sys.settrace(old)
+                elapsed.append(time.perf_counter()-tick)
+                actual = [result.stats,result.positions,result.account_history,result.event_states,
+                          result.events[result.events[...,0]!=0]]
+                if reference is None:
+                    reference = actual
+                else:
+                    torch.testing.assert_close(actual,reference,rtol=0,atol=0,equal_nan=True)
+            print('MIXED_DISPATCH_AB',json.dumps(dict(version=label,strategies=names,bars=bars,symbols=symbols,
+                wrapper_bytes=len(strategy.source.encode()),seconds=elapsed,compile=spans,
+                trade_count=len(result.fill_events()))),flush=True)
+
     def setUp(self):
         import torch
         if not torch.cuda.is_available():
             self.skipTest('Actual CUDA is required')
+
+    def test_grouped_target_intent_orders_match_unshared_callbacks_in_all_precisions_and_record_modes(self):
+        import torch
+        from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+        from research.core.simulation.gpu.mixed_strategies import mixed_strategy
+        from research.core.simulation.gpu.strategies import CUDAStrategy, momentum_strategy
+        from research.core.simulation.gpu.strategy_precision import require_strategy_precision
+        from test_gpu_analysis import marketRows
+        source = '''
+__device__ void strategy_orders(const real* prices,const real* analysis,const real* parameters,
+ real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* handlers,int* count){
+ *count=0;state[0]+=1;
+ OrderIntent intent={};intent.direction=1;intent.order_type=1;intent.price=account->current_price;
+ if(state[0]==1){intent.action=1;intent.quantity=parameters[0];}
+ else if(t==bars-1&&account->quantity!=0){intent.action=2;intent.quantity=fabs(account->quantity);intent.reduce_only=1;intent.order_type=0;}
+ else return;
+ handlers[0]=intent;*count=1;
+}'''
+        orders = CUDAStrategy('compilation_orders_fixture',source,1,1,1,contract='orders',max_handlers=2,
+            fp16_source=source.replace('intent.quantity=parameters[0]','intent.quantity=theta_half((float)parameters[0])'),
+            fp16_parameter_indices=(0,))
+        narrow = _field_iteration_strategy(2)
+        wide = replace(narrow,feature_count=3)
+        components = (narrow,wide)*2+(momentum_strategy(),)*2+(orders,)*2
+        configs = tuple(SymbolConfig(allocation_ratio=1/8,market_fee=0,limit_fee=0,quantity_precision=4,
+                                     order_type='LIMIT' if index in (4,5) else 'MARKET') for index in range(8))
+        grouped = mixed_strategy(components,configs)
+        # Distinct comments prevent namespace/wrapper sharing while preserving
+        # every original callback expression, ABI and reporting metadata.
+        unshared = mixed_strategy(tuple(replace(value,source=value.source+'\n// symbol '+str(index),
+            fp16_source=require_strategy_precision(value,16)+'\n// symbol '+str(index))
+            for index,value in enumerate(components)),configs)
+        self.assertEqual(grouped.source.count('::strategy_step('),2)
+        self.assertEqual(unshared.source.count('::strategy_step('),4)
+        self.assertEqual(grouped.source.count('::strategy_orders('),1)
+        self.assertEqual(unshared.source.count('::strategy_orders('),2)
+        bars = 9
+        rows = marketRows(bars)['kline']
+        for bits in (16,32,64):
+            dtype = torch.float64 if bits==64 else torch.float32
+            prices = torch.tensor([[row[2:6] for row in rows.values()]]*8,dtype=dtype,device='cuda')
+            analysis = torch.full((8,bars,3),.125,dtype=dtype,device='cuda')
+            analysis[4:6,:,0] = torch.arange(bars,dtype=dtype,device='cuda')*60
+            parameters = torch.tensor([[[.125,0.]]*4+[[.001,.05]]*2+[[.125,0.]]*2],dtype=dtype,device='cuda')
+            timestamps = torch.arange(bars,dtype=torch.int64,device='cuda')*60+1704067200
+            liquidity = torch.tensor([[[2.,1.,0.]]*bars]*8,dtype=torch.float64,device='cuda')
+            for recorded in (False,True):
+                with self.subTest(precision=bits,recorded=recorded):
+                    def evaluate(strategy):
+                        return GPUSimulator().evaluate(prices,analysis,parameters,configs,strategy=strategy,
+                            precision=bits,record_events=recorded,timestamps=timestamps,
+                            partial_limit_fills=True,liquidity=liquidity)
+                    expected,actual = evaluate(unshared),evaluate(grouped)
+                    self.assertGreater(actual.field('trade_count').item(),0)
+                    for field in ('stats','positions'):
+                        torch.testing.assert_close(getattr(actual,field),getattr(expected,field),rtol=0,atol=0,equal_nan=True)
+                    if recorded:
+                        for field in ('events','account_history'):
+                            torch.testing.assert_close(getattr(actual,field),getattr(expected,field),rtol=0,atol=0,equal_nan=True)
+                        active = (actual.events[...,0]!=0).any(dim=-1)
+                        for field in ('event_states','event_tracker'):
+                            torch.testing.assert_close(getattr(actual,field)[active],getattr(expected,field)[active],rtol=0,atol=0,equal_nan=True)
 
     def test_mixed_callbacks_iterate_only_their_declared_fields_all_precisions(self):
         import torch
