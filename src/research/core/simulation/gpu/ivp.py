@@ -8,6 +8,32 @@ import torch
 from .runtime import compile_kernel
 
 
+def _profile_tiles(layouts, previous_bins, previous_height, capacity, samples, tile_bars):
+    """Bound chronological producer work using already computed metadata.
+
+    A stable grid copies/decays each bin; only a changed grid redistributes the
+    preceding profile. Retain the initialization bound even when a missing
+    warmup window prevents the predicted first profile from being committed.
+    Independent smoothing/peak rows run in the separate finish kernel.
+    """
+    begin,work = 0,0
+    for index,(division,count,_) in enumerate(layouts):
+        bins = int(count)
+        redistribution = previous_bins if previous_bins and bins and (
+            previous_bins != bins or previous_height != division) else 0
+        required = capacity*(max(samples,85)+redistribution)
+        if index>begin and (index-begin>=tile_bars or work+required>8000000):
+            yield begin,index
+            begin,work = index,0
+        work += required
+        if bins:
+            previous_bins,previous_height = bins,division
+        else:
+            previous_bins = 0
+    if begin<len(layouts):
+        yield begin,len(layouts)
+
+
 
 
 def _source(precision):
@@ -132,6 +158,66 @@ class StreamingIVP:
         self._serial_profiles = compile_kernel(source, 'ivp_stream_profiles', device = self.device)
         self._profiles = compile_kernel(source, 'ivp_stream_prepare', device = self.device)
         self._finish = compile_kernel(source, 'ivp_stream_finish', device = self.device)
+        self._preview_metadata = compile_kernel(source, 'ivp_preview_metadata', device = self.device)
+        self._preview_profiles = compile_kernel(source, 'ivp_preview_profiles', device = self.device)
+
+    def _preview_serial(self, klines):
+        columns = {f'NB{index}':[] for index in range(10)}
+        for row in range(len(klines)):
+            values = self.advance({'kline':klines[row:row+1]},commit=False)
+            for field,value in values.items():
+                columns[field].append(value[0])
+        return {field:torch.stack(values) for field,values in columns.items()}
+
+    def preview(self, tables):
+        """Evaluate independent forming rows from one unchanged committed state."""
+        klines = tables['kline']
+        if (not isinstance(klines,torch.Tensor) or klines.device != self.device or
+                klines.dtype != torch.float64 or klines.ndim != 2 or len(klines)<1 or klines.shape[1]<11):
+            raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns] on the selected device')
+        if klines.numel()>2147483647 or self.processed+1>2147483647:
+            raise ValueError('IVP continuation exceeds the CUDA index limit')
+        bars,stride = klines.shape
+        retained = 0 if self.tail is None else len(self.tail)
+        old_bins = 0 if self.previous_profile is None else self.previous_profile.numel()
+        fixed_bytes = bars*(stride*8*2+13*8)+retained*stride*8+old_bins*8+64
+        if fixed_bytes>self.max_bytes:
+            raise ValueError('IVP preview input/output exceeds max_bytes')
+        if bool(torch.isinf(klines).any()):
+            raise ValueError('IVP infinite market values are unsupported; use NaN for missing data')
+        if bool((klines[:,2:6]<0).any()) or bool((klines[:,4]>klines[:,3]).any()):
+            raise ValueError('IVP requires nonnegative prices and low <= high')
+        current = klines.contiguous()
+        metadata = torch.empty((bars,3),dtype=torch.float64,device=self.device)
+        self._preview_metadata((bars+127)//128,128,(current,metadata,self.metadata_state,
+            *(ctypes.c_int(value) for value in (bars,stride,self.samples,self.digits)),ctypes.c_double(self.gamma)))
+        counts = metadata[:,1].cpu().tolist()
+        if min(counts)<0:
+            raise ValueError('math domain error: IVP requires positive logarithm arguments')
+        capacity = max(1,old_bins,int(max(counts)))
+        row_work = capacity*(capacity+max(self.samples,85))
+        row_bytes = (retained+1)*stride*8+capacity*(8 if self.dtype==torch.float64 else 4)
+        tile_bars = min(256,max(1,8000000//row_work),(self.max_bytes-fixed_bytes)//row_bytes)
+        if capacity>2048 or row_work>8000000 or tile_bars<1:
+            del metadata,current
+            return self._preview_serial(klines)
+        output = torch.full((10,bars),float('nan'),dtype=torch.float64,device=self.device)
+        error = torch.zeros(1,dtype=torch.int32,device=self.device)
+        previous = self._empty if self.previous_profile is None else self.previous_profile
+        for begin in range(0,bars,tile_bars):
+            end = min(bars,begin+tile_bars)
+            rows = current[begin:end,None,:]
+            history = torch.cat((self.tail[None].expand(end-begin,-1,-1),rows),dim=1) if retained else rows.contiguous()
+            profiles = torch.empty((end-begin,capacity),dtype=self.dtype,device=self.device)
+            self._preview_profiles(end-begin,128,(history,metadata[begin:end],previous,profiles,output,error,
+                *(ctypes.c_int(value) for value in (end-begin,bars,begin,retained+1,stride,self.samples,
+                    self.digits,capacity,old_bins)),
+                ctypes.c_double(self._division),ctypes.c_double(1-1/self.samples),ctypes.c_double(self.delta),
+                ctypes.c_double(self.prominence),ctypes.c_int(self.distance),ctypes.c_double(self.height)))
+            del history,profiles
+        if bool(error.cpu()[0]):
+            raise TypeError('IVP opening price is missing')
+        return {f'NB{index}':output[index] for index in range(10)}
 
     def _advance_profiles(self, history, metadata, layouts, output, retained, fixed_bytes, previous_bytes):
         """Bounded launch fusion; None selects the original per-bar path."""
@@ -155,15 +241,18 @@ class StreamingIVP:
         parallel_bars = min(tile_bars, available // (capacity * 8 + 4))
         staged = capacity <= 2048 and parallel_bars >= 2
         if staged:
-            tile_bars = parallel_bars
+            # The separate producer is bounded by actual grid changes, rather
+            # than assuming every row redistributes a capacity-sized profile.
+            tile_bars = min(256, available // (capacity * 8 + 4))
             tile_profiles = torch.empty((tile_bars, capacity), dtype = self.dtype, device = self.device)
             tile_bins = torch.empty(tile_bars, dtype = torch.int32, device = self.device)
+            tiles = _profile_tiles(layouts,old_bins,self._division,capacity,self.samples,tile_bars)
         else:
             smooth = torch.empty(capacity, dtype = self.dtype, device = self.device)
             candidates = torch.empty(capacity, dtype = torch.int32, device = self.device)
             selected = torch.empty(capacity, dtype = torch.uint8, device = self.device)
-        for begin in range(0, bars, tile_bars):
-            end = min(bars, begin + tile_bars)
+            tiles = ((begin,min(bars,begin+tile_bars)) for begin in range(0,bars,tile_bars))
+        for begin,end in tiles:
             common = (history, metadata, self._empty if self.previous_profile is None else self.previous_profile, profiles)
             scratch = (tile_profiles, tile_bins, state) if staged else (smooth, candidates, selected, output, state)
             kernel = self._profiles if staged else self._serial_profiles

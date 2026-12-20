@@ -487,7 +487,7 @@ class _LedgerAB:
         test.assertFalse(self.inputs['return_continuation'])
         test.assertTrue(all(c.order_type == 'MARKET' for c in self.inputs['configs']))
         revision = os.environ.get('ATM_RESEARCH_LEDGER_BASE', '17ad6e9')
-        test.assertIn(revision, ('17ad6e9','e2027c3'))
+        test.assertIn(revision, ('17ad6e9','e2027c3','8ec1d8c'))
         directory = 'src/research/core/simulation/gpu/'
         def blob(name):
             return subprocess.check_output(['git','show',revision+':'+directory+name], cwd=PROJECT).decode('utf-8-sig')
@@ -1374,6 +1374,111 @@ def _fingerprintResult(value):
 @unittest.skipUnless(os.environ.get('ATM_RESEARCH_BENCHMARK') == 'confirm',
                      'Opt-in Research replay and result storage benchmark')
 class ResearchIntegrationBenchmark(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_REPEAT_TEF') == 'confirm', 'Opt-in single symbol timings')
+    def testRepeatedSingleSymbol(self):
+        """Time unmodified simulations after the DB read; observe repeated resource use."""
+        import copy
+        import gc
+        import psutil
+        import torch
+        from research.core.simulation.simulation import Simulation
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        from gpu_portfolio_data import _history
+        from test_simulation_paths import _MemoryIPC, _complete, _SYMBOL
+        from test_gpu_tef_parity import TEFRealMarketParityTests
+        self.assertEqual(os.environ.get('ATM_PORTFOLIO_TEST'), 'confirm')
+        start, bars = 1719792000, int(os.environ.get('ATM_REPEAT_BARS', '4321'))
+        runs = int(os.environ.get('ATM_REPEAT_COUNT','4'))
+        self.assertTrue(2 <= runs <= 48)
+        _, _, precision, raw = _history(_SYMBOL, start, bars)
+        market = {key:list(table.values()) for key,table in raw.items()}
+        registry = load_registry(PROJECT)
+        process = psutil.Process()
+        timings = _ReplayTimings(self,'GPU64',Simulation)
+        for name in os.environ.get('ATM_REPEAT_STRATEGIES','CGALPHA,BSCDELTA,MMACDDEFAULT').split(','):
+            request = TEFRealMarketParityTests._configuration(registry.resolve(name),bars,start,precision,'PERPETUAL','MARKET',False)
+            expected = None
+            for run in range(-1,runs):
+                device = 'CPU' if run < 0 else 'GPU'
+                params = dict(copy.deepcopy(request),device=device,simulationCode='repeat_'+name)
+                if run >= 0:
+                    params['precision'] = 64
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                ipc = _MemoryIPC(market)
+                simulation = Simulation(str(PROJECT),0,ipc,creationTime=start,**params)
+                times = timings.seconds.copy()
+                begin = time.perf_counter()
+                simulation.start()
+                _complete(simulation,ipc)
+                if run >= 0:
+                    torch.cuda.synchronize()
+                elapsed = time.perf_counter() - begin
+                stages = timings.seconds - times
+                result = next(data for _,code,data in ipc.requests if code=='saveSimulationData')
+                fields = {key:_fingerprintResult(result[key]) for key in ('tradeLogs','periodicReports','simulationSummary')}
+                if expected is None:
+                    expected = fields
+                self.assertEqual(fields,expected)
+                trades = len(result['tradeLogs'])
+                del simulation,ipc,result
+                mem = process.memory_info()
+                print('SINGLE_REPLAY',name,run,bars,trades,round(elapsed,5),
+                      {k:round(v,5) for k,v in stages.items() if k in ('stream','evaluate','reports','build','compile')},
+                      mem.rss,mem.private if hasattr(mem,'private') else None,
+                      torch.cuda.memory_allocated(),torch.cuda.memory_reserved(),torch.cuda.max_memory_allocated(),flush=True)
+            gc.collect()
+            print('SINGLE_AFTER_GC',name,process.memory_info().rss,torch.cuda.memory_allocated(),torch.cuda.memory_reserved(),flush=True)
+
+    def _compareMarketSlots(self, channels):
+        """Compare slot capacities through the real read-only DataManager, same byte cap."""
+        import hashlib
+        from common.comm.ipc import IPCAssistant
+        from research.core.market_data.shared_transport import SharedMarketSlots
+        client = IPCAssistant('SIMULATOR0',channels)
+        self.addCleanup(client.terminate)
+        begin, count = 1719792000, 4320
+        symbols = tuple(_scaleMarkets(begin,count))[:50]
+        self.assertEqual(len(symbols),50)
+        requests = [(s,t,c) for s in symbols for t,c in (('kline',13),('depth',16),('aggTrade',10),('metric',7))]
+        reference = None
+        for trial,capacity in enumerate((16,16,200,200,16,200,16)):
+            pending,received = {},{}
+            slots = SharedMarketSlots(max_slots=capacity)
+            def receive(responder,requestID,functionResult):
+                self.assertEqual(responder,'DATAMANAGER')
+                self.assertEqual(functionResult['result'],'SDF')
+                key,descriptor = pending.pop(requestID)
+                received[key] = slots.receive(descriptor,functionResult['data'])
+            try:
+                tick = time.perf_counter()
+                for symbol,target,columns in requests:
+                    params = dict(symbol=symbol,target=target,fetchRange=(begin,begin+count*60-1))
+                    descriptor = slots.reserve(count,columns)
+                    if descriptor is not None:
+                        params['shared'] = descriptor
+                    request = client.sendFAR(targetProcess='DATAMANAGER',functionID='fetchMarketDataArrays',
+                                             functionParams=params,farrHandler=receive)
+                    pending[request] = ((symbol,target),descriptor)
+                while pending and time.perf_counter()-tick<90:
+                    client.processFARRs()
+                    time.sleep(.0005)
+                elapsed = time.perf_counter()-tick
+                self.assertFalse(pending)
+                self.assertEqual(len(received),len(requests))
+                stats = slots.stats()
+                self.assertEqual((stats['active_slots'],stats['receive_failures']),(0,0))
+                digest = hashlib.sha256()
+                for symbol,target,_ in requests:
+                    for field in ('timestamps','values'):
+                        digest.update(received[symbol,target][field].tobytes())
+                if reference is None:
+                    reference = digest.digest()
+                self.assertEqual(reference,digest.digest())
+                print('MARKET_SLOT_TRIAL',trial,capacity,round(elapsed,5),stats,flush=True)
+            finally:
+                slots.close()
+
     def testReadOnlyMarketThroughResearchIPC(self):
         """Time a real, bounded Research DataManager read without Live or trading."""
         import threading
@@ -1403,6 +1508,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.addCleanup(source.terminate)
             self.assertTrue(ready.wait(60), 'Read-only worker failed to initialize')
             print('RESEARCH_PROCESS_IPC', process.pid, flush = True)
+            if os.environ.get('ATM_RESEARCH_SLOT_TIMING') == 'confirm':
+                return self._compareMarketSlots(channels)
             return self._integratedReplay(channels)
         channels = {name: queue.Queue() for name in ('MAIN', 'DATAMANAGER', 'SIMULATOR0', 'SIMULATIONMANAGER')}
         source = IPCAssistant('MAIN', channels)

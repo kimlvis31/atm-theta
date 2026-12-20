@@ -6,6 +6,7 @@ history is split; a stream never silently substitutes another indicator.
 """
 import ctypes
 import re
+import threading
 
 import torch
 
@@ -221,6 +222,7 @@ class StreamingAnalysis:
         self.dtype = torch.float64 if precision == 64 else torch.float32
         self.include_depth = include_depth
         self.states, self.last_timestamp, self.first_timestamp = {}, None, None
+        self._prepare_lock = threading.Lock()
         self.depth = None
         self.nna = None
         if any(feature.source == 'indicator' and feature.analysis == 'NNA'
@@ -377,6 +379,14 @@ class StreamingAnalysis:
         return prices, features, depth
 
     def prepare(self, raw_by_symbol):
+        if not self._prepare_lock.acquire(blocking=False):
+            raise RuntimeError('Streaming analysis cannot prepare concurrent or recursive calls')
+        try:
+            return self._prepare(raw_by_symbol)
+        finally:
+            self._prepare_lock.release()
+
+    def _prepare(self, raw_by_symbol):
         from common import auxiliaries, constants
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         if tuple(raw_by_symbol) != self.symbols:

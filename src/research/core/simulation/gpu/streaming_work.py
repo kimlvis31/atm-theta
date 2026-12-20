@@ -1,5 +1,6 @@
 """Bounded CUDA work scheduling with explicit allocator ownership."""
 import torch
+import threading
 
 
 def record_tensors(value, stream):
@@ -16,15 +17,24 @@ def record_tensors(value, stream):
 
 def run_work(owner, work, inputs, state, *, pool_name = '_work_streams'):
     """Join all jobs before their parent packs outputs or reuses state."""
-    if len(work) < 2:
+    nested = getattr(owner,'_work_depth',0)>0
+    if nested and getattr(owner,'_work_thread',None) is not threading.current_thread():
+        raise RuntimeError('Streaming work cannot share an active instance across threads')
+    if len(work) < 2 or nested:
+        # Outer interval/module workers already overlap. A second pool inside
+        # their jobs multiplies allocator arenas and can create dependency cycles
+        # if it borrows the outer workers. Keep nested work on its parent stream.
         for job in work:
             job()
         return
-    if not hasattr(owner, pool_name):
-        setattr(owner, pool_name, tuple(torch.cuda.Stream(device=owner.device) for _ in range(4)))
+    target = min(4,len(work))
+    streams = getattr(owner,pool_name,())
+    if len(streams)<target:
+        streams = streams+tuple(torch.cuda.Stream(device=owner.device) for _ in range(target-len(streams)))
+        setattr(owner,pool_name,streams)
     caller = torch.cuda.current_stream(owner.device)
-    streams = getattr(owner, pool_name)
     used = streams[:min(len(work), len(streams))]
+    owner._work_depth,owner._work_thread = 1,threading.current_thread()
     try:
         for stream in used:
             stream.wait_stream(caller)
@@ -47,3 +57,5 @@ def run_work(owner, work, inputs, state, *, pool_name = '_work_streams'):
                 if hasattr(error, 'add_note'):
                     error.add_note('Indicator CUDA stream cleanup failed: ' + str(cleanup_error))
         raise
+    finally:
+        owner._work_depth,owner._work_thread = 0,None

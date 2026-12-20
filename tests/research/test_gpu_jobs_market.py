@@ -121,6 +121,106 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_ivp_profile_tiles_bound_work_and_reuse_stable_grid_capacity(self):
+        from research.core.simulation.gpu.ivp import _profile_tiles
+        stable = [[1.,500.,100.]]*600
+        tiles = list(_profile_tiles(stable,0,0.,500,30,256))
+        legacy = (600+26)//27
+        self.assertLess(len(tiles),legacy)
+        self.assertEqual([index for begin,end in tiles for index in range(begin,end)],list(range(600)))
+        self.assertTrue(all((end-begin)*500*85<=8000000 for begin,end in tiles))
+        resized = [[1.+index%2,500.,100.] for index in range(600)]
+        changed = list(_profile_tiles(resized,500,1.,500,30,256))
+        self.assertGreater(len(changed),len(tiles))
+        self.assertTrue(all(sum(500*(85+(500 if index else 0)) for index in range(begin,end))<=8000000
+                            for begin,end in changed))
+        small = list(_profile_tiles(stable,0,0.,500,30,7))
+        self.assertTrue(all(end-begin<=7 for begin,end in small))
+
+    def test_ivp_staged_tiles_preserve_reference_profiles_and_state(self):
+        from unittest import mock
+        import torch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        table = cudaTables(marketRows(400,missing=True))['kline']
+        parameters = dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        def original_tiles(layouts,previous_bins,previous_height,capacity,samples,tile_bars):
+            size = min(tile_bars,max(1,8000000//(capacity*(capacity+max(samples,85)))))
+            return ((begin,min(len(layouts),begin+size)) for begin in range(0,len(layouts),size))
+        for bits in (16,32,64):
+            with self.subTest(precision=bits):
+                actual = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                reference = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                for begin,end in ((0,171),(171,400)):
+                    with mock.patch('research.core.simulation.gpu.ivp._profile_tiles',side_effect=original_tiles):
+                        expected = reference.advance({'kline':table[begin:end]})
+                    values = actual.advance({'kline':table[begin:end]})
+                    for field in expected:
+                        torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                    for name in ('metadata_state','tail','previous_profile','profile_metadata'):
+                        torch.testing.assert_close(getattr(actual,name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
+                    self.assertEqual(actual.processed,reference.processed)
+                    self.assertEqual(actual._division,reference._division)
+
+    def test_ivp_parallel_preview_matches_independent_advance_without_commit(self):
+        from unittest import mock
+        import torch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        table = cudaTables(marketRows(80,missing=True))['kline']
+        parameters = dict(nSamples=5,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        for bits in (16,32,64):
+            with self.subTest(precision=bits):
+                engine = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                # Before warmup, each row is independently missing.
+                warmup = engine.preview({'kline':table[:4]})
+                self.assertTrue(all(bool(torch.isnan(value).all()) for value in warmup.values()))
+                engine.advance({'kline':table[:40]})
+                state = {name:getattr(engine,name).clone() for name in ('metadata_state','tail','previous_profile','profile_metadata')}
+                processed,division = engine.processed,engine._division
+                rows = table[40:56].clone()
+                rows[3,2:11] = float('nan')
+                expected = engine._preview_serial(rows)
+                values = engine.preview({'kline':rows})
+                self.assertTrue(any(bool(torch.isfinite(value).any()) for value in expected.values()))
+                for field in expected:
+                    torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                engine.max_bytes = 16384
+                with mock.patch.object(engine,'_preview_profiles',wraps=engine._preview_profiles) as calls:
+                    bounded = engine.preview({'kline':rows})
+                self.assertGreater(calls.call_count,1)
+                for field in expected:
+                    torch.testing.assert_close(bounded[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                for name,value in state.items():
+                    torch.testing.assert_close(getattr(engine,name),value,rtol=0,atol=0,equal_nan=True)
+                self.assertEqual((engine.processed,engine._division),(processed,division))
+                engine.max_bytes = 1
+                with self.assertRaisesRegex(ValueError,'max_bytes'):
+                    engine.preview({'kline':rows})
+
+    def test_streaming_work_reuses_instance_pool_without_nested_workers(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest import mock
+        from research.core.simulation.gpu.streaming_work import run_work
+        owner = SimpleNamespace(device='cuda:0')
+        caller,first,second = mock.Mock(),mock.Mock(),mock.Mock()
+        state = {'engines':{},'intervals':{}}
+        seen = []
+        def nested():
+            run_work(owner,[lambda:seen.append('a'),lambda:seen.append('b')],{},state,pool_name='_higher_streams')
+        with mock.patch('torch.cuda.Stream',side_effect=[first,second]) as create, \
+             mock.patch('torch.cuda.current_stream',return_value=caller), \
+             mock.patch('torch.cuda.stream',side_effect=lambda stream:nullcontext()):
+            for repeat in range(2):
+                run_work(owner,[nested,lambda:seen.append('c')],{},state)
+            self.assertEqual(create.call_count,2)
+        self.assertEqual(seen,['a','b','c']*2)
+        self.assertFalse(hasattr(owner,'_higher_streams'))
+        self.assertEqual(owner._work_depth,0)
+
     def test_module_history_cache_is_bounded_and_cancellable(self):
         from types import SimpleNamespace
         from unittest.mock import patch

@@ -447,3 +447,74 @@ extern "C" __global__ void ivp_stream_finish(const profile_real *tile_profiles,c
         ivp_boundary_values(smooth,candidates,selected,output,bars,index,bins,metadata[index*3],
             metadata[index*3+2],digits,prominence,distance,height);
 }
+
+// Every row is one independent forming observation of the same committed
+// metadata. This is the one-row stream_metadata arithmetic, without committing.
+extern "C" __global__ void ivp_preview_metadata(const double *k,double *meta,const double *state,
+    int bars,int stride,int samples,int digits,double gamma) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=bars)return;
+    double high=state[0],opened=state[1],closed=state[2],unit=pow(10.,-digits);
+    long long processed=(long long)state[3];
+    if(!isnan(k[i*stride+2])) opened=k[i*stride+2];
+    if(!isnan(k[i*stride+5])) closed=k[i*stride+5];
+    if(!isnan(k[i*stride+3])&&(isnan(high)||high<k[i*stride+3])) high=k[i*stride+3];
+    meta[i*3]=0;meta[i*3+1]=0;meta[i*3+2]=opened;
+    if(processed<samples-1||isnan(high)||isnan(closed))return;
+    if(high<=0||closed<=0){meta[i*3+1]=-1;return;}
+    double beta=decimal_round(closed*gamma,digits);
+    if(beta<=0){meta[i*3+1]=-1;return;}
+    int oom=(int)floor(log10(high));int msd=(int)(high/pow(10.,oom));
+    if(msd==10){msd=1;oom++;}
+    int ceiling=msd+1;if(ceiling==10){ceiling=1;oom++;}
+    double top=ceiling*pow(10.,oom);
+    double minimum=beta/10.;int lowoom=(int)floor(log10(minimum));int lowmsd=(int)(minimum/pow(10.,lowoom));
+    if(lowmsd==10){lowmsd=1;lowoom++;}if(lowmsd==0)lowmsd=1;
+    long long units=(long long)(lowmsd*pow(10.,lowoom)/unit);
+    double division=decimal_round(unit*(units==0?1:units),digits);
+    meta[i*3]=division;meta[i*3+1]=ceil(top/division);
+}
+
+// Row-private profile/scratch, shared committed inputs, unchanged bin arithmetic.
+extern "C" __global__ void ivp_preview_profiles(const double *histories,const double *metadata,
+    const profile_real *previous,profile_real *profiles,double *output,int *error,
+    int bars,int output_bars,int output_offset,int history_rows,int stride,int samples,int digits,int capacity,int previous_bins,
+    double previous_height,double decay,double delta,double prominence,int distance,double height) {
+    int index=blockIdx.x;if(index>=bars)return;
+    int bins=(int)metadata[index*3+1];if(bins<=0)return;
+    const double *history=histories+(long long)index*history_rows*stride;
+    int row=history_rows-1;
+    __shared__ int valid,nonzero;
+    __shared__ profile_real smooth[2048],weights[81],weight_sum;
+    __shared__ int candidates[2048];
+    __shared__ unsigned char selected[2048];
+    double division=metadata[index*3],opened=metadata[index*3+2];
+    int radius=(int)(4.*delta+.5);
+    if(threadIdx.x==0) {
+        valid=1;nonzero=0;weight_sum=0;
+        if(previous_bins==0) for(int j=0;j<samples;j++) {
+            int offset=(row-j)*stride;
+            if(isnan(history[offset+7])||isnan(history[offset+4])||isnan(history[offset+3])) {valid=0;break;}
+        }
+        for(int j=-radius;j<=radius;j++) {
+            profile_real weight=ivp_weight(j,delta);
+            weights[j+radius]=weight;weight_sum+=weight;
+        }
+    }
+    __syncthreads();if(!valid)return;
+    profile_real *current=profiles+(long long)index*capacity;
+    int mode=previous_bins==0?0:(previous_bins==bins&&previous_height==division?1:2);
+    for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x) {
+        profile_real value=ivp_profile_value(history,previous,current,row,stride,samples,bins,previous_bins,
+            division,previous_height,digits,mode,decay,bin);
+        current[bin]=value;
+        if(isnan(opened)&&value!=0) atomicOr(&nonzero,1);
+    }
+    __syncthreads();
+    if(nonzero) {if(threadIdx.x==0)atomicOr(error,1);return;}
+    for(int bin=threadIdx.x;bin<bins;bin+=blockDim.x)
+        smooth[bin]=ivp_filter_cached(current,bins,radius,weights,weight_sum,bin);
+    __syncthreads();
+    if(threadIdx.x==0)
+        ivp_boundary_values(smooth,candidates,selected,output,output_bars,output_offset+index,bins,division,opened,
+            digits,prominence,distance,height);
+}
