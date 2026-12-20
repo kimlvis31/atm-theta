@@ -89,10 +89,19 @@ def _parseParameterSizes(parameters):
         if not parameter.strip():
             continue
         match = re.fullmatch(r'\s*\.param\s+(?:\.align\s+\d+\s+)?'
-                             r'\.[busf](8|16|32|64)\s+\w+\s*(?:\[\s*(\d+)\s*\])?\s*', parameter)
-        if match is None:
+                             r'\.(?P<kind>[busf])(?P<bits>8|16|32|64)\s+'
+                             r'(?:(?P<pointer>\.ptr)(?:\s*\.(?:const|global|local|shared))?'
+                             r'(?:\s*\.align\s+(?P<alignment>\d+))?\s+)?'
+                             r'\w+\s*(?:\[\s*(?P<count>\d+)\s*\])?\s*', parameter)
+        invalid = match is None
+        if match is not None and match.group('pointer'):
+            alignment = int(match.group('alignment') or 4)
+            invalid = (match.group('kind') not in ('u','b') or match.group('bits') not in ('32','64') or
+                       alignment < 1 or alignment & (alignment - 1) != 0)
+        if invalid:
             raise RuntimeError(f'Unsupported CUDA kernel parameter ABI: {parameter.strip()}')
-        sizes.append(int(match.group(1)) // 8 * int(match.group(2) or 1))
+        # .ptr .align describes the pointee, never the argument's ABI width.
+        sizes.append(int(match.group('bits')) // 8 * int(match.group('count') or 1))
     return tuple(sizes)
 
 

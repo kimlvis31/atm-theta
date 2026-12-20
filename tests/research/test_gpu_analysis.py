@@ -2062,3 +2062,45 @@ class NvrtcCUDA13DiscoveryTests(unittest.TestCase):
         self.assertEqual(attempted,['nvrtc64_120_0.dll'])
         self.assertTrue(all('cu13' not in directory and pattern=='nvrtc64_*.dll'
             for directory,pattern in searched))
+
+
+class NvrtcCUDA13ABITests(unittest.TestCase):
+    def testCUDA13ScorePointerAnnotationsKeepTheirEightByteArgumentWidth(self):
+        from research.core.simulation.gpu import runtime
+        ptx=b'''
+.visible .entry score_nna(
+ .param .u64 .ptr .align 1 score_nna_param_0,
+ .param .u64 .ptr .align 1 score_nna_param_1,
+ .param .u64 .ptr .align 1 score_nna_param_2,
+ .param .u32 score_nna_param_3,
+ .param .u32 score_nna_param_4,
+ .param .f64 score_nna_param_5,
+ .param .u32 score_nna_param_6
+) { }
+'''
+        self.assertEqual(runtime._parameterSizes(ptx,'score_nna'),(8,8,8,4,4,8,4))
+
+    def testPointerStateSpacesAndPointeeAlignmentPreserveLegacyScalarAndArrayWidths(self):
+        from research.core.simulation.gpu import runtime
+        for space in ('',' .const',' .global',' .local',' .shared'):
+            for alignment in ('',' .align 1',' .align 16'):
+                with self.subTest(space=space,alignment=alignment):
+                    self.assertEqual(runtime._parseParameterSizes('.param .u64 .ptr'+space+alignment+' pointer'),(8,))
+        self.assertEqual(runtime._parseParameterSizes(
+            '.param .u32 .ptr.global.align 16 pointer, .param .align 8 .b8 values[16], '
+            '.param .s32 count, .param .f32 value, .param .u64 address'),(4,16,4,4,8))
+
+    def testUnsupportedPointerAnnotationsAndMalformedWidthsStillFailClosed(self):
+        from research.core.simulation.gpu import runtime
+        for parameter in ('.param .u64 .ptr .texture pointer',
+                          '.param .u64 .ptr .global .unknown pointer',
+                          '.param .u64 .ptr .align 0 pointer',
+                          '.param .u64 .ptr .align 3 pointer',
+                          '.param .u16 .ptr pointer',
+                          '.param .f64 .ptr pointer',
+                          '.param .u128 .ptr pointer',
+                          '.param .u64 .align 1 pointer',
+                          '.param .u64 .ptr .ptr pointer',
+                          '.param .u64 .ptr pointer trailing'):
+            with self.subTest(parameter=parameter),self.assertRaisesRegex(RuntimeError,'Unsupported CUDA kernel parameter ABI'):
+                runtime._parseParameterSizes(parameter)
