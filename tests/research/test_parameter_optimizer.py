@@ -475,6 +475,61 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
+    def test_bounded_group_overlap_matches_serial_scores_winner_and_budget(self):
+        from research.core.cli.gpu_market import build_sma_analysis
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from test_gpu_analysis import marketRows, cudaTables
+        table = cudaTables(marketRows(80),precision=32)['kline']
+        raw = torch.stack((table,table.clone()))
+        prices = raw[:,:,2:6].contiguous()
+        symbols = ('BTC','ETH')
+        configs = [SymbolConfig(allocation_ratio=.5),SymbolConfig(allocation_ratio=.5)]
+        space = ParameterSpace((ParameterSpec('scale',.2,.6,decimals=2),
+            ParameterSpec('nSamples',2,6,decimals=0,kind='analysis')),symbols)
+        candidates = torch.tensor([[.4,3],[.5,5],[.3,3],[.6,2]],device='cuda',dtype=torch.float64)
+        def objective(overlap):
+            builder = build_sma_analysis(raw,prices,configs,symbols,128*1024*1024)
+            self.addCleanup(builder.close)
+            builder.overlap_safe = overlap
+            if not overlap:
+                builder.configure_parallelism(1)
+            return SimulationObjective(space,prices,configs,strategy_parameters=('scale',),
+                analysis_builder=builder,record_metrics=True)
+        serial, parallel = objective(False),objective(True)
+        expected = serial(candidates)
+        actual = parallel(candidates)
+        torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+        self.assertEqual(parallel.best_metrics,serial.best_metrics)
+        self.assertEqual(parallel._best_rank,serial._best_rank)
+        self.assertEqual((serial.last_plan.concurrent_groups,parallel.last_plan.concurrent_groups),(1,2))
+        pool = parallel._streams
+        self.assertEqual(len(pool),2)
+        self.assertTrue(all(stream.device == prices.device for stream in pool))
+        for repeat in range(3):
+            torch.testing.assert_close(parallel(candidates),expected,rtol=0,atol=0)
+            self.assertIs(parallel._streams,pool)
+        # A different caller stream observes the previous call's completion,
+        # while the objective continues using the same two evaluation streams.
+        caller = torch.cuda.current_stream(prices.device)
+        alternate = torch.cuda.Stream(device=prices.device)
+        alternate.wait_stream(caller)
+        with torch.cuda.stream(alternate):
+            moved = parallel(candidates)
+        caller.wait_stream(alternate)
+        torch.testing.assert_close(moved,expected,rtol=0,atol=0)
+        self.assertIs(parallel._streams,pool)
+        with self.assertRaisesRegex(ValueError,'CUDA price device'):
+            parallel(candidates.cpu())
+        limited = objective(True)
+        limited.analysisBuilder.configure_parallelism(1)
+        limited.memoryLimit = limited._plan(len(candidates),[2,1,1],32,8).estimated_gpu_additional_bytes
+        torch.testing.assert_close(limited(candidates),expected,rtol=0,atol=0)
+        self.assertEqual(limited.last_plan.concurrent_groups,1)
+        self.assertLessEqual(limited.last_plan.estimated_gpu_additional_bytes,limited.memoryLimit)
+        limited.memoryLimit = 1
+        with self.assertRaises(MemoryError):
+            limited(candidates)
+
     def test_momentum_search_inherits_limit_and_adaptive_without_partial_fills(self):
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
         from research.core.simulation.gpu.strategies import momentum_strategy

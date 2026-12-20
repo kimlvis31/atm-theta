@@ -69,12 +69,21 @@ def _loadNvrtc(torch):
 def _parameterSizes(ptx, name):
     # PTX is the compiler's ABI description; validating it prevents the driver
     # from reading beyond a short kernelParams array or a too-small scalar.
-    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', ptx.decode('utf-8'), flags = re.S)
-    entry = re.search(r'\.entry\s+' + re.escape(name) + r'\s*\((.*?)\)', text, re.S)
-    if entry is None:
+    entries = _entryParameters(ptx)
+    if name not in entries:
         raise ValueError(f'CUDA kernel {name!r} was not found; declare it extern "C" __global__.')
+    return _parseParameterSizes(entries[name])
+
+
+def _entryParameters(ptx):
+    """Retain entry declarations, without validating unused entry ABIs."""
+    text = re.sub(r'/\*.*?\*/|//[^\n]*', '', ptx.decode('utf-8'), flags = re.S)
+    return dict(re.findall(r'\.entry\s+([A-Za-z_][A-Za-z_0-9]*)\s*\((.*?)\)', text, re.S))
+
+
+def _parseParameterSizes(parameters):
     sizes = []
-    for parameter in entry.group(1).split(','):
+    for parameter in parameters.split(','):
         if not parameter.strip():
             continue
         match = re.fullmatch(r'\s*\.param\s+(?:\.align\s+\d+\s+)?'
@@ -92,6 +101,7 @@ class _Runtime:
         self.lock = threading.RLock()
         self.contexts = {}
         self.kernels = {}
+        self.modules = {}
         try:
             loader = ctypes.WinDLL if os.name == 'nt' else ctypes.CDLL
             self.driver = loader('nvcuda.dll' if os.name == 'nt' else 'libcuda.so.1')
@@ -165,6 +175,23 @@ class _Runtime:
             key = (index, source, name)
             if key in self.kernels:
                 return self.kernels[key]
+            module_key = (index, source)
+            if module_key in self.modules:
+                module, entries, signatures = self.modules[module_key]
+                if name not in entries:
+                    raise ValueError(f'CUDA kernel {name!r} was not found; declare it extern "C" __global__.')
+                sizes = signatures.get(name)
+                if sizes is None:
+                    sizes = _parseParameterSizes(entries[name])
+                with self.context(index):
+                    function = ctypes.c_void_p()
+                    self.checkDriver(self.driver.cuModuleGetFunction(ctypes.byref(function), module,
+                                                                    name.encode('ascii')), 'cuModuleGetFunction')
+                    kernel = _Kernel(self, index, name, module, function, sizes)
+                # A failed lookup never unloads a module owned by other entries.
+                signatures[name] = sizes
+                self.kernels[key] = kernel
+                return kernel
             major, minor = self.torch.cuda.get_device_capability(index)
             count = ctypes.c_int()
             self.checkNvrtc(self.nvrtc.nvrtcGetNumSupportedArchs(ctypes.byref(count)),
@@ -198,7 +225,10 @@ class _Runtime:
                 self.checkNvrtc(self.nvrtc.nvrtcGetPTX(program, ptx), 'nvrtcGetPTX')
             finally:
                 self.checkNvrtc(self.nvrtc.nvrtcDestroyProgram(ctypes.byref(program)), 'nvrtcDestroyProgram')
-            sizes = _parameterSizes(ptx.value, name)
+            entries = _entryParameters(ptx.value)
+            if name not in entries:
+                raise ValueError(f'CUDA kernel {name!r} was not found; declare it extern "C" __global__.')
+            sizes = _parseParameterSizes(entries[name])
             with self.context(index):
                 module, function = ctypes.c_void_p(), ctypes.c_void_p()
                 self.checkDriver(self.driver.cuModuleLoadData(ctypes.byref(module), ptx), 'cuModuleLoadData')
@@ -209,6 +239,7 @@ class _Runtime:
                 except BaseException:
                     self.checkDriver(self.driver.cuModuleUnload(module), 'cuModuleUnload')
                     raise
+            self.modules[module_key] = (module, entries, {name:sizes})
             self.kernels[key] = kernel
             return kernel
 

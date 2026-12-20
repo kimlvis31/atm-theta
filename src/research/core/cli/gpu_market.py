@@ -420,7 +420,9 @@ def load_market(job, ipc, should_stop=None):
         _partial_limit_liquidity(job, raw, context.symbols, context.timestamps, context.prices)
         if context.depth is not None:
             job['_depth'] = context.depth
-        def build(parameters, *, should_stop = None):
+        from threading import Lock
+        build_lock = Lock()
+        def calculate(parameters, *, should_stop = None):
             context.analysis_parameters = {symbol: binding.resolve(parameters[symbol]) for symbol in context.symbols}
             selected = {symbol: binding.bind(parameters[symbol]) for symbol in context.symbols}
             history.combined = {symbol: binding.resolve_combined(parameters[symbol]) for symbol in context.symbols}
@@ -429,6 +431,13 @@ def load_market(job, ipc, should_stop=None):
             if callable(getattr(build, 'memory_check', None)):
                 build.memory_check()
             return output
+        def build(parameters, *, should_stop=None):
+            if not build_lock.acquire(blocking=False):
+                raise RuntimeError('Market builder cannot run concurrent or recursive calls.')
+            try:
+                return calculate(parameters,should_stop=should_stop)
+            finally:
+                build_lock.release()
         build.resolve_settings = lambda parameters: {symbol: binding.resolve(values) for symbol, values in parameters.items()}
         build.resolve_combined_settings = lambda parameters: {symbol: binding.resolve_combined(values) for symbol, values in parameters.items()}
         def close():
@@ -436,7 +445,18 @@ def load_market(job, ipc, should_stop=None):
             context.clear()
         build.close = close
         build.history = history
-        build.workspace_bytes = history.workspace_limit
+        history.combined = {symbol:binding.resolve_combined({}) for symbol in context.symbols}
+        build.overlap_safe = history.overlap_safe({symbol:binding.bind({}) for symbol in context.symbols})
+        def configure_parallelism(capacity):
+            if not build_lock.acquire(blocking=False):
+                raise RuntimeError('Market builder cannot change parallelism during an active call.')
+            try:
+                history.parallelism = min(2,capacity) if context.prices.is_cuda else 1
+                build.workspace_bytes = history.workspace_limit * history.parallelism
+            finally:
+                build_lock.release()
+        build.configure_parallelism = configure_parallelism
+        configure_parallelism(2)
         if job.get('kind', 'optimization') == 'simulation':
             try:
                 output = build({symbol: {} for symbol in context.symbols}, should_stop=should_stop)
@@ -473,6 +493,7 @@ def load_market(job, ipc, should_stop=None):
 
 def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
     from collections import OrderedDict
+    from threading import Lock
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
     from ..simulation.gpu.streaming import IndicatorContinuation
@@ -482,38 +503,111 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit):
     histories = [OrderedDict() for symbol in symbols]
     sizes = [0 for symbol in symbols]
     workspace = memory_limit // 4
+    parallelism = min(2,len(symbols)) if prices.is_cuda else 1
+    streams = ()
+    stream_device = prices.device
+    build_lock = Lock()
+    build_ready = None
 
-    def build(parameters, *, should_stop=None):
-        columns = []
-        for index, symbol in enumerate(symbols):
-            if should_stop is not None and should_stop():
-                from ..optimization.parameter_optimizer import OptimizationCancelled
-                raise OptimizationCancelled()
-            values = parameters[symbol]
-            if set(values) != {'nSamples'} or int(values['nSamples']) != values['nSamples'] or values['nSamples'] < 2:
-                raise ValueError('SMA requires integer nSamples >=2')
-            samples = int(values['nSamples'])
-            history, cache = histories[index], caches[index]
-            if samples in history:
-                sma = history.pop(samples)
+    def column(index,symbol,parameters):
+        values = parameters[symbol]
+        if set(values) != {'nSamples'} or int(values['nSamples']) != values['nSamples'] or values['nSamples'] < 2:
+            raise ValueError('SMA requires integer nSamples >=2')
+        samples = int(values['nSamples'])
+        history, cache = histories[index], caches[index]
+        if samples in history:
+            sma = history.pop(samples)
+            history[samples] = sma
+        else:
+            engine = IndicatorContinuation('SMA', {'nSamples': samples}, cache.precisions,
+                precision=dataPrecision, device=prices.device, max_bytes=workspace)
+            sma = engine.advance(cache.market[0])['SMA']
+            size = sma.numel() * sma.element_size()
+            while history and (sizes[index] + size > cache.max_bytes or len(history) >= cache.max_entries):
+                _, removed = history.popitem(last=False)
+                sizes[index] -= removed.numel() * removed.element_size()
+            if size <= cache.max_bytes:
                 history[samples] = sma
-            else:
-                engine = IndicatorContinuation('SMA', {'nSamples': samples}, cache.precisions,
-                    precision=dataPrecision, device=prices.device, max_bytes=workspace)
-                sma = engine.advance(cache.market[0])['SMA']
-                size = sma.numel() * sma.element_size()
-                while history and (sizes[index] + size > cache.max_bytes or len(history) >= cache.max_entries):
-                    _, removed = history.popitem(last=False)
-                    sizes[index] -= removed.numel() * removed.element_size()
-                if size <= cache.max_bytes:
-                    history[samples] = sma
-                    sizes[index] += size
-            columns.append(torch.stack((torch.where(prices[index, :, 3] >= sma, 1.0, -1.0), torch.isfinite(sma).to(prices.dtype)), dim=-1))
-        return torch.stack(columns)
+                sizes[index] += size
+        if sma.is_cuda:
+            sma.record_stream(torch.cuda.current_stream(prices.device))
+        return torch.stack((torch.where(prices[index,:,3]>=sma,1.0,-1.0),torch.isfinite(sma).to(prices.dtype)),dim=-1)
+
+    def calculate(parameters, *, should_stop=None):
+        nonlocal streams
+        from contextlib import nullcontext
+        columns = []
+        caller = torch.cuda.current_stream(prices.device) if prices.is_cuda else None
+        if parallelism>1 and not streams:
+            streams = tuple(torch.cuda.Stream(device=prices.device) for _ in range(parallelism))
+        used = streams[:parallelism] if parallelism>1 else ()
+        try:
+            for stream in used:
+                stream.wait_stream(caller)
+                raw.record_stream(stream); prices.record_stream(stream)
+            for index,symbol in enumerate(symbols):
+                if should_stop is not None and should_stop():
+                    from ..optimization.parameter_optimizer import OptimizationCancelled
+                    raise OptimizationCancelled()
+                stream = used[index%len(used)] if used else None
+                with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                    columns.append(column(index,symbol,parameters))
+            for stream in used:
+                caller.wait_stream(stream)
+            for value in columns:
+                if caller is not None:
+                    value.record_stream(caller)
+            return torch.stack(columns)
+        except BaseException as error:
+            for stream in used:
+                try:
+                    stream.synchronize()
+                except Exception as cleanup_error:
+                    if hasattr(error,'add_note'):
+                        error.add_note('SMA stream cleanup failed: '+str(cleanup_error))
+            raise
+    def build(parameters, *, should_stop=None):
+        nonlocal build_ready
+        if not build_lock.acquire(blocking=False):
+            raise RuntimeError('SMA builder cannot run concurrent or recursive calls.')
+        try:
+            if prices.device != stream_device or raw.device != stream_device:
+                raise ValueError('SMA builder cannot change its price/raw device.')
+            caller = torch.cuda.current_stream(stream_device) if prices.is_cuda else None
+            if caller is not None and build_ready is not None:
+                caller.wait_event(build_ready)
+            try:
+                output = calculate(parameters,should_stop=should_stop)
+            except BaseException as error:
+                if caller is not None:
+                    try:
+                        caller.synchronize()
+                    except Exception as cleanup_error:
+                        if hasattr(error,'add_note'):
+                            error.add_note('SMA caller stream cleanup failed: '+str(cleanup_error))
+                raise
+            if caller is not None:
+                if build_ready is None:
+                    build_ready = torch.cuda.Event()
+                build_ready.record(caller)
+            return output
+        finally:
+            build_lock.release()
     def close():
         for history in histories:
             history.clear()
         caches.clear()
     build.close = close
-    build.workspace_bytes = workspace
+    build.overlap_safe = True
+    def configure_parallelism(capacity):
+        nonlocal parallelism
+        if not build_lock.acquire(blocking=False):
+            raise RuntimeError('SMA builder cannot change parallelism during an active call.')
+        try:
+            parallelism = min(2,len(symbols),capacity) if prices.is_cuda else 1
+            build.workspace_bytes = workspace*parallelism
+        finally:
+            build_lock.release()
+    build.configure_parallelism = configure_parallelism
+    configure_parallelism(2)
     return build

@@ -256,6 +256,7 @@ class MarketTests(unittest.TestCase):
             self.assertEqual(build(.7,3),3)
             # Unrelated analysis settings do not invalidate the input prediction.
             context.analysis_parameters['BTC'][0]['EMA_0']={'nSamples':9}
+            self.assertEqual(build(.7,3),0)
             self.assertEqual(build(.6,4),0)
             # A replacement model must not reuse the previous model's prediction.
             model = Model()
@@ -356,6 +357,98 @@ class MarketTests(unittest.TestCase):
             history.clear()
             context.clear()
 
+    def test_pure_combined_histories_and_predictions_reuse_only_actual_dependencies(self):
+        from dataclasses import replace
+        from unittest import mock
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec, CombinedSpec, StrategyRegistry
+        from research.core.simulation.gpu.streaming_combined import CombinedStreamingAnalysis
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        calls = []
+        def generate(timestamp,dataRaw,dataAggregated,dataCombined,scale):
+            calls.append(timestamp)
+            return {'value':next(reversed(dataRaw['kline'].values()))[5]*scale}
+        generate.optimization_cache_safe = True
+        class Model:
+            optimization_cache_safe = True
+            optimization_cache_version = 0
+            def __init__(self):self.calls = 0
+            def getAnalysisScope(self):return 'combined'
+            def getDevice(self):return 'cuda'
+            def getMinInterval(self):return 90
+            def getNKlines(self):return 2
+            def getInputs(self):return [dict(source='combined',target='VIEW',field='value',normalization='minmax')]
+            def forward(self,inputData):
+                self.calls += 1
+                return inputData[:,-1,:1]*.25+.5
+        model = Model()
+        registry = StrategyRegistry()
+        registry.register_combined(CombinedSpec('Echo',('value',),generate))
+        configuration = {'VIEW':{'analysisType':'Echo','minInterval':90,'dependencies':[
+            {'source':'raw','target':'kline','referenceLength':1}],'params':{'scale':1.}},
+            'OTHER':{'analysisType':'Echo','minInterval':90,'dependencies':[
+                {'source':'raw','target':'kline','referenceLength':1}],'params':{'scale':3.}},
+            'MODEL':{'analysisType':'NNA','nnCode':'saved','alpha':.5,'beta':2}}
+        features = (FeatureSpec('ordinary',0,'indicator','SMA','SMA',(('nSamples',3),)),
+                    FeatureSpec('view',0,'combined','value','VIEW'),FeatureSpec('model',0,'combined','NNA','MODEL'),
+                    FeatureSpec('other',0,'combined','value','OTHER'))
+        raw, precisions = {'BTC':marketRows(16)}, {'BTC':{'price':8,'quantity':8,'quote':8}}
+        context = prepare_market(raw,precisions,features,models={'saved':model},precision=32,max_bytes=128*1024*1024)
+        history = MarketAnalysisBuilder(context,raw,registry=registry,combined={'BTC':configuration})
+        def reference(selected):
+            engine = CombinedStreamingAnalysis(precisions,{'BTC':selected},configuration={'BTC':configuration},
+                registry=registry,models={'saved':model},precision=32,max_bytes=128*1024*1024)
+            try:return engine.prepare(raw).features
+            finally:engine.clear()
+        try:
+            expected = reference(features)
+            actual = history.build_features({'BTC':features})
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+            previous = len(calls),model.calls
+            torch.testing.assert_close(history.build_features({'BTC':features}),expected,rtol=0,atol=0,equal_nan=True)
+            self.assertEqual((len(calls),model.calls),previous)
+            context.analysis_parameters = {'BTC':{0:{'EMA_0':{'nSamples':9}}}}
+            changed = (replace(features[0],parameters=(('nSamples',5),)),*features[1:])
+            actual = history.build_features({'BTC':changed})
+            self.assertEqual((len(calls),model.calls),previous)
+            torch.testing.assert_close(actual,reference(changed),rtol=0,atol=0,equal_nan=True)
+            configuration['MODEL']['alpha'],configuration['MODEL']['beta'] = .7,3
+            previous = len(calls),model.calls
+            pool = history._streams
+            seen = []
+            original = CombinedStreamingAnalysis._prepare_symbol
+            def observed(engine,*args,**kwargs):
+                seen.append(torch.cuda.current_stream(engine.device).cuda_stream)
+                return original(engine,*args,**kwargs)
+            with mock.patch.object(CombinedStreamingAnalysis,'_prepare_symbol',new=observed):
+                actual = history.build_features({'BTC':changed})
+            self.assertEqual((len(calls),model.calls),previous)
+            self.assertGreater(history.combined_inference_hits,0)
+            torch.testing.assert_close(actual,reference(changed),rtol=0,atol=0,equal_nan=True)
+            configuration['OTHER']['params']['scale'] = 4.
+            previous = model.calls
+            with mock.patch.object(CombinedStreamingAnalysis,'_prepare_symbol',new=observed):
+                actual = history.build_features({'BTC':changed})
+            self.assertEqual(model.calls,previous)
+            self.assertIs(history._streams,pool)
+            self.assertEqual(seen,[pool[0].cuda_stream,pool[0].cuda_stream])
+            torch.testing.assert_close(actual,reference(changed),rtol=0,atol=0,equal_nan=True)
+            model.optimization_cache_version = 1
+            previous = model.calls
+            history.build_features({'BTC':changed})
+            self.assertGreater(model.calls,previous)
+            # Unmarked custom models retain a fresh scheduler and inference.
+            model.optimization_cache_safe = False
+            previous = model.calls
+            history.build_features({'BTC':changed})
+            self.assertGreater(model.calls,previous)
+            self.assertLessEqual(history.nbytes,history.cache_limit)
+        finally:
+            history.clear(); context.clear()
+
     def test_selected_precision_uses_safe_market_buffers(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -388,7 +481,8 @@ class MarketTests(unittest.TestCase):
         spec = SimpleNamespace(features=features,build=lambda project:'strategy')
         configs = [SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)]
         context = SimpleNamespace(symbols=('BTCUSDT',),timestamps=(0,60),depth=None,
-            prices=torch.ones((1,2,4)),clear=Mock(),max_bytes=256*1024*1024)
+            prices=torch.ones((1,2,4)),clear=Mock(),max_bytes=256*1024*1024,
+            precision=32,models={'saved_model':object()})
         def calculate(selected,should_stop=None):
             parameters = context.analysis_parameters['BTCUSDT'][0]
             self.assertEqual(parameters['MST_0']['nSamples'],7)
@@ -619,15 +713,14 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                         changed = builder.build_features(changed_features)
                         compare(changed, context.build_features(changed_features), precision,
                                 'change:' + name, {code, 'NNA'})
-                        # NNA keys include the complete resolved dependency
-                        # settings, so every other module change also refreshes
-                        # its score. Raw-only ProfileModel inputs keep inference
-                        # reusable across all these analysis/alpha changes.
-                        new_modules = 1 if code == 'NNA' else 2
+                        # Raw-only NNA inputs are independent of every ordinary
+                        # indicator setting. Only changing NNA's own score
+                        # parameters requires scoring its reusable predictions.
+                        new_modules = 1
                         self.assertEqual(builder.misses - misses, new_modules)
                         self.assertEqual(builder.hits - hits, len(cases) - new_modules)
                         self.assertEqual(builder.inference_misses, 1)
-                        self.assertEqual(builder.inference_hits - inference_hits, 1)
+                        self.assertEqual(builder.inference_hits - inference_hits, int(code == 'NNA'))
                         self.assertTrue(bool(torch.isfinite(changed[:, :, columns[code]]).any()), code)
                         for key, output in original_entries.items():
                             self.assertIs(builder.entries[key], output)
@@ -650,3 +743,168 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                 finally:
                     builder.clear()
                     context.clear()
+
+
+class NNAHigherWindowVectorizationTests(unittest.TestCase):
+    """Exact forming-window comparisons; no saved models, DB or new files."""
+    def _context(self, inputs, precision=64, bars=401, max_bytes=128*1024*1024):
+        import torch
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows, PRECISIONS
+        from test_gpu_indicator_profile import settings
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required')
+        class Model:
+            def getInputs(self): return inputs
+            def getNKlines(self): return 4
+        model = Model()
+        raw = marketRows(bars, missing=True)
+        # Start inside a candle: the original prefix includes that initial
+        # partial aggregate when seeding the next candle's indicator history.
+        raw = {name:{stamp:row for stamp,row in rows.items() if stamp>=120} for name,rows in raw.items()}
+        configuration = {interval:{code+'_0':dict(params) for code,params in settings().items() if code!='NNA'}
+                         for interval in (0,1,2,3,5)}
+        feature = FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','model'),),closed=False)
+        context = prepare_market({'TEST':raw},{'TEST':PRECISIONS},(feature,),precision=precision,
+            max_bytes=max_bytes,models={'model':model},analysis_parameters={'TEST':configuration})
+        return context,model
+
+    def _reference(self, context, model, indices):
+        """Original independent prefix/cache calculation, without new helpers."""
+        import torch
+        from bisect import bisect_right
+        from common.neural_networks.features import _fieldIndexes
+        from research.core.simulation.gpu.analysis import AnalysisCache
+        state=context.states['TEST']
+        inputs=model.getInputs()
+        output=context.prices.new_full((len(indices),model.getNKlines(),len(inputs)),float('nan'))
+        for column,spec in enumerate(inputs):
+            interval=0 if spec['source']=='raw' else spec['intervalID']
+            field=_fieldIndexes(spec['target'])[spec['field'].upper()] if spec['source'] in ('raw','aggregated') else spec['field']
+            for row,index in enumerate(indices):
+                tables=context.prefix('TEST',interval,index)
+                if spec['source'] in ('raw','aggregated'):
+                    vector=tables[spec['target']][:,field]
+                else:
+                    parameters=context.analysis_parameters['TEST'][interval][spec['target']]
+                    cache=AnalysisCache({interval:tables},context.precisions['TEST'],precision=context.precision,
+                        max_bytes=context.max_bytes//8//max(1,len(state['market'])))
+                    try:
+                        vector=cache.get(interval,spec['target'].split('_')[0],parameters)[field]
+                        count=min(model.getNKlines(),len(vector))
+                        output[row,-count:,column]=vector[-count:]
+                    finally:
+                        cache.clear()
+                    continue
+                count=min(model.getNKlines(),len(vector))
+                output[row,-count:,column]=vector[-count:]
+        return output
+
+    def test_all_indicator_higher_forming_windows_match_original_prefixes_all_precisions(self):
+        import torch
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from research.core.simulation.gpu.nna import market_windows
+        inputs=[dict(source='raw',target='kline',field='CLOSEPRICE',normalization='none'),
+                dict(source='aggregated',target='depth',field='BIDS0',intervalID=1,normalization='maxabs')]
+        inputs += [dict(source='analysis',target=code+'_0',field=fields[-1],intervalID=2,normalization='none')
+                   for code,(_,fields) in _PACKAGES.items()]
+        indices=(0,1,17,55,155,350,351,352,353,354,359,360,380)
+        for precision in (16,32,64):
+            with self.subTest(precision=precision):
+                context,model=self._context(inputs,precision)
+                try:
+                    expected=self._reference(context,model,indices)
+                    actual=market_windows(context,'TEST',model,indices)
+                    for column,spec in enumerate(inputs):
+                        torch.testing.assert_close(actual[:,:,column],expected[:,:,column],rtol=0,atol=0,equal_nan=True,
+                            msg='precision=%s module=%s' % (precision,spec['target']))
+                finally:
+                    context.clear()
+
+    def test_unsorted_duplicate_indices_parameters_and_cancellation_preserve_windows(self):
+        import torch
+        from research.core.simulation.gpu.nna import market_windows
+        from research.core.optimization.parameter_optimizer import OptimizationCancelled
+        inputs=[dict(source='analysis',target='EMA_0',field='EMA',intervalID=2,normalization='zscore'),
+                dict(source='analysis',target='SMA_0',field='SMA',intervalID=3,normalization='minmax')]
+        context,model=self._context(inputs)
+        indices=(353,350,351,354,355,357,352,352,160,0,19,55)
+        try:
+            actual=market_windows(context,'TEST',model,indices)
+            torch.testing.assert_close(actual,self._reference(context,model,indices),rtol=0,atol=0,equal_nan=True)
+            context.analysis_parameters['TEST'][2]['EMA_0']['nSamples']=3
+            context.analysis_parameters['TEST'][3]['SMA_0']['nSamples']=5
+            changed=market_windows(context,'TEST',model,indices)
+            torch.testing.assert_close(changed,self._reference(context,model,indices),rtol=0,atol=0,equal_nan=True)
+            calls=[0]
+            def stop():
+                calls[0]+=1
+                return calls[0]>=3
+            with self.assertRaises(OptimizationCancelled):
+                market_windows(context,'TEST',model,indices,should_stop=stop)
+            torch.testing.assert_close(market_windows(context,'TEST',model,indices),changed,rtol=0,atol=0,equal_nan=True)
+        finally:
+            context.clear()
+
+    def test_future_rows_do_not_change_earlier_forming_windows(self):
+        import torch
+        from research.core.simulation.gpu.nna import market_windows
+        inputs=[dict(source='analysis',target='MMACD_0',field='MSDELTA',intervalID=2,normalization='none'),
+                dict(source='aggregated',target='kline',field='VOLBASE',intervalID=3,normalization='none')]
+        shorter,model=self._context(inputs,bars=190)
+        longer,_=self._context(inputs,bars=401)
+        indices=(0,17,55,150,151,152,153,154,155,180)
+        try:
+            torch.testing.assert_close(market_windows(shorter,'TEST',model,indices),
+                market_windows(longer,'TEST',model,indices),rtol=0,atol=0,equal_nan=True)
+        finally:
+            shorter.clear()
+            longer.clear()
+
+    def test_higher_forming_window_timing_opt_in(self):
+        import os
+        import time
+        import torch
+        from research.core.simulation.gpu.nna import market_windows
+        if os.environ.get('ATM_PROFILE_NNA_WINDOWS')!='confirm':
+            self.skipTest('Opt-in higher-timeframe NNA window profile')
+        inputs=[dict(source='analysis',target='MMACD_0',field='MSDELTA',intervalID=2,normalization='none'),
+                dict(source='analysis',target='MFI_0',field='MFI',intervalID=3,normalization='none')]
+        context,model=self._context(inputs,bars=1441)
+        indices=tuple(range(1200,1328))
+        try:
+            reference=self._reference(context,model,indices)
+            actual=market_windows(context,'TEST',model,indices)
+            torch.testing.assert_close(actual,reference,rtol=0,atol=0,equal_nan=True)
+            for label,execute in (('prefix',lambda:self._reference(context,model,indices)),
+                                  ('preview',lambda:market_windows(context,'TEST',model,indices))):
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+                before=torch.cuda.memory_allocated()
+                started=time.perf_counter()
+                execute()
+                torch.cuda.synchronize()
+                print('NNA_HIGHER_WINDOWS',label,'seconds=',time.perf_counter()-started,
+                      'peak_bytes=',torch.cuda.max_memory_allocated()-before,flush=True)
+        finally:
+            context.clear()
+
+    def test_small_workspace_preserves_original_single_prefix_capacity(self):
+        import torch
+        from unittest.mock import patch
+        from research.core.simulation.gpu import nna
+        inputs=[dict(source='analysis',target='SMA_0',field='SMA',intervalID=2,normalization='none')]
+        context,model=self._context(inputs)
+        # The shared single-field history fits; a continuation retaining all
+        # input columns does not. This must preserve the original success path.
+        context.max_bytes=16*1024
+        indices=(350,351,352,380)
+        try:
+            expected=self._reference(context,model,indices)
+            with patch.object(nna,'_forming_analysis_windows',wraps=nna._forming_analysis_windows) as forming:
+                actual=nna.market_windows(context,'TEST',model,indices)
+                self.assertEqual(forming.call_count,1)
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+        finally:
+            context.clear()

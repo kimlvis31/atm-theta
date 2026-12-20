@@ -4,6 +4,7 @@ Enable ATM_RESEARCH_BENCHMARK=confirm and ATM_RESEARCH_OPTIMIZER_SCALE=confirm.
 ATM_OPT_SCALE_WIDTH=1|3|10|50, DAYS=1|7|30, GROUPS=2, CANDIDATES=16,
 BITS=32,16, REPEATS=1, MEMORY_MIB=1024 (all prefixed ATM_OPT_SCALE_).
 COMBINED=ON|OFF (default ON), CHANGES=all|single (default all).
+LEDGER=confirm also compares the winner with a recorded standalone simulation.
 single changes only one analysis setting per group from the baseline; all
 changes every setting together. Use the same seed/input settings for paired runs.
 No saved model or trading policy is claimed: the existing seeded ProfileModel
@@ -93,6 +94,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
           combined=include_combined, change_mode=change_mode)
 
     class CombinedProfile(ProfileModel):
+        optimization_cache_safe = True
         def getAnalysisScope(self): return 'combined'
         def getMinInterval(self): return 60
         def getInputs(self):
@@ -119,6 +121,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
     registry = StrategyRegistry()
     def combined(timestamp, dataRaw, scale=1., **kwargs):
         return {'VALUE': next(reversed(dataRaw['kline'].values()))[5] * scale}
+    combined.optimization_cache_safe = True
     registry.register_combined(CombinedSpec('scale_commodity', ('VALUE',), combined))
     combined_settings = {
         'COMMODITY': dict(analysisType='scale_commodity', minInterval=60, params={'scale': 1.},
@@ -281,6 +284,17 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             _emit('OPT_SCALE_WINNER', bits=bits, index=winner, score=actual,
                   balance=float(single.field('wallet_balance')[0]), trades=float(single.field('trade_count')[0]),
                   independent_cpu_simulator=False)
+            if os.environ.get('ATM_OPT_SCALE_LEDGER') == 'confirm':
+                tick = time.perf_counter()
+                recorded = GPUSimulator().evaluate(context.prices, single_features,
+                    space.strategy_tensor(candidates[winner:winner+1], ('scale',)).float(), configs,
+                    strategy=target_strategy(), initial_balance=100000., operation='simulation',
+                    precision=bits, timestamps=timestamps, record_events=True)
+                torch.cuda.synchronize()
+                _emit('OPT_SCALE_LEDGER', bits=bits, seconds=time.perf_counter()-tick,
+                      balance=float(recorded.field('wallet_balance')[0]), trades=float(recorded.field('trade_count')[0]))
+                torch.testing.assert_close(recorded.stats, single.stats, rtol=0, atol=0, equal_nan=True)
+                del recorded
             # One genuine optimizer step in the selected group's local strategy
             # space; the exhaustive workload above covers all requested groups.
             local_specs = [ParameterSpec(spec.name, spec.minimum, spec.maximum, decimals=spec.decimals,

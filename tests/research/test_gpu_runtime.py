@@ -227,3 +227,101 @@ class DevicePrecisionProbeTests(unittest.TestCase):
                     precision.require_precision('optimization', 16, device = self.device)
             self.assertEqual(compiler.call_count, 2)
             self.assertFalse(capability._checked)
+
+
+class ModuleSignatureTests(unittest.TestCase):
+    def test_entry_metadata_is_shared_without_validating_unused_abis(self):
+        ptx = b'''
+// The comment must not create an entry: .entry fake(.param .u32 ignored)
+.visible .entry first(.param .u64 pointer, .param .f64 scale) { }
+.visible .entry unused(.param .v2 .f32 unsupported) { }
+.visible .entry second(.param .align 8 .b8 value[16]) { }
+'''
+        entries = runtime._entryParameters(ptx)
+        self.assertEqual(set(entries), {'first','unused','second'})
+        self.assertEqual(runtime._parseParameterSizes(entries['first']), (8,8))
+        self.assertEqual(runtime._parseParameterSizes(entries['second']), (16,))
+        self.assertEqual(runtime._parameterSizes(ptx,'first'), (8,8))
+        with self.assertRaisesRegex(RuntimeError,'Unsupported CUDA kernel parameter ABI'):
+            runtime._parseParameterSizes(entries['unused'])
+        with self.assertRaisesRegex(ValueError,'extern "C"'):
+            runtime._parameterSizes(ptx,'missing')
+
+
+class ModuleReuseRuntimeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+        if not torch.cuda.is_available():
+            raise unittest.SkipTest('CUDA hardware is unavailable')
+        cls.torch = torch
+        cls.device = torch.cuda.current_device()
+
+    def source(self, label):
+        return '''
+extern "C" __global__ void module_first(float* output, float value){output[0]=value+1;}
+extern "C" __global__ void module_second(float* output, int value){output[0]=value*2;}
+''' + '\n// '+label+' '+str(id(self))+'\n'
+
+    def test_one_source_compiles_loads_and_parses_once_for_distinct_entries(self):
+        source = self.source('shared_entries')
+        # Initialize the process runtime before instrumenting its compiler.
+        runtime.compile_kernel(SOURCE.replace('REAL','float'),'transform',device=self.device)
+        selected = runtime._runtime
+        with mock.patch.object(selected.nvrtc,'nvrtcCompileProgram',wraps=selected.nvrtc.nvrtcCompileProgram) as compile_program, \
+                mock.patch.object(selected.driver,'cuModuleLoadData',wraps=selected.driver.cuModuleLoadData) as load, \
+                mock.patch.object(runtime,'_entryParameters',wraps=runtime._entryParameters) as parse:
+            first = runtime.compile_kernel(source,'module_first',device=self.device)
+            second = runtime.compile_kernel(source,'module_second',device=self.device)
+            repeated = runtime.compile_kernel(source,'module_first',device=self.torch.device('cuda',self.device))
+            self.assertIs(first,repeated)
+            self.assertEqual(first.module.value,second.module.value)
+            self.assertEqual(first.function.value,repeated.function.value)
+            self.assertNotEqual(first.function.value,second.function.value)
+            self.assertEqual((compile_program.call_count,load.call_count,parse.call_count),(1,1,1))
+        self.assertEqual(first.parameterSizes,(8,4))
+        self.assertEqual(second.parameterSizes,(8,4))
+        output=self.torch.empty(1,device=self.device)
+        first(1,1,(output,ctypes.c_float(2.5)))
+        self.assertEqual(output.item(),3.5)
+        second(1,1,(output,ctypes.c_int(7)))
+        self.assertEqual(output.item(),14.)
+
+    def test_missing_or_failed_shared_entry_preserves_existing_module_and_context(self):
+        source=self.source('shared_failure')
+        first=runtime.compile_kernel(source,'module_first',device=self.device)
+        selected=runtime._runtime
+        get_context=runtime._bind(selected.driver,'cuCtxGetCurrent',[ctypes.POINTER(ctypes.c_void_p)])
+        before,after=ctypes.c_void_p(),ctypes.c_void_p()
+        selected.checkDriver(get_context(ctypes.byref(before)),'cuCtxGetCurrent')
+        with mock.patch.object(selected.nvrtc,'nvrtcCompileProgram',wraps=selected.nvrtc.nvrtcCompileProgram) as compile_program, \
+                mock.patch.object(selected.driver,'cuModuleUnload',wraps=selected.driver.cuModuleUnload) as unload:
+            with self.assertRaisesRegex(ValueError,'extern "C"'):
+                runtime.compile_kernel(source,'missing_entry',device=self.device)
+            with mock.patch.object(selected.driver,'cuModuleGetFunction',return_value=1):
+                with self.assertRaisesRegex(RuntimeError,'cuModuleGetFunction.*CUDA_ERROR_INVALID_VALUE'):
+                    runtime.compile_kernel(source,'module_second',device=self.device)
+            self.assertEqual((compile_program.call_count,unload.call_count),(0,0))
+        selected.checkDriver(get_context(ctypes.byref(after)),'cuCtxGetCurrent')
+        self.assertEqual(before.value,after.value)
+        self.assertNotIn((self.device,source,'module_second'),selected.kernels)
+        second=runtime.compile_kernel(source,'module_second',device=self.device)
+        self.assertEqual(first.module.value,second.module.value)
+        output=self.torch.empty(1,device=self.device)
+        first(1,1,(output,ctypes.c_float(5.)))
+        self.assertEqual(output.item(),6.)
+
+    def test_initial_entry_failure_unloads_only_unpublished_module_and_can_retry(self):
+        source=self.source('initial_failure')
+        runtime.compile_kernel(SOURCE.replace('REAL','float'),'transform',device=self.device)
+        selected=runtime._runtime
+        with mock.patch.object(selected.driver,'cuModuleUnload',wraps=selected.driver.cuModuleUnload) as unload, \
+                mock.patch.object(selected.driver,'cuModuleGetFunction',return_value=1):
+            with self.assertRaisesRegex(RuntimeError,'cuModuleGetFunction'):
+                runtime.compile_kernel(source,'module_first',device=self.device)
+            self.assertEqual(unload.call_count,1)
+        self.assertNotIn((self.device,source),selected.modules)
+        self.assertNotIn((self.device,source,'module_first'),selected.kernels)
+        first=runtime.compile_kernel(source,'module_first',device=self.device)
+        second=runtime.compile_kernel(source,'module_second',device=self.device)
+        self.assertEqual(first.module.value,second.module.value)

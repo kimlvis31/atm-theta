@@ -6,9 +6,11 @@ Only candidate parameters and scalar scores are retained. Simulation history is
 shared within each analysis-parameter group, never expanded across candidates.
 """
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
 import math
+import threading
 
 import torch
 
@@ -173,6 +175,7 @@ class SimulationPlan:
     estimated_gpu_additional_bytes: int
     builder_workspace_bytes: int = 0
     estimation_note: str = 'Includes declared builder workspace; excludes undeclared builder scratch, kernel-local order scratch, CUDA compilation, and allocator overhead.'
+    concurrent_groups: int = 1
 
 
 class SimulationObjective:
@@ -250,37 +253,67 @@ class SimulationObjective:
             raise ValueError('Variable analysis parameters require analysis_builder.')
         if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
             raise ValueError('SimulationObjective requires CUDA prices.')
+        self._stream_device = prices.device
+        self._streams = ()
+        self._call_ready = None
+        self._evaluation_lock = threading.Lock()
         if prices.shape[0] != len(space.symbols) or len(self.configs) != len(space.symbols):
             raise ValueError('Symbol order must match prices and configs.')
         expected = {spec.name for spec in space.specs if spec.kind == 'strategy'}
         if len(set(self.names)) != len(self.names) or set(self.names) != expected:
             raise ValueError('strategy_parameters must list every strategy parameter exactly once, in kernel order.')
 
-    def _plan(self, count, sizes, precision, candidate_item_size):
+    def _plan(self, count, sizes, precision, candidate_item_size, concurrent_groups=1):
         symbols, bars = self.prices.shape[:2]
         itemSize = precision // 8
         features = self.strategy.feature_count if self.strategy is not None else 2
         states = self.strategy.state_size if self.strategy is not None else 1
         if self.strategy is not None and getattr(self.strategy, 'contract', 'target') in ('intent', 'orders'):
             states += 3
-        analysisBytes = symbols * bars * features * itemSize
+        analysisBytes = symbols * bars * features * itemSize * concurrent_groups
         largest = max(sizes)
         # Candidate sort/gather, index map and score buffers scale with C*P;
         # simulation state scales with the largest group, never C*bars.
         groupingBytes = count * (len(self.space.specs) * candidate_item_size + 8 + 2 * 8)
-        simulationBytes = largest * (symbols * (8 + states + len(self.names)) * itemSize + 10 * 8)
+        simulationBytes = largest * (symbols * (8 + states + len(self.names)) * itemSize + 10 * 8) * concurrent_groups
         tiers = max(len(config.maintenance_tiers) for config in self.configs)
-        configurationBytes = symbols * (14 + 4 * tiers) * itemSize
+        configurationBytes = symbols * (14 + 4 * tiers) * itemSize * concurrent_groups
         priceCopy = 0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else (
             self.prices.numel() * itemSize)
         workspace = inspect.getattr_static(self.analysisBuilder, 'workspace_bytes', 0)
         if type(workspace) is not int or workspace < 0:
             raise ValueError('Analysis builder workspace_bytes must be a nonnegative integer.')
-        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy + workspace
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + workspace
         return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None else len(sizes) * symbols * bars,
-                              largest, analysisBytes, additional, workspace)
+                              largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups)
 
     def __call__(self, candidates, *, should_stop = None):
+        if not self._evaluation_lock.acquire(blocking=False):
+            raise RuntimeError('SimulationObjective cannot evaluate concurrent or recursive calls.')
+        try:
+            if self.prices.device != self._stream_device:
+                raise ValueError('SimulationObjective cannot change its CUDA price device.')
+            with torch.cuda.device(self._stream_device):
+                caller = torch.cuda.current_stream(self._stream_device)
+                if self._call_ready is not None:
+                    caller.wait_event(self._call_ready)
+                try:
+                    result = self._evaluate(candidates,should_stop=should_stop)
+                except BaseException as error:
+                    try:
+                        caller.synchronize()
+                    except Exception as cleanup_error:
+                        if hasattr(error,'add_note'):
+                            error.add_note('Optimization caller stream cleanup failed: '+str(cleanup_error))
+                    raise
+                if self._call_ready is None:
+                    self._call_ready = torch.cuda.Event()
+                self._call_ready.record(caller)
+                return result
+        finally:
+            self._evaluation_lock.release()
+
+    def _evaluate(self, candidates, *, should_stop = None):
         def checkStop():
             if should_stop is not None and should_stop():
                 raise OptimizationCancelled('Parameter search was cancelled during an analysis group.')
@@ -310,13 +343,28 @@ class SimulationObjective:
         else:
             groups = {(): list(range(len(candidates)))}
         sizes = [len(indices) for indices in groups.values()]
-        self.last_plan = self._plan(len(candidates), sizes, 32, candidates.element_size())
-        if self.planCallback is not None:
-            self.planCallback(self.last_plan)
-        if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
-            raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
-                              f'bytes exceeds memory_limit_bytes={self.memoryLimit}; '
-                              + self.last_plan.estimation_note)
+        from ..simulation.gpu.engine import GPUSimulator
+        concurrency = 2 if (len(groups)>1 and type(self.simulator) is GPUSimulator and
+            inspect.getattr_static(self.analysisBuilder,'overlap_safe',False) is True) else 1
+        configure = inspect.getattr_static(self.analysisBuilder,'configure_parallelism',None)
+        def plan():
+            self.last_plan = self._plan(len(candidates), sizes, 32, candidates.element_size(), concurrency)
+            if self.planCallback is not None:
+                self.planCallback(self.last_plan)
+            if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
+                raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
+                                  f'bytes exceeds memory_limit_bytes={self.memoryLimit}; '
+                                  + self.last_plan.estimation_note)
+        try:
+            plan()
+        except MemoryError:
+            # Negotiate a smaller schedule before allocating or submitting work.
+            if concurrency == 1 and not callable(configure):
+                raise
+            concurrency = 1
+            if callable(configure):
+                configure(1)
+            plan()
         checkStop()
         order = None
         if len(groups) > 1:
@@ -326,38 +374,17 @@ class SimulationObjective:
         else:
             orderedCandidates = candidates
         scores = torch.empty(len(candidates), device = candidates.device, dtype = torch.float64)
-        start = 0
-        for key, indices in groups.items():
-            checkStop()
-            stop = start + len(indices)
-            if self.analysisBuilder is None:
-                analysis = self.analysis
-            else:
-                parameters = {symbol: {} for symbol in self.space.symbols}
-                for index, value in zip(self.analysisIndices, key):
-                    spec = self.space.specs[index]
-                    symbols = self.space.symbols if spec.scope == 'shared' else (spec.scope,)
-                    for symbol in symbols:
-                        parameters[symbol][spec.name] = round(value, spec.decimals)
-                if self.cancellableBuilder:
-                    analysis = self.analysisBuilder(parameters, should_stop = should_stop)
-                else:
-                    analysis = self.analysisBuilder(parameters)
-            checkStop()
-            batch = self.space.strategy_tensor(orderedCandidates[start:stop], self.names).to(calculationDtype)
-            checkStop()
-            options = {} if self.depth is None and not self.considerSlippage else {
-                'depth': self.depth, 'consider_slippage': self.considerSlippage}
-            if self.timestamps is not None:
-                options['timestamps'] = self.timestamps
-            if self.partialLimitFills:
-                options.update(partial_limit_fills = True, liquidity = self.liquidity)
-            result = self.simulator.evaluate(self.prices, analysis, batch, self.configs,
-                                               initial_balance = self.initialBalance,
-                                               strategy = self.strategy, precision = precision,
-                                               operation = 'optimization', **options)
-            groupScores = score_results(result, self.initialBalance, self.scoring)
-            scores[start:stop] = groupScores
+        caller = torch.cuda.current_stream(candidates.device)
+        if concurrency>1 and not self._streams:
+            self._streams = tuple(torch.cuda.Stream(device=self._stream_device) for _ in range(2))
+        streams = self._streams[:concurrency] if concurrency>1 else ()
+        pending = deque()
+        def capture(item):
+            result, groupScores, indices, ready, analysis, batch = item
+            if ready is not None:
+                caller.wait_event(ready)
+                from ..simulation.gpu.streaming_work import record_tensors
+                record_tensors((result.stats,groupScores),caller)
             # Retain only the winning statistics while they are already available.
             # Canonical ranks preserve family/seeker tie order after GPU regrouping.
             value = float(groupScores.max()) if self.record_metrics else -math.inf
@@ -374,9 +401,64 @@ class SimulationObjective:
                          ('volatility', 'log_volatility'), ('tradeVolume', 'trade_volume'),
                          ('nTrades', 'trade_count'))}
                     self.best_metrics['nTrades'] = int(self.best_metrics['nTrades'])
-            del result, analysis
-            start = stop
-        checkStop()
+        start = 0
+        try:
+            for group, (key, indices) in enumerate(groups.items()):
+                checkStop()
+                stop = start + len(indices)
+                if self.analysisBuilder is None:
+                    analysis = self.analysis
+                else:
+                    parameters = {symbol: {} for symbol in self.space.symbols}
+                    for index, value in zip(self.analysisIndices, key):
+                        spec = self.space.specs[index]
+                        symbols = self.space.symbols if spec.scope == 'shared' else (spec.scope,)
+                        for symbol in symbols:
+                            parameters[symbol][spec.name] = round(value, spec.decimals)
+                    if self.cancellableBuilder:
+                        analysis = self.analysisBuilder(parameters, should_stop=should_stop)
+                    else:
+                        analysis = self.analysisBuilder(parameters)
+                checkStop()
+                batch = self.space.strategy_tensor(orderedCandidates[start:stop], self.names).to(calculationDtype)
+                checkStop()
+                options = {} if self.depth is None and not self.considerSlippage else {
+                    'depth':self.depth,'consider_slippage':self.considerSlippage}
+                if self.timestamps is not None:
+                    options['timestamps'] = self.timestamps
+                if self.partialLimitFills:
+                    options.update(partial_limit_fills=True,liquidity=self.liquidity)
+                stream = streams[group % len(streams)] if streams else None
+                if stream is not None:
+                    stream.wait_stream(caller)
+                with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                    result = self.simulator.evaluate(self.prices,analysis,batch,self.configs,
+                        initial_balance=self.initialBalance,strategy=self.strategy,precision=precision,
+                        operation='optimization',**options)
+                    groupScores = score_results(result,self.initialBalance,self.scoring)
+                    if stream is not None:
+                        scores.record_stream(stream)
+                    scores[start:stop] = groupScores
+                    ready = torch.cuda.Event() if stream is not None else None
+                    if ready is not None:
+                        ready.record(stream)
+                pending.append((result,groupScores,indices,ready,analysis,batch))
+                del result,groupScores,analysis,batch
+                if len(pending) >= concurrency:
+                    capture(pending.popleft())
+                start = stop
+            while pending:
+                checkStop()
+                capture(pending.popleft())
+            checkStop()
+        except BaseException as error:
+            for stream in streams:
+                try:
+                    stream.synchronize()
+                except Exception as cleanup_error:
+                    if hasattr(error,'add_note'):
+                        error.add_note('Optimization stream cleanup failed: '+str(cleanup_error))
+            raise
         if order is not None:
             restored = torch.empty_like(scores)
             restored[order] = scores

@@ -1,6 +1,7 @@
-"""Bounded immutable analysis histories for sequential optimization groups."""
+"""Bounded immutable histories with explicitly independent CUDA preparation."""
 from collections import OrderedDict
 from dataclasses import replace
+import threading
 
 import torch
 
@@ -47,9 +48,8 @@ def freeze(value):
 class MarketAnalysisBuilder:
     """Share completed module outputs, never continuation or scheduler state.
 
-    Only one module is prepared at a time. CUDA stream pools and scratch belong
-    to that preparation and are released before another analysis group starts.
-    NNA retains the established full-history window and inference path.
+    Stateful schedulers are never shared. Only completed tensor histories are
+    cached; unknown callbacks retain their original sequential execution.
     """
     def __init__(self, context, raw, *, registry=None, combined=None):
         from ..simulation.gpu.market_input import DenseMarketTable, array_payload
@@ -67,12 +67,61 @@ class MarketAnalysisBuilder:
         self.registry, self.combined = registry, combined or {}
         self.entries, self.nbytes = OrderedDict(), 0
         self.entry_fields = {}
+        self.entry_ready = {}
+        self.prediction_rows = {}
+        self.callback_rows = {}
         self.cache_limit = context.max_bytes // 8
         self.workspace_limit = context.max_bytes // 4
+        self.parallelism = 2 if context.prices.is_cuda else 1
+        self._stream_device = context.prices.device
+        self._streams = ()
+        self._build_ready = None
+        self._build_lock = threading.Lock()
         self.memory_check = None
         self.hits, self.misses = 0, 0
         self.inference_hits, self.inference_misses = 0, 0
         self._model_versions, self._next_model_version = {}, 0
+        self.combined_hits, self.combined_misses = 0, 0
+        self.combined_inference_hits, self.combined_inference_misses = 0, 0
+
+    @staticmethod
+    def model_cache_safe(model):
+        from common.neural_networks.inference import _InferenceModel, _Model
+        marker = getattr(model, 'optimization_cache_safe', None)
+        if marker is True:
+            return True
+        if marker is False or type(model) is not _InferenceModel or 'forward' in vars(model):
+            return False
+        weights = getattr(model,'_InferenceModel__model',None)
+        return (type(weights) is _Model and not weights.training and 'forward' not in vars(weights) and
+                not weights._forward_hooks and not weights._forward_pre_hooks and
+                all(not value.is_inference() for value in weights.state_dict(keep_vars=True).values()))
+
+    def overlap_safe(self, features_by_symbol):
+        from ..simulation.gpu.streaming import supports_streaming
+        for symbol, features in features_by_symbol.items():
+            for feature in features:
+                if feature.source == 'combined':
+                    if self._combined_key(symbol, features) is None:
+                        return False
+                elif feature.source == 'indicator' and feature.analysis == 'NNA':
+                    if not self.model_cache_safe(self.context.models.get(dict(feature.parameters).get('nnCode'))):
+                        return False
+                elif not supports_streaming({symbol:(feature,)}, precision=self.context.precision):
+                    return False
+        return True
+
+    def _cached(self, key):
+        value = self.entries.get(key)
+        if value is not None:
+            ready = self.entry_ready.get(key)
+            if ready is not None:
+                from ..simulation.gpu.streaming_work import record_tensors
+                stream = torch.cuda.current_stream(self.context.prices.device)
+                stream.wait_event(ready)
+                record_tensors(value,stream)
+            self.entries.move_to_end(key)
+        return value
 
     def _check(self, should_stop):
         if should_stop is not None and should_stop():
@@ -80,6 +129,13 @@ class MarketAnalysisBuilder:
             raise OptimizationCancelled()
         if self.memory_check is not None:
             self.memory_check()
+
+    def _preparation_streams(self):
+        if self.context.prices.device != self._stream_device:
+            raise ValueError('Prepared analysis cannot change its CUDA price device.')
+        if not self._streams:
+            self._streams = tuple(torch.cuda.Stream(device=self._stream_device) for _ in range(2))
+        return self._streams
 
     @staticmethod
     def _size(output):
@@ -91,6 +147,9 @@ class MarketAnalysisBuilder:
         while self.entries and self.nbytes > self.cache_limit:
             removed, previous = self.entries.popitem(last=False)
             self.entry_fields.pop(removed, None)
+            self.entry_ready.pop(removed, None)
+            self.prediction_rows.pop(removed, None)
+            self.callback_rows.pop(removed, None)
             self.nbytes -= self._size(previous)
         size = self._size(output)
         if size > self.cache_limit:
@@ -99,20 +158,29 @@ class MarketAnalysisBuilder:
             previous = self.entries.pop(key)
             self.nbytes -= self._size(previous)
             self.entry_fields.pop(key, None)
+            self.entry_ready.pop(key, None)
+            self.prediction_rows.pop(key, None)
+            self.callback_rows.pop(key, None)
         while self.entries and self.nbytes + size > self.cache_limit:
             removed, previous = self.entries.popitem(last=False)
             self.entry_fields.pop(removed, None)
+            self.entry_ready.pop(removed, None)
+            self.prediction_rows.pop(removed, None)
+            self.callback_rows.pop(removed, None)
             self.nbytes -= self._size(previous)
         if size <= self.cache_limit:
             self.entries[key] = output
             self.entry_fields[key] = fields
             self.nbytes += size
+            if self.context.prices.is_cuda:
+                ready = torch.cuda.Event()
+                ready.record(torch.cuda.current_stream(self.context.prices.device))
+                self.entry_ready[key] = ready
 
     def _key(self, symbol, feature):
         from ..simulation.gpu.analysis import _TABLE_COLUMNS
         nna = feature.source == 'indicator' and feature.analysis == 'NNA'
-        dependencies = (self.context.analysis_parameters.get(symbol, {}),
-                        self._prediction_key(symbol, dict(feature.parameters))) if nna else None
+        dependencies = self._prediction_key(symbol, dict(feature.parameters)) if nna else None
         return (symbol, feature.interval, feature.source, feature.analysis,
                 freeze(dict(feature.parameters)), feature.closed,
                 None if feature.source in (*_TABLE_COLUMNS, 'indicator') else feature.field, freeze(dependencies))
@@ -122,23 +190,31 @@ class MarketAnalysisBuilder:
         model = self.context.models.get(code)
         if model is None:
             return ('nna_predictions', symbol, None)
+        weights = getattr(model, '_InferenceModel__model', None)
+        snapshot = tuple((name,value,None if value.is_inference() else value._version)
+                         for name,value in weights.state_dict(keep_vars=True).items()) if weights is not None else ()
+        revision = freeze(getattr(model,'optimization_cache_version',None))
         previous = self._model_versions.get(code)
-        if previous is None or previous[0] is not model:
+        same = (previous is not None and previous[0] is model and previous[3] == revision and
+                len(previous[2]) == len(snapshot) and all(version is not None and
+                    old[0] == name and old[1] is value and old[2] == version
+                    for old,(name,value,version) in zip(previous[2],snapshot)))
+        if not same:
             self._next_model_version += 1
-            self._model_versions[code] = (model, self._next_model_version)
+            self._model_versions[code] = (model,self._next_model_version,snapshot,revision)
         inputs = model.getInputs() or ()
         settings = self.context.analysis_parameters.get(symbol, {})
         dependencies = tuple((spec['intervalID'], spec['target'],
                               freeze(settings.get(spec['intervalID'], {}).get(spec['target'])))
                              for spec in inputs if spec['source'] == 'analysis')
-        return ('nna_predictions', symbol, code, self._model_versions[code][1],
+        return ('nna_predictions', symbol, code, self._model_versions[code][1], revision,
                 str(model.getDevice()), str(self.context.prices.device), self.context.precision,
                 model.getNKlines(), freeze(inputs), dependencies)
 
     def _nna_scores(self, symbol, parameters, should_stop):
         from ..simulation.gpu.nna import precompute_market_nna, precompute_market_nna_predictions
         key = self._prediction_key(symbol, parameters)
-        predictions = self.entries.get(key)
+        predictions = self._cached(key)
         if predictions is not None:
             self.inference_hits += 1
             self.entries.move_to_end(key)
@@ -152,10 +228,10 @@ class MarketAnalysisBuilder:
         return precompute_market_nna(self.context, symbol, parameters, should_stop=should_stop,
                                      predictions=predictions)['NNA']
 
-    def ordinary(self, features_by_symbol, *, should_stop=None):
+    def _ordinary_serial(self, features_by_symbol, *, should_stop=None, symbols=None):
         from ..simulation.gpu.streaming import supports_streaming
         outputs = []
-        for symbol in self.context.symbols:
+        for symbol in self.context.symbols if symbols is None else symbols:
             features = features_by_symbol[symbol]
             # Collect all requested fields before preparing a module, preserving
             # declaration order. Combined dependencies explicitly request every
@@ -174,7 +250,7 @@ class MarketAnalysisBuilder:
                 fields = tuple(requested_fields)
                 if key in self.entries and all(field in self.entry_fields[key] for field in fields):
                     self.hits += 1
-                    values = self.entries[key]
+                    values = self._cached(key)
                     fields = self.entry_fields[key]
                     self.entries.move_to_end(key)
                 else:
@@ -226,36 +302,284 @@ class MarketAnalysisBuilder:
                            self.context.prices.new_empty((len(self.context.timestamps), 0)))
         return torch.stack(outputs)
 
+    def ordinary(self, features_by_symbol, *, should_stop=None, symbols=None):
+        symbols = self.context.symbols if symbols is None else symbols
+        if self.parallelism < 2 or not self.overlap_safe(features_by_symbol):
+            return self._ordinary_serial(features_by_symbol, should_stop=should_stop, symbols=symbols)
+        from ..simulation.gpu.streaming_work import record_tensors
+        jobs = []
+        columns = {symbol:[None]*len(features_by_symbol[symbol]) for symbol in symbols}
+        for symbol in symbols:
+            grouped = {}
+            for index, feature in enumerate(features_by_symbol[symbol]):
+                grouped.setdefault(self._key(symbol, feature), []).append((index,feature))
+            jobs.extend((symbol, group) for group in grouped.values())
+        if len(jobs) < 2:
+            return self._ordinary_serial(features_by_symbol, should_stop=should_stop, symbols=symbols)
+        caller = torch.cuda.current_stream(self.context.prices.device)
+        streams = self._preparation_streams()[:self.parallelism]
+        try:
+            for stream in streams:
+                stream.wait_stream(caller)
+                record_tensors(self.context.states, stream)
+            for index, (symbol, group) in enumerate(jobs):
+                self._check(should_stop)
+                with torch.cuda.stream(streams[index % len(streams)]):
+                    values = self._ordinary_serial({symbol:tuple(feature for _,feature in group)},
+                        should_stop=should_stop, symbols=(symbol,))[0]
+                    for column, (destination, _) in enumerate(group):
+                        columns[symbol][destination] = values[:,column]
+            for stream in streams:
+                caller.wait_stream(stream)
+            record_tensors(columns, caller)
+            return torch.stack([torch.stack(columns[symbol],dim=-1) if columns[symbol] else
+                self.context.prices.new_empty((len(self.context.timestamps),0)) for symbol in symbols])
+        except BaseException as error:
+            for stream in streams:
+                try:
+                    stream.synchronize()
+                except Exception as cleanup_error:
+                    if hasattr(error, 'add_note'):
+                        error.add_note('Analysis stream cleanup failed: '+str(cleanup_error))
+            raise
+
+    def _combined_plan(self, symbol, features, prediction_code=None):
+        configuration = self.combined.get(symbol, {})
+        # Skipping even an unrequested stateful callback could change its next
+        # invocation. Only explicitly pure configurations may bypass scheduling.
+        for settings in configuration.values():
+            if settings.get('analysisType') == 'NNA':
+                if not self.model_cache_safe(self.context.models.get(settings.get('nnCode'))):
+                    return None, configuration
+            else:
+                descriptor = self.registry.combined.get(settings.get('analysisType')) if self.registry is not None else None
+                if descriptor is None or getattr(descriptor.generate, 'optimization_cache_safe', False) is not True:
+                    return None, configuration
+        selected, visiting = {}, set()
+        def dependency_key(dependency):
+            source, target = dependency['source'], dependency['target']
+            if source == 'combined':
+                return module_key(target)
+            settings = self.context.analysis_parameters.get(symbol, {})
+            return (freeze(dependency), freeze(settings.get(dependency.get('intervalID'), {}).get(target))
+                    if source == 'analysis' else None)
+        def module_key(code):
+            if code in visiting or code not in configuration:
+                raise ValueError('Invalid combined dependency graph')
+            visiting.add(code)
+            settings = configuration[code]
+            selected[code] = settings
+            if settings.get('analysisType') == 'NNA':
+                model = self.context.models[settings['nnCode']]
+                identity = self._prediction_key(symbol, {'nnCode':settings['nnCode']})
+                dependencies = model.getInputs()
+                cadence = model.getMinInterval()
+            else:
+                descriptor = self.registry.combined[settings['analysisType']]
+                callback = descriptor.generate
+                # Opt-in promises referential transparency for fixed inputs.
+                # A producer/model owner must advance its cache version when
+                # changing any state not described by the declared dependencies.
+                identity = (callback,descriptor.fields,freeze(getattr(callback,'optimization_cache_version',None)))
+                dependencies, cadence = settings.get('dependencies',()), settings.get('minInterval',0)
+            score_settings = {name:value for name,value in settings.items()
+                              if code != prediction_code or name not in ('alpha','beta')}
+            key = (code,freeze(score_settings),identity,cadence,tuple(dependency_key(item) for item in dependencies))
+            visiting.remove(code)
+            return key
+        try:
+            requested = tuple((feature.analysis, feature.field, feature.closed) for feature in features if feature.source == 'combined')
+            key = ('combined_history',symbol,requested,tuple(module_key(code) for code in dict.fromkeys(item[0] for item in requested)))
+            hash(key)
+        except (KeyError, TypeError, ValueError):
+            return None, configuration
+        return key, {code:settings for code,settings in configuration.items() if code in selected}
+
+    def _combined_key(self, symbol, features):
+        return self._combined_plan(symbol, features)[0]
+
+    def _combined_predictions(self, key, timestamp, output=None):
+        if key is None:
+            return None
+        key = ('combined_predictions',key)
+        cached = self._cached(key)
+        rows = self.prediction_rows.get(key,{})
+        if output is None:
+            if cached is not None and timestamp in rows:
+                row = rows[timestamp]
+                self.combined_inference_hits += 1
+                return tuple(value[row:row+1] for value in cached)
+            self.combined_inference_misses += 1
+            return None
+        if cached is None:
+            capacity = 2*len(self.context.timestamps)+1
+            if capacity*5 > self.cache_limit:
+                return
+            cached = (torch.empty((capacity,1),dtype=torch.float32,device=self.context.prices.device),
+                      torch.empty(capacity,dtype=torch.uint8,device=self.context.prices.device))
+            self._remember(key,cached)
+            if key not in self.entries:
+                return
+            rows = self.prediction_rows[key] = {}
+        if timestamp in rows or len(rows)>=len(cached[0]):
+            return
+        row = len(rows)
+        for target, value in zip(cached, output):
+            target[row:row+1].copy_(value)
+        rows[timestamp] = row
+        if self.context.prices.is_cuda:
+            self.entry_ready[key].record(torch.cuda.current_stream(self.context.prices.device))
+
+    def _combined_callback(self, key, fields, timestamp, output=None):
+        if key is None:
+            return None
+        key = ('combined_callback',key)
+        cached = self._cached(key)
+        rows = self.callback_rows.get(key,{})
+        if output is None:
+            if cached is None or timestamp not in rows:
+                return None
+            row, present = rows[timestamp]
+            return {field:cached[row,index] if present[index] else None for index,field in enumerate(fields)}
+        if cached is None:
+            capacity = 2*len(self.context.timestamps)+1
+            if capacity*len(fields)*self.context.prices.element_size() > self.cache_limit:
+                return
+            cached = self.context.prices.new_empty((capacity,len(fields)))
+            self._remember(key,cached,fields)
+            if key not in self.entries:
+                return
+            rows = self.callback_rows[key] = {}
+        if timestamp in rows or len(rows) >= len(cached):
+            return
+        row = len(rows)
+        present = tuple(output[field] is not None for field in fields)
+        for index,field in enumerate(fields):
+            cached[row,index] = output[field] if present[index] else float('nan')
+        rows[timestamp] = row,present
+        if self.context.prices.is_cuda:
+            self.entry_ready[key].record(torch.cuda.current_stream(self.context.prices.device))
+
     def build_features(self, features_by_symbol, *, should_stop=None):
+        if not self._build_lock.acquire(blocking=False):
+            raise RuntimeError('Prepared analysis cannot build concurrent or recursive calls.')
+        try:
+            if self.context.prices.device != self._stream_device:
+                raise ValueError('Prepared analysis cannot change its price device.')
+            caller = torch.cuda.current_stream(self._stream_device) if self.context.prices.is_cuda else None
+            if caller is not None and self._build_ready is not None:
+                caller.wait_event(self._build_ready)
+            try:
+                output = self._build_features(features_by_symbol,should_stop=should_stop)
+            except BaseException as error:
+                if caller is not None:
+                    try:
+                        caller.synchronize()
+                    except Exception as cleanup_error:
+                        if hasattr(error,'add_note'):
+                            error.add_note('Analysis caller stream cleanup failed: '+str(cleanup_error))
+                raise
+            if caller is not None:
+                if self._build_ready is None:
+                    self._build_ready = torch.cuda.Event()
+                self._build_ready.record(caller)
+            return output
+        finally:
+            self._build_lock.release()
+
+    def _build_features(self, features_by_symbol, *, should_stop=None):
         self._check(should_stop)
         if not any(f.source == 'combined' for features in features_by_symbol.values() for f in features):
             return self.ordinary(features_by_symbol, should_stop=should_stop)
+        plans = {symbol:self._combined_plan(symbol, features_by_symbol[symbol]) for symbol in self.context.symbols}
+        if any(key is None for key, _ in plans.values()):
+            return self._combined_uncached(features_by_symbol, should_stop=should_stop)
+        ordinary = {symbol:tuple(feature for feature in features_by_symbol[symbol] if feature.source != 'combined')
+                    for symbol in self.context.symbols}
+        values = self.ordinary(ordinary, should_stop=should_stop)
+        combined, missing, configurations = {}, {}, {}
+        for symbol, (key, configuration) in plans.items():
+            selected = tuple(feature for feature in features_by_symbol[symbol] if feature.source == 'combined')
+            cached = self._cached(key)
+            if cached is not None:
+                self.combined_hits += 1
+                combined[symbol] = cached
+            elif selected:
+                self.combined_misses += 1
+                missing[symbol], configurations[symbol] = selected, configuration
+            else:
+                combined[symbol] = self.context.prices.new_empty((len(self.context.timestamps),0))
+        if missing:
+            prepared = self._combined_uncached(missing, configuration=configurations, should_stop=should_stop)
+            for index, symbol in enumerate(missing):
+                self._check(should_stop)
+                compact = prepared[index].clone(memory_format=torch.contiguous_format)
+                self._remember(plans[symbol][0], compact)
+                combined[symbol] = compact
+        outputs = []
+        for index, symbol in enumerate(self.context.symbols):
+            direct, derived, columns = 0, 0, []
+            for feature in features_by_symbol[symbol]:
+                if feature.source == 'combined':
+                    columns.append(combined[symbol][:,derived]); derived += 1
+                else:
+                    columns.append(values[index,:,direct]); direct += 1
+            outputs.append(torch.stack(columns,dim=-1))
+        return torch.stack(outputs)
+
+    def _combined_uncached(self, features_by_symbol, *, configuration=None, should_stop=None):
         from ..simulation.gpu.streaming_combined import CombinedStreamingAnalysis
         from ..simulation.gpu.pipeline import PreparedAnalysis
         owner = self
+        symbols = tuple(features_by_symbol)
+        indices = [self.context.symbols.index(symbol) for symbol in symbols]
+        prices = self.context.prices if symbols == self.context.symbols else self.context.prices[indices]
+        from ..simulation.gpu.strategy_registry import FeatureSpec
+        prediction_keys, callback_keys, callback_fields = {}, {}, {}
+        active = self.combined if configuration is None else configuration
+        for symbol in symbols:
+            for code, settings in active.get(symbol,{}).items():
+                feature = FeatureSpec('cache',0,'combined','NNA',code)
+                token, _ = self._combined_plan(symbol,(feature,))
+                if settings.get('analysisType') == 'NNA':
+                    prediction_keys[symbol,code] = self._combined_plan(symbol,(feature,),prediction_code=code)[0]
+                    callback_fields[symbol,code] = ('NNA',)
+                else:
+                    callback_fields[symbol,code] = self.registry.combined[settings['analysisType']].fields
+                callback_keys[symbol,code] = token
+        def prediction_cache(symbol,code,timestamp,output=None):
+            return self._combined_predictions(prediction_keys.get((symbol,code)),timestamp,output)
+        def callback_cache(symbol,code,timestamp,output=None):
+            return self._combined_callback(callback_keys.get((symbol,code)),callback_fields[symbol,code],timestamp,output)
         class Inputs:
             depth = owner.context.depth
             def prepare(self, raw):
-                values = owner.ordinary(engine.inputs_features, should_stop=should_stop)
-                return PreparedAnalysis(owner.context.symbols, owner.context.timestamps, owner.context.prices, values)
+                values = owner.ordinary(engine.inputs_features, should_stop=should_stop, symbols=symbols)
+                return PreparedAnalysis(symbols, owner.context.timestamps, prices, values)
             def clear(self):
                 pass
         # A fresh scheduler for every group preserves deadlines/history isolation.
-        engine = CombinedStreamingAnalysis(self.context.precisions, features_by_symbol,
-            configuration=self.combined, registry=self.registry, models=self.context.models,
+        parallelism = self.parallelism if all(value is not None for value in callback_keys.values()) else 1
+        engine = CombinedStreamingAnalysis({symbol:self.context.precisions[symbol] for symbol in symbols}, features_by_symbol,
+            configuration=self.combined if configuration is None else configuration, registry=self.registry, models=self.context.models,
             analysis_parameters=self.context.analysis_parameters, precision=self.context.precision,
-            device=self.context.prices.device, max_bytes=self.workspace_limit)
+            device=self.context.prices.device, max_bytes=self.workspace_limit,
+            prediction_cache=prediction_cache,callback_cache=callback_cache,
+            parallelism=parallelism,streams=self._preparation_streams() if parallelism>1 else None)
         engine.inputs_features = engine.inputs.features
         engine.inputs.clear()
         engine.inputs = Inputs()
         try:
-            return engine.prepare(self.raw, should_stop=should_stop).features
+            return engine.prepare({symbol:self.raw[symbol] for symbol in symbols}, should_stop=should_stop).features
         finally:
             engine.clear()
 
     def clear(self):
         self.entries.clear()
         self.entry_fields.clear()
+        self.entry_ready.clear()
+        self.prediction_rows.clear()
+        self.callback_rows.clear()
         self._model_versions.clear()
         self.nbytes = 0
         self.raw = {}

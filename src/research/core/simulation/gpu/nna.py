@@ -47,6 +47,113 @@ def nna_requirements(models):
     return targets, intervals
 
 
+def _forming_analysis_windows(context, symbol, interval, analysis_type, parameters, field,
+                              indices, current, openings, bases, *, should_stop=None):
+    """Preview independent forming rows from one chronological recurrence.
+
+    Completed aggregate rows are committed in their original order, including
+    the first partial aggregate used by MarketContext.prefix. Preview rows never
+    commit. Engines belong to this call, so changed parameters and arbitrary
+    index order cannot reuse stale recurrence state.
+    """
+    from common import auxiliaries
+    from .analysis import _REQUIRED, _TABLE_COLUMNS
+    from .pipeline import _aggregate_cuda
+    from .plugins import get_plugin
+    from .streaming import IndicatorContinuation
+    from types import SimpleNamespace
+    state = context.states[symbol]
+    budget = context.max_bytes // 8 // len(context.symbols) // max(1, len(state['market']))
+    device = context.prices.device
+    plugin = get_plugin(analysis_type)
+    required = _REQUIRED.get(analysis_type, ('kline',))
+    if analysis_type != 'IVP' and not (plugin.STATE or plugin.MOVING_AVERAGE or
+            callable(getattr(plugin, 'build_continuation_source', None))):
+        return None
+    try:
+        if analysis_type == 'IVP':
+            from .ivp import StreamingIVP
+            engine = StreamingIVP(parameters, context.precisions[symbol], precision=context.precision,
+                                  device=device, max_bytes=budget)
+        else:
+            engine = IndicatorContinuation(analysis_type, parameters, context.precisions[symbol],
+                precision=64 if context.precision == 64 else 32, device=device, max_bytes=budget)
+    except MemoryError:
+        # A large lookback may fit the original single-prefix cache but not a
+        # continuation's retained inputs/outputs. Preserve that established path.
+        return None
+    except ValueError as error:
+        if analysis_type == 'IVP' and 'exceeds max_bytes' in str(error):
+            return None
+        raise
+    def check_stop():
+        if should_stop is not None and should_stop():
+            from ...optimization.parameter_optimizer import OptimizationCancelled
+            raise OptimizationCancelled()
+    fields = len(plugin.FIELDS)
+    item_size = 8 if context.precision == 64 else 4
+    width = sum(_TABLE_COLUMNS[name] for name in required)
+    # Reserve input/output/state copies and retain finite history. Each engine
+    # also checks its own profile/preview workspace before allocating it.
+    seed_capacity = budget // max(1, 4 * (width + fields) * item_size) - engine.lookback
+    if seed_capacity < 1:
+        return None
+    seed_capacity = min(4096, seed_capacity)
+    capacity = min(128, max(1, budget // max(1, 8 * (width + fields) * 8)))
+    result = context.prices.new_empty(len(indices))
+    groups = {}
+    for row, (index, group) in enumerate(zip(indices, current)):
+        groups.setdefault(group, []).append((row, index))
+    owner = SimpleNamespace(device=device,
+        _device_values=lambda values, dtype: torch.tensor(values, dtype=dtype, device=device))
+    committed = 0
+    for group in sorted(groups):
+        while committed < group:
+            check_stop()
+            stop = min(group, committed + seed_capacity)
+            engine.advance({name: bases[name][committed:stop] for name in required})
+            committed = stop
+        opening = openings[group]
+        ending = auxiliaries.getNextIntervalTickTimestamp(interval, opening, nTicks=1)
+        raw_start = max(0, (opening - context.timestamps[0]) // 60)
+        requested = sorted(groups[group], key=lambda value: value[1])
+        for begin in range(0, len(requested), capacity):
+            check_stop()
+            tile = requested[begin:begin + capacity]
+            row_numbers, raw_indices = zip(*tile)
+            inputs = {name: state['tensors'][name] for name in required}
+            sources = {name: state['sources'][name] for name in required}
+            # Contiguous decisions scan the earlier candle prefix once, in the
+            # canonical arithmetic order. Sparse/duplicate indices retain the
+            # original independent aggregation without a span-sized allocation.
+            if raw_indices == tuple(range(raw_indices[0], raw_indices[-1] + 1)):
+                from .streaming_aggregate import forming_tables
+                forming = forming_tables(owner, [(raw_start, raw_indices[-1] + 1, opening, ending)],
+                    0, inputs, sources, context.precisions[symbol],
+                    row_start=raw_indices[0], row_stop=raw_indices[-1] + 1)
+            else:
+                bounds = torch.tensor([(raw_start, index + 1, opening, ending - 1) for index in raw_indices],
+                                      dtype=torch.int64, device=device)
+                forming = {name: _aggregate_cuda(inputs[name], sources[name], bounds, name,
+                    context.precisions[symbol]) for name in required}
+            if hasattr(engine, 'preview'):
+                values = engine.preview(forming)[field]
+            else:
+                # IVP's profile allocation metadata is data dependent. Reuse its
+                # exact independent preview; only the current aggregate changes.
+                pieces = []
+                for row in range(len(tile)):
+                    check_stop()
+                    pieces.append(engine.advance({name: value[row:row+1] for name, value in forming.items()},
+                                                  commit=False)[field][-1])
+                values = torch.stack(pieces)
+            # IVP protects its boundary prices with FP64 storage in every mode.
+            # Match the original window's assignment cast before index_put,
+            # whose advanced-index API requires matching source/destination.
+            result[torch.tensor(row_numbers, dtype=torch.int64, device=device)] = values.to(dtype=result.dtype)
+    return result
+
+
 def market_windows(context, symbol, model, indices, *, should_stop = None):
     from common.neural_networks.features import validateInputs, _fieldIndexes
     inputs = model.getInputs()
@@ -117,6 +224,17 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                                       target, context.precisions[symbol])
             output[:, -1, column] = forming[:, field]
         else:
+            try:
+                forming = _forming_analysis_windows(context, symbol, interval, analysis_type, parameters, field,
+                    indices, current, openings, bases, should_stop=should_stop)
+            except MemoryError:
+                # Some long lookbacks fit a single original prefix but not a
+                # batched continuation/preview workspace. Its local state has
+                # not been published; retain the established bounded path.
+                forming = None
+            if forming is not None:
+                output[:, -1, column] = forming
+                continue
             for row, index in enumerate(indices):
                 if should_stop is not None and should_stop():
                     from ...optimization.parameter_optimizer import OptimizationCancelled
