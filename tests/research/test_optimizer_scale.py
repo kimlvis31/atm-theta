@@ -1,0 +1,320 @@
+"""Reusable read-only Research IPC optimizer workload; imported by test_research_launch.
+
+Enable ATM_RESEARCH_BENCHMARK=confirm and ATM_RESEARCH_OPTIMIZER_SCALE=confirm.
+ATM_OPT_SCALE_WIDTH=1|3|10|50, DAYS=1|7|30, GROUPS=2, CANDIDATES=16,
+BITS=32,16, REPEATS=1, MEMORY_MIB=1024 (all prefixed ATM_OPT_SCALE_).
+COMBINED=ON|OFF (default ON), CHANGES=all|single (default all).
+single changes only one analysis setting per group from the baseline; all
+changes every setting together. Use the same seed/input settings for paired runs.
+No saved model or trading policy is claimed: the existing seeded ProfileModel
+is synthetic, and an explicit commodity adapter turns actual values of all 17
+indicators plus combined/combined-NNA into target_strategy inputs. Nonfinite
+indicator values contribute zero in that test policy; market rows are untouched.
+All data are fetched once through the existing Research IPC route and reused.
+No files, private strategy copies, result stores, or Live components are used.
+"""
+import copy
+import hashlib
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+
+def _emit(event, **values):
+    print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
+
+
+def measure_optimizer_scale(test, project, ipc, coverage):
+    import numpy as np
+    import psutil
+    import torch
+    from research.core.cli.gpu_market import AnalysisParameterBinding, fetch_rows
+    from research.core.optimization.market_analysis import MarketAnalysisBuilder
+    from research.core.optimization.parameter_optimizer import (
+        ParameterSpace, ParameterSpec, SimulationObjective, ScoreConfig, score_results,
+        OptimizerConfig, ParameterOptimizer)
+    from research.core.simulation.gpu.analysis import _PACKAGES
+    from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
+    from research.core.simulation.gpu.pipeline import prepare_market
+    from research.core.simulation.gpu.strategy_registry import (
+        FeatureSpec, StrategyRegistry, CombinedSpec)
+    from research.core.simulation.gpu.strategies import target_strategy
+    from test_gpu_indicator_profile import ProfileModel, settings
+
+    test.assertTrue(torch.cuda.is_available(), 'CUDA required; no CPU fallback')
+    def setting(name, default):
+        return int(os.environ.get('ATM_OPT_SCALE_' + name, str(default)))
+    width, days = setting('WIDTH', 1), setting('DAYS', 1)
+    groups, count, repeats = setting('GROUPS', 2), setting('CANDIDATES', 16), setting('REPEATS', 1)
+    bits_list = tuple(int(value) for value in os.environ.get('ATM_OPT_SCALE_BITS', '32,16').split(','))
+    limit = setting('MEMORY_MIB', 1024) * 2**20
+    combined_mode = os.environ.get('ATM_OPT_SCALE_COMBINED', 'ON').upper()
+    change_mode = os.environ.get('ATM_OPT_SCALE_CHANGES', 'all').lower()
+    test.assertIn(combined_mode, ('ON', 'OFF'))
+    test.assertIn(change_mode, ('all', 'single'))
+    include_combined = combined_mode == 'ON'
+    test.assertIn(width, (1, 3, 10, 50))
+    test.assertIn(days, (1, 7, 30))
+    test.assertTrue(1 <= groups <= min(256, count) and 0 <= repeats <= 10 and count <= 1000000)
+    test.assertTrue(bits_list and len(set(bits_list)) == len(bits_list) and set(bits_list) <= {16, 32})
+    test.assertTrue(128 * 2**20 <= limit <= 16384 * 2**20)
+    bars, start = days * 1440, 1719792000
+    eligible = coverage(start, bars)
+    symbols = tuple(eligible)[:width]
+    test.assertEqual(len(symbols), width, 'Insufficient read-only descriptor coverage')
+    raw, digest = {}, hashlib.sha256()
+    begin = time.perf_counter()
+    def fetch(target, symbol, span):
+        # fetch_rows waits on its callback; MAIN must keep dispatching FARRs.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(fetch_rows, ipc, symbol, target, span, 90)
+            while not pending.done():
+                ipc.processFARRs()
+                time.sleep(.001)
+            return pending.result()
+    for symbol in symbols:
+        raw[symbol] = {}
+        for target in ('kline', 'depth', 'metric', 'aggTrade'):
+            rows = {}
+            for offset in range(0, bars, 1440):
+                first = start + offset * 60
+                rows.update(fetch(target, symbol,
+                    (first, min(start + (bars-1)*60, first + 1439*60))))
+            test.assertEqual(tuple(rows), tuple(range(start, start+bars*60, 60)), (symbol, target))
+            raw[symbol][target] = rows
+            digest.update(symbol.encode())
+            digest.update(target.encode())
+            digest.update(repr(tuple(rows.values())).encode())
+    load_seconds = time.perf_counter()-begin
+    _emit('OPT_SCALE_INPUT', symbols=symbols, days=days, bars=bars, groups=groups,
+          candidates=count, bits=bits_list, load_seconds=load_seconds,
+          input_digest=digest.hexdigest(), read_only=True, model='synthetic seeded ProfileModel',
+          combined=include_combined, change_mode=change_mode)
+
+    class CombinedProfile(ProfileModel):
+        def getAnalysisScope(self): return 'combined'
+        def getMinInterval(self): return 60
+        def getInputs(self):
+            return [dict(source='combined', target='COMMODITY', field='VALUE', normalization='minmax')]
+
+    cases = copy.deepcopy(settings())
+    cases['NNA'].update(alpha=.5, beta=2)
+    # Same real-market profile settings as _measureIVP in test_research_launch.
+    # NB9 is the fifth upper boundary, often legitimately absent. Request the
+    # nearest lower/upper boundaries and require actual finite IVP observations.
+    cases['IVP'] = dict(nSamples=30, gammaFactor=.05, deltaFactor=1.,
+                        prominence=.1, distance=5, height=.5)
+    test.assertEqual(set(cases), set(_PACKAGES) | {'NNA'})
+    features, module_columns = [], {}
+    for code, params in cases.items():
+        fields = ('NNA',) if code == 'NNA' else ('NB4', 'NB5') if code == 'IVP' else (_PACKAGES[code][1][-1],)
+        module_columns[code] = list(range(len(features), len(features)+len(fields)))
+        features.extend(FeatureSpec(code+'_'+field, 0, 'indicator', field, code,
+            tuple(params.items()), closed=code != 'NNA') for field in fields)
+    if include_combined:
+        for name, field, code in (('combined', 'VALUE', 'COMMODITY'), ('combined_nna', 'NNA', 'NNA_0')):
+            module_columns[name] = [len(features)]
+            features.append(FeatureSpec(name, 0, 'combined', field, code))
+    registry = StrategyRegistry()
+    def combined(timestamp, dataRaw, scale=1., **kwargs):
+        return {'VALUE': next(reversed(dataRaw['kline'].values()))[5] * scale}
+    registry.register_combined(CombinedSpec('scale_commodity', ('VALUE',), combined))
+    combined_settings = {
+        'COMMODITY': dict(analysisType='scale_commodity', minInterval=60, params={'scale': 1.},
+            dependencies=[dict(source='raw', target='kline', referenceLength=1)]),
+        'NNA_0': dict(analysisType='NNA', nnCode='combined_profile', minInterval=60,
+            alpha=.5, beta=2, dependencies=[dict(source='combined', target='COMMODITY', referenceLength=16)])}
+    if not include_combined:
+        combined_settings = {}
+    binding = AnalysisParameterBinding(features, {0: {code+'_0': value for code,value in cases.items()}}, combined_settings)
+    changes = {code: ('nSamples', cases[code]['nSamples']+max(1, groups-1))
+               for code in cases if 'nSamples' in cases[code]}
+    changes.update(STS=('OSCScale', 1.25), PSAR=('acceleration', .01), SWING=('swingRange', .04),
+                   MMACD=('signal_nSamples', 6), NNA=('alpha', .75))
+    if change_mode == 'single':
+        levels = max(1, (groups-2)//(len(changes)+int(include_combined))+1)
+        changes['MMACD'] = ('signal_nSamples', cases['MMACD']['signal_nSamples']+max(2, levels))
+    specs = []
+    for code, (parameter, stop) in changes.items():
+        value = cases[code][parameter]
+        specs.append(ParameterSpec('0.'+code+'_0.'+parameter, min(value,stop), max(value,stop),
+            decimals=0 if type(value) is int else 4, kind='analysis'))
+    if include_combined:
+        specs.append(ParameterSpec('combined.COMMODITY.params.scale', 1., 1.5, decimals=4, kind='analysis'))
+    specs.append(ParameterSpec('scale', .1, .9, decimals=4, kind='strategy'))
+    binding.validate_specs(specs)
+    space = ParameterSpace(specs, symbols)
+    # Deterministic unique analysis groups, each with multiple strategy candidates.
+    rows = np.repeat(np.asarray(space.minimum, dtype=np.float64)[None], count, axis=0)
+    analysis_indices = [i for i,spec in enumerate(space.specs) if spec.kind=='analysis']
+    single_levels = max(1, (groups-2)//len(analysis_indices)+1)
+    for index, spec in enumerate(space.specs):
+        for row in range(count):
+            group = row % groups
+            if spec.kind == 'strategy':
+                fraction = row/max(1,count-1)
+            elif change_mode == 'all':
+                fraction = group/max(1,groups-1)
+            else:
+                coordinate = (group-1) % len(analysis_indices)
+                level = (group-1)//len(analysis_indices)+1
+                fraction = level/single_levels if group and index == analysis_indices[coordinate] else 0.
+            rows[row,index] = round(spec.minimum+(spec.maximum-spec.minimum)*fraction, spec.decimals)
+    expected_groups = len(set(map(tuple, rows[:, [i for i,s in enumerate(space.specs) if s.kind=='analysis']])))
+    test.assertEqual(expected_groups, groups)
+    if change_mode == 'single':
+        for group in range(1,groups):
+            test.assertEqual(int(np.count_nonzero(rows[group,analysis_indices] != rows[0,analysis_indices])), 1)
+    _emit('OPT_SCALE_SETTINGS', change_mode=change_mode, combined=include_combined,
+          ivp_parameters=cases['IVP'], selected_fields={name:[features[i].field for i in positions]
+              for name,positions in module_columns.items()},
+          group_sizes=[count//groups + int(index < count%groups) for index in range(groups)])
+    configs = [SymbolConfig(isolated=True, leverage=1, allocation_ratio=1/width,
+        price_precision=eligible[s]['price'], quantity_precision=eligible[s]['quantity'],
+        quote_precision=eligible[s]['quote']) for s in symbols]
+    scores_by_bits = {}
+    for bits in bits_list:
+        torch.cuda.synchronize()
+        base = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        rss_start = psutil.Process().memory_info().rss
+        phase = dict(analysis=0., adapter=0., simulation=0.)
+        models = {'profile': ProfileModel()}
+        if include_combined:
+            models['combined_profile'] = CombinedProfile()
+        tick = time.perf_counter()
+        context = prepare_market(raw, {s: eligible[s] for s in symbols}, features,
+            precision=bits, models=models, analysis_parameters={s: binding.resolve({}) for s in symbols}, max_bytes=limit)
+        builder = MarketAnalysisBuilder(context, raw, registry=registry)
+        torch.cuda.synchronize()
+        prepare_seconds = time.perf_counter()-tick
+        candidates = torch.tensor(rows, device='cuda', dtype=torch.float64)
+        timestamps = torch.tensor(context.timestamps, dtype=torch.int64, device='cuda')
+        checked = False
+        def analysis(parameters, *, should_stop=None):
+            nonlocal checked
+            torch.cuda.synchronize()
+            tick = time.perf_counter()
+            context.analysis_parameters = {s: binding.resolve(parameters[s]) for s in symbols}
+            builder.combined = {s: binding.resolve_combined(parameters[s]) for s in symbols}
+            values = builder.build_features({s: binding.bind(parameters[s]) for s in symbols}, should_stop=should_stop)
+            torch.cuda.synchronize()
+            phase['analysis'] += time.perf_counter()-tick
+            if not checked:
+                test.assertEqual(tuple(values.shape), (width, bars, len(features)))
+                finite = torch.isfinite(values).sum(dim=(0,1)).cpu().tolist()
+                finite_modules = {name:sum(finite[i] for i in positions) for name,positions in module_columns.items()}
+                test.assertTrue(all(value > 0 for value in finite_modules.values()), finite_modules)
+                _emit('OPT_SCALE_FEATURES', bits=bits, finite_by_module=finite_modules,
+                      finite_by_field=dict(zip((f.name for f in features), finite)))
+                checked = True
+            tick = time.perf_counter()
+            # Commodity policy: every requested field participates in a
+            # bounded one-minute change signal; missing warmup means no contribution.
+            valid = torch.isfinite(values[:,1:]) & torch.isfinite(values[:,:-1])
+            delta = (values[:,1:]-values[:,:-1])/(1+values[:,:-1].abs())
+            terms = torch.where(valid, torch.tanh(delta), torch.zeros_like(delta))
+            signal = torch.nn.functional.pad(terms.mean(dim=2), (1,0))
+            direction = torch.sign(signal)
+            output = torch.stack((direction, .1 + .4*signal.abs()), dim=2).contiguous()
+            torch.cuda.synchronize()
+            phase['adapter'] += time.perf_counter()-tick
+            return output
+        class TimedSimulator:
+            def evaluate(self, *args, **kwargs):
+                torch.cuda.synchronize()
+                tick = time.perf_counter()
+                result = GPUSimulator().evaluate(*args, **kwargs)
+                torch.cuda.synchronize()
+                phase['simulation'] += time.perf_counter()-tick
+                return result
+        def guard(plan):
+            free, _ = torch.cuda.mem_get_info()
+            test.assertLessEqual(plan.estimated_gpu_additional_bytes, min(limit, int(free*.75)))
+        objective = SimulationObjective(space, context.prices, configs, strategy_parameters=('scale',),
+            analysis_builder=analysis, strategy=target_strategy(), scoring=ScoreConfig(),
+            initial_balance=100000., memory_limit_bytes=limit, plan_callback=guard,
+            record_metrics=True, timestamps=timestamps, precision=bits, simulator=TimedSimulator())
+        local_objective = None
+        analysis.workspace_bytes = builder.workspace_limit
+        try:
+            reference = None
+            for repeat in range(repeats+1):
+                phase.update(dict.fromkeys(phase, 0.))
+                torch.cuda.synchronize()
+                tick = time.perf_counter()
+                scores = objective(candidates)
+                torch.cuda.synchronize()
+                elapsed = time.perf_counter()-tick
+                test.assertEqual(objective.last_plan.analysis_groups, groups)
+                test.assertTrue(torch.isfinite(scores).all().item())
+                current = scores.cpu().numpy().copy()
+                if reference is None: reference = current
+                else: np.testing.assert_array_equal(reference, current)
+                _emit('OPT_SCALE_TIMING', bits=bits, repeat=repeat, seconds=elapsed,
+                    change_mode=change_mode, combined=include_combined,
+                    symbol_kips=count*width*(bars-1)/elapsed/1000,
+                    analysis_seconds=phase['analysis'], adapter_seconds=phase['adapter'],
+                    simulation_seconds=phase['simulation'],
+                    other_seconds=max(0.,elapsed-sum(phase.values())), prepare_seconds=prepare_seconds,
+                    cuda_peak_bytes=torch.cuda.max_memory_allocated()-base,
+                    rss_bytes=psutil.Process().memory_info().rss, rss_start_bytes=rss_start,
+                    cache_hits=builder.hits, cache_misses=builder.misses,
+                    inference_cache_hits=builder.inference_hits, inference_cache_misses=builder.inference_misses,
+                    cache_bytes=builder.nbytes, best_score=float(current.max()),
+                    best_index=int(current.argmax()), score_digest=hashlib.sha256(current.tobytes()).hexdigest())
+            scores_by_bits[bits] = reference
+            winner = int(reference.argmax())
+            # Fresh simulator instance, same real inputs; verifies grouped packing
+            # and score restoration. This is explicitly NOT an independent CPU engine.
+            selected = {s: {spec.name: float(rows[winner,i]) for i,spec in enumerate(space.specs)
+                           if spec.kind=='analysis'} for s in symbols}
+            single_features = analysis(selected)
+            single = GPUSimulator().evaluate(context.prices, single_features,
+                space.strategy_tensor(candidates[winner:winner+1], ('scale',)).float(), configs,
+                strategy=target_strategy(), initial_balance=100000., operation='optimization', precision=bits,
+                timestamps=timestamps)
+            actual = float(score_results(single, 100000., objective.scoring)[0])
+            test.assertEqual(actual, float(reference[winner]))
+            test.assertGreater(float(single.field('trade_count')[0]), 0)
+            _emit('OPT_SCALE_WINNER', bits=bits, index=winner, score=actual,
+                  balance=float(single.field('wallet_balance')[0]), trades=float(single.field('trade_count')[0]),
+                  independent_cpu_simulator=False)
+            # One genuine optimizer step in the selected group's local strategy
+            # space; the exhaustive workload above covers all requested groups.
+            local_specs = [ParameterSpec(spec.name, spec.minimum, spec.maximum, decimals=spec.decimals,
+                kind=spec.kind, fixed=float(rows[winner,i]) if spec.kind=='analysis' else None)
+                for i,spec in enumerate(space.specs)]
+            local_space = ParameterSpace(local_specs, symbols)
+            local_objective = SimulationObjective(local_space, context.prices, configs,
+                strategy_parameters=('scale',), analysis_builder=analysis, strategy=target_strategy(),
+                initial_balance=100000., record_metrics=True, timestamps=timestamps, precision=bits,
+                memory_limit_bytes=limit, plan_callback=guard)
+            tick = time.perf_counter()
+            optimized = ParameterOptimizer(local_space, local_objective,
+                OptimizerConfig(seeker_points=2, batch_size=16, max_steps=1, seed=1729),
+                device='cuda', precision=bits).run()
+            torch.cuda.synchronize()
+            test.assertEqual(optimized.best_score, optimized.records[-1]['score'])
+            _emit('OPT_SCALE_OPTIMIZER', bits=bits, seconds=time.perf_counter()-tick,
+                  evaluations=optimized.evaluations, best_score=optimized.best_score,
+                  scope='strategy refinement in best measured analysis group')
+            test.assertLessEqual(torch.cuda.max_memory_allocated()-base, limit)
+        finally:
+            builder.clear()
+            context.clear()
+            del objective, local_objective, builder, context, models, candidates
+    if 16 in scores_by_bits and 32 in scores_by_bits:
+        left, right = scores_by_bits[32], scores_by_bits[16]
+        order32, order16 = np.argsort(-left, kind='stable'), np.argsort(-right, kind='stable')
+        ranks32, ranks16 = np.empty(count, dtype=int), np.empty(count, dtype=int)
+        ranks32[order32], ranks16[order16] = np.arange(count), np.arange(count)
+        top = min(10,count)
+        _emit('OPT_SCALE_PRECISION', candidates=count, max_abs_score_delta=float(np.max(np.abs(left-right))),
+              mean_abs_score_delta=float(np.mean(np.abs(left-right))),
+              changed_scores=int(np.count_nonzero(left != right)), winner32=int(order32[0]), winner16=int(order16[0]),
+              same_winner=bool(order32[0] == order16[0]),
+              max_rank_delta=int(np.max(np.abs(ranks32-ranks16))),
+              top_k=top, top_k_overlap=len(set(order32[:top]) & set(order16[:top])),
+              ranking_equal=bool(np.array_equal(order32,order16)))

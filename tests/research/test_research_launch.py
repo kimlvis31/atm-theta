@@ -1156,6 +1156,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(reader.terminate, 'MAIN')
+        if os.environ.get('ATM_RESEARCH_OPTIMIZER_SCALE') == 'confirm':
+            from test_optimizer_scale import measure_optimizer_scale
+            return measure_optimizer_scale(self, PROJECT, source, _scaleMarkets)
         if os.environ.get('ATM_RESEARCH_INTEGRATED') == 'confirm':
             self.assertEqual(os.environ.get('ATM_RESEARCH_FILES'), 'confirm')
             self.assertEqual(os.environ.get('ATM_PORTFOLIO_TEST'), 'confirm')
@@ -1479,6 +1482,11 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         if mixed_margin:
             request['considerSlippage'] = True
             asset.update(_positionSymbols_crossed = list(SYMBOLS[::2]), _positionSymbols_isolated = list(SYMBOLS[1::2]))
+        if os.environ.get('ATM_RESEARCH_LIMIT_TRIAL') in ('full', 'partial'):
+            self.assertTrue(width)
+            trade.update(orderType = 'LIMIT', orderOffset = .0005)
+            request['partialLimitFills'] = os.environ['ATM_RESEARCH_LIMIT_TRIAL'] == 'partial'
+            print('SCALE_LIMIT', os.environ['ATM_RESEARCH_LIMIT_TRIAL'], 'offset', trade['orderOffset'], flush=True)
         for symbol in SYMBOLS:
             if width:
                 digits = markets[symbol]
@@ -1541,7 +1549,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 torch.cuda.synchronize()
                 base = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
-            if not width and not compare_arrays and (days == 730 or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm')):
+            if not compare_arrays and ((not width and days == 730) or (device == 'GPU' and os.environ.get('ATM_RESEARCH_PROFILE_IO') == 'confirm')):
                 timings = _ReplayTimings(self, mode, Simulation)
             memory = _ReplayMemory(self) if os.environ.get('ATM_RESEARCH_MEMORY') == 'confirm' else None
             begin = time.perf_counter()
