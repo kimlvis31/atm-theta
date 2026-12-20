@@ -27,6 +27,136 @@ def _emit(event, **values):
     print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
 
 
+def measure_registered_search(test, project, ipc, coverage):
+    """Opt in with ATM_RESEARCH_REGISTERED_SEARCH. Same ordered candidates, own strategy per symbol."""
+    import psutil
+    import torch
+    from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+    from research.core.cli import gpu_jobs
+    from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec, SimulationObjective
+    from research.core.simulation.gpu.engine import SymbolConfig
+    from research.core.simulation.gpu.strategy_registry import load_registry
+    from test_gpu_tef_parity import TEFRealMarketParityTests
+    start = 1719792000
+    bars, width, count = (int(os.environ.get('ATM_OPT_SCALE_' + key, default)) for key, default
+                          in (('BARS',1440),('WIDTH',10),('CANDIDATES',32)))
+    test.assertIn(bars, (240,1440,10080,43201,86401))
+    test.assertIn(width, (10,50))
+    test.assertTrue(4 <= count <= 52000)
+    bits_list = tuple(map(int,os.environ.get('ATM_OPT_SCALE_BITS','32,16').split(',')))
+    test.assertTrue(bits_list and set(bits_list) <= {16,32})
+    markets = coverage(start, bars)
+    symbols = tuple(markets)[:width]
+    test.assertEqual(len(symbols), width)
+    registry = load_registry(project)
+    names = tuple(sorted(set(TEFFUNCTIONS_DESCRIPTORS).intersection(registry.names()))) + ('example_momentum',)
+    test.assertLessEqual(len(names),width)
+    assignments = {symbol:names[i % len(names)] for i,symbol in enumerate(symbols)}
+    base = gpu_jobs.prepare(project,'example_pathfinder_market.json','optimization')['input']
+    definitions, settings, inputs, owners = {}, {}, {}, {}
+    for symbol, name in assignments.items():
+        spec = registry.resolve(name)
+        precision = markets[symbol]
+        inputs[symbol] = dict(isolated=True, leverage=1, allocation_ratio=1/width,
+            price_precision=precision['price'], quantity_precision=precision['quantity'], quote_precision=precision['quote'])
+        if name == 'example_momentum':
+            values = dict(threshold=.0005, quantity=1.)
+        else:
+            values = dict(zip(spec.parameter_names,
+                (float(field['defaultValue']) for field in TEFFUNCTIONS_DESCRIPTORS[name]), strict=True))
+            if name == 'PATHFINDER':
+                settings[symbol] = base['data']['market']['analysisSettings']
+            else:
+                config = TEFRealMarketParityTests._configuration(spec,bars,start,precision,'PERPETUAL','MARKET',False)
+                settings[symbol] = next(iter(config['currencyAnalysisConfigurations'].values()))
+        for key,value in values.items():
+            owners.setdefault(key,{})[symbol] = value
+    for key, values in owners.items():
+        shared = len(set(values.values())) == 1
+        for symbol, value in values.items():
+            scope = 'shared' if shared else symbol
+            lower, upper = {'threshold':(.0001,.01), 'MST_Deadzone':(.05,.2)}.get(key,(None,None))
+            definitions[key,scope] = (dict(name=key,minimum=value-1e-7,maximum=value+1e-7,fixed=value,
+                decimals=8,scope=scope) if lower is None else
+                dict(name=key,minimum=lower,maximum=upper,decimals=8,scope=scope))
+    first = next(symbol for symbol,name in assignments.items() if name == 'PATHFINDER')
+    specs = list(definitions.values()) + [dict(name='5.MST_0.nSamples',minimum=3,maximum=6,
+        decimals=0,scope=first,kind='analysis')]
+    data = dict(strategy=assignments,symbols=inputs,parameterSpecs=specs,initialBalance=100000.,
+        memoryLimitMiB=2048,data=dict(market=dict(simulationRange=[start,start+bars*60],
+        timeoutSeconds=120,analysisSettingsBySymbol=settings)))
+    _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,
+          indicators={name:sorted({f.analysis for f in registry.resolve(name).features if f.source=='indicator'})
+                      for name in names})
+
+    def evaluate(bits):
+        job = dict(kind='optimization',input=dict(data,precision=bits),project=str(project),ipcA=ipc,
+                   paths={'market':data['data']['market']},configs=[SymbolConfig(**row) for row in inputs.values()])
+        gpu_jobs._require_job_precision(job,'optimization')
+        fields = {s:spec.parameter_names for s,spec in job['_strategySpecs'].items()}
+        space = ParameterSpace([ParameterSpec(**row) for row in specs],symbols,strategy_parameters=fields)
+        columns = []
+        for i, spec in enumerate(space.specs):
+            if spec.fixed is not None:
+                column = torch.full((count,),spec.fixed,dtype=torch.float64,device='cuda')
+            elif spec.kind == 'analysis':
+                column = torch.arange(count,device='cuda',dtype=torch.float64) % 4 + 3
+            else:
+                column = torch.linspace(spec.minimum,spec.maximum,count,device='cuda',dtype=torch.float64)
+                column = (column.roll(i*113).mul(1e8).round()/1e8)
+            columns.append(column)
+        candidates = torch.stack(columns,dim=1)
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        t = time.perf_counter()
+        prices, analysis, builder, strategy = gpu_jobs._load_arrays(job)
+        try:
+            stream = job.get('_marketStream')
+            test.assertEqual(stream is not None,bars>43200)
+            def create():
+                return SimulationObjective(space,prices,job['configs'],strategy_parameters=fields,
+                    analysis=analysis,analysis_builder=builder,strategy=strategy,initial_balance=data['initialBalance'],
+                    record_metrics=True,memory_limit_bytes=data['memoryLimitMiB']*2**20,
+                    timestamps=job.get('_timestamps'),precision=bits,market_stream=stream)
+            objective = create()
+            torch.cuda.synchronize()
+            prepared = time.perf_counter()
+            scores = objective(candidates)
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter()-prepared
+            test.assertTrue(bool(torch.isfinite(scores).all()))
+            winner = int(scores.argmax())
+            metrics = objective.best_metrics
+            peak = torch.cuda.max_memory_allocated()
+            replay = create()
+            test.assertEqual(float(scores[winner]),float(replay(candidates[winner:winner+1])[0]))
+            test.assertEqual(metrics,replay.best_metrics)
+            _emit('REGISTERED_RESULT',bits=bits,bars=bars,width=width,count=count,streamed=stream is not None,
+                  prepare_s=prepared-t,seconds=elapsed,symbol_kips=bars*width*count/elapsed/1000,
+                  cuda_peak_bytes=peak,peak_rss=getattr(psutil.Process().memory_info(),'peak_wset',None),
+                  winner=winner,metrics=metrics,top10=scores.argsort(descending=True,stable=True)[:10].tolist(),
+                  single_replay_exact=True)
+            return scores.cpu()
+        finally:
+            if hasattr(builder,'close'):
+                builder.close()
+    results = {}
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        for bits in bits_list:
+            pending = worker.submit(evaluate,bits)
+            while not pending.done():
+                ipc.processFARRs()
+                time.sleep(.001)
+            results[bits] = pending.result()
+    if set(results)=={16,32}:
+        fp32, fp16 = results[32],results[16]
+        best = int(fp32.argmax())
+        delta = (fp32-fp16).abs()
+        _emit('REGISTERED_PRECISION',same_winner=best==int(fp16.argmax()),
+            different_scores=int((delta!=0).sum()),max_score_delta=float(delta.max()),
+            winner_regret_percent=100*float(fp32[best]-fp32[fp16.argmax()])/max(abs(float(fp32[best])),1e-30))
+
+
 def _profile_first_group(builder, selected, should_stop, bits):
     """Observe actual preparations. Stream spans include host dispatch gaps and can overlap."""
     from unittest.mock import patch

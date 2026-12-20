@@ -428,6 +428,80 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertNotIn('private-control-key', output.getvalue())
 
 
+class _HistoricalGPUReplay:
+    """Test-only source overlay for the fixed 50-symbol PATHFINDER comparison."""
+    def __init__(self, test):
+        self.test, self.revision = test,'2b6d32d'
+
+    def __enter__(self):
+        from contextlib import ExitStack
+        import hashlib
+        import importlib
+        import subprocess
+        import sys
+        import types
+        root = 'src/research/core/simulation/'
+        # The two unchanged registry modules are reloaded with their historical
+        # dependencies so descriptor classes and decoder dictionaries stay local
+        # to this test. The Simulation lifecycle, account and IPC are unchanged.
+        suffixes = ('gpu.strategies','gpu.strategy_registry','gpu.reports','gpu.tef',
+            'gpu.analysis','gpu.pipeline','gpu.parallel_analysis','gpu.streaming_work',
+            'gpu.nna','nna_inference','gpu.ivp','gpu.streaming','gpu.streaming_nna',
+            'gpu.mixed_strategies','gpu.engine')
+        files = {suffix:root+suffix.replace('.','/')+'.py' for suffix in suffixes}
+        cuda_files = (root+'gpu/simulation.cu',
+            'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu')
+        changed = subprocess.check_output(['git','diff','--name-only',self.revision,'--',root,
+            'sys/data/common/market-analysis','sys/data/common/trading_strategies'],cwd=PROJECT).decode().splitlines()
+        changed = {name for name in changed if Path(name).suffix in ('.py','.cu','.cuh')}
+        self.test.assertFalse(changed-set(files.values())-set(cuda_files),
+            'Historical GPU comparison requires a fresh audit of changed execution sources')
+        blobs = {name:subprocess.check_output(['git','show',self.revision+':'+name],cwd=PROJECT).decode('utf-8')
+                 for name in (*files.values(),*cuda_files)}
+        self.cuda_reads = dict.fromkeys(cuda_files,0)
+        reads, revision = self.cuda_reads,self.revision
+        class HistoricalPath(type(Path())):
+            def read_text(self, *args, **kwargs):
+                try: name = self.resolve().relative_to(PROJECT).as_posix()
+                except ValueError: name = None
+                if name in reads:
+                    reads[name] += 1
+                    return blobs[name]
+                return super().read_text(*args,**kwargs)
+        current = {suffix:importlib.import_module('research.core.simulation.'+suffix) for suffix in suffixes}
+        self.stack = ExitStack()
+        try:
+            for suffix in suffixes:
+                name = 'research.core.simulation.'+suffix
+                module = types.ModuleType(name)
+                module.__file__,module.__package__ = current[suffix].__file__,current[suffix].__package__
+                self.stack.callback(sys.modules.__setitem__,name,current[suffix])
+                sys.modules[name] = module
+                parent,attribute = name.rsplit('.',1)
+                self.stack.enter_context(mock.patch.object(sys.modules[parent],attribute,module,create=True))
+                exec(compile(blobs[files[suffix]],'git:'+revision+'/'+files[suffix],'exec'),vars(module))
+                if 'Path' in vars(module): module.Path = HistoricalPath
+            filename = sys.modules['research.core.simulation.gpu.engine'].GPUSimulator.evaluate.__code__.co_filename
+            self.test.assertTrue(filename.startswith('git:'+revision+'/'))
+            print('HISTORICAL_GPU_SCOPE','GPU-only end-to-end; no CPU observer or stage profiler',
+                  'revision',revision,'account_lifecycle_IPC_and_unchanged_installed_sources_shared',flush=True)
+            print('HISTORICAL_GPU_LOADED_PYTHON',json.dumps({name:hashlib.sha256(blobs[name].encode()).hexdigest()
+                for name in files.values()},sort_keys=True),flush=True)
+            print('HISTORICAL_GPU_CHANGED_EXECUTION_SOURCES',json.dumps(sorted(changed)),flush=True)
+            return self
+        except BaseException:
+            self.stack.close()
+            raise
+
+    def report(self):
+        for name,count in self.cuda_reads.items():
+            self.test.assertGreater(count,0,'Historical CUDA source was not used: '+name)
+        print('HISTORICAL_GPU_USED_CUDA',self.revision,json.dumps(self.cuda_reads,sort_keys=True),flush=True)
+
+    def __exit__(self, *exception):
+        self.stack.close()
+
+
 class _LedgerAB:
     """Opt-in, engine-only ABBA using identical inputs from one real replay."""
     def __init__(self, test):
@@ -487,7 +561,7 @@ class _LedgerAB:
         test.assertFalse(self.inputs['return_continuation'])
         test.assertTrue(all(c.order_type == 'MARKET' for c in self.inputs['configs']))
         revision = os.environ.get('ATM_RESEARCH_LEDGER_BASE', '17ad6e9')
-        test.assertIn(revision, ('17ad6e9','e2027c3','8ec1d8c'))
+        test.assertIn(revision, ('17ad6e9','e2027c3','8ec1d8c','3d97aee'))
         directory = 'src/research/core/simulation/gpu/'
         def blob(name):
             return subprocess.check_output(['git','show',revision+':'+directory+name], cwd=PROJECT).decode('utf-8-sig')
@@ -1521,6 +1595,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         thread.start()
         self.addCleanup(thread.join, 5)
         self.addCleanup(reader.terminate, 'MAIN')
+        if os.environ.get('ATM_RESEARCH_REGISTERED_SEARCH') == 'confirm':
+            from test_optimizer_scale import measure_registered_search
+            return measure_registered_search(self, PROJECT, source, _scaleMarkets)
         if os.environ.get('ATM_RESEARCH_OPTIMIZER_SCALE') == 'confirm':
             from test_optimizer_scale import measure_optimizer_scale
             return measure_optimizer_scale(self, PROJECT, source, _scaleMarkets)
@@ -1762,6 +1839,44 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             exec(compile(source, str(path), 'exec'), vars(prior))
         return prior.Simulation
 
+    def _mixedReplaySettings(self, request, symbols, start, bars):
+        """Use installed CPU/GPU strategies on the same real, ordered market universe."""
+        import copy
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        from test_gpu_tef_parity import TEFRealMarketParityTests
+        registry = load_registry(PROJECT)
+        names = tuple(sorted(set(TEFFUNCTIONS_DESCRIPTORS).intersection(registry.names()))) + ('example_momentum',)
+        self.assertIn('PATHFINDER', names)
+        self.assertGreater(len(names), 2)
+        self.assertLessEqual(len(names), len(symbols))
+        configs = request['currencyAnalysisConfigurations']
+        pathfinder = configs.pop('SMA20')
+        assigned = {}
+        for index, symbol in enumerate(symbols):
+            name = names[index % len(names)]
+            assigned[symbol] = name
+            position = request['positions'][symbol]
+            position['currencyAnalysisConfigurationCode'] = symbol
+            trade = request['tradeConfigurations'][symbol]
+            if name == 'PATHFINDER':
+                configs[symbol] = copy.deepcopy(pathfinder)
+            elif name == 'example_momentum':
+                trade.pop('teff_functionType')
+                trade.pop('teff_functionParams')
+                trade.update(strategyType=name, strategyParams=dict(threshold=.0005, quantity=1.))
+                minute = dict(pathfinder['0'], STS_Master=False, SMA_Master=True,
+                              SMA_0_LineActive=True, SMA_0_NSamples=14)
+                configs[symbol] = {'0':minute}
+            else:
+                source = TEFRealMarketParityTests._configuration(registry.resolve(name), bars, start,
+                    position['precisions'], position['contractType'], trade['orderType'], False)
+                configs[symbol] = next(iter(source['currencyAnalysisConfigurations'].values()))
+                trade.update(teff_functionType=name, teff_functionParams=[
+                    field['defaultValue'] for field in TEFFUNCTIONS_DESCRIPTORS[name]])
+        print('MIXED_REPLAY_ASSIGNMENTS', json.dumps(assigned,sort_keys=True), flush=True)
+        return assigned
+
     def _integratedReplay(self, channels):
         """Run the actual fetch, analysis, trading, save and read paths independently."""
         import copy
@@ -1799,6 +1914,19 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         selected = os.environ.get('ATM_RESEARCH_SCALE_DEVICE')
         check_orders = os.environ.get('ATM_RESEARCH_COMPARE_ORDERS') == 'confirm'
         ledger_ab_enabled = os.environ.get('ATM_RESEARCH_LEDGER_AB') == 'confirm'
+        historical = None
+        historical_base = os.environ.get('ATM_RESEARCH_GPU_BASE')
+        if historical_base:
+            self.assertEqual(historical_base,'2b6d32d')
+            self.assertTrue(width==50 and days==1 and tail==0 and full_market and mixed_margin)
+            self.assertTrue(not observe and not reference and not check_orders and not compare_arrays and not ledger_ab_enabled)
+            self.assertIn(selected,(None,'GPU64'))
+            self.assertIsNone(os.environ.get('ATM_RESEARCH_LIMIT_TRIAL'))
+            for flag in ('ATM_RESEARCH_PROFILE_IO','ATM_RESEARCH_PROFILE_STAGES','ATM_RESEARCH_PROFILE_REPORTS',
+                         'ATM_RESEARCH_MIX_STRATEGIES'):
+                self.assertNotEqual(os.environ.get(flag),'confirm','Historical E2E requires the original standalone PATHFINDER scope')
+            selected = 'GPU64'
+            historical = self.enterContext(_HistoricalGPUReplay(self))
         if ledger_ab_enabled:
             self.assertTrue(width == 50 and days == 1 and tail == 0 and full_market)
             self.assertTrue(mixed_margin and not observe and not reference and not check_orders and not compare_arrays)
@@ -1877,6 +2005,10 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 assumedRatio = 1 / len(SYMBOLS), weightedAssumedRatio = round(position['leverage'] / len(SYMBOLS), 3), isolated = isolated,
                 firstOpenTSs = dict.fromkeys(market, start), dataRanges = {key: [[start, end - 1]] for key in market})
             request['tradeConfigurations'][symbol] = dict(trade, isolated = isolated)
+        mixed_assignments = None
+        if os.environ.get('ATM_RESEARCH_MIX_STRATEGIES') == 'confirm':
+            self.assertTrue(width and check_orders and not full_market and not ledger_ab_enabled)
+            mixed_assignments = self._mixedReplaySettings(request, SYMBOLS, start, bars)
         client = ipc.IPCAssistant('SIMULATOR0', channels)
         self.addCleanup(client.terminate)
         server = ipc.IPCAssistant('SIMULATIONMANAGER', channels)
@@ -1958,7 +2090,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     for group in features.values():
                         self.assertEqual({f.analysis for f in group if f.source == 'indicator'}, names)
                     print('FULL_GPU_FEATURES', len(features), len(features[SYMBOLS[0]]), flush=True)
-            deadline = begin + (max(3600, 300 * days) if width and (selected or observe) else 3600 if days == 730 else 600)
+            deadline = begin + (max(3600, 300 * days) if width and (selected or observe or check_orders) else 3600 if days == 730 else 600)
             checkpoint = begin + 60
             while simulation.getStatus() not in ('ERROR', 'COMPLETED') and time.perf_counter() < deadline:
                 client.processFARRs()
@@ -2042,6 +2174,11 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     print('SCALE_DAY', day, len(logs), _fingerprintResult(logs),
                           len(reports), _fingerprintResult(reports), flush=True)
             traded = {trade['positionSymbol'] for trade in result['tradeLogs']}
+            if mixed_assignments is not None:
+                from collections import Counter
+                counts = Counter(mixed_assignments[row['positionSymbol']] for row in result['tradeLogs'])
+                print('MIXED_REPLAY_TRADES',mode, {name:counts[name] for name in sorted(set(mixed_assignments.values()))},
+                      flush=True)
             if width:
                 self.assertEqual(set(result['positions']), set(SYMBOLS))
                 self.assertTrue(traded and traded <= set(SYMBOLS))
@@ -2059,6 +2196,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 memory.close()
             if ledger_ab:
                 ledger_ab.run()
+            if historical:
+                historical.report()
         if width and selected:
             self.assertEqual(len(outputs), 1)
             return
