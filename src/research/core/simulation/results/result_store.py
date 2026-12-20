@@ -46,6 +46,8 @@ class ResultStore:
             else:
                 descriptions[code] = {key: value for key, value in record['result'].items()
                                       if key not in ('tradeLogs', 'periodicReports')}
+            # Do not keep one full result alive while unpickling the next file.
+            del record
         return descriptions
 
     def save(self, simulationCode, result):
@@ -188,6 +190,11 @@ class ResultWorker:
                     if requestID is not None:
                         self.ipcA.sendFARR(targetProcess = requester, requestID = requestID, functionResult = response, complete = True)
                 finally:
+                    # The idle worker waits inside get(); its previous frame
+                    # must not retain the complete saved history or page reply.
+                    task=None
+                    parameters=None
+                    response=None
                     self.tasks.task_done()
         finally:
             if not normalExit:

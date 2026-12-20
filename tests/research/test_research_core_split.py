@@ -192,6 +192,35 @@ class ResearchCoreSplitTests(unittest.TestCase):
         self.assertEqual(sequence[0], ('saved', 'RUN', {'simulationRange': (1, 2)}))
         self.assertEqual(sequence[1][1]['functionResult']['saveResult'], True)
 
+    def testResultWorkerReleasesCompletedPayloadWhileIdle(self):
+        import weakref
+        class Logs(list):
+            def __reduce__(self):
+                return list,(list(self),)
+        worker,assistant,_=self.resultWorkerWithProgress()
+        stored=[]
+        def save(code,result):
+            stream=io.BytesIO()
+            writeResult(stream,code,result)
+            stream.seek(0)
+            stored.append(readResult(stream)['result'])
+        worker.store=types.SimpleNamespace(save=save)
+        logs=Logs([{'timestamp':60,'price':1.25,'tradeControlTracker':{'kept':True}}])
+        reference=weakref.ref(logs)
+        worker.start()
+        try:
+            assistant.handlers['saveSimulationData'][0]('SIMULATOR0',1,'RAM',tradeLogs=logs,
+                periodicReports={60:{'USDT':{'walletBalance_close':1000.}}})
+            del logs
+            worker.tasks.join()
+            self.assertTrue(worker.thread.is_alive())
+            self.assertIsNone(reference(),'Idle worker retained the completed save payload')
+            self.assertEqual(stored[0]['tradeLogs'][0]['tradeControlTracker'],{'kept':True})
+            self.assertEqual(stored[0]['periodicReports'][60]['USDT']['walletBalance_close'],1000.)
+            self.assertTrue(assistant.replies[0]['functionResult']['saveResult'])
+        finally:
+            worker.terminate()
+
     def testSaveFailureIsReturnedInsteadOfCompleted(self):
         ipcA = FakeIPC()
         ipcModule = types.SimpleNamespace(_THREADTYPE_MT = 0)

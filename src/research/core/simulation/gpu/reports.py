@@ -85,7 +85,8 @@ def _tracker(event, state, metadata, timestamps, configuration, timestamp_origin
 
 def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_precision,
                   simulation_end, configurations = None, continuation = None, start_bar = 0,
-                  timestamp_origin = None, _device_timestamps = None):
+                  timestamp_origin = None, _device_timestamps = None,
+                  _host_trace_batch_bytes = 8*1024*1024):
     """Compute FP64 reports on CUDA, then format existing Python result records.
 
     Requires one account's event trace [T,S,P,17], account_history [T,4],
@@ -93,6 +94,8 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
     configurations maps each symbol to its existing trade configuration.
     """
     import torch
+    if type(_host_trace_batch_bytes) is not int or _host_trace_batch_bytes<1:
+        raise ValueError('Host trace batch budget must be a positive integer')
     events = result.events
     history = result.account_history
     if not isinstance(events, torch.Tensor) or events.device.type != 'cuda' or events.dtype != torch.float64:
@@ -155,42 +158,32 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
             raise ValueError('GPU ' + name + ' must align with the event trace.')
     if trackers is not None and trackers.shape[-1] != 3:
         raise ValueError('GPU event_tracker must contain three metadata fields.')
-    sharedIndices = indices[:2]
     eventColumns = events.shape[-1]
     stateColumns = states.shape[-1] if states is not None else 0
     trackerColumns = trackers.shape[-1] if trackers is not None else 0
-    # Transfer the reports, invariants and sparse traces together. This does no
-    # account arithmetic and preserves every selected FP64 value verbatim.
+    # Reports/invariants are small. Decode sparse traces in bounded transfers
+    # so the complete FP64 host trace never coexists with all Python logs.
+    # No account arithmetic or selected value changes at this boundary.
     header = computed.numel() + summary.numel() + 4
     trades = len(indices[0])
-    packedBytes = (header + trades * (eventColumns + stateColumns + trackerColumns)) * 8
     freeBytes, _ = torch.cuda.mem_get_info(events.device)
-    # Sparse output packing must not consume the remaining trace/analysis
-    # budget. Under memory pressure retain separate, short-lived GPU gathers.
-    packOnDevice = packedBytes * 2 <= freeBytes * .8
-    def outputs():
+    def copy_outputs(outputs,values):
+        if values*16<=freeBytes*.8:
+            return torch.cat(tuple(outputs)).cpu()
+        packed=torch.empty(values,dtype=torch.float64,device='cpu')
+        offset=0
+        for tensor in outputs:
+            packed[offset:offset+tensor.numel()].copy_(tensor)
+            offset+=tensor.numel()
+        return packed
+    def header_outputs():
         yield computed.reshape(-1)
         yield summary
         yield count.to(dtype = torch.float64)
         yield result.field('trade_count')[0:1]
         yield result.field('wallet_balance')[0:1]
         yield history[-1, 0:1]
-        yield events[indices].reshape(-1)
-        if states is not None:
-            yield states[sharedIndices if states.ndim == 3 else indices].reshape(-1)
-        if trackers is not None:
-            yield trackers[sharedIndices if trackers.ndim == 3 else indices].reshape(-1)
-    if packOnDevice:
-        packed = torch.cat(tuple(outputs())).cpu()
-    else:
-        # Write each gather into its final host slice instead of retaining all
-        # CPU copies alongside a second concatenated full trace.
-        packed = torch.empty(packedBytes // 8, dtype = torch.float64, device = 'cpu')
-        offset = 0
-        for tensor in outputs():
-            packed[offset:offset + tensor.numel()].copy_(tensor)
-            offset += tensor.numel()
-        del tensor
+    packed=copy_outputs(header_outputs(),header)
     reportCount, expectedTrades, finalWallet, historyWallet = packed[header - 4:header].tolist()
     expectedTrades = int(expectedTrades)
     periodic = {}
@@ -213,25 +206,39 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
         raise RuntimeError('GPU report final wallet does not match engine result.')
     if assetSummary['walletBalance_final'] != finalWallet:
         raise RuntimeError('GPU summary final wallet does not match engine result.')
-    offset = header + trades * eventColumns
-    eventRows = packed[header:offset].reshape(trades, eventColumns)
-    end = offset + trades * stateColumns
-    stateRows = packed[offset:end].reshape(trades, stateColumns) if states is not None else None
-    trackerRows = packed[end:].reshape(trades, trackerColumns) if trackers is not None else None
     logs = []
     configurations = configurations or {}
-    # Keep the packed CPU tensor as the only full trace copy. Materializing all
-    # three tables as Python floats duplicates the history while logs grow.
-    for begin in range(0, trades, 1024):
-        eventBatch = eventRows[begin:begin + 1024].tolist()
-        stateBatch = stateRows[begin:begin + 1024].tolist() if stateRows is not None else [[] for _ in eventBatch]
-        trackerBatch = trackerRows[begin:begin + 1024].tolist() if trackerRows is not None else [None for _ in eventBatch]
-        for event, state, metadata in zip(eventBatch, stateBatch, trackerBatch):
-            symbol = symbols[int(event[2])]
-            logs.append({'timestamp': timestamps[int(event[1])], 'positionSymbol': symbol,
-                'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
-                'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
-                'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
-                'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
+    columns=eventColumns+stateColumns+trackerColumns
+    batchRows=max(1,min(8192,_host_trace_batch_bytes//(columns*8)))
+    for begin in range(0,trades,batchRows):
+        selected=tuple(index[begin:begin+batchRows] for index in indices)
+        rows=len(selected[0])
+        def trace_outputs():
+            yield events[selected].reshape(-1)
+            if states is not None:
+                yield states[selected[:2] if states.ndim==3 else selected].reshape(-1)
+            if trackers is not None:
+                yield trackers[selected[:2] if trackers.ndim==3 else selected].reshape(-1)
+        trace=copy_outputs(trace_outputs(),rows*columns)
+        offset=rows*eventColumns
+        eventRows=trace[:offset].reshape(rows,eventColumns)
+        end=offset+rows*stateColumns
+        stateRows=trace[offset:end].reshape(rows,stateColumns) if states is not None else None
+        trackerRows=trace[end:].reshape(rows,trackerColumns) if trackers is not None else None
+        # Keep the existing small Python-object batch independently of the
+        # transfer batch, so small traces cannot gain a large float-list peak.
+        for local in range(0,rows,1024):
+            eventBatch=eventRows[local:local+1024].tolist()
+            stateBatch=stateRows[local:local+1024].tolist() if states is not None else [[] for _ in eventBatch]
+            trackerBatch=trackerRows[local:local+1024].tolist() if trackers is not None else [None for _ in eventBatch]
+            for event, state, metadata in zip(eventBatch, stateBatch, trackerBatch):
+                symbol = symbols[int(event[2])]
+                logs.append({'timestamp': timestamps[int(event[1])], 'positionSymbol': symbol,
+                    'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
+                    'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
+                    'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
+                    'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
+            del eventBatch,stateBatch,trackerBatch
+        del trace,eventRows,stateRows,trackerRows
     return {'continuation': {'values': carry, 'times': carryTimes, 'trade_count': expectedTrades}, 'tradeLogs': logs, 'periodicReports': periodic,
             'simulationSummary': {'total': total, quote: assetSummary}}

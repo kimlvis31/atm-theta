@@ -114,8 +114,12 @@ class GPUReportTileTests(unittest.TestCase):
                     # arithmetic and the reference outputs remain unchanged.
                     with mock.patch.object(torch.cuda, 'mem_get_info', return_value = (0, 0)):
                         host_packed = build_reports(result, times, **kwargs)
+                    # Bound only the host transfer layout. Cross both complete
+                    # batches and a final remainder without changing CUDA math.
+                    bounded = build_reports(result,times,**kwargs,
+                        _host_trace_batch_bytes=(17+(5 if layout else 0))*8*257)
                     expected = namespace['build_reports'](result, times, **kwargs)
-                    for converted in (actual, host_packed):
+                    for converted in (actual, host_packed, bounded):
                         for key in ('tradeLogs', 'periodicReports', 'simulationSummary'):
                             self.assertEqual(converted[key], expected[key])
                         self._equal((converted['continuation']['values'], converted['continuation']['times']),
