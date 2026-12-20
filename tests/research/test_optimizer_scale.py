@@ -92,6 +92,159 @@ class _PublicMarket:
 
 
 class PublicMarketReplayTests(unittest.TestCase):
+    def _markets(self):
+        from research.core.cli.gpu_market import fetch_rows
+        symbols = ('BTCUSDT','ADAUSDT','XRPUSDT')
+        raw = {s:{target:{} for target in _TARGETS} for s in symbols}
+        with zipfile.ZipFile(_ARCHIVE) as archive:
+            ipc = _PublicMarket(archive)
+            precisions = {s:ipc.markets[s] for s in symbols}
+            for symbol in symbols:
+                for target in _TARGETS:
+                    for day in range(7):
+                        first = _START + day*86400
+                        raw[symbol][target].update(fetch_rows(ipc,symbol,target,[first,first+1439*60],90))
+        return symbols,raw,precisions
+
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_PUBLIC_NNA') == 'confirm',
+                         'Opt-in seven-day indicator to NNA profile')
+    def testNeuralIndicatorsOnArchivedMarkets(self):
+        """Feed actual indicator histories to the same seeded network at each precision."""
+        import statistics
+        import torch
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from test_gpu_indicator_profile import settings
+        symbols,raw,precisions = self._markets()
+        fields = dict(SMA='SMA',EMA='EMA',WMA='WMA',VOL='MA_BASE',BOL='MA',MST='MST',NES='NES',
+                      WOI='WOI',MFI='MFI',DMIxADX='ADX',MMACD='MMACD',PSAR='PSAR',TPD='TPD',
+                      SWING='LSPRICE',STS='S')
+        params = {k+'_0':v for k,v in settings().items() if k not in ('IVP','NNA')}
+        self.assertEqual(set(params),{code+'_0' for code in fields})
+        inputs = [dict(source='analysis',target=code+'_0',field=field,intervalID=0,normalization='minmax')
+                  for code,field in fields.items()]
+        inputs.append(dict(source='raw',target='kline',field='CLOSEPRICE',normalization='minmax'))
+        specs = (FeatureSpec('NN0',0,'indicator','NNA','NNA',(('nnCode','profile'),),closed=False),)
+        for network in ('MLP','CNN','RNN'):
+            metadata = dict(formatVersion=2,analysisScope='combined',neuralNetworkType=network,
+                            nKlines=16,hiddenSize=64,device='cpu',inputs=inputs,minInterval=60)
+            with torch.random.fork_rng(devices=[]):
+                torch.random.default_generator.manual_seed(7149)
+                metadata['stateDict'] = createModel(metadata).state_dict()
+            reference = None
+            for inference in (32,16,8):
+                model = create_research_inference_model(metadata,device='cuda',precision=inference)
+                for bits in (32,16):
+                    times,peaks = [],[]
+                    for repeat in range(4):
+                        torch.cuda.synchronize()
+                        torch.cuda.reset_peak_memory_stats()
+                        base = torch.cuda.memory_allocated()
+                        begin = time.perf_counter()
+                        stream = StreamingAnalysis(precisions,{s:specs for s in symbols},precision=bits,
+                            engine_precision=32,models={'profile':model},analysis_parameters={s:{0:params} for s in symbols})
+                        try:
+                            packed = stream.prepare(raw)
+                        finally:
+                            stream.clear()
+                        torch.cuda.synchronize()
+                        elapsed = time.perf_counter()-begin
+                        peak = torch.cuda.max_memory_allocated()-base
+                        self.assertEqual(packed.prices.dtype,torch.float64)
+                        values = packed.features[:,:,0].cpu().double()
+                        del packed
+                        if repeat:
+                            times.append(elapsed)
+                            peaks.append(peak)
+                            torch.testing.assert_close(values,first,rtol=0,atol=0,equal_nan=True)
+                        else:
+                            first = values
+                    if reference is None:
+                        reference = values
+                    both = torch.isfinite(reference)&torch.isfinite(values)
+                    self.assertTrue(bool(both.any(dim=1).all()))
+                    self.assertFalse(bool(values.isinf().any()))
+                    norm = reference[both].norm()
+                    self.assertGreater(float(norm),0)
+                    wall = statistics.median(times)
+                    _emit('PUBLIC_NNA',network=network,bits=bits,inference=inference,seconds=wall,samples=times,
+                          symbols=symbols,bars=10080,peak_bytes=max(peaks),symbol_kips=len(symbols)*10.08/wall,
+                          finite=int(both.sum()),missing=int((reference.isnan()!=values.isnan()).sum()),
+                          direction_agreement_percent=float((reference[both].sign()==values[both].sign()).double().mean()*100),
+                          relative_l2_percent=float((values[both]-reference[both]).norm()/norm*100),
+                          digest=hashlib.sha256(values.contiguous().numpy().tobytes()).hexdigest())
+                del model
+
+    @unittest.skipUnless(os.environ.get('ATM_RESEARCH_PUBLIC_INDICATORS') == 'confirm',
+                         'Opt-in seven-day ordinary indicator profile')
+    def testOrdinaryIndicatorsOnArchivedMarkets(self):
+        """Compare all ordinary outputs on the same quotes, without timing file I/O or assertions."""
+        import statistics
+        import torch
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from test_gpu_indicator_profile import settings
+        symbols,raw,precisions = self._markets()
+        cases = {k:v for k,v in settings().items() if k not in ('IVP','NNA')}
+        self.assertEqual(len(cases),15)
+        specs, columns = [], {}
+        for code, params in cases.items():
+            start = len(specs)
+            for field in _PACKAGES[code][1]:
+                specs.append(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(params.items()),closed=True))
+            columns[code] = slice(start,len(specs))
+        features = {s:tuple(specs) for s in symbols}
+        def run(bits):
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            base = torch.cuda.memory_allocated()
+            begin = time.perf_counter()
+            stream = StreamingAnalysis(precisions,features,precision=bits,engine_precision=32)
+            try:
+                packed = stream.prepare(raw)
+            finally:
+                stream.clear()
+            torch.cuda.synchronize()
+            elapsed = time.perf_counter()-begin
+            peak = torch.cuda.max_memory_allocated()-base
+            self.assertEqual(packed.prices.dtype,torch.float64)
+            self.assertEqual(tuple(packed.features.shape),(len(symbols),10080,len(specs)))
+            return elapsed,peak,packed.features.cpu(),packed.prices.cpu()
+        reference = {}
+        times, peaks = {32:[],16:[]}, {32:[],16:[]}
+        for order in ((32,16),(16,32),(32,16),(16,32),(32,16)):
+            for bits in order:
+                elapsed,peak,output,prices = run(bits)
+                if bits not in reference:
+                    reference[bits] = output,prices
+                    continue
+                torch.testing.assert_close(output,reference[bits][0],rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(prices,reference[32][1],rtol=0,atol=0,equal_nan=True)
+                times[bits].append(elapsed)
+                peaks[bits].append(peak)
+        for bits in (32,16):
+            wall = statistics.median(times[bits])
+            _emit('PUBLIC_INDICATOR_TIME',bits=bits,symbols=symbols,bars=10080,modules=len(cases),
+                  fields=len(specs),seconds=wall,samples=times[bits],peak_bytes=max(peaks[bits]),
+                  symbol_kips=len(symbols)*10.08/wall,
+                  digest=hashlib.sha256(reference[bits][0].contiguous().numpy().tobytes()).hexdigest())
+        for code, section in columns.items():
+            baseline,actual = (reference[b][0][:,:,section].double() for b in (32,16))
+            both = torch.isfinite(baseline)&torch.isfinite(actual)
+            self.assertTrue(bool(both.any()),code)
+            delta = (actual[both]-baseline[both]).norm()
+            norm = baseline[both].norm()
+            _emit('PUBLIC_INDICATOR_ERROR',module=code,checked=actual.numel(),finite=int(both.sum()),
+                  changed=int(((baseline!=actual)&both).sum()),
+                  flips=int(((baseline.sign()!=actual.sign())&both).sum()),
+                  missing=int((actual.isnan()!=baseline.isnan()).sum()),
+                  infinite=int(actual.isinf().sum()),
+                  relative_l2_percent=float(delta/norm*100) if norm else None)
+            self.assertFalse(bool(actual.isinf().any()),code)
+
     @unittest.skipUnless(os.environ.get('ATM_RESEARCH_PUBLIC_REPLAY') == 'confirm', 'Opt-in public market benchmark')
     def testRegisteredStrategies(self):
         with zipfile.ZipFile(_ARCHIVE) as archive:
