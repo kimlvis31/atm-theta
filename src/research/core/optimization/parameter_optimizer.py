@@ -534,7 +534,8 @@ class SimulationObjective:
             for prepared in iterator:
                 check()
                 prices,features = prepared.prices,prepared.features
-                depth,liquidity = getattr(prepared,'depth',None),getattr(prepared,'liquidity',None)
+                depth=getattr(prepared,'depth',None) if self.considerSlippage else None
+                liquidity=getattr(prepared,'liquidity',None) if self.partialLimitFills else None
                 times = getattr(prepared,'cuda_timestamps',None)
                 # Explicit FP32 arrays can only be widened, never repaired.
                 # All execution/checkpoint inputs still use the financial FP64

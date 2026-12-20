@@ -38,7 +38,7 @@
 
 | 계산 영역 | 현재 계약 |
 |---|---|
-| 시스템 엔진 | `enginePrecision`: simulation은 64/32, optimization은 32/16; 탐색 16은 후보 변환 전용 혼합정밀 모드 |
+| 시스템 엔진 | `enginePrecision`: simulation은 64/32, optimization은 32/16; 모든 선택에서 가격·수량·주문·잔고·증거금·수수료·통계는 FP64. 탐색 16은 변동 후보 파라미터 변환 전용 |
 | 일반 지표·전략 | `analysisPrecision=64/32/16`(탐색은 32/16); 일반 지표 16은 아래 혼합정밀 범위, 전략은 모듈별 native FP16 계약 적용 |
 | 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
 | NNA | `inferencePrecision=32` 기본, 명시적 16/8; 실제 장치·모델 구현 검증 후 실행하며 64는 거부 |
@@ -51,7 +51,9 @@
 
 관리용 `OptimizationResult.best_parameters`는 원래 검색 격자의 값을 유지합니다. `best_evaluated_parameters`와 개선 기록의 `tradeParams`·`modelParams`는 실제 평가용 값을 사용하며, 저장 경로는 이를 `.tc`·`analysisParameters`로 내보냅니다. 예를 들어 원본 `0.3`은 안전 조건을 만족하면 `0.300048828125`로 평가되므로 재실행에도 후자를 전달해야 합니다. 관리용 값을 대신 사용하거나 다시 소수점 자릿수로 반올림하면 같은 평가를 재현하지 못할 수 있습니다.
 
-엔진 FP64+전략 FP32/16에서는 typed callback bridge가 전략 전용 입력·파라미터와 실제 FP32 상태 연산을 사용합니다. FP16은 해당 모듈의 native half 연산을 FP32 입출력 carrier 안에서 수행하므로 모든 중간값을 half로 일괄 변환하지 않습니다. callback이 받는 가격·계좌 snapshot은 선택한 전략 carrier로 변환되지만, 체결에 사용하는 원본 가격과 엔진 주문·계좌 계산은 FP64를 유지합니다. callback이 결정한 수량·지정가의 정밀도를 엔진이 되돌려 복원하는 것은 아닙니다. 전략 상태 저장 시 FP32 값을 정확히 넓혀 보존하며, 혼합 전략도 구성 callback에 이 경계를 적용합니다. 전략별로 서로 다른 정밀도를 고르는 입력은 없습니다.
+계좌 엔진은 항상 FP64이며, 전략 FP32/16에서는 typed callback bridge가 판단용 입력·비금융 파라미터와 FP32 상태 연산을 사용합니다. FP16은 해당 모듈의 native half 연산을 FP32 carrier 안에서 수행하므로 모든 중간값을 half로 일괄 변환하지 않습니다. `AccountSnapshot`의 금융 필드와 `OrderIntent.quantity/price`는 callback 정밀도와 무관하게 double입니다. 판단용 가격 배열은 전략 carrier로 제공하지만 실제 체결 가격·금융 snapshot·주문 계산은 FP64를 유지합니다. 전략이 명시적으로 금융값을 자신의 저정밀 local 변수에 대입하는 수식을 자동으로 재작성하지는 않습니다. 전략 상태 저장 시 FP32 값을 정확히 넓혀 보존하며, 혼합 전략도 구성 callback에 이 경계를 적용합니다. 전략별로 서로 다른 정밀도를 고르는 입력은 없습니다.
+
+입력 금융값은 `CUDAStrategy.protected_parameter_indices`와 `protected_feature_indices`로 선언합니다. 선언 슬롯만 compact FP64 buffer에 보관하고 `AccountSnapshot.financial_parameters`·`financial_analysis`로 전달하며, 공유 파라미터의 같은 선택을 중복 복제하지 않습니다. callback은 선언한 슬롯 순서로 이 pointer를 읽고, pointer가 없으면 원래 FP64 callback 입력을 사용합니다. 공개 momentum의 quantity 파라미터와 `order_batch`의 수량·가격·만료 입력은 이 경계를 사용합니다. 해당 파라미터는 엔진 16의 변동 후보 half 변환에서도 제외합니다. 새 금융 metadata는 account 인자를 받는 intent/orders 계약에 선언하며, 임의 사용자 callback의 내부 수식을 추정해 변경하지 않습니다. 원래부터 FP32로 저장된 외부 배열을 읽는 경우 이미 잃은 자릿수를 복구할 수는 없습니다.
 
 재개 signature는 세 그룹을 모두 포함하므로 등급을 바꿔 같은 checkpoint를 이어 쓸 수 없습니다. 메모리 계획은 callback 가격 복사와 엔진·분석 carrier를 각각 반영합니다. 따라서 탐색 엔진 16이 계좌 메모리를 반으로 줄이거나 FP32 엔진보다 빠르다는 보장은 없습니다. GPU의 FP64 실행 지원과 예산도 필요합니다. 임의 `GPUSimulator.evaluate()` 호출은 후보 metadata 없이 이 모드를 켤 수 없으며, 검증된 `SimulationObjective`의 후보 준비 경로를 사용합니다. CPU 일반 엔진·지표는 기존 정밀도를 유지하고 새 두 필드의 선택은 거부하며 신경망 정밀도만 선택합니다.
 
@@ -67,9 +69,11 @@
 
 탐색 엔진 16이 허용한 변동 실수 파라미터만 앞서 설명한 안전 조건으로 half 변환한 뒤 각 지표에 전달합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 추가로 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다. 같은 정책을 전체 이력·병렬 stages·forming preview에 적용하며, FP32/FP64 선택은 기존 소스를 그대로 사용합니다.
 
-분석 입력과 체결 입력은 별도로 보존합니다. 엔진 64 또는 명시적 탐색 엔진 16에서는 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier의 실제 바이트 크기를 반영합니다.
+분석 입력과 체결 입력은 별도로 보존합니다. GPU simulation과 optimization은 기본·명시 선택 모두에서 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier와 금융 입력 buffer의 실제 바이트 크기를 반영합니다. 엔진 32의 `engineArithmetic`은 `FP32_PARAMETERS_FP64_ACCOUNTS`이며, 분석·전략 파라미터 선택을 계좌 연산 dtype으로 해석하지 않습니다.
 
 `PreparedMarket.memory_plan`은 실제 시간봉별 행수와 carrier, 공유 원본/IVP buffer, 순차 symbol 준비의 임시 피크, 최종 feature stack, forming/NNA prefix와 cache·두 준비 workspace를 구분합니다. 모든 시간봉에 raw 행수를 반복해서 곱하거나 NNA가 있다는 이유로 입력 전체를 두 배로 계산하지 않습니다. generic/NNA indicator cache는 이 상주·작업 영역을 제외한 잔여 예산을 나눠 사용하며, 단일 필수 이력조차 맞지 않으면 CUDA 입력 할당 전에 거절합니다. 모델 가중치는 loader가 분석 한도에서 이미 차감하므로 별도 항목으로 표시하고 중복 차감하지 않습니다. NNA fixed/행당 workspace metadata와 bounded batch도 반영하며, metadata가 불완전한 사용자 모델은 `models_without_complete_memory_metadata`에 표시합니다. 이 경우 임의 사용자 forward의 추가 메모리를 정확히 예측했다는 뜻은 아닙니다.
+
+사용자 `memoryLimitMiB` 설정과 기본 1GiB 전체 작업 한도는 사용하지 않습니다. 준비·평가 단계에서 해당 CUDA device의 실제 가용 메모리를 확인해 작업 예산과 동시 실행량을 정하며, 공개 시장 준비/streaming API의 전체 예산 기본값도 현재 가용량입니다. 내부적으로 전달되는 `max_bytes`는 이 예산에서 나눈 작업 영역이고, cache/workspace 분율·batch 크기·host 전송 상한은 별도로 유지합니다. 더 작은 사용자 고정 전체 한도를 임의로 강요하지 않으며, 필요한 상주·임시 공간이 실제 가용량에 맞지 않으면 명시적으로 거절합니다.
 
 Research는 CPU 모델을 CPU에, GPU 모델을 CUDA에 직접 생성하며 프로세스 공통 모델 cache를 사용하지 않습니다. 엔진 FP64도 신경망은 기본 FP32이고, FP16/8은 별도 명시 선택입니다. 지원하지 않는 장치·모델은 조용히 다른 정밀도로 실행하지 않고 오류를 반환합니다. v1은 원래 6열 interval 입력, v2는 기존 interval/combined 입력 규약을 사용하며 v1에 임의 입력 metadata나 combined scope를 추가하지 않습니다. Live의 추론 경로는 변경하지 않습니다.
 
@@ -82,9 +86,9 @@ GPU 대화형 입력은 엔진·지표/전략·NN 세 선택만 묻고, 기존 J
 | 실행·입력 예시 | 적용되는 엔진 / 지표·전략 / NN | 실제 엔진 수치 경계 |
 |---|---|---|
 | GPU simulation `{ "enginePrecision": 64, "analysisPrecision": 32, "inferencePrecision": 16 }` | 64 / 32 / 16 | FP64 체결·계좌 + FP32 callback + 지원되는 FP16 NN |
-| GPU simulation `{ "enginePrecision": 32, "analysisPrecision": 64, "inferencePrecision": 32 }` | 32 / 32 / 32, 분석 하향 안내 | 기존 FP32 체결·계좌, 누적 평가 통계 FP64 |
+| GPU simulation `{ "enginePrecision": 32, "analysisPrecision": 64, "inferencePrecision": 32 }` | 32 / 32 / 32, 분석 하향 안내 | FP32 판단·파라미터, FP64 체결·계좌·통계 |
 | optimization `{ "enginePrecision": 16, "analysisPrecision": 32, "inferencePrecision": 32 }` | 16 / 16 / 16, 두 하향 안내 | 후보만 선택적 FP16 변환, 체결·계좌 FP64 |
-| optimization `{ "precision": 16 }` | 32 / 16 / 32 | 기존 shorthand; 체결·계좌 FP32, 새 후보 변환 없음 |
+| optimization `{ "precision": 16 }` | 32 / 16 / 32 | 기존 shorthand; 체결·계좌 FP64, 새 후보 변환 없음 |
 | GPU simulation `{ "enginePrecision": 64, "analysisPrecision": 16, "inferencePrecision": 8 }` | 64 / 16 / 8 | 실제 FP8 장치·모델 지원 확인이 추가로 필요 |
 
 현재 신규 경계 회귀 3건은 실행 담당자의 통과 보고를 확인했습니다. `test_gpu_simulation`의 설정 상한·legacy 호환 검사와 FP32 callback 상태/FP64 체결 가격·수량/재개 등급 변경 거부 검사, `test_parameter_optimizer`의 후보 원본 보존·실제 평가값 기록·GPU64+전략16 재평가 점수 일치 검사입니다. 이 사례에는 실제 NN forward가 없으므로 NN 16/8 추론 성공을 뜻하지 않습니다. 전체 기존 두 모듈 회귀, 모든 등록·혼합 전략과 세 정밀도 조합의 실데이터 검증, 실제 FP8 장치의 추론 및 성능·peak 메모리 수치는 이 3건으로 확인하지 않았습니다. 위 표는 해석 규칙이며 성능 실측표가 아닙니다.

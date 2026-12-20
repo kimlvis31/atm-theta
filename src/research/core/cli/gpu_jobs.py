@@ -474,10 +474,7 @@ class GPUJobs:
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
                 output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits),
-                        **groups.metadata(),'memoryPolicy':'available_device_memory',
-                        'memoryAvailability':{stage:dict(values) for stage,values in job.get('_memoryAvailability',{}).items()}}
-                if job.get('_inputPrecisionNotes'):
-                    output['inputPrecisionNotes']=list(job['_inputPrecisionNotes'])
+                        **groups.metadata()}
             with self._lock:
                 self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
         except Exception as error:
@@ -640,11 +637,6 @@ class OptimizationJobs:
                 settings['partialLimitFills'] = True
             settings['precision'] = bits
             settings.update(groups.metadata())
-            settings['memoryPolicy']='available_device_memory'
-            settings['memoryAvailability']={stage:dict(values) for stage,values in job.get('_memoryAvailability',{}).items()}
-            notes=list(dict.fromkeys((*job.get('_inputPrecisionNotes',()),*objective.input_precision_notes)))
-            if notes:
-                settings['inputPrecisionNotes']=notes
             if tefFunction is not None:
                 settings.pop('strategyType')
                 settings['exitFunctionType'] = tefFunction

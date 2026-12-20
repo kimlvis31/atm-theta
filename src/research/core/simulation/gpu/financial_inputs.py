@@ -72,7 +72,7 @@ def pack_financial_inputs(layout,candidates,analysis,*,device):
     for symbol,indices in enumerate(layout['feature_indices']):
         if indices:
             begin = bars*layout['feature_offsets'][symbol]
-            features[begin:begin+bars*len(indices)].view(bars,len(indices)).copy_(raw_analysis[symbol,:,list(indices)])
+            features[begin:begin+bars*len(indices)].view(bars,len(indices)).copy_(raw_analysis[symbol][:,list(indices)])
     return parameters,features
 
 
