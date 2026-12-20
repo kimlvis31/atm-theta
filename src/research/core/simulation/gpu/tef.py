@@ -47,11 +47,23 @@ class ScalarTEF:
             raise ValueError('Installed TEF DESCRIPTOR must be a literal sequence')
         self.parameter_names = []
         self.parameter_bounds = {}
+        self.strategy_parameter_indices = []
+        self.integer_parameter_indices = []
         for entry in descriptor.elts:
             if not isinstance(entry, ast.Dict):
                 raise ValueError('Installed TEF descriptor entries must be dictionaries')
             fields = {_key(key): value for key, value in zip(entry.keys, entry.values)}
             self.parameter_names.append(_key(fields['name']))
+            conversion=fields.get('str_to_val')
+            casts={node.func.id for node in ast.walk(conversion) if isinstance(node,ast.Call)
+                   and isinstance(node.func,ast.Name)} if conversion is not None else set()
+            column=len(self.parameter_names)-1
+            if 'int' in casts or 'bool' in casts:
+                self.integer_parameter_indices.append(column)
+            elif 'float' in casts:
+                self.strategy_parameter_indices.append(column)
+            else:
+                raise ValueError('TEF parameter precision requires explicit float/int conversion')
             constants = [abs(value.value) for value in ast.walk(fields['isAcceptable'])
                          if isinstance(value, ast.Constant) and type(value.value) in (int, float)]
             self.parameter_bounds[len(self.parameter_names) - 1] = max(constants) if constants else None
@@ -175,11 +187,11 @@ class ScalarTEF:
             return self.initial_state_types.get(_key(node.slice), 'number')
         return 'number'
 
-    def expression(self, node, half=False):
-        expr = lambda value: self.expression(value, half)
+    def expression(self, node):
+        expr = lambda value: self.expression(value)
         if isinstance(node, ast.Constant):
             if node.value is None:
-                return 'THETA_NAN'
+                return '((real)nan(""))'
             if isinstance(node.value, str):
                 if node.value not in ('LONG', 'SHORT'):
                     raise ValueError('Unsupported TEF string value')
@@ -210,7 +222,7 @@ class ScalarTEF:
             allowed = {'abs': ('fabs', 1), 'pow': ('pow', 2), 'tanh': ('tanh', 1), 'min': ('tef_min', 2), 'max': ('tef_max', 2), 'round': ('tef_round', 2)}
             if name in allowed and len(node.args) == allowed[name][1] and not node.keywords:
                 # Division/transcendental inputs retain full FP32 arithmetic.
-                arguments = [self.expression(value, False) if name in ('pow', 'tanh') else expr(value) for value in node.args]
+                arguments = [self.expression(value) if name in ('pow', 'tanh') else expr(value) for value in node.args]
                 return allowed[name][0] + '(' + ','.join(arguments) + ')'
         if isinstance(node, ast.IfExp):
             return '(' + expr(node.test) + '?' + expr(node.body) + ':' + expr(node.orelse) + ')'
@@ -223,11 +235,7 @@ class ScalarTEF:
                 return '((' + expr(node.left) + '!=0)!=(' + expr(node.right) + '!=0))'
             operator = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}.get(type(node.op))
             if operator:
-                bound = self.bound(node)
-                native = half and bound is not None and bound <= 65504 and operator in ('+', '-', '*')
-                left, right = (self.expression(value, native) for value in (node.left, node.right))
-                if native:
-                    return 'theta_half_' + {'+':'add', '-':'sub', '*':'mul'}[operator] + '(' + left + ',' + right + ')'
+                left, right = (expr(value) for value in (node.left,node.right))
                 return '(' + left + operator + right + ')'
         if isinstance(node, ast.BoolOp):
             return '(' + ('&&' if isinstance(node.op, ast.And) else '||').join(expr(value) for value in node.values) + ')'
@@ -246,7 +254,7 @@ class ScalarTEF:
             return '(' + '&&'.join(result) + ')'
         raise ValueError('Unsupported installed TEF CUDA expression: ' + type(node).__name__)
 
-    def statements(self, statements, half=False):
+    def statements(self, statements):
         lines = []
         for node in statements:
             if isinstance(node, ast.Assign):
@@ -254,26 +262,24 @@ class ScalarTEF:
                     continue
                 if len(node.targets) != 1:
                     raise ValueError('Unsupported TEF chained assignment')
-                value = self.expression(node.value, half)
-                if half and isinstance(node.targets[0], ast.Name) and node.targets[0].id in ('tefVal', 'tefVal_abs'):
-                    value = 'theta_half(' + value + ')'
-                lines.append(self.expression(node.targets[0], half) + '=' + value + ';')
+                value = self.expression(node.value)
+                lines.append(self.expression(node.targets[0]) + '=' + value + ';')
             elif isinstance(node, ast.If):
                 initializing = (isinstance(node.test, ast.UnaryOp) and isinstance(node.test.op, ast.Not)
                     and isinstance(node.test.operand, ast.Name) and node.test.operand.id == 'tcTracker_model')
-                condition = 'st[' + str(len(self.state)) + ']==0' if initializing else self.expression(node.test, half)
-                body = self.statements(node.body, half)
+                condition = 'st[' + str(len(self.state)) + ']==0' if initializing else self.expression(node.test)
+                body = self.statements(node.body)
                 if initializing:
                     body += '\nst[' + str(len(self.state)) + ']=1;'
                 lines.append('if(' + condition + '){\n' + body + '\n}')
                 if node.orelse:
-                    lines.append('else{\n' + self.statements(node.orelse, half) + '\n}')
+                    lines.append('else{\n' + self.statements(node.orelse) + '\n}')
             elif isinstance(node, ast.Return):
                 if not isinstance(node.value, ast.Tuple) or len(node.value.elts) != 2:
                     raise ValueError('TEF CUDA returns must contain direction and exposure')
                 direction_node, value_node = node.value.elts
-                direction = '((real)0)' if isinstance(direction_node, ast.Constant) and direction_node.value is None else self.expression(direction_node, half)
-                value = self.expression(value_node, half)
+                direction = '((real)0)' if isinstance(direction_node, ast.Constant) and direction_node.value is None else self.expression(direction_node)
+                value = self.expression(value_node)
                 lines.append('*direction=' + direction + ';*target=' + value + ';return;')
             elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                 continue
@@ -281,18 +287,18 @@ class ScalarTEF:
                 raise ValueError('Unsupported installed TEF CUDA statement: ' + type(node).__name__)
         return '\n'.join(lines)
 
-    def cuda(self, half=False):
+    def cuda(self):
         header = r'''
 __device__ real tef_min(real a,real b){return b<a?b:a;}
 __device__ real tef_max(real a,real b){return b>a?b:a;}
 // Recover the exact multiplication remainder to avoid an intermediate binary
 // tie changing Python's decimal round-to-even decision.
 __device__ real tef_round(real x,real digits){
- double scale=pow(10.0,(double)digits),product=(double)x*scale;
- double integral=floor(product),fraction=product-integral;
- double result=nearbyint(product);
- if(fraction==0.5){
-  double error=fma((double)x,scale,-product);
+ real scale=pow((real)10,digits),product=x*scale;
+ real integral=floor(product),fraction=product-integral;
+ real result=nearbyint(product);
+ if(fraction==(real)0.5){
+  real error=fma(x,scale,-product);
   if(error>0)result=integral+1;else if(error<0)result=integral;
  }
  return (real)(result/scale);
@@ -303,7 +309,7 @@ __device__ real tef_round(real x,real digits){
 __device__ void strategy_step(const real* prices,const real* analysis,const real* parameters,
  real* st,int symbol,int t,int bars,int features,real* direction,real* target){
  const real* a=analysis+((long long)symbol*bars+t)*features;
-''' + declarations + self.statements(self.function.body, half) + '\n}\n'
+''' + declarations + self.statements(self.function.body) + '\n}\n'
 
     def decode(self, state, metadata, timestamp):
         if len(state) < len(self.state) + 1:
@@ -359,8 +365,10 @@ def register_tefs(registry, project_path):
         model = ScalarTEF(path)
         def build(project, model=model, name=name):
             return CUDAStrategy(name, model.source, len(model.parameter_names), len(model.inputs),
-                len(model.state) + 1, independent_targets=True, fp16_source=model.cuda(True),
-                fp16_parameter_indices=tuple(range(len(model.parameter_names))),continuation_safe=True)
+                len(model.state) + 1, independent_targets=True,
+                fp16_parameter_indices=tuple(model.strategy_parameter_indices),
+                strategy_parameter_indices=tuple(model.strategy_parameter_indices),
+                integer_parameter_indices=tuple(model.integer_parameter_indices),continuation_safe=True)
         registry.register(StrategySpec(name, build, tuple(model.parameter_names), tuple(_feature(key) for key in model.inputs),
                                        tef_function_type=name))
         register_tracker_decoder(name, model.decode)

@@ -38,7 +38,7 @@ def financial_input_layout(strategy,symbols,parameter_symbols=1):
         parameter_count=parameter_total,feature_count=feature_total,positive_parameters=tuple(sorted(positive)))
 
 
-def financial_input_bytes(strategy,symbols,bars,candidates,parameter_symbols=1,*,continuing=False):
+def financial_input_bytes(strategy,symbols,bars,candidates,parameter_symbols=1,*,continuing=False,precision=64):
     """Sidecars, largest gather/validation scratch and optional saved originals."""
     layout = financial_input_layout(strategy,symbols,parameter_symbols)
     parameters = candidates*layout['parameter_count']
@@ -48,11 +48,12 @@ def financial_input_bytes(strategy,symbols,bars,candidates,parameter_symbols=1,*
     saved = parameters+layout['feature_count'] if continuing else 0
     validation = max(parameters*4,candidates*len(layout['positive_parameters'])*9,
                      layout['feature_count']*12 if continuing else 0)
-    return (parameters+features+saved)*8+max(gather*12,validation)
+    return (parameters+features+saved)*(precision//8)+max(gather*12,validation)
 
 
-def pack_financial_inputs(layout,candidates,analysis,*,device):
+def pack_financial_inputs(layout,candidates,analysis,*,device,dtype=None):
     import torch
+    dtype = torch.float64 if dtype is None else dtype
     raw_parameters = torch.as_tensor(candidates,device=device,
         dtype=None if isinstance(candidates,torch.Tensor) else torch.float64)
     raw_analysis = torch.as_tensor(analysis,device=device,
@@ -60,13 +61,13 @@ def pack_financial_inputs(layout,candidates,analysis,*,device):
     if raw_parameters.ndim not in (2,3) or raw_analysis.ndim!=3:
         raise ValueError('Financial inputs require candidate rows and [symbol,bar,feature] data')
     count,bars = len(raw_parameters),raw_analysis.shape[1]
-    parameters = torch.empty((count,layout['parameter_count']),dtype=torch.float64,device=device)
-    features = torch.empty(bars*layout['feature_count'],dtype=torch.float64,device=device)
+    parameters = torch.empty((count,layout['parameter_count']),dtype=dtype,device=device)
+    features = torch.empty(bars*layout['feature_count'],dtype=dtype,device=device)
     for owner,indices,offset in layout['parameter_groups']:
         values = raw_parameters if raw_parameters.ndim==2 else raw_parameters[:,owner]
         parameters[:,offset:offset+len(indices)].copy_(values[:,list(indices)])
     if parameters.numel() and not bool(torch.isfinite(parameters).all()):
-        raise ValueError('Financial parameters must be finite FP64 values')
+        raise ValueError('Financial parameters must be finite engine-precision values')
     if layout['positive_parameters'] and not bool((parameters[:,list(layout['positive_parameters'])]>0).all()):
         raise ValueError('Momentum financial quantity must be positive')
     for symbol,indices in enumerate(layout['feature_indices']):
@@ -78,7 +79,7 @@ def pack_financial_inputs(layout,candidates,analysis,*,device):
 
 def financial_feature_row(layout,values,bars,index):
     import torch
-    output = torch.empty(layout['feature_count'],dtype=torch.float64,device=values.device)
+    output = torch.empty(layout['feature_count'],dtype=values.dtype,device=values.device)
     for offset,width in zip(layout['feature_offsets'],layout['feature_counts']):
         output[offset:offset+width].copy_(values[bars*offset+index*width:bars*offset+(index+1)*width])
     return output

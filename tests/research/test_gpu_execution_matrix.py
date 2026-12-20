@@ -318,7 +318,8 @@ class GPUExecutionMatrix(unittest.TestCase):
             torch.cuda.synchronize()
             tick = time.perf_counter()
             result = GPUSimulator().evaluate(gpu_prices[:,:length],gpu_analysis[:,:length],gpu_parameters,configs,strategy=strategy,
-                precision=bits,operation='simulation',initial_balance=initial,record_events=True,
+                engine_precision=32 if bits==16 else bits,analysis_precision=64 if bits==64 else 32,
+                strategy_parameter_precision=bits,operation='simulation',initial_balance=initial,record_events=True,
                 timestamps=device_times[:length],trace=trace)
             torch.cuda.synchronize()
             if dataset=='long_market':
@@ -383,9 +384,10 @@ class GPUExecutionMatrix(unittest.TestCase):
         self.assertGreater(len(events),0,'Fixture must exercise actual fills')
         if dataset=='synthetic':
             self.assertTrue(all(count>0 for count in active),'Both margin modes must hold actual positions')
-        if name=='orders':
-            _emit('MATRIX_UNAVAILABLE',strategy=name,bits=16,reason='no_native_fp16_order_contract')
-        for bits in ((32,) if name=='orders' else (16,32)):
+        # FP16 labels describe coefficient conversion in an FP32 engine.
+        # Both coefficient selections consume the same FP32 indicator results;
+        # their paths are compared with the FP64 engine/analysis/parameter run.
+        for bits in (16,32):
             result,path = evaluate(bits)
             self.assertTrue(np.isfinite(path).all())
             differences = np.abs(path-fp64_path)
@@ -395,7 +397,10 @@ class GPUExecutionMatrix(unittest.TestCase):
             keys = lambda rows: [(row['index'],row['symbol_index'],row['side'],row['logic_source']) for row in rows]
             left,right = keys(actual_events),keys(reference_events)
             event_differences = sum(a!=b for a,b in zip(left,right))+abs(len(left)-len(right))
-            _emit('PRECISION_MATRIX',dataset=dataset,strategy=name,bits=bits,bars=len(times),reference='FP64_GPU',
+            _emit('PRECISION_MATRIX',dataset=dataset,strategy=name,bits=bits,bars=len(times),
+                engine_precision=32,analysis_precision=32,strategy_parameter_precision=bits,
+                strategy_real_parameter_columns=strategy.strategy_parameter_indices,
+                reference='FP64_ENGINE_ANALYSIS_PARAMETERS_GPU',
                 wallet_final=float(path[-1,1]),wallet_reference=float(fp64_path[-1,1]),
                 trades_fp64=int(fp64_path[-1,0]),trades=int(path[-1,0]),
                 wallet_final_abs=float(differences[-1,1]),wallet_path_max_abs=float(differences[:,1].max()),

@@ -2,16 +2,16 @@
 #if STRATEGY_ORDERS || THETA_PARTIAL_LIMIT
 // Decimal operands are kept as reduced fractions until final lot truncation.
 // This avoids introducing binary division residuals at exact decimal lot edges.
-struct OrderDecimal {double n,d;};
+struct OrderDecimal {real n,d;};
 __device__ bool order_valid(OrderDecimal a) {return isfinite(a.n)&&isfinite(a.d)&&a.d>0;}
-__device__ OrderDecimal order_checked(double n,double d) {
+__device__ OrderDecimal order_checked(real n,real d) {
     return isfinite(n)&&isfinite(d)&&d>0?OrderDecimal{n,d}:OrderDecimal{0,0};
 }
-__device__ double order_gcd(double a,double b) {
+__device__ real order_gcd(real a,real b) {
     if(!isfinite(a)||!isfinite(b)) return 1;
     a=fabs(a);b=fabs(b);
     for(int iteration=0;b!=0&&iteration<128;iteration++) {
-        double r=fmod(a,b);
+        real r=fmod(a,b);
         if(!isfinite(r)) return 1;
         a=b;b=r;
     }
@@ -20,11 +20,11 @@ __device__ double order_gcd(double a,double b) {
 }
 __device__ OrderDecimal order_decimal(real value) {
     if(!isfinite(value)) return {0,0};
-    double scale=1,x=(double)value;
+    real scale=1,x=(real)value;
     for(int digits=0;digits<=17;digits++) {
-        double coefficient=nearbyint(x*scale);
-        if(fabs(coefficient)<=9007199254740991.0&&(real)(coefficient/scale)==value) {
-            double g=order_gcd(coefficient,scale);
+        real coefficient=nearbyint(x*scale);
+        if(fabs(coefficient)<=((real)9007199254740991.0)&&(real)(coefficient/scale)==value) {
+            real g=order_gcd(coefficient,scale);
             return {coefficient/g,scale/g};
         }
         scale*=10;
@@ -34,7 +34,7 @@ __device__ OrderDecimal order_decimal(real value) {
 }
 __device__ OrderDecimal order_mul(OrderDecimal a,OrderDecimal b) {
     if(!order_valid(a)||!order_valid(b)) return {0,0};
-    double left=order_gcd(a.n,b.d),right=order_gcd(b.n,a.d);
+    real left=order_gcd(a.n,b.d),right=order_gcd(b.n,a.d);
     return order_checked((a.n/left)*(b.n/right),(a.d/right)*(b.d/left));
 }
 __device__ OrderDecimal order_div(OrderDecimal a,OrderDecimal b) {
@@ -43,46 +43,46 @@ __device__ OrderDecimal order_div(OrderDecimal a,OrderDecimal b) {
 }
 __device__ OrderDecimal order_sub(OrderDecimal a,OrderDecimal b) {
     if(!order_valid(a)||!order_valid(b)) return {0,0};
-    double g=order_gcd(a.d,b.d);
+    real g=order_gcd(a.d,b.d);
     return order_checked(a.n*(b.d/g)-b.n*(a.d/g),a.d*(b.d/g));
 }
 __device__ OrderDecimal order_positive(OrderDecimal a) {return !order_valid(a)?OrderDecimal{0,0}:(a.n>0?a:OrderDecimal{0,1});}
 __device__ OrderDecimal order_min(OrderDecimal a,OrderDecimal b) {
     if(!order_valid(a)||!order_valid(b)) return {0,0};
-    double left=a.n*b.d,right=b.n*a.d;
+    real left=a.n*b.d,right=b.n*a.d;
     if(!isfinite(left)||!isfinite(right)) return {0,0};
     return left<=right?a:b;
 }
 __device__ real order_lot(OrderDecimal quantity,real scale) {
     if(!order_valid(quantity)||quantity.n<=0||!isfinite(scale)||scale<=0) return 0;
-    double scaled=quantity.n*(double)scale;
+    real scaled=quantity.n*(real)scale;
     if(!isfinite(scaled)) return 0;
-    double residual=fma(quantity.n,(double)scale,-scaled);
-    double integer=floor(scaled/quantity.d);
-    if(!isfinite(integer)||integer>9007199254740991.0) return 0;
+    real residual=fma(quantity.n,(real)scale,-scaled);
+    real integer=floor(scaled/quantity.d);
+    if(!isfinite(integer)||integer>((real)9007199254740991.0)) return 0;
     if(fma(integer,quantity.d,-scaled)-residual>0) integer-=1;
     else if(fma(integer+1,quantity.d,-scaled)-residual<=0) integer+=1;
-    double result=integer/(double)scale;
+    real result=integer/(real)scale;
     return isfinite((real)result)?(real)result:(real)0;
 }
 #if THETA_PARTIAL_LIMIT
-// Input volumes remain FP64 even when account arithmetic uses FP32. Find a
+// Input volumes use the engine carrier. Find a
 // decimal representation that round-trips before subtracting the taker side.
-__device__ OrderDecimal liquidity_decimal(double value) {
-    double scale=1;
+__device__ OrderDecimal liquidity_decimal(real value) {
+    real scale=1;
     for(int digits=0;digits<=17;digits++) {
-        double coefficient=nearbyint(value*scale);
-        if(fabs(coefficient)<=9007199254740991.0&&coefficient/scale==value) {
-            double g=order_gcd(coefficient,scale);
+        real coefficient=nearbyint(value*scale);
+        if(fabs(coefficient)<=((real)9007199254740991.0)&&coefficient/scale==value) {
+            real g=order_gcd(coefficient,scale);
             return {coefficient/g,scale/g};
         }
         scale*=10;
     }
     return {value,1};
 }
-__device__ double liquidity_units(double total,double taker,bool buy,real scale) {
+__device__ real liquidity_units(real total,real taker,bool buy,real scale) {
     OrderDecimal quantity=buy?order_sub(liquidity_decimal(total),liquidity_decimal(taker)):liquidity_decimal(taker);
-    return nearbyint((double)order_lot(quantity,scale)*(double)scale);
+    return nearbyint((real)order_lot(quantity,scale)*(real)scale);
 }
 #endif
 __device__ real explicit_order_quantity(const OrderIntent* h,const real* p,const real* c,

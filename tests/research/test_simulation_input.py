@@ -85,11 +85,11 @@ class SimulationInputTests(unittest.TestCase):
         self.assertNotIn('precision',validate(source))
         source['device']='GPU'
         self.assertEqual(validate(source)['precision'],64)
-        for value,bits in ((16,16),('FP16',16),(32,32),('FP32',32),(64,64),('FP64',64)):
+        for value,bits in ((32,32),('FP32',32),(64,64),('FP64',64)):
             source['precision']=value
             with self.subTest(precision=value):
                 self.assertEqual(validate(source)['precision'],bits)
-        for value in (4,8,'FP4','FP8',True,16.0,'mixed'):
+        for value in (4,8,16,'FP16','FP4','FP8',True,16.0,'mixed'):
             source['precision']=value
             with self.subTest(precision=value),self.assertRaises(ValueError):
                 validate(source)
@@ -118,7 +118,7 @@ class SimulationInputTests(unittest.TestCase):
 
     def testGPUPrecisionGroupsCapAnalysisAndKeepCPUEngineUnchanged(self):
         source=self.example()
-        source.update(device='GPU',precision=16)
+        source.update(device='GPU',enginePrecision=32,analysisPrecision=16,strategyParameterPrecision=16)
         selected=validate(source)
         self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,16,32))
         source.update(enginePrecision=32,analysisPrecision=64,inferencePrecision=16)
@@ -127,6 +127,20 @@ class SimulationInputTests(unittest.TestCase):
         self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,32,16))
         source=self.example()
         source['analysisPrecision']=32
+        with self.assertRaisesRegex(ValueError,'CPU'):
+            validate(source)
+
+    def testStrategyParameterSelectionIsIndependentAndRejectedForCPU(self):
+        source=self.example()
+        source.update(device='GPU',enginePrecision=64,analysisPrecision=32,strategyParameterPrecision=16)
+        selected=validate(source)
+        self.assertEqual(selected['strategyParameterPrecision'],16)
+        self.assertEqual(selected['analysisPrecision'],32)
+        source.update(enginePrecision=32,strategyParameterPrecision=64)
+        with self.assertWarnsRegex(UserWarning,'strategyParameterPrecision'):
+            self.assertEqual(validate(source)['strategyParameterPrecision'],32)
+        source=self.example()
+        source['strategyParameterPrecision']=16
         with self.assertRaisesRegex(ValueError,'CPU'):
             validate(source)
 
@@ -303,7 +317,7 @@ class SimulationInputTests(unittest.TestCase):
         inference=next(label for label in labels if label.startswith('Neural-network inference'))
         self.assertNotIn('FP8',inference)
 
-    def testGPUInteractivePrecisionAsksOnlyThreeIndependentGroups(self):
+    def testGPUInteractivePrecisionAsksFourIndependentGroups(self):
         labels=[]
         async def ask(label):
             labels.append(label)
@@ -311,13 +325,14 @@ class SimulationInputTests(unittest.TestCase):
             if label.startswith('Simulation end'):return '2026-01-02T00:00:00Z'
             if label.startswith('Simulation device'):return 'GPU'
             if label.startswith('GPU engine precision'):return 'FP32'
-            if label.startswith('GPU indicator/strategy precision'):return 'FP16'
+            if label.startswith('GPU indicator precision'):return 'FP16'
+            if label.startswith('GPU strategy parameter precision'):return 'FP32'
             if label.startswith('Neural-network inference precision'):return 'FP16'
             return ''
         result=validate(asyncio.run(prompt(ask)))
-        self.assertEqual((result['enginePrecision'],result['analysisPrecision'],result['inferencePrecision']),(32,16,16))
-        questions=[label for label in labels if label.startswith(('GPU engine precision','GPU indicator/strategy precision','Neural-network inference precision'))]
-        self.assertEqual(len(questions),3)
+        self.assertEqual((result['enginePrecision'],result['analysisPrecision'],result['strategyParameterPrecision'],result['inferencePrecision']),(32,16,32,16))
+        questions=[label for label in labels if label.startswith(('GPU engine precision','GPU indicator precision','GPU strategy parameter precision','Neural-network inference precision'))]
+        self.assertEqual(len(questions),4)
         self.assertFalse(any(label.startswith('GPU precision ') for label in labels))
 
     def testPromptDoesNotExposeBadJSONOrSwallowCancellation(self):
@@ -352,7 +367,7 @@ class SimulationInputTests(unittest.TestCase):
     def testDeviceFlowsThroughManagerAndSimulator(self):
         from collections import deque
         for requested,selectedPrecision,partial in ((None,None,None), ('CPU',None,False), ('GPU',None,None),
-                ('GPU','FP16',None), ('CPU',None,True), ('GPU',None,True)):
+                ('GPU','FP32',None), ('CPU',None,True), ('GPU',None,True)):
             with self.subTest(device=requested,precision=selectedPrecision,partial=partial):
                 source = self.example()
                 if requested is not None:
@@ -376,7 +391,8 @@ class SimulationInputTests(unittest.TestCase):
                 self.assertEqual(forwarded['device'], requested or 'CPU')
                 self.assertEqual(forwarded['inferencePrecision'],32)
                 if requested == 'GPU':
-                    self.assertEqual(forwarded['precision'],16 if selectedPrecision is not None else 64)
+                    self.assertEqual(forwarded['precision'],32 if selectedPrecision is not None else 64)
+                    self.assertEqual(forwarded['strategyParameterPrecision'],params['strategyParameterPrecision'])
                 factory = mock.Mock()
                 simulatorClass = loadNode('src/research/core/simulation/simulator.py', 'Simulator',
                     simulation=types.SimpleNamespace(Simulation=factory))
@@ -394,7 +410,8 @@ class SimulationInputTests(unittest.TestCase):
                 else:
                     self.assertNotIn('partialLimitFills',factory.call_args.kwargs)
                 if requested == 'GPU':
-                    self.assertEqual(factory.call_args.kwargs['precision'],16 if selectedPrecision is not None else 64)
+                    self.assertEqual(factory.call_args.kwargs['precision'],32 if selectedPrecision is not None else 64)
+                    self.assertEqual(factory.call_args.kwargs['strategyParameterPrecision'],params['strategyParameterPrecision'])
                 factory.reset_mock()
                 for value in ('false',0,1,None):
                     with self.assertRaisesRegex(ValueError,'partialLimitFills'):

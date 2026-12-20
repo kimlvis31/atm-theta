@@ -10,7 +10,7 @@ from research.core.cli.launch import parseStart, readInput
 
 def precision_selection(data,*,kind='simulation',requested=None,groups=None):
     """Only public numeric precision choices belong in the CLI confirmation."""
-    fields=('precision','enginePrecision','analysisPrecision','inferencePrecision')
+    fields=('precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision')
     original={name:(requested or data).get(name) for name in fields}
     if kind=='simulation' and data.get('device','CPU')=='CPU':
         return dict(requested=original,selected=dict(engine='existing CPU',analysis='existing CPU',
@@ -20,6 +20,7 @@ def precision_selection(data,*,kind='simulation',requested=None,groups=None):
         groups=resolve_precision_groups(kind,(requested or data).get('precision'),
             engine_precision=(requested or data).get('enginePrecision'),
             analysis_precision=(requested or data).get('analysisPrecision'),
+            strategy_parameter_precision=(requested or data).get('strategyParameterPrecision'),
             inference_precision=(requested or data).get('inferencePrecision'))
     return dict(requested=original,selected=groups.metadata(),adjustments=list(groups.adjustments))
 
@@ -35,10 +36,11 @@ class ResearchCommands:
             'simulation gpu start --file NAME.json | simulation gpu status|result|stop\n'
             'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
             'optimization indicator fields: interval.analysisCode.parameter (data.market.analysisSettings)\n'
-            'Precision JSON: enginePrecision, analysisPrecision (indicators+strategy), inferencePrecision; each lower group is capped by engine\n'
-            'GPU simulation: engine FP32/FP64; analysis FP16/FP32/FP64. Optimization: engine/analysis FP16/FP32\n'
+            'Precision JSON: enginePrecision, analysisPrecision, strategyParameterPrecision, inferencePrecision; analysis/strategy parameters are capped by engine\n'
+            'GPU simulation: engine FP32/FP64; analysis/strategy parameters FP16/FP32/FP64. Optimization: engine FP32; analysis/strategy parameters FP16/FP32\n'
+            'Strategy arithmetic follows enginePrecision; balance-trend statistics remain FP64\n'
             'Neural inference: default FP32; CPU FP16/FP32; supported GPU FP8/FP16/FP32, unsupported kernels fail explicitly\n'
-            'Legacy JSON precision remains supported; legacy FP16 means engine FP32 + analysis FP16\n'
+            'JSON precision accepts FP32/FP64 only; select analysisPrecision/strategyParameterPrecision explicitly for FP16\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
@@ -76,7 +78,7 @@ class ResearchCommands:
                 prepared['ipcA'] = getattr(self.console, 'ipcA', None)
                 self.console.show({'jobCode':prepared['input'].get('jobCode','gpu_job'),
                                    'kind':kind,'symbols':list(prepared['input']['symbols']),
-                                   'legacyPrecision':prepared.get('_requestedPrecisions',{}).get('precision'),
+                                   'requestedPrecision':prepared.get('_requestedPrecisions',{}).get('precision'),
                                    'precisionSelection':precision_selection(dict(prepared['input'],device='GPU'),kind=kind,
                                        requested=prepared.get('_requestedPrecisions'),groups=prepared.get('_precisionGroups')),
                                    'scope':'Local offline GPU job; shared quote wallet; no live trading'})

@@ -4,20 +4,24 @@ Run these commands in the Research CLI. Market examples read
 the existing DataManager database and require the requested historical tables;
 they do not place live orders or download missing data.
 
-One JSON field, `precision`, selects the mode: `16` or `"FP16"`, and likewise
-`32`/`"FP32"`. Optimization defaults to FP32 and supports FP16/FP32; FP64 search
-is disabled. GPU simulation supports FP16/FP32/FP64. The dedicated
-`simulation gpu` command defaults to FP32 for compatibility; ordinary Simulation
-with `device: "GPU"` defaults to FP64. CPU Simulation keeps its existing behavior.
-FP4/FP8 are unsupported. No arithmetic precision is silently substituted when a
-GPU or strategy does not support the selected mode.
+Use `enginePrecision`, `analysisPrecision`, `strategyParameterPrecision` and
+`inferencePrecision` to select arithmetic for the four parts of a GPU job.
+For example, `{"enginePrecision":32,"analysisPrecision":32,"strategyParameterPrecision":16,"inferencePrecision":32}`
+evaluates the market and account in FP32, computes indicators in FP32, rounds
+declared strategy coefficients to FP16 and runs neural inference in FP32.
+The strategy evaluates the rounded coefficients, comparisons and state updates
+at engine precision. Both `precision: 16` and `enginePrecision: 16` are rejected.
+Select FP16 explicitly for the desired component.
 
-FP16 uses native half operations for supported strategy indicators and weights,
-with required protected operations in FP32. Market/analysis transfer buffers use
-FP32, or FP64 when FP64 simulation is selected. Optimizer administration and
-accumulated statistics remain FP64. Status/result views identify the selected
-mode, and the existing result `config.precision` records it. The examples use
-FP32; change only `precision` to request another supported mode.
+Optimization uses an FP32 engine. GPU simulation supports FP32 and FP64 engines.
+Choose FP16 or FP32 for indicators and strategy coefficients. FP64 is also
+available for these two settings in FP64 simulation. The engine caps them and
+reports any reductions. Candidate management and balance trend statistics stay
+in FP64. Order quantities and prices follow the engine precision.
+
+Neural inference defaults to FP32. FP16 and FP8 require a compatible GPU and
+model. CPU simulation accepts only the neural precision setting (FP32 or FP16).
+The examples use the `precision: 32` shorthand.
 Existing NNA model inference keeps its established arithmetic settings.
 
 ```

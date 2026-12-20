@@ -114,7 +114,7 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
@@ -127,11 +127,12 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         if self.__device == 'GPU':
             from .gpu.precision import resolve_precision_groups,announce_precision_adjustments
             groups=resolve_precision_groups('simulation',precision,engine_precision=enginePrecision,
-                analysis_precision=analysisPrecision,inference_precision=self.__inferencePrecision)
+                analysis_precision=analysisPrecision,strategy_parameter_precision=strategyParameterPrecision,inference_precision=self.__inferencePrecision)
             announce_precision_adjustments(groups)
             self.__precision,self.__analysisPrecision,self.__inferencePrecision=groups.engine,groups.analysis,groups.inference
+            self.__strategyParameterPrecision=groups.strategy_parameter
             self.__precisionGroups=groups
-        elif enginePrecision is not None or analysisPrecision is not None:
+        elif enginePrecision is not None or analysisPrecision is not None or strategyParameterPrecision is not None:
             raise ValueError('CPU simulation retains its existing engine and indicator precision')
         self.__gpuReplay = None
         self.path_project   = path_project
@@ -211,7 +212,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                     name = configuration.get('strategyType', 'tef')
                     if name == 'tef':
                         name = configuration['teff_functionType']
-                    require_strategy_precision(registry.resolve(name).build(self.path_project), getattr(self,'_Simulation__analysisPrecision',self.__precision))
+                    require_strategy_precision(registry.resolve(name).build(self.path_project), self.__precision)
             except Exception as error:
                 self.__raiseSimulationError(errorCause='GPU_PRECISION_ERROR: ' + str(error))
                 return
@@ -1130,7 +1131,8 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                                             'considerSlippage':               self.__considerSlippage,
                                             'inferencePrecision':             getattr(self,'_Simulation__inferencePrecision',32),
                                             **({'enginePrecision': self.__precision,
-                                                'analysisPrecision': getattr(self,'_Simulation__analysisPrecision',self.__precision)}
+                                                'analysisPrecision': getattr(self,'_Simulation__analysisPrecision',self.__precision),
+                                                'strategyParameterPrecision': getattr(self,'_Simulation__strategyParameterPrecision',self.__precision)}
                                                if self.__device=='GPU' else {}),
                                             'assets':                         self.__assets_def,
                                             'positions':                      self.__positions_def,

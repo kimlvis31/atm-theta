@@ -1023,17 +1023,20 @@ def _measurePortfolioSearch(test, ipc, width):
     data['symbols'] = {s:dict(isolated=True, leverage=1, allocation_ratio=1/width,
         price_precision=markets[s]['price'], quantity_precision=markets[s]['quantity'],
         quote_precision=markets[s]['quote']) for s in symbols}
-    data['precision'] = bits
+    data.update(precision=32,enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits)
     data['initialBalance'] = 100000.
     data['data']['market']['simulationRange'][1] = '2024-07-02T00:00:00Z'
     job['configs'] = [SymbolConfig(**settings) for settings in data['symbols'].values()]
     for config in job['configs']:
         config.values()
     job['paths']['market'] = validate_market(data)
-    test.assertEqual(gpu_jobs._require_job_precision(job, 'optimization'), bits)
+    test.assertEqual(gpu_jobs._require_job_precision(job, 'optimization'),32)
+    test.assertEqual(job['_precisionGroups'].analysis,bits)
+    test.assertEqual(job['_precisionGroups'].strategy_parameter,bits)
     from research.core.cli.gpu_market import load_market
     paired = os.environ.get('ATM_RESEARCH_PAIRED_BUILDERS') == 'confirm'
     if paired or os.environ.get('ATM_RESEARCH_ORIGINAL_BUILDER') == 'confirm':
+        test.assertEqual(bits,32,'The unmodified historical loader only supports the former shared precision setting')
         original = _originalMarketLoader()
         if not paired:
             load_market = original
@@ -1063,7 +1066,8 @@ def _measurePortfolioSearch(test, ipc, width):
     call = SimulationObjective(space, prices, job['configs'], strategy_parameters=names,
         analysis_builder=builder, strategy=strategy, scoring=ScoreConfig(**data['scoring']),
         initial_balance=data['initialBalance'], memory_limit_bytes=limit, plan_callback=guard,
-        record_metrics=True, timestamps=job['_timestamps'], precision=bits)
+        record_metrics=True,timestamps=job['_timestamps'],engine_precision=32,
+        analysis_precision=bits,strategy_parameter_precision=bits)
     if callable(getattr(builder, 'close', None)):
         builder.memory_check = lambda: guard(call.last_plan)
     index = torch.arange(count, device='cuda')
@@ -1090,7 +1094,8 @@ def _measurePortfolioSearch(test, ipc, width):
         previous = SimulationObjective(space, previous_prices, job['configs'], strategy_parameters=names,
             analysis_builder=previous_builder, strategy=previous_strategy, scoring=ScoreConfig(**data['scoring']),
             initial_balance=data['initialBalance'], memory_limit_bytes=limit, plan_callback=guard,
-            record_metrics=True, timestamps=job['_timestamps'], precision=bits)
+            record_metrics=True,timestamps=job['_timestamps'],engine_precision=32,
+            analysis_precision=bits,strategy_parameter_precision=bits)
         previous_builder.memory_check = lambda: guard(previous.last_plan)
         def measured(objective, candidates):
             torch.cuda.synchronize()
@@ -1159,7 +1164,7 @@ def _measurePortfolioSearch(test, ipc, width):
         values = [chosen['strategy']['shared'][name] for name in names]
         winner = call.simulator.evaluate(prices, builder(settings), [values], job['configs'],
             strategy=strategy, initial_balance=data['initialBalance'], operation='optimization',
-            precision=bits, timestamps=job['_timestamps'])
+            engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,timestamps=job['_timestamps'])
         test.assertEqual(result.best_metrics['nTrades'], float(winner.field('trade_count')[0]))
         test.assertEqual(result.best_metrics['finalBalance'], float(winner.field('wallet_balance')[0]))
         test.assertEqual(result.best_score, float(score_results(winner, data['initialBalance'], call.scoring)[0]))
@@ -1795,8 +1800,11 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 first = None
                 for attempt in range(repeats + 1):
                     ipc = SymbolIPC(rows) if portfolio else _MemoryIPC(rows)
-                    params = validate(dict(copy.deepcopy(gpuInput), precision = 'FP' + str(bits)))
-                    self.assertEqual(params['precision'], bits)
+                    params = validate(dict(copy.deepcopy(gpuInput),precision=32,enginePrecision=32,
+                        analysisPrecision=bits,strategyParameterPrecision=bits))
+                    self.assertEqual(params['enginePrecision'],32)
+                    self.assertEqual(params['analysisPrecision'],bits)
+                    self.assertEqual(params['strategyParameterPrecision'],bits)
                     torch.cuda.synchronize()
                     begin = time.perf_counter()
                     simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = ipc,
@@ -1960,14 +1968,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         if width:
             self.assertIn(width, (10, 30, 50))
             if days != 1 and not observe and not check_orders:
-                self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
+                self.assertIn(selected, ('CPU','GPU32','GPU64'))
             self.assertEqual(os.environ.get('ATM_RESEARCH_PROCESS_IPC'), 'confirm')
             self.assertEqual(os.environ.get('ATM_RESEARCH_VERIFY_SHARED'), 'confirm')
             markets = _scaleMarkets(start, bars)
             SYMBOLS = tuple(markets)[:width]
             self.assertEqual(len(SYMBOLS), width)
             if selected:
-                self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
+                self.assertIn(selected, ('CPU','GPU32','GPU64'))
             modes = (selected,) if selected else ('GPU64', 'GPU64')
             if (observe and not reference) or check_orders:
                 modes = ('GPU64', 'CPU')
@@ -2028,7 +2036,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             request['tradeConfigurations'] = winner['trades']
             for symbol, samples in winner['mst'].items():
                 request['currencyAnalysisConfigurations'][symbol]['5']['MST_0_NSamples'] = samples
-            modes = ('GPU64','CPU','GPU64' if winner['mixed_engine'] else 'GPU'+str(winner['precision']))
+            modes = ('GPU64','CPU','GPU'+str(winner['enginePrecision']))
         client = ipc.IPCAssistant('SIMULATOR0', channels)
         self.addCleanup(client.terminate)
         server = ipc.IPCAssistant('SIMULATIONMANAGER', channels)
@@ -2082,14 +2090,15 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 settings['inferencePrecision'] = 32
             if device == 'GPU':
                 settings['precision'] = int(mode[3:])
-                if run_index==2 and hasattr(self,'saved_winner') and self.saved_winner['mixed_engine']:
+                if run_index==2 and hasattr(self,'saved_winner'):
                     settings.pop('precision')
-                    settings.update(enginePrecision=64,analysisPrecision=16,inferencePrecision=16)
+                    for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'):
+                        settings[field]=self.saved_winner[field]
             params = validate(settings)
             if device == 'GPU':
                 if 'enginePrecision' in settings:
-                    self.assertEqual([params[key] for key in
-                        ('enginePrecision','analysisPrecision','inferencePrecision')],[64,16,16])
+                    for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'):
+                        self.assertEqual(params[field],settings[field])
                 else:
                     self.assertEqual(params['precision'], int(mode[3:]))
                 torch.cuda.synchronize()
@@ -2448,7 +2457,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                                    for name in ('example.json', 'example_pathfinder_market.json')):
                 job = gpu_jobs.prepare(PROJECT, filename, 'optimization')
                 if bits == 16:
-                    job['input'].update(precision = bits, jobCode = job['input']['jobCode'] + '_half')
+                    job['input'].update(enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,
+                        jobCode=job['input']['jobCode']+'_half')
                 job['ipcA'] = ipc
                 jobs = gpu_jobs.OptimizationJobs(root)
                 begin = time.perf_counter()
@@ -2463,7 +2473,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 finally:
                     jobs.close()
                 target = result.read(code)['results']['0']
-                self.assertEqual(target['config']['precision'], bits)
+                self.assertEqual(target['config']['enginePrecision'],32)
+                self.assertEqual(target['config']['analysisPrecision'],bits)
+                self.assertEqual(target['config']['strategyParameterPrecision'],bits)
                 self.assertEqual(target['bestResult'], target['records'][-1])
                 tc = result.read_trade_config(code, 0)
                 if filename == 'example_pathfinder_market.json':

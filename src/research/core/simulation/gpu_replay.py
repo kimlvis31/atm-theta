@@ -156,6 +156,7 @@ class Simulation:
         precision_groups=resolve_precision_groups('simulation',self.__precision,
             engine_precision=getattr(self,'_Simulation__enginePrecision',None),
             analysis_precision=getattr(self,'_Simulation__analysisPrecision',None),
+            strategy_parameter_precision=getattr(self,'_Simulation__strategyParameterPrecision',None),
             inference_precision=self.__inferencePrecision)
         quotes = {definition['quoteAsset'] for definition in definitions.values()}
         if len(quotes) != 1 or len(self.__assets) != 1:
@@ -242,8 +243,7 @@ class Simulation:
         # These objects are immutable during a run. Model state remains in the
         # engine continuation, separate from the trusted strategy descriptor.
         self.__gpuSettings.update(strategy=strategy,
-            candidates=torch.tensor([parameters], dtype=torch.float64 if precision_groups.analysis_carrier == 64 or any(
-                value.protected_parameter_indices for value in (strategy.symbol_strategies or (strategy,))) else torch.float32,
+            candidates=torch.tensor([parameters], dtype=torch.float64,
                                     device='cuda'),
             report_configurations={symbol:self.__tradeConfigurations[definition['tradeConfigurationCode']]
                                    for symbol,definition in definitions.items()})
@@ -354,7 +354,7 @@ class Simulation:
                         dtype=prepared.features.dtype, device=prepared.prices.device)
                 elif selected.name == 'sma':
                     sma = prepared.features[index, :, 0]
-                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3].to(sma.dtype) >= sma, 1., -1.)
+                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3] >= sma.to(prepared.prices.dtype), 1., -1.)
                     transformed[index, :, 1] = torch.isfinite(sma).to(sma.dtype)
             prepared = PreparedAnalysis(prepared.symbols, prepared.timestamps, prepared.prices, transformed)
             transformed = None
@@ -376,7 +376,7 @@ class Simulation:
             columns = None
         elif spec.name == 'sma':
             sma = prepared.features[:, :, 0]
-            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3].to(sma.dtype) >= sma, 1., -1.),
+            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3] >= sma.to(prepared.prices.dtype), 1., -1.),
                 torch.isfinite(sma).to(sma.dtype)), dim=-1)
             sma = None
         depth = None
@@ -384,7 +384,7 @@ class Simulation:
             if any(replay_raw[symbol]['depth'].timestamps != prepared.timestamps for symbol in prepared.symbols):
                 raise ValueError('Slippage depth must align with prepared market timestamps')
             packed_depth = torch.empty((len(prepared.symbols), len(prepared.timestamps), 13),
-                dtype=torch.float64, pin_memory=True)
+                dtype=prepared.prices.dtype, pin_memory=True)
             depth_rows = packed_depth.numpy()
             for index, symbol in enumerate(prepared.symbols):
                 rows = replay_raw[symbol]['depth'].rows
@@ -400,7 +400,7 @@ class Simulation:
                                         for value in replay_raw[symbol]['depth'][timestamp][2:14]] +
                                        [replay_raw[symbol]['depth'][timestamp][15]]
                                        for timestamp in prepared.timestamps] for symbol in prepared.symbols],
-                                     dtype = torch.float64, device = prepared.prices.device)
+                                     dtype = prepared.prices.dtype, device = prepared.prices.device)
         prices, features, times, symbols = prepared.prices, prepared.features, prepared.timestamps, prepared.symbols
         # Keep only the actual inputs and immutable metadata. In particular, an
         # observed PreparedAnalysis is never mutated when the overlap is added.
@@ -410,7 +410,7 @@ class Simulation:
         liquidity = None
         if self.__partialLimitFills:
             if isinstance(first_table, DenseMarketTable):
-                packed_liquidity = torch.empty((len(symbols), len(times), 3), dtype=torch.float64)
+                packed_liquidity = torch.empty((len(symbols), len(times), 3), dtype=prices.dtype)
                 liquidity_rows = packed_liquidity.numpy()
                 for index, symbol in enumerate(symbols):
                     table = replay_raw[symbol]['kline']
@@ -423,7 +423,7 @@ class Simulation:
                 liquidity = torch.tensor([[[float('nan') if row[column] is None else row[column]
                     for column in (7, 9, 12)] for row in
                     (replay_raw[symbol]['kline'][timestamp] for timestamp in times)]
-                    for symbol in symbols], dtype=torch.float64, device=prices.device)
+                    for symbol in symbols], dtype=prices.dtype, device=prices.device)
         overlap = 0
         if self.__gpuStreaming:
             if self.__gpuTail is not None:
@@ -453,7 +453,7 @@ class Simulation:
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
             record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
             timestamps=device_timestamps,engine_precision=precision_groups.engine,
-            analysis_precision=precision_groups.analysis,inference_precision=precision_groups.inference,**options)
+            analysis_precision=precision_groups.analysis,strategy_parameter_precision=precision_groups.strategy_parameter,inference_precision=precision_groups.inference,**options)
         if self.__gpuStreaming:
             self.__gpuContinuation = result.continuation
         self.__gpuReplay = dict(timestamps = times, symbols = symbols, overlap = overlap,

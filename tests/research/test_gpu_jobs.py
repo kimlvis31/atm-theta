@@ -96,46 +96,74 @@ class GPUInputTests(unittest.TestCase):
         import warnings
         from research.core.cli.commands import precision_selection
         from research.core.simulation.gpu.precision import resolve_precision_groups,announce_precision_adjustments
-        requested=dict(device='GPU',enginePrecision=32,analysisPrecision=64,inferencePrecision=16)
-        groups=resolve_precision_groups('simulation',engine_precision=32,analysis_precision=64,inference_precision=16)
+        requested=dict(device='GPU',enginePrecision=32,analysisPrecision=64,
+            strategyParameterPrecision=64,inferencePrecision=16)
+        groups=resolve_precision_groups('simulation',engine_precision=32,analysis_precision=64,
+            strategy_parameter_precision=64,inference_precision=16)
+        messages=('analysisPrecision FP64 lowered to FP32 to respect enginePrecision',
+                  'strategyParameterPrecision FP64 lowered to FP32 to respect enginePrecision')
         selected=precision_selection(requested,requested=requested,groups=groups)
-        self.assertEqual(selected['requested']['analysisPrecision'],64)
-        self.assertEqual(selected['selected']['analysisPrecision'],32)
-        self.assertTrue(selected['adjustments'])
-        with warnings.catch_warnings(),mock.patch('builtins.print') as shown:
-            warnings.simplefilter('ignore')
+        for field in ('analysisPrecision','strategyParameterPrecision'):
+            self.assertEqual(selected['requested'][field],64)
+            self.assertEqual(selected['selected'][field],32)
+        self.assertEqual(selected['adjustments'],list(messages))
+        with warnings.catch_warnings(record=True) as notices,mock.patch('builtins.print') as shown:
+            warnings.simplefilter('always')
             announce_precision_adjustments(groups)
             announce_precision_adjustments(groups)
-        self.assertEqual(shown.call_count,2)
-        self.assertIn('FP64',shown.call_args.args[0])
-        self.assertIn('FP32',shown.call_args.args[0])
-        self.assertIn('enginePrecision',ResearchCommands.help)
-        self.assertIn('analysisPrecision',ResearchCommands.help)
-        self.assertIn('inferencePrecision',ResearchCommands.help)
-    def test_explicit_job_precision_groups_preserve_legacy_and_cap_search_parameters(self):
+        self.assertEqual(shown.call_args_list,[mock.call('[Research precision] '+message,flush=True)
+            for message in messages*2])
+        self.assertEqual([str(notice.message) for notice in notices],list(messages*2))
+        # Omitted simulation groups default to FP64 and are capped by an explicit FP32 engine.
+        defaults=resolve_precision_groups('simulation',engine_precision=32)
+        self.assertEqual(defaults.adjustments,messages)
+        analysis_only=resolve_precision_groups('simulation',engine_precision=32,
+            analysis_precision=64,strategy_parameter_precision=32)
+        self.assertEqual(analysis_only.adjustments,messages[:1])
+        for options in ({},{'engine_precision':32,'analysis_precision':32,'strategy_parameter_precision':32}):
+            with self.subTest(options=options):
+                unchanged=resolve_precision_groups('simulation',**options)
+                self.assertEqual(unchanged.adjustments,())
+                with warnings.catch_warnings(record=True) as notices,mock.patch('builtins.print') as shown:
+                    warnings.simplefilter('always')
+                    announce_precision_adjustments(unchanged)
+                shown.assert_not_called()
+                self.assertEqual(notices,[])
+        for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'):
+            self.assertIn(field,ResearchCommands.help)
+
+    def test_independent_parameter_precision_and_engine_cap_preserve_requested_input(self):
         from copy import deepcopy
-        legacy={'precision':16}
-        original=deepcopy(legacy)
-        groups=gpu_jobs._job_precision_groups(legacy,'optimization')
-        self.assertEqual((groups.engine,groups.analysis,groups.inference),(32,16,32))
-        self.assertEqual(legacy['precision'],16)
-        self.assertEqual(legacy,original)
-        legacy['precision']=32
-        changed=gpu_jobs._job_precision_groups(legacy,'optimization')
-        self.assertEqual((changed.engine,changed.analysis,changed.inference),(32,32,32))
-        self.assertEqual(changed.engine_carrier,64)
-        self.assertEqual(changed.metadata()['engineArithmetic'],'FP32_PARAMETERS_FP64_ACCOUNTS')
-        explicit={'enginePrecision':16,'analysisPrecision':32,'inferencePrecision':32}
+        explicit={'enginePrecision':32,'analysisPrecision':16,'strategyParameterPrecision':64,'inferencePrecision':32}
         original=deepcopy(explicit)
-        with self.assertWarns(UserWarning):
+        with self.assertWarnsRegex(UserWarning,'strategyParameterPrecision'):
             groups=gpu_jobs._job_precision_groups(explicit,'optimization',announce=True)
-        self.assertEqual((groups.engine,groups.analysis,groups.inference),(16,16,16))
-        self.assertEqual(groups.engine_carrier,64)
+        self.assertEqual((groups.engine,groups.analysis,groups.strategy_parameter,groups.inference),(32,16,32,32))
+        self.assertEqual(groups.engine_carrier,32)
         self.assertEqual(groups.analysis_carrier,32)
-        self.assertTrue(groups.adjustments)
+        self.assertEqual(groups.metadata()['engineArithmetic'],'FP32')
+        self.assertEqual(groups.metadata()['statisticsPrecision'],64)
+        self.assertEqual(groups.metadata()['strategyParameterPrecision'],32)
         self.assertEqual(explicit,original)
+        for field in ('analysisPrecision','strategyParameterPrecision'):
+            for invalid in (8,True,16.0,'mixed'):
+                with self.subTest(field=field,value=invalid),self.assertRaisesRegex(ValueError,field):
+                    gpu_jobs._job_precision_groups({field:invalid},'simulation')
         with self.assertRaisesRegex(ValueError,'enginePrecision'):
             gpu_jobs._job_precision_groups({'enginePrecision':64},'optimization')
+
+    def test_removed_engine16_and_shorthand16_require_independent_settings(self):
+        for kind in ('simulation','optimization'):
+            with self.subTest(kind=kind),self.assertRaisesRegex(ValueError,'enginePrecision'):
+                gpu_jobs._job_precision_groups({'enginePrecision':16},kind)
+            for value in (16,'FP16'):
+                with self.subTest(kind=kind,value=value),self.assertRaisesRegex(ValueError,'analysisPrecision.*strategyParameterPrecision'):
+                    gpu_jobs._job_precision_groups({'precision':value},kind)
+        groups=gpu_jobs._job_precision_groups({'enginePrecision':64,'analysisPrecision':32,
+            'strategyParameterPrecision':64},'simulation')
+        self.assertEqual((groups.engine,groups.analysis,groups.strategy_parameter),(64,32,64))
+        self.assertEqual(groups.metadata()['strategyArithmeticPrecision'],64)
+
     def test_saved_trade_configs_round_trip_market_offset_and_integral_leverage(self):
         from copy import deepcopy
         import json
@@ -301,12 +329,12 @@ class GPUInputTests(unittest.TestCase):
                                0:row(None,None,1)}}}
         job = {'input':{'partialLimitFills':True}}
         with mock.patch('torch.cuda.mem_get_info',return_value=(2**30,2**30)):
-            _partial_limit_liquidity(job,raw,('BTC',),(0,60),SimpleNamespace(device='cpu'))
+            _partial_limit_liquidity(job,raw,('BTC',),(0,60),torch.empty(0,dtype=torch.float64))
             self.assertEqual(job['_liquidity'].dtype,torch.float64)
             self.assertTrue(bool(torch.isnan(job['_liquidity'][0,0,:2]).all()))
             self.assertEqual(job['_liquidity'][0,1].tolist(),[.123456789123,.012345678912,0])
             with self.assertRaisesRegex(ValueError,'source metadata'):
-                _partial_limit_liquidity(job,raw,('BTC',),(120,),SimpleNamespace(device='cpu'))
+                _partial_limit_liquidity(job,raw,('BTC',),(120,),torch.empty(0,dtype=torch.float64))
         disabled = {'input':{}}
         _partial_limit_liquidity(disabled,None,None,None,None)
         self.assertNotIn('_liquidity',disabled)
@@ -373,13 +401,16 @@ class GPUInputTests(unittest.TestCase):
              mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:dict(data)),\
              mock.patch.object(precision,'DATATYPE_PRECISION',64):
             self.assertEqual(gpu_jobs.prepare(project,'example.json','optimization')['input']['precision'],32)
-            data['precision']='FP16'
-            self.assertEqual(gpu_jobs.prepare(project,'example.json','optimization')['input']['precision'],16)
-            for value in (4,8,64,'FP4','FP8','FP64',True):
+            data.update(enginePrecision=32,analysisPrecision=16,strategyParameterPrecision=16)
+            selected=gpu_jobs.prepare(project,'example.json','optimization')
+            self.assertEqual(selected['_precisionGroups'].analysis,16)
+            self.assertEqual(selected['_precisionGroups'].strategy_parameter,16)
+            for value in (4,8,16,64,'FP16','FP4','FP8','FP64',True):
                 data['precision']=value
                 with self.subTest(precision=value),self.assertRaises(ValueError):
                     gpu_jobs.prepare(project,'example.json','optimization')
             data.pop('parameterSpecs');data['parameters']=[[1]];data.pop('precision')
+            for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision'):data.pop(field)
             self.assertEqual(gpu_jobs.prepare(project,'example.json','simulation')['input']['precision'],32)
             data['precision']='FP64'
             self.assertEqual(gpu_jobs.prepare(project,'example.json','simulation')['input']['precision'],64)
@@ -409,20 +440,21 @@ class GPUInputTests(unittest.TestCase):
 
 
 class GPUJobLifecycleTests(unittest.TestCase):
-    def test_strategy_without_native_fp16_is_rejected_before_market_loading(self):
+    def test_strategy_validation_uses_engine_precision_before_market_loading(self):
         project=Path(__file__).resolve().parents[2]
         jobs=gpu_jobs.OptimizationJobs(project)
         self.addCleanup(jobs.close)
         with mock.patch('research.core.simulation.gpu.precision.require_precision',return_value=16),\
-             mock.patch('research.core.simulation.gpu.strategy_precision.require_strategy_precision',side_effect=NotImplementedError('strategy has no native FP16')),\
+             mock.patch('research.core.simulation.gpu.strategy_precision.require_strategy_precision',side_effect=NotImplementedError('strategy unavailable')) as strategy_check,\
              mock.patch('research.core.optimization.results.OptimizationResultStore.exists',return_value=False),\
              mock.patch.object(gpu_jobs,'_load_arrays') as load:
             code=jobs.start({'kind':'optimization','project':str(project),
-                'input':{'jobCode':'unsupported_strategy','strategy':'target','precision':16}})
+                'input':{'jobCode':'unsupported_strategy','strategy':'target','enginePrecision':32,'analysisPrecision':16,'strategyParameterPrecision':16}})
             with jobs.manager._condition:
                 jobs.manager._condition.wait_for(lambda:jobs.status(code)['state']=='failed',timeout=2)
             self.assertEqual(jobs.status(code)['state'],'failed')
-            self.assertIn('no native FP16',jobs.status(code)['error'])
+            self.assertIn('strategy unavailable',jobs.status(code)['error'])
+            self.assertEqual(strategy_check.call_args.args[1],32)
         load.assert_not_called()
 
     def test_unsupported_precision_fails_before_market_loading_without_fallback(self):
@@ -432,13 +464,14 @@ class GPUJobLifecycleTests(unittest.TestCase):
         with mock.patch('research.core.simulation.gpu.precision.require_precision',side_effect=RuntimeError('native FP16 unavailable')) as required,\
              mock.patch('research.core.optimization.results.OptimizationResultStore.exists',return_value=False),\
              mock.patch.object(gpu_jobs,'_load_arrays') as load:
-            code=jobs.start({'kind':'optimization','input':{'jobCode':'unsupported_precision','precision':'FP16'}})
+            code=jobs.start({'kind':'optimization','input':{'jobCode':'unsupported_precision','enginePrecision':32,'analysisPrecision':16,'strategyParameterPrecision':16}})
             with jobs.manager._condition:
                 jobs.manager._condition.wait_for(lambda:jobs.status(code)['state']=='failed',timeout=2)
             status=jobs.status(code)
         self.assertEqual(status['state'],'failed')
-        self.assertEqual(status['precision'],16)
-        self.assertEqual(status['precisionMode'],'FP16')
+        self.assertEqual(status['precision'],32)
+        self.assertEqual(status['analysisPrecision'],16)
+        self.assertEqual(status['precisionMode'],'FP32')
         self.assertIn('native FP16 unavailable',status['error'])
         required.assert_called_once_with('optimization',16)
         load.assert_not_called()
@@ -530,7 +563,7 @@ class GPUActualWorkerTests(unittest.TestCase):
              mock.patch('research.core.optimization.results.OptimizationResultStore.save',side_effect=lambda code,time,results:results):
             for bits in (16,32):
                 with self.subTest(precision=bits):
-                    data['precision'] = bits
+                    data.update(enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits)
                     job = gpu_jobs.prepare(project,'mixed.json','optimization')
                     job['ipcA'] = IPC()
                     saved = jobs._run(job,'mixed'+str(bits),should_stop=lambda:False,progress=lambda summary:None)
@@ -553,7 +586,7 @@ class GPUActualWorkerTests(unittest.TestCase):
                             [0.]*(strategy.parameter_count-len(names[symbol])) for symbol in data['symbols']]
                         result = GPUSimulator().evaluate(prices,analysis,[packed],rebound['configs'],strategy=strategy,
                             timestamps=rebound['_timestamps'],partial_limit_fills=True,liquidity=rebound['_liquidity'],
-                            precision=bits,operation='optimization')
+                            engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,operation='optimization')
                         expected = next(iter(winning.values()))
                         self.assertEqual(result.field('wallet_balance')[0].item(),expected['finalBalance'])
                         self.assertEqual(int(result.field('trade_count')[0].item()),expected['nTrades'])
@@ -572,7 +605,7 @@ class GPUActualWorkerTests(unittest.TestCase):
                             streaming.close()
                     finally:
                         builder.close()
-        data.pop('precision')
+        for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision'):data.pop(field)
         self.assertEqual(data,original)
 
     def test_tef_metadata_saves_legacy_function_type_and_ordered_parameters(self):
@@ -631,8 +664,8 @@ class GPUActualWorkerTests(unittest.TestCase):
         self.assertEqual(jobs.status()['status'],'COMPLETED',jobs.status())
         options = evaluate.call_args.kwargs
         self.assertTrue(options['partial_limit_fills'])
-        self.assertEqual(options['liquidity'].dtype,torch.float64)
-        self.assertEqual(float(options['liquidity'][0,0,0]),volume)
+        self.assertEqual(options['liquidity'].dtype,torch.float32)
+        self.assertEqual(float(options['liquidity'][0,0,0]),float(torch.tensor(volume,dtype=torch.float32)))
         self.assertNotIn('_liquidity',job)
         self.assertEqual(jobs.result()['metrics'],list(STAT_FIELDS))
 
@@ -701,6 +734,8 @@ class GPUActualWorkerTests(unittest.TestCase):
                 for index,symbol in enumerate(data['symbols']):
                     target=saved['results'][str(index)]
                     self.assertEqual(target['config'].get('partialLimitFills',False),mode=='joint_symbols')
+                    self.assertEqual(target['config']['strategyParameterPrecision'],32)
+                    self.assertEqual(target['config']['statisticsPrecision'],64)
                     resolved=target['config']['analysisParameters']
                     self.assertEqual(target['bestResult']['modelParams']['analysis'],resolved)
                     # The saved existing settings format can be rebound directly.

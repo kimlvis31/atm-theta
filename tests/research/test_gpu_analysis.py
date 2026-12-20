@@ -14,6 +14,15 @@ PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
 
 
 class StreamingEligibilityTests(unittest.TestCase):
+    def test_engine_input_dtype_is_independent_from_analysis_dtype(self):
+        from research.core.simulation.gpu.pipeline import _price_dtype
+        for analysis in (16,32,64):
+            self.assertEqual(_price_dtype(analysis,32),torch.float32)
+            self.assertEqual(_price_dtype(analysis,64),torch.float64)
+            self.assertEqual(_price_dtype(analysis,None),torch.float64 if analysis==64 else torch.float32)
+        for engine in (16,8,True,'32'):
+            with self.assertRaises(ValueError):_price_dtype(32,engine)
+
     def test_supported_indicators_and_unknown_sources(self):
         from research.core.simulation.gpu.streaming import supports_streaming
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
@@ -1920,7 +1929,7 @@ class NativeNNAHardwareProfileTests(unittest.TestCase):
 
 class NativePrecisionAcceptanceTests(unittest.TestCase):
     def testAllEffectiveSimulationAndOptimizationPrecisionCombinationsExecute(self):
-        """23 effective groups: CLI validation, SMA, NN, fills and actual objectives."""
+        """51 effective four-field groups: CLI, SMA, NN, coefficients and execution."""
         import asyncio
         import io
         import json
@@ -1936,6 +1945,7 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
         from research.core.simulation.gpu.pipeline import build_analysis
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
         from research.core.simulation.gpu.analysis import precompute_nna
+        from research.core.simulation.gpu.strategy_precision import quantize_strategy_parameters
         from research.core.simulation.nna_inference import create_research_inference_model
         if os.environ.get('ATM_RESEARCH_NATIVE_PRECISIONS')!='confirm':
             self.skipTest('Set ATM_RESEARCH_NATIVE_PRECISIONS=confirm for all native precision groups')
@@ -1943,20 +1953,24 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
         metadata=ResearchInferencePolicyTests.metadata('MLP')
         models={bits:create_research_inference_model(metadata,device='cuda',precision=bits) for bits in (32,16,8)}
         space=ParameterSpace([ParameterSpec('scale',.4,.6,decimals=4)],['BTCUSDT'])
-        candidate=torch.tensor([[.5],[.6]],device='cuda',dtype=torch.float64)
+        candidate=torch.tensor([[.5001],[.6]],device='cuda',dtype=torch.float64)
         raw=marketRows(16)
         feature=(FeatureSpec('mean',0,'indicator','SMA','SMA',(('nSamples',2),)),)
-        cases=[('simulation',engine,analysis,inference) for engine in (32,64)
-            for analysis in (16,32,64) if analysis<=engine for inference in (8,16,32)]
-        cases += [('optimization',engine,analysis,inference) for engine in (16,32)
-            for analysis in (16,32) if analysis<=engine for inference in (8,16,32) if inference<=engine]
-        self.assertEqual(len(cases),23)
-        for kind,engine,analysis,inference in cases:
-            with self.subTest(kind=kind,engine=engine,analysis=analysis,inference=inference):
+        cases=[('simulation',engine,analysis,coefficient,inference) for engine in (32,64)
+            for analysis in (16,32,64) if analysis<=engine
+            for coefficient in (16,32,64) if coefficient<=engine for inference in (8,16,32)]
+        cases += [('optimization',32,analysis,coefficient,inference)
+            for analysis in (16,32) for coefficient in (16,32) for inference in (8,16,32)]
+        self.assertEqual(len(cases),51)
+        self.assertEqual(len(set(cases)),51)
+        for kind,engine,analysis,coefficient,inference in cases:
+            with self.subTest(kind=kind,engine=engine,analysis=analysis,
+                              strategy_parameter=coefficient,inference=inference):
                 request=dict(strategy='target',symbols={'BTCUSDT':dict(market_fee=0,limit_fee=0)},
                     data=dict(prices='prices.npy',analysis='analysis.npy'),enginePrecision=engine,
-                    analysisPrecision=analysis,inferencePrecision=inference,initialBalance=1000.)
-                if kind=='simulation':request['parameters']=[[.5]]
+                    analysisPrecision=analysis,strategyParameterPrecision=coefficient,
+                    inferencePrecision=inference,initialBalance=1000.)
+                if kind=='simulation':request['parameters']=[[.5001]]
                 else:request['parameterSpecs']=[dict(name='scale',minimum=.4,maximum=.6,decimals=4)]
                 shown,notices=[],[]
                 console=SimpleNamespace(pathProject=PROJECT,show=shown.append,notify=notices.append)
@@ -1971,7 +1985,8 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                 selection=precision_selection(dict(job['input'],device='GPU'),kind=kind,
                     requested=job['_requestedPrecisions'],groups=job['_precisionGroups'])
                 self.assertEqual([selection['selected'][name] for name in
-                    ('enginePrecision','analysisPrecision','inferencePrecision')],[engine,analysis,inference])
+                    ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision')],
+                    [engine,analysis,coefficient,inference])
                 self.assertEqual(selection['adjustments'],[])
                 self.assertEqual(len(shown),1,notices)
                 self.assertEqual(shown[0]['precisionSelection'],selection)
@@ -1979,28 +1994,54 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                 gpu_jobs._require_job_precision(job,kind)
                 prepared=build_analysis({'BTCUSDT':raw},{'BTCUSDT':PRECISIONS},feature,
                     precision=analysis,engine_precision=engine)
-                self.assertEqual(prepared.prices.dtype,torch.float64)
+                self.assertEqual(prepared.prices.dtype,torch.float64 if engine==64 else torch.float32)
                 self.assertEqual(prepared.features.dtype,torch.float64 if analysis==64 else torch.float32)
                 inputs=prepared.prices[0,:,3:4].to(torch.float32)
                 scores=precompute_nna(models[inference],inputs,precision=analysis,batch_size=8)['NNA']
+                self.assertEqual(models[inference].inference_precision,inference)
+                self.assertEqual(models[inference].inference_dtype,
+                    {8:torch.float8_e4m3fn,16:torch.float16,32:torch.float32}[inference])
+                self.assertEqual(scores.dtype,prepared.features.dtype)
                 finite=torch.isfinite(scores)&torch.isfinite(prepared.features[0,:,0])
                 controls=torch.stack((torch.where(finite,torch.ones_like(scores),torch.zeros_like(scores)),
                     torch.where(finite,.25+scores.abs().clamp(max=.5),torch.zeros_like(scores))),dim=1).unsqueeze(0)
                 torch.cuda.synchronize()
                 started=time.perf_counter()
-                if kind=='simulation':
-                    result=GPUSimulator().evaluate(prepared.prices,controls,[[.5]],job['configs'],
-                        strategy=job['_strategy'],initial_balance=1000.,record_events=True,
-                        engine_precision=engine,analysis_precision=analysis,inference_precision=inference)
-                    balance=float(result.field('wallet_balance')[0]);trades=int(result.field('trade_count')[0])
-                    self.assertGreater(len(result.fill_events()),0)
-                else:
-                    objective=SimulationObjective(space,prepared.prices,job['configs'],strategy_parameters=('scale',),
-                        strategy=job['_strategy'],analysis=controls,initial_balance=1000.,record_metrics=True,
-                        engine_precision=engine,analysis_precision=analysis,inference_precision=inference)
-                    evaluated=objective(candidate)
-                    self.assertTrue(bool(torch.isfinite(evaluated).all()))
-                    balance=objective.best_metrics['finalBalance'];trades=objective.best_metrics['nTrades']
+                quantized=[]
+                def observe_coefficients(strategy,values,bits,*,device):
+                    self.assertEqual(bits,coefficient)
+                    actual=quantize_strategy_parameters(strategy,values,bits,device=device)
+                    original=torch.as_tensor(values,device=device,
+                        dtype=values.dtype if isinstance(values,torch.Tensor) else torch.float64)
+                    selected={16:torch.float16,32:torch.float32,64:torch.float64}[bits]
+                    expected=original.to(selected).to(actual.dtype)
+                    torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+                    quantized.append(actual.detach().clone())
+                    return actual
+                with mock.patch('research.core.simulation.gpu.strategy_precision.quantize_strategy_parameters',
+                                side_effect=observe_coefficients):
+                    if kind=='simulation':
+                        result=GPUSimulator().evaluate(prepared.prices,controls,[[.5001]],job['configs'],
+                            strategy=job['_strategy'],initial_balance=1000.,record_events=True,
+                            engine_precision=engine,analysis_precision=analysis,
+                            strategy_parameter_precision=coefficient,inference_precision=inference)
+                        self.assertEqual(result.positions.dtype,prepared.prices.dtype)
+                        self.assertEqual(result.stats.dtype,torch.float64)
+                        balance=float(result.field('wallet_balance')[0]);trades=int(result.field('trade_count')[0])
+                        self.assertGreater(len(result.fill_events()),0)
+                    else:
+                        objective=SimulationObjective(space,prepared.prices,job['configs'],strategy_parameters=('scale',),
+                            strategy=job['_strategy'],analysis=controls,initial_balance=1000.,record_metrics=True,
+                            engine_precision=engine,analysis_precision=analysis,
+                            strategy_parameter_precision=coefficient,inference_precision=inference)
+                        self.assertEqual((objective.enginePrecision,objective.analysisPrecision,
+                            objective.strategyParameterPrecision,objective.inferencePrecision),
+                            (engine,analysis,coefficient,inference))
+                        evaluated=objective(candidate)
+                        self.assertEqual(tuple(evaluated.shape),(2,))
+                        self.assertTrue(bool(torch.isfinite(evaluated).all()))
+                        balance=objective.best_metrics['finalBalance'];trades=objective.best_metrics['nTrades']
+                self.assertGreater(len(quantized),0,'Execution did not round its strategy coefficients')
                 torch.cuda.synchronize()
                 self.assertTrue(math.isfinite(balance));self.assertGreater(trades,0)
                 print('NATIVE_PRECISION_ACCEPTANCE '+json.dumps(dict(kind=kind,precision_selection=selection,
@@ -2008,14 +2049,16 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                     balance=balance,trades=trades,seconds=time.perf_counter()-started,
                     price_dtype=str(prepared.prices.dtype),analysis_dtype=str(prepared.features.dtype),
                     inference_dtype=str(models[inference].inference_dtype),native_execution=True)),flush=True)
-        for kind,engine in (('simulation',32),('optimization',16)):
+        for kind,engine in (('simulation',32),('optimization',32)):
             output=io.StringIO()
             with redirect_stdout(output),self.assertWarns(UserWarning):
                 groups=gpu_jobs._job_precision_groups(dict(enginePrecision=engine,analysisPrecision=64,
-                    inferencePrecision=32),kind,announce=True)
+                    strategyParameterPrecision=64,inferencePrecision=32),kind,announce=True)
             self.assertIn('lowered',output.getvalue())
             self.assertEqual(groups.analysis,engine)
-            self.assertEqual(groups.inference,min(32,engine))
+            self.assertEqual(groups.strategy_parameter,engine)
+            self.assertEqual(groups.inference,32)
+            self.assertEqual(len(groups.adjustments),2)
 
 
 class NvrtcCUDA13DiscoveryTests(unittest.TestCase):

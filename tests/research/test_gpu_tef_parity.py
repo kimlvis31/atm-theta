@@ -15,7 +15,6 @@ import torch
 from research.core.simulation.gpu.tef import ScalarTEF, TEF_NAMES, _feature
 from research.core.simulation.gpu.strategy_registry import load_registry
 from research.core.simulation.gpu.strategy_precision import require_strategy_precision
-from research.core.simulation.gpu.precision import strategy_precision_source
 from research.core.simulation.gpu.runtime import compile_kernel
 
 
@@ -102,9 +101,11 @@ class TEFRegistrationTests(unittest.TestCase):
                 strategy = spec.build(_PROJECT)
                 self.assertEqual(strategy.contract, 'target')
                 self.assertTrue(strategy.independent_targets)
-                half_source = require_strategy_precision(strategy, 16)
-                self.assertIn('theta_half(', half_source)
-                self.assertNotIn(',1.0f)', half_source)
+                for bits in (32,64):
+                    self.assertEqual(require_strategy_precision(strategy,bits),strategy.source)
+                self.assertNotIn('theta_half',strategy.source)
+                self.assertEqual(set(strategy.strategy_parameter_indices)|set(strategy.integer_parameter_indices),
+                    set(range(strategy.parameter_count)))
                 for feature in spec.features:
                     self.assertEqual(feature, _feature(feature.name))
                     if feature.source == 'indicator':
@@ -207,15 +208,21 @@ class TEFCUDAParityTests(unittest.TestCase):
     def _installed(self):
         return [name for name in TEF_NAMES if (_ROOT / ('teff_' + name + '.py')).is_file()]
 
-    def _callback(self, model, rows, parameters, bits, resets=None):
+    def _callback(self, model, rows, parameters, bits, resets=None, parameter_bits=None):
         dtype = torch.float64 if bits == 64 else torch.float32
         analysis = torch.tensor([[float('nan') if row[key] is None else float(row[key]) for key in model.inputs]
                                  for row in rows], dtype=dtype, device='cuda')
-        params = torch.tensor(parameters, dtype=dtype, device='cuda')
+        from research.core.simulation.gpu.strategies import CUDAStrategy
+        from research.core.simulation.gpu.strategy_precision import quantize_strategy_parameters
+        descriptor=CUDAStrategy('tef_callback',model.source,len(parameters),len(model.inputs),len(model.state)+1,
+            strategy_parameter_indices=tuple(model.strategy_parameter_indices),
+            integer_parameter_indices=tuple(model.integer_parameter_indices))
+        params=quantize_strategy_parameters(descriptor,[parameters],bits if parameter_bits is None else parameter_bits,
+            device='cuda').to(dtype).flatten()
         reset = torch.tensor([0]*len(rows) if resets is None else resets, dtype=torch.int32, device='cuda')
         output = torch.empty((len(rows), 2 + len(model.state) + 1), dtype=dtype, device='cuda')
         source = ('typedef ' + ('double' if bits == 64 else 'float') + ' real;\n#define THETA_NAN ((real)(0.0/0.0))\n'
-                  + strategy_precision_source(bits) + model.cuda(bits == 16) + '''
+                  + model.cuda() + '''
 extern "C" __global__ void drive_tef(const real* analysis,const real* parameters,real* output,const int* resets,int bars){
  real state[TEF_STATE_SIZE]={};
  for(int t=0;t<bars;t++){
@@ -253,7 +260,7 @@ extern "C" __global__ void drive_tef(const real* analysis,const real* parameters
                         else:
                             self.assertAlmostEqual(decoded[key], expected, places=11, msg=(name, index, key))
 
-    def test_all_installed_fp16_fp32_callbacks_execute_without_price_overflow(self):
+    def test_all_installed_fp16_fp32_parameters_use_common_fp32_callbacks_without_overflow(self):
         for name in self._installed():
             cpu = _load(name)
             model = ScalarTEF(_ROOT / ('teff_' + name + '.py'))
@@ -261,7 +268,7 @@ extern "C" __global__ void drive_tef(const real* analysis,const real* parameters
             rows = _rows(model)
             for bits in (16, 32):
                 with self.subTest(strategy=name, precision=bits):
-                    actual = self._callback(model, rows, params, bits)
+                    actual = self._callback(model, rows, params, 32, parameter_bits=bits)
                     for index, output in enumerate(actual):
                         self.assertTrue(math.isfinite(output[1]), (name, bits, index))
                         self.assertLessEqual(abs(output[1]), 1.001)

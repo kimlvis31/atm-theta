@@ -137,5 +137,5 @@ def mixed_strategy(strategies, configs):
     return CUDAStrategy('mixed_registered', source(64), max(value.parameter_count for value in strategies),
         max(value.feature_count for value in strategies), tracker + 3, contract=contract,
         independent_targets=contract == 'target' and all(value.independent_targets for value in strategies),
-        max_handlers=handlers, fp16_source=lambda original: source(16), symbol_strategies=strategies,
+        max_handlers=handlers, symbol_strategies=strategies,
         continuation_safe=all(value.continuation_safe for value in strategies))

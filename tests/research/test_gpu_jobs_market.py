@@ -146,6 +146,7 @@ class MarketTests(unittest.TestCase):
         self.assertLessEqual(plan['peak_bytes'],options['max_bytes'])
         self.assertLessEqual(plan['resident_bytes']+plan['feature_peak_bytes']+plan['indicator_cache_bytes']+
             plan['result_cache_bytes']+plan['workspace_bytes'],options['max_bytes'])
+        # This helper selects internal analysis precision; price_bytes keeps the engine FP32.
         low = plan_market_memory(50,10080,intervals,widths,features,**dict(options,precision=16))
         self.assertEqual(low['resident_bytes'],plan['resident_bytes'])
         self.assertFalse(plan_market_memory(50,10080,intervals,widths,features,**dict(options,max_bytes=2**20))['fits'])
@@ -265,7 +266,7 @@ class MarketTests(unittest.TestCase):
                     if context is not None:context.clear()
                     if plain is not None:plain.clear()
 
-    def test_fp16_ordinary_indicators_match_independent_half_scalar_and_protect_large_fields(self):
+    def test_fp16_ordinary_indicators_match_scalar_and_preserve_engine64_timestamps(self):
         import torch
         from research.core.simulation.gpu.analysis import _PACKAGES
         from research.core.simulation.gpu.streaming import StreamingAnalysis
@@ -273,12 +274,12 @@ class MarketTests(unittest.TestCase):
         from test_gpu_analysis import PRECISIONS
         from test_gpu_indicator_profile import settings,ordinary_scalar_reference,ordinary_protected_rows
         if not torch.cuda.is_available():self.skipTest('CUDA required')
-        raw = ordinary_protected_rows(160)
+        raw = ordinary_protected_rows(160,scale=1.)
         cases = {code:parameters for code,parameters in settings().items() if code not in ('IVP','NNA')}
         features = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()))
             for code,parameters in cases.items() for field in _PACKAGES[code][1])
         self.assertEqual(len(cases),15)
-        engine = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=16,max_bytes=64*2**20)
+        engine = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=16,engine_precision=64,max_bytes=64*2**20)
         try:
             prepared=engine.prepare({'BTC':raw})
             values=prepared.features
@@ -354,37 +355,65 @@ class MarketTests(unittest.TestCase):
         expected_prices = torch.tensor([[row[2:6] for row in raw['BTC']['kline'].values()]],dtype=torch.float64,device='cuda')
         expected_depth = torch.tensor([[row[2:14]+[row[15]] for row in raw['BTC']['depth'].values()]],dtype=torch.float64,device='cuda')
         self.assertFalse(torch.equal(expected_prices,expected_prices.float().double()))
-        for bits,engine_bits in ((16,16),(16,32),(32,32),(32,64),(64,64)):
-            with self.subTest(analysis=bits,engine=engine_bits):
-                base = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,max_bytes=64*2**20)
-                context = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,engine_precision=engine_bits,
+        for magnitude,bits,engine_bits in (('large',16,32),('normal',16,32),('large',32,32),('large',32,64),('large',64,64)):
+            with self.subTest(magnitude=magnitude,analysis=bits,engine=engine_bits):
+                source=raw if magnitude=='large' else {'BTC':marketRows(73)}
+                engine_dtype=torch.float64 if engine_bits==64 else torch.float32
+                prices_reference=(expected_prices.to(engine_dtype) if magnitude=='large' else torch.tensor(
+                    [[row[2:6] for row in source['BTC']['kline'].values()]],dtype=engine_dtype,device='cuda'))
+                depth_reference=(expected_depth.to(engine_dtype) if magnitude=='large' else torch.tensor(
+                    [[row[2:14]+[row[15]] for row in source['BTC']['depth'].values()]],dtype=engine_dtype,device='cuda'))
+                base = prepare_market(source,{'BTC':PRECISIONS},features,precision=bits,engine_precision=engine_bits,max_bytes=64*2**20)
+                context = prepare_market(source,{'BTC':PRECISIONS},features,precision=bits,engine_precision=engine_bits,
                                          include_depth=True,max_bytes=64*2**20)
-                history = MarketAnalysisBuilder(context,raw)
+                history = MarketAnalysisBuilder(context,source)
                 stream = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=bits,
                     engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
                 try:
+                    self.assertEqual(base.prices.dtype,engine_dtype)
+                    self.assertEqual(context.prices.dtype,engine_dtype)
+                    self.assertEqual(context.depth.dtype,engine_dtype)
+                    torch.testing.assert_close(context.prices,prices_reference,rtol=0,atol=0)
+                    torch.testing.assert_close(context.depth,depth_reference,rtol=0,atol=0)
+                    if bits==16 and magnitude=='large':
+                        # Raw engine inputs stay finite; half analysis must report overflow.
+                        self.assertTrue(bool(torch.isfinite(context.prices).all()))
+                        self.assertTrue(bool(torch.isinf(context.prices.half()).any()))
+                        def streamed():
+                            provider=StreamingMarketAnalysis(source,{'BTC':PRECISIONS},features_by_symbol={'BTC':features},
+                                precision=bits,engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
+                            for chunk in provider.iter_chunks(chunk_bars=19):
+                                del chunk
+                        for route,compute in (('full',lambda:base.build_features({'BTC':features})),
+                                ('prepared',lambda:context.build_features({'BTC':features})),
+                                ('cached',lambda:history.build_features({'BTC':features})),
+                                ('stream',lambda:stream.prepare(source)),('provider',streamed)):
+                            with self.subTest(route=route),self.assertRaisesRegex(OverflowError,'FP16 SMA.*overflowed'):
+                                compute()
+                        torch.testing.assert_close(context.prices,prices_reference,rtol=0,atol=0)
+                        torch.testing.assert_close(context.depth,depth_reference,rtol=0,atol=0)
+                        continue
                     expected = base.build_features({'BTC':features})
-                    self.assertEqual(base.prices.dtype,torch.float64)
-                    self.assertEqual(context.prices.dtype,torch.float64)
-                    self.assertEqual(context.depth.dtype,torch.float64)
-                    torch.testing.assert_close(context.prices,expected_prices,rtol=0,atol=0)
-                    torch.testing.assert_close(context.depth,expected_depth,rtol=0,atol=0)
+                    if bits==16:
+                        average=expected[0,:,1]
+                        self.assertTrue(bool(torch.isfinite(average).any()))
+                        self.assertFalse(bool(torch.isinf(average).any()))
                     torch.testing.assert_close(context.build_features({'BTC':features}),expected,rtol=0,atol=0,equal_nan=True)
                     cached = history.build_features({'BTC':features})
                     self.assertEqual(cached.dtype,torch.float64 if bits==64 else torch.float32)
                     torch.testing.assert_close(cached,expected,rtol=0,atol=0,equal_nan=True)
-                    actual = stream.prepare(raw)
+                    actual = stream.prepare(source)
                     self.assertEqual(actual.features.dtype,cached.dtype)
-                    torch.testing.assert_close(actual.prices,expected_prices,rtol=0,atol=0)
-                    torch.testing.assert_close(actual.depth,expected_depth,rtol=0,atol=0)
+                    torch.testing.assert_close(actual.prices,prices_reference,rtol=0,atol=0)
+                    torch.testing.assert_close(actual.depth,depth_reference,rtol=0,atol=0)
                     torch.testing.assert_close(actual.features,expected,rtol=0,atol=0,equal_nan=True)
-                    provider = StreamingMarketAnalysis(raw,{'BTC':PRECISIONS},features_by_symbol={'BTC':features},
+                    provider = StreamingMarketAnalysis(source,{'BTC':PRECISIONS},features_by_symbol={'BTC':features},
                         precision=bits,engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
                     begin = 0
                     for chunk in provider.iter_chunks(chunk_bars=19):
                         end = begin+len(chunk.timestamps)
-                        torch.testing.assert_close(chunk.prices,expected_prices[:,begin:end],rtol=0,atol=0)
-                        torch.testing.assert_close(chunk.depth,expected_depth[:,begin:end],rtol=0,atol=0)
+                        torch.testing.assert_close(chunk.prices,prices_reference[:,begin:end],rtol=0,atol=0)
+                        torch.testing.assert_close(chunk.depth,depth_reference[:,begin:end],rtol=0,atol=0)
                         torch.testing.assert_close(chunk.features,expected[:,begin:end],rtol=0,atol=0,equal_nan=True)
                         begin = end
                         del chunk
@@ -1033,7 +1062,7 @@ class MarketTests(unittest.TestCase):
              patch.object(pipeline,'build_analysis',return_value=output) as build,\
              patch.object(precision,'DATATYPE_PRECISION',64):
             for selected,storage in (('FP16',16),(32,32),(64,64)):
-                job['input']['precision']=selected
+                job['input'].update(enginePrecision=64 if storage==64 else 32,analysisPrecision=storage,strategyParameterPrecision=storage)
                 gpu_market.load_market(job,object())
                 self.assertEqual(build.call_args.kwargs['precision'],storage)
 

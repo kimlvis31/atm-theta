@@ -286,11 +286,11 @@ def fetch_rows(ipc, symbol, target, span, timeout, should_stop=None):
             ipc.cancelFAR(request)
 
 def _partial_limit_liquidity(job, raw, symbols, timestamps, prices):
-    """Preserve simulator execution-bar volume and provenance in FP64."""
+    """Preserve execution-bar volume and provenance in the engine format."""
     if not job['input'].get('partialLimitFills', False):
         return
     import torch
-    needed = len(symbols) * len(timestamps) * 3 * 8
+    needed = len(symbols) * len(timestamps) * 3 * prices.element_size()
     from .gpu_jobs import _available_gpu_bytes
     free=_available_gpu_bytes(job,'liquidity',prices.device)
     if needed * 2 > free:
@@ -302,7 +302,7 @@ def _partial_limit_liquidity(job, raw, symbols, timestamps, prices):
             raise ValueError('Partial LIMIT fills require aligned kline volume, taker-buy volume and source metadata')
         rows.append([[float('nan') if table[timestamp][column] is None else table[timestamp][column]
                       for column in (7, 9, 12)] for timestamp in timestamps])
-    job['_liquidity'] = torch.tensor(rows, dtype = torch.float64, device = prices.device)
+    job['_liquidity'] = torch.tensor(rows, dtype = prices.dtype, device = prices.device)
 
 
 def load_market(job, ipc, should_stop=None):
@@ -553,7 +553,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                 sizes[index] += size
         if sma.is_cuda:
             sma.record_stream(torch.cuda.current_stream(prices.device))
-        return torch.stack((torch.where(prices[index,:,3].to(dtype=analysis_dtype)>=sma,1.0,-1.0),
+        return torch.stack((torch.where(prices[index,:,3]>=sma.to(dtype=prices.dtype),1.0,-1.0),
                             torch.isfinite(sma).to(analysis_dtype)),dim=-1).to(dtype=analysis_dtype)
 
     def calculate(parameters, *, should_stop=None):

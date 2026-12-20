@@ -1,7 +1,7 @@
-"""Native-half indicator arithmetic without duplicating indicator formulas.
+"""IEEE-half indicator arithmetic without duplicating indicator formulas.
 
 The selected source keeps its four-byte tensor ABI. Only the FP16 builder
-replaces ``real`` arithmetic with the shared scaled-half primitives; scalar
+replaces ``real`` arithmetic with the shared IEEE-half primitives; scalar
 loads/stores, integer control flow, double checkpoints and decimal formatting
 keep their original representation. The primitive definitions are prepended
 by analysis_fp16 after this module-owned source hook returns.
@@ -14,10 +14,12 @@ _WRAPPER = r'''
 struct AnalysisHalf {
     float value;
     __host__ __device__ AnalysisHalf() = default;
-    template<typename T> __host__ __device__ constexpr AnalysisHalf(T input):value((float)input) {}
+    template<typename T> __device__ AnalysisHalf(T input):value(ah_round((float)input)) {}
+    __device__ AnalysisHalf(const AnalysisHalf& input):value(ah_round(input.value)) {}
+    __device__ AnalysisHalf& operator=(const AnalysisHalf& input) {value=ah_round(input.value);return *this;}
     __host__ __device__ constexpr operator float() const {return value;}
     __device__ __forceinline__ AnalysisHalf operator+() const {return *this;}
-    __device__ __forceinline__ AnalysisHalf operator-() const {return AnalysisHalf(ah_sub(0.0f,value));}
+    __device__ __forceinline__ AnalysisHalf operator-() const {return AnalysisHalf(-value);}
     __device__ __forceinline__ AnalysisHalf& operator+=(AnalysisHalf other) {value=ah_add(value,other.value);return *this;}
     __device__ __forceinline__ AnalysisHalf& operator-=(AnalysisHalf other) {value=ah_sub(value,other.value);return *this;}
     __device__ __forceinline__ AnalysisHalf& operator*=(AnalysisHalf other) {value=ah_mul(value,other.value);return *this;}
@@ -133,4 +135,9 @@ def fp16_source(source, *, kind, protected_variables=()):
     if 'ATM_RESEARCH_NATIVE_FP16_INDICATOR' in source:
         raise ValueError('FP16 indicator source was already specialized')
     source=_protect_declarations(source,protected_variables)
+    # Time/count fields retain the existing float carrier, never half arithmetic.
+    # Their declarations and output stores are metadata, not indicator values.
+    for name in protected_variables:
+        source=re.sub(r'(\b(?:out|output)\s*\[[^;]+?\])\s*=\s*(?:\(real\)\s*)?'+re.escape(name)+r'\s*;',
+                      r'\1.value='+name+';',source)
     return source.replace('typedef float real;',_WRAPPER+'\ntypedef AnalysisHalf real;',1)

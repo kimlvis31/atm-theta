@@ -15,7 +15,7 @@ from datetime import datetime
 
 _FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage',
            'assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations')
-_OPTIONAL_FIELDS=('device','precision','enginePrecision','analysisPrecision','inferencePrecision','analysisExport','partialLimitFills')
+_OPTIONAL_FIELDS=('device','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision','analysisExport','partialLimitFills')
 _TARGETS = ('kline', 'depth', 'aggTrade', 'metric')
 _MASTERS = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI', 'MMACD',
             'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')
@@ -197,13 +197,14 @@ def _validate(data):
         from research.core.simulation.gpu.precision import resolve_precision,resolve_precision_groups,announce_precision_adjustments
         result['precision'] = resolve_precision('simulation', data.get('precision'))
         groups = resolve_precision_groups('simulation',result['precision'],engine_precision=data.get('enginePrecision'),
-            analysis_precision=data.get('analysisPrecision'),inference_precision=result['inferencePrecision'])
+            analysis_precision=data.get('analysisPrecision'),strategy_parameter_precision=data.get('strategyParameterPrecision'),inference_precision=result['inferencePrecision'])
         announce_precision_adjustments(groups)
-        result.update(enginePrecision=groups.engine,analysisPrecision=groups.analysis,inferencePrecision=groups.inference)
+        result.update(enginePrecision=groups.engine,analysisPrecision=groups.analysis,
+            strategyParameterPrecision=groups.strategy_parameter,inferencePrecision=groups.inference)
     elif 'precision' in data:
         _error('precision', 'applies only to GPU simulation')
-    elif 'enginePrecision' in data or 'analysisPrecision' in data:
-        _error('enginePrecision/analysisPrecision','apply only to GPU simulation; CPU retains its existing engine and indicators')
+    elif any(field in data for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision')):
+        _error('enginePrecision/analysisPrecision/strategyParameterPrecision','apply only to GPU simulation; CPU retains its existing engine and indicators')
     code = result['simulationCode']
     if code is not None:
         _name(code, 'simulationCode')
@@ -415,7 +416,8 @@ async def _prompt(ask):
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     if result['device'] == 'GPU':
         result['enginePrecision'] = await text('GPU engine precision FP32/FP64', 'FP64')
-        result['analysisPrecision'] = await text('GPU indicator/strategy precision FP16/FP32/FP64', 'FP64')
+        result['analysisPrecision'] = await text('GPU indicator precision FP16/FP32/FP64', 'FP64')
+        result['strategyParameterPrecision'] = await text('GPU strategy parameter precision FP16/FP32/FP64', 'FP64')
     choices='FP8/FP16/FP32' if result['device']=='GPU' else 'FP16/FP32'
     result['inferencePrecision'] = await text('Neural-network inference precision '+choices,'FP32')
     result['assets'] = {}

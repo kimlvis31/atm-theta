@@ -77,19 +77,19 @@ __device__ double decimal_round(double x, int digits) {
 }
 __device__ real rounded(real x, int digits) { return (real)decimal_round((double)x,digits); }
 // CPython 3.12+ sum(float) uses this ordered Neumaier correction. Match only
-// explicitly selected FP64 reductions; FP32/FP16 retain their original +=.
+// explicitly selected reductions in every arithmetic precision.
 __device__ __forceinline__ void python_sum_add(real *sum, real *correction, real value, bool enabled=true) {
-    if(RESEARCH_PYTHON_SUM_312 && sizeof(real)==sizeof(double) && enabled) {
-        double previous=(double)*sum,x=(double)value,total=__dadd_rn(previous,x);
-        double error=fabs(previous)>=fabs(x) ? __dadd_rn(__dsub_rn(previous,total),x) : __dadd_rn(__dsub_rn(x,total),previous);
-        *correction=(real)__dadd_rn((double)*correction,error);
-        *sum=(real)total;
+    if(RESEARCH_PYTHON_SUM_312 && enabled) {
+        real previous=*sum,x=value,total=previous+x;
+        real error=fabs(previous)>=fabs(x) ? (previous-total)+x : (x-total)+previous;
+        *correction=*correction+error;
+        *sum=total;
     } else *sum+=value;
 }
 __device__ __forceinline__ real python_sum_result(real sum, real correction) {
     // CPython skips a zero/nonfinite correction, preserving zero sign and Inf.
-    return RESEARCH_PYTHON_SUM_312 && sizeof(real)==sizeof(double) && correction!=0 && isfinite(correction)
-        ? (real)__dadd_rn((double)sum,(double)correction) : sum;
+    return RESEARCH_PYTHON_SUM_312 && correction!=0 && isfinite(correction)
+        ? sum+correction : sum;
 }
 __device__ real absolute_ma(real value, real previous, real average, real alpha) {
     if (isnan(value) || isnan(previous)) return NA;
@@ -204,7 +204,7 @@ __device__ real close_ema(const real *data,int stride,int i,int samples,int digi
 // MMACD alone selects this seed; other close_ema callers retain their existing
 // arithmetic. Rounded feedback still calls the original EMA implementation.
 __device__ real close_ema_python_sum(const real *data,int stride,int i,int samples,int digits,real previous,bool *ready,int offset=0) {
-    if(sizeof(real)!=sizeof(double) || *ready) return close_ema(data,stride,i,samples,digits,previous,ready,offset);
+    if(*ready) return close_ema(data,stride,i,samples,digits,previous,ready,offset);
     if(i+offset<samples-1) return previous;
     real sum=0,correction=0;
     for(int j=0;j<samples;++j) {

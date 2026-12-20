@@ -1,8 +1,9 @@
-"""Scaled native-half arithmetic for module-owned Research indicator sources.
+"""IEEE native-half arithmetic for module-owned Research indicator sources.
 
-FP32 transport/state retains its exponent range. Each finite arithmetic step
-normalizes by an exact power of two, executes half arithmetic, then restores
-that scale. This is not IEEE-half storage and is not a final-output conversion.
+FP32 tensors carry half-valued arithmetic results to preserve the existing CUDA
+ABI and mixed timestamp/count fields. There is no exponent scaling or range
+protection. Unsupported half transcendentals use half operands and a rounded
+half result around the CUDA FP32 primitive; they are not native-half opcodes.
 """
 
 
@@ -34,62 +35,33 @@ __device__ __forceinline__ bool ah_native_NAME(float a,float b) {
                  : "=r"(result) : "f"(a),"f"(b));
     return result!=0;
 }
-'''.replace('NAME',name))
+'''.replace('setp.NAME.f16','setp.'+('neu' if name=='ne' else name)+'.f16').replace('NAME',name))
     pieces.append(r'''
-__device__ __forceinline__ int ah_exponent(float value) {
-    int exponent=0;
-    frexpf(fabsf(value),&exponent);
-    return exponent;
-}
-__device__ __forceinline__ float ah_round(float value) {
-    if(!isfinite(value)) return value;
-    int exponent=ah_exponent(value);
-    return ldexpf(ah_native_round(ldexpf(value,-exponent)),exponent);
-}
-__device__ __forceinline__ float ah_add(float a,float b) {
-    if(!isfinite(a)||!isfinite(b)) return a+b;
-    int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ldexpf(ah_native_add(ldexpf(a,-exponent),ldexpf(b,-exponent)),exponent);
-}
-__device__ __forceinline__ float ah_sub(float a,float b) {
-    if(!isfinite(a)||!isfinite(b)) return a-b;
-    int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ldexpf(ah_native_sub(ldexpf(a,-exponent),ldexpf(b,-exponent)),exponent);
-}
-__device__ __forceinline__ float ah_mul(float a,float b) {
-    if(!isfinite(a)||!isfinite(b)) return a*b;
-    int ea=ah_exponent(a),eb=ah_exponent(b);
-    return ldexpf(ah_native_mul(ldexpf(a,-ea),ldexpf(b,-eb)),ea+eb);
-}
-// PTX has no scalar f16 divide/sqrt/transcendental instructions. These use
-// half-valued operands and a rounded half result around the FP32 primitive.
+__device__ __forceinline__ float ah_round(float value) {return ah_native_round(value);}
+__device__ __forceinline__ float ah_add(float a,float b) {return ah_native_add(a,b);}
+__device__ __forceinline__ float ah_sub(float a,float b) {return ah_native_sub(a,b);}
+__device__ __forceinline__ float ah_mul(float a,float b) {return ah_native_mul(a,b);}
+// PTX has no scalar f16 divide/sqrt/transcendental opcode. Use half-valued
+// operands and a rounded half result around the FP32 primitive. No header is
+// required by NVRTC; these operations are not native-half instructions.
 __device__ __forceinline__ float ah_div(float a,float b) {
-    if(!isfinite(a)||!isfinite(b)||b==0) return a/b;
-    int ea=ah_exponent(a),eb=ah_exponent(b);
-    float qa=ah_native_round(ldexpf(a,-ea)),qb=ah_native_round(ldexpf(b,-eb));
-    return ldexpf(ah_native_round(qa/qb),ea-eb);
+    return ah_round(ah_round(a)/ah_round(b));
 }
 __device__ __forceinline__ float ah_sqrt(float value) {
-    if(!isfinite(value)||value<0) return sqrtf(value);
-    int exponent=ah_exponent(value);
-    float mantissa=ldexpf(value,-exponent);
-    if(exponent%2!=0){mantissa*=2;exponent-=1;}
-    return ldexpf(ah_native_round(sqrtf(ah_native_round(mantissa))),exponent/2);
+    return ah_round(sqrtf(ah_round(value)));
 }
 __device__ __forceinline__ float ah_abs(float value) {return ah_round(fabsf(value));}
 __device__ __forceinline__ float ah_exp(float value) {return ah_round(expf(ah_round(value)));}
 __device__ __forceinline__ float ah_log(float value) {return ah_round(logf(ah_round(value)));}
 __device__ __forceinline__ float ah_tanh(float value) {return ah_round(tanhf(ah_round(value)));}
 __device__ __forceinline__ float ah_pow(float a,float b) {
-    return b==2 ? ah_mul(a,a) : ah_round(powf(ah_round(a),ah_round(b)));
+    return ah_round(powf(ah_round(a),ah_round(b)));
 }
 ''')
     for name,operator in (('lt','<'),('le','<='),('gt','>'),('ge','>='),('eq','=='),('ne','!=')):
         pieces.append('''
 __device__ __forceinline__ bool ah_NAME(float a,float b) {
-    if(!isfinite(a)||!isfinite(b)) return a OP b;
-    int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ah_native_NAME(ldexpf(a,-exponent),ldexpf(b,-exponent));
+    return ah_native_NAME(a,b);
 }
 '''.replace('NAME',name).replace('OP',operator))
     pieces.append(r'''
@@ -125,4 +97,4 @@ def apply_fp16_source(source,analysis,*,kind='scalar'):
 def validate_fp16_result(values,analysis):
     import torch
     if bool(torch.isinf(values).any()):
-        raise OverflowError('Scaled FP16 '+str(analysis)+' result exceeds its protected FP32 carrier range')
+        raise OverflowError('IEEE FP16 '+str(analysis)+' result overflowed; FP16 range is limited to 65504')

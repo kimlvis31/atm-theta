@@ -25,29 +25,32 @@ class PrecisionGroups:
     engine: int
     analysis: int
     inference: int
+    strategy_parameter: int
     adjustments: tuple = ()
 
     @property
     def engine_carrier(self):
-        return 64
+        return self.engine
 
     @property
     def analysis_carrier(self):
         return 64 if self.analysis == 64 else 32
 
     def metadata(self):
-        return dict(enginePrecision=self.engine,analysisPrecision=self.analysis,inferencePrecision=self.inference,
-            engineArithmetic=('FP16_CANDIDATES_FP64_ACCOUNTS' if self.engine==16 else
-                              'FP32_PARAMETERS_FP64_ACCOUNTS' if self.engine==32 else 'FP64'),
-            engineHalfOperations=['declared_safe_float_candidate_conversion'] if self.engine==16 else [],
-            protectedEngineFields=['prices','quantities','balances','margin','fees','time','statistics'])
+        return dict(enginePrecision=self.engine,analysisPrecision=self.analysis,
+            strategyParameterPrecision=self.strategy_parameter,inferencePrecision=self.inference,
+            engineArithmetic='FP'+str(self.engine),statisticsPrecision=64,
+            strategyArithmeticPrecision=self.engine,
+            engineHalfOperations=[],protectedEngineFields=['time','statistics'])
 
 
 def resolve_precision_groups(kind, precision=None, *, engine_precision=None, analysis_precision=None,
-                             inference_precision=None):
-    """Resolve the legacy shorthand and three independent, capped selections."""
+                             inference_precision=None, strategy_parameter_precision=None):
+    """Resolve four independent selections and the FP32/FP64 shorthand."""
     from ..inference_precision import resolve_inference_precision
     legacy=resolve_precision(kind,precision)
+    if legacy==16:
+        raise ValueError('precision=16 is no longer supported; select enginePrecision=32 or 64 and set analysisPrecision and strategyParameterPrecision separately')
     def bits(value,allowed,label):
         if isinstance(value,str):
             token=value.strip().upper().removeprefix('FP')
@@ -55,19 +58,21 @@ def resolve_precision_groups(kind, precision=None, *, engine_precision=None, ana
         if type(value) is not int or value not in allowed:
             raise ValueError(label+' must be one of '+', '.join('FP'+str(bit) for bit in allowed))
         return value
-    engine=bits((32 if legacy==16 else legacy) if engine_precision is None else engine_precision,
-                (32,64) if kind=='simulation' else (16,32),'enginePrecision')
+    engine=bits(legacy if engine_precision is None else engine_precision,
+                (32,64) if kind=='simulation' else (32,),'enginePrecision')
     analysis=bits(legacy if analysis_precision is None else analysis_precision,(16,32,64),'analysisPrecision')
+    strategy_parameter=bits(legacy if strategy_parameter_precision is None else strategy_parameter_precision,
+        (16,32,64),'strategyParameterPrecision')
     inference=resolve_inference_precision(inference_precision)
     adjusted=[]
     cap=min(engine,64 if kind=='simulation' else 32)
     if analysis>cap:
         adjusted.append('analysisPrecision FP%d lowered to FP%d to respect enginePrecision'%(analysis,cap))
         analysis=cap
-    if inference>engine:
-        adjusted.append('inferencePrecision FP%d lowered to FP%d to respect enginePrecision'%(inference,engine))
-        inference=engine
-    return PrecisionGroups(engine,analysis,inference,tuple(adjusted))
+    if strategy_parameter>cap:
+        adjusted.append('strategyParameterPrecision FP%d lowered to FP%d to respect enginePrecision'%(strategy_parameter,cap))
+        strategy_parameter=cap
+    return PrecisionGroups(engine,analysis,inference,strategy_parameter,tuple(adjusted))
 
 
 def announce_precision_adjustments(groups):

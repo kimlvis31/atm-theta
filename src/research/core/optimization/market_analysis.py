@@ -33,14 +33,14 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
                             (feature.source,) if feature.source in _TABLE_COLUMNS else ())
         ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
         estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (
-            8 if self.precision == 64 or ivp else 4)
+            8 if self.precision == 64 or self.price_dtype==torch.float64 else 4)
         if estimate > self.max_bytes:
             raise MemoryError('Prepared streaming input exceeds the configured memory budget')
         # PreparedMarket validated timestamp/source/closed rows and owns these
         # tensors throughout the search. Kernels read them without mutation.
         inputs = self.prepared_state['ivp_tensors'] if ivp else self.prepared_state['tensors']
         tables = {name: inputs[name].to(
-            dtype=torch.float64 if ivp and name == 'kline' else self.dtype) for name in required}
+            dtype=self.price_dtype) for name in required}
         return tables, {name: self.prepared_state['sources'][name] for name in required}
 
     def _transfer_market(self, packed):

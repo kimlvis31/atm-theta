@@ -247,7 +247,8 @@ class StreamingAnalysis:
                for features in features_by_symbol.values() for feature in features):
             from .streaming_nna import StreamingNNA
             self.nna = StreamingNNA(precisions, features_by_symbol, models=models,
-                analysis_parameters=analysis_parameters, precision=precision, device=device, max_bytes=max_bytes)
+                analysis_parameters=analysis_parameters, precision=precision, device=device, max_bytes=max_bytes,
+                engine_precision=engine_precision)
 
     def _engine(self, state, interval, closed, feature, *, first_batch_bars=0):
         key = (interval, closed, feature.analysis, _parameter_key(feature.parameters))
@@ -296,19 +297,18 @@ class StreamingAnalysis:
             8 if self.precision == 64 or ivp or self.price_dtype==torch.float64 else 4)
         if estimate > self.max_bytes:
             raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
-        dtype = numpy.float64 if self.precision == 64 else numpy.float32
+        dtype = numpy.float64 if self.price_dtype==torch.float64 else numpy.float32
         tables, sources = {}, {}
         for name in required:
             width = _TABLE_COLUMNS[name]
-            protected = self.price_dtype==torch.float64 and (name=='kline' or self.include_depth and name=='depth')
-            table_dtype = torch.float64 if protected or ivp and name=='kline' else self.dtype
+            table_dtype = self.price_dtype
             if dense:
                 rows = raw[name].rows
                 metadata = rows[:, width + 1]
                 if not numpy.isfinite(metadata).all() or numpy.any(metadata < -(2**63)) or numpy.any(metadata >= 2**63):
                     raise ValueError('Research market source must fit int64')
                 # Copy directly into the final pinned staging buffers. The
-                # transport arrays stay FP64, including when analysis uses FP32.
+                # transport arrays follow the engine precision.
                 tables[name] = torch.empty((len(timestamps), width), dtype=table_dtype, pin_memory=True)
                 array = tables[name].numpy()
                 array[:] = rows[:, :width]
@@ -345,8 +345,8 @@ class StreamingAnalysis:
         ivp = any(feature.source=='indicator' and feature.analysis=='IVP' for feature in specs)
         ivp_tables = {name:value.to(dtype=torch.float64 if ivp and name=='kline' else self.dtype)
                       for name,value in tables.items()}
-        # IVP protects its price grid with the original FP64 kline. Ordinary
-        # aggregation must not acquire different arithmetic when IVP is added.
+        # IVP receives the engine-rounded kline in its existing FP64 grid
+        # carrier. Ordinary aggregation keeps the selected analysis arithmetic.
         tables = {name:value.to(dtype=self.dtype) for name,value in ivp_tables.items()}
         state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
         columns = [None] * len(specs)

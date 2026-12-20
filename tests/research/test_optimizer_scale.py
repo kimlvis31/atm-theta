@@ -2,7 +2,8 @@
 
 Enable ATM_RESEARCH_BENCHMARK=confirm and ATM_RESEARCH_OPTIMIZER_SCALE=confirm.
 ATM_OPT_SCALE_WIDTH=1|3|10|50, DAYS=1|7|30, GROUPS=2, CANDIDATES=16,
-BITS=32,16, REPEATS=1 (all prefixed ATM_OPT_SCALE_).
+BITS=32,16 selects analysis and strategy parameter precision; engine stays FP32.
+REPEATS=1 (all prefixed ATM_OPT_SCALE_).
 COMBINED=ON|OFF (default ON), CHANGES=all|single (default all).
 LEDGER=confirm also compares the winner with a recorded standalone simulation.
 PROFILE=confirm measures per-module host and stream spans for the first group.
@@ -303,7 +304,7 @@ def observe_registered_inputs(test):
         snapshot = {key:value.detach().cpu().clone() for key,value in values.items() if value is not None}
         snapshot['configs'] = [vars(c).copy() for c in configs]
         snapshot['options'] = {k:options.get(k) for k in ('initial_balance','precision','engine_precision',
-            'analysis_precision','inference_precision','consider_slippage','partial_limit_fills')}
+            'analysis_precision','strategy_parameter_precision','inference_precision','consider_slippage','partial_limit_fills')}
         if searching:
             captured.update(snapshot)
             captured['symbols'] = tuple(configs)
@@ -353,8 +354,7 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
                     repetitions=1,seed=1729,scoring_samples=min(5,steps-1),
                     termination_threshold=.0001,repopulation_interval=3)
     code = 'registered_' + str(bits)
-    data = dict(data,precision=bits,optimizer=settings,jobCode=code)
-    mixed_engine = data.get('enginePrecision')==16
+    data = dict(data,enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,optimizer=settings,jobCode=code)
     with TemporaryDirectory(dir=Path(__file__).parent,prefix='result_benchmark_') as directory:
         jobs = OptimizationJobs(directory)
         def job(name):
@@ -404,11 +404,10 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
             best = saved['0']['bestResult']
             for i,(symbol,name) in enumerate(assignments.items()):
                 entry = saved[str(i)]
-                test.assertEqual(entry['config']['engineArithmetic'],
-                    'FP16_CANDIDATES_FP64_ACCOUNTS' if mixed_engine else 'FP32_PARAMETERS_FP64_ACCOUNTS')
-                if mixed_engine:
-                    test.assertEqual([entry['config'][key] for key in
-                        ('enginePrecision','analysisPrecision','inferencePrecision')],[16,16,16])
+                test.assertEqual(entry['config']['engineArithmetic'],'FP32')
+                test.assertEqual([entry['config'][key] for key in
+                    ('enginePrecision','analysisPrecision','strategyParameterPrecision')],[32,bits,bits])
+                test.assertEqual(entry['config']['statisticsPrecision'],64)
                 test.assertEqual(entry['positionSymbol'],symbol)
                 test.assertEqual(entry['bestResult'],entry['records'][-1])
                 test.assertEqual(scores,[r['score'] for r in entry['records']])
@@ -428,8 +427,9 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
                   seconds=elapsed,symbol_kips=total*len(assignments)*(span[1]-span[0])/60/elapsed/1000,
                   cuda_peak_bytes=torch.cuda.max_memory_allocated(),balance=best['finalBalance'],
                   trades=best['nTrades'],saved_targets=len(trades),pause_resume=paused)
-            return dict(assignments=assignments,trades=trades,mst=mst,precision=bits,span=span,
-                        mixed_engine=mixed_engine,
+            return dict(assignments=assignments,trades=trades,mst=mst,span=span,
+                        enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,
+                        inferencePrecision=data.get('inferencePrecision',32),
                         initial=data['initialBalance'],best=best)
         finally:
             jobs.close()
@@ -496,13 +496,11 @@ def measure_registered_search(test, project, ipc, coverage):
     data = dict(strategy=assignments,symbols=inputs,parameterSpecs=specs,initialBalance=100000.,
         data=dict(market=dict(simulationRange=[start,start+bars*60],
         timeoutSeconds=120,analysisSettingsBySymbol=settings)))
-    mixed_engine = os.environ.get('ATM_OPT_SCALE_ENGINE')=='16'
+    if os.environ.get('ATM_OPT_SCALE_ENGINE')=='16':
+        raise ValueError('ATM_OPT_SCALE_ENGINE=16 is unsupported; use ATM_OPT_SCALE_BITS=16 for analysis and strategy parameters with the FP32 engine')
     paired = os.environ.get('ATM_OPT_SCALE_ENGINE')=='paired'
     if paired:
         test.assertEqual(set(bits_list),{32,16})
-    if mixed_engine:
-        test.assertEqual(bits_list,(16,))
-        data.update(enginePrecision=16,analysisPrecision=16,inferencePrecision=16)
     _emit('REGISTERED_INPUT',symbols=assignments,bars=bars,count=count,groups=4,start=start,
           engine_bits=data.get('enginePrecision',32),
           indicators={name:sorted({f.analysis for f in registry.resolve(name).features if f.source=='indicator'})
@@ -513,7 +511,7 @@ def measure_registered_search(test, project, ipc, coverage):
             [SymbolConfig(**row) for row in inputs.values()])
 
     def evaluate(bits):
-        job = dict(kind='optimization',input=dict(data,precision=bits),project=str(project),ipcA=ipc,
+        job = dict(kind='optimization',input=dict(data,enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits),project=str(project),ipcA=ipc,
                    paths={'market':data['data']['market']},configs=[SymbolConfig(**row) for row in inputs.values()])
         gpu_jobs._require_job_precision(job,'optimization')
         fields = {s:spec.parameter_names for s,spec in job['_strategySpecs'].items()}
@@ -545,13 +543,13 @@ def measure_registered_search(test, project, ipc, coverage):
                 return SimulationObjective(space,prices,job['configs'],strategy_parameters=fields,
                     analysis=analysis,analysis_builder=builder,strategy=strategy,initial_balance=data['initialBalance'],
                     record_metrics=True,plan_callback=guard,
-                    timestamps=job.get('_timestamps'),precision=bits,market_stream=stream,
-                    engine_precision=data.get('enginePrecision'),analysis_precision=data.get('analysisPrecision'),
+                    timestamps=job.get('_timestamps'),market_stream=stream,
+                    engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,
                     inference_precision=data.get('inferencePrecision'))
             objective = create()
-            test.assertEqual(objective.precisionGroups.engine_carrier,64)
+            test.assertEqual(objective.precisionGroups.engine_carrier,32)
             if stream is None:
-                test.assertEqual(prices.dtype,torch.float64)
+                test.assertEqual(prices.dtype,torch.float32)
             torch.cuda.synchronize()
             prepared = time.perf_counter()
             scores = objective(candidates)
@@ -585,7 +583,7 @@ def measure_registered_search(test, project, ipc, coverage):
     with ThreadPoolExecutor(max_workers=1) as worker:
         for bits in bits_list:
             if paired:
-                data.update(enginePrecision=bits,analysisPrecision=bits,inferencePrecision=bits)
+                data.update(enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,inferencePrecision=bits)
             pending = worker.submit(evaluate,bits)
             while not pending.done():
                 ipc.processFARRs()
@@ -857,7 +855,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             models['combined_profile'] = CombinedProfile()
         tick = time.perf_counter()
         context = prepare_market(raw, {s: eligible[s] for s in symbols}, features,
-            precision=bits, models=models, analysis_parameters={s: binding.resolve({}) for s in symbols}, max_bytes=limit)
+            precision=bits,engine_precision=32, models=models, analysis_parameters={s: binding.resolve({}) for s in symbols}, max_bytes=limit)
         builder = MarketAnalysisBuilder(context, raw, registry=registry)
         torch.cuda.synchronize()
         prepare_seconds = time.perf_counter()-tick
@@ -911,7 +909,8 @@ def measure_optimizer_scale(test, project, ipc, coverage):
         objective = SimulationObjective(space, context.prices, configs, strategy_parameters=('scale',),
             analysis_builder=analysis, strategy=target_strategy(), scoring=ScoreConfig(),
             initial_balance=100000., memory_limit_bytes=limit, plan_callback=guard,
-            record_metrics=True, timestamps=timestamps, precision=bits, simulator=TimedSimulator())
+            record_metrics=True, timestamps=timestamps, engine_precision=32,analysis_precision=bits,
+            strategy_parameter_precision=bits,simulator=TimedSimulator())
         local_objective = None
         analysis.workspace_bytes = builder.workspace_limit
         try:
@@ -951,8 +950,8 @@ def measure_optimizer_scale(test, project, ipc, coverage):
                            if spec.kind=='analysis'} for s in symbols}
             single_features = analysis(selected)
             single = GPUSimulator().evaluate(context.prices, single_features,
-                space.strategy_tensor(candidates[winner:winner+1], ('scale',)).float(), configs,
-                strategy=target_strategy(), initial_balance=100000., operation='optimization', precision=bits,
+                space.strategy_tensor(candidates[winner:winner+1], ('scale',)), configs,
+                strategy=target_strategy(), initial_balance=100000., operation='optimization',engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,
                 timestamps=timestamps)
             actual = float(score_results(single, 100000., objective.scoring)[0])
             test.assertEqual(actual, float(reference[winner]))
@@ -963,9 +962,9 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             if os.environ.get('ATM_OPT_SCALE_LEDGER') == 'confirm':
                 tick = time.perf_counter()
                 recorded = GPUSimulator().evaluate(context.prices, single_features,
-                    space.strategy_tensor(candidates[winner:winner+1], ('scale',)).float(), configs,
+                    space.strategy_tensor(candidates[winner:winner+1], ('scale',)), configs,
                     strategy=target_strategy(), initial_balance=100000., operation='simulation',
-                    precision=bits, timestamps=timestamps, record_events=True)
+                    engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,timestamps=timestamps, record_events=True)
                 torch.cuda.synchronize()
                 _emit('OPT_SCALE_LEDGER', bits=bits, seconds=time.perf_counter()-tick,
                       balance=float(recorded.field('wallet_balance')[0]), trades=float(recorded.field('trade_count')[0]))
@@ -979,7 +978,8 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             local_space = ParameterSpace(local_specs, symbols)
             local_objective = SimulationObjective(local_space, context.prices, configs,
                 strategy_parameters=('scale',), analysis_builder=analysis, strategy=target_strategy(),
-                initial_balance=100000., record_metrics=True, timestamps=timestamps, precision=bits,
+                initial_balance=100000., record_metrics=True, timestamps=timestamps,engine_precision=32,
+                analysis_precision=bits,strategy_parameter_precision=bits,
                 memory_limit_bytes=limit, plan_callback=guard)
             tick = time.perf_counter()
             optimized = ParameterOptimizer(local_space, local_objective,

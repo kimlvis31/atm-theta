@@ -1,9 +1,6 @@
 #ifndef STRATEGY_ORDERS
 #define STRATEGY_ORDERS 0
 #endif
-#ifndef THETA_STRATEGY_TYPED
-#define strategy_real real
-#endif
 #ifndef THETA_MIXED_STRATEGIES
 #define THETA_MIXED_STRATEGIES 0
 #endif
@@ -279,7 +276,7 @@ fabs(p[0])*(cp*rate-p[1]*side(p[0])))/(fabs(p[0])*(rate-side(p[0])));
     return price>0 ? rnd(price,THETA_CONFIG(c,4)) : (real)-1;
 }
 __device__ __forceinline__ void trade(real* cross,real* isolated,real* p,const real* c,real quantity,int direction,
-                      real price,bool limit,double* volume,double* trades
+                      real price,bool limit,real* volume,double* trades
 #if WRITE_EVENTS
                       ,double* event
 #endif
@@ -302,7 +299,7 @@ __device__ __forceinline__ void trade(real* cross,real* isolated,real* p,const r
     event[10]=profit;event[11]=fee;event[12]=next;
     event[13]=next==0?THETA_NAN:p[1];event[14]=wallet(*cross,*isolated);
 #endif
-    *volume+=(double)quantity; *trades+=1;
+    *volume+=quantity; *trades+=1;
 }
 
 #if WRITE_EVENTS
@@ -402,10 +399,10 @@ __device__ void capture_tracker(double* event,double* snapshots,double* trackers
 // Only lane zero of a symbol's warp calls this producer. State and the previous
 // clamped target persist across chunks exactly as in the serial decision loop.
 __device__ __forceinline__ void produce_targets(
-    const strategy_real* prices,const strategy_real* analysis,const strategy_real* params,real* state,
+    const real* prices,const real* analysis,const real* params,real* state,
     real* direction,real* target,real* output,int symbol,int begin,int bars,
     int features,int parameters,int parameter_symbols) {
-    const strategy_real* parameter=params+(parameter_symbols==1?0:symbol)*parameters;
+    const real* parameter=params+(parameter_symbols==1?0:symbol)*parameters;
     int end=begin+THETA_CHUNK_BARS<bars?begin+THETA_CHUNK_BARS:bars;
     for(int t=begin;t<end;t++) {
         strategy_step(prices,analysis,parameter,state,symbol,t,bars,features,direction,target);
@@ -420,7 +417,8 @@ __device__ __forceinline__ void produce_targets(
 // O(symbols * model state), independent of the number of historical bars.
 struct SimulationContinuation {
     real cross,isolated_total,margin,allocatable,allocated_total;
-    double trades,volume,liqs,sy,sxy,syy,mdd,peak,previous_balance,cached_log_balance;
+    real volume;
+    double trades,liqs,sy,sxy,syy,mdd,peak,previous_balance,cached_log_balance;
     int first,allocation_pending,log_balance_valid;
     real positions[FIXED_SYMBOLS*8],states[FIXED_SYMBOLS*FIXED_STATE_SIZE];
     int tracker_side[FIXED_SYMBOLS],tracker_index[FIXED_SYMBOLS];
@@ -442,7 +440,7 @@ extern "C" __global__
 __launch_bounds__(256,3)
 #endif
 void simulate_candidates(
-    const real* prices,const strategy_real* analysis,const strategy_real* params,const real* cfg,const real* tiers_input,
+    const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
     real* positions,real* states,double* results,const real* depth,const long long* timestamps,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,
 #if THETA_ACCOUNT_HISTORY_SPLIT
     double* account_snapshots,
@@ -455,18 +453,12 @@ void simulate_candidates(
     ,unsigned char* continuation_input,unsigned char* continuation_output,int resume,int defer_last,int bar_offset
 #endif
 #if THETA_PARTIAL_LIMIT
-    ,const double* liquidity
-#endif
-#if THETA_STRATEGY_BRIDGE
-    ,const strategy_real* strategy_prices
+    ,const real* liquidity
 #endif
 #if THETA_FINANCIAL_INPUTS
-    ,const double* financial_parameters,const double* financial_analysis
+    ,const real* financial_parameters,const real* financial_analysis
 #endif
     ) {
-#if !THETA_STRATEGY_BRIDGE
-    const strategy_real* strategy_prices=prices;
-#endif
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
     const real* tiers=theta_specialized_tiers;
@@ -507,7 +499,8 @@ void simulate_candidates(
     const real configured_ratio=allocation_ratio(cfg,symbols);
     real allocatable=allocation_limit(initial,configured_ratio),allocated_total=0;
     bool allocation_pending=false;
-    double trades=0,volume=0,liqs=0,sy=0,sxy=0,syy=0,mdd=0;
+    real volume=0;
+    double trades=0,liqs=0,sy=0,sxy=0,syy=0,mdd=0;
 #if FIXED_SYMBOLS == 1
     // Both values always come directly from a real wallet balance. Retain
     // that exact value in real and promote for the original double statistics.
@@ -596,7 +589,7 @@ void simulate_candidates(
 #endif
 #endif
 #if THETA_PIPELINED
-    if(producer) produce_targets(strategy_prices,analysis,params,st,&producer_direction,&producer_target,
+    if(producer) produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
                                 targets[0][role],role,0,bars,features,parameters,parameter_symbols);
     __syncthreads();
     for(int chunk=0;chunk<bars;chunk+=THETA_CHUNK_BARS) {
@@ -604,7 +597,7 @@ void simulate_candidates(
         // Write only the other slot while the account consumes this one. The
         // preceding barrier made this slot visible and released the other slot.
         if(producer && chunk+THETA_CHUNK_BARS<bars)
-            produce_targets(strategy_prices,analysis,params,st,&producer_direction,&producer_target,
+            produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
                             targets[slot^1][role],role,chunk+THETA_CHUNK_BARS,bars,
                             features,parameters,parameter_symbols);
         if(threadIdx.x==FIXED_SYMBOLS*32) {
@@ -622,7 +615,7 @@ void simulate_candidates(
 #else
         for(int s=0;s<symbols;s++) {
             real* p=pos+s*8;
-            const strategy_real* parameter=params+((long long)candidate*parameter_symbols+
+            const real* parameter=params+((long long)candidate*parameter_symbols+
                                           (parameter_symbols==1?0:s))*parameters;
 #if STRATEGY_INTENT
             const real* c=cfg+s*14;
@@ -640,8 +633,8 @@ void simulate_candidates(
             account.financial_analysis=financial_width?financial_analysis+(long long)bars*FINANCIAL_FEATURE_OFFSET(s)+(long long)t*financial_width:0;
 #endif
 #if WRITE_EVENTS && TRACE_MOMENTUM
-            strategy_real previous_close=(strategy_real)st[s*state_size],previous_timestamp=(strategy_real)st[s*state_size+1];
-            strategy_real decision_timestamp=analysis[((long long)s*bars+t)*features];
+            real previous_close=(real)st[s*state_size],previous_timestamp=(real)st[s*state_size+1];
+            real decision_timestamp=analysis[((long long)s*bars+t)*features];
 #endif
 #if STRATEGY_ORDERS
             account.pending_action=pending[s].action;
@@ -659,7 +652,7 @@ void simulate_candidates(
             if(THETA_TRANSIENT_ORDER(s))
                 strategy_set_target(st+s*state_size,s,p[6],p[7]);
 #endif
-            strategy_orders(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
+            strategy_orders(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
                 queued+s*MAX_HANDLERS,queued_count+s);
             if(queued_count[s]<0||queued_count[s]>MAX_HANDLERS) {
                 results[(long long)candidate*10]=0.0/0.0;return;
@@ -672,7 +665,7 @@ void simulate_candidates(
                 ) {intent=queued[s*MAX_HANDLERS+k];break;}
 #else
             OrderIntent intent={0,0,0,0,0};
-            strategy_intent(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
+            strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
 #endif
             p[6]=intent.direction;p[7]=intent.quantity;
 #if WRITE_EVENTS && TRACE_MOMENTUM
@@ -680,7 +673,7 @@ void simulate_candidates(
             if(previous_close!=0) {
                 if(decision_timestamp<=previous_timestamp) tv[1]=1;
                 else {
-                    tv[0]=(strategy_real)current/previous_close-(strategy_real)1;tv[1]=2;
+                    tv[0]=(real)current/previous_close-(real)1;tv[1]=2;
 #if THETA_PARTIAL_LIMIT && STRATEGY_ORDERS
                 if(account.pending_action!=0) tv[1]=3;
                 else
@@ -697,11 +690,11 @@ void simulate_candidates(
                 strategy_target(st+s*state_size,s,p+6,p+7);
 #endif
 #else
-            strategy_step(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
+            strategy_step(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
 #if WRITE_EVENTS && TRACE_PATHFINDER
-            const strategy_real* a=analysis+((long long)s*bars+t)*features;
+            const real* a=analysis+((long long)s*bars+t)*features;
             if(!isnan(a[2])&&st[s*state_size+4]>(real)0.5&&st[s*state_size+6]>(real)0.5) {
-                strategy_real biased=(strategy_real)st[s*state_size+3]+parameter[1];
+                real biased=(real)st[s*state_size+3]+parameter[1];
                 tracker_values[s*3]=biased>parameter[0]?1:(biased < -parameter[0]?-1:0);
             }
 #endif
@@ -870,13 +863,13 @@ void simulate_candidates(
                 int event_count=0;
 #endif
 #if THETA_PARTIAL_LIMIT
-                const double* liquidity_row=liquidity+((long long)s*bars+t+1)*3;
-                double base_volume=liquidity_row[0],taker_buy=liquidity_row[1],source=liquidity_row[2];
+                const real* liquidity_row=liquidity+((long long)s*bars+t+1)*3;
+                real base_volume=liquidity_row[0],taker_buy=liquidity_row[1],source=liquidity_row[2];
                 bool usable_liquidity=isfinite(base_volume)&&isfinite(taker_buy)&&taker_buy>=0&&taker_buy<=base_volume&&
                     source>=0&&source<=4&&source==floor(source)&&source!=1&&source!=2;
-                double buy_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,true,THETA_CONFIG(c,5)):0;
-                double sell_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,false,THETA_CONFIG(c,5)):0;
-                double buy_consumed=0,sell_consumed=0;
+                real buy_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,true,THETA_CONFIG(c,5)):0;
+                real sell_capacity=usable_liquidity?liquidity_units(base_volume,taker_buy,false,THETA_CONFIG(c,5)):0;
+                real buy_consumed=0,sell_consumed=0;
 #endif
 #if STRATEGY_ORDERS
                 int handler_cursor=0;
@@ -1066,8 +1059,8 @@ void simulate_candidates(
                     bool liq=p[0]!=0 && lp>0 && (qside>0?bar[2]<=lp:lp<=bar[1]);
 #if THETA_PARTIAL_LIMIT
                     if(limit&&phase!=2) {
-                        double remaining=direction>0?buy_capacity-buy_consumed:sell_capacity-sell_consumed;
-                        quantity=fmin(quantity,(real)(fmax(0.0,remaining)/(double)THETA_CONFIG(c,5)));
+                        real remaining=direction>0?buy_capacity-buy_consumed:sell_capacity-sell_consumed;
+                        quantity=fmin(quantity,(real)(fmax((real)0,remaining)/THETA_CONFIG(c,5)));
                         fill=fill&&quantity>0;
                     }
 #endif
@@ -1131,7 +1124,7 @@ void simulate_candidates(
                         for(int k=0;k<3;k++) tracker_values[s*3+k]=0;
                         THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
-                        volume+=(double)q;trades+=1;liqs+=1;
+                        volume+=q;trades+=1;liqs+=1;
                         if(first<0) first=t+1+THETA_BAR_OFFSET;
                         allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                         account_updated=true;
@@ -1211,7 +1204,7 @@ void simulate_candidates(
 #endif
 #if THETA_PARTIAL_LIMIT
                     if(limit) {
-                        double units=nearbyint((double)quantity*(double)THETA_CONFIG(c,5));
+                        real units=nearbyint(quantity*THETA_CONFIG(c,5));
                         if(direction>0) buy_consumed+=units;
                         else sell_consumed+=units;
                     }

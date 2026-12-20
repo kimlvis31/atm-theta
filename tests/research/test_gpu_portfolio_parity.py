@@ -296,10 +296,8 @@ __device__ void strategy_step(const real* prices,const real* analysis,const real
  for(int k=0;k<features;k++)total+=row[k];
  state[0]=total;*direction=1;*target=fmin((real)1,fmax((real)0,total*p[0]));
 }'''
-    half = source.replace('total+=row[k]', 'total=theta_half_add((float)total,(float)row[k])').replace(
-        'total*p[0]', 'theta_half_mul((float)total,(float)p[0])')
     return CUDAStrategy('field_iteration_' + str(width), source, 1, width, 1,
-                        fp16_source=half, fp16_parameter_indices=(0,))
+                        strategy_parameter_indices=(0,))
 
 
 class MixedStrategyLayoutTests(unittest.TestCase):
@@ -311,7 +309,7 @@ class MixedStrategyLayoutTests(unittest.TestCase):
         narrow = _field_iteration_strategy(2)
         wide = replace(narrow,feature_count=3,state_size=2)
         repeated = mixed_strategy((narrow,wide)*25,(SymbolConfig(),)*50)
-        for bits in (16,32,64):
+        for bits in (32,64):
             self.assertEqual(require_strategy_precision(repeated,bits).count('::strategy_step('),2)
         momentum = mixed_strategy((momentum_strategy(),)*4,
             (SymbolConfig(order_type='MARKET'),SymbolConfig(order_type='LIMIT'))*2)
@@ -321,13 +319,13 @@ class MixedStrategyLayoutTests(unittest.TestCase):
         calls = []
         def mutable_factory(original):
             calls.append(original)
-            return narrow.fp16_source+'\n// source revision '+str(len(calls))
+            return narrow.source+'\n// source revision '+str(len(calls))
         dynamic = replace(narrow,fp16_source=mutable_factory)
         selected = mixed_strategy((dynamic,)*4,(SymbolConfig(),)*4)
         self.assertEqual(calls,[])
-        for expected in (4,8):
-            self.assertEqual(require_strategy_precision(selected,16).count('::strategy_step('),4)
-            self.assertEqual(len(calls),expected)
+        for bits in (32,64):
+            self.assertEqual(require_strategy_precision(selected,bits).count('::strategy_step('),1)
+            self.assertEqual(calls,[])
 
     def test_mixed_layout_preserves_component_dimensions_and_keeps_adjusted_pointers_in_bounds(self):
         from research.core.simulation.gpu.engine import SymbolConfig
@@ -449,9 +447,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
  else return;
  handlers[0]=intent;*count=1;
 }'''
-        orders = CUDAStrategy('compilation_orders_fixture',source,1,1,1,contract='orders',max_handlers=2,
-            fp16_source=source.replace('intent.quantity=parameters[0]','intent.quantity=theta_half((float)parameters[0])'),
-            fp16_parameter_indices=(0,))
+        orders = CUDAStrategy('compilation_orders_fixture',source,1,1,1,contract='orders',max_handlers=2)
         narrow = _field_iteration_strategy(2)
         wide = replace(narrow,feature_count=3)
         components = (narrow,wide)*2+(momentum_strategy(),)*2+(orders,)*2
@@ -460,8 +456,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         grouped = mixed_strategy(components,configs)
         # Distinct comments prevent namespace/wrapper sharing while preserving
         # every original callback expression, ABI and reporting metadata.
-        unshared = mixed_strategy(tuple(replace(value,source=value.source+'\n// symbol '+str(index),
-            fp16_source=require_strategy_precision(value,16)+'\n// symbol '+str(index))
+        unshared = mixed_strategy(tuple(replace(value,source=value.source+'\n// symbol '+str(index))
             for index,value in enumerate(components)),configs)
         self.assertEqual(grouped.source.count('::strategy_step('),2)
         self.assertEqual(unshared.source.count('::strategy_step('),4)
@@ -478,10 +473,10 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             timestamps = torch.arange(bars,dtype=torch.int64,device='cuda')*60+1704067200
             liquidity = torch.tensor([[[2.,1.,0.]]*bars]*8,dtype=torch.float64,device='cuda')
             for recorded in (False,True):
-                with self.subTest(precision=bits,recorded=recorded):
+                with self.subTest(engine_precision=(32 if bits==16 else bits),analysis_precision=bits,strategy_parameter_precision=bits,recorded=recorded):
                     def evaluate(strategy):
                         return GPUSimulator().evaluate(prices,analysis,parameters,configs,strategy=strategy,
-                            precision=bits,record_events=recorded,timestamps=timestamps,
+                            engine_precision=(32 if bits==16 else bits),analysis_precision=bits,strategy_parameter_precision=bits,record_events=recorded,timestamps=timestamps,
                             partial_limit_fills=True,liquidity=liquidity)
                     expected,actual = evaluate(unshared),evaluate(grouped)
                     self.assertGreater(actual.field('trade_count').item(),0)
@@ -503,7 +498,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                         for _ in components)
         strategy = mixed_strategy(components, configs)
         for precision in (16, 32, 64):
-            with self.subTest(precision=precision):
+            with self.subTest(engine_precision=(32 if precision==16 else precision),analysis_precision=precision,strategy_parameter_precision=precision):
                 dtype = torch.float64 if precision == 64 else torch.float32
                 prices = torch.full((3, 6, 4), 100., dtype=dtype, device='cuda')
                 analysis = torch.full((3, 6, 3), 1000., dtype=dtype, device='cuda')
@@ -511,7 +506,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                     analysis[index, :, :component.feature_count] = .125
                 candidates = torch.full((1, 3, 1), .125, dtype=dtype, device='cuda')
                 result = GPUSimulator().evaluate(prices, analysis, candidates, configs,
-                    strategy=strategy, precision=precision, record_events=True)
+                    strategy=strategy, engine_precision=(32 if precision==16 else precision),analysis_precision=precision,strategy_parameter_precision=precision, record_events=True)
                 self.assertGreater(result.field('trade_count').item(), 0)
                 self.assertEqual(result.event_states[1, :, 0].cpu().tolist(), [.125, .375, .25])
                 self.assertTrue(bool(torch.isfinite(result.stats).all()))
@@ -528,7 +523,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         strategy = mixed_strategy(components, configs)
         market = marketRows(17)['kline']
         for precision in (16, 32, 64):
-            with self.subTest(precision=precision):
+            with self.subTest(engine_precision=(32 if precision==16 else precision),analysis_precision=precision,strategy_parameter_precision=precision):
                 dtype = torch.float64 if precision == 64 else torch.float32
                 prices = torch.tensor([[row[2:6] for row in market.values()]] * 2, dtype=dtype, device='cuda')
                 analysis = torch.full((2, 17, 2), .25, dtype=dtype, device='cuda')
@@ -538,11 +533,11 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 times = torch.arange(17, device='cuda', dtype=torch.int64) * 60 + 1704067200
                 simulator = GPUSimulator()
                 whole = simulator.evaluate(prices, analysis, parameters, configs, strategy=strategy,
-                    precision=precision, record_events=True, timestamps=times)
+                    engine_precision=(32 if precision==16 else precision),analysis_precision=precision,strategy_parameter_precision=precision, record_events=True, timestamps=times)
                 previous, begin, events, histories, states, trackers = None, 0, [], [], [], []
                 for end in (2, 6, 11, 17):
                     result = simulator.evaluate(prices[:, begin:end], analysis[:, begin:end], parameters, configs,
-                        strategy=strategy, precision=precision, record_events=True, timestamps=times[begin:end],
+                        strategy=strategy, engine_precision=(32 if precision==16 else precision),analysis_precision=precision,strategy_parameter_precision=precision, record_events=True, timestamps=times[begin:end],
                         continuation=previous, return_continuation=end != 17)
                     overlap = int(begin != 0)
                     event = result.events[overlap:].clone()
@@ -575,18 +570,18 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         # Padding is finite but outside half range; the other component does not
         # consume this column. Momentum's quantity also remains protected FP32.
         parameters = torch.tensor([[[.125, 1.e9], [.001, 1.e9]]], dtype=torch.float32, device='cuda')
-        GPUSimulator().evaluate(prices, analysis, parameters, configs, strategy=strategy, precision=16)
+        GPUSimulator().evaluate(prices, analysis, parameters, configs, strategy=strategy, engine_precision=32,analysis_precision=16,strategy_parameter_precision=16)
         invalid = parameters.clone()
         invalid[0, 1, 0] = 0
         with self.assertRaisesRegex(ValueError, 'positive'):
-            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, precision=16)
+            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, engine_precision=32,analysis_precision=16,strategy_parameter_precision=16)
         invalid[0, 1, 0] = 1.e-9
         with self.assertRaisesRegex(ValueError, 'underflows'):
-            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, precision=16)
+            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, engine_precision=32,analysis_precision=16,strategy_parameter_precision=16)
         invalid = parameters.clone()
         invalid[0, 0, 0] = 1.e9
         with self.assertRaisesRegex(ValueError, 'overflows'):
-            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, precision=16)
+            GPUSimulator().evaluate(prices, analysis, invalid, configs, strategy=strategy, engine_precision=32,analysis_precision=16,strategy_parameter_precision=16)
 
 
 class ResearchLegacyNNAStreamingTests(unittest.TestCase):

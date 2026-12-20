@@ -512,7 +512,7 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
-    def testEngine16CandidateConversionProtectsFixedAndVariableFP64MomentumQuantity(self):
+    def testParameter16SelectionKeepsManagedQuantityBeforeEngineConversion(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
         from research.core.simulation.gpu.strategies import momentum_strategy
         quantity=.1234567891
@@ -530,7 +530,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                 simulator=GPUSimulator()
                 objective=SimulationObjective(space,prices,[config],strategy_parameters=('threshold','quantity'),
                     strategy=momentum_strategy(),analysis=analysis,simulator=simulator,initial_balance=1000.1234567891,
-                    engine_precision=16,analysis_precision=16,inference_precision=16,record_metrics=True)
+                    engine_precision=32,analysis_precision=16,strategy_parameter_precision=16,inference_precision=16,record_metrics=True)
                 with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as calls:scores=objective(candidates)
                 self.assertTrue(torch.equal(candidates,original))
                 evaluated=calls.call_args.args[2]
@@ -538,12 +538,12 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                 self.assertTrue(torch.equal(evaluated[:,1],original[:,1]))
                 self.assertFalse(torch.equal(original[:,1],original[:,1].half().double()))
                 reference=simulator.evaluate(prices,analysis,original,[config],strategy=momentum_strategy(),
-                    initial_balance=1000.1234567891,engine_precision=64,analysis_precision=16,inference_precision=16)
+                    initial_balance=1000.1234567891,engine_precision=32,analysis_precision=16,strategy_parameter_precision=16,inference_precision=16)
                 torch.testing.assert_close(scores,score_results(reference,1000.1234567891),rtol=0,atol=0,equal_nan=True)
-                torch.testing.assert_close(reference.positions[:,0,0],original[:,1],rtol=0,atol=0)
+                torch.testing.assert_close(reference.positions[:,0,0],original[:,1].float(),rtol=0,atol=0)
                 self.assertIn(objective.best_evaluated_parameters['strategy']['shared']['quantity'],(quantity,other))
 
-    def testEngine32ObjectiveKeepsOriginalFP64MomentumQuantityAndExternalOrders(self):
+    def testEngine32ObjectiveUsesFP32MomentumQuantityAndExternalOrders(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
         from research.core.simulation.gpu.strategies import momentum_strategy,order_batch_strategy
         quantity,limit=.1234567891,100.1234567891
@@ -578,21 +578,21 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                 self.assertTrue(torch.equal(candidates,original))
                 self.assertEqual(len(observed),1)
                 reference=evaluate(prices,analysis,candidates,[config],strategy=strategy,timestamps=timestamps,
-                    initial_balance=1000.1234567891,engine_precision=64,analysis_precision=32,inference_precision=32)
+                    initial_balance=1000.1234567891,engine_precision=32,analysis_precision=32,inference_precision=32)
                 for name in ('stats','positions'):
                     torch.testing.assert_close(getattr(observed[0],name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
                 torch.testing.assert_close(scores,score_results(reference,1000.1234567891),rtol=0,atol=0,equal_nan=True)
                 single=evaluate(prices,analysis,candidates[:1],[config],strategy=strategy,timestamps=timestamps,
-                    initial_balance=1000.1234567891,engine_precision=64,analysis_precision=32,inference_precision=32,
+                    initial_balance=1000.1234567891,engine_precision=32,analysis_precision=32,inference_precision=32,
                     record_events=True)
                 fills=single.fill_events()
                 self.assertGreater(len(fills),0)
-                self.assertEqual(fills[0]['quantity'],quantity)
-                if strategy.contract=='orders':self.assertEqual(fills[0]['price'],limit)
-                else:self.assertEqual(observed[0].positions[0,0,0].item(),quantity)
+                self.assertEqual(fills[0]['quantity'],float(torch.tensor(quantity,dtype=torch.float32)))
+                if strategy.contract=='orders':self.assertEqual(fills[0]['price'],float(torch.tensor(limit,dtype=torch.float32)))
+                else:self.assertEqual(observed[0].positions[0,0,0].item(),float(torch.tensor(quantity,dtype=torch.float32)))
 
-    def testEngine32ObjectivePreservesFP64AccountsAndMatchesEngine64WithFP32Strategy(self):
-        """Objective entrance retains raw doubles while candidate/strategy work stays FP32."""
+    def testEngine32ObjectivePreservesManagedInputsAndUsesFP32Accounts(self):
+        """Managed inputs are retained and the engine selects FP32 financial arithmetic."""
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
         from research.core.simulation.gpu.strategies import target_strategy
         levels=(100000000.13,100000000.37,100000000.19,100000000.61,
@@ -631,56 +631,43 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(call.args[0].dtype,torch.float64)
         self.assertTrue(torch.equal(call.args[0],prices))
         self.assertEqual(call.args[1].dtype,torch.float32)
-        self.assertEqual(call.args[2].dtype,torch.float32)
+        self.assertEqual(call.args[2].dtype,torch.float64)
         reference=evaluate(prices,analysis,candidates.float(),configs,initial_balance=initial,
-            strategy=target_strategy(),engine_precision=64,analysis_precision=32,inference_precision=32,
+            strategy=target_strategy(),engine_precision=32,analysis_precision=32,inference_precision=32,
             record_events=False)
         for name in ('stats','positions'):
-            self.assertEqual(getattr(observed[0],name).dtype,torch.float64)
+            self.assertEqual(getattr(observed[0],name).dtype,torch.float64 if name=='stats' else torch.float32)
             torch.testing.assert_close(getattr(observed[0],name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
         torch.testing.assert_close(scores,score_results(reference,initial),rtol=0,atol=0,equal_nan=True)
         self.assertGreater(reference.field('trade_count').sum().item(),0)
-        self.assertTrue(bool((reference.positions[...,0]!=reference.positions[...,0].float().double()).any()))
+        self.assertEqual(reference.positions.dtype,torch.float32)
         best=int(scores.argmax())
         self.assertEqual(objective.best_metrics['finalBalance'],reference.field('wallet_balance')[best].item())
         self.assertEqual(objective.best_metrics['nTrades'],int(reference.field('trade_count')[best]))
 
-    def test_explicit_engine16_preserves_fp64_management_and_exports_evaluated_parameters(self):
+    def test_parameter16_preserves_managed_candidates_and_replays_saved_winner(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
-        prices=torch.full((1,4,4),100.,device='cuda',dtype=torch.float64)
+        prices=torch.full((1,4,4),100.,device='cuda',dtype=torch.float32)
         analysis=torch.tensor([[[1.,.5]]*4],device='cuda')
         space=ParameterSpace((ParameterSpec('scale',.3,.3001,decimals=4),),('BTC',))
         candidates=torch.tensor([[.3],[.3001]],device='cuda',dtype=torch.float64)
         original=candidates.clone()
-        objective=SimulationObjective(space,prices,[SymbolConfig(quantity_precision=6)],
-            strategy_parameters=('scale',),analysis=analysis,engine_precision=16,
-            analysis_precision=16,inference_precision=16,record_metrics=True)
+        config=SymbolConfig(quantity_precision=6)
+        objective=SimulationObjective(space,prices,[config],strategy_parameters=('scale',),analysis=analysis,
+            engine_precision=32,analysis_precision=32,strategy_parameter_precision=16,record_metrics=True)
         scores=objective(candidates)
         self.assertTrue(torch.equal(candidates,original))
-        self.assertEqual(objective.best_evaluated_parameters['strategy']['shared']['scale'],
-            float(torch.tensor(.3,dtype=torch.float64).half().double()))
-        effective=objective.best_evaluated_parameters['strategy']['shared']['scale']
-        rerun=GPUSimulator().evaluate(prices,analysis,[[effective]],[SymbolConfig(quantity_precision=6)],
-            engine_precision=64,analysis_precision=16,inference_precision=16,precision=16,
-            initial_balance=1000.,record_events=True)
-        self.assertEqual(rerun.positions.dtype,torch.float64)
+        selected=objective.best_evaluated_parameters['strategy']['shared']['scale']
+        self.assertIn(selected,(.3,.3001))
+        rerun=GPUSimulator().evaluate(prices,analysis,[[selected]],[config],
+            engine_precision=32,analysis_precision=32,strategy_parameter_precision=16,operation='optimization')
+        self.assertEqual(rerun.positions.dtype,torch.float32)
         self.assertEqual(float(score_results(rerun)[0]),float(scores.max()))
         result=ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=1,batch_size=8,max_steps=1),
-            device='cuda',precision=16).run()
-        self.assertEqual(result.records[-1]['tradeParams']['shared']['scale'],effective)
-        self.assertEqual(result.best_evaluated_parameters['strategy']['shared']['scale'],effective)
-        self.assertIn(result.best_parameters['strategy']['shared']['scale'],(.3,.3001))
-        self.assertNotEqual(result.best_parameters,result.best_evaluated_parameters)
-        protected_space=ParameterSpace((ParameterSpec('scale',.2,.8,decimals=4),
-            ParameterSpec('fixed',.125,.125,decimals=4,kind='analysis'),
-            ParameterSpec('period',3,7,decimals=0,kind='analysis'),
-            ParameterSpec('tiny',1e-8,3e-8,decimals=12,kind='analysis')),('BTC',))
-        protected=SimulationObjective(protected_space,prices,[SymbolConfig()],strategy_parameters=('scale',),
-            analysis_builder=lambda parameters:analysis,engine_precision=16,analysis_precision=16,inference_precision=16)
-        raw=torch.tensor([[.3,.125,5.,2e-8]],device='cuda',dtype=torch.float64)
-        converted=protected._engine_candidates(raw)
-        self.assertTrue(torch.equal(converted[:,1:],raw[:,1:]))
-        self.assertNotEqual(converted[0,0].item(),raw[0,0].item())
+            device='cuda',precision=32).run()
+        self.assertEqual(result.best_parameters,result.best_evaluated_parameters)
+        self.assertEqual(result.records[-1]['tradeParams']['shared']['scale'],
+            result.best_parameters['strategy']['shared']['scale'])
 
     def test_thirty_day_plus_one_objective_executes_final_bridge_once(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
@@ -734,7 +721,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                     simulator=GPUSimulator()
                     def evaluate(begin,end,continuation=None,nonfinal=False):
                         return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],candidates,configs,
-                            strategy=strategy,precision=bits,operation='optimization',initial_balance=1000.,
+                            strategy=strategy,engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,operation='optimization',initial_balance=1000.,
                             timestamps=times[begin:end],consider_slippage=True,depth=depth[:,begin:end],
                             partial_limit_fills=True,liquidity=liquidity[:,begin:end],
                             continuation=continuation,return_continuation=nonfinal,_allow_pipeline=False)
@@ -946,8 +933,8 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         for value in (None, 1, 'true'):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError,'partial_limit_fills'):
                 SimulationObjective(space,prices,configs,partial_limit_fills=value,**common)
-        for invalid in (None,liquidity.float(),liquidity[:,:,:2]):
-            with self.assertRaisesRegex(ValueError,'FP64 liquidity'):
+        for invalid in (None,liquidity.to(torch.int64),liquidity[:,:,:2]):
+            with self.assertRaisesRegex(ValueError,'floating liquidity'):
                 SimulationObjective(space,prices,configs,partial_limit_fills=True,liquidity=invalid,**common)
         objective = SimulationObjective(space,prices,configs,partial_limit_fills=True,
             liquidity=liquidity,record_metrics=True,**common)
@@ -955,7 +942,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
             result = ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=3,max_steps=1),
                 device='cuda').run()
         for call in calls.call_args_list:
-            self.assertIs(call.kwargs['liquidity'],liquidity)
+            torch.testing.assert_close(call.kwargs['liquidity'],liquidity.float(),rtol=0,atol=0)
             self.assertIs(call.kwargs['partial_limit_fills'],True)
         best = [[result.best_parameters['strategy']['shared']['scale']]]
         expected = simulator.evaluate(prices,analysis,best,configs,precision=32,
@@ -1039,17 +1026,19 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         space=ParameterSpace((ParameterSpec('scale',.25,.75,decimals=2),),('BTCUSDT',))
         simulator=GPUSimulator()
         objective=SimulationObjective(space,prices,configs,strategy_parameters=['scale'],analysis=analysis,
-            simulator=simulator,precision='FP16',record_metrics=True)
+            simulator=simulator,engine_precision=32,analysis_precision=16,strategy_parameter_precision=16,record_metrics=True)
         with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as evaluate:
             result=ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=2,batch_size=3,max_steps=1),
                 device=prices.device,precision=16).run()
         self.assertGreater(result.evaluations,0)
         self.assertIsNotNone(result.best_metrics)
         for call in evaluate.call_args_list:
-            self.assertEqual(call.kwargs['precision'],16)
+            self.assertEqual(call.kwargs['precision'],32)
+            self.assertEqual(call.kwargs['analysis_precision'],16)
+            self.assertEqual(call.kwargs['strategy_parameter_precision'],16)
             self.assertEqual(call.kwargs['operation'],'optimization')
             self.assertEqual(call.args[0].dtype,torch.float64)
-            self.assertEqual(call.args[2].dtype,torch.float32)
+            self.assertEqual(call.args[2].dtype,torch.float64)
         self.assertIs(type(result.best_score),float)
 
 

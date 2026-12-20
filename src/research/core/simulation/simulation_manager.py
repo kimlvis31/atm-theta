@@ -88,6 +88,7 @@ class SimulationManager:
                                                'precision':                      sim.get('precision'),
                                                'enginePrecision':                sim.get('enginePrecision'),
                                                'analysisPrecision':              sim.get('analysisPrecision'),
+                                               'strategyParameterPrecision':     sim.get('strategyParameterPrecision'),
                                                'inferencePrecision':             sim.get('inferencePrecision',32),
                                                'assets':                         sim['assets'],
                                                'positions':                      sim['positions'],
@@ -169,7 +170,7 @@ class SimulationManager:
                 'result':     activation, 
                 'message':    responseMessage}
     
-    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None):
+    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
         from .inference_precision import resolve_inference_precision
         inferencePrecision = resolve_inference_precision(inferencePrecision)
         if str(device).upper()=='CPU' and inferencePrecision==8:
@@ -177,10 +178,11 @@ class SimulationManager:
         if str(device).upper()=='GPU':
             from .gpu.precision import resolve_precision_groups,announce_precision_adjustments
             groups=resolve_precision_groups('simulation',precision,engine_precision=enginePrecision,
-                analysis_precision=analysisPrecision,inference_precision=inferencePrecision)
+                analysis_precision=analysisPrecision,strategy_parameter_precision=strategyParameterPrecision,inference_precision=inferencePrecision)
             announce_precision_adjustments(groups)
             enginePrecision,analysisPrecision,inferencePrecision=groups.engine,groups.analysis,groups.inference
-        elif enginePrecision is not None or analysisPrecision is not None:
+            strategyParameterPrecision=groups.strategy_parameter
+        elif enginePrecision is not None or analysisPrecision is not None or strategyParameterPrecision is not None:
             raise ValueError('CPU simulation retains its existing engine and indicator precision')
         if type(partialLimitFills) is not bool:
             return {'responseOn': 'ADDREQUEST', 'result': False,
@@ -257,6 +259,7 @@ class SimulationManager:
                'precision':                      precision,
                'enginePrecision':                enginePrecision,
                'analysisPrecision':              analysisPrecision,
+               'strategyParameterPrecision':     strategyParameterPrecision,
                'inferencePrecision':             inferencePrecision,
                'assets':                         assets,
                'positions':                      positions,
@@ -281,6 +284,7 @@ class SimulationManager:
                                        'precision':                      precision,
                                        'enginePrecision':                enginePrecision,
                                        'analysisPrecision':              analysisPrecision,
+                                       'strategyParameterPrecision':     strategyParameterPrecision,
                                        'inferencePrecision':             inferencePrecision,
                                        'assets':                         assets,
                                        'positions':                      positions,
@@ -428,7 +432,7 @@ class SimulationManager:
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)
     
-    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None):
+    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
         #[1]: Source Check
         if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
 
@@ -444,6 +448,7 @@ class SimulationManager:
                                     precision                      = precision,
                                     enginePrecision                = enginePrecision,
                                     analysisPrecision              = analysisPrecision,
+                                    strategyParameterPrecision     = strategyParameterPrecision,
                                     inferencePrecision             = inferencePrecision,
                                     requesterIsMain                = requester == 'MAIN',
                                     partialLimitFills              = partialLimitFills)

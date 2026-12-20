@@ -16,10 +16,10 @@ class PreparedAnalysis:
 
 
 def _price_dtype(analysis_precision, engine_precision):
-    if engine_precision is not None and (type(engine_precision) is not int or engine_precision not in (16,32,64)):
-        raise ValueError('Resolved engine precision must be 16, 32 or 64')
-    # Engine selection changes parameter arithmetic, never market/account data.
-    return torch.float64
+    if engine_precision is not None and (type(engine_precision) is not int or engine_precision not in (32,64)):
+        raise ValueError('Resolved engine precision must be 32 or 64')
+    selected = analysis_precision if engine_precision is None else engine_precision
+    return torch.float64 if selected==64 else torch.float32
 
 
 def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval = 0,
@@ -104,8 +104,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
             raise ValueError('Simulation decisions require completed canonical raw bars')
         tensors = {name: torch.tensor([[float('nan') if value is None else value
                     for value in raw[name][key][:width]] for key in timestamps],
-                    dtype = torch.float64 if (ivp and name == 'kline') or (price_dtype==torch.float64 and
-                        (name=='kline' or include_depth and name=='depth')) else dtype, device = device) for name, width in widths.items()}
+                    dtype = price_dtype, device = device) for name, width in widths.items()}
         sources = {name: torch.tensor([raw[name][key][width + 1] for key in timestamps],
                     dtype = torch.int64, device = device) for name, width in widths.items()}
         decision = torch.tensor([raw['kline'][key][1] for key in timestamps], dtype = torch.int64, device = device)
@@ -115,9 +114,9 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
         if include_depth:
             depth_outputs.append(torch.cat((tensors['depth'][:,2:14].to(dtype=price_dtype),
                                             sources['depth'][:,None].to(price_dtype)),dim=1))
-        # Analysis retains its own carrier and aggregation arithmetic. Casting
-        # a previously quantized FP32 price back to double cannot recover it.
-        ivp_tensors = {'kline':tensors['kline']} if ivp and dtype!=torch.float64 else None
+        # IVP converts the engine-rounded kline into its existing grid carrier.
+        # Ordinary analysis receives the same engine-rounded market inputs.
+        ivp_tensors = {'kline':tensors['kline'].to(dtype=torch.float64)} if ivp and dtype!=torch.float64 else None
         tensors = {name:value.to(dtype=dtype) for name,value in tensors.items()}
         market, closes, opens, ivp_market = {}, {}, {}, {}
         for interval in intervals:

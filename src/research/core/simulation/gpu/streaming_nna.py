@@ -96,7 +96,7 @@ class StreamingNNA:
     Score conversion itself is stateless in the established score_nna kernel.
     """
     def __init__(self, precisions, features_by_symbol, *, analysis_parameters = None,
-                 models = None, precision = 64, device = 'cuda', max_bytes = None):
+                 models = None, precision = 64, device = 'cuda', max_bytes = None, engine_precision = None):
         from .streaming import StreamingAnalysis
         from .market_memory import resolve_memory_budget
         max_bytes = resolve_memory_budget(max_bytes,device)
@@ -115,7 +115,7 @@ class StreamingNNA:
             raise MemoryError('Streaming NNA retained windows exceed the memory budget')
         self.retained_bytes = retained * 3
         self.inputs = StreamingAnalysis(precisions, self.dependencies, precision = precision,
-                                       device = device, max_bytes = max_bytes // 2)
+                                       device = device, max_bytes = max_bytes // 2, engine_precision = engine_precision)
         self.history = {}
         self.last_batch_capacity = {}
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'

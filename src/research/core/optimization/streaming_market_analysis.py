@@ -93,13 +93,13 @@ class StreamingMarketAnalysis:
         scalar_bytes = 8 if precision==64 else 4
         price_bytes = 8 if self.price_dtype==torch.float64 else 4
         self.output_bytes_per_row = len(self.symbols)*((4+(13 if include_depth else 0))*price_bytes+self.feature_count*scalar_bytes+
-                                                       (24 if partial_limit_fills else 0))+8
+                                                       (3*price_bytes if partial_limit_fills else 0))+8
         # Reserve separate space for the returned history and the next prepared
         # chunk's staging/aggregation/continuation workspace. Kernels retain
         # their existing, stricter per-module IVP/NNA/lookback budget checks.
         from ..simulation.gpu.analysis import _TABLE_COLUMNS
         self.input_bytes_per_row = sum((sum(_TABLE_COLUMNS[name] for name in tables)*3+self.feature_count+4)*
-            (8 if precision==64 or self.price_dtype==torch.float64 or any(feature.analysis=='IVP' for feature in self.features[symbol]) else 4)
+            (8 if precision==64 or self.price_dtype==torch.float64 else 4)
             for symbol,tables in self.raw.items())
         self._iteration_lock = threading.Lock()
 
@@ -136,7 +136,7 @@ class StreamingMarketAnalysis:
                 if not required.issubset(self.raw[symbol]):
                     raise ValueError('Streaming market lacks required inputs for '+symbol+': '+str(sorted(required-set(self.raw[symbol]))))
             estimate = sum((sum(_TABLE_COLUMNS[name] for name in self.raw[symbol])*3+len(features)+4)*
-                (8 if self.precision==64 or state.get('price_dtype')==torch.float64 or any(feature.analysis=='IVP' for feature in features) else 4)
+                (8 if self.precision==64 or state.get('price_dtype')==torch.float64 else 4)
                 for symbol,features in selected.items())
             estimates.append(estimate)
             capacity = min(capacity,budget//max(1,estimate))
@@ -196,7 +196,7 @@ class StreamingMarketAnalysis:
                 prepared.cuda_timestamps = stage_values(keys,dtype=torch.int64,device=prepared.prices.device)
                 prepared.liquidity = None
                 if self.partial_limit_fills:
-                    packed = torch.empty((len(self.symbols),end-begin,3),dtype=torch.float64,pin_memory=True)
+                    packed = torch.empty((len(self.symbols),end-begin,3),dtype=self.price_dtype,pin_memory=True)
                     rows = packed.numpy()
                     for index,symbol in enumerate(self.symbols):
                         rows[index] = raw[symbol]['kline'].rows[:,(7,9,12)]

@@ -231,7 +231,7 @@ class SelectedMarketBuilder:
             name = self.bindings[symbol].name
             if name == 'sma':
                 sma = values[index, :, 0].clone()
-                values[index, :, 0] = torch.where(prices[index, :, 3].to(dtype=values.dtype) >= sma, 1.0, -1.0)
+                values[index, :, 0] = torch.where(prices[index, :, 3] >= sma.to(dtype=prices.dtype), 1.0, -1.0)
                 values[index, :, 1] = torch.isfinite(sma).to(values.dtype)
             elif name == 'target':
                 times, external = self.external[symbol]

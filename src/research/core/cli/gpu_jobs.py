@@ -40,7 +40,7 @@ def _job_precision_groups(data,kind,*,announce=False):
     from ..simulation.gpu.precision import resolve_precision,resolve_precision_groups,announce_precision_adjustments
     legacy=resolve_precision(kind,data.get('precision',32))
     groups=resolve_precision_groups(kind,legacy,engine_precision=data.get('enginePrecision'),
-        analysis_precision=data.get('analysisPrecision'),inference_precision=data.get('inferencePrecision'))
+        analysis_precision=data.get('analysisPrecision'),strategy_parameter_precision=data.get('strategyParameterPrecision'),inference_precision=data.get('inferencePrecision'))
     if announce:
         announce_precision_adjustments(groups)
     return groups
@@ -68,9 +68,8 @@ def _require_job_precision(job, kind):
         require_precision(kind,groups.engine)
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():
-        require_strategy_precision(component, groups.analysis)
-    # The selection is a parameter/analysis grade. Financial arithmetic always
-    # requires an actual FP64 device path, including enginePrecision=32.
+        require_strategy_precision(component, groups.engine)
+    # Financial arithmetic uses the selected engine format; statistics stay FP64.
     require_precision('simulation',groups.engine_carrier)
     job['input'].pop('memoryLimitMiB',None)
     _bind_account_symbols(job)
@@ -126,8 +125,8 @@ def prepare(project, name, kind):
     if not path.is_relative_to(base):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
-    requested_precisions={name:data.get(name) for name in ('precision','enginePrecision','analysisPrecision','inferencePrecision')}
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','inferencePrecision'}
+    requested_precisions={name:data.get(name) for name in ('precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision')}
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     data.pop('memoryLimitMiB',None)
@@ -260,7 +259,7 @@ def _load_arrays(job, should_stop = None):
         return array
     def tensor(array, selected_dtype = None, financial_field = None):
         selected_dtype = dtype if selected_dtype is None else selected_dtype
-        if financial_field is not None and array.dtype.kind=='f' and array.dtype.itemsize<8:
+        if financial_field is not None and selected_dtype==torch.float64 and array.dtype.kind=='f' and array.dtype.itemsize<8:
             note=(financial_field+' input was '+str(array.dtype)+
                   '; promoted to FP64, but precision already lost in the input cannot be recovered.')
             notes=job.setdefault('_inputPrecisionNotes',[])
@@ -278,7 +277,7 @@ def _load_arrays(job, should_stop = None):
     if data.get('partialLimitFills'):
         if 'liquidity' not in paths:
             raise ValueError('partialLimitFills requires explicit data.liquidity for local arrays')
-        job['_liquidity'] = tensor(load(paths['liquidity']), torch.float64,financial_field='liquidity')
+        job['_liquidity'] = tensor(load(paths['liquidity']), price_dtype,financial_field='liquidity')
         if job['_liquidity'].ndim == 2:
             job['_liquidity'] = job['_liquidity'].unsqueeze(0)
     if 'depth' in paths:
@@ -304,7 +303,7 @@ def _load_arrays(job, should_stop = None):
     strategy=job.get('_strategy') or spec.build(job['project'])
     protected_features=any(getattr(component,'protected_feature_indices',()) for component in
                            (getattr(strategy,'symbol_strategies',()) or (strategy,)))
-    analysis_input_dtype=torch.float64 if protected_features else dtype
+    analysis_input_dtype=torch.float64 if protected_features and groups.engine==64 else dtype
     raw_by_symbol = {}
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
@@ -470,7 +469,7 @@ class GPUJobs:
                     consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'),
                     **({'partial_limit_fills': True, 'liquidity': job.get('_liquidity')} if data.get('partialLimitFills') else {}),
                     precision=bits, operation='simulation',engine_precision=groups.engine,
-                    analysis_precision=groups.analysis,inference_precision=groups.inference)
+                    analysis_precision=groups.analysis,strategy_parameter_precision=groups.strategy_parameter,inference_precision=groups.inference)
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
                 output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits),
@@ -603,7 +602,7 @@ class OptimizationJobs:
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
             timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope,
-            engine_precision=groups.engine,analysis_precision=groups.analysis,inference_precision=groups.inference,
+            engine_precision=groups.engine,analysis_precision=groups.analysis,strategy_parameter_precision=groups.strategy_parameter,inference_precision=groups.inference,
             **({'market_stream': stream} if stream is not None else {}))
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
