@@ -37,75 +37,44 @@ __device__ __forceinline__ bool ah_native_NAME(float a,float b) {
 '''.replace('NAME',name))
     pieces.append(r'''
 __device__ __forceinline__ int ah_exponent(float value) {
-    unsigned int magnitude=__float_as_uint(value)&0x7fffffffU;
-    unsigned int exponent=magnitude>>23;
-    if(exponent) return exponent==255 ? 0 : (int)exponent-126;
-    return magnitude ? -117-__clz(magnitude) : 0;
-}
-__device__ __forceinline__ float ah_scale(float value,int shift) {
-    unsigned int bits=__float_as_uint(value),exponent=(bits>>23)&255U;
-    int selected=(int)exponent+shift;
-    if(exponent>0 && exponent<255 && selected>0 && selected<255)
-        return __uint_as_float((bits&0x807fffffU)|((unsigned int)selected<<23));
-    // Preserve IEEE subnormal rounding, overflow and signed zero exactly.
-    return ldexpf(value,shift);
-}
-__device__ __forceinline__ bool ah_direct(float value) {
-    unsigned int magnitude=__float_as_uint(value)&0x7fffffffU;
-    return magnitude==0 || (magnitude>=0x38800000U && magnitude<=0x477fe000U);
+    int exponent=0;
+    frexpf(fabsf(value),&exponent);
+    return exponent;
 }
 __device__ __forceinline__ float ah_round(float value) {
     if(!isfinite(value)) return value;
-    if(ah_direct(value)) return ah_native_round(value);
     int exponent=ah_exponent(value);
-    return ah_scale(ah_native_round(ah_scale(value,-exponent)),exponent);
+    return ldexpf(ah_native_round(ldexpf(value,-exponent)),exponent);
 }
 __device__ __forceinline__ float ah_add(float a,float b) {
     if(!isfinite(a)||!isfinite(b)) return a+b;
-    if(ah_direct(a)&&ah_direct(b)) {
-        float result=ah_native_add(a,b);
-        if(ah_direct(result)) return result;
-    }
     int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ah_scale(ah_native_add(ah_scale(a,-exponent),ah_scale(b,-exponent)),exponent);
+    return ldexpf(ah_native_add(ldexpf(a,-exponent),ldexpf(b,-exponent)),exponent);
 }
 __device__ __forceinline__ float ah_sub(float a,float b) {
     if(!isfinite(a)||!isfinite(b)) return a-b;
-    if(ah_direct(a)&&ah_direct(b)) {
-        float result=ah_native_sub(a,b);
-        if(ah_direct(result)) return result;
-    }
     int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ah_scale(ah_native_sub(ah_scale(a,-exponent),ah_scale(b,-exponent)),exponent);
+    return ldexpf(ah_native_sub(ldexpf(a,-exponent),ldexpf(b,-exponent)),exponent);
 }
 __device__ __forceinline__ float ah_mul(float a,float b) {
     if(!isfinite(a)||!isfinite(b)) return a*b;
-    if(ah_direct(a)&&ah_direct(b)) {
-        float result=ah_native_mul(a,b);
-        if(ah_direct(result)&&(result!=0||a==0||b==0)) return result;
-    }
     int ea=ah_exponent(a),eb=ah_exponent(b);
-    return ah_scale(ah_native_mul(ah_scale(a,-ea),ah_scale(b,-eb)),ea+eb);
+    return ldexpf(ah_native_mul(ldexpf(a,-ea),ldexpf(b,-eb)),ea+eb);
 }
 // PTX has no scalar f16 divide/sqrt/transcendental instructions. These use
 // half-valued operands and a rounded half result around the FP32 primitive.
 __device__ __forceinline__ float ah_div(float a,float b) {
     if(!isfinite(a)||!isfinite(b)||b==0) return a/b;
-    if(ah_direct(a)&&ah_direct(b)) {
-        float result=ah_native_round(ah_native_round(a)/ah_native_round(b));
-        if(ah_direct(result)&&(result!=0||a==0)) return result;
-    }
     int ea=ah_exponent(a),eb=ah_exponent(b);
-    float qa=ah_native_round(ah_scale(a,-ea)),qb=ah_native_round(ah_scale(b,-eb));
-    return ah_scale(ah_native_round(qa/qb),ea-eb);
+    float qa=ah_native_round(ldexpf(a,-ea)),qb=ah_native_round(ldexpf(b,-eb));
+    return ldexpf(ah_native_round(qa/qb),ea-eb);
 }
 __device__ __forceinline__ float ah_sqrt(float value) {
     if(!isfinite(value)||value<0) return sqrtf(value);
-    if(ah_direct(value)) return ah_native_round(sqrtf(ah_native_round(value)));
     int exponent=ah_exponent(value);
-    float mantissa=ah_scale(value,-exponent);
+    float mantissa=ldexpf(value,-exponent);
     if(exponent%2!=0){mantissa*=2;exponent-=1;}
-    return ah_scale(ah_native_round(sqrtf(ah_native_round(mantissa))),exponent/2);
+    return ldexpf(ah_native_round(sqrtf(ah_native_round(mantissa))),exponent/2);
 }
 __device__ __forceinline__ float ah_abs(float value) {return ah_round(fabsf(value));}
 __device__ __forceinline__ float ah_exp(float value) {return ah_round(expf(ah_round(value)));}
@@ -119,9 +88,8 @@ __device__ __forceinline__ float ah_pow(float a,float b) {
         pieces.append('''
 __device__ __forceinline__ bool ah_NAME(float a,float b) {
     if(!isfinite(a)||!isfinite(b)) return a OP b;
-    if(ah_direct(a)&&ah_direct(b)) return ah_native_NAME(a,b);
     int exponent=ah_exponent(fmaxf(fabsf(a),fabsf(b)));
-    return ah_native_NAME(ah_scale(a,-exponent),ah_scale(b,-exponent));
+    return ah_native_NAME(ldexpf(a,-exponent),ldexpf(b,-exponent));
 }
 '''.replace('NAME',name).replace('OP',operator))
     pieces.append(r'''
