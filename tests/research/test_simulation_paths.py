@@ -1293,3 +1293,179 @@ class GPUStreamingNNAGroupedClockTests(unittest.TestCase):
             torch.testing.assert_close(observed['current'][0], observed['689a44d'][0], rtol=0, atol=0, equal_nan=True)
             torch.testing.assert_close(observed['current'][1], observed['689a44d'][1], rtol=0, atol=0, equal_nan=True)
             self.assertLess(sum(calls['current']), sum(calls['689a44d']))
+
+
+class GPUStreamingOutputOwnershipTests(unittest.TestCase):
+    def _cuda(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        return torch
+
+    def test_final_symbol_slices_match_independent_histories_and_release_sources(self):
+        import weakref
+        torch = self._cuda()
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import PRECISIONS, marketRows
+        class Model:
+            def getInputs(self):
+                return [dict(source='raw', target='kline', field='CLOSEPRICE', normalization='minmax')]
+            def getNKlines(self): return 4
+            def getDevice(self): return 'cuda'
+            def forward(self, inputData): return inputData[:, -1, :1] * .25 + .5
+        specs = (FeatureSpec('close',0,'kline',5,closed=False),
+                 FeatureSpec('sma',0,'indicator','SMA','SMA',(('nSamples',3),)),
+                 FeatureSpec('forming',1,'indicator','EMA','EMA',(('nSamples',3),),closed=False),
+                 FeatureSpec('closed',1,'closed',0),
+                 FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','saved'),),closed=False))
+        symbols = tuple('TEST'+str(index) for index in range(5))
+        rows = marketRows(bars=39,missing=True)
+        raw = {symbol:copy.deepcopy(rows) for symbol in symbols}
+        for index,symbol in enumerate(symbols):
+            for row in raw[symbol]['kline'].values():
+                if row[5] is not None:
+                    row[5] += index * .01
+        def chunk(start,stop):
+            return {symbol:{name:{stamp:row for stamp,row in table.items() if start*60<=stamp<stop*60}
+                            for name,table in raw[symbol].items()} for symbol in symbols}
+        for precision in (16,32,64):
+            with self.subTest(precision=precision):
+                many = StreamingAnalysis({symbol:PRECISIONS for symbol in symbols},
+                    {symbol:specs for symbol in symbols},precision=precision,include_depth=True,models={'saved':Model()})
+                singles = [StreamingAnalysis({symbol:PRECISIONS},{symbol:specs},precision=precision,
+                    include_depth=True,models={'saved':Model()}) for symbol in symbols]
+                sources,host = [],[]
+                original_prepare,original_transfer = many._prepare_symbol,many._transfer_market
+                def observe(*args):
+                    self.assertTrue(all(reference() is None for reference in sources))
+                    self.assertTrue(all(reference() is None for reference in host))
+                    output = original_prepare(*args)
+                    sources[:] = [weakref.ref(value) for value in output if value is not None]
+                    return output
+                def transfer(packed):
+                    host[:] = [weakref.ref(value) for table in packed for value in table.values()]
+                    return original_transfer(packed)
+                start = 0
+                retained = []
+                try:
+                    with mock.patch.object(many,'_prepare_symbol',new=observe), \
+                         mock.patch.object(many,'_transfer_market',new=transfer):
+                        for stop in (1,8,21,39):
+                            current = chunk(start,stop)
+                            actual = many.prepare(current)
+                            expected = [engine.prepare({symbol:current[symbol]}) for symbol,engine in zip(symbols,singles)]
+                            for name in ('prices','features','depth'):
+                                values = getattr(actual,name)
+                                self.assertTrue(values.is_contiguous())
+                                self.assertEqual(values.dtype,torch.float64 if precision==64 else torch.float32)
+                                torch.testing.assert_close(values,torch.cat([getattr(value,name) for value in expected]),
+                                    rtol=0,atol=0,equal_nan=True)
+                            # A previous PreparedAnalysis remains independent;
+                            # the next prepare must never overwrite its storage.
+                            retained.append((actual,actual.features.clone()))
+                            for previous,snapshot in retained:
+                                torch.testing.assert_close(previous.features,snapshot,rtol=0,atol=0,equal_nan=True)
+                            start = stop
+                    self.assertTrue(all(reference() is None for reference in sources+host))
+                finally:
+                    many.clear()
+                    for engine in singles:
+                        engine.clear()
+
+    def test_later_symbol_failure_joins_writers_before_releasing_final_arrays(self):
+        torch = self._cuda()
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import PRECISIONS, marketRows
+        symbols = ('FIRST','SECOND','THIRD')
+        features = {symbol:(FeatureSpec('close',0,'kline',5,closed=False),) for symbol in symbols}
+        engine = StreamingAnalysis({symbol:PRECISIONS for symbol in symbols},features,precision=64)
+        original = engine._prepare_symbol
+        def fail_later(symbol,*args):
+            result = original(symbol,*args)
+            if symbol == 'THIRD':
+                raise RuntimeError('Observed late-symbol failure')
+            return result
+        try:
+            with mock.patch.object(engine,'_prepare_symbol',side_effect=fail_later):
+                with self.assertRaisesRegex(RuntimeError,'Observed late-symbol failure'):
+                    engine.prepare({symbol:marketRows(bars=17) for symbol in symbols})
+            self.assertIsNone(engine.last_timestamp)
+            self.assertTrue(all(stream.query() for stream in engine._streams.values()))
+        finally:
+            engine.clear()
+
+    def test_mismatched_feature_widths_fail_before_processing_without_broadcast(self):
+        self._cuda()
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import PRECISIONS,marketRows
+        close = FeatureSpec('close',0,'kline',5,closed=False)
+        engine = StreamingAnalysis({'FIRST':PRECISIONS,'SECOND':PRECISIONS},
+            {'FIRST':(close,FeatureSpec('closed',0,'closed',0)),'SECOND':(close,)},precision=64)
+        try:
+            with mock.patch.object(engine,'_prepare_symbol',wraps=engine._prepare_symbol) as prepare:
+                with self.assertRaisesRegex(ValueError,'identical feature widths'):
+                    engine.prepare({'FIRST':marketRows(bars=3),'SECOND':marketRows(bars=3)})
+                self.assertEqual(prepare.call_count,0)
+            self.assertIsNone(engine.first_timestamp)
+            self.assertIsNone(engine.last_timestamp)
+        finally:
+            engine.clear()
+
+    def test_overlap_releases_unobserved_preparation_without_mutating_observers(self):
+        import weakref
+        torch = self._cuda()
+        from research.core.simulation.simulation import Simulation
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.market_input import array_payload,build_dense_raw
+        from test_gpu_analysis import marketRows
+        original_prepare,original_evaluate = StreamingAnalysis.prepare,GPUSimulator.evaluate
+        for observed in (False,True):
+            with self.subTest(retained_observer=observed):
+                params = _configuration(ticks=32,slippage=True)
+                params.update(device='GPU',precision=64,partialLimitFills=True)
+                params['tradeConfigurations']['PASSIVE'].update(strategyType='example_momentum',
+                    strategyParams={'threshold':.0001,'quantity':.001})
+                simulation = Simulation(str(_PROJECT),0,_MemoryIPC({}),creationTime=_BEGIN,**params)
+                simulation.start()
+                self.assertEqual(simulation.getStatus(),'PROCESSING',simulation._Simulation__errorMsg)
+                references,held,original_sizes = [],[],[]
+                evaluations = []
+                def prepare(owner,raw):
+                    result = original_prepare(owner,raw)
+                    references[:] = [weakref.ref(result),weakref.ref(result.prices),weakref.ref(result.features)]
+                    if observed:
+                        held.append(result)
+                        original_sizes.append((result.prices.shape,result.features.shape,result.features.clone()))
+                    return result
+                def evaluate(owner,*args,**kwargs):
+                    if not observed:
+                        self.assertIsNone(references[0]())
+                        if evaluations:
+                            self.assertIsNone(references[1]())
+                            self.assertIsNone(references[2]())
+                    result = original_evaluate(owner,*args,**kwargs)
+                    evaluations.append(result.stats.clone())
+                    return result
+                rows = marketRows(bars=32)
+                try:
+                    with mock.patch.object(StreamingAnalysis,'prepare',new=prepare), \
+                         mock.patch.object(GPUSimulator,'evaluate',new=evaluate):
+                        for start,stop in ((0,16),(16,32)):
+                            begin,end = _BEGIN+start*60,_BEGIN+stop*60-1
+                            payload = {name:[array_payload(([row[0]+_BEGIN,row[1]+_BEGIN,*row[2:]]
+                                for stamp,row in table.items() if start*60<=stamp<stop*60),name)] for name,table in rows.items()}
+                            dense = build_dense_raw({_SYMBOL:{'GR':(_BEGIN,_BEGIN+32*60-1)}},begin,end,{_SYMBOL:payload})
+                            simulation._Simulation__buildGPUReplay(dense,final=stop==32)
+                            self.assertEqual(simulation._Simulation__gpuReplay['overlap'],0 if start==0 else 1)
+                            simulation._Simulation__gpuReplay = None
+                    self.assertEqual(len(evaluations),2)
+                    for result,(price_shape,feature_shape,snapshot) in zip(held,original_sizes):
+                        self.assertEqual(result.prices.shape,price_shape)
+                        self.assertEqual(result.features.shape,feature_shape)
+                        torch.testing.assert_close(result.features,snapshot,rtol=0,atol=0,equal_nan=True)
+                finally:
+                    simulation._Simulation__releaseGPUInputs()

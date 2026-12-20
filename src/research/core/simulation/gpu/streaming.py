@@ -372,6 +372,9 @@ class StreamingAnalysis:
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         if tuple(raw_by_symbol) != self.symbols:
             raise ValueError('Streaming symbols or their order changed')
+        feature_count = len(self.features[self.symbols[0]])
+        if any(len(self.features[symbol]) != feature_count for symbol in self.symbols):
+            raise ValueError('Streaming symbols require identical feature widths')
         from .market_input import DenseMarketTable
         first_table = raw_by_symbol[self.symbols[0]]['kline']
         timestamps = first_table.timestamps if isinstance(first_table, DenseMarketTable) else tuple(sorted(first_table))
@@ -390,9 +393,14 @@ class StreamingAnalysis:
         if not hasattr(self, '_streams'):
             pool = tuple(torch.cuda.Stream(device=self.device) for _ in range(min(4, len(self.symbols)))) if len(self.symbols) > 1 else ()
             self._streams = {symbol: pool[index % len(pool)] for index, symbol in enumerate(self.symbols)} if pool else {}
-        outputs, used = [], []
+        prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.dtype, device=self.device)
+        features = torch.empty((len(self.symbols), len(timestamps), feature_count),
+                               dtype=self.dtype, device=self.device)
+        depth = torch.empty((len(self.symbols), len(timestamps), 13), dtype=self.dtype,
+                            device=self.device) if self.include_depth else None
+        used = []
         try:
-            for symbol in self.symbols:
+            for symbol_index, symbol in enumerate(self.symbols):
                 # Host packing for the next symbol overlaps prior CUDA analysis.
                 raw = raw_by_symbol[symbol]
                 packed = self._pack_market(raw, self.features[symbol], timestamps)
@@ -402,18 +410,34 @@ class StreamingAnalysis:
                     used.append(stream)
                 with torch.cuda.stream(stream):
                     tables, sources = self._transfer_market(packed)
+                    # The pinned allocator tracks the enqueued H2D copies. No
+                    # host buffer is overwritten/reused while its copy is live.
+                    packed = None
                     output = self._prepare_symbol(symbol, raw, timestamps, tables, sources, scores)
-                    outputs.append(output)
+                    if output[0].shape != prices[symbol_index].shape or output[1].shape != features[symbol_index].shape:
+                        raise ValueError('Streaming symbol outputs must match the final price and feature shapes')
+                    if depth is not None and (output[2] is None or output[2].shape != depth[symbol_index].shape):
+                        raise ValueError('Streaming symbol depth must match the final depth shape')
+                    # Symbols own disjoint final slices. Recording each writer
+                    # also protects the destination if a later symbol raises.
+                    prices.record_stream(stream)
+                    features.record_stream(stream)
+                    prices[symbol_index].copy_(output[0])
+                    features[symbol_index].copy_(output[1])
+                    if depth is not None:
+                        depth.record_stream(stream)
+                        depth[symbol_index].copy_(output[2])
+                    # Source tensors are consumed on their producer stream;
+                    # retain no full per-symbol output list until a final stack.
+                    output = tables = sources = None
             for stream in used:
                 caller.wait_stream(stream)
-            for output in outputs:
-                for tensor in output:
-                    if tensor is not None:
-                        tensor.record_stream(caller)
-            prices, features, depths = zip(*outputs)
+            for tensor in (prices, features, depth):
+                if tensor is not None:
+                    tensor.record_stream(caller)
             self.last_timestamp = timestamps[-1]
-            self.depth = torch.stack(depths) if self.include_depth else None
-            result = PreparedAnalysis(self.symbols, timestamps, torch.stack(prices), torch.stack(features))
+            self.depth = depth
+            result = PreparedAnalysis(self.symbols, timestamps, prices, features)
             result.depth = self.depth
             return result
         except BaseException as error:

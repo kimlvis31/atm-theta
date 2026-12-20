@@ -428,6 +428,176 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertNotIn('private-control-key', output.getvalue())
 
 
+class _LedgerAB:
+    """Opt-in, engine-only ABBA using identical inputs from one real replay."""
+    def __init__(self, test):
+        import inspect
+        from research.core.simulation.gpu.engine import GPUSimulator
+        self.test = test
+        self.code = GPUSimulator.evaluate.__code__
+        self.names = tuple(inspect.signature(GPUSimulator.evaluate).parameters)[1:]
+        self.calls = 0
+        self.active = False
+
+    def start(self):
+        import sys
+        self.previous_profile = sys.getprofile()
+        self.active = True
+        sys.setprofile(self.observe)
+
+    def stop(self):
+        if self.active:
+            import sys
+            sys.setprofile(self.previous_profile)
+            self.active = False
+
+    def observe(self, frame, event, result):
+        if self.previous_profile:
+            self.previous_profile(frame, event, result)
+        if frame.f_code is not self.code:
+            return
+        if event == 'call':
+            self.calls += 1
+            self.inputs = {name:frame.f_locals[name] for name in self.names}
+        elif event == 'return' and result is not None:
+            self.plan = {name:frame.f_locals.get(name) for name in ('split_account_history','compact','pipelined','block_size')}
+
+    def run(self):
+        import ctypes
+        import hashlib
+        import inspect
+        import subprocess
+        import sys
+        import types
+        import numpy as np
+        import torch
+        from research.core.simulation.gpu import engine, runtime
+        self.stop()
+        test = self.test
+        test.assertEqual(self.calls, 1, 'Ledger AB requires exactly one original evaluate call')
+        test.assertEqual(tuple(self.inputs['prices'].shape), (50,1440,4))
+        test.assertEqual(self.inputs['analysis'].shape[:2], (50,1440))
+        test.assertEqual(self.inputs['precision'], 64)
+        test.assertEqual(self.inputs['operation'], 'simulation')
+        test.assertTrue(self.inputs['record_events'])
+        test.assertFalse(self.inputs['partial_limit_fills'])
+        test.assertTrue(self.inputs['consider_slippage'])
+        test.assertEqual(sum(config.isolated for config in self.inputs['configs']),25)
+        test.assertIsNone(self.inputs['continuation'])
+        test.assertFalse(self.inputs['return_continuation'])
+        test.assertTrue(all(c.order_type == 'MARKET' for c in self.inputs['configs']))
+        revision = '17ad6e9'
+        directory = 'src/research/core/simulation/gpu/'
+        def blob(name):
+            return subprocess.check_output(['git','show',revision+':'+directory+name], cwd=PROJECT).decode('utf-8-sig')
+        historical = {name:blob(name) for name in ('engine.py','simulation.cu','orders.cuh')}
+        # Only this separately loaded module's Path reads historical CUDA blobs.
+        # No source text, live module, operational object, or pathlib global is patched.
+        class HistoricalPath:
+            def __init__(self, value): self.path = Path(value)
+            def with_name(self, name): return HistoricalPath(self.path.with_name(name))
+            def read_text(self, **options):
+                if self.path.parent == Path(engine.__file__).parent and self.path.name in ('simulation.cu','orders.cuh'):
+                    return historical[self.path.name]
+                return self.path.read_text(**options)
+            def __getattr__(self, name): return getattr(self.path, name)
+        module_name = 'research.core.simulation.gpu._ledger_ab_17ad6e9'
+        test.assertNotIn(module_name, sys.modules)
+        previous = types.ModuleType(module_name)
+        previous.__file__, previous.__package__ = engine.__file__, engine.__package__
+        sys.modules[module_name] = previous
+        try:
+            exec(compile(historical['engine.py'], 'git:17ad6e9/engine.py', 'exec'), previous.__dict__)
+            previous.Path = HistoricalPath
+            test.assertEqual(tuple(inspect.signature(previous.GPUSimulator.evaluate).parameters)[1:], self.names)
+            implementations = {'A_previous':previous.GPUSimulator(), 'B_current':engine.GPUSimulator()}
+            def input_digest():
+                digest = hashlib.sha256()
+                for name,value in self.inputs.items():
+                    digest.update(name.encode())
+                    if isinstance(value,torch.Tensor):
+                        digest.update(str((value.shape,value.dtype)).encode())
+                        digest.update(value.detach().cpu().numpy().tobytes())
+                    else:
+                        digest.update(repr(value).encode())
+                return digest.hexdigest()
+            initial_digest = input_digest()
+            def snapshot(result):
+                active = (result.events[...,0] != 0).any(-1)
+                return {name:value.detach().cpu().clone() for name,value in (
+                    ('stats',result.stats), ('positions',result.positions), ('events',result.events),
+                    ('account_history',result.account_history), ('event_states',result.event_states[active]),
+                    ('event_tracker',result.event_tracker[active]))}
+            def compare(actual, expected):
+                for name in expected:
+                    torch.testing.assert_close(actual[name],expected[name],rtol=0,atol=0,equal_nan=True,msg=name)
+            def output_digest(output):
+                digest = hashlib.sha256()
+                for name,value in output.items():
+                    array = value.numpy().copy()
+                    array[np.isnan(array)] = np.nan
+                    array[array == 0] = 0  # Canonicalize numerical zero only.
+                    digest.update(name.encode())
+                    digest.update(array.tobytes())
+                return digest.hexdigest()
+            print('LEDGER_AB_SCOPE', 'DIAGNOSTIC ONLY; engine evaluation on reused real input; excludes DB, analysis, reports and saving',
+                  'original_fixture_and_saved_result_are_not_speed_measurements', 'plan',self.plan,
+                  'input_sha256',initial_digest,flush=True)
+            reference = None
+            timings = dict.fromkeys(implementations)
+            timings = {name:[] for name in timings}
+            for warm,order in ((True,tuple(implementations)),(False,('A_previous','B_current','B_current','A_previous'))):
+                for name in order:
+                    torch.cuda.synchronize()
+                    base = torch.cuda.memory_allocated()
+                    torch.cuda.reset_peak_memory_stats()
+                    tick = time.perf_counter()
+                    result = implementations[name].evaluate(**self.inputs)
+                    torch.cuda.synchronize()
+                    seconds = time.perf_counter()-tick
+                    peak = torch.cuda.max_memory_allocated()-base
+                    result.fill_events()
+                    observed = snapshot(result)
+                    del result
+                    if reference is None: reference = observed
+                    else: compare(observed,reference)
+                    if not warm: timings[name].append(seconds)
+                    print('LEDGER_AB_WARMUP' if warm else 'LEDGER_AB_ENGINE_ONLY',name,
+                          'seconds',seconds,'peak_additional_cuda_bytes',peak,
+                          'initialized_outputs_sha256',output_digest(observed),flush=True)
+                    del observed
+            test.assertEqual(input_digest(),initial_digest,'Ledger AB mutated an input')
+            # Driver attributes are read from already compiled functions. Local
+            # bytes include fixed local arrays and must not be called spill bytes.
+            current_tail = Path(engine.__file__).with_name('simulation.cu').read_text(encoding='utf-8').split('// THETA_ORDER_HELPERS')[-1]
+            for key,kernel in tuple(runtime._runtime.kernels.items()):
+                source = key[1]
+                if kernel.name not in ('simulate_candidates','finish_account_history') or '#define FIXED_SYMBOLS 50\n' not in source:
+                    continue
+                if source.endswith(current_tail):
+                    which = 'B_current'
+                elif source.endswith(historical['simulation.cu'].split('// THETA_ORDER_HELPERS')[-1]):
+                    which = 'A_previous'
+                else:
+                    continue
+                fields = {'max_threads_per_block':kernel.maxBlock,
+                          'source_sha256':hashlib.sha256(source.encode()).hexdigest(),
+                          'split_account_history':int('#define THETA_ACCOUNT_HISTORY_SPLIT 1\n' in source)}
+                with kernel.runtime.context(kernel.device):
+                    for label,attribute in (('num_registers',4),('local_bytes',3),('static_shared_bytes',1)):
+                        value = ctypes.c_int()
+                        code = kernel.runtime.driver.cuFuncGetAttribute(ctypes.byref(value),attribute,kernel.function)
+                        fields[label] = value.value if code == 0 else 'unavailable:'+str(code)
+                print('LEDGER_AB_COMPILE',which,kernel.name,json.dumps(fields,sort_keys=True),flush=True)
+            from statistics import median
+            print('LEDGER_AB_RESULT','DIAGNOSTIC ENGINE ONLY',json.dumps(timings,sort_keys=True),
+                  'previous_median',median(timings['A_previous']),'current_median',median(timings['B_current']),
+                  'outputs_equal',True,'inputs_unchanged',True,flush=True)
+        finally:
+            sys.modules.pop(module_name, None)
+            self.inputs.clear()
+
+
 class _OrderCheckpoints:
     """Read existing Python/CUDA inputs and outputs without replacing producers."""
     def __init__(self, symbols):
@@ -1513,6 +1683,16 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         reference = os.environ.get('ATM_RESEARCH_REFERENCE')
         selected = os.environ.get('ATM_RESEARCH_SCALE_DEVICE')
         check_orders = os.environ.get('ATM_RESEARCH_COMPARE_ORDERS') == 'confirm'
+        ledger_ab_enabled = os.environ.get('ATM_RESEARCH_LEDGER_AB') == 'confirm'
+        if ledger_ab_enabled:
+            self.assertTrue(width == 50 and days == 1 and tail == 0 and full_market)
+            self.assertTrue(mixed_margin and not observe and not reference and not check_orders and not compare_arrays)
+            self.assertIn(selected, (None,'GPU64'))
+            self.assertIsNone(os.environ.get('ATM_RESEARCH_LIMIT_TRIAL'))
+            for flag in ('ATM_RESEARCH_PROFILE_IO','ATM_RESEARCH_PROFILE_STAGES','ATM_RESEARCH_PROFILE_REPORTS'):
+                self.assertNotEqual(os.environ.get(flag),'confirm','Ledger AB timings require stage profiling OFF')
+            selected = 'GPU64'  # One fixture replay, followed by a separate engine-only diagnostic.
+            print('LEDGER_AB_DIAGNOSTIC_MODE','Saved fixture results and fixture elapsed time are diagnostic only; not end-to-end speed evidence',flush=True)
         if check_orders:
             self.assertTrue(width and not selected and not observe and not reference)
         if reference:
@@ -1620,6 +1800,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                              os.environ.get('ATM_RESEARCH_ORDER_CHECKPOINTS') == 'confirm' else None)
         if order_checkpoints:
             self.addCleanup(order_checkpoints.stop)
+        ledger_ab = _LedgerAB(self) if ledger_ab_enabled else None
+        if ledger_ab:
+            self.addCleanup(ledger_ab.stop)
         for run_index, mode in enumerate(modes):
             if compare_arrays and run_index:
                 Simulation = self._priorArraySimulation()
@@ -1644,6 +1827,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                                     creationTime = start, **params)
             if order_checkpoints:
                 order_checkpoints.start(mode)
+            if ledger_ab:
+                ledger_ab.start()
             simulation.start()
             if observer and simulation.getStatus() != 'ERROR':
                 (observer.start_gpu if device == 'GPU' else observer.start_cpu)(simulation)
@@ -1684,6 +1869,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
             if order_checkpoints:
                 order_checkpoints.stop()
+            if ledger_ab:
+                ledger_ab.stop()
             # The simulator changes state before its completion notification
             # crosses the queue and reaches the manager's main-thread deque.
             notified_at = time.perf_counter()
@@ -1743,18 +1930,20 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if width:
                 self.assertEqual(set(result['positions']), set(SYMBOLS))
                 self.assertTrue(traded and traded <= set(SYMBOLS))
-                print('SCALE_RESULT', width, run_index, 'traded', len(traded), 'symbol_KIPS',
+                print('LEDGER_AB_FIXTURE_SCALE_DIAGNOSTIC' if ledger_ab else 'SCALE_RESULT', width, run_index, 'traded', len(traded), 'symbol_KIPS',
                       round(bars * width / elapsed / 1000, 3), flush = True)
             else:
                 self.assertEqual(traded, set(SYMBOLS))
             self.assertTrue(result['periodicReports'])
-            print('INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',
+            print('LEDGER_AB_FIXTURE_RUN_DIAGNOSTIC' if ledger_ab else 'INTEGRATED', mode, bars, 'minutes', len(result['tradeLogs']), 'trades',
                   len(result['periodicReports']), 'reports', round(elapsed, 4), 's', round(bars / elapsed / 1000, 3),
                   'KIPS', path.stat().st_size, 'bytes', 'wallet', result['simulationSummary']['USDT']['walletBalance_final'],
                   'peak_cuda_bytes', torch.cuda.max_memory_allocated() - base if device == 'GPU' else 0, flush = True)
             del simulation
             if width and memory:
                 memory.close()
+            if ledger_ab:
+                ledger_ab.run()
         if width and selected:
             self.assertEqual(len(outputs), 1)
             return

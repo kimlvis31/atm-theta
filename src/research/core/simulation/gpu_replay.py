@@ -319,10 +319,12 @@ class Simulation:
                 columns.append(torch.tensor(np.asarray(external_values[indices]),
                     dtype=prepared.prices.dtype, device=prepared.prices.device))
             prepared.features = torch.stack(columns)
+            columns = None
         elif spec.name == 'sma':
             sma = prepared.features[:, :, 0]
             prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3] >= sma, 1., -1.),
                 torch.isfinite(sma).to(prepared.prices.dtype)), dim=-1)
+            sma = None
         depth = None
         if self.__considerSlippage and isinstance(first_table, DenseMarketTable):
             if any(replay_raw[symbol]['depth'].timestamps != prepared.timestamps for symbol in prepared.symbols):
@@ -335,6 +337,9 @@ class Simulation:
                 depth_rows[index, :, :12] = rows[:, 2:14]
                 depth_rows[index, :, 12] = rows[:, 15]
             depth = packed_depth.to(prepared.prices.device, non_blocking=True)
+            # The pinned allocator keeps its pending transfer alive. The local
+            # NumPy view must not retain the whole staging matrix through replay.
+            depth_rows = packed_depth = None
         else:
             if self.__considerSlippage:
                 depth = torch.tensor([[[float('nan') if value is None else value
@@ -342,23 +347,29 @@ class Simulation:
                                        [replay_raw[symbol]['depth'][timestamp][15]]
                                        for timestamp in prepared.timestamps] for symbol in prepared.symbols],
                                      dtype = torch.float64, device = prepared.prices.device)
-        prices, features, times = prepared.prices, prepared.features, prepared.timestamps
+        prices, features, times, symbols = prepared.prices, prepared.features, prepared.timestamps, prepared.symbols
+        # Keep only the actual inputs and immutable metadata. In particular, an
+        # observed PreparedAnalysis is never mutated when the overlap is added.
+        # Without this release it keeps the previous full arrays alive alongside
+        # their concatenated replacements throughout event-buffer allocation.
+        prepared = None
         liquidity = None
         if self.__partialLimitFills:
             if isinstance(first_table, DenseMarketTable):
-                packed_liquidity = torch.empty((len(prepared.symbols), len(times), 3), dtype=torch.float64)
+                packed_liquidity = torch.empty((len(symbols), len(times), 3), dtype=torch.float64)
                 liquidity_rows = packed_liquidity.numpy()
-                for index, symbol in enumerate(prepared.symbols):
+                for index, symbol in enumerate(symbols):
                     table = replay_raw[symbol]['kline']
                     if table.timestamps != times:
                         raise ValueError('Partial LIMIT volume must align with prepared market timestamps')
                     liquidity_rows[index] = table.rows[:, (7, 9, 12)]
                 liquidity = packed_liquidity.to(prices.device)
+                liquidity_rows = packed_liquidity = None
             else:
                 liquidity = torch.tensor([[[float('nan') if row[column] is None else row[column]
                     for column in (7, 9, 12)] for row in
                     (replay_raw[symbol]['kline'][timestamp] for timestamp in times)]
-                    for symbol in prepared.symbols], dtype=torch.float64, device=prices.device)
+                    for symbol in symbols], dtype=torch.float64, device=prices.device)
         overlap = 0
         if self.__gpuStreaming:
             if self.__gpuTail is not None:
@@ -390,6 +401,6 @@ class Simulation:
             timestamps=device_timestamps, **options)
         if self.__gpuStreaming:
             self.__gpuContinuation = result.continuation
-        self.__gpuReplay = dict(timestamps = times, symbols = prepared.symbols, overlap = overlap,
+        self.__gpuReplay = dict(timestamps = times, symbols = symbols, overlap = overlap,
             result = result, quote = quote, quote_precision = configs[0].quote_precision,
             device_timestamps=device_timestamps)
