@@ -196,9 +196,24 @@ __device__ void cross_totals(const real* pos,const real* cfg,const real* tiers,i
 }
 __device__ real portfolio_available(real cross,const real* pos,const real* cfg,const real* tiers,
     int symbols,int nt,const real* prices,int bars,int index) {
+#if THETA_SIMULATION_LEDGER
+    // Available margin never consumes maintenance margin. Keep the exact
+    // original initial/upnl sum order, without the unused tier search/rounding.
+    AccountSum initial_sum,upnl_sum;
+    for(int s=0;s<symbols;s++) {
+        const real* p=pos+s*8;const real* c=cfg+s*14;
+        if(THETA_CONFIG(c,1)!=0) continue;
+        real cp=prices[((long long)s*bars+index)*4+3],q=fabs(p[0]);
+        initial_sum.add(rnd(cp*q/THETA_CONFIG(c,0),THETA_CONFIG(c,6)));
+        if(q==0) continue;
+        upnl_sum.add(rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6)));
+    }
+    return cross-initial_sum.result()+upnl_sum.result();
+#else
     real initial,maintenance,pnl;
     cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,index,&initial,&maintenance,&pnl);
     return cross-initial+pnl;
+#endif
 }
 #endif
 #if THETA_SLIPPAGE
@@ -473,7 +488,7 @@ void simulate_candidates(
 #else
     double peak=(double)initial;
 #endif
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
     double cached_log_balance=0;
 #if FIXED_SYMBOLS != 1
     double previous_balance=(double)initial;
@@ -509,7 +524,7 @@ void simulate_candidates(
         allocation_pending=saved->allocation_pending;
         trades=saved->trades;volume=saved->volume;liqs=saved->liqs;
         sy=saved->sy;sxy=saved->sxy;syy=saved->syy;mdd=saved->mdd;peak=saved->peak;first=saved->first;
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
         previous_balance=saved->previous_balance;cached_log_balance=saved->cached_log_balance;
         log_balance_valid=saved->log_balance_valid;
 #endif
@@ -662,7 +677,7 @@ void simulate_candidates(
 #endif
             for(int s=0;s<symbols;s++) {
                 real* p=pos+s*8; const real* c=cfg+s*14;
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
                 // Match the original stop-tracker update before deciding whether
                 // a flat position has any executable request. No bar prices are
                 // needed for a flat position with HOLD/CLEAR or blocked entry.
@@ -746,7 +761,7 @@ void simulate_candidates(
                 if(skip_order_phases && liquidation_impossible(p,c,tiers+s*nt*4,
                     absolute_quantity,absolute_quantity*current,current,bar[2],bar[1],true)) continue;
 #endif
-#if FIXED_SYMBOLS != 1 && !THETA_COMPACT
+#if FIXED_SYMBOLS != 1 && !THETA_COMPACT && !THETA_SIMULATION_LEDGER
                 #if STRATEGY_ORDERS
                 if(p[5]==0&&p[6]!=0&&p[4]!=p[6]) p[4]=0;
 #else
@@ -815,7 +830,7 @@ void simulate_candidates(
                     // liquidation check rather than changing loop trip counts.
                     if(skip_order_phases && phase<3) continue;
 #endif
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
                     // Skip phases whose original guards force quantity to zero;
                     // leave phase 3 for the final liquidation-only check.
 #if STRATEGY_INTENT
@@ -896,6 +911,16 @@ void simulate_candidates(
                         quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
                     int direction=phase==1?(int)p[6]:-qside;
+#endif
+#if !STRATEGY_INTENT && !THETA_TARGET_ALL_MARKET
+                    // CPU TEF ENTRY reserves allocation when the order is
+                    // created, even if this LIMIT never fills (or has no
+                    // executable partial-fill volume). Later symbols and the
+                    // next bar see it until the next account update releases it.
+                    if(phase==1 && quantity>0 && p[3]==0) {
+                        p[3]=allocated;
+                        allocated_total=rnd(allocated_total+allocated,THETA_CONFIG(c,6));
+                    }
 #endif
                     bool fill=quantity>0 && (!limit || (direction>0?bar[2]<price:price<bar[1]));
                     // CPU dispatch skips no-op handlers before comparing the next
@@ -1007,7 +1032,10 @@ void simulate_candidates(
 #if !STRATEGY_ORDERS
                     if(phase==0 && entering && p[3]==0) p[3]=allocated;
 #endif
-#else
+#elif THETA_TARGET_ALL_MARKET
+                    // Validated TARGET-only, all-MARKET settings cannot leave
+                    // an unfilled reservation. Restore the original assignment
+                    // immediately before the trade; no interim total is read.
                     if(phase==1 && p[3]==0) p[3]=allocated;
 #endif
 #if WRITE_EVENTS
@@ -1068,18 +1096,22 @@ void simulate_candidates(
         if(t<bars-1&&!account_updated)
             THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
-#if STRATEGY_ORDERS
+#if STRATEGY_ORDERS || (!STRATEGY_INTENT && !THETA_TARGET_ALL_MARKET)
         // CPU __updateAccount releases every flat position's allocation even
-        // while its persistent order remains pending. Reconcile the shared
-        // allocation total on idle bars before the next decision/checkpoint.
-        bool release_pending_allocation=false;
-        for(int s=0;s<symbols;s++)
-            if(pos[s*8]==0 && pos[s*8+3]!=0) release_pending_allocation=true;
-        if(t<bars-1 && !account_updated && (allocation_pending || release_pending_allocation))
+        // while an order remains unfilled. An account update after an earlier
+        // symbol's fill precedes later reservations; those persist to the next
+        // bar. Only an otherwise idle bar performs this final account update.
+        if(t<bars-1 && !account_updated) {
+            bool release_pending_allocation=allocation_pending;
+            for(int s=0;s<symbols && !release_pending_allocation;s++)
+                if(pos[s*8]==0 && pos[s*8+3]!=0) release_pending_allocation=true;
+            if(release_pending_allocation)
+                allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+        }
 #else
         if(t<bars-1 && !account_updated && allocation_pending)
-#endif
             allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,&allocatable,&allocated_total);
+#endif
         real wb=wallet(cross,isolated_total);
 #if WRITE_TRACE
         if(t<bars-1) {
@@ -1089,7 +1121,7 @@ void simulate_candidates(
             row[symbols+1]=(double)wb;
         }
 #endif
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
         // Margin is only returned at completion; it never drives order logic.
         if(t==bars-1-THETA_DEFER_LAST) {
 #endif
@@ -1101,7 +1133,7 @@ void simulate_candidates(
             unrealized.add(rnd(change*fabs(pos[s*8]),THETA_CONFIG(cfg+s*14,6)));
         }
         margin=wb+unrealized.result();
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
         }
 #endif
         double balance=(double)wb;
@@ -1117,7 +1149,7 @@ void simulate_candidates(
         // t=0 execution is bar 1. Last decision has no execution or duplicate
         // sample; regression includes the first trade's bar through final bar.
         if(first>=0 && t<bars-1) {
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
             if(!log_balance_valid || balance!=previous_balance) {
                 cached_log_balance=log(fmax(balance,1e-9)/(double)initial);
                 previous_balance=balance;
@@ -1145,7 +1177,7 @@ void simulate_candidates(
         saved->allocation_pending=allocation_pending;
         saved->trades=trades;saved->volume=volume;saved->liqs=liqs;
         saved->sy=sy;saved->sxy=sxy;saved->syy=syy;saved->mdd=mdd;saved->peak=peak;saved->first=first;
-#if FIXED_SYMBOLS == 1 || THETA_COMPACT
+#if FIXED_SYMBOLS == 1 || THETA_COMPACT || THETA_SIMULATION_LEDGER
         saved->previous_balance=previous_balance;saved->cached_log_balance=cached_log_balance;
         saved->log_balance_valid=log_balance_valid;
 #endif

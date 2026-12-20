@@ -85,7 +85,7 @@ def _tracker(event, state, metadata, timestamps, configuration, timestamp_origin
 
 def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_precision,
                   simulation_end, configurations = None, continuation = None, start_bar = 0,
-                  timestamp_origin = None):
+                  timestamp_origin = None, _device_timestamps = None):
     """Compute FP64 reports on CUDA, then format existing Python result records.
 
     Requires one account's event trace [T,S,P,17], account_history [T,4],
@@ -111,7 +111,16 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
         raise ValueError('Report timestamps must be nonnegative int64 seconds.')
     if any(current <= previous for previous, current in zip(timestamps, timestamps[1:])):
         raise ValueError('Report timestamps must be strictly increasing.')
-    deviceTimes = torch.tensor(timestamps, dtype = torch.int64, device = events.device)
+    if _device_timestamps is None:
+        deviceTimes = torch.tensor(timestamps, dtype = torch.int64, device = events.device)
+    else:
+        # Private replay fast path: this is the same immutable timestamp buffer
+        # just supplied to the engine from the validated host tuple above.
+        if (not isinstance(_device_timestamps, torch.Tensor) or _device_timestamps.device != events.device or
+                _device_timestamps.dtype != torch.int64 or _device_timestamps.shape != (bars,) or
+                not _device_timestamps.is_contiguous()):
+            raise ValueError('Replay report timestamp buffer must be contiguous CUDA int64 [bars]')
+        deviceTimes = _device_timestamps
     # This is output-capacity arithmetic, never account/report calculation.
     # Each observed UTC hour can create at most one report; gaps cannot exceed
     # the number of input bars. Python integers avoid timestamp subtraction overflow.

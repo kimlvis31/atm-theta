@@ -435,6 +435,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             block_size=32*(symbols+1)
         unit_market = compact and all(config.leverage == 1 and config.isolated and config.order_type == 'MARKET'
                                       and config.fsl_immediate is None and config.fsl_close is None for config in configs)
+        target_all_market = strategy.contract == 'target' and all(config.order_type == 'MARKET' for config in configs)
         positions = (torch.empty if symbols==1 or compact else torch.zeros)((count, symbols, 8), device = device, dtype = dtype)
         states = (torch.empty((1,),device=device,dtype=dtype) if symbols==1 or compact else
                   torch.zeros((count, symbols, state_size), device = device, dtype = dtype))
@@ -482,6 +483,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
+                  f'#define THETA_TARGET_ALL_MARKET {int(target_all_market)}\n' +
                   f'#define THETA_PIPELINED {int(pipelined)}\n' +
                   f'#define THETA_SIMULATION_LEDGER {int(record_events and operation == "simulation")}\n' +
                   f'#define THETA_ACCOUNT_HISTORY_SPLIT {int(split_account_history)}\n' +

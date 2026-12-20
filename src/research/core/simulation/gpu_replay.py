@@ -143,8 +143,8 @@ class Simulation:
             symbols = replay['symbols'], quote = replay['quote'],
             initial_balance = self.__assets_def[replay['quote']]['initialWalletBalance'],
             quote_precision = replay['quote_precision'], simulation_end = self.__simulationRange[1],
-            configurations = {symbol: self.__tradeConfigurations[definition['tradeConfigurationCode']]
-                              for symbol, definition in self.__positions_def.items()}, **kwargs)
+            configurations = self.__gpuSettings['report_configurations'],
+            _device_timestamps = replay.get('device_timestamps'), **kwargs)
 
     def __initializeGPUReplay(self):
         import torch
@@ -222,6 +222,13 @@ class Simulation:
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
                                   analysis_parameters=analysis_parameters, models=models, combined=combined,
                                   external_inputs=external_inputs)
+        # These objects are immutable during a run. Model state remains in the
+        # engine continuation, separate from the trusted strategy descriptor.
+        self.__gpuSettings.update(strategy=spec.build(self.path_project),
+            candidates=torch.tensor([parameters], dtype=torch.float64 if self.__precision == 64 else torch.float32,
+                                    device='cuda'),
+            report_configurations={symbol:self.__tradeConfigurations[definition['tradeConfigurationCode']]
+                                   for symbol,definition in definitions.items()})
         self.__gpuAnalysis = None
         if any(combined.values()) or any(feature.source == 'combined' for features in bound_features for feature in features):
             from .gpu.streaming_combined import CombinedStreamingAnalysis
@@ -265,7 +272,7 @@ class Simulation:
             raise RuntimeError('GPU Simulation requires an available CUDA device')
         free_device_bytes, _ = torch.cuda.mem_get_info()
         allocated_before_analysis = torch.cuda.memory_allocated()
-        strategy = spec.build(self.path_project)
+        strategy = settings['strategy']
         persistent_intent = strategy.contract == 'intent' and (self.__partialLimitFills or any(config.order_type != 'MARKET' for config in configs))
         event_bytes = event_buffer_bytes(bars, len(definitions), strategy.state_size, 'orders' if persistent_intent else strategy.contract,
                                          max_handlers = 1 if persistent_intent else strategy.max_handlers,
@@ -375,12 +382,14 @@ class Simulation:
             # the engine retains serial recording when the full buffer cannot fit.
             allocated_growth = max(0, torch.cuda.memory_allocated(prices.device) - allocated_before_analysis)
             options['_account_snapshot_max_bytes'] = max(0, device_budget - event_bytes - allocated_growth)
+        device_timestamps = torch.tensor(times, dtype=torch.int64, device=prices.device)
         result = GPUSimulator().evaluate(prices, features,
-            torch.tensor([parameters], dtype=torch.float64, device=prices.device), configs,
+            settings['candidates'], configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
             record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
-            timestamps=torch.tensor(times, dtype=torch.int64, device=prices.device), **options)
+            timestamps=device_timestamps, **options)
         if self.__gpuStreaming:
             self.__gpuContinuation = result.continuation
         self.__gpuReplay = dict(timestamps = times, symbols = prepared.symbols, overlap = overlap,
-            result = result, quote = quote, quote_precision = configs[0].quote_precision)
+            result = result, quote = quote, quote_precision = configs[0].quote_precision,
+            device_timestamps=device_timestamps)

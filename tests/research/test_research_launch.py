@@ -428,6 +428,86 @@ class ResearchLaunchTests(unittest.TestCase):
         self.assertNotIn('private-control-key', output.getvalue())
 
 
+class _OrderCheckpoints:
+    """Read existing Python/CUDA inputs and outputs without replacing producers."""
+    def __init__(self, symbols):
+        self.symbols = tuple(symbols)
+        self.targets = {1719882360: 'ATOMUSDT', 1719922380: 'BNBUSDT'}
+        self.previous = None
+        self.active = False
+
+    def start(self, mode):
+        import sys
+        self.stop()
+        self.mode = mode
+        self.previous = sys.getprofile()
+        self.active = True
+        sys.setprofile(self.observe)
+
+    def stop(self):
+        if self.active:
+            import sys
+            sys.setprofile(self.previous)
+            self.active = False
+
+    def emit(self, **values):
+        print('ORDER_CHECKPOINT', self.mode, json.dumps(values, sort_keys=True, default=repr), flush=True)
+
+    def observe(self, frame, event, result):
+        if self.previous:
+            self.previous(frame, event, result)
+        name = frame.f_code.co_name
+        if self.mode == 'CPU' and event == 'call' and name == '__orderCreationRequest_generate':
+            values = frame.f_locals
+            parent = frame.f_back.f_locals
+            stamp, symbol = parent.get('timestamp'), values.get('symbol')
+            if self.targets.get(stamp) != symbol:
+                return
+            simulation = values['self']
+            positions = simulation._Simulation__positions
+            definitions = simulation._Simulation__positions_def
+            quote = definitions[symbol]['quoteAsset']
+            asset = simulation._Simulation__assets[quote]
+            wanted = ('quantity','entryPrice','currentPrice','allocatedBalance','isolatedWalletBalance',
+                      'positionInitialMargin','unrealizedPNL','maintenanceMargin')
+            self.emit(timestamp=stamp, symbol=symbol, stage='order_creation',
+                request={key:values.get(key) for key in ('logicSource','side','quantity','price','orderType')},
+                sizing={key:parent.get(key) for key in ('balance_allocated','balance_committed','balance_toCommit',
+                    'balance_toEnter','balance_toEnter_eff','quantity_minUnit','th_tefVal')},
+                asset={key:asset.get(key) for key in ('walletBalance','crossWalletBalance','isolatedWalletBalance',
+                    'availableBalance','allocatableBalance','allocatedBalance','crossPositionInitialMargin','crossUnrealizedPNL')},
+                positions={key:{field:value.get(field) for field in wanted} for key,value in positions.items()},
+                allocation_order=list(simulation._Simulation__assets_def[quote]['_positionSymbols']))
+        elif self.mode != 'CPU' and event == 'return' and name == 'evaluate' and frame.f_code.co_filename.endswith('gpu/engine.py'):
+            self.gpu(frame.f_locals, result)
+        elif self.mode != 'CPU' and event == 'return' and name == 'evaluate' and frame.f_code.co_filename.endswith('gpu\\engine.py'):
+            self.gpu(frame.f_locals, result)
+
+    def gpu(self, values, result):
+        import torch
+        if not values.get('record_events') or result is None or result.events is None:
+            return
+        times = values.get('timestamps')
+        if not isinstance(times, torch.Tensor):
+            return
+        times = times.detach().cpu().tolist()
+        for stamp,symbol in self.targets.items():
+            if stamp not in times or symbol not in self.symbols:
+                continue
+            index, column = times.index(stamp), self.symbols.index(symbol)
+            snapshots = values.get('account_snapshots')
+            snapshot_rows = None if snapshots is None else snapshots[max(0,index-1):index+1].detach().cpu().tolist()
+            events = result.events[index].detach().cpu().tolist()
+            self.emit(timestamp=stamp, symbol=symbol, stage='engine_return',
+                symbol_order=self.symbols, snapshot_columns='per symbol:quantity,entry,isolated_wallet,allocated; then cross,isolated_total',
+                previous_and_current_snapshots=snapshot_rows,
+                decision_closes=values['prices'][:,max(0,index-1),3].detach().cpu().tolist(),
+                execution_closes=values['prices'][:,index,3].detach().cpu().tolist(),
+                decision_analysis=values['analysis'][column,max(0,index-1)].detach().cpu().tolist(),
+                actual_events=[row for group in events for row in group if row[0]],
+                strategy_state=result.event_states[index,column].detach().cpu().tolist())
+
+
 class _ReplayTimings:
     """Observe existing Research calls. Worker durations overlap the main timeline."""
     def __init__(self, test, mode, simulation):
@@ -1411,7 +1491,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         from test_gpu_analysis import STS_PARAMS
         start = 1719792000
         days = int(os.environ.get('ATM_RESEARCH_DAYS', '7'))
-        self.assertIn(days, (1, 7, 30, 31, 60, 61, 730))
+        self.assertIn(days, (1, 2, 7, 30, 31, 60, 61, 730))
         modes = ('CPU', 'GPU64')
         compare_arrays = os.environ.get('ATM_RESEARCH_VERIFY_ARRAYS') == 'confirm'
         if compare_arrays:
@@ -1432,6 +1512,9 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         observe = os.environ.get('ATM_RESEARCH_FULL_OBSERVER') == 'confirm'
         reference = os.environ.get('ATM_RESEARCH_REFERENCE')
         selected = os.environ.get('ATM_RESEARCH_SCALE_DEVICE')
+        check_orders = os.environ.get('ATM_RESEARCH_COMPARE_ORDERS') == 'confirm'
+        if check_orders:
+            self.assertTrue(width and not selected and not observe and not reference)
         if reference:
             self.assertTrue(observe)
             self.assertIn(reference, ('record_cpu', 'compare_gpu'))
@@ -1443,7 +1526,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertIn(width, (10, 30, 50))
         if width:
             self.assertIn(width, (10, 30, 50))
-            if days != 1 and not observe:
+            if days != 1 and not observe and not check_orders:
                 self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
             self.assertEqual(os.environ.get('ATM_RESEARCH_PROCESS_IPC'), 'confirm')
             self.assertEqual(os.environ.get('ATM_RESEARCH_VERIFY_SHARED'), 'confirm')
@@ -1453,7 +1536,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if selected:
                 self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
             modes = (selected,) if selected else ('GPU64', 'GPU64')
-            if observe and not reference:
+            if (observe and not reference) or check_orders:
                 modes = ('GPU64', 'CPU')
             print('SCALE_MARKETS', width, start, end, ','.join(SYMBOLS), flush = True)
             print('SCALE_CONFIG', 'minutes', bars, 'full_market', full_market, 'mixed_slippage', mixed_margin, flush = True)
@@ -1533,6 +1616,10 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         self.addCleanup(worker.terminate)
         outputs = {}
         timings = None
+        order_checkpoints = (_OrderCheckpoints(SYMBOLS) if check_orders and
+                             os.environ.get('ATM_RESEARCH_ORDER_CHECKPOINTS') == 'confirm' else None)
+        if order_checkpoints:
+            self.addCleanup(order_checkpoints.stop)
         for run_index, mode in enumerate(modes):
             if compare_arrays and run_index:
                 Simulation = self._priorArraySimulation()
@@ -1555,6 +1642,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             begin = time.perf_counter()
             simulation = Simulation(path_project = str(PROJECT), simulatorIndex = 0, ipcA = client,
                                     creationTime = start, **params)
+            if order_checkpoints:
+                order_checkpoints.start(mode)
             simulation.start()
             if observer and simulation.getStatus() != 'ERROR':
                 (observer.start_gpu if device == 'GPU' else observer.start_cpu)(simulation)
@@ -1593,6 +1682,8 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                 server.processFARs()
                 time.sleep(.0005)
             self.assertEqual(simulation.getStatus(), 'COMPLETED', simulation._Simulation__errorMsg)
+            if order_checkpoints:
+                order_checkpoints.stop()
             # The simulator changes state before its completion notification
             # crosses the queue and reaches the manager's main-thread deque.
             notified_at = time.perf_counter()
@@ -1668,6 +1759,21 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             self.assertEqual(len(outputs), 1)
             return
         if width:
+            if check_orders:
+                gpu_rows, cpu_rows = [outputs[index]['tradeLogs'] for index in range(2)]
+                for index, (gpu_row, cpu_row) in enumerate(zip(gpu_rows, cpu_rows)):
+                    if gpu_row != cpu_row:
+                        def describe(row):
+                            return {k:v for k,v in row.items() if k != 'tradeControlTracker'}
+                        print('ORDER_FIRST', index, 'fields', [k for k in cpu_row if cpu_row[k]!=gpu_row.get(k)],
+                              'gpu', describe(gpu_row), 'cpu', describe(cpu_row), flush=True)
+                        for side, rows in (('GPU',gpu_rows), ('CPU',cpu_rows)):
+                            for symbol in sorted({gpu_row['positionSymbol'],cpu_row['positionSymbol']}):
+                                print('ORDER_WINDOW', side, symbol,
+                                      [describe(row) for row in rows[:index] if row['positionSymbol']==symbol][-2:],
+                                      [describe(row) for row in rows[index:index+200] if row['positionSymbol']==symbol][:2],flush=True)
+                        self.fail('First different trade ' + str(index))
+                self.assertEqual(len(gpu_rows),len(cpu_rows))
             self.assertEqual(outputs[0].keys(), outputs[1].keys())
             for section in outputs[0]:
                 self.assertEqual(_fingerprintResult(outputs[0][section]), _fingerprintResult(outputs[1][section]), section)

@@ -78,6 +78,99 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_unfilled_late_target_entry_reserves_allocation_until_account_update(self):
+        """A later unfilled LIMIT must constrain an earlier symbol next minute."""
+        from dataclasses import replace
+        from test_gpu_portfolio_parity import create_cpu
+        symbols = ('BTCUSDT','ETHUSDT','XRPUSDT','BNBUSDT','ADAUSDT',
+                   'DOGEUSDT','DOTUSDT','LTCUSDT','LINKUSDT','ATOMUSDT')
+        times = [1767225600+60*t for t in range(4)]
+        prices = torch.tensor([[[100.,101.,99.,100.]]*4]*10,device='cuda',dtype=torch.float64)
+        prices[-1,1,2] = 100.  # Last symbol's first LIMIT does not touch.
+        signals = torch.ones((10,4,2),device='cuda',dtype=torch.float64)
+        signals[:,:,1] = .5
+        signals[0,0,1] = 0.  # First symbol enters only on the following minute.
+        signals[-1,1:,1] = 0.
+        configs = [SymbolConfig(leverage=2,isolated=bool(s%2),allocation_ratio=.1,
+            order_type='LIMIT',order_offset=.0005,quantity_precision=2) for s in range(10)]
+        liquidity = torch.tensor([[[1000.,500.,0.]]*4]*10,device='cuda',dtype=torch.float64)
+        for partial in (False,True):
+            cpu = create_cpu(symbols,times,[replace(c,isolated=True,order_type='MARKET') for c in configs])
+            cpu._Simulation__partialLimitFills = partial
+            asset = cpu._Simulation__assets_def['USDT']
+            asset['_positionSymbols_crossed'] = list(symbols[::2])
+            asset['_positionSymbols_isolated'] = list(symbols[1::2])
+            for symbol,config in zip(symbols,configs):
+                definition = cpu._Simulation__positions_def[symbol]
+                definition['isolated'] = config.isolated
+                cpu._Simulation__tradeConfigurations[definition['tradeConfigurationCode']].update(
+                    isolated=config.isolated,orderType='LIMIT',orderOffset=.0005)
+            for t,stamp in enumerate(times):
+                for s,symbol in enumerate(symbols):
+                    cpu._Simulation__data_raw[symbol]['kline'][stamp] = (
+                        stamp,stamp+59,*prices[s,t].cpu().tolist(),0,1000.,100000.,500.,50000.,True,0)
+                # Same production loop as Simulation.__processSimulation, using
+                # actual fills, account refreshes, and minute-end TEF cleanup.
+                cpu._Simulation__handleKlines(stamp)
+                idle = True
+                for symbol in symbols:
+                    while True:
+                        cpu._Simulation__processTradeHandlers(symbol,stamp)
+                        if not cpu._Simulation__processTrades(symbol,stamp): break
+                        cpu._Simulation__updateAccount(stamp)
+                        idle = False
+                if idle: cpu._Simulation__updateAccount(stamp)
+                for symbol in symbols:
+                    position = cpu._Simulation__positions[symbol]
+                    order = position['_orderCreationRequest']
+                    if order is not None and order['result'] is None:
+                        cpu._Simulation__removeOrder(order['orderCode'])
+                        position['_orderCreationRequest'] = None
+                    position['_tradeHandlers'].clear()
+                if t == 1:
+                    self.assertEqual(cpu._Simulation__positions[symbols[-1]]['quantity'],0)
+                    self.assertGreater(cpu._Simulation__positions[symbols[-1]]['allocatedBalance'],0)
+                # Supply real LIMIT handlers at creation, with the same
+                # side-dependent decision-close prices as the production path.
+                for s,symbol in enumerate(symbols):
+                    position = cpu._Simulation__positions[symbol]
+                    for action,side,offset in (('EXIT','SELL',1.),('ENTRY','BUY',-1.)):
+                        position['_tradeHandlers'].append(dict(type=action,side=side,orderType='LIMIT',
+                            tefVal=float(signals[s,t,1]),
+                            price=round(position['currentPrice']*(1+offset*configs[s].order_offset),configs[s].price_precision),
+                            strategyID='tef',timestamp=stamp))
+            for recorded in (False,True):
+                result = GPUSimulator().evaluate(prices,signals,[[1.]],configs,
+                    initial_balance=100000.,precision=64,operation='simulation',record_events=recorded,
+                    partial_limit_fills=partial,liquidity=liquidity if partial else None)
+                self.assertEqual(float(result.field('wallet_balance')[0]),cpu._Simulation__assets['USDT']['walletBalance'])
+                self.assertEqual(int(result.field('trade_count')[0]),len(cpu._Simulation__tradeLogs))
+                if recorded:
+                    events = result.events[result.events[...,0]!=0].cpu().tolist()
+                    for event,log in zip(events,cpu._Simulation__tradeLogs):
+                        self.assertEqual((event[5],event[6],event[10],event[11],event[12],event[14]),
+                            (log['price'],log['quantity'],log['profit'],log['tradingFee'],log['totalQuantity'],log['walletBalance']))
+
+    def test_ten_symbol_partial_limit_ledger_matches_every_chunk_boundary(self):
+        """Mixed-margin recorded execution keeps exact continuation outputs."""
+        bars, symbols = 12, 10
+        levels = (100.,101.,102.,103.,98.,97.,104.,103.,95.,100.,102.,99.)
+        prices = torch.tensor([[[v+s*4,v+s*4+2,v+s*4-2,v+s*4] for v in levels]
+            for s in range(symbols)], device='cuda', dtype=torch.float64)
+        analysis = torch.tensor([[[0. if t<2 else (1. if (t+s)%5<3 else -1.),
+            (0.,.2,.2,.7,.7,.2,0.,.4)[t%8]] for t in range(bars)] for s in range(symbols)],
+            device='cuda', dtype=torch.float64)
+        depth = torch.full((symbols,bars,13),10000.,device='cuda',dtype=torch.float64)
+        depth[:,:,12] = 0
+        liquidity = torch.tensor([[[.3,.2,0.]]*bars]*symbols,device='cuda',dtype=torch.float64)
+        configs = [SymbolConfig(leverage=2,isolated=bool(s%2),allocation_ratio=.1,
+            order_type='LIMIT',order_offset=.0005,quantity_precision=2,
+            fsl_immediate=.03,fsl_close=.02) for s in range(symbols)]
+        for bits in (32,64):
+            self._assert_streaming_splits(prices,analysis,[[1.]],configs,target_strategy(),bits,
+                initial_balance=10000.,consider_slippage=True,depth=depth,
+                partial_limit_fills=True,liquidity=liquidity)
+
     def test_partial_limit_generic_intent_inheritance_and_explicit_type(self):
         prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)
         analysis = torch.zeros((1,4,1),device='cuda',dtype=torch.float64)
@@ -126,6 +219,8 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
                 arguments['timestamps']=arguments['timestamps'][begin:end]
             if 'depth' in arguments:
                 arguments['depth']=arguments['depth'][:,begin:end]
+            if 'liquidity' in arguments:
+                arguments['liquidity']=arguments['liquidity'][:,begin:end]
             return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],candidates,configs,
                 strategy=strategy,precision=bits,record_events=True,continuation=continuation,
                 return_continuation=nonfinal,**arguments)

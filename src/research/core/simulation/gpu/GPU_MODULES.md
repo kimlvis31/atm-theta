@@ -1,6 +1,6 @@
-# Research GPU 모듈 개발 규격과 최적화 엔진 이식 검토
+# Research GPU 모듈 개발 규격과 최적화 연결 현황
 
-이 문서는 현재 소스의 실행 계약을 설명합니다. 일반 지표, 종합분석, 거래 전략은 서로 다른 등록·상태·호출 규약을 사용합니다. 예시는 공개 SMA와 `example_momentum`을 기준으로 하며, 비공개 모듈의 구현이나 실거래 기능을 포함하지 않습니다. 여기에 적힌 제안은 구현 완료나 성능 향상을 뜻하지 않습니다.
+이 문서는 현재 소스의 실행 계약을 설명합니다. 일반 지표, 종합분석, 거래 전략은 서로 다른 등록·상태·호출 규약을 사용합니다. 예시는 공개 SMA와 `example_momentum`을 기준으로 하며, 비공개 모듈의 구현이나 실거래 기능을 포함하지 않습니다. 문서의 연결 현황과 회귀 항목은 테스트 실행 결과나 성능 개선의 실측 보고를 대신하지 않습니다.
 
 ## 1. 실행 경로와 담당 파일
 
@@ -17,9 +17,10 @@
 | CUDA 실행 | `runtime.py` | NVRTC 컴파일, 인자 ABI 확인, 현재 CUDA stream에서 실행 |
 | GPU 평가 | `engine.py` | 가격·분석 tensor와 후보 전략 파라미터의 평가 |
 | 최적화 분석 준비 | `../../cli/gpu_market.py` | 분석 설정 바인딩, 전체 이력 context와 analysis builder |
+| 최적화 이력 재사용 | `../../optimization/market_analysis.py` | 불변 모듈 이력, 의존성별 종합분석 cache, 제한된 CUDA 준비 stream |
 | 후보 검색·그룹 평가 | `../../optimization/parameter_optimizer.py` | `ParameterOptimizer`, `SimulationObjective` |
 
-파일명은 이 문서가 있는 `simulation/gpu` 디렉터리를 기준으로 합니다. 현재 최적화의 market 경로는 `prepare_market()`과 전체 이력 cache를 사용합니다. Research chunk replay가 사용하는 `StreamingAnalysis` 또는 `CombinedStreamingAnalysis`로 자동 전환되지 않습니다.
+파일명은 이 문서가 있는 `simulation/gpu` 디렉터리를 기준으로 합니다. 최적화의 market 경로는 `prepare_market()`으로 불변 시장 이력을 준비하고, 지원 모듈에는 새 streaming engine을 사용합니다. 종합분석은 그룹별 scheduler와 완료 이력 cache를 연결합니다. simulation의 chunk continuation을 optimization 후보 사이에 이어 쓰는 구조는 아닙니다.
 
 ## 2. 공통 입력·정밀도·CUDA 계약
 
@@ -38,7 +39,6 @@
 |---|---|
 | 일반 지표·streaming 분석 | FP32 또는 FP64; `real`은 선택한 분석 dtype |
 | 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
-| IVP | FP64 profile 또는 FP32 profile; FP16은 half 계수·가우시안 곱셈과 FP32 거래량 누적을 사용하며 가격 메타데이터·경계 산출은 모든 모드에서 FP64 유지 |
 | NNA | 입력 window는 분석 정밀도를 따르고, 기존 추론 경로에서 모델 입력·예측은 FP32로 처리; score는 선택한 분석 dtype |
 | 전략 평가 | simulation은 FP16/32/64, optimization은 FP16/32 선택 가능 |
 | FP16 전략 | 명시적인 native `fp16_source`가 필요; 시장·계정·주문 계산을 전부 FP16으로 바꾸는 기능이 아님 |
@@ -46,7 +46,7 @@
 
 FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 입력을 FP16 지표 ABI로 바꾸지 않습니다. FP32 결과를 CPU FP64와 bit 단위로 같다고 간주하면 안 됩니다. 현재 CLI job 준비는 precision을 생략하면 FP32를 전달하고, `resolve_precision()` 자체의 기본값과는 구분됩니다. 재현 실험에서는 precision을 명시합니다.
 
-IVP를 사용하는 FP16·FP32 분석은 원본 kline의 가격을 FP64로 적재·집계하고 일반 지표 입력은 기존 FP32로 변환합니다. IVP의 분배·감쇠 계수와 Gaussian 계산은 선택한 모드를 따릅니다. FP16의 거래량 누적은 FP32로 유지하므로 65,504를 넘는 거래량도 처리할 수 있습니다. 반환 경계 가격은 FP64 거래소 가격 격자를 따르지만, profile의 낮은 정밀도로 peak·plateau·prominence 판정과 선택된 경계가 FP64와 달라질 수 있습니다. 전략 입력은 기존 전략 모드 dtype으로 전달됩니다.
+선택 모듈에 별도의 입력·상태 정밀도 계약이 있으면 해당 공개 metadata와 지원 검증을 따릅니다. 전략 정밀도만 보고 모든 내부 계산 dtype을 같은 형식으로 바꾸지 않습니다.
 
 ### CUDA 실행
 
@@ -220,9 +220,27 @@ callback은 `timestamp`, `dataRaw`, `dataAggregated`, `dataCombined`와 설정�
 
 저장 모델은 version 2 입력 metadata와 CUDA 추론을 제공해야 합니다. `getInputs()`의 source/target/field/interval/normalization 순서를 유지하며 모델 weight, normalization, score 곡선을 성능 실험 때문에 바꾸면 안 됩니다.
 
-일반 `StreamingNNA`는 raw·aggregated·analysis 입력을 지원합니다. higher interval에서는 완료된 이전 관측들과 현재 forming 관측을 구분하며 미래 candle 값을 읽지 않습니다. raw clock은 canonical timestamps를 사용하고 higher clock은 실제 candle group별로 계산합니다.
+일반 `StreamingNNA`는 raw·aggregated·analysis 입력을 지원합니다. higher interval에서는 완료된 이전 관측들과 현재 forming 관측을 구분하며 미래 candle 값을 읽지 않습니다. raw clock은 canonical timestamps를 사용하고 higher clock은 실제 candle group별로 계산합니다. 전체 이력의 일반 지표 입력 window도 지원되는 경우 독립 forming preview와 bounded tile로 준비합니다. 지원하지 않는 형태나 준비 예산에 맞지 않는 경우에는 기존 인과적인 prefix 계산을 유지합니다.
 
 종합 NNA는 `analysisScope='combined'`, `getNKlines()`, `getMinInterval()` 및 지원되는 입력 metadata가 필요합니다. 일반 NNA의 `_dependencies()`가 combined 결과를 직접 읽는 경로는 지원하지 않으며, combined 설정·scheduler를 통해 연결합니다. 종합 NNA의 raw/aggregated 필드는 현재 계산용 table 열 범위 내에 있어야 합니다.
+
+최적화의 일반 NNA는 모델이 실제로 읽는 일반 분석 설정과 모델 identity/version을 예측 cache key에 포함합니다. 무관한 지표 설정은 같은 NNA 이력을 무효화하지 않습니다. alpha/beta만 바뀌면 가능한 경우 예측·유효성 mask를 재사용하고 기존 score kernel만 다시 실행합니다. 모델 입력 순서·normalization·추론 batch와 score 식은 바꾸지 않습니다. 종합 NNA의 재사용은 아래 순수성 계약을 추가로 따릅니다.
+
+### 최적화에서 종합분석 재사용을 허용하는 조건
+
+`MarketAnalysisBuilder`는 원본 시장 이력이 불변인 같은 준비 context 안에서 완료된 종합분석 이력을 재사용합니다. key에는 심볼, 요청 field, 해당 설정과 전이 의존성, 실제로 참조하는 일반 지표 설정, callback 또는 모델의 identity/version이 포함됩니다. 의존 대상이 아닌 일반 지표나 다른 종합분석만 바뀌어도 모든 callback·NNA를 다시 계산하는 방식은 아닙니다.
+
+사용자 callback은 함수에 다음 속성을 명시한 경우에만 이 재사용에 참여합니다. 위 공개 SMA 전달 예제도 같은 계약을 만족하는 경우에만 해당 속성을 추가합니다.
+
+```python
+generate_gpu.optimization_cache_safe = True
+```
+
+이 선언은 고정된 선언 입력과 설정에 대해 결과가 같고 부수효과가 없다는 보장입니다. 전역 counter, 시간, 난수, 외부 파일·서비스, 입력 tensor 변경 또는 선언하지 않은 mutable 상태에 결과가 의존하는 callback에 지정하면 안 됩니다. cache hit에서는 callback 자체가 호출되지 않을 수 있습니다. 선언하지 않은 상태를 변경해야 하는 경우 소유자가 hashable `optimization_cache_version`도 변경해야 하며, 단순한 성능 옵션으로 marker를 붙이면 안 됩니다.
+
+기존 평가 전용 저장 모델은 weight version을 추적할 수 있고 임의 forward 교체·hook 등이 없는 경우에 사용합니다. 사용자 모델은 같은 `optimization_cache_safe=True` 계약에 명시적으로 동의해야 합니다. 추적할 수 없는 inference tensor의 `_version`을 임의로 읽지 않으며, 안전성을 확인할 수 없는 모델과 활성 callback은 기존 fresh scheduler 경로를 유지합니다. 일반 NNA의 기존 모델별 예측 재사용 계약과 이 추가 종합분석 허용 조건은 구분합니다.
+
+동일 조건의 완성 feature 이력은 scheduler 재실행 없이 사용할 수 있습니다. 일부 설정이 바뀌면 새 scheduler를 만들고, 조건이 같은 callback의 완료 출력과 종합 NNA의 예측을 재사용할 수 있습니다. NNA alpha/beta가 바뀌면 기존 score를 다시 계산합니다. 서로 다른 설정 code가 같은 producer 유형을 쓰더라도 namespace는 분리합니다. dirty/ready·deadline·mutable history는 그룹 간 공유하지 않습니다. cache 용량에 들어가지 않는 항목이나 미기록 timestamp는 기존 계산을 실행하며, 누락된 결과를 추정하여 채우지 않습니다.
 
 ## 5. 거래 전략 모듈
 
@@ -255,7 +273,25 @@ GPU_STRATEGY = StrategySpec(
 
 `AccountSnapshot`은 읽기 전용이고 계정 wallet은 심볼 간 공유될 수 있습니다. `orders`의 expiration은 절대 epoch seconds인 int64 timestamp 계약을 따릅니다. 금액·수량 sizing, 주문 수명, 반대 방향 처리, 같은 봉 체결 규칙을 바꾸어 처리량을 높이면 안 됩니다.
 
+`intent`의 주문 형식을 명시하지 않으면 선택한 심볼 설정을 상속합니다. LIMIT/ADAPTIVE 설정 또는 부분체결 옵션을 사용하는 intent는 persistent orders 경로로 연결됩니다. 기본 MARKET 경로는 유지하며, 공개 `example_momentum`에서도 LIMIT/ADAPTIVE 설정을 MARKET으로 조용히 바꾸지 않습니다.
+
 `independent_targets=True`는 단순한 성능 옵션이 아닙니다. 해당 전략이 자기 심볼 입력·자기 상태·이전 direction/target에만 의존하고 계정·전역 부수효과가 없다는 명시적 보장입니다. 계정 상태를 읽는 일반 전략에 임의로 켜면 안 됩니다. FP16을 제공하려면 검증한 명시적 `fp16_source`와 필요한 parameter 제약도 선언해야 합니다.
+
+### 부분체결과 ENTRY 배분 예약
+
+simulation·최적화 job의 `partialLimitFills`는 기본 OFF이며 boolean만 허용합니다. ON에서는 현재 실행 봉의 반대 taker 수량으로 LIMIT 체결량을 제한합니다. BUY 용량은 전체 base volume에서 taker-buy volume을 뺀 값, SELL 용량은 taker-buy volume입니다. 같은 심볼·봉·방향에서 이미 사용한 수량을 다시 소비하지 않습니다. MARKET과 기존 강제 종료의 체결 규칙은 유지합니다.
+
+시장 입력은 원본 kline의 volume·taker-buy volume·source를 FP64 `[symbols,bars,3]`으로 전달합니다. 로컬 배열 job은 명시적인 `data.liquidity`가 필요합니다. timestamp/심볼 정렬이나 원천 metadata를 생략해 유동성을 추정하지 않습니다. 기존 exports만으로는 source 정보가 부족하므로 이 옵션을 명시적으로 거절합니다. 유효하지 않은 거래량·원천 행은 기존 simulator의 실행 가능 유동성 규칙을 따릅니다.
+
+`target`은 기존 한 봉 주문 수명을 유지하고, persistent `orders`는 미체결 잔량과 해당 주문의 취소·교체·만료 규칙을 유지합니다. 부분체결이 켜졌다고 다른 contract의 주문 수명을 바꾸지 않습니다. 기존 target ENTRY의 배분 예약은 주문 생성 시점에 반영되므로 LIMIT가 닿지 않거나 이번 봉의 부분체결 용량이 없어도 뒤의 심볼이 그 배분을 다시 사용하면 안 됩니다. 예약과 해제 시점은 기존 CPU 계정 갱신 규칙에 맞추며 체결 성공 시점으로 미루지 않습니다.
+
+### 공개 전략의 입력과 확장
+
+새 공개 전략은 위 디렉터리에 `gpu.py`와 필요한 개별 CUDA 파일을 두고 `GPU_STRATEGY`로 등록합니다. CPU 기준 의미를 먼저 확정하고 feature·parameter 순서, 계약, 상태 슬롯, 지원 정밀도를 명시합니다. 중앙 평가 kernel에 전략 이름 분기를 추가하는 방식으로 수식이나 주문 규칙을 바꾸지 않습니다.
+
+공개 `target`의 외부 direction/exposure는 기록된 입력을 명시적으로 공급해야 합니다. standalone simulation은 심볼별 trade configuration의 `gpuInputs={symbol, analysis, timestamps}`에 프로젝트 상대 `.npy` 경로를 사용합니다. 절대 UTC 분봉 격자·심볼·열 순서와 유한값을 검증하며, 입력이 없을 때 임의 신호를 만들지 않습니다. 공개 `sma`는 명시적인 정수 `nSamples`로 실제 SMA를 계산하며 단순한 외부 target 입력으로 대체하지 않습니다.
+
+`StrategySpec.tef_function_type`은 기존 positional 설정과 호환되는 전략의 저장 metadata입니다. 선언한 전략은 `parameter_names` 순서대로 값을 저장하고 기존 `.tc`의 함수 유형·파라미터 형식으로 변환합니다. 일반 공개 전략은 `strategyType`/`strategyParams`를 유지합니다. 분석 export를 쓰는 해당 등록 전략의 열 이름은 `FeatureSpec.name` 선언을 따르므로 CPU export key와 CUDA field 이름이 다르면 명확히 구분합니다.
 
 ## 6. 테스트 등록과 실행
 
@@ -338,7 +374,7 @@ $env:ATM_MARKET_INDICATORS_SPLITS='whole,monthly,boundaries'
 python tests/run_tests.py test_gpu_market_indicators
 ```
 
-동일 60일+1분 입력을 전체·30일·경계 분할로 FP64 비교하고, CPU 옵션은 기존 CPU `generate()` 결과를 추가 대조합니다. NULL·누락·dummy·가격·파라미터를 임의로 수리하지 않습니다. NNA는 기존 deterministic `ProfileModel`을 사용하므로 저장된 실사용 매매 모델 검증과 구분합니다. `MARKET_INDICATOR_PROFILE`과 `MARKET_CPU_COMPARISON`의 NaN 위치, 오차, 완료 행 수, 시간·메모리 지표를 함께 확인합니다. 기본 메모리 예산은 `ATM_MARKET_INDICATORS_MEMORY_MIB=256`, IVP guard는 `ATM_MARKET_INDICATORS_IVP_MAX_BINS=4096`입니다.
+동일 60일+1분 입력을 전체·30일·경계 분할로 FP64 비교하고, CPU 옵션은 기존 CPU `generate()` 결과를 추가 대조합니다. NULL·누락·dummy·가격·파라미터를 임의로 수리하지 않습니다. NNA는 기존 deterministic `ProfileModel`을 사용하므로 저장된 실사용 매매 모델 검증과 구분합니다. `MARKET_INDICATOR_PROFILE`과 `MARKET_CPU_COMPARISON`의 NaN 위치, 오차, 완료 행 수, 시간·메모리 지표를 함께 확인합니다. 기본 메모리 예산은 `ATM_MARKET_INDICATORS_MEMORY_MIB=256`입니다.
 
 체결 행렬은 synthetic 사례와 읽기 전용 실데이터 사례를 함께 실행합니다.
 
@@ -349,13 +385,13 @@ $env:ATM_EXECUTION_MATRIX_BARS='1440'
 python tests/run_tests.py test_gpu_execution_matrix
 ```
 
-실데이터 봉 수의 허용 범위는 360~1440이며 기본값은 720입니다. FP64 CPU·GPU 계정 경로와 체결을 비교하고 FP32/지원되는 FP16의 차이를 별도로 출력합니다. MARKET/LIMIT, 취소·교체·만료, isolated/CROSS, 청산 및 부분청산을 포함합니다. `partial_exit`는 기존 포지션의 일부를 별도 EXIT한 것입니다. 하나의 주문을 유동성에 따라 여러 번 나누어 체결하고 미체결 잔량을 추적하는 주문 분할체결(partial fill)은 현재 지원·검증 범위가 아닙니다. `orders`의 native FP16 및 미설치 선택 전략은 `MATRIX_UNAVAILABLE`로 구분합니다.
+실데이터 봉 수의 허용 범위는 360~1440이며 기본값은 720입니다. FP64 CPU·GPU 계정 경로와 체결을 비교하고 FP32/지원되는 FP16의 차이를 별도로 출력합니다. MARKET/LIMIT, 취소·교체·만료, isolated/CROSS, 청산 및 부분청산을 포함합니다. `partial_exit`는 기존 포지션의 일부를 별도 EXIT한 것이며 유동성 기반 LIMIT 부분체결과 구분합니다. 부분체결은 별도 옵션과 원천 거래량을 사용하는 사례로 검증하며, 기본 OFF 결과도 유지해야 합니다. `orders`의 native FP16 및 미설치 선택 전략은 `MATRIX_UNAVAILABLE`로 구분합니다.
 
 ### Research IPC·종목 수 규모 재현
 
 `test_research_launch`는 실제 process IPC·분석·체결·저장 경로를 사용합니다. 아래는 2024-07-01부터 **50종목·60일+1분(86,401봉)**을 재현하는 공통 설정입니다. 읽기 전용 DB에 해당 기간의 kline·depth·aggTrade·metric이 있어야 합니다.
 
-`ATM_RESEARCH_FULL_MARKET=confirm`은 `tests/research/gpu_full_market_config.py`를 통해 16개 분봉 분석과 기존 시간봉 MST를 구성합니다. 비공개 PATHFINDER 및 선택 분석의 기존 CPU/GPU 소스가 로컬에 필요합니다. NNA는 기존 `ATM_PAPER_FIXTURE_MLP_INTERVAL_CPU`의 metadata·weight 파일이 필요하며, `testOnly=True`, 미학습 FP32 **8×6 raw-kline MLP(hidden 32)**입니다. helper는 모델·비공개 소스를 생성하거나 복사하지 않습니다. `ATM_RESEARCH_MIXED_SLIPPAGE=confirm`은 CROSS/격리 혼합과 depth slippage를 활성화합니다.
+`ATM_RESEARCH_FULL_MARKET=confirm`은 `tests/research/gpu_full_market_config.py`를 통해 기존 분봉·시간봉 분석 구성을 사용합니다. 선택 전략과 분석의 기존 CPU/GPU 소스가 로컬에 필요합니다. NNA는 기존 `ATM_PAPER_FIXTURE_MLP_INTERVAL_CPU`의 metadata·weight 파일이 필요하며, `testOnly=True`, 미학습 FP32 **8×6 raw-kline MLP(hidden 32)**입니다. helper는 모델·선택 모듈 소스를 생성하거나 복사하지 않습니다. `ATM_RESEARCH_MIXED_SLIPPAGE=confirm`은 CROSS/격리 혼합과 depth slippage를 활성화합니다.
 
 ```powershell
 $env:ATM_RESEARCH_BENCHMARK='confirm'
@@ -393,7 +429,7 @@ python tests/run_tests.py test_research_launch
 
 이 통합 경로는 `tests/research` 아래 관리되는 임시 결과 디렉터리를 만들고 결과 저장·읽기·정리까지 수행하므로 해당 파일 작업을 포함한 사전 승인이 필요합니다. 외부 거래소·계정 연결이나 실거래를 수행하는 테스트가 아닙니다. `ATM_RESEARCH_SCALE_INVENTORY=confirm`은 기간별 시장 coverage 확인용입니다. `ATM_RESEARCH_DAYS` 허용값은 1·7·30·31·60·61·730이며, tail 1분은 30·60일에만 허용됩니다. 730일은 별도 long opt-in과 실행 mode 조건을 확인하여 독립 실행합니다.
 
-## 7. 파라미터 최적화 엔진으로의 이식 검토
+## 7. 최적화 연결과 단계별 변경
 
 ### 현재 공유되는 부분과 분리된 부분
 
@@ -401,37 +437,43 @@ python tests/run_tests.py test_research_launch
 
 분석 파라미터 검색 market builder는 `optimization/market_analysis.py`의 `MarketAnalysisBuilder`를 사용합니다. 지원되는 일반 지표는 새 `StreamingAnalysis`로 전체 이력을 준비하므로 독립 지표 stages와 forming prefix tile/preview를 재사용합니다. continuation을 지원하지 않는 custom plugin은 기존 전체 이력 ABI를 유지합니다. NNA는 기존 `precompute_market_nna()`의 window·추론 batch·score 경로를 유지합니다.
 
-일반 지표 설정은 고정하고 전략 파라미터만 검색하는 market 최적화도 같은 builder를 사용합니다. 따라서 지표 파라미터를 검색하지 않아도 기존 병렬 준비 단계와 완성 이력 재사용, 전체 분석 설정 저장이 적용됩니다. 공개 `sma` 전략의 market·원본 배열·기존 export 입력은 `build_sma_analysis()`에서 새 `IndicatorContinuation`으로 period별 SMA를 준비하고 기존 심볼별 cache 한도에서 완성 출력을 재사용합니다. `가격 >= SMA` 방향과 유한값 노출 변환 규칙은 유지합니다. 이 경로도 단일 준비 workspace를 평가 계획에 예약합니다.
+일반 지표 설정은 고정하고 전략 파라미터만 검색하는 market 최적화도 같은 builder를 사용합니다. 따라서 지표 파라미터를 검색하지 않아도 병렬 준비 단계와 완성 이력 재사용, 전체 분석 설정 저장이 적용됩니다. 공개 `sma` 전략의 market·원본 배열·기존 export 입력은 `build_sma_analysis()`에서 새 `IndicatorContinuation`으로 period별 SMA를 준비하고 기존 심볼별 cache 한도에서 완성 출력을 재사용합니다. `가격 >= SMA` 방향과 유한값 노출 변환 규칙은 유지합니다. 독립 심볼 준비는 최대 두 stream을 사용하며 활성 workspace를 평가 계획에 예약합니다.
 
-완성된 모듈 출력은 `(심볼, interval, source, 지표, 파라미터, closed/forming)`별 LRU로 재사용합니다. 다른 지표 파라미터만 바뀐 그룹도 기존 출력을 사용할 수 있으며, 같은 지표의 여러 field는 한 번에 생성합니다. raw table의 여러 열도 한 번에 생성합니다. 준비된 CUDA 시장 tensor를 읽기 전용으로 공급하여 모듈·그룹마다 host-to-device 시장 재전송을 반복하지 않습니다. NNA key에는 해당 심볼의 분석 설정도 포함합니다. cache 소유 한도는 analysis budget의 1/8, 단일 준비 workspace는 1/4이며 workspace 예약량은 `SimulationObjective` 계획에 포함됩니다. 실제 CLI resident/free-VRAM 검사도 모듈 준비 전후에 적용됩니다. 이 수치는 CUDA allocator나 모델 내부 workspace의 정확한 최대 사용량을 보장하는 측정값은 아닙니다.
+완성된 모듈 출력은 `(심볼, interval, source, 지표, 파라미터, closed/forming)`별 LRU로 재사용합니다. 다른 지표 파라미터만 바뀐 그룹도 기존 출력을 사용할 수 있으며, 같은 지표의 여러 field는 한 번에 생성합니다. raw table의 여러 열도 한 번에 생성합니다. 준비된 CUDA 시장 tensor를 읽기 전용으로 공급하여 모듈·그룹마다 host-to-device 시장 재전송을 반복하지 않습니다. NNA는 실제 입력 의존 설정을 key에 포함하고 심볼의 전체 분석 설정을 불필요하게 포함하지 않습니다. cache 소유 한도는 analysis budget의 1/8, 작업 하나의 준비 workspace 한도는 1/4이며 동시 작업 수에 맞는 예약량을 `SimulationObjective` 계획에 포함합니다. 실제 CLI resident/free-VRAM 검사도 준비 과정에 적용합니다. 이 비율은 CUDA allocator나 모델 내부 작업공간의 정확한 peak를 보장하는 측정값이 아닙니다.
 
 `data.market.combinedSettings`는 기존 combined 설정(`analysisType`, `dependencies`, `minInterval`, `params`; NNA는 `nnCode`, `alpha`, `beta`)을 받습니다. 종합분석 feature는 `FeatureSpec(..., source='combined', analysis='<설정 코드>')`를 사용합니다. 검색 이름은 일반 지표의 기존 `interval.analysisCode.parameter`, callback의 `combined.<code>.params.<parameter>`, 일반 callback scheduler의 `combined.<code>.minInterval`, 종합 NNA의 `combined.<code>.alpha/beta`입니다. 모델 선택·weight·NNA minimum interval은 고정합니다. dependency 일반 지표도 기존 이름으로 검색할 수 있습니다.
 
-종합분석 그룹마다 새 `CombinedStreamingAnalysis` scheduler를 생성하고 dependency 입력만 불변 이력 cache에서 공급합니다. dirty/ready·deadline·history는 그룹 사이에 공유하지 않습니다. 종합 NNA도 기존 CUDA callback과 모델 metadata를 사용합니다. 등록되지 않은 callback, 순환 dependency, 다른 combined NNA를 참조하는 dependency 등 기존 지원 제한은 유지됩니다. 그룹 순서는 기존 최초 등장 순서이며 그룹을 동시에 평가하지 않습니다. 취소/일시정지 callback은 모듈 경계와 종합분석 row마다 확인합니다. 저장 결과는 해석된 일반·종합 분석 설정과 우승 metrics를 보존합니다.
+종합분석은 앞 절의 순수성 계약에 맞는 완료 출력만 재사용합니다. 새 실행이 필요한 경우 `CombinedStreamingAnalysis` scheduler를 새로 만들고 dirty/ready·deadline·history를 격리합니다. 등록되지 않은 callback, 순환 dependency, 다른 combined NNA를 참조하는 dependency 등 기존 지원 제한은 유지됩니다. 취소/일시정지 callback은 모듈·그룹 경계와 종합분석 row마다 확인합니다. 저장 결과는 해석된 일반·종합 분석 설정과 우승 metrics를 보존합니다.
 
-### 이식 판단
+### 적용된 단계와 실행 경계
 
-| 대상 | 판단 | 필요한 조건 |
+| 단계·대상 | 적용 내용 | 유지하는 조건 |
 |---|---|---|
-| 모듈 metadata와 packing | 이미 공유 | cache key·파라미터 형식·기존 등록 결과의 회귀 확인 |
-| 독립 입력 준비·지표 병렬 stages | 지원 모듈에 연결 | 새 continuation으로 시작하고 전체 이력 기준과 대조 |
-| forming prefix 집계/preview | 지원 모듈에 연결 | `PreparedMarket.build_features()`의 per-prefix 계산과 exact 대조; 동일 초기 partial·closed semantics |
-| NNA higher clock·window 준비 | 이식 후보 | mixed-interval window를 기존 `market_windows()`와 exact 비교; weight·normalization·score 보존 |
-| 종합분석 flag batching | combinedSettings 경로에 연결 | 그룹별 새 scheduler, 불변 dependency 이력만 재사용 |
-| 심볼·지표 worker pools | 조건부 후보 | candidate 병렬화와 자원 경합·scratch 포함 예산 확인; 후보 간 상태 공유 금지 |
+| 실행 동등성·전략 설정 | 등록 metadata, 부분체결 입력·예약금과 주문 형식 연결 | 기존 가격·주문·배분 규칙, 기본 OFF와 기본 MARKET 결과 유지 |
+| 독립 입력 준비·지표 병렬 stages | 지원 모듈에 새 continuation 연결 | 전체 이력과 동일한 초기 상태·반올림·결측 |
+| forming prefix 집계/preview | 독립 preview와 bounded tile | 동일 초기 partial·closed 의미, 미래 관측 차단 |
+| NNA higher clock·window 준비 | 지원 지표 window 준비 연결 | 기존 window·normalization·batch·score, 지원하지 않는 입력의 기존 경로 유지 |
+| 종합분석 재계산 방지 | 의존성별 완료 이력·callback 결과·NNA 예측 cache | 명시적 순수성, 모델 identity/version, 새 scheduler 격리 |
+| 심볼·지표 준비와 그룹 평가 | 안전 경로에서 각각 최대 두 독립 작업 | event 대기·수명 추적·예산 선검사·canonical 결과 순서 |
 | raw replay chunk continuation | 직접 적용 불가 | 현재 `GPUSimulator` continuation은 event-recorded simulation 전용이며 optimization에서 거부 |
 
 `ParallelIndicatorKernel`은 serial continuation ABI에 state/start/offset을 포함한 wrapper입니다. `AnalysisCache.get()`의 전체 이력 kernel을 치환하지 않고, optimizer의 독립 준비에서 새 streaming engine을 사용합니다.
 
 일반 지표의 점화식 state는 `(심볼, interval, closed/forming, 지표, 파라미터, 정밀도)`에 맞춰 격리해야 합니다. 후보의 period가 바뀌었는데 이전 후보의 누적 state를 이어 쓰면 다른 분석이 됩니다. 서로 다른 후보가 같은 파라미터로 묶일 때는 완성된 불변 출력 이력을 공유하고, mutable state의 공유와 구분합니다.
 
-종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있으므로 candidate 분석 그룹마다 scheduler를 새로 생성합니다. 같은 분석 파라미터 그룹 안의 전략 후보는 완성된 최종 feature tensor를 공유합니다.
+종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있으므로 mutable scheduler를 공유하지 않습니다. cache로 완료 이력을 공급하지 못하는 실행은 새 scheduler를 사용합니다. 같은 분석 파라미터 그룹 안의 전략 후보는 완성된 최종 feature tensor를 공유합니다.
 
-최적화에서는 실제로 서로 다른 분석 파라미터의 계산량을 제거할 수 없습니다. 각 그룹을 순서대로 준비하고 이전 그룹의 mutable state를 해제합니다. `SimulationObjective._plan()`은 builder가 선언한 `workspace_bytes`를 추가 예약하지만 CUDA 컴파일·allocator overhead와 모델 내부 작업공간은 실측 검사가 필요합니다.
+### 제한된 동시성과 예산
 
-현재 streaming의 각 symbol/work/higher stream pool은 각각 최대 4개이며, 전체 실행에 CUDA stream이 단 4개만 있다는 뜻은 아닙니다. 중첩 NNA 입력 engine도 자체 pool을 가질 수 있습니다. 최적화 후보 동시 실행에 그대로 곱하여 적용하지 않습니다.
+builder 호출과 설정 바인딩은 host에서 순서대로 진행합니다. 안전성이 확인된 독립 심볼·모듈 준비와 순수 종합분석 심볼은 최대 두 CUDA stream에 배정하며, 심볼 내부의 시간 진행과 dependency 순서는 유지합니다. cache 항목에는 준비 event를 연결하고 소비 stream이 기다립니다. 입력·출력의 `record_stream()`으로 allocator 수명을 추적하고 오류·취소 시 제출한 작업을 정리합니다.
 
-### 권장 이식 순서와 합격 기준
+`SimulationObjective`는 안전 builder와 기본 GPU 평가기에서 최대 두 분석 그룹을 활성화할 수 있습니다. 이전 그룹 평가와 다음 그룹 준비 또는 독립 평가를 가능한 범위에서 겹칩니다. 결과·승자 지표는 기존 최초 등장 그룹 순서대로 회수하며 원래 후보 index와 canonical rank로 동률을 처리합니다. 완료가 먼저 된 그룹을 우승자로 고르는 방식이 아닙니다. 사용자 정의 평가기나 안전성이 확인되지 않은 builder는 기존 순차 경로를 사용합니다.
+
+`SimulationObjective._plan()`은 동시 분석 tensor·평가 상태·구성·가격 복사와 builder의 `workspace_bytes`를 포함하고 `concurrent_groups`를 보고합니다. 준비 전 예산 검사를 통과하지 못하면 작업 제출 전에 순차 계획으로 줄여 다시 검사합니다. 순차 계획도 맞지 않으면 기존 메모리 오류를 전달합니다. 실행 도중 발생한 오류를 감춰 다른 계산 결과로 재시도하지 않습니다. 서로 다른 분석 조건의 필요한 계산량까지 제거하거나 모든 후보를 한 번에 메모리에 적재하지 않습니다.
+
+하위 streaming의 symbol/work/higher pool은 각각 자체 stream을 가질 수 있으므로 전체 stream 수가 두 개라는 뜻은 아닙니다. 종합분석의 host 스케줄 판정, 모델 입력 검증, 주문 결과 확인과 일부 평가 경로의 동기화도 남아 있습니다. 실제 overlap이나 성능 향상은 입력·모듈·예산에 따라 검증해야 하며 stream 수만으로 보장하지 않습니다.
+
+### 변경 단계별 합격 기준
 
 1. 기존 공개 SMA와 고정 시장 입력에서 전체 이력 `AnalysisCache` 대비 stage adapter를 검증합니다. 후보 그룹 순서와 builder 호출 횟수를 먼저 고정합니다.
 2. closed 경로를 유지한 채 forming feature 준비만 교체하고, 초기 partial·다양한 기간·chunk 경계·missing 값을 exact 대조합니다.
