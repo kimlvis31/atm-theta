@@ -781,8 +781,19 @@ void simulate_candidates(
                 real stop_cl=cached_stop_cl;
 #endif
 #else
+#if THETA_SIMULATION_LEDGER
+                // Disabled stops and flat positions cannot consume either
+                // threshold below. Keep enabled thresholds in their original
+                // arithmetic order; no persistent stop cache is introduced.
+                real stop_im=0,stop_cl=0;
+                if(has&&THETA_CONFIG(c,11)>=0)
+                    stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
+                if(has&&THETA_CONFIG(c,12)>=0)
+                    stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
+#else
                 real stop_im=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,11)),THETA_CONFIG(c,4));
                 real stop_cl=rnd(oldentry*((real)1-oldside*THETA_CONFIG(c,12)),THETA_CONFIG(c,4));
+#endif
 #endif
                 real worst=oldside>0?bar[2]:bar[1];
                 bool immed=has && THETA_CONFIG(c,11)>=0 && oldside*worst<=oldside*stop_im;

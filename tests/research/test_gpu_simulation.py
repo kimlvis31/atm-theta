@@ -78,6 +78,48 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_recorded_multisymbol_stop_options_match_unrecorded_execution(self):
+        """Disabled, one-sided and zero-distance stops keep every execution field."""
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        symbols,bars=5,10
+        levels=(100.,100.,104.,101.,97.,95.,100.,103.,98.,100.)
+        prices=torch.tensor([[[v,v+2,v-2,v] for v in levels]]*symbols,device='cuda',dtype=torch.float64)
+        target=torch.tensor([[[1. if t<5 else -1.,(.4,.6,.5,.7,.3)[t%5]]
+            for t in range(bars)]]*symbols,device='cuda',dtype=torch.float64)
+        clock=torch.arange(bars,device='cuda',dtype=torch.float64).view(1,bars,1).expand(symbols,-1,-1).contiguous()*60
+        orders=torch.zeros((symbols,bars,16),device='cuda',dtype=torch.float64)
+        for t,record in {0:(1,1,1.,0,0.,0,0,0),2:(3,-1,.5,0,0.,2,0,1),
+                4:(2,-1,0.,0,0.,0,0,1),6:(1,-1,1.,0,0.,0,0,0)}.items():
+            orders[:,t,:8]=torch.tensor(record,device='cuda',dtype=torch.float64)
+        settings=((None,None),(.03,None),(None,.02),(.03,.02),(0.,None))
+        configs=[SymbolConfig(leverage=5,isolated=bool(s%2),allocation_ratio=.2,
+            fsl_immediate=immediate,fsl_close=close,post_stop_loss_reentry=True)
+            for s,(immediate,close) in enumerate(settings)]
+        depth=torch.full((symbols,bars,13),10000.,device='cuda',dtype=torch.float64);depth[:,:,12]=0
+        times=torch.arange(bars,device='cuda',dtype=torch.int64)*60+1767225600
+        cases=((target_strategy(),target,[[1.]],(16,32,64)),
+            (momentum_strategy(),clock,[[.001,.3]],(16,32,64)),
+            (order_batch_strategy(2),orders,[[1.]],(32,64)))
+        for strategy,analysis,candidates,precisions in cases:
+            for bits in precisions:
+                with self.subTest(strategy=strategy.name,bits=bits):
+                    simulator=GPUSimulator()
+                    options=dict(strategy=strategy,precision=bits,initial_balance=10000.,
+                        timestamps=times,consider_slippage=True,depth=depth)
+                    reference=simulator.evaluate(prices,analysis,candidates,configs,record_events=False,**options)
+                    actual=simulator.evaluate(prices,analysis,candidates,configs,record_events=True,**options)
+                    self.assertGreater(actual.field('trade_count').item(),0)
+                    events=actual.fill_events()
+                    self.assertTrue(any(event['logic_source'] in ('FSLIMMED','FSLCLOSE') for event in events))
+                    torch.testing.assert_close(actual.stats,reference.stats,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.positions,reference.positions,rtol=0,atol=0,equal_nan=True)
+                    # Both production account recorders must see the same data.
+                    serial=simulator.evaluate(prices,analysis,candidates,configs,record_events=True,
+                        _account_snapshot_max_bytes=0,**options)
+                    for field in ('stats','positions','events','account_history'):
+                        torch.testing.assert_close(getattr(actual,field),getattr(serial,field),
+                            rtol=0,atol=0,equal_nan=True)
+
     def test_market_recording_preserves_unrecorded_allocation_refreshes_and_resume(self):
         """Keep sums through existing entries/exits and rescan after every boundary."""
         bars,symbols=11,5
