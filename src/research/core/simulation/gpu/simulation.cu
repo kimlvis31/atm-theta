@@ -1122,6 +1122,14 @@ void simulate_candidates(
 #elif THETA_SLIPPAGE
                     if(!limit) price=slipped_price(direction,quantity,price,depth+((long long)s*bars+t)*13,THETA_CONFIG(c,4));
 #endif
+#if THETA_SIMULATION_LEDGER && THETA_TARGET_ALL_MARKET
+                    // Every flat allocation was already released at the last
+                    // refresh: TARGET MARKET cannot leave a resting request.
+                    // An existing nonflat allocation therefore leaves the
+                    // entire ordered allocation sum unchanged unless this
+                    // trade flattens the position or the new limit reduces it.
+                    bool unchanged_allocation=p[0]!=0&&p[3]>0&&!allocation_pending;
+#endif
 #if STRATEGY_INTENT
                     // Persistent orders allocate when their handler is accepted,
                     // as CPU __processTradeHandlers does. A resting flat order's
@@ -1186,6 +1194,16 @@ void simulate_candidates(
                     account_updated=true;
 #if THETA_MULTI_CROSS
                     cross_totals_valid=false;
+#endif
+#if THETA_SIMULATION_LEDGER && THETA_TARGET_ALL_MARKET
+                    bool reuse_allocation=unchanged_allocation&&p[0]!=0;
+                    real next_allocatable=0;
+                    if(reuse_allocation) {
+                        next_allocatable=allocation_limit(wallet(cross,isolated_total),configured_ratio);
+                        reuse_allocation=allocated_total<=next_allocatable;
+                    }
+                    if(reuse_allocation) allocatable=next_allocatable;
+                    else
 #endif
                     allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                     liquidation_dirty=true;

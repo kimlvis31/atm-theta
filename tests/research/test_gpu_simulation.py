@@ -78,6 +78,51 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_market_recording_preserves_unrecorded_allocation_refreshes_and_resume(self):
+        """Keep sums through existing entries/exits and rescan after every boundary."""
+        bars,symbols=11,5
+        levels=(100.,101.,102.,103.,100.,98.,97.,2.,100.,101.,99.)
+        prices=torch.tensor([[[v,v+1,max(.5,v-1),v] for v in levels]]*symbols,
+            device='cuda',dtype=torch.float64)
+        weights=(.3,.6,.4,.5,.9,.7,.8,.6,.4,.2,0.)
+        signals=torch.tensor([[[1. if t<7 else -1.,
+            0. if (s>=3 and t<3) or (s==0 and t==5) else weights[t]]
+            for t in range(bars)] for s in range(symbols)],device='cuda',dtype=torch.float64)
+        configs=[SymbolConfig(leverage=10,isolated=bool(s%2),allocation_ratio=.2,
+            fsl_immediate=.03 if s%2 else None,fsl_close=.02 if s%2 else None,
+            post_stop_loss_reentry=bool(s%2)) for s in range(symbols)]
+        depth=torch.full((symbols,bars,13),10000.,device='cuda',dtype=torch.float64)
+        depth[:,:,12]=0
+        times=torch.arange(bars,device='cuda',dtype=torch.int64)*60+1767225600
+        for bits in (16,32,64):
+            with self.subTest(bits=bits):
+                simulator=GPUSimulator()
+                options=dict(precision=bits,initial_balance=10000.,consider_slippage=True,
+                    depth=depth,timestamps=times)
+                reference=simulator.evaluate(prices,signals,[[1.]],configs,record_events=False,**options)
+                actual=simulator.evaluate(prices,signals,[[1.]],configs,record_events=True,**options)
+                self.assertGreater(actual.field('trade_count').item(),0)
+                self.assertGreater(actual.field('liquidation_count').item(),0)
+                torch.testing.assert_close(actual.stats,reference.stats,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(actual.positions,reference.positions,rtol=0,atol=0,equal_nan=True)
+                # The checkpoint follows the first partial EXIT while some
+                # symbols are still flat, then crosses fresh entries, reduction,
+                # a full close, FSL and forced liquidation in the second window.
+                first=simulator.evaluate(prices[:,:4],signals[:,:4],[[1.]],configs,
+                    record_events=True,return_continuation=True,**dict(options,depth=depth[:,:4],timestamps=times[:4]))
+                resumed=simulator.evaluate(prices[:,3:],signals[:,3:],[[1.]],configs,
+                    record_events=True,continuation=first.continuation,
+                    **dict(options,depth=depth[:,3:],timestamps=times[3:]))
+                resumed.fill_events()
+                for field in ('stats','positions'):
+                    torch.testing.assert_close(getattr(resumed,field),getattr(actual,field),rtol=0,atol=0,equal_nan=True)
+                observed=resumed.events.clone();active=observed[...,0]!=0
+                observed[...,1][active]+=3
+                torch.testing.assert_close(torch.cat((first.events,observed[1:])),actual.events,
+                    rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(torch.cat((first.account_history,resumed.account_history[1:])),
+                    actual.account_history,rtol=0,atol=0,equal_nan=True)
+
     def test_generic_unfilled_late_entry_reservation_matches_cpu_next_symbol_size(self):
         """Native persistent handlers reserve allocation before a LIMIT fills."""
         from test_gpu_portfolio_parity import create_cpu, advance_cpu
