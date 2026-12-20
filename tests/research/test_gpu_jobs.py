@@ -12,6 +12,58 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_saved_trade_configs_round_trip_market_offset_and_integral_leverage(self):
+        from copy import deepcopy
+        import json
+        from research.core.optimization.results import OptimizationResultStore
+        from research.core.cli.simulation_input import validate
+        project=Path(__file__).resolve().parents[2]
+        template=json.loads((project/'scripts/research/simulation/example.json').read_text(encoding='utf-8'))
+        best=dict(repetitionIndex=0,tradeParams=[None,None],modelParams=[0,1,1,0,1,1],
+            finalBalance=1000.,growthRate=0.,volatility=0.,tradeVolume=1.,score=.5,nTrades=1)
+        results={str(index):dict(config=dict(leverage=float(index+1),isolated=True,direction='BOTH',
+            orderType=kind,orderOffset=offset,pslReentry=False,exitFunctionType='SPDDEFAULT'),
+            genTime_ns=0,simulationCode='saved_tc',positionSymbol='BTCUSDT',
+            bestResult=deepcopy(best),records=[deepcopy(best)])
+            for index,(kind,offset) in enumerate((('MARKET',0.),('LIMIT',.0005),('ADAPTIVE',0.)))}
+        original=deepcopy(results)
+        files={}
+        class Output(io.StringIO):
+            def fileno(self): return 1
+            def close(self):
+                if not self.closed: files[self.name]=self.getvalue()
+                super().close()
+        def write(path,mode='r',**kwargs):
+            self.assertEqual(mode,'x')
+            stream=Output();stream.name=path.name
+            return stream
+        store=OptimizationResultStore(project)
+        # Only the persistence boundary is memory-backed; save() builds the
+        # actual JSON and each exported TC is fed to the public validator.
+        with mock.patch.object(Path,'exists',return_value=False), \
+             mock.patch.object(Path,'mkdir'),mock.patch.object(Path,'rename'), \
+             mock.patch.object(Path,'open',new=write), \
+             mock.patch('research.core.optimization.results.os.fsync'):
+            document=store.save('tc_roundtrip',0,results)
+        self.assertEqual(results,original)
+        self.assertEqual(document['results'],original)
+        self.assertEqual(json.loads(files['tc_roundtrip_result.json'])['results'],original)
+        for target,item in original.items():
+            tc=json.loads(files['tc_roundtrip_'+target+'_tc.tc'])
+            self.assertIs(type(tc['leverage']),int)
+            self.assertEqual(tc['leverage'],item['config']['leverage'])
+            if tc['orderType']=='MARKET': self.assertIsNone(tc['orderOffset'])
+            else: self.assertEqual(tc['orderOffset'],item['config']['orderOffset'])
+            source=deepcopy(template)
+            source['tradeConfigurations']['PASSIVE']=tc
+            position=source['positions']['BTCUSDT']
+            position['leverage']=tc['leverage']
+            position['weightedAssumedRatio']=round(position['assumedRatio']*tc['leverage'],3)
+            source['assets']['USDT']['weightedAssumedRatio']=position['weightedAssumedRatio']
+            expected=deepcopy(tc)
+            expected['teff_functionParams']=tuple(expected['teff_functionParams'])
+            self.assertEqual(validate(source)['tradeConfigurations']['PASSIVE'],expected)
+
     def test_mixed_registered_strategy_parameters_use_own_order_and_zero_padding(self):
         import torch
         from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec

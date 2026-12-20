@@ -72,8 +72,12 @@ class OptimizationResultStore:
             if any(set(record) != bestFields for record in item['records']):
                 raise ValueError('Optimization improvement record fields must match Seeker results.')
             st, best = item['config'], item['bestResult']
-            exports[str(target)] = {'leverage': st['leverage'], 'isolated': st['isolated'],
-                'direction': st.get('direction', 'BOTH'), 'orderType': st['orderType'], 'orderOffset': st['orderOffset'],
+            leverage = st['leverage']
+            if type(leverage) is float and leverage.is_integer():
+                leverage = int(leverage)
+            exports[str(target)] = {'leverage': leverage, 'isolated': st['isolated'],
+                'direction': st.get('direction', 'BOTH'), 'orderType': st['orderType'],
+                'orderOffset': None if st['orderType'] == 'MARKET' else st['orderOffset'],
                 'fullStopLossImmediate': best['tradeParams'][0],
                 'fullStopLossClose': best['tradeParams'][1], 'postStopLossReentry': st['pslReentry'],
                 'teff_functionType': st.get('exitFunctionType'),
