@@ -87,7 +87,7 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
                                   device=device, max_bytes=budget)
         else:
             engine = IndicatorContinuation(analysis_type, parameters, context.precisions[symbol],
-                precision=64 if context.precision == 64 else 32, device=device, max_bytes=budget)
+                precision=context.precision, device=device, max_bytes=budget)
     except MemoryError:
         # A large lookback may fit the original single-prefix cache but not a
         # continuation's retained inputs/outputs. Preserve that established path.
@@ -226,8 +226,13 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                 if protected:
                     context.prefix(symbol,interval,indices[0])
                     ordinary_bases = state['prefix_bases'][interval][1]
+                memory_plan = vars(context).get('memory_plan')
+                cache_budget = context.max_bytes//8//len(context.symbols)//max(1,len(state['market']))
+                if isinstance(memory_plan,dict):
+                    cache_budget = min(cache_budget,memory_plan['nna_cache_bytes']//len(context.symbols)//
+                                       max(1,len(memory_plan['nna_cache_intervals'])))
                 caches[interval] = AnalysisCache({interval: ordinary_bases}, context.precisions[symbol],
-                    precision = context.precision, max_bytes = context.max_bytes // 8 // len(context.symbols) // max(1, len(state['market'])))
+                    precision = context.precision, max_bytes = cache_budget)
             cache = caches[interval]
             if protected and cache.ivp_market[interval] is not bases['kline']:
                 cache.ivp_market[interval] = bases['kline']

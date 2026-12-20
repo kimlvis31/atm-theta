@@ -133,14 +133,17 @@ class IndicatorContinuation:
         self.lookback = plugin.lookback(values)
         self.names = _PACKAGES[analysis][1]
         self.required = _REQUIRED.get(analysis, ('kline',))
-        size = self.lookback * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (precision // 8)
+        item_bytes = 8 if precision==64 else 4
+        size = self.lookback * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * item_bytes
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
+        from .analysis_precision import apply_analysis_precision
+        source = apply_analysis_precision(source,analysis,precision)
         if plugin.PARALLEL:
             from .parallel_analysis import ParallelIndicatorKernel
             parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
-            first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*(precision//8)
+            first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*item_bytes
             first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
                           first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
             if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
@@ -176,7 +179,7 @@ class IndicatorContinuation:
             raise ValueError('Indicator continuation requires at least one row')
         retained = 0 if self.output_tail is None else self.output_tail.shape[1]
         total = retained + count
-        size = total * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (self.precision // 8)
+        size = total * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (8 if self.precision==64 else 4)
         workspace = self.kernel.workspace_bytes(total, count) if hasattr(self.kernel, 'workspace_bytes') else 0
         if size * 2 + workspace > self.max_bytes or total * max(len(self.names), 14) > 2147483647 or self.processed + count > 2147483647:
             raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
@@ -250,7 +253,7 @@ class StreamingAnalysis:
                     max_bytes=self.max_bytes // max(1, len(self.symbols)))
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
-                    state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
+                    state['precisions'], precision = self.precision, device = self.device,
                     max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars,
                     defer_serial_compile=self.defer_serial_compile)
         return state['engines'][key]

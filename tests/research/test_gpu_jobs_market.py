@@ -121,6 +121,75 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_market_memory_plan_uses_actual_timeframes_shared_buffers_and_bounded_models(self):
+        from research.core.simulation.gpu.market_memory import plan_market_memory
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from test_gpu_indicator_profile import settings
+        features = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()))
+            for code,parameters in settings().items() for field in (('NNA',) if code=='NNA' else _PACKAGES[code][1]))
+        intervals = {1:3360,2:2016,3:672,5:168,7:42,11:7}
+        widths = dict(kline=11,depth=14,aggTrade=8,metric=5)
+        class Model:
+            parameter_bytes = 4096
+            inference_workspace_fixed_bytes = 512
+            inference_workspace_bytes_per_row = 128
+            def getNKlines(self):return 16
+            def getInputs(self):return [dict(source='raw',target='metric',field='OPENINTEREST',normalization='minmax')]
+        options = dict(precision=32,price_bytes=4,ivp=True,include_depth=True,max_bytes=2*2**30,models={'known':Model()})
+        plan = plan_market_memory(50,10080,intervals,widths,features,**options)
+        old = 50*10080*(sum(widths.values())*(len(intervals)+1)+4+len(features))*8*2
+        self.assertGreater(old+options['max_bytes']//2,options['max_bytes'])
+        self.assertTrue(plan['fits'])
+        self.assertEqual(plan['aggregate_bytes'],50*sum(intervals.values())*(sum(widths.values())*4+32))
+        self.assertEqual(plan['separately_reserved_model_bytes'],4096)
+        self.assertLessEqual(plan['peak_bytes'],options['max_bytes'])
+        self.assertLessEqual(plan['resident_bytes']+plan['feature_peak_bytes']+plan['indicator_cache_bytes']+
+            plan['result_cache_bytes']+plan['workspace_bytes'],options['max_bytes'])
+        low = plan_market_memory(50,10080,intervals,widths,features,**dict(options,precision=16))
+        self.assertEqual(low['resident_bytes'],plan['resident_bytes'])
+        self.assertFalse(plan_market_memory(50,10080,intervals,widths,features,**dict(options,max_bytes=2**20))['fits'])
+        class Higher(Model):
+            def getInputs(self):return [dict(source='analysis',target=code,field=field,intervalID=5,normalization='none')
+                for code,field in (('MFI_0','MFI'),('IVP','NB4'))]
+        higher = plan_market_memory(50,10080,intervals,widths,features,**dict(options,models={'known':Higher()}))
+        self.assertGreater(higher['nna_prefix_bytes'],0)
+        self.assertEqual(higher['nna_cache_intervals'],(5,))
+        self.assertEqual(higher['ordinary_cache_bytes']+higher['nna_cache_bytes'],higher['indicator_cache_bytes'])
+        class Oversized(Model):
+            inference_workspace_fixed_bytes = 2*2**30
+        self.assertFalse(plan_market_memory(50,10080,intervals,widths,features,**dict(options,models={'known':Oversized()}))['fits'])
+
+    def test_market_memory_rejects_before_cuda_and_reports_retained_tensor_bound(self):
+        from unittest import mock
+        import torch
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows,PRECISIONS
+        raw = {'BTC':marketRows(31)}
+        features = (FeatureSpec('raw',0,'kline',5),FeatureSpec('higher',2,'kline',5))
+        with mock.patch('research.core.simulation.gpu.pipeline.torch.tensor') as allocate:
+            with self.assertRaisesRegex(ValueError,'Analysis input exceeds'):
+                prepare_market(raw,{'BTC':PRECISIONS},features,precision=32,max_bytes=1024)
+            allocate.assert_not_called()
+        if not torch.cuda.is_available():return
+        context = prepare_market(raw,{'BTC':PRECISIONS},features,precision=32,engine_precision=64,
+                                 include_depth=True,max_bytes=16*2**20)
+        try:
+            storages = {}
+            def collect(value):
+                if isinstance(value,torch.Tensor):
+                    storage=value.untyped_storage();storages[storage.data_ptr()]=storage.nbytes()
+                elif isinstance(value,dict):
+                    for item in value.values():collect(item)
+                elif isinstance(value,(tuple,list)):
+                    for item in value:collect(item)
+            collect((context.prices,context.depth,context.states['BTC']['tensors'],context.states['BTC']['sources'],
+                     context.states['BTC']['decision'],context.states['BTC']['market'],context.states['BTC']['closes']))
+            self.assertLessEqual(sum(storages.values()),context.memory_plan['resident_bytes'])
+            self.assertEqual(context.states['BTC']['cache'].max_bytes,context.memory_plan['ordinary_cache_bytes'])
+        finally:context.clear()
+
     def test_ivp_does_not_change_ordinary_higher_aggregation_in_any_market_path(self):
         import torch
         from research.core.optimization.market_analysis import MarketAnalysisBuilder
@@ -196,7 +265,7 @@ class MarketTests(unittest.TestCase):
                     if context is not None:context.clear()
                     if plain is not None:plain.clear()
 
-    def test_fp16_ordinary_indicators_keep_fp32_arithmetic_and_large_fields(self):
+    def test_fp16_ordinary_indicators_keep_protected_carriers_and_use_safe_coefficients(self):
         import torch
         from research.core.simulation.gpu.analysis import _PACKAGES
         from research.core.simulation.gpu.streaming import StreamingAnalysis
@@ -220,7 +289,13 @@ class MarketTests(unittest.TestCase):
                 self.assertEqual(values.dtype,torch.float32)
                 outputs.append(values)
             finally:engine.clear()
-        torch.testing.assert_close(outputs[0],outputs[1],rtol=0,atol=0,equal_nan=True)
+        from research.core.simulation.gpu.analysis_precision import NO_HALF_REASON
+        for code in NO_HALF_REASON:
+            indices = [index for index,feature in enumerate(features) if feature.analysis==code]
+            torch.testing.assert_close(outputs[0][:,:,indices],outputs[1][:,:,indices],rtol=0,atol=0,equal_nan=True)
+        finite = torch.isfinite(outputs[0])&torch.isfinite(outputs[1])
+        self.assertTrue(bool((outputs[0][finite]!=outputs[1][finite]).any()))
+        self.assertFalse(bool(torch.isinf(outputs[0]).any()))
         column = next(index for index,feature in enumerate(features) if feature.name=='SWING_LSTIMESTAMP')
         timestamps = outputs[0][0,:,column]
         timestamps = timestamps[torch.isfinite(timestamps)]

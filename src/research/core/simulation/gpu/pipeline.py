@@ -69,22 +69,34 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     ivp = (any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in features) or
            any(spec['source'] == 'analysis' and spec['target'].split('_')[0] == 'IVP'
                for model in (models or {}).values() for spec in model.getInputs() or ()))
-    item_bytes = 12 if price_dtype==torch.float64 and precision!=64 else 8 if precision==64 or ivp else 4
-    estimate = len(symbols) * len(timestamps) * (sum(widths.values()) * len(intervals) + 4 + len(features)) * item_bytes
-    if models:
-        estimate *= 2
-    if estimate + max_bytes // 2 > max_bytes:
-        raise ValueError('Analysis input exceeds the configured memory budget')
+    tick = auxiliaries.getNextIntervalTickTimestamp
+    step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+    if any(type(key) is not int or key < 0 or tick(intervalID=constants.KLINTERVAL,timestamp=key,nTicks=0)!=key for key in timestamps):
+        raise ValueError('Raw timestamps must be nonnegative canonical interval openings')
+    if any(right-left!=step for left,right in zip(timestamps,timestamps[1:])):
+        raise ValueError('Raw history has missing canonical bars; provide explicit dummy rows')
+    interval_groups = {}
+    for interval in intervals-{simulation_interval}:
+        groups = []
+        opening = tick(intervalID=interval,timestamp=timestamps[0],nTicks=0)
+        while opening<=timestamps[-1]:
+            ending = tick(intervalID=interval,timestamp=opening,nTicks=1)
+            if opening>=timestamps[0] and ending<=timestamps[-1]+step:groups.append((opening,ending))
+            opening = ending
+        interval_groups[interval] = groups
+    from .market_memory import plan_market_memory
+    memory_plan = plan_market_memory(len(symbols),len(timestamps),
+        {interval:len(groups) for interval,groups in interval_groups.items()},widths,features,
+        precision=precision,price_bytes=8 if price_dtype==torch.float64 else 4,ivp=ivp,
+        include_depth=include_depth,max_bytes=max_bytes,models=models)
+    if not memory_plan['fits']:
+        raise ValueError('Analysis input exceeds the configured memory budget: resident='+str(memory_plan['resident_bytes'])+
+            ', preparation_peak='+str(memory_plan['preparation_peak_bytes'])+', feature_output='+str(memory_plan['feature_output_bytes'])+
+            ', indicator_cache='+str(memory_plan['indicator_cache_bytes'])+', workspace='+str(memory_plan['workspace_bytes']))
     dtype = torch.float64 if precision == 64 else torch.float32
     price_outputs, states, depth_outputs = [], {}, []
-    tick = auxiliaries.getNextIntervalTickTimestamp
     for symbol in symbols:
         raw = raw_by_symbol[symbol]
-        step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
-        if any(type(key) is not int or key < 0 or tick(intervalID = constants.KLINTERVAL, timestamp = key, nTicks = 0) != key for key in timestamps):
-            raise ValueError('Raw timestamps must be nonnegative canonical interval openings')
-        if any(right - left != step for left, right in zip(timestamps, timestamps[1:])):
-            raise ValueError('Raw history has missing canonical bars; provide explicit dummy rows')
         for name in widths:
             if name not in raw or tuple(sorted(raw[name])) != timestamps:
                 raise ValueError('Raw tables must have identical aligned timestamps: ' + symbol)
@@ -116,13 +128,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
                 opens[interval] = timestamps
                 closes[interval] = decision
                 continue
-            groups = []
-            opening = tick(intervalID = interval, timestamp = timestamps[0], nTicks = 0)
-            while opening <= timestamps[-1]:
-                ending = tick(intervalID = interval, timestamp = opening, nTicks = 1)
-                if opening >= timestamps[0] and ending <= timestamps[-1] + step:
-                    groups.append((opening, ending))
-                opening = ending
+            groups = interval_groups[interval]
             if not groups:
                 market[interval] = {name: tensor[:0] for name, tensor in tensors.items()}
                 opens[interval] = ()
@@ -143,15 +149,17 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
         # selection, but never pass it as an invalid empty raw cache input.
         completed_market = {interval: tables for interval,tables in market.items() if len(closes[interval])}
         cache = AnalysisCache(completed_market, precisions[symbol], precision = precision, device = device,
-                              max_bytes = max_bytes // 2 // len(symbols))
+                              max_bytes = memory_plan['ordinary_cache_bytes'] // len(symbols))
         cache.ivp_market.update(ivp_market)
         cache._versions.extend((tensor,tensor._version) for tensor in ivp_market.values())
         states[symbol] = {'tensors': tensors, 'sources': sources, 'decision': decision,
                           'market': market, 'opens': opens, 'closes': closes, 'cache': cache,
                           'ivp_tensors':ivp_tensors if ivp_tensors is not None else tensors}
-    return PreparedMarket(symbols, timestamps, torch.stack(price_outputs), states, precisions,
+    prepared = PreparedMarket(symbols, timestamps, torch.stack(price_outputs), states, precisions,
                           precision, max_bytes, analysis_parameters or {}, models or {},
                           torch.stack(depth_outputs) if depth_outputs else None,engine_precision)
+    prepared.memory_plan = memory_plan
+    return prepared
 
 
 class PreparedMarket:

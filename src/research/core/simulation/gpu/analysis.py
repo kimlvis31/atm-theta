@@ -442,6 +442,8 @@ class AnalysisCache:
         if not path.is_file():
             raise NotImplementedError('CUDA source is unavailable for ' + analysisType + ': ' + str(path))
         source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        from .analysis_precision import apply_analysis_precision
+        source = apply_analysis_precision(source,analysisType,self.precision)
         kernel = compile_kernel(source, 'generate_analysis', device = self.device)
         output = torch.empty((len(fields), bars), dtype = self.dtype, device = self.device)
         from .streaming_work import stage_values

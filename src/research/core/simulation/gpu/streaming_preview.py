@@ -16,9 +16,10 @@ def preview(engine, tables):
     fields = len(engine.names)
     # Inputs, output, state and their staging copies must fit the engine budget.
     width = sum(tables[name].shape[1] for name in engine.required)
-    per_row = total * (width + fields) * (engine.precision // 8)
+    item_bytes = 8 if engine.precision==64 else 4
+    per_row = total * (width + fields) * item_bytes
     per_row += engine.state.numel() * 8
-    available = engine.max_bytes - count * fields * (engine.precision // 8)
+    available = engine.max_bytes - count * fields * item_bytes
     capacity = min(256, available // max(1, per_row * 3),
                    2147483647 // max(1, total * max(width, fields)))
     if capacity < 1:
@@ -48,6 +49,8 @@ def preview(engine, tables):
     }
     '''.replace('PREVIEW_FIELDS', str(plugin.PREVIEW_FIELDS)).replace('OUTPUT_FIELDS', str(fields)).replace('STATE_SIZE', str(plugin.STATE_SIZE))
         source = 'typedef ' + ('double' if engine.precision == 64 else 'float') + ' real;\n' + source
+        from .analysis_precision import apply_analysis_precision
+        source = apply_analysis_precision(source,engine.analysis,engine.precision)
         engine._preview_kernel = compile_kernel(source, 'preview_batch', device = engine.device)
     result = torch.empty((fields, count), dtype = engine.dtype, device = engine.device)
     for start in range(0, count, capacity):

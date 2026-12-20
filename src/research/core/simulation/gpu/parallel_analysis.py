@@ -35,7 +35,7 @@ class ParallelIndicatorKernel:
         self.serial_source = None
 
     def workspace_bytes(self, total, count):
-        return total * self.scratch_rows * (self.precision // 8) if self.parallel_available and count >= self.minimum_bars else 0
+        return total * self.scratch_rows * (8 if self.precision==64 else 4) if self.parallel_available and count >= self.minimum_bars else 0
 
     def _source(self):
         if self.source_builder is not None:
@@ -48,7 +48,9 @@ class ParallelIndicatorKernel:
         else:
             from .parallel_sources import build_source
             body = build_source(self.analysis,self.path)
-        return 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body
+        from .analysis_precision import apply_analysis_precision
+        return apply_analysis_precision('typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + body,
+                                        self.analysis,self.precision)
 
     def prepare_required_pair(self, serial_source):
         """Only callers with a proven first parallel batch may prepare both."""
