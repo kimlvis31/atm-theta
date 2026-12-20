@@ -267,10 +267,23 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
 def infer_windows(model, windows):
     """Apply the established float64 per-column normalization on CUDA."""
     valid = torch.isfinite(windows).all(dim = (1, 2))
-    normalized = windows.clone()
-    for index, spec in enumerate(model.getInputs()):
-        column = windows[:, :, index]
+    inputs = model.getInputs()
+    grouped = windows.device.type == 'cuda' and getattr(model, 'inference_precision', None) == 64
+    single_kind = grouped and inputs and inputs[0]['normalization'] in ('minmax','maxabs') and all(
+        spec['normalization'] == inputs[0]['normalization'] for spec in inputs)
+    # A complete grouped normalization produces its own output; no initial full
+    # clone is needed. Mixed/unchanged columns retain the original owned clone.
+    normalized = windows if single_kind else windows.clone()
+    groups = {}
+    for index, spec in enumerate(inputs):
         kind = spec['normalization']
+        # Min/max and absolute max contain no accumulating reductions. Their
+        # exact comparisons and elementwise arithmetic can share one dispatch
+        # across columns. Keep zscore's original mean/std reduction layout.
+        if grouped and kind in ('minmax', 'maxabs'):
+            groups.setdefault(kind, []).append(index)
+            continue
+        column = windows[:, :, index]
         if kind == 'minmax':
             offset = column.amin(dim = 1, keepdim = True)
             scale = column.amax(dim = 1, keepdim = True) - offset
@@ -283,6 +296,21 @@ def infer_windows(model, windows):
         else:
             continue
         normalized[:, :, index] = torch.where(scale == 0, 0, (column - offset) / scale)
+    for kind, indices in groups.items():
+        all_columns = len(indices) == windows.shape[2]
+        selected = None if all_columns else torch.tensor(indices, dtype=torch.int64, device=windows.device)
+        column = windows if all_columns else windows.index_select(2, selected)
+        if kind == 'minmax':
+            offset = column.amin(dim=1, keepdim=True)
+            scale = column.amax(dim=1, keepdim=True) - offset
+        else:
+            offset = 0
+            scale = column.abs().amax(dim=1, keepdim=True)
+        values = torch.where(scale == 0, 0, (column - offset) / scale)
+        if all_columns:
+            normalized = values
+        else:
+            normalized.index_copy_(2, selected, values)
     normalized = normalized.to(torch.float32)
     valid = valid & torch.isfinite(normalized).all(dim = (1, 2))
     normalized = torch.where(valid[:, None, None], normalized, 0)
@@ -291,6 +319,26 @@ def infer_windows(model, windows):
     if not isinstance(predictions, torch.Tensor) or predictions.device != windows.device or predictions.shape != (len(windows), 1):
         raise ValueError('GPU NNA must return CUDA [batch,1] predictions')
     return predictions.to(torch.float32).contiguous(), valid.to(torch.uint8)
+
+
+def inference_batch_capacity(model, window, fields, *, max_bytes, device,
+                             batch_size=128, reserved_bytes=0):
+    """Keep legacy search batches; budget large Research FP64 CUDA inference."""
+    research = torch.device(device).type == 'cuda' and getattr(model, 'inference_precision', None) == 64
+    # Grouped normalization can retain a selected-column copy and elementwise
+    # temporaries; network input/activations are accounted by model metadata.
+    row_bytes = window * fields * (40 if research else 24) + 8 + getattr(model, 'inference_workspace_bytes_per_row', 0)
+    budget = min(16 * 1024 * 1024, max_bytes // 8)
+    if research:
+        free, _ = torch.cuda.mem_get_info(device)
+        # Half remains reserved for dependency preparation/continuations. Model
+        # weights are already resident and excluded by the free-VRAM check.
+        budget = min(max_bytes // 2 - reserved_bytes, int(free * .75))
+    capacity = min(batch_size, max(0, budget) // row_bytes)
+    if capacity < 1:
+        raise MemoryError('GPU NNA window requires ' + str(row_bytes) +
+                          ' bytes per row; available batch memory budget is ' + str(max(0, budget)) + ' bytes')
+    return capacity
 
 
 def infer_legacy_windows(model, windows, counts, start):

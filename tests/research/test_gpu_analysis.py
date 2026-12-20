@@ -1072,6 +1072,163 @@ class NNAIndicatorInputTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class StreamingNNATests(unittest.TestCase):
+    def testResearchBatchCapacityUsesRemainingBudgetAndFreeVRAMOnlyForFP64CUDA(self):
+        from types import SimpleNamespace
+        from research.core.simulation.gpu.nna import inference_batch_capacity
+        model = SimpleNamespace(inference_precision=64,inference_workspace_bytes_per_row=44*2**20)
+        with mock.patch('torch.cuda.mem_get_info',return_value=(2*2**30,2*2**30)) as available:
+            capacity = inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda',reserved_bytes=2**20)
+            self.assertGreater(capacity,1)
+            self.assertLessEqual(capacity*(100*300*40+8+44*2**20),511*2**20)
+            available.assert_called_once()
+        with mock.patch('torch.cuda.mem_get_info',return_value=(2**20,2**30)):
+            with self.assertRaisesRegex(MemoryError,'bytes per row'):
+                inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda')
+        with mock.patch('torch.cuda.mem_get_info') as available:
+            for precision,device in ((32,'cuda'),(16,'cuda'),(64,'cpu')):
+                model.inference_precision = precision
+                with self.subTest(precision=precision,device=device),self.assertRaises(MemoryError):
+                    inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device=device)
+            available.assert_not_called()
+
+    def testResearchWideRepeatedInputsKeepOriginalWindowsAndNormalizationExact(self):
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu import streaming_nna
+        from research.core.simulation.gpu.nna import market_windows
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        base = [dict(source='raw',target='metric',field='OPENINTEREST',normalization='minmax'),
+                dict(source='aggregated',target='kline',field='VOLBASE',intervalID=0,normalization='maxabs'),
+                dict(source='analysis',target='EMA_0',field='EMA',intervalID=0,normalization='zscore'),
+                dict(source='raw',target='kline',field='CLOSEPRICE',normalization='none'),
+                dict(source='raw',target='kline',field='VOLBASETAKERBUY',normalization='minmax'),
+                dict(source='analysis',target='SMA_0',field='SMA',intervalID=0,normalization='minmax')]
+        metadata = dict(formatVersion=2,analysisScope='interval',neuralNetworkType='MLP',nKlines=5,
+                        hiddenSize=8,inputs=base*50,device='cpu')
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(871)
+            metadata['stateDict'] = createModel(metadata).state_dict()
+        model = create_research_inference_model(metadata,device='cuda')
+        raw = marketRows(59,missing=True)
+        raw = {name:{stamp+60:[row[0]+60,row[1]+60,*row[2:]] for stamp,row in table.items()}
+               for name,table in raw.items()}
+        feature = FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','wide'),),closed=False)
+        parameters = {'TEST':{0:{'SMA_0':{'nSamples':3},'EMA_0':{'nSamples':3}}}}
+        context = prepare_market({'TEST':raw},{'TEST':PRECISIONS},(feature,),models={'wide':model},
+                                 analysis_parameters=parameters)
+        stream = streaming_nna.StreamingNNA({'TEST':PRECISIONS},{'TEST':(feature,)},models={'wide':model},
+                                            analysis_parameters=parameters,max_bytes=128*2**20)
+        windows, normalized = [], []
+        original_infer, original_forward = streaming_nna.infer_windows, model.forward
+        def capture_inputs(inputData):
+            normalized.append(inputData.clone())
+            return original_forward(inputData)
+        def capture_windows(selected,values):
+            windows.append(values.clone())
+            return original_infer(selected,values)
+        try:
+            expected = market_windows(context,'TEST',model,range(59))
+            reference = expected.clone()
+            valid = torch.isfinite(expected).all(dim=(1,2))
+            # Preserve the original per-column implementation as the independent
+            # reference, including its zscore reduction and FP32 boundary.
+            for index,spec in enumerate(metadata['inputs']):
+                values = expected[:,:,index]
+                kind = spec['normalization']
+                if kind == 'minmax':
+                    offset = values.amin(dim=1,keepdim=True)
+                    scale = values.amax(dim=1,keepdim=True)-offset
+                elif kind == 'maxabs':
+                    offset = 0
+                    scale = values.abs().amax(dim=1,keepdim=True)
+                elif kind == 'zscore':
+                    offset = values.mean(dim=1,keepdim=True)
+                    scale = values.std(dim=1,unbiased=False,keepdim=True)
+                else:continue
+                reference[:,:,index] = torch.where(scale==0,0,(values-offset)/scale)
+            reference = reference.to(torch.float32)
+            valid &= torch.isfinite(reference).all(dim=(1,2))
+            reference = torch.where(valid[:,None,None],reference,0)
+            stamps = tuple(raw['kline'])
+            with mock.patch.object(streaming_nna,'infer_windows',side_effect=capture_windows),\
+                 mock.patch.object(model,'forward',side_effect=capture_inputs):
+                begin = 0
+                for end in (1,4,11,28,48,58,59):
+                    piece = {name:{stamp:table[stamp] for stamp in stamps[begin:end]} for name,table in raw.items()}
+                    stream.prepare({'TEST':piece})
+                    begin = end
+            torch.testing.assert_close(torch.cat(windows),expected,rtol=0,atol=0,equal_nan=True)
+            self.assertTrue(torch.equal(torch.cat(normalized),reference))
+            tails = stream.history['TEST','wide']
+            self.assertEqual(len({value[1].data_ptr() for value in tails.values()}),6)
+        finally:
+            stream.clear()
+            context.clear()
+
+    def testLargeResearchNNAIntervals(self):
+        """Opt-in: independent model lifetimes, 100 MB weights, 30,000 input values."""
+        import gc
+        import json
+        import os
+        import time
+        from common.neural_networks.inference import createModel
+        from common.neural_networks.features import evaluateNNA
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu.streaming_nna import StreamingNNA
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        if os.environ.get('ATM_RESEARCH_LARGE_NNA') != 'confirm':
+            self.skipTest('Opt-in large FP64 models')
+        bars = int(os.environ.get('ATM_RESEARCH_NNA_BARS', '145'))
+        self.assertTrue(145 <= bars <= 43201)
+        rows = marketRows(bars)
+        stamps = tuple(rows['kline'])
+        inputs = [dict(source='raw',target='kline',field=field,normalization='minmax')
+                  for _ in range(50) for field in ('OPENPRICE','HIGHPRICE','LOWPRICE','CLOSEPRICE','VOLBASE','VOLBASETAKERBUY')]
+        feature = FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','benchmark'),),closed=False)
+        sizes = {'MLP':833, 'CNN':27716, 'RNN':min(range(4700,5001),key=lambda h:abs(4*(h*h+303*h+1)-100000000))}
+        for kind, size in sizes.items():
+            with self.subTest(kind=kind):
+                metadata = dict(formatVersion=2,analysisScope='interval',neuralNetworkType=kind,
+                                nKlines=100,hiddenSize=size,inputs=inputs,device='cpu')
+                with torch.random.fork_rng(devices=[]):
+                    torch.random.default_generator.manual_seed(7149)
+                    metadata['stateDict'] = createModel(metadata).state_dict()
+                cpu = create_research_inference_model(metadata, device='cpu')
+                sample = sorted({99,100,128,bars//2 if bars>200 else 123,bars-1})
+                expected = [evaluateNNA(cpu,stamps[i],rows,{}, {},.5,2) for i in sample]
+                self.assertTrue(all(value is not None for value in expected))
+                del cpu
+                baseline = torch.cuda.memory_allocated()
+                torch.cuda.reset_peak_memory_stats()
+                gpu = create_research_inference_model(metadata, device='cuda')
+                del metadata
+                stream = StreamingNNA({'TEST':PRECISIONS},{'TEST':(feature,)},models={'benchmark':gpu},
+                                      precision=64, max_bytes=1024*2**20)
+                try:
+                    torch.cuda.synchronize()
+                    started = time.perf_counter()
+                    chunks = []
+                    for begin in range(0,bars,720):
+                        piece = {key:{stamp:table[stamp] for stamp in stamps[begin:begin+720]}
+                                 for key,table in rows.items()}
+                        chunks.append(stream.prepare({'TEST':piece})['TEST'][('benchmark',.5,2)])
+                    output = torch.cat(chunks)
+                    torch.cuda.synchronize()
+                    elapsed = time.perf_counter() - started
+                    self.assertTrue(output[:99].isnan().all())
+                    self.assertTrue(output[99:].isfinite().all())
+                    self.assertEqual(output[sample].cpu().tolist(),expected)
+                    print('RESEARCH_NNA_LARGE',json.dumps(dict(kind=kind,bars=bars,checked=sample,
+                        model_bytes=gpu.parameter_bytes,elapsed=elapsed,kips=bars/elapsed/1000,
+                        peak_bytes=torch.cuda.max_memory_allocated()-baseline,
+                        valid=int(output.isfinite().sum()),distinct=int(output[99:].unique().numel()))),flush=True)
+                    del chunks,output
+                finally:
+                    stream.clear()
+                    del gpu,stream
+                    gc.collect()
+
     def testMixedInputsRetainInitialPartialBarAndFormingIndicatorsAcrossChunks(self):
         from research.core.simulation.gpu import streaming_nna
         from research.core.simulation.gpu.nna import market_windows, precompute_market_nna

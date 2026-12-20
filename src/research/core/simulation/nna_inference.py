@@ -22,6 +22,15 @@ class ResearchInferenceModel(_InferenceModel):
         hidden_rows = 1 if model.neuralNetworkType == 'MLP' else nKlines
         self.inference_workspace_bytes_per_row = ((nKlines * model.inputSize +
             (2 * hidden_rows + 1) * model.output.in_features + 2) * 8 if precision == 64 else 0)
+        if precision == 64 and torch.device(device).type == 'cuda':
+            # Conv's channel transpose/materialization and three-wide input
+            # columns coexist with its activation. Recurrent inference also
+            # retains projected inputs, sequence output and backend work rows.
+            # These are scheduling bounds; model arithmetic remains unchanged.
+            if model.neuralNetworkType == 'CNN':
+                self.inference_workspace_bytes_per_row += 4 * nKlines * model.inputSize * 8
+            elif model.neuralNetworkType == 'RNN':
+                self.inference_workspace_bytes_per_row += (2 * nKlines + 3) * model.output.in_features * 8
 
     def forward(self, inputData):
         # Quantize once at the established FP32 input boundary. Promoting those

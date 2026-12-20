@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from .analysis import _HEADER
-from .nna import infer_windows, infer_legacy_windows
+from .nna import infer_windows, infer_legacy_windows, inference_batch_capacity
 from .runtime import compile_kernel
 from .strategy_registry import FeatureSpec
 
@@ -111,15 +111,16 @@ class StreamingNNA:
                        for model in {key[0]: model for key, model in requests.items()}.values())
         if retained * 3 > max_bytes // 2:
             raise MemoryError('Streaming NNA retained windows exceed the memory budget')
+        self.retained_bytes = retained * 3
         self.inputs = StreamingAnalysis(precisions, self.dependencies, precision = precision,
                                        device = device, max_bytes = max_bytes // 2)
         self.history = {}
+        self.last_batch_capacity = {}
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
         source = ('typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' +
                   'typedef ' + ('double' if precision == 64 else 'float') + ' score_type;\n' +
                   _HEADER + path.read_text(encoding = 'utf-8'))
-        self.score = compile_kernel(source, 'score_nna', device = device)
-        self.window = compile_kernel(source + r'''
+        source += r'''
 extern "C" __global__ void gather_nna_column(const real *current, const real *past,
     const long long *counts, real *out, int start, int rows, int window,
     int fields, int column, int completed) {
@@ -134,7 +135,92 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
     }
     out[index*fields+column]=value;
 }
-''', 'gather_nna_column', device = device)
+extern "C" __global__ void gather_nna_windows(const real *current,const real *past,
+    const long long *counts,const long long *completed,const long long *offsets,
+    const long long *metadata,const long long *columns,real *out,
+    int start,int rows,int window,int fields,int bars,int dependencies) {
+    long long index=(long long)blockIdx.x*blockDim.x+threadIdx.x;
+    long long total=(long long)rows*window*fields;
+    if(index>=total)return;
+    int column=index%fields,position=(index/fields)%window,row=index/(fields*window);
+    const long long *spec=metadata+columns[column]*4;
+    long long dependency=spec[0],past_count=spec[1],past_offset=spec[2],group=spec[3];
+    real value=NA;
+    if(position==window-1)value=current[(long long)(start+row)*dependencies+dependency];
+    else {
+        long long previous=counts[group*bars+start+row]-(window-1-position);
+        if(previous>=0){
+            if(previous<past_count)value=past[past_offset+previous];
+            else value=current[completed[offsets[group]+previous-past_count]*dependencies+dependency];
+        }
+    }
+    out[index]=value;
+}
+'''
+        self.score = compile_kernel(source, 'score_nna', device=device)
+        self.window = compile_kernel(source, 'gather_nna_column', device=device)
+        self.batch_window = (compile_kernel(source, 'gather_nna_windows', device=device) if any(
+            getattr(model, 'inference_precision', None) == 64
+            for requests in self.requests.values() for model in requests.values()) else None)
+
+    def _research_inputs(self, prepared, symbol_index, symbol, code, window, groups, history):
+        """Gather from existing rows and bounded tails, without copying histories."""
+        from bisect import bisect_left
+        from common import constants
+        current = prepared.features[symbol_index]
+        timestamps = prepared.timestamps
+        unique, columns, updates, group_ids = {}, [], {}, {}
+        pasts, metadata, counts, completions, offsets = [], [], [], [], []
+        past_offset = completed_offset = 0
+        first_counts = None
+        for column, dependency in enumerate(self.bindings[symbol][code]):
+            if dependency in unique:
+                original, index = unique[dependency]
+                columns.append(index)
+                updates[column] = updates[original]
+                continue
+            index = len(unique)
+            unique[dependency] = column, index
+            columns.append(index)
+            feature = self.dependencies[symbol][dependency]
+            values = current[:,dependency]
+            old_openings, old = history.get(column,((),values[:0]))
+            openings, complete, indices, segments = groups[feature.interval]
+            raw = feature.interval == constants.KLINTERVAL
+            completed_openings = old_openings + (openings if raw else tuple(openings[index] for index in complete))
+            group_key = feature.interval, old_openings
+            if group_key not in group_ids:
+                group_ids[group_key] = len(group_ids)
+                if raw:
+                    selected = torch.arange(len(timestamps),dtype=torch.int64,device=current.device)
+                    group_counts = selected + len(old_openings)
+                else:
+                    selected = indices
+                    values_by_row = []
+                    for begin,end,opening in segments:
+                        values_by_row.extend([bisect_left(completed_openings,opening)]*(end-begin))
+                    group_counts = self.inputs._device_values(values_by_row,dtype=torch.int64)
+                counts.append(group_counts)
+                completions.append(selected)
+                offsets.append(completed_offset)
+                completed_offset += len(selected)
+            group = group_ids[group_key]
+            if first_counts is None:
+                first_counts = counts[group]
+            pasts.append(old)
+            metadata.append((dependency,len(old_openings),past_offset,group))
+            past_offset += len(old)
+            keep = min(window-1,len(completed_openings))
+            new_count = min(keep,len(completions[group]))
+            tail = (values[-new_count:] if raw else values.index_select(0,completions[group][-new_count:])) if new_count else values[:0]
+            remaining = keep-new_count
+            retained = torch.cat((old[-remaining:],tail)) if remaining else tail.clone()
+            updates[column] = (completed_openings[-keep:] if keep else (),retained)
+        packed = (current.contiguous(),torch.cat(pasts),torch.stack(counts),torch.cat(completions),
+                  self.inputs._device_values(offsets,dtype=torch.int64),
+                  self.inputs._device_values(metadata,dtype=torch.int64),
+                  self.inputs._device_values(columns,dtype=torch.int64))
+        return packed,updates,first_counts
 
     def prepare(self, raw_by_symbol, *, should_stop = None):
         from common import auxiliaries, constants
@@ -171,15 +257,17 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
             for code, (model, score_keys) in model_requests.items():
                 legacy = model.getInputs() is None
                 window, fields = model.getNKlines(), 6 if legacy else len(model.getInputs())
-                capacity = min(128, min(16 * 1024 * 1024, self.max_bytes // 8) // (window * fields * 24 + 8 +
-                    getattr(model, 'inference_workspace_bytes_per_row', 0)))
-                if capacity < 1:
-                    raise MemoryError('GPU NNA window exceeds batch memory budget')
+                research = getattr(model, 'inference_precision', None) == 64
+                capacity = (None if research else inference_batch_capacity(model,window,fields,
+                    max_bytes=self.max_bytes,device=prepared.prices.device))
                 # Only one retained history per model, even for multiple scores.
                 history_key = (symbol, code)
                 history = self.history.get(history_key, {})
                 vectors, updates, count_cache = [], {}, {}
-                for column, dependency in enumerate(self.bindings[symbol][code]):
+                packed = first_counts = None
+                if research:
+                    packed,updates,first_counts = self._research_inputs(prepared,symbol_index,symbol,code,window,groups,history)
+                for column, dependency in enumerate(() if research else self.bindings[symbol][code]):
                     feature = self.dependencies[symbol][dependency]
                     current = prepared.features[symbol_index, :, dependency]
                     openings, complete, indices, segments = groups[feature.interval]
@@ -210,19 +298,32 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
                 outputs = {key: prepared.prices.new_full((len(timestamps),), float('nan'))
                            for key in score_keys}
                 output = outputs[score_keys[0]]
+                if research:
+                    reserved = self.retained_bytes + sum(value.numel()*value.element_size()
+                        for value in (prepared.prices,prepared.features,*outputs.values(),*packed)) + sum(
+                        value.numel()*value.element_size() for scores in results.values() for value in scores.values())
+                    capacity = inference_batch_capacity(model,window,fields,max_bytes=self.max_bytes,
+                        device=prepared.prices.device,reserved_bytes=reserved)
+                self.last_batch_capacity[history_key] = capacity
                 for start in range(0, len(timestamps), capacity):
                     if should_stop is not None and should_stop():
                         from ...optimization.parameter_optimizer import OptimizationCancelled
                         raise OptimizationCancelled()
                     stop = min(len(timestamps), start + capacity)
                     windows = output.new_empty((stop - start, window, fields))
-                    for column, (current, completed, counts) in enumerate(vectors):
-                        self.window(((stop-start)*window + 127)//128, 128,
-                            (current, completed, counts, windows,
-                             *(ctypes.c_int(value) for value in (start, stop-start, window,
-                                                               fields, column, len(completed)))))
+                    if packed is not None:
+                        self.batch_window(((stop-start)*window*fields+127)//128,128,
+                            (*packed,windows,*(ctypes.c_int(value) for value in
+                                (start,stop-start,window,fields,len(timestamps),prepared.features.shape[2]))))
+                    else:
+                        for column, (current, completed, counts) in enumerate(vectors):
+                            self.window(((stop-start)*window + 127)//128, 128,
+                                (current, completed, counts, windows,
+                                 *(ctypes.c_int(value) for value in (start, stop-start, window,
+                                                                   fields, column, len(completed)))))
                     if legacy:
-                        predictions, valid, zero = infer_legacy_windows(model, windows, vectors[0][2], start)
+                        predictions, valid, zero = infer_legacy_windows(model, windows,
+                            first_counts if research else vectors[0][2], start)
                     else:
                         predictions, valid = infer_windows(model, windows)
                     count = stop - start
@@ -232,6 +333,9 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
                             ctypes.c_int(start), ctypes.c_double(alpha), ctypes.c_int(beta)))
                         if legacy:
                             score_output[start:stop].masked_fill_(zero.to(torch.bool), 0.)
+                    windows = predictions = valid = None
+                    if legacy:
+                        zero = None
                 results[symbol].update(outputs)
                 # Advance the shared model history only after every score variant
                 # has consumed this chunk using the original retained history.
@@ -250,3 +354,4 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
     def clear(self):
         self.inputs.clear()
         self.history.clear()
+        self.last_batch_capacity.clear()
