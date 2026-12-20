@@ -112,7 +112,11 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
                                                      precisions[symbol])
                                 for name, tensor in tensors.items()}
             closes[interval] = bounds[:, 3].contiguous()
-        cache = AnalysisCache(market, precisions[symbol], precision = precision, device = device,
+        # A valid raw window can end before its first completed higher candle.
+        # Keep that interval's empty alignment metadata for closed/forming
+        # selection, but never pass it as an invalid empty raw cache input.
+        completed_market = {interval: tables for interval,tables in market.items() if len(closes[interval])}
+        cache = AnalysisCache(completed_market, precisions[symbol], precision = precision, device = device,
                               max_bytes = max_bytes // 2 // len(symbols))
         states[symbol] = {'tensors': tensors, 'sources': sources, 'decision': decision,
                           'market': market, 'opens': opens, 'closes': closes, 'cache': cache}

@@ -121,6 +121,50 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_short_market_keeps_uncompleted_higher_bars_missing_and_rejects_empty_raw(self):
+        import torch
+        from common import constants
+        from research.core.simulation.gpu.analysis import AnalysisCache
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from test_gpu_analysis import marketRows,PRECISIONS
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        day,hour=constants.KLINE_INTERVAL_ID_1d,constants.KLINE_INTERVAL_ID_1h
+        raw={'BTC':marketRows(240)}
+        features=(FeatureSpec('daily_sma',day,'indicator','SMA','SMA',(('nSamples',2),)),
+            FeatureSpec('daily_close',day,'kline',5),FeatureSpec('daily_closed',day,'closed',0),
+            FeatureSpec('hourly_sma',hour,'indicator','SMA','SMA',(('nSamples',2),)))
+        for bits in (16,32,64):
+            with self.subTest(precision=bits):
+                context=prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,max_bytes=64*1024*1024)
+                history=None
+                try:
+                    state=context.states['BTC']
+                    self.assertEqual(state['market'][day]['kline'].shape[0],0)
+                    self.assertEqual(len(state['closes'][day]),0)
+                    self.assertNotIn(day,state['cache'].market)
+                    expected=context.build_features({'BTC':features})
+                    self.assertTrue(torch.isnan(expected[0,:,:2]).all().item())
+                    self.assertTrue((expected[0,:,2]==0).all().item())
+                    self.assertTrue(torch.isnan(expected[0,:119,3]).all().item())
+                    self.assertTrue(torch.isfinite(expected[0,119:,3]).all().item())
+                    # An unfinished higher candle remains available only to an
+                    # explicit forming request; no future completed row is invented.
+                    forming=context.prefix('BTC',day,239)['kline']
+                    self.assertEqual(forming.shape[0],1)
+                    self.assertEqual(forming[-1,5].item(),state['tensors']['kline'][-1,5].item())
+                    history=MarketAnalysisBuilder(context,raw)
+                    torch.testing.assert_close(history.build_features({'BTC':features}),expected,
+                        rtol=0,atol=0,equal_nan=True)
+                    with self.assertRaisesRegex(ValueError,'bars >= 1'):
+                        AnalysisCache({day:state['market'][day]},PRECISIONS,precision=bits)
+                finally:
+                    if history is not None: history.clear()
+                    context.clear()
+        with self.assertRaisesRegex(ValueError,'Raw history is empty'):
+            prepare_market({'BTC':{'kline':{}}},{'BTC':PRECISIONS},features)
+
     def test_prepared_parallel_histories_defer_unused_serial_compile_and_preserve_continuation(self):
         from unittest import mock
         import torch
