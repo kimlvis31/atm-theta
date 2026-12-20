@@ -131,7 +131,9 @@ __device__ void moving_average(const real *data, int N, int stride, int column,
                 real value=data[(i-j)*stride+column];
                 if (isnan(value)) { complete=false; break; }
                 bool compensate=kind==0 || low!=0 || resetMissing;
-                python_sum_add(&sum,&sumCorrection,value,compensate);
+                // Standalone EMA seeds also use Python sum(prices). Keep the
+                // unused weighted accumulator's existing arithmetic unchanged.
+                python_sum_add(&sum,&sumCorrection,value,compensate || kind==2);
                 python_sum_add(&wsum,&weightedCorrection,value*(samples-j),compensate);
             }
             if (complete) {

@@ -325,7 +325,7 @@ class StreamingAnalysis:
             if feature.source != 'indicator' or feature.analysis != 'NNA':
                 continue
             params = dict(feature.parameters)
-            key = (params['nnCode'], params.get('alpha', .5), params.get('beta', 2))
+            key = self.nna.score_key(feature)
             vector = scores[symbol][key]
             vector.record_stream(torch.cuda.current_stream(self.device))
             if feature.closed and feature.interval != constants.KLINTERVAL:

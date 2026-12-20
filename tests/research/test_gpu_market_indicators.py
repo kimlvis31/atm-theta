@@ -326,6 +326,67 @@ class MarketIndicatorTests(unittest.TestCase):
         self.assertTrue(all(reference_counts.values()), 'Some modules produced no valid rows: ' + str(reference_counts))
 
     @unittest.skipUnless(os.environ.get('ATM_MARKET_INDICATORS_CPU') == 'confirm',
+                         'Opt-in original CPU SWING comparison on seven days of real market rows')
+    def test_three_symbols_seven_day_swing_matches_cpu_exactly_with_valid_values(self):
+        plugin = get_plugin('SWING')
+        if not (plugin.PATH / 'analysis.py').is_file() or not (plugin.PATH / 'analysis.cu').is_file():
+            self.skipTest('Original local CPU/CUDA SWING sources are required')
+        module = importlib.import_module('data.common.market-analysis.' + plugin.PACKAGE + '.analysis')
+        # Match gpu_full_market_config.configureAll's minute SWING_0 setup,
+        # using the original CPU constructor rather than bypassing validation.
+        parameters, invalid = module.construct_analysis_parameters(dict(
+            SWING_Master = True, SWING_0_LineActive = True, SWING_0_SwingRange = .02))
+        self.assertFalse(invalid)
+        parameters = parameters['SWING_0']
+        fields = plugin.FIELDS
+        specs = tuple(FeatureSpec('0_SWING_0_' + field, 0, 'indicator', field, 'SWING',
+                                  tuple(parameters.items()), closed = True, linearized = True) for field in fields)
+        start = int(datetime(2024, 7, 1, tzinfo = timezone.utc).timestamp())
+        bars = 7 * 1440 + 1
+        for symbol in ('BNBUSDT', 'DASHUSDT', 'LTCUSDT'):
+            with self.subTest(symbol = symbol):
+                precisions, raw = load_market(symbol, start, bars)
+                stream = StreamingAnalysis({symbol: precisions}, {symbol: specs}, precision = 64,
+                                           max_bytes = 256 * 1024 * 1024)
+                try:
+                    result = stream.prepare({symbol: raw})
+                    self.assertEqual(result.features.dtype, torch.float64)
+                    self.assertEqual(result.features.shape, (1, bars, len(fields)))
+                    gpu_values = result.features[0].cpu().numpy()
+                    del result
+                finally:
+                    stream.clear()
+                records, examples = {}, []
+                checked = finite = cpu_finite = gpu_finite = mismatch = 0
+                for row, timestamp in enumerate(raw['kline'].timestamps):
+                    keep = module.generate(intervalID = 0, precisions = precisions, timestamp = timestamp,
+                        klines = raw['kline'], depths = raw['depth'], aggTrades = raw['aggTrade'],
+                        metrics = raw['metric'], analysisResults = records, **parameters)
+                    linearized = module.linearize(0, 'SWING_0', records[timestamp])
+                    expected = np.asarray([float('nan') if linearized['0_SWING_0_' + field] is None
+                                           else linearized['0_SWING_0_' + field] for field in fields], dtype = np.float64)
+                    actual = gpu_values[row]
+                    equal = (actual == expected) | (np.isnan(actual) & np.isnan(expected))
+                    checked += 1
+                    cpu_finite += int(np.isfinite(expected).all())
+                    gpu_finite += int(np.isfinite(actual).all())
+                    finite += int((np.isfinite(expected) & np.isfinite(actual)).all())
+                    mismatch += int((~equal).sum())
+                    if not equal.all() and len(examples) < 3:
+                        examples.append(dict(timestamp = int(timestamp), cpu = expected.astype(str).tolist(),
+                                             gpu = actual.astype(str).tolist()))
+                    self.assertIs(type(keep[0]), int)
+                    self.assertGreater(keep[0], 0)
+                    while len(records) > keep[0] + 1:
+                        del records[next(iter(records))]
+                emit('MARKET_SWING_SEVEN_DAY_COMPARISON', symbol = symbol, start = start, bars = bars,
+                     swing_range = parameters['swingRange'], precision = 64, checked = checked, finite = finite,
+                     cpu_finite = cpu_finite, gpu_finite = gpu_finite, mismatch = mismatch, first_mismatches = examples)
+                self.assertEqual(checked, bars)
+                self.assertEqual(mismatch, 0, str(examples))
+                self.assertGreater(finite, 0, 'SWING produced no valid rows for ' + symbol)
+
+    @unittest.skipUnless(os.environ.get('ATM_MARKET_INDICATORS_CPU') == 'confirm',
                          'Opt-in original CPU generate comparison on the same real market rows')
     def test_all_seventeen_original_cpu_generators_against_parallel_gpu_every_bar(self):
         symbol, start, bars, budget, _, max_bins = configuration()

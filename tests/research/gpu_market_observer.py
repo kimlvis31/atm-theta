@@ -15,7 +15,7 @@ the default result includes module totals and each failed field's first case.
         observer.stop_gpu()
         observer.start_cpu(cpu_simulation)  # same process/input/model/settings
         # Drive the unchanged CPU Simulation until COMPLETED.
-        report = observer.stop_cpu()        # asserts coverage and tolerances
+        report = observer.stop_cpu()        # asserts coverage and exact values
     finally:
         observer.close()                   # always restore monitoring resources
 
@@ -480,9 +480,10 @@ class FullMarketObserver:
               diagnostic_only=True, policy='sign if abs(score) >= cutoff else neutral')
         _emit('FULL_OBSERVER_RESULT', **report)
         if (self.errors or self.cpu_rows != self.bars or not np.all(self._checked == self.bars) or
-                len(self.cpu_windows) != len(self.gpu_windows) or self._nan.any() or self._outside.any() or
+                len(self.cpu_windows) != len(self.gpu_windows) or self._exact.any() or
+                self._nan.any() or self._outside.any() or
                 (missing_valid and self.bars != 1440)):
-            raise AssertionError('Full-market GPU/CPU output comparison failed: ' + repr(report))
+            raise AssertionError('Full-market GPU64/CPU exact output comparison failed: ' + repr(report))
         return report
 
     def close(self):

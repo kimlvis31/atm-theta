@@ -40,7 +40,7 @@
 |---|---|
 | 일반 지표·streaming 분석 | FP32 또는 FP64; `real`은 선택한 분석 dtype |
 | 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
-| NNA | 입력 window는 분석 정밀도를 따르고, 기존 추론 경로에서 모델 입력·예측은 FP32로 처리; score는 선택한 분석 dtype |
+| NNA | 입력·최종 예측의 FP32 계약 유지; Research FP64 simulation의 모델 연산은 FP64, score는 선택한 분석 dtype |
 | 전략 평가 | simulation은 FP16/32/64, optimization은 FP16/32 선택 가능 |
 | FP16 전략 | 명시적인 native `fp16_source`가 필요; 시장·계정·주문 계산을 전부 FP16으로 바꾸는 기능이 아님 |
 | 누적 평가 통계 | `engine.py`의 별도 FP64 통계 경로 |
@@ -48,6 +48,8 @@
 FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 입력을 FP16 지표 ABI로 바꾸지 않습니다. FP32 결과를 CPU FP64와 bit 단위로 같다고 간주하면 안 됩니다. 현재 CLI job 준비는 precision을 생략하면 FP32를 전달하고, `resolve_precision()` 자체의 기본값과는 구분됩니다. 재현 실험에서는 precision을 명시합니다.
 
 선택 모듈에 별도의 입력·상태 정밀도 계약이 있으면 해당 공개 metadata와 지원 검증을 따릅니다. 전략 정밀도만 보고 모든 내부 계산 dtype을 같은 형식으로 바꾸지 않습니다.
+
+Research simulation은 CPU 모델을 CPU에, GPU 모델을 CUDA에 직접 생성하며 프로세스 공통 모델 cache를 사용하지 않습니다. FP64 simulation은 동일한 저장 FP32 가중치와 기존 정규화 FP32 입력을 FP64로 승격해 MLP/CNN/RNN을 계산한 뒤 최종 prediction을 FP32로 반환합니다. 기존 CPU FP32 추론과 출력이 달라질 수 있는 명시적 정밀도 변경입니다. Live·학습기·최적화 탐색과 FP16/32 simulation의 FP32 모델 연산은 유지합니다. v1은 원래 6열 interval 입력, v2는 기존 interval/combined 입력 규약을 사용하며 v1에 임의 입력 metadata나 combined scope를 추가하지 않습니다.
 
 ### CUDA 실행
 
@@ -297,6 +299,23 @@ simulation·최적화 job의 `partialLimitFills`는 기본 OFF이며 boolean만 
 공개 `target`의 외부 direction/exposure는 기록된 입력을 명시적으로 공급해야 합니다. standalone simulation은 심볼별 trade configuration의 `gpuInputs={symbol, analysis, timestamps}`에 프로젝트 상대 `.npy` 경로를 사용합니다. 절대 UTC 분봉 격자·심볼·열 순서와 유한값을 검증하며, 입력이 없을 때 임의 신호를 만들지 않습니다. 공개 `sma`는 명시적인 정수 `nSamples`로 실제 SMA를 계산하며 단순한 외부 target 입력으로 대체하지 않습니다.
 
 `StrategySpec.tef_function_type`은 기존 positional 설정과 호환되는 전략의 저장 metadata입니다. 선언한 전략은 `parameter_names` 순서대로 값을 저장하고 기존 `.tc`의 함수 유형·파라미터 형식으로 변환합니다. 일반 공개 전략은 `strategyType`/`strategyParams`를 유지합니다. 분석 export를 쓰는 해당 등록 전략의 열 이름은 `FeatureSpec.name` 선언을 따르므로 CPU export key와 CUDA field 이름이 다르면 명확히 구분합니다.
+
+### 한 시뮬레이터의 종목별 전략·분석 설정
+
+standalone `Simulation`은 같은 계좌 안에서 종목별로 다른 등록 전략과 분석 파라미터를 사용할 수 있습니다. 기존 전체 simulation 설정에서 각 `positions[symbol]`의 `tradeConfigurationCode`와 `currencyAnalysisConfigurationCode`를 해당 설정 이름에 연결합니다. 예를 들면 다음과 같습니다.
+
+| 종목 | `tradeConfigurationCode` | 해당 거래 설정 | `currencyAnalysisConfigurationCode` |
+|---|---|---|---|
+| BTCUSDT | `MOM_BTC` | `strategyType='example_momentum'`, 해당 `strategyParams` | `ANALYSIS_BTC` |
+| ETHUSDT | `TEF_ETH` | `strategyType='tef'`, `teff_functionType='MMACDDEFAULT'`, 원래 descriptor 순서의 `teff_functionParams` | `ANALYSIS_ETH` |
+
+`tradeConfigurations`에 두 거래 설정을, `currencyAnalysisConfigurations`에 두 분석 설정을 각각 정의합니다. 같은 전략을 여러 종목에 적용하면서 `nSamples` 등 분석 파라미터만 다르게 설정해도 됩니다. 각 전략이 요청한 interval·analysisCode가 해당 종목의 분석 설정에서 명확하게 활성화되어 있어야 합니다. CPU 원본 Simulation은 빈 분석 설정을 허용하지 않으므로 CPU 대조에도 유효한 분석 설정을 제공합니다.
+
+계좌는 공통 quote asset 하나를 사용하며 `positions`의 `assumedRatio` 합은 1이어야 합니다. 시장 timestamp와 종목 순서를 유지하고, 구간 재개 중에 전략·파라미터·분석 설정을 바꾸면 안 됩니다. 정밀도는 시뮬레이션 전체에 FP16/32/64 중 하나를 지정하며 FP16에서는 모든 선택 전략에 명시적 구현이 필요합니다. 종목별 상태와 입력 순서를 유지한 채 실제 등록 callback을 호출하고, TARGET의 기존 처리 순서와 persistent 주문의 수명을 각각 보존합니다. 분석 폭이 다른 혼합은 callback에 원래 선언 폭을 전달하기 위한 별도 GPU 입력 공간을 사용하므로 기존 메모리 예산 검증도 적용됩니다.
+
+`target`은 종목별 외부 입력을 반드시 제공하고 `sma`는 각 종목의 명시적 `nSamples`를 사용합니다. 두 전략은 종합분석 설정을 소비하지 않습니다. interval NNA 모델은 `analysisScope='interval'`이고 분석 입력의 intervalID가 NNA 설정 interval과 같아야 하며, `combined` scope 모델은 종합분석에 설정합니다. CPU 대조는 실제 CPU 구현이 설치된 전략에 한합니다. 이 종목별 혼합 설정은 standalone simulation의 지원 범위이며, optimization job의 단일 `input.strategy` 선택 계약은 유지합니다.
+
+실제 DB 대조는 `test_gpu_portfolio_parity.ActualStrategyMarketParityTests`를 사용합니다. `ATM_STRATEGY_MARKET_PARITY=confirm`, `ATM_PORTFOLIO_TEST=confirm`으로 선택하고 `ATM_STRATEGY_MARKET_BARS`는 기본 1,441봉, 최대 43,201봉(30일+1분)입니다. NNA 소비 시험은 warmup을 포함해 최소 32봉이 필요합니다. 결과의 `ACTUAL_STRATEGY_MARKET`에 전략별 거래·중간 판단, CPU/GPU 최종 잔고, 원본 분석 설정, 관측을 포함한 시간·메모리와 정확 비교 오류를 기록합니다.
 
 ## 6. 테스트 등록과 실행
 

@@ -782,16 +782,24 @@ class GPUStreamingWorkTests(unittest.TestCase):
                 for index in range(83):
                     raw = {name: {index*60: value[index*60]} for name, value in rows.items()}
                     expected.append(one.prepare({'TEST': raw}).features)
-                actual, start = [], 0
+                actual, start, pool = [], 0, None
                 for stop in (2, 7, 19, 23, 57, 83):
                     raw = {name: {stamp: row for stamp, row in value.items() if start*60 <= stamp < stop*60}
                            for name, value in rows.items()}
                     actual.append(many.prepare({'TEST': raw}).features)
+                    if pool is None:
+                        pool = many._work_streams
+                    else:
+                        self.assertIs(many._work_streams,pool)
+                    self.assertEqual(many._work_depth,0)
+                    self.assertIsNone(many._work_thread)
+                    self.assertFalse(hasattr(many,'_higher_streams'))
                     start = stop
                 torch.testing.assert_close(torch.cat(actual, dim=1), torch.cat(expected, dim=1),
                                            rtol=0, atol=0, equal_nan=True)
                 self.assertLessEqual(len(many._work_streams), 4)
-                self.assertLessEqual(len(many._higher_streams), 4)
+                self.assertFalse(hasattr(one,'_higher_streams'))
+                self.assertIsNot(one._work_streams,many._work_streams)
             finally:
                 one.clear()
                 many.clear()

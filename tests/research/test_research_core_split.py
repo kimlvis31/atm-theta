@@ -30,6 +30,7 @@ def loadCoreClass(relativePath, className, **dependencies):
     classNode = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == className)
     namespace = dict(dependencies, __name__ = 'research_core_test_runtime')
     if relativePath == 'src/research/core/simulation/simulation.py' and className == 'Simulation':
+        namespace['__package__'] = 'research.core.simulation'
         # Preserve the production inheritance while retaining these tests' local
         # analysis/model boundaries in the unchanged orchestration methods.
         for suffix, part in (('GPUReplay', 'gpu_replay'), ('Account', 'account'), ('Orders', 'orders'),
@@ -606,12 +607,13 @@ class ResearchCoreSplitTests(unittest.TestCase):
         from copy import deepcopy
         from common import auxiliaries
         from common.market_analysis.analysis_order import CombinedAnalysis, validateAnalysisModel
-        from common.neural_networks.inference import createModel, createInferenceModel
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        import torch
         metadata = {'formatVersion': 2, 'analysisScope': 'interval', 'neuralNetworkType': 'MLP',
-                    'nKlines': 3, 'hiddenSize': 2, 'device': 'cpu',
+                    'nKlines': 3, 'hiddenSize': 2, 'device': 'cuda',
                     'inputs': [{'source': 'raw', 'target': 'kline', 'field': 'CLOSEPRICE', 'normalization': 'none'}]}
         metadata['stateDict'] = createModel(metadata).state_dict()
-        model = createInferenceModel(metadata)
         config = {0: {'NNA_Master': True, 'NNA_1_LineActive': True, 'NNA_1_NeuralNetworkCode': 'MODEL'},
                   1: {'NNA_Master': False},
                   'combined': {'TREND_0': {'analysisType': 'TREND', 'minInterval': 5,
@@ -626,12 +628,13 @@ class ResearchCoreSplitTests(unittest.TestCase):
         Simulation = loadCoreClass('src/research/core/simulation/simulation.py', 'Simulation',
                                    analyzers = dependencies, auxiliaries = auxiliaries, deque = deque, KLINTERVAL = 0,
                                    _FETCHCHUNKSIZE = 1440, loadInferenceData = loader,
-                                   getInferenceModel = lambda *values: model, validateAnalysisModel = validateAnalysisModel,
+                                   validateAnalysisModel = validateAnalysisModel,
                                    CombinedAnalysis = CombinedAnalysis,
                                    trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
                                    termcolor = types.SimpleNamespace(colored = lambda text, color: text))
         instance = Simulation.__new__(Simulation)
         instance._Simulation__device = 'CPU'
+        instance._Simulation__precision = 64
         instance.path_project = 'unused-project'
         instance.simulatorIndex = 0
         instance.ipcA = FakeIPC()
@@ -646,7 +649,15 @@ class ResearchCoreSplitTests(unittest.TestCase):
             fields[name] = {}
         for name, value in fields.items():
             setattr(instance, '_Simulation__'+name, value)
-        instance.start()
+        with mock.patch('research.core.simulation.nna_inference.create_research_inference_model',
+                        wraps=create_research_inference_model) as factory:
+            instance.start()
+        factory.assert_called_once_with(metadata, device='cpu', precision=64)
+        model = instance._Simulation__neuralNetworks['MODEL']
+        self.assertEqual(model.getDevice(), 'cpu')
+        self.assertEqual(model.inference_dtype, torch.float64)
+        self.assertTrue(all(value.device.type == 'cpu' and value.dtype == torch.float64
+                            for value in model._InferenceModel__model.parameters()))
         self.assertEqual(instance.getStatus(), 'PROCESSING')
         loader.assert_called_once_with('unused-project', 'MODEL')
         self.assertEqual(config, original)
@@ -663,6 +674,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
         for useModel in (False, True, 'missing', 'invalid'):
             with self.subTest(useModel = useModel):
                 network = mock.Mock()
+                network.getDevice.return_value = 'cpu'
                 networkFactory = mock.Mock(return_value = network)
                 storedModel = {'neuralNetworkCode': 'MODEL', 'formatVersion': 1, 'revision': 'research-v1',
                                'neuralNetworkType': 'RNN', 'nKlines': 2, 'hiddenSize': 1,
@@ -681,11 +693,11 @@ class ResearchCoreSplitTests(unittest.TestCase):
                                              deque = deque, KLINTERVAL = 0, _FETCHCHUNKSIZE = 1440,
                                              trade_control_tracker = types.SimpleNamespace(getInitializedTradeControlTracker = lambda: {}),
                                              loadInferenceData = loadModel,
-                                             getInferenceModel = networkFactory,
                                              validateAnalysisModel = importlib.import_module('common.market_analysis.analysis_order').validateAnalysisModel,
                                              termcolor = types.SimpleNamespace(colored = lambda text, color: text))
                 simulation = Simulation.__new__(Simulation)
                 simulation._Simulation__device = 'CPU'
+                simulation._Simulation__precision = 64
                 simulation.path_project = 'unused-project'
                 simulation.simulatorIndex = 0
                 simulation.ipcA = FakeIPC()
@@ -704,7 +716,9 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 for name, value in fields.items():
                     setattr(simulation, '_Simulation__' + name, value)
                 simulation._Simulation__raiseSimulationError = mock.Mock()
-                simulation.start()
+                with mock.patch('research.core.simulation.nna_inference.create_research_inference_model',
+                                networkFactory):
+                    simulation.start()
                 if useModel in ('missing', 'invalid'):
                     simulation._Simulation__raiseSimulationError.assert_called_once_with(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')
                     self.assertFalse(any(call['functionID'] == 'fetchMarketData' for call in simulation.ipcA.calls))
@@ -717,8 +731,9 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 self.assertEqual(simulation._Simulation__nextAnalysisTarget, 100)
                 if useModel:
                     loadModel.assert_called_once_with('unused-project', 'MODEL')
-                    networkFactory.assert_called_once_with('unused-project', 'MODEL', storedModel)
+                    networkFactory.assert_called_once_with(storedModel, device='cpu', precision=64)
                     self.assertIs(simulation._Simulation__neuralNetworks['MODEL'], network)
+                    self.assertEqual(simulation._Simulation__neuralNetworks['MODEL'].getDevice(), 'cpu')
                 else:
                     loadModel.assert_not_called()
                     networkFactory.assert_not_called()

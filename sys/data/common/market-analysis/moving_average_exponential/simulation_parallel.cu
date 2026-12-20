@@ -12,11 +12,11 @@ extern "C" __global__ void parallel_prepare(STREAM_INPUTS) {
     if(i>=samples && isnan(k[(i-samples)*KS+5])) candidate=true;
     if(i>samples && isnan(k[(i-samples-1)*KS+5])) candidate=true;
     if(!candidate) return;
-    real sum=0,wsum=0;
+    real sum=0,correction=0,wsum=0;
     for(int j=0;j<samples;++j) {
         real value=k[(i-j)*KS+5];
         if(isnan(value)) return;
-        sum+=value;wsum+=value*(samples-j);
+        python_sum_add(&sum,&correction,value);wsum+=value*(samples-j);
     }
-    scratch[i]=sum;scratch[N+i]=wsum;scratch[2*N+i]=1;
+    scratch[i]=python_sum_result(sum,correction);scratch[N+i]=wsum;scratch[2*N+i]=1;
 }

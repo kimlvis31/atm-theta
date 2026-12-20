@@ -53,7 +53,7 @@ def _resolveDevice(device):
 
 
 class _Model(torch.nn.Module):
-    def __init__(self, metadata):
+    def __init__(self, metadata, *, device='cpu', dtype=torch.float32):
         super().__init__()
         self.neuralNetworkType = metadata['neuralNetworkType']
         self.nKlines = metadata['nKlines']
@@ -63,12 +63,12 @@ class _Model(torch.nn.Module):
         self.minInterval = metadata.get('minInterval', 0 if self.analysisScope == 'combined' else None) if metadata['formatVersion'] == 2 else None
         _hiddenSize = metadata['hiddenSize']
         if self.neuralNetworkType == 'MLP':
-            self.hidden = torch.nn.Linear(self.nKlines * self.inputSize, _hiddenSize, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.Linear(self.nKlines * self.inputSize, _hiddenSize, device = device, dtype = dtype)
         elif self.neuralNetworkType == 'CNN':
-            self.hidden = torch.nn.Conv1d(self.inputSize, _hiddenSize, kernel_size = 3, padding = 1, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.Conv1d(self.inputSize, _hiddenSize, kernel_size = 3, padding = 1, device = device, dtype = dtype)
         else:
-            self.hidden = torch.nn.RNN(self.inputSize, _hiddenSize, batch_first = True, device = 'cpu', dtype = torch.float32)
-        self.output = torch.nn.Linear(_hiddenSize, 1, device = 'cpu', dtype = torch.float32)
+            self.hidden = torch.nn.RNN(self.inputSize, _hiddenSize, batch_first = True, device = device, dtype = dtype)
+        self.output = torch.nn.Linear(_hiddenSize, 1, device = device, dtype = dtype)
 
     def getInputs(self):
         return deepcopy(self.inputs)

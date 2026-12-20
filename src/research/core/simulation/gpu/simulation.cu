@@ -1,6 +1,15 @@
 #ifndef STRATEGY_ORDERS
 #define STRATEGY_ORDERS 0
 #endif
+#ifndef THETA_MIXED_STRATEGIES
+#define THETA_MIXED_STRATEGIES 0
+#endif
+#ifndef THETA_TRANSIENT_ORDER
+#define THETA_TRANSIENT_ORDER(symbol) 0
+#endif
+#ifndef THETA_MOMENTUM_SYMBOL
+#define THETA_MOMENTUM_SYMBOL(symbol) 0
+#endif
 #if THETA_CONTINUATION
 #define THETA_BAR_OFFSET bar_offset
 #define THETA_DEFER_LAST defer_last
@@ -177,13 +186,12 @@ __device__ __forceinline__ bool liquidation_impossible(const real* p,const real*
 
 #if THETA_MULTI_CROSS
 __device__ void cross_totals(const real* pos,const real* cfg,const real* tiers,int symbols,int nt,
-    const real* prices,int bars,int index,real* initial_margin,real* maintenance,real* upnl) {
-    AccountSum initial_sum,maintenance_sum,upnl_sum;
+    const real* prices,int bars,int index,real* maintenance,real* upnl) {
+    AccountSum maintenance_sum,upnl_sum;
     for(int s=0;s<symbols;s++) {
         const real* p=pos+s*8;const real* c=cfg+s*14;
         if(THETA_CONFIG(c,1)!=0) continue;
         real cp=prices[((long long)s*bars+index)*4+3],q=fabs(p[0]);
-        initial_sum.add(rnd(cp*q/THETA_CONFIG(c,0),THETA_CONFIG(c,6)));
         if(q==0) continue;
         const real* table=tiers+s*nt*4;
         real n=q*cp,rate=table[(nt-1)*4+2],amount=table[(nt-1)*4+3];
@@ -191,7 +199,7 @@ __device__ void cross_totals(const real* pos,const real* cfg,const real* tiers,i
         maintenance_sum.add(rnd(n*rate-amount,THETA_CONFIG(c,6)));
         upnl_sum.add(rnd((p[0]<0?p[1]-cp:cp-p[1])*q,THETA_CONFIG(c,6)));
     }
-    *initial_margin=initial_sum.result();*maintenance=maintenance_sum.result();*upnl=upnl_sum.result();
+    *maintenance=maintenance_sum.result();*upnl=upnl_sum.result();
 }
 __device__ real portfolio_available(real cross,const real* pos,const real* cfg,const real* tiers,
     int symbols,int nt,const real* prices,int bars,int index) {
@@ -300,8 +308,8 @@ __device__ void record_account(double* history,int index,const real* prices,int 
     const real* pos,const real* cfg,const real* tiers,int symbols,int nt,real cross,real isolated) {
     AccountSum isolated_upnl,cross_upnl,commitments,risks;
 #if THETA_MULTI_CROSS
-    real cross_initial,cross_mm,cross_pnl;
-    cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,index,&cross_initial,&cross_mm,&cross_pnl);
+    real cross_mm,cross_pnl;
+    cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,index,&cross_mm,&cross_pnl);
 #endif
     int committed=0,risked=0;
     for(int s=0;s<symbols;s++) {
@@ -620,6 +628,13 @@ void simulate_candidates(
             account.timestamp=timestamps[t];
             for(int k=0;k<MAX_HANDLERS;k++) queued[s*MAX_HANDLERS+k]=OrderIntent{};
             queued_count[s]=0;
+#if THETA_MIXED_STRATEGIES
+            // Target callbacks may retain their previous outputs on missing
+            // inputs. The homogeneous ABI keeps these outputs in pos, outside
+            // model state cleared by liquidation; seed the same values here.
+            if(THETA_TRANSIENT_ORDER(s))
+                strategy_set_target(st+s*state_size,s,p[6],p[7]);
+#endif
             strategy_orders(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
                 queued+s*MAX_HANDLERS,queued_count+s);
             if(queued_count[s]<0||queued_count[s]>MAX_HANDLERS) {
@@ -627,8 +642,8 @@ void simulate_candidates(
             }
             OrderIntent intent={};
             for(int k=0;k<queued_count[s];k++) if(queued[s*MAX_HANDLERS+k].action==1
-#if THETA_PARTIAL_LIMIT && TRACE_MOMENTUM
-                ||queued[s*MAX_HANDLERS+k].action==2
+#if THETA_PARTIAL_LIMIT && (TRACE_MOMENTUM || THETA_MIXED_STRATEGIES)
+                ||((TRACE_MOMENTUM || THETA_MOMENTUM_SYMBOL(s))&&queued[s*MAX_HANDLERS+k].action==2)
 #endif
                 ) {intent=queued[s*MAX_HANDLERS+k];break;}
 #else
@@ -653,6 +668,10 @@ void simulate_candidates(
 #endif
             real* request=st+s*state_size+state_size-3;
             request[0]=intent.action;request[1]=intent.order_type;request[2]=intent.price;
+#if STRATEGY_ORDERS && THETA_MIXED_STRATEGIES
+            if(THETA_TRANSIENT_ORDER(s))
+                strategy_target(st+s*state_size,s,p+6,p+7);
+#endif
 #else
             strategy_step(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
 #if WRITE_EVENTS && TRACE_PATHFINDER
@@ -664,6 +683,9 @@ void simulate_candidates(
 #endif
             p[7]=fmin((real)1,fmax((real)-1,p[7]));
 #endif
+#if WRITE_EVENTS && THETA_MIXED_STRATEGIES
+            strategy_tracker(st+s*state_size,s,tracker_values+s*3);
+#endif
         }
 #endif
         // CPU __updateAccount(ts) refreshes every symbol's currentPrice after
@@ -671,7 +693,7 @@ void simulate_candidates(
 #if WRITE_EVENTS
         for(int s=0;s<symbols;s++) {
 #if STRATEGY_INTENT
-            bool has_signal=st[s*state_size+state_size-3]==1;
+            bool has_signal=THETA_TRANSIENT_ORDER(s)||st[s*state_size+state_size-3]==1;
 #else
             bool has_signal=true;
 #endif
@@ -682,6 +704,14 @@ void simulate_candidates(
 #endif
         bool account_updated=false;
         if(t<bars-1) {
+#if THETA_MULTI_CROSS
+            // Maintenance/PNL depend only on positions and the shared mark
+            // index. Reuse the same ordered sums until any fill changes that
+            // state (and can switch the mark from t to t+1). Never carry this
+            // snapshot across bars or continuation checkpoints.
+            real checked_cross_mm=0,checked_cross_pnl=0;
+            bool cross_totals_valid=false;
+#endif
 #if THETA_COMPACT
 #pragma unroll
 #endif
@@ -692,6 +722,11 @@ void simulate_candidates(
                 // a flat position has any executable request. No bar prices are
                 // needed for a flat position with HOLD/CLEAR or blocked entry.
                 #if STRATEGY_ORDERS
+#if THETA_MIXED_STRATEGIES
+                if(THETA_TRANSIENT_ORDER(s)) {
+                    if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
+                } else
+#endif
                 if(p[5]==0&&p[6]!=0&&p[4]!=p[6]) p[4]=0;
 #else
                 if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
@@ -701,6 +736,11 @@ void simulate_candidates(
 #if STRATEGY_INTENT
                     const real* request=st+s*state_size+state_size-3;
 #if STRATEGY_ORDERS
+#if THETA_MIXED_STRATEGIES
+                    if(THETA_TRANSIENT_ORDER(s)) {
+                        if(p[7]==0 || p[6]==0 || p[4]!=0) continue;
+                    } else
+#endif
                     if(pending[s].action==0&&queued_count[s]==0) continue;
 #else
                     if(request[0]==0 || request[0]==2) continue;
@@ -773,6 +813,11 @@ void simulate_candidates(
 #endif
 #if FIXED_SYMBOLS != 1 && !THETA_COMPACT && !THETA_SIMULATION_LEDGER
                 #if STRATEGY_ORDERS
+#if THETA_MIXED_STRATEGIES
+                if(THETA_TRANSIENT_ORDER(s)) {
+                    if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
+                } else
+#endif
                 if(p[5]==0&&p[6]!=0&&p[4]!=p[6]) p[4]=0;
 #else
                 if(THETA_CONFIG(c,13)==0 && p[5]==0 && p[4]!=p[6]) p[4]=0;
@@ -803,7 +848,7 @@ void simulate_candidates(
 #if THETA_PARTIAL_LIMIT
                 if(pending[s].expiration!=0&&pending[s].expiration<=timestamps[t+1]) pending[s].action=0;
 #endif
-                if(fsl) pending[s].action=0;
+                if(fsl&&!THETA_TRANSIENT_ORDER(s)) pending[s].action=0;
                 else {
                     for(int k=0;k<queued_count[s];k++) {
                         const OrderIntent* cancel=queued+s*MAX_HANDLERS+k;
@@ -811,9 +856,9 @@ void simulate_candidates(
                            pending[s].action!=0&&cancel->direction==pending[s].direction) pending[s].action=0;
                     }
                 }
-                for(int iteration=0;iteration<MAX_HANDLERS+2;iteration++) {
-                    int phase=fsl?2:0;
-                    if(!fsl&&pending[s].action==0) {
+                for(int iteration=0;iteration<(THETA_TRANSIENT_ORDER(s)?4:MAX_HANDLERS+2);iteration++) {
+                    int phase=THETA_TRANSIENT_ORDER(s)?iteration:(fsl?2:0);
+                    if(!THETA_TRANSIENT_ORDER(s)&&!fsl&&pending[s].action==0) {
                         real order_allocated=allocate(allocatable,allocated_total,pos,cfg,configured_ratio,s);
                         real order_available=cross;
 #if THETA_MULTI_CROSS
@@ -828,9 +873,15 @@ void simulate_candidates(
                                 timestamps[t+1],THETA_ALLOWED_SIDE(s))) break;
                         }
                         if(pending[s].action==0) phase=3;
-                        else if(pending[s].action==1&&p[3]==0) p[3]=order_allocated;
+                        else if(pending[s].action==1&&p[3]==0) {
+                            // CPU applies the reservation when accepting an
+                            // ENTRY, before a LIMIT has any fill. Later symbols
+                            // and the next bar must see the same account total.
+                            p[3]=order_allocated;
+                            allocated_total=rnd(allocated_total+order_allocated,THETA_CONFIG(c,6));
+                        }
                     }
-                    if(fsl&&p[0]==0) phase=3;
+                    if(!THETA_TRANSIENT_ORDER(s)&&fsl&&p[0]==0) phase=3;
 #else
 #pragma unroll
                 for(int phase=0;phase<4;phase++) {
@@ -844,7 +895,7 @@ void simulate_candidates(
                     // Skip phases whose original guards force quantity to zero;
                     // leave phase 3 for the final liquidation-only check.
 #if STRATEGY_INTENT
-                    if(phase==1) continue;
+                    if(phase==1&&!THETA_TRANSIENT_ORDER(s)) continue;
 #else
                     if(phase==0 && p[0]==0) continue;
                     if(phase==1 && (p[4]!=0 || p[6]==0 || (p[0]!=0 && side(p[0])!=p[6]))) continue;
@@ -853,6 +904,7 @@ void simulate_candidates(
                     if(phase==3 && p[0]==0) continue;
 #endif
                     int qside=side(p[0]); real quantity=0,price=cp; bool limit=false;
+                    int direction=0;
                     real allocated=0,committed=0;
                     if((phase==0 && p[0]!=0) || phase==1 || (STRATEGY_INTENT && phase==0)) {
                         allocated=allocate(allocatable,allocated_total,pos,cfg,configured_ratio,s);
@@ -862,12 +914,18 @@ void simulate_candidates(
                     real* request=st+s*state_size+state_size-3;
 #if STRATEGY_ORDERS
                     bool entering=pending[s].action==1;
+#if THETA_MIXED_STRATEGIES
+                    if(!THETA_TRANSIENT_ORDER(s)) {
+#endif
                     if(phase==0&&pending[s].action!=0) {
                         quantity=pending[s].quantity;price=pending[s].price;limit=pending[s].order_type==1;
                     } else if(phase==2&&fsl&&qside==oldside) {
                         quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
-                    int direction=phase==0?pending[s].direction:-qside;
+                    direction=phase==0?pending[s].direction:-qside;
+#if THETA_MIXED_STRATEGIES
+                    }
+#endif
 #else
                     bool entering=request[0]==1;
                     if(phase==0) {
@@ -885,9 +943,13 @@ void simulate_candidates(
                     } else if(phase==2 && fsl && qside==oldside) {
                         quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
-                    int direction=phase==0&&entering?(int)p[6]:-qside;
+                    direction=phase==0&&entering?(int)p[6]:-qside;
 #endif
-#else
+#endif
+#if !STRATEGY_INTENT || (STRATEGY_ORDERS && THETA_MIXED_STRATEGIES)
+#if STRATEGY_INTENT
+                    if(THETA_TRANSIENT_ORDER(s)) {
+#endif
                     if(phase==0 && p[0]!=0) {
                         bool clear=qside!=p[6];
                         if(clear) quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));
@@ -902,17 +964,24 @@ void simulate_candidates(
                             price=limit?rnd(cp*((real)1+qside*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
                         }
                     } else if(phase==1 && p[4]==0 && p[6]!=0 && (p[0]==0 || qside==p[6])) {
-                        real available=cross;
-                        if(THETA_CONFIG(c,1)==0)
-                            available=cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
-                                      rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
+                        real needed=allocated*fabs(p[7])-committed;
+                        // A nonpositive need cannot create a lot at a valid
+                        // current price, regardless of available funds. Keep
+                        // the original fmin/fmax path for unordered/invalid
+                        // arithmetic and retain the final liquidation phase.
+                        if(!(needed<=0 && current>0 && isfinite(current))) {
+                            real available=cross;
+                            if(THETA_CONFIG(c,1)==0)
+                                available=cross-rnd(current*fabs(p[0])/THETA_CONFIG(c,0),THETA_CONFIG(c,6))+
+                                          rnd((p[0]<0?p[1]-current:current-p[1])*fabs(p[0]),THETA_CONFIG(c,6));
 #if THETA_MULTI_CROSS
-                        available=portfolio_available(cross,pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t);
+                            available=portfolio_available(cross,pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t);
 #endif
-                        real amount=fmin(allocated*fabs(p[7])-committed,available);
-                        real numerator=fmax((real)0,amount);
-                        if(!(numerator==0 && current>0 && isfinite(current)))
-                            quantity=target_lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                            real amount=fmin(needed,available);
+                            real numerator=fmax((real)0,amount);
+                            if(!(numerator==0 && current>0 && isfinite(current)))
+                                quantity=target_lot(numerator/current*THETA_CONFIG(c,0),THETA_CONFIG(c,5));
+                        }
                         if(quantity!=0) {
                             limit=THETA_CONFIG(c,9)!=0;
                             price=limit?rnd(cp*((real)1-p[6]*THETA_CONFIG(c,10)),THETA_CONFIG(c,4)):cp;
@@ -920,14 +989,17 @@ void simulate_candidates(
                     } else if(phase==2 && fsl && qside==oldside) {
                         quantity=rnd(fabs(p[0]),THETA_CONFIG(c,5));price=fslprice;
                     }
-                    int direction=phase==1?(int)p[6]:-qside;
+                    direction=phase==1?(int)p[6]:-qside;
+#if STRATEGY_INTENT
+                    }
 #endif
-#if !STRATEGY_INTENT && !THETA_TARGET_ALL_MARKET
+#endif
+#if (!STRATEGY_INTENT && !THETA_TARGET_ALL_MARKET) || (STRATEGY_ORDERS && THETA_MIXED_STRATEGIES)
                     // CPU TEF ENTRY reserves allocation when the order is
                     // created, even if this LIMIT never fills (or has no
                     // executable partial-fill volume). Later symbols and the
                     // next bar see it until the next account update releases it.
-                    if(phase==1 && quantity>0 && p[3]==0) {
+                    if((!STRATEGY_INTENT||THETA_TRANSIENT_ORDER(s)) && phase==1 && quantity>0 && p[3]==0) {
                         p[3]=allocated;
                         allocated_total=rnd(allocated_total+allocated,THETA_CONFIG(c,6));
                     }
@@ -939,16 +1011,18 @@ void simulate_candidates(
                     if(quantity<=0 && phase<3) continue;
                     if(liquidation_dirty) {
                         #if THETA_MULTI_CROSS
-                        real cross_initial=0,cross_mm=0,cross_pnl=0;
                         // Flat positions return before consuming totals; an
                         // isolated position's liquidation excludes other CROSS
                         // holdings. Preserve the original sum for actual CROSS.
-                        if(p[0]!=0 && THETA_CONFIG(c,1)==0)
-                            cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t,&cross_initial,&cross_mm,&cross_pnl);
+                        if(p[0]!=0 && THETA_CONFIG(c,1)==0 && !cross_totals_valid) {
+                            cross_totals(pos,cfg,tiers,symbols,nt,prices,bars,account_updated?t+1:t,
+                                &checked_cross_mm,&checked_cross_pnl);
+                            cross_totals_valid=true;
+                        }
 #endif
                         cached_lp=liquidation(cross,p,c,tiers+s*nt*4,nt,current,bar[2],bar[1],&cached_mm
 #if THETA_MULTI_CROSS
-                            ,cross_mm,cross_pnl
+                            ,checked_cross_mm,checked_cross_pnl
 #endif
                         );
                         liquidation_dirty=false;
@@ -967,7 +1041,7 @@ void simulate_candidates(
 #if THETA_SLIPPAGE
                     if(fill&&!limit) execution_price=slipped_price(direction,quantity,price,depth+((long long)s*bars+t)*13,THETA_CONFIG(c,4));
 #endif
-                    if(phase==0) {
+                    if(phase==0&&!THETA_TRANSIENT_ORDER(s)) {
                         bool valid=(pending[s].action==1)?
                             ((side(p[0])==0||side(p[0])==direction)&&(THETA_ALLOWED_SIDE(s)==0||THETA_ALLOWED_SIDE(s)==direction)&&
                              (THETA_CONFIG(c,13)!=0||p[4]==0)):
@@ -1026,6 +1100,9 @@ void simulate_candidates(
                         if(first<0) first=t+1+THETA_BAR_OFFSET;
                         allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                         account_updated=true;
+#if THETA_MULTI_CROSS
+                        cross_totals_valid=false;
+#endif
                         break;
                     }
 #if THETA_PARTIAL_LIMIT
@@ -1061,7 +1138,9 @@ void simulate_candidates(
                     event[4]=direction;event[5]=price;event[6]=quantity;event[7]=0;event[8]=limit;
 #if STRATEGY_INTENT
                     #if STRATEGY_ORDERS
-                    event[9]=phase==2?(immed?3:4):(entering?0:(pending[s].action==2?2:1));
+                    if(THETA_TRANSIENT_ORDER(s))
+                        event[9]=phase==2?(immed?3:4):(phase==1?0:(qside!=p[6]?2:1));
+                    else event[9]=phase==2?(immed?3:4):(entering?0:(pending[s].action==2?2:1));
 #else
                     event[9]=phase==2?(immed?3:4):(entering?0:2);
 #endif
@@ -1079,7 +1158,7 @@ void simulate_candidates(
                     THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,t+1,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #endif
 #if STRATEGY_ORDERS
-                    if(phase==0) {
+                    if(phase==0&&!THETA_TRANSIENT_ORDER(s)) {
 #if THETA_PARTIAL_LIMIT
                         if(limit) pending[s].quantity=rnd(pending[s].quantity-quantity,THETA_CONFIG(c,5));
                         if(!limit||pending[s].quantity<=0)
@@ -1095,15 +1174,23 @@ void simulate_candidates(
                     }
 #endif
                     if(first<0) first=t+1+THETA_BAR_OFFSET;
-                    if(phase==2 && (STRATEGY_ORDERS||THETA_CONFIG(c,13)==0)) {p[4]=oldside;p[5]=1;}
+                    if(phase==2 && ((STRATEGY_ORDERS&&!THETA_TRANSIENT_ORDER(s))||THETA_CONFIG(c,13)==0)) {p[4]=oldside;p[5]=1;}
                     current=bar[3];
                     account_updated=true;
+#if THETA_MULTI_CROSS
+                    cross_totals_valid=false;
+#endif
                     allocation_pending=allocations(cross,isolated_total,pos,cfg,symbols,configured_ratio,&allocatable,&allocated_total);
                     liquidation_dirty=true;
 #if STRATEGY_ORDERS
                     if(phase==2) break;
 #endif
                 }
+#if STRATEGY_ORDERS && THETA_MIXED_STRATEGIES
+                // TARGET handlers are rebuilt after every closed bar. Other
+                // strategies retain the existing persistent-order lifecycle.
+                if(THETA_TRANSIENT_ORDER(s)) pending[s].action=0;
+#endif
             }
         }
 #if WRITE_EVENTS

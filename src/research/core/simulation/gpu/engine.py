@@ -22,6 +22,9 @@ POSITION_FIELDS = ('quantity', 'entry_price', 'isolated_wallet', 'allocated_bala
 
 
 _VALIDATION_SOURCE = '''
+#ifndef THETA_POSITIVE_PARAMETER
+#define THETA_POSITIVE_PARAMETER(column,row) positive_parameters
+#endif
 extern "C" __global__ void validate_inputs(const real* prices,const real* parameters,
  int* errors,long long rows,long long values,int positive_parameters,
  int parameter_columns,int parameter_stride) {
@@ -35,13 +38,14 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
    if(!(h>=o&&h>=c&&l<=o&&l<=c)) flags|=2;
   }
   if(i<values) {
+   int column=(int)(i%parameter_columns);
+   long long row=i/parameter_columns;
    long long offset=parameter_stride==parameter_columns?i:
        (i/parameter_columns)*parameter_stride+i%parameter_columns;
    real p=parameters[offset];
    if(!isfinite(p)) flags|=4;
-   if(positive_parameters && !(p>0)) flags|=8;
+   if(THETA_POSITIVE_PARAMETER(column,row) && !(p>0)) flags|=8;
 #if THETA_HALF_VALIDATION
-   int column=(int)(i%parameter_columns);
    if(THETA_HALF_COLUMNS(column)||THETA_HALF_POSITIVE(column)) {
     float half_value=theta_half((float)p);
     if(!isfinite(half_value)) flags|=16;
@@ -56,15 +60,30 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
 
 
 def _validate_data(prices, candidates, precision, positive_parameters,
-                   parameter_buffer=None, parameter_stride=None, fp16_parameters=None, fp16_positive=()):
+                   parameter_buffer=None, parameter_stride=None, fp16_parameters=None, fp16_positive=(),
+                   symbol_strategies=(), parameter_symbols=1):
     """Validate all input values with one four-byte reduction, no boolean history."""
     flags=torch.zeros((1,),device=prices.device,dtype=torch.int32)
     source='typedef '+('float' if precision==32 else 'double')+' real;\n'
+    def selected_columns(attribute):
+        choices=[]
+        for index, component in enumerate(symbol_strategies):
+            indices = (0,1) if attribute == 'positive' and component.name == 'example_momentum' else (
+                () if attribute == 'positive' else getattr(component,attribute))
+            columns='||'.join('(c)=='+str(column) for column in indices)
+            if columns:
+                symbol='1' if parameter_symbols == 1 else '(row)%'+str(parameter_symbols)+'=='+str(index)
+                choices.append('('+symbol+')&&('+columns+')')
+        return '(' + ('||'.join('('+choice+')' for choice in choices) or '0') + ')'
+    if symbol_strategies:
+        source+='#define THETA_POSITIVE_PARAMETER(c,row) '+selected_columns('positive')+'\n'
     if fp16_parameters is not None:
         from .precision import strategy_precision_source
         source+=strategy_precision_source(16)+'\n#define THETA_HALF_VALIDATION 1\n'
-        source+='#define THETA_HALF_COLUMNS(c) ('+('||'.join('(c)=='+str(index) for index in fp16_parameters) or '0')+')\n'
-        source+='#define THETA_HALF_POSITIVE(c) ('+('||'.join('(c)=='+str(index) for index in fp16_positive) or '0')+')\n'
+        source+='#define THETA_HALF_COLUMNS(c) '+(selected_columns('fp16_parameter_indices') if symbol_strategies else
+            '('+('||'.join('(c)=='+str(index) for index in fp16_parameters) or '0')+')')+'\n'
+        source+='#define THETA_HALF_POSITIVE(c) '+(selected_columns('fp16_positive_parameters') if symbol_strategies else
+            '('+('||'.join('(c)=='+str(index) for index in fp16_positive) or '0')+')')+'\n'
     source+=_VALIDATION_SOURCE
     kernel=compile_kernel(source,'validate_inputs',device=prices.device)
     rows=prices.numel()//4;values=candidates.numel()
@@ -271,6 +290,9 @@ class GPUSimulator:
         if not math.isfinite(initial_balance) or initial_balance <= 0:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
+        components = getattr(strategy, 'symbol_strategies', ())
+        if components and len(components) != symbols:
+            raise ValueError('Mixed strategy descriptors must match the ordered symbol count')
         strategy_source = require_strategy_precision(strategy, strategy_bits)
         if strategy.contract == 'intent' and (partial_limit_fills or any(config.order_type != 'MARKET' for config in configs)):
             # Preserve the strategy's calculations and explicit handler type.
@@ -340,6 +362,9 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         positive = getattr(strategy, 'fp16_positive_parameters', ()) if strategy_bits == 16 else ()
         if indices is not None and any(type(index) is not int or not 0 <= index < strategy.parameter_count for index in (*indices,*positive)):
             raise ValueError('Invalid FP16 strategy parameter metadata')
+        if strategy_bits == 16 and any(type(index) is not int or not 0 <= index < component.parameter_count
+                for component in components for index in (*component.fp16_parameter_indices,*component.fp16_positive_parameters)):
+            raise ValueError('Invalid mixed FP16 strategy parameter metadata')
         parameter_stride=strategy.parameter_count
         if parameter_stride>2147483647:
             raise ValueError('Candidate parameter count exceeds the CUDA int32 index range')
@@ -357,7 +382,24 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             candidates=candidates.contiguous()
             parameter_buffer=candidates
         _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'),
-                       parameter_buffer,parameter_stride,fp16_parameters=indices,fp16_positive=positive)
+                       parameter_buffer,parameter_stride,fp16_parameters=indices,fp16_positive=positive,
+                       symbol_strategies=components,parameter_symbols=parameter_symbols)
+        execution_analysis = analysis
+        if components and any(component.feature_count != strategy.feature_count for component in components):
+            # The callback ABI's features argument is both its declared width
+            # and row stride. Preserve both for callbacks that iterate fields;
+            # no source rewriting or padded fields enter their calculations.
+            from .mixed_strategies import analysis_layout
+            head, offsets, width = analysis_layout(components)
+            needed = bars * width * analysis.element_size()
+            if needed >= int(torch.cuda.mem_get_info(device)[0] * .7):
+                raise MemoryError('Mixed strategy execution inputs exceed current CUDA-memory budget')
+            execution_analysis = torch.empty((bars * width,), dtype=dtype, device=device)
+            for index, (component, offset) in enumerate(zip(components, offsets)):
+                count = bars * component.feature_count
+                begin = bars * (head + offset)
+                execution_analysis[begin:begin + count].view(bars, component.feature_count).copy_(
+                    analysis[index, :, :component.feature_count])
         config_values=[c.values() for c in configs]
         config_tensor = tensor(config_values)
         max_tiers = max(len(c.maintenance_tiers) for c in configs)
@@ -490,6 +532,11 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                   f'#define STRATEGY_INTENT {int(strategy.contract in ("intent","orders"))}\n#define STRATEGY_ORDERS {int(strategy.contract == "orders")}\n#define MAX_HANDLERS {strategy.max_handlers}\n' +
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
                   f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
+                  f'#define THETA_MIXED_STRATEGIES {int(bool(components))}\n' +
+                  '#define THETA_TRANSIENT_ORDER(s) (' + ('||'.join('(s)=='+str(index) for index,component in enumerate(components)
+                      if strategy.contract == 'orders' and component.contract == 'target') or '0') + ')\n' +
+                  '#define THETA_MOMENTUM_SYMBOL(s) (' + ('||'.join('(s)=='+str(index) for index,component in enumerate(components)
+                      if component.name == 'example_momentum') or '0') + ')\n' +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   f'#define THETA_PARTIAL_LIMIT {int(partial_limit_fills)}\n' +
                   f'#define THETA_CONTINUATION {int(continuing)}\n#define THETA_CONTINUATION_BYTES {continuation_bytes}\n' +
@@ -511,7 +558,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         if partial_limit_fills:
             continuation_arguments += (liquidity,)
         account_arguments = (account_snapshots,) if split_account_history else ()
-        kernel((count+block_size-1)//block_size, block_size, (prices, analysis, parameter_buffer, config_tensor, tier_tensor,
+        kernel((count+block_size-1)//block_size, block_size, (prices, execution_analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
                event_states if event_states is not None else stats, event_tracker if event_tracker is not None else stats,
                account_history if account_history is not None else stats) + account_arguments + (

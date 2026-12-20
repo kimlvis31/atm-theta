@@ -12,7 +12,6 @@ from common.market_analysis.analysis_order import validateAnalysisModel, Combine
 from common.market_data import aggregators
 import auxiliaries
 from common.trade_core import trade_control_tracker
-from common.neural_networks.model_registry import getInferenceModel
 import constants
 from common.trade_strat import strategy
 from common.neural_networks.model_store import loadInferenceData
@@ -409,7 +408,11 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 validateAnalysisModel(modelData)
                 if modelData['formatVersion'] == 2:
                     versionTwoCodes.add(nnCode)
-                nns[nnCode] = getInferenceModel(self.path_project, nnCode, modelData)
+                from .nna_inference import create_research_inference_model
+                from .gpu.precision import resolve_precision
+                nns[nnCode] = create_research_inference_model(modelData,
+                    device='cuda' if self.__device == 'GPU' else 'cpu',
+                    precision=resolve_precision('simulation', self.__precision))
             except Exception as error:
                 print(termcolor.colored(f'[SIMULATOR{self.simulatorIndex}] Unable to load neural-network analysis: {error}', 'light_red'))
                 self.__raiseSimulationError(errorCause = 'NEURALNETWORKCONNECTIONLOADERROR')

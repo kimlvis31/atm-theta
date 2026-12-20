@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from .analysis import _HEADER
-from .nna import infer_windows
+from .nna import infer_windows, infer_legacy_windows
 from .runtime import compile_kernel
 from .strategy_registry import FeatureSpec
 
@@ -24,18 +24,24 @@ def _dependencies(features_by_symbol, models, analysis_parameters):
             if model is None:
                 raise ValueError('GPU NNA model is unavailable: ' + str(code))
             inputs = model.getInputs()
+            model_code = code
             if inputs is None:
-                raise ValueError('GPU NNA requires formatVersion 2 feature metadata')
+                if getattr(model, 'inference_precision', None) != 64:
+                    raise ValueError('GPU legacy NNA requires Research FP64 inference')
+                model_code = (code, feature.interval)
+                inputs = [dict(source='aggregated', target='kline', field=field,
+                               intervalID=feature.interval, normalization='none')
+                          for field in ('OPENPRICE', 'HIGHPRICE', 'LOWPRICE', 'CLOSEPRICE', 'VOLBASE', 'VOLBASETAKERBUY')]
             validateInputs(inputs, 'combined')
             if model.getNKlines() < 1 or not inputs:
                 raise ValueError('GPU NNA requires positive window and input counts')
             alpha, beta = params.get('alpha', .5), params.get('beta', 2)
             if type(alpha) not in (int, float) or not .01 <= alpha <= 1 or type(beta) is not int or not 2 <= beta <= 20:
                 raise ValueError('Invalid GPU NNA alpha or beta')
-            scores[(code, alpha, beta)] = model
-            if code in columns:
+            scores[(model_code, alpha, beta)] = model
+            if model_code in columns:
                 continue
-            columns[code] = []
+            columns[model_code] = []
             for spec in inputs:
                 source, target = spec['source'], spec['target']
                 if source == 'combined':
@@ -61,7 +67,7 @@ def _dependencies(features_by_symbol, models, analysis_parameters):
                     shared[key] = len(selected)
                     selected.append(FeatureSpec('nna_' + str(len(selected)), interval, source, field,
                                                 analysis, parameters, closed = False))
-                columns[code].append(shared[key])
+                columns[model_code].append(shared[key])
         dependencies[symbol], bindings[symbol], requests[symbol] = tuple(selected), columns, scores
     # PreparedAnalysis stacks symbol features; model input counts may differ
     # between symbols even though their strategy output counts are identical.
@@ -100,7 +106,7 @@ class StreamingNNA:
         for symbol, requests in self.requests.items():
             if any(torch.device(model.getDevice()).type != 'cuda' for model in requests.values()):
                 raise ValueError('GPU NNA model must be loaded on CUDA')
-        retained = sum((model.getNKlines() - 1) * len(model.getInputs()) * (8 if precision == 64 else 4)
+        retained = sum((model.getNKlines() - 1) * (len(model.getInputs()) if model.getInputs() is not None else 6) * (8 if precision == 64 else 4)
                        for requests in self.requests.values()
                        for model in {key[0]: model for key, model in requests.items()}.values())
         if retained * 3 > max_bytes // 2:
@@ -163,8 +169,10 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
             for key, model in self.requests[symbol].items():
                 model_requests.setdefault(key[0], (model, []))[1].append(key)
             for code, (model, score_keys) in model_requests.items():
-                window, fields = model.getNKlines(), len(model.getInputs())
-                capacity = min(128, min(16 * 1024 * 1024, self.max_bytes // 8) // (window * fields * 24 + 8))
+                legacy = model.getInputs() is None
+                window, fields = model.getNKlines(), 6 if legacy else len(model.getInputs())
+                capacity = min(128, min(16 * 1024 * 1024, self.max_bytes // 8) // (window * fields * 24 + 8 +
+                    getattr(model, 'inference_workspace_bytes_per_row', 0)))
                 if capacity < 1:
                     raise MemoryError('GPU NNA window exceeds batch memory budget')
                 # Only one retained history per model, even for multiple scores.
@@ -213,12 +221,17 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
                             (current, completed, counts, windows,
                              *(ctypes.c_int(value) for value in (start, stop-start, window,
                                                                fields, column, len(completed)))))
-                    predictions, valid = infer_windows(model, windows)
+                    if legacy:
+                        predictions, valid, zero = infer_legacy_windows(model, windows, vectors[0][2], start)
+                    else:
+                        predictions, valid = infer_windows(model, windows)
                     count = stop - start
                     for key, score_output in outputs.items():
                         _, alpha, beta = key
                         self.score((count + 127) // 128, 128, (predictions, valid, score_output, ctypes.c_int(count),
                             ctypes.c_int(start), ctypes.c_double(alpha), ctypes.c_int(beta)))
+                        if legacy:
+                            score_output[start:stop].masked_fill_(zero.to(torch.bool), 0.)
                 results[symbol].update(outputs)
                 # Advance the shared model history only after every score variant
                 # has consumed this chunk using the original retained history.
@@ -226,6 +239,13 @@ extern "C" __global__ void gather_nna_column(const real *current, const real *pa
         for history_key, updates in pending.items():
             self.history[history_key] = updates
         return results
+
+    def score_key(self, feature):
+        params = dict(feature.parameters)
+        code = params['nnCode']
+        if self.models[code].getInputs() is None:
+            code = (code, feature.interval)
+        return code, params.get('alpha', .5), params.get('beta', 2)
 
     def clear(self):
         self.inputs.clear()

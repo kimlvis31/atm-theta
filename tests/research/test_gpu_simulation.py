@@ -78,6 +78,44 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_generic_unfilled_late_entry_reservation_matches_cpu_next_symbol_size(self):
+        """Native persistent handlers reserve allocation before a LIMIT fills."""
+        from test_gpu_portfolio_parity import create_cpu, advance_cpu
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        symbols=('BTCUSDT','ETHUSDT','BNBUSDT')
+        times=[1767225600+60*t for t in range(3)]
+        configs=[SymbolConfig(leverage=2,allocation_ratio=1/3,quantity_precision=6) for _ in symbols]
+        prices=torch.tensor([[[100.,101.,99.,100.]]*3]*3,device='cuda',dtype=torch.float64)
+        analysis=torch.zeros((3,3,8),device='cuda',dtype=torch.float64)
+        # First decision: middle MARKET fills, last LIMIT waits. The next
+        # first-symbol order must see the last symbol's reserved allocation.
+        batches={0:((1,1.,0,100.,0),(2,1.,1,95.,0)),1:((0,1.,0,100.,3),)}
+        cpu=create_cpu(symbols,times,configs,strategy_type='example_momentum',
+            strategy_params=[{'threshold':.01,'quantity':.1} for _ in symbols],initial_balance=1000.)
+        for t,stamp in enumerate(times):
+            advance_cpu(cpu,symbols,stamp,prices[:,t].cpu().tolist())
+            if t==1:
+                self.assertEqual(cpu._Simulation__positions[symbols[-1]]['quantity'],0)
+                self.assertGreater(cpu._Simulation__positions[symbols[-1]]['allocatedBalance'],0)
+            for s,size,kind,price,size_type in batches.get(t,()):
+                analysis[s,t]=torch.tensor((1,1,size,kind,price,size_type,0,0),device='cuda',dtype=torch.float64)
+                cpu._Simulation__positions[symbols[s]]['_tradeHandlers'].append(dict(
+                    type='ENTRY',side='BUY',orderType='LIMIT' if kind else 'MARKET',tefVal=size,
+                    sizeType='TARGET_EXPOSURE' if size_type==3 else 'QUANTITY',sizeValue=size,price=price,
+                    expiration=None,reduceOnly=False,strategyID='example_momentum',
+                    tradeConfigurationCode=cpu._Simulation__positions_def[symbols[s]]['tradeConfigurationCode'],timestamp=stamp))
+        self.assertEqual(len(cpu._Simulation__tradeLogs),2)
+        for recorded in (False,True):
+            result=GPUSimulator().evaluate(prices,analysis,[[1.]],configs,strategy=order_batch_strategy(1),
+                initial_balance=1000.,precision=64,record_events=recorded,
+                timestamps=torch.tensor(times,device='cuda',dtype=torch.int64))
+            self.assertEqual(result.positions[0,0,0].item(),cpu._Simulation__positions[symbols[0]]['quantity'])
+            self.assertEqual(result.field('wallet_balance').item(),cpu._Simulation__assets['USDT']['walletBalance'])
+            self.assertEqual(result.field('trade_count').item(),len(cpu._Simulation__tradeLogs))
+            if recorded:
+                self.assertEqual([event['quantity'] for event in result.fill_events()],
+                    [log['quantity'] for log in cpu._Simulation__tradeLogs])
+
     def test_unfilled_late_target_entry_reserves_allocation_until_account_update(self):
         """A later unfilled LIMIT must constrain an earlier symbol next minute."""
         from dataclasses import replace
@@ -170,6 +208,111 @@ class GPUSimulationTests(unittest.TestCase):
             self._assert_streaming_splits(prices,analysis,[[1.]],configs,target_strategy(),bits,
                 initial_balance=10000.,consider_slippage=True,depth=depth,
                 partial_limit_fills=True,liquidity=liquidity)
+
+    def test_cross_liquidation_snapshot_reuse_refreshes_after_each_fill(self):
+        """Idle CROSS checks, a late fill, mark refresh and liquidation use native CPU orders."""
+        from dataclasses import replace
+        from common.trade_core import margin
+        from test_gpu_portfolio_parity import create_cpu, advance_cpu, _queue_target
+        symbols=('BTCUSDT','ETHUSDT','XRPUSDT','BNBUSDT')
+        levels=(100.,100.,100.,100.,101.,100.,2.,100.)
+        rows=[[[v,v+1,v-1,v] for v in levels] for _ in symbols]
+        prices=torch.tensor(rows,device='cuda',dtype=torch.float64)
+        signals=[[[1.,.5 if t==0 else .499999] for t in range(len(levels))] for _ in symbols]
+        # The last symbol changes exposure after earlier symbols checked the
+        # unchanged CROSS portfolio. A following price move refreshes all marks.
+        signals[-1][3][1]=.7
+        analysis=torch.tensor(signals,device='cuda',dtype=torch.float64)
+        times=[1767225600+60*t for t in range(len(levels))]
+        for mixed in (False,True):
+            configs=[SymbolConfig(leverage=10,isolated=mixed and s==1,
+                allocation_ratio=.25,quantity_precision=2,
+                maintenance_tiers=tuple((row[1],row[2],row[4],row[5])
+                    for row in margin._LEVERAGEMARGINTABLE[symbol])) for s,symbol in enumerate(symbols)]
+            cpu=create_cpu(symbols,times,[replace(c,isolated=True) for c in configs])
+            asset=cpu._Simulation__assets_def['USDT']
+            asset['_positionSymbols_crossed']=[s for s,c in zip(symbols,configs) if not c.isolated]
+            asset['_positionSymbols_isolated']=[s for s,c in zip(symbols,configs) if c.isolated]
+            for symbol,config in zip(symbols,configs):
+                cpu._Simulation__positions_def[symbol]['isolated']=config.isolated
+            for t,stamp in enumerate(times):
+                advance_cpu(cpu,symbols,stamp,[row[t] for row in rows])
+                _queue_target(cpu,symbols,stamp,analysis[:,t].cpu().numpy(),torch.ones((4,1)).numpy())
+            reference=GPUSimulator().evaluate(prices,analysis,[[1.]],configs,
+                initial_balance=100000.,precision=64,record_events=True)
+            self.assertGreater(reference.field('liquidation_count').item(),0)
+            self.assertEqual(reference.field('wallet_balance').item(),cpu._Simulation__assets['USDT']['walletBalance'])
+            self.assertEqual(reference.field('trade_count').item(),len(cpu._Simulation__tradeLogs))
+            events=reference.events[reference.events[...,0]!=0].cpu().tolist()
+            for event,log in zip(events,cpu._Simulation__tradeLogs):
+                self.assertEqual((event[5],event[6],event[10],event[11],event[12],event[14]),
+                    (log['price'],log['quantity'],log['profit'],log['tradingFee'],log['totalQuantity'],log['walletBalance']))
+            for bits in (16,32,64):
+                self._assert_streaming_splits(prices,analysis,[[1.]],configs,target_strategy(),bits,
+                    initial_balance=100000.,_expect_liquidation=True)
+
+    def test_mixed_target_intent_reuses_native_execution_and_checkpoints(self):
+        """One mixed input covers target fills, stops, reservations and resume."""
+        from research.core.simulation.gpu.mixed_strategies import mixed_strategy
+        levels=(100.,100.,100.,104.,100.,98.,101.,100.,2.,100.,102.,99.)
+        bars=len(levels)
+        prices=torch.tensor([[[v,v+2,max(.5,v-2),v] for v in levels]]*3+
+            [[[100.,102.,98.,100.]]*bars],device='cuda',dtype=torch.float64)
+        prices[2,1,2]=100.  # Last target's ADAPTIVE entry does not touch.
+        target=torch.tensor([[[1.,weight] for weight in
+            (.6,.9,.6,.3,1.,.4,.7,.6,.5,.5,.2,0.)]]*3+
+            [[[0.,0.]]*bars],device='cuda',dtype=torch.float64)
+        features=target.clone()
+        features[3,:,0]=torch.arange(bars,device='cuda',dtype=torch.float64)*60
+        depth=torch.full((4,bars,13),10000.,device='cuda',dtype=torch.float64)
+        depth[:,:,12]=0
+        liquidity=torch.tensor([[[10.,5.,0.]]*bars]*4,device='cuda',dtype=torch.float64)
+        times=torch.arange(bars,device='cuda',dtype=torch.int64)*60+1767225600
+        configs=[SymbolConfig(leverage=10,isolated=False,allocation_ratio=.25),
+            SymbolConfig(leverage=10,allocation_ratio=.25,order_type='LIMIT',order_offset=.0005,
+                fsl_immediate=.03,fsl_close=.02,post_stop_loss_reentry=False),
+            SymbolConfig(leverage=10,allocation_ratio=.25,order_type='ADAPTIVE',order_offset=0,
+                fsl_immediate=.03,fsl_close=.02,post_stop_loss_reentry=True),
+            SymbolConfig(allocation_ratio=.25)]
+        strategy=mixed_strategy((target_strategy(),)*3+(momentum_strategy(),),configs)
+        simulator=GPUSimulator()
+        def evaluate(selected,analysis,parameters,begin=0,end=bars,continuation=None):
+            # Keep the continuation ABI for every call, including the full
+            # reference: each descriptor compiles once, independent of splits.
+            return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],parameters,configs,
+                strategy=selected,precision=64,initial_balance=1000.,record_events=True,
+                consider_slippage=True,depth=depth[:,begin:end],partial_limit_fills=True,
+                liquidity=liquidity[:,begin:end],timestamps=times[begin:end],
+                continuation=continuation,return_continuation=True)
+        reference=evaluate(target_strategy(),target,[[[1.]]*4])
+        parameters=[[[1.,0.]]*3+[[1.,.1]]]
+        full=evaluate(strategy,features,parameters)
+        self.assertGreater(full.field('liquidation_count').item(),0)
+        native_events=reference.fill_events()
+        self.assertEqual(next(event['quantity'] for event in native_events if event['symbol_index']==1),5.)
+        self.assertEqual(next(event['index'] for event in native_events if event['symbol_index']==2),2)
+        stop_bar=reference.events[5,1]
+        self.assertEqual(stop_bar[stop_bar[:,0]!=0,9].tolist(),[0.,3.])
+        for field in ('stats','positions','events','account_history'):
+            torch.testing.assert_close(getattr(full,field),getattr(reference,field),rtol=0,atol=0,equal_nan=True)
+        begin=0;continuation=None;events=[];accounts=[];states=[];trackers=[]
+        for end in (6,9,bars):
+            result=evaluate(strategy,features,parameters,begin,end,continuation)
+            result.fill_events()
+            observed=result.events.clone()
+            active=observed[...,0]!=0
+            observed[...,1][active]+=begin
+            skip=int(begin!=0)
+            events.append(observed[skip:]);accounts.append(result.account_history[skip:])
+            states.append(result.event_states[skip:]);trackers.append(result.event_tracker[skip:])
+            continuation=result.continuation;begin=end-1
+        for field in ('stats','positions'):
+            torch.testing.assert_close(getattr(result,field),getattr(full,field),rtol=0,atol=0,equal_nan=True)
+        torch.testing.assert_close(torch.cat(events),full.events,rtol=0,atol=0,equal_nan=True)
+        torch.testing.assert_close(torch.cat(accounts),full.account_history,rtol=0,atol=0,equal_nan=True)
+        active=(full.events[...,0]!=0).any(-1)
+        torch.testing.assert_close(torch.cat(states)[active],full.event_states[active],rtol=0,atol=0,equal_nan=True)
+        torch.testing.assert_close(torch.cat(trackers)[active],full.event_tracker[active],rtol=0,atol=0,equal_nan=True)
 
     def test_partial_limit_generic_intent_inheritance_and_explicit_type(self):
         prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)

@@ -20,6 +20,9 @@ class CUDAStrategy:
     fp16_source: object = None
     fp16_parameter_indices: tuple = ()
     fp16_positive_parameters: tuple = ()
+    # Empty for the unchanged homogeneous ABI. Mixed simulations retain each
+    # actual trusted descriptor in the original market/position order.
+    symbol_strategies: tuple = ()
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values

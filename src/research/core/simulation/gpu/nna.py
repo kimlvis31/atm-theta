@@ -9,7 +9,7 @@ from .runtime import compile_kernel
 
 
 def load_nna_models(project, features, *, analysis_parameters = None, include_configured = False,
-                    device = 'cuda'):
+                    device = 'cuda', simulation_precision=None, simulation_models=None):
     """Load only explicitly configured saved models, with CUDA inference enabled."""
     from common.neural_networks.model_registry import createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
@@ -22,12 +22,28 @@ def load_nna_models(project, features, *, analysis_parameters = None, include_co
                      if code.split('_')[0] == 'NNA')
     models = {}
     for code in sorted(codes):
+        prepared = (simulation_models or {}).get(code)
+        if prepared is not None:
+            selected = torch.device(device)
+            existing = torch.device(prepared.getDevice())
+            if existing.type != 'cuda' or (selected.index is not None and existing != selected):
+                raise ValueError('Prepared simulation NNA model must already use the selected CUDA device: ' + code)
+            if getattr(prepared, 'inference_precision', None) != simulation_precision:
+                raise ValueError('Prepared simulation NNA inference precision changed: ' + code)
+            if prepared.getInputs() is None and simulation_precision != 64:
+                raise ValueError('GPU NNA requires formatVersion 2 metadata: ' + code)
+            models[code] = prepared
+            continue
         metadata = loadInferenceData(project, code)
         if metadata is None:
             raise ValueError('GPU NNA model is unavailable: ' + code)
-        if metadata.get('formatVersion') != 2:
+        if metadata.get('formatVersion') != 2 and simulation_precision != 64:
             raise ValueError('GPU NNA requires formatVersion 2 metadata: ' + code)
-        models[code] = createInferenceModel(metadata, device = device)
+        if simulation_precision is not None:
+            from ..nna_inference import create_research_inference_model
+            models[code] = create_research_inference_model(metadata, device=device, precision=simulation_precision)
+        else:
+            models[code] = createInferenceModel(metadata, device = device)
     return models
 
 
@@ -277,6 +293,67 @@ def infer_windows(model, windows):
     return predictions.to(torch.float32).contiguous(), valid.to(torch.uint8)
 
 
+def infer_legacy_windows(model, windows, counts, start):
+    """The original v1 six-column interval normalization, entirely on CUDA.
+
+    Warmup remains missing. An incomplete first candle after warmup returns the
+    original CPU generator's zero score; subsequent missing cells use the last
+    close/zero-volume rules before the established FP32 normalization boundary.
+    """
+    if model.getInputs() is not None or getattr(model, 'inference_precision', None) != 64:
+        raise ValueError('Legacy CUDA NNA requires a Research FP64 interval model')
+    if windows.device.type != 'cuda' or windows.dtype != torch.float64 or windows.shape[2] != 6:
+        raise ValueError('Legacy CUDA NNA requires FP64 [batch,window,6] interval rows')
+    rows, window, _ = windows.shape
+    prepared = torch.empty((rows, window, 6), dtype=torch.float32, device=windows.device)
+    valid = torch.empty(rows, dtype=torch.uint8, device=windows.device)
+    zero = torch.empty_like(valid)
+    source = r'''
+extern "C" __global__ void prepare_legacy_nna(const double* windows,const long long* counts,
+ float* prepared,unsigned char* valid,unsigned char* zero,int rows,int window,int start){
+ int row=blockIdx.x*blockDim.x+threadIdx.x;if(row>=rows)return;
+ const double* raw=windows+(long long)row*window*6;
+ float* out=prepared+(long long)row*window*6;
+ bool enough=counts[start+row]>=window-1,first=true;
+ for(int field=0;field<6;field++)if(isnan(raw[field]))first=false;
+ valid[row]=enough&&first;zero[row]=enough&&!first;
+ if(!enough||!first){for(int k=0;k<window*6;k++)out[k]=0;return;}
+ double previous_close=raw[3],minimum=0,maximum=0,volume_max=0,taker_max=0;
+ for(int t=0;t<window;t++){
+  const double* input=raw+t*6;double close=input[3];
+  if(!isnan(close))previous_close=close;
+  double open=isnan(input[0])?previous_close:input[0];
+  double high=isnan(input[1])?previous_close:input[1];
+  double low=isnan(input[2])?previous_close:input[2];
+  if(isnan(close))close=previous_close;
+  double volume=isnan(input[4])?0:input[4],taker=isnan(input[5])?0:input[5];
+  if(t==0||maximum<high)maximum=high;
+  if(t==0||low<minimum)minimum=low;
+  if(t==0||volume_max<volume)volume_max=volume;
+  if(t==0||taker_max<taker)taker_max=taker;
+  out[t*6]=(float)open;out[t*6+1]=(float)high;out[t*6+2]=(float)low;
+  out[t*6+3]=(float)close;out[t*6+4]=(float)volume;out[t*6+5]=(float)taker;
+ }
+ double range=maximum-minimum;
+ float low=(float)minimum,span=(float)range,volume=(float)volume_max,taker=(float)taker_max;
+ for(int t=0;t<window;t++){
+  for(int field=0;field<4;field++)out[t*6+field]=range!=0?__fdiv_rn(__fsub_rn(out[t*6+field],low),span):0.5f;
+  out[t*6+4]=volume_max!=0?__fdiv_rn(out[t*6+4],volume):0;
+  out[t*6+5]=taker_max!=0?__fdiv_rn(out[t*6+5],taker):0;
+ }
+}
+'''
+    kernel = compile_kernel(source, 'prepare_legacy_nna', device=windows.device)
+    kernel((rows+127)//128, 128, (windows, counts, prepared, valid, zero,
+        ctypes.c_int(rows), ctypes.c_int(window), ctypes.c_int(start)))
+    with torch.inference_mode():
+        predictions = model.forward(inputData=prepared)
+    if (not isinstance(predictions, torch.Tensor) or predictions.device != windows.device or
+            predictions.dtype != torch.float32 or predictions.shape != (rows, 1)):
+        raise ValueError('Legacy NNA must return CUDA FP32 [batch,1] predictions')
+    return predictions.contiguous(), valid, zero
+
+
 def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
     code = params.get('nnCode')
     model = context.models.get(code)
@@ -292,7 +369,8 @@ def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
     if window < 1 or fields < 1:
         raise ValueError('GPU NNA requires positive window and input counts')
     max_batch_bytes = min(max_batch_bytes, context.max_bytes // 8)
-    capacity = min(batch_size, max_batch_bytes // (window * fields * 24 + 8))
+    capacity = min(batch_size, max_batch_bytes // (window * fields * 24 + 8 +
+        getattr(model, 'inference_workspace_bytes_per_row', 0)))
     if capacity < 1:
         raise MemoryError('GPU NNA window exceeds batch memory budget')
     return model, capacity

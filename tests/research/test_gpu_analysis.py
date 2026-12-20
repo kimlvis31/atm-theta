@@ -325,6 +325,46 @@ extern "C" __global__ void test_round(const double *values,double *output,int co
             kernel(2, 128, (data, result, ctypes.c_int(len(values)), ctypes.c_int(digits)))
             self.assertEqual(result.cpu().tolist(), [round(value, digits) for value in values])
 
+    def test_fp64_ema_seed_matches_cpu_python_sum_in_every_gpu_path(self):
+        import sys
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        module = importlib.import_module('data.common.market-analysis.moving_average_exponential.analysis')
+        rows = marketRows(bars=160)
+        closes = [1.]*13+[1.e16]+[1000.+index*.01 for index in range(146)]
+        for row,price in zip(rows['kline'].values(),closes):
+            row[2:6] = [price]*4
+        precisions = dict(PRECISIONS,price=12)
+        parameters = {'nSamples':14}
+        expected = {}
+        for timestamp in rows['kline']:
+            module.generate(intervalID=0,precisions=precisions,timestamp=timestamp,
+                klines=rows['kline'],analysisResults=expected,**parameters)
+        values = torch.tensor([float('nan') if value['EMA'] is None else value['EMA']
+            for value in expected.values()],dtype=torch.float64)
+        if sys.version_info>=(3,12):
+            sequential = 0.
+            for price in reversed(closes[:14]):
+                sequential += price
+            self.assertNotEqual(round(sequential/14,12),values[13].item())
+        tables = cudaTables(rows)
+        cache = AnalysisCache({0:tables},precisions,precision=64)
+        self.addCleanup(cache.clear)
+        torch.testing.assert_close(cache.get(0,'EMA',parameters)['EMA'].cpu(),values,
+                                   rtol=0,atol=0,equal_nan=True)
+        engine = IndicatorContinuation('EMA',parameters,precisions,precision=64,device='cuda',
+            max_bytes=8*1024*1024,first_batch_bars=128)
+        pieces = [engine.advance({'kline':tables['kline'][:128]})['EMA'],
+                  engine.advance({'kline':tables['kline'][128:]})['EMA']]
+        torch.testing.assert_close(torch.cat(pieces).cpu(),values,rtol=0,atol=0,equal_nan=True)
+        forming = IndicatorContinuation('EMA',parameters,precisions,precision=64,device='cuda',max_bytes=8*1024*1024)
+        forming.advance({'kline':tables['kline'][:13]})
+        state = forming.state.clone()
+        preview = forming.preview({'kline':tables['kline'][13:16]})['EMA']
+        reference = torch.tensor([round(sum([price]+closes[:13])/14,12) for price in closes[13:16]],dtype=torch.float64)
+        torch.testing.assert_close(preview.cpu(),reference,rtol=0,atol=0,equal_nan=True)
+        torch.testing.assert_close(forming.state,state,rtol=0,atol=0,equal_nan=True)
+        self.assertEqual(forming.processed,13)
+
     def test_fp64_woi_and_dmi_initial_sums_match_python(self):
         rows = marketRows(bars=480)
         for index, row in enumerate(rows['depth'].values()):
@@ -865,6 +905,106 @@ class CausalMixedNNATests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class NNAIndicatorInputTests(unittest.TestCase):
+    def testResearchFP64MLPCNNRNNPredictionsAndScoresAreExactAcrossDevicesAndBatchSizes(self):
+        """Isolate inference from normalization with identical prepared FP32 inputs."""
+        import ctypes
+        import json
+        import time
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu.analysis import _HEADER
+        from research.core.simulation.gpu.runtime import compile_kernel
+        path=PROJECT/'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
+        score=compile_kernel('typedef double real;\ntypedef double score_type;\n'+
+            _HEADER+path.read_text(encoding='utf-8'),'score_nna',device='cuda')
+        inputs=[{'source':'raw','target':'kline','field':field,'normalization':'none'}
+            for field in ('CLOSEPRICE','HIGHPRICE','LOWPRICE','VOLBASE')]
+        combined=[*inputs,{'source':'analysis','target':'SMA_0','field':'SMA','intervalID':0,
+            'normalization':'none'},{'source':'combined','target':'SIGNAL','field':'value','normalization':'none'}]
+        for network in ('MLP','CNN','RNN'):
+            for version,scope,specifications in ((1,'interval',None),(2,'interval',inputs),(2,'combined',combined)):
+                with self.subTest(network=network,version=version,scope=scope):
+                    metadata=dict(formatVersion=version,neuralNetworkType=network,nKlines=4,
+                        hiddenSize=5,device='cpu')
+                    if version==2:
+                        metadata.update(analysisScope=scope,inputs=specifications)
+                        if scope=='combined': metadata['minInterval']=60
+                    initialized=createModel(metadata)
+                    with torch.no_grad():
+                        for index,parameter in enumerate(initialized.parameters()):
+                            parameter.copy_(torch.linspace(-.13+index*.01,.11+index*.01,
+                                parameter.numel()).reshape_as(parameter))
+                    weights={name:value.clone() for name,value in initialized.state_dict().items()}
+                    # Explicit Research devices must override saved preferences.
+                    data=dict(metadata,stateDict=weights,device='cuda')
+                    cpu=create_research_inference_model(data,device='cpu',precision=64)
+                    gpu=create_research_inference_model(dict(data,device='cpu'),device='cuda',precision=64)
+                    self.assertEqual(torch.device(cpu.getDevice()).type,'cpu')
+                    self.assertEqual(torch.device(gpu.getDevice()).type,'cuda')
+                    self.assertEqual(cpu.inference_precision,64)
+                    self.assertEqual(gpu.inference_precision,64)
+                    self.assertEqual(cpu.inference_dtype,torch.float64)
+                    self.assertEqual(gpu.inference_dtype,torch.float64)
+                    self.assertEqual(cpu.getNKlines(),4)
+                    self.assertEqual(gpu.getNKlines(),4)
+                    self.assertEqual(cpu.getInputs(),specifications)
+                    self.assertEqual(gpu.getInputs(),specifications)
+                    self.assertEqual(cpu.getAnalysisScope(),scope)
+                    self.assertEqual(gpu.getAnalysisScope(),scope)
+                    self.assertEqual(cpu.getMinInterval(),60 if scope=='combined' else None)
+                    self.assertEqual(gpu.getMinInterval(),cpu.getMinInterval())
+                    fields=6 if version==1 else len(specifications)
+                    sequence=torch.arange(128*4*fields,dtype=torch.float64).reshape(128,4,fields)
+                    prepared=(torch.sin(sequence*.17)*.75+torch.cos(sequence*.07)*.125).float()
+                    device_inputs=prepared.cuda()
+                    cpu.forward(inputData=prepared[0]);gpu.forward(inputData=device_inputs[:1])
+                    torch.cuda.synchronize(device_inputs.device)
+                    started=time.perf_counter()
+                    expected=torch.stack([cpu.forward(inputData=row) for row in prepared])
+                    cpu_seconds=time.perf_counter()-started
+                    measured={}
+                    def measure(label,call):
+                        torch.cuda.synchronize(device_inputs.device)
+                        baseline=torch.cuda.memory_allocated(device_inputs.device)
+                        torch.cuda.reset_peak_memory_stats(device_inputs.device)
+                        started=time.perf_counter()
+                        result=call()
+                        torch.cuda.synchronize(device_inputs.device)
+                        measured[label]=dict(seconds=time.perf_counter()-started,
+                            peak_mib=torch.cuda.max_memory_allocated(device_inputs.device)/2**20,
+                            workspace_mib=(torch.cuda.max_memory_allocated(device_inputs.device)-baseline)/2**20)
+                        self.assertEqual(result.device,device_inputs.device)
+                        self.assertEqual(result.dtype,torch.float32)
+                        observed=result.cpu()
+                        self.assertTrue(torch.equal(observed,expected),label+' predictions differ: '+
+                            str(dict(different=int((observed!=expected).sum()),max_abs=float((observed-expected).abs().max()))))
+                        return result
+                    single=measure('gpu_single',lambda:torch.stack([gpu.forward(inputData=row.unsqueeze(0))[0]
+                        for row in device_inputs]))
+                    batch=measure('gpu_batch128',lambda:gpu.forward(inputData=device_inputs))
+                    self.assertEqual(expected.device.type,'cpu')
+                    self.assertEqual(expected.dtype,torch.float32)
+                    self.assertEqual(tuple(expected.shape),(128,1))
+                    self.assertGreater(expected.unique().numel(),1)
+                    # This is the existing CPU evaluateNNA curve, also used by
+                    # legacy interval analysis; score_nna is the production GPU kernel.
+                    values=[value*2-1 for value in expected.flatten().tolist()]
+                    expected_scores=torch.tensor([math.copysign(abs(round(math.atan(pow(value/.5,2))*2/math.pi,5)),value)
+                        for value in values],dtype=torch.float64)
+                    valid=torch.ones(128,device=device_inputs.device,dtype=torch.uint8)
+                    for prediction in (single,batch):
+                        actual=torch.empty(128,device=device_inputs.device,dtype=torch.float64)
+                        score(1,128,(prediction.contiguous(),valid,actual,ctypes.c_int(128),ctypes.c_int(0),
+                            ctypes.c_double(.5),ctypes.c_int(2)))
+                        self.assertEqual(actual.device,device_inputs.device)
+                        observed=actual.cpu()
+                        self.assertTrue(torch.equal(observed,expected_scores),'final NNA scores differ: '+
+                            str(dict(different=int((observed!=expected_scores).sum()),max_abs=float((observed-expected_scores).abs().max()))))
+                    for name,value in initialized.state_dict().items():
+                        self.assertTrue(torch.equal(weights[name],value),'saved FP32 weights changed')
+                    print('RESEARCH_NNA_FP64_EXACT '+json.dumps(dict(network=network,format=version,scope=scope,
+                        rows=128,cpu_single_seconds=cpu_seconds,predictions_equal=True,scores_equal=True,**measured)),flush=True)
+
     def testFormingIndicatorsMatchOriginalCPUInputsAndInferenceAtEveryMinute(self):
         from common import auxiliaries
         from common.market_data import aggregators

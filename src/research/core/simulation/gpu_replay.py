@@ -179,52 +179,64 @@ class Simulation:
                 order_offset=tc['orderOffset'] or 0, fsl_immediate=tc['fullStopLossImmediate'],
                 fsl_close=tc['fullStopLossClose'], post_stop_loss_reentry=tc['postStopLossReentry'], direction=tc.get('direction', 'BOTH'),
                 maintenance_tiers=tuple((r[1],r[2],r[4],r[5]) for r in margin._LEVERAGEMARGINTABLE[symbol])))
-        if len({spec.name for spec in specifications}) != 1:
-            raise ValueError('GPU Simulation requires the same registered strategy for all symbols')
         spec = specifications[0]
-        external_inputs = {}
-        if spec.name == 'target':
-            fields = tuple(feature.field for feature in spec.features)
-            for symbol, definition in definitions.items():
+        mixed = len({item.name for item in specifications}) != 1
+        external_inputs, bound_features = {}, []
+        for (symbol, definition), selected in zip(definitions.items(), specifications):
+            if selected.name == 'target':
+                fields = tuple(feature.field for feature in selected.features)
                 external_inputs[symbol] = _load_external_inputs(self.path_project, symbol,
                     self.__tradeConfigurations[definition['tradeConfigurationCode']], fields,
                     self.__simulationRange[0], self.__lastAnalysisTarget)
-            # Canonical market preparation remains responsible for prices and
-            # timestamps; explicit external values are joined after preparation.
-            bound_features = [(FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),)] * len(definitions)
-        elif spec.name == 'sma':
-            bound_features = [(FeatureSpec('SMA', 0, 'indicator', 'SMA', 'SMA',
-                (('nSamples', self.__tradeConfigurations[d['tradeConfigurationCode']]['strategyParams']['nSamples']),)),)
-                for d in definitions.values()]
+                # Explicit external controls are joined only after canonical
+                # market validation; no signal is inferred from the market.
+                bound_features.append((FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),))
+            elif selected.name == 'sma':
+                bound_features.append((FeatureSpec('SMA', 0, 'indicator', 'SMA', 'SMA',
+                    (('nSamples', self.__tradeConfigurations[definition['tradeConfigurationCode']]['strategyParams']['nSamples']),)),))
+            else:
+                bound_features.append(bind_analysis_features(selected.features,
+                    self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']))
+        if mixed:
+            from .gpu.mixed_strategies import mixed_strategy
+            built = {}
+            for item in specifications:
+                if item.name not in built:
+                    built[item.name] = item.build(self.path_project)
+            strategy = mixed_strategy(tuple(built[item.name] for item in specifications), configs)
+            parameters = [tuple(row) + (0.,) * (strategy.parameter_count - len(row)) for row in parameters]
+            bound_features = [tuple(features) + tuple(FeatureSpec('_mixed_padding_' + str(index), 0,
+                'timestamp', 0, closed=False) for index in range(len(features), strategy.feature_count))
+                for features in bound_features]
         else:
-            bound_features = [bind_analysis_features(spec.features, self.__analyzers[d['currencyAnalysisConfigurationCode']]['analysisParams']) for d in definitions.values()]
-        if spec.name != 'sma' and any(features != bound_features[0] for features in bound_features):
-            raise ValueError('GPU symbols require identical active analysis parameters')
+            strategy = spec.build(self.path_project)
         analysis_parameters = {symbol: self.__analyzers[definition['currencyAnalysisConfigurationCode']]['analysisParams']
                                for symbol, definition in definitions.items()}
         combined = {symbol: getattr(self, '_Simulation__currencyAnalysisConfigurations', {}).get(definition['currencyAnalysisConfigurationCode'], {}).get('combined', {})
                     for symbol, definition in definitions.items()}
-        if spec.name in ('target', 'sma') and any(combined.values()):
+        if any(selected.name in ('target', 'sma') and combined[symbol]
+               for symbol, selected in zip(definitions, specifications)):
             raise ValueError('target/sma do not consume combined configurations')
         combined_models = tuple(FeatureSpec('_combined_model_' + str(index), 0, 'indicator', 'NNA', 'NNA',
             (('nnCode', params['nnCode']),)) for index, params in enumerate(
                 params for configuration in combined.values() for params in configuration.values()
                 if params.get('analysisType') == 'NNA'))
         from .gpu.nna import load_nna_models
-        models = load_nna_models(self.path_project, bound_features[0] + combined_models,
-                                 analysis_parameters = analysis_parameters,
-                                 include_configured = any(combined.values()))
-        from .gpu.streaming import supports_streaming
         features_by_symbol = dict(zip(definitions, bound_features))
+        models = load_nna_models(self.path_project, tuple(feature for features in bound_features for feature in features) + combined_models,
+                                 analysis_parameters = analysis_parameters,
+                                 include_configured = any(combined.values()),
+                                 simulation_precision=self.__precision, simulation_models=self.__neuralNetworks)
+        from .gpu.streaming import supports_streaming
         self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
                                                 precision=64 if self.__precision == 64 else 32)
         self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
                                   analysis_parameters=analysis_parameters, models=models, combined=combined,
-                                  external_inputs=external_inputs)
+                                  external_inputs=external_inputs, specifications=tuple(specifications), mixed=mixed)
         # These objects are immutable during a run. Model state remains in the
         # engine continuation, separate from the trusted strategy descriptor.
-        self.__gpuSettings.update(strategy=spec.build(self.path_project),
+        self.__gpuSettings.update(strategy=strategy,
             candidates=torch.tensor([parameters], dtype=torch.float64 if self.__precision == 64 else torch.float32,
                                     device='cuda'),
             report_configurations={symbol:self.__tradeConfigurations[definition['tradeConfigurationCode']]
@@ -251,7 +263,7 @@ class Simulation:
     def __buildGPUReplay(self, replay_raw = None, final = True):
         import torch
         from .gpu.engine import GPUSimulator, event_buffer_bytes
-        from .gpu.pipeline import build_analysis
+        from .gpu.pipeline import build_analysis, PreparedAnalysis
         definitions = self.__positions_def
         if not math.isclose(sum(d['assumedRatio'] for d in definitions.values()), 1.0):
             raise ValueError('GPU Simulation requires assumedRatio values summing to one')
@@ -301,10 +313,44 @@ class Simulation:
                 self.__gpuAnalysis.inputs.max_bytes = analysis_budget
             prepared = self.__gpuAnalysis.prepare(replay_raw)
         else:
-            prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-                settings['features'], precision=self.__precision, max_bytes=analysis_budget,
-                analysis_parameters=analysis_parameters, models=models)
-        if spec.name == 'target':
+            feature_groups = settings['features_by_symbol']
+            if all(features == settings['features'] for features in feature_groups.values()):
+                prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
+                    settings['features'], precision=self.__precision, max_bytes=analysis_budget,
+                    analysis_parameters=analysis_parameters, models=models)
+            else:
+                from .gpu.pipeline import prepare_market, PreparedAnalysis
+                context = prepare_market(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
+                    tuple(feature for features in feature_groups.values() for feature in features),
+                    precision=self.__precision, max_bytes=analysis_budget,
+                    analysis_parameters=analysis_parameters, models=models)
+                try:
+                    prepared = PreparedAnalysis(context.symbols, context.timestamps, context.prices,
+                                                context.build_features(feature_groups))
+                finally:
+                    context.clear()
+        if settings.get('mixed') and any(item.name in ('target', 'sma') for item in settings['specifications']):
+            import numpy as np
+            # Transform only the built-in explicit-input adapters. The original
+            # prepared observation stays immutable for observers and model input
+            # histories; all other strategy columns keep their declared order.
+            transformed = prepared.features.clone()
+            for index, (symbol, selected) in enumerate(zip(prepared.symbols, settings['specifications'])):
+                if selected.name == 'target':
+                    external_times, external_values = settings['external_inputs'][symbol]
+                    indices = np.searchsorted(external_times, prepared.timestamps)
+                    if (np.any(indices >= len(external_times)) or
+                            not np.array_equal(external_times[indices], prepared.timestamps)):
+                        raise ValueError('Target inputs do not match prepared symbol timestamps')
+                    transformed[index, :, :2] = torch.tensor(np.asarray(external_values[indices]),
+                        dtype=prepared.prices.dtype, device=prepared.prices.device)
+                elif selected.name == 'sma':
+                    sma = prepared.features[index, :, 0]
+                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3] >= sma, 1., -1.)
+                    transformed[index, :, 1] = torch.isfinite(sma).to(prepared.prices.dtype)
+            prepared = PreparedAnalysis(prepared.symbols, prepared.timestamps, prepared.prices, transformed)
+            transformed = None
+        elif spec.name == 'target':
             import numpy as np
             needed = len(prepared.symbols) * len(prepared.timestamps) * 2 * prepared.prices.element_size()
             if needed > analysis_budget:
