@@ -4,7 +4,7 @@ No live services or CPU simulator state are accessed. Each thread evaluates one
 candidate through time. Only market/analysis inputs scale with history length.
 """
 import ctypes
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 
@@ -122,8 +122,18 @@ class SymbolConfig:
     fsl_close: float | None = None
     post_stop_loss_reentry: bool = True
     # (notional lower bound, upper bound, rate, cumulative amount).
-    maintenance_tiers: tuple = ((0.0, 1e30, 0.005, 0.0),)
+    maintenance_tiers: tuple | None = None
     direction: str = 'BOTH'
+    symbol: str | None = None
+    _default_maintenance_tiers: bool = field(init=False,repr=False,compare=False)
+
+    def __post_init__(self):
+        default = self.maintenance_tiers is None
+        object.__setattr__(self,'_default_maintenance_tiers',default)
+        if self.symbol is not None and (not isinstance(self.symbol,str) or not self.symbol):
+            raise ValueError('SymbolConfig symbol must be a nonempty string')
+        if default:
+            object.__setattr__(self,'maintenance_tiers',_symbol_maintenance_tiers(self.symbol))
 
     def values(self):
         if self.direction not in ('BOTH', 'LONG', 'SHORT'):
@@ -152,6 +162,35 @@ class SymbolConfig:
                 self.order_offset, -1 if self.fsl_immediate is None else self.fsl_immediate,
                 -1 if self.fsl_close is None else self.fsl_close,
                 int(self.post_stop_loss_reentry))
+
+
+def _symbol_maintenance_tiers(symbol):
+    """Resolve only Research defaults; explicit tables never enter this helper."""
+    if symbol is not None:
+        from common.trade_core import margin
+        rows=margin._LEVERAGEMARGINTABLE.get(symbol)
+        if rows is not None:
+            return tuple((row[1],row[2],row[4],row[5]) for row in rows)
+        import warnings
+        warnings.warn('[Research account] No common maintenance-margin table for '+repr(symbol)+
+            '; retaining the legacy default table. Set maintenance_tiers explicitly for another contract.',
+            UserWarning,stacklevel=3)
+    return ((0.0,1e30,0.005,0.0),)
+
+
+def resolve_symbol_config(config,symbol=None):
+    """Bind a default table once a trusted entry point knows the ordered symbol."""
+    if not isinstance(config,SymbolConfig):
+        raise TypeError('Account settings must be SymbolConfig instances')
+    if symbol is not None and (not isinstance(symbol,str) or not symbol):
+        raise ValueError('Account symbol must be a nonempty string')
+    if config.symbol is not None and symbol is not None and config.symbol!=symbol:
+        raise ValueError('SymbolConfig symbol does not match the ordered market symbol')
+    selected=config.symbol if symbol is None else symbol
+    if selected is None or config.symbol==selected:
+        return config
+    return replace(config,symbol=selected,maintenance_tiers=(
+        _symbol_maintenance_tiers(selected) if config._default_maintenance_tiers else config.maintenance_tiers))
 
 
 def event_buffer_bytes(bars, symbols, model_state_size, contract, max_handlers=4, *, account_snapshots=True):
@@ -238,7 +277,8 @@ class GPUSimulator:
                  block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation',
                  continuation = None, return_continuation = False, _account_snapshot_max_bytes = None,
                  partial_limit_fills = False, liquidity = None, engine_precision = None,
-                 analysis_precision = None, inference_precision = None, _candidate_precision_prepared = False):
+                 analysis_precision = None, inference_precision = None, _candidate_precision_prepared = False,
+                 symbol_names = None):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -297,6 +337,13 @@ class GPUSimulator:
             block_size=64 if symbols==1 else 128
         if len(configs) != symbols or not configs:
             raise ValueError('One SymbolConfig per symbol is required')
+        if symbol_names is not None:
+            if (isinstance(symbol_names,(str,bytes)) or len(symbol_names)!=symbols or
+                    any(not isinstance(name,str) or not name for name in symbol_names) or
+                    len(set(symbol_names))!=symbols):
+                raise ValueError('symbol_names must identify every ordered market symbol exactly once')
+        configs=tuple(resolve_symbol_config(config,None if symbol_names is None else symbol_names[index])
+                      for index,config in enumerate(configs))
         multi_cross = symbols > 1 and any(not c.isolated for c in configs)
         if sum(c.allocation_ratio for c in configs) > 1.0 + 1e-12:
             raise ValueError('Shared-wallet allocation ratios must sum to <= 1')

@@ -12,6 +12,56 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_symbol_maintenance_defaults_preserve_explicit_and_unknown_contracts(self):
+        from research.core.simulation.gpu.engine import SymbolConfig,resolve_symbol_config
+        from common.trade_core import margin
+        legacy=((0.,1e30,.005,0.),)
+        expected=lambda symbol:tuple((row[1],row[2],row[4],row[5])
+                                    for row in margin._LEVERAGEMARGINTABLE[symbol])
+        anonymous=SymbolConfig()
+        self.assertEqual(anonymous.maintenance_tiers,legacy)
+        self.assertEqual(SymbolConfig(symbol='BTCUSDT').maintenance_tiers,expected('BTCUSDT'))
+        bound=resolve_symbol_config(anonymous,'ETHUSDT')
+        self.assertEqual(bound.maintenance_tiers,expected('ETHUSDT'))
+        self.assertIs(resolve_symbol_config(bound,'ETHUSDT'),bound)
+        self.assertIsNone(anonymous.symbol)
+        for explicit in (legacy,((0.,1000.,.01,0.),(1000.,1e30,.02,10.))):
+            config=resolve_symbol_config(SymbolConfig(maintenance_tiers=explicit),'BTCUSDT')
+            self.assertIs(config.maintenance_tiers,explicit)
+        with self.assertWarnsRegex(UserWarning,'legacy default'):
+            unknown=resolve_symbol_config(anonymous,'RESEARCH_TEST_SYMBOL')
+        self.assertEqual(unknown.maintenance_tiers,legacy)
+        with self.assertRaisesRegex(ValueError,'does not match'):
+            resolve_symbol_config(bound,'BTCUSDT')
+
+    def test_single_and_mixed_jobs_bind_common_maintenance_defaults_before_loading(self):
+        from copy import deepcopy
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from common.trade_core import margin
+        project=Path(__file__).resolve().parents[2]
+        legacy=((0.,1e30,.005,0.),)
+        data={'strategy':'target','symbols':{'BTCUSDT':{}},
+              'data':{'prices':'a.npy','analysis':'b.npy'},
+              'parameterSpecs':[{'name':'scale','minimum':.1,'maximum':1}]}
+        path=project/'scripts/research/optimization/defaults.json'
+        with mock.patch.object(gpu_jobs,'safe_path',return_value=path), \
+             mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+            single=gpu_jobs.prepare(project,'defaults.json','optimization')
+            data['strategy']={'BTCUSDT':'target','ETHUSDT':'target'}
+            data['symbols']={'BTCUSDT':{'allocation_ratio':.5},
+                'ETHUSDT':{'allocation_ratio':.5,'maintenance_tiers':legacy}}
+            mixed=gpu_jobs.prepare(project,'defaults.json','optimization')
+        expected=tuple((row[1],row[2],row[4],row[5]) for row in margin._LEVERAGEMARGINTABLE['BTCUSDT'])
+        self.assertEqual(single['configs'][0].maintenance_tiers,expected)
+        self.assertEqual(mixed['configs'][0].maintenance_tiers,expected)
+        self.assertEqual(mixed['configs'][1].maintenance_tiers,legacy)
+        self.assertNotIn('maintenance_tiers',single['input']['symbols']['BTCUSDT'])
+        # Direct job callers bypass prepare(), so the loading/worker boundary
+        # binds the same symbol defaults without rewriting the user's JSON.
+        direct={'input':single['input'],'configs':[SymbolConfig()]}
+        gpu_jobs._bind_account_symbols(direct)
+        self.assertEqual(direct['configs'][0].maintenance_tiers,expected)
+
     def test_cli_precision_summary_and_repeated_adjustment_notices_are_visible(self):
         import warnings
         from research.core.cli.commands import precision_selection
@@ -385,6 +435,32 @@ class GPUJobLifecycleTests(unittest.TestCase):
 
 
 class GPUActualWorkerTests(unittest.TestCase):
+    def test_direct_engine_and_objective_use_the_same_symbol_maintenance_defaults(self):
+        import torch
+        from dataclasses import replace
+        from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
+        from research.core.optimization.parameter_optimizer import ParameterSpace,ParameterSpec,SimulationObjective,score_results
+        if not torch.cuda.is_available():self.skipTest('CUDA is required')
+        names=('BTCUSDT','ETHUSDT')
+        levels=(100.,100.,105.,3.,99.,101.)
+        prices=torch.tensor([[[value,value+1,max(.5,value-1),value] for value in levels]]*2,
+            device='cuda',dtype=torch.float32)
+        analysis=torch.tensor([[[1.,.8]]*len(levels)]*2,device='cuda')
+        configs=[SymbolConfig(leverage=10,allocation_ratio=.5,isolated=bool(index)) for index in range(2)]
+        explicit=[replace(config,maintenance_tiers=SymbolConfig(symbol=symbol).maintenance_tiers)
+                  for symbol,config in zip(names,configs)]
+        simulator=GPUSimulator()
+        actual=simulator.evaluate(prices,analysis,[[.5],[1.]],configs,symbol_names=names,precision=32)
+        expected=simulator.evaluate(prices,analysis,[[.5],[1.]],explicit,precision=32)
+        self.assertTrue(torch.equal(actual.stats,expected.stats))
+        self.assertTrue(torch.equal(actual.positions,expected.positions))
+        space=ParameterSpace((ParameterSpec('scale',.5,1.),),names)
+        objective=SimulationObjective(space,prices,configs,strategy_parameters=('scale',),analysis=analysis,precision=32)
+        self.assertEqual([config.maintenance_tiers for config in objective.configs],
+                         [config.maintenance_tiers for config in explicit])
+        self.assertTrue(torch.equal(objective(torch.tensor([[.5],[1.]],device='cuda',dtype=torch.float64)),
+                                    score_results(expected)))
+
     def test_mixed_market_search_saves_own_parameters_and_replays_winner_exactly(self):
         from copy import deepcopy
         import numpy as np

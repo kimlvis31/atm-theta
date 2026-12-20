@@ -267,7 +267,10 @@ class SimulationObjective:
             raise ValueError('Host streaming requires a strategy with developer-declared continuation_safe; '
                              'use the existing full-history path and its memory limit for other callbacks.')
         self._chunked = self._continuation_safe and (market_stream is not None or self._market_shape[1] > chunk_bars)
-        self.configs = tuple(configs)
+        from ..simulation.gpu.engine import resolve_symbol_config
+        if len(configs)!=len(space.symbols):
+            raise ValueError('Symbol order must match prices and configs.')
+        self.configs = tuple(resolve_symbol_config(config,symbol) for symbol,config in zip(space.symbols,configs))
         if isinstance(strategy_parameters, Mapping) and set(strategy_parameters) != set(space.symbols):
             raise ValueError('Mixed strategy_parameters must name every configured symbol')
         self.names = ({symbol: tuple(strategy_parameters[symbol]) for symbol in space.symbols}

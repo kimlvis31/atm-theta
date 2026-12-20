@@ -151,7 +151,7 @@ class Simulation:
         from .gpu.precision import resolve_precision_groups
         from .gpu.engine import SymbolConfig
         from .gpu.strategy_registry import load_registry, bind_analysis_features, FeatureSpec
-        from common.trade_core import fees, margin
+        from common.trade_core import fees
         definitions = self.__positions_def
         precision_groups=resolve_precision_groups('simulation',self.__precision,
             engine_precision=getattr(self,'_Simulation__enginePrecision',None),
@@ -176,14 +176,13 @@ class Simulation:
             parameters.append(_pack_strategy_parameters(spec, tc))
             precision = definition['precisions']
             table = fees.TRADINGFEE[definition['contractType']]
-            configs.append(SymbolConfig(leverage=definition['leverage'], isolated=definition['isolated'],
+            configs.append(SymbolConfig(symbol=symbol,leverage=definition['leverage'], isolated=definition['isolated'],
                 allocation_ratio=ratio * definition['assumedRatio'], max_allocation=definition['maxAllocatedBalance'],
                 price_precision=precision['price'], quantity_precision=precision['quantity'], quote_precision=precision['quote'],
                 market_fee=table['MARKET'].get(quote, table['MARKET']['DEFAULT']),
                 limit_fee=table['LIMIT'].get(quote, table['LIMIT']['DEFAULT']), order_type=tc['orderType'],
                 order_offset=tc['orderOffset'] or 0, fsl_immediate=tc['fullStopLossImmediate'],
-                fsl_close=tc['fullStopLossClose'], post_stop_loss_reentry=tc['postStopLossReentry'], direction=tc.get('direction', 'BOTH'),
-                maintenance_tiers=tuple((r[1],r[2],r[4],r[5]) for r in margin._LEVERAGEMARGINTABLE[symbol])))
+                fsl_close=tc['fullStopLossClose'], post_stop_loss_reentry=tc['postStopLossReentry'], direction=tc.get('direction', 'BOTH')))
         spec = specifications[0]
         mixed = len({item.name for item in specifications}) != 1
         external_inputs, bound_features = {}, []

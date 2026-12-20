@@ -57,6 +57,7 @@ def _require_job_precision(job, kind):
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():
         require_strategy_precision(component, groups.analysis)
+    _bind_account_symbols(job)
     if isinstance(job['input']['strategy'], dict):
         from ..simulation.gpu.mixed_strategies import mixed_strategy
         strategy = mixed_strategy(tuple(components[symbol] for symbol in names), job['configs'])
@@ -90,6 +91,15 @@ def _resolve_strategies(data, project):
     return names, {symbol: specs[name] for symbol, name in names.items()}, {symbol: built[name] for symbol, name in names.items()}
 
 
+def _bind_account_symbols(job):
+    """Also cover callers that construct a validated job without prepare()."""
+    from ..simulation.gpu.engine import resolve_symbol_config
+    symbols=tuple(job['input']['symbols'])
+    if len(symbols)!=len(job['configs']):
+        raise ValueError('Account settings must match the ordered job symbols')
+    job['configs']=[resolve_symbol_config(config,symbol) for symbol,config in zip(symbols,job['configs'])]
+
+
 def prepare(project, name, kind):
     """Validate JSON and file locations before starting a background worker."""
     if not isinstance(name,str):
@@ -119,7 +129,9 @@ def prepare(project, name, kind):
     for symbol,settings in data['symbols'].items():
         if not isinstance(symbol,str) or not symbol or not isinstance(settings,dict):
             raise ValueError('Each symbol needs a name and settings object')
-        config=SymbolConfig(**settings)
+        if 'symbol' in settings:
+            raise ValueError('SymbolConfig symbol is supplied by the surrounding symbols mapping')
+        config=SymbolConfig(symbol=symbol,**settings)
         config.values();configs.append(config)
     if type(data.get('considerSlippage', False)) is not bool:
         raise ValueError('considerSlippage must be boolean')
@@ -214,6 +226,7 @@ def prepare(project, name, kind):
 
 
 def _load_arrays(job, should_stop = None):
+    _bind_account_symbols(job)
     if 'market' in job['paths']:
         from .gpu_market import load_market
         return load_market(job, job.get('ipcA'), should_stop = should_stop)
