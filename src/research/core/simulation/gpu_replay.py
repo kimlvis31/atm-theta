@@ -148,10 +148,15 @@ class Simulation:
 
     def __initializeGPUReplay(self):
         import torch
+        from .gpu.precision import resolve_precision_groups
         from .gpu.engine import SymbolConfig
         from .gpu.strategy_registry import load_registry, bind_analysis_features, FeatureSpec
         from common.trade_core import fees, margin
         definitions = self.__positions_def
+        precision_groups=resolve_precision_groups('simulation',self.__precision,
+            engine_precision=getattr(self,'_Simulation__enginePrecision',None),
+            analysis_precision=getattr(self,'_Simulation__analysisPrecision',None),
+            inference_precision=self.__inferencePrecision)
         quotes = {definition['quoteAsset'] for definition in definitions.values()}
         if len(quotes) != 1 or len(self.__assets) != 1:
             raise ValueError('GPU Simulation requires one shared quote asset')
@@ -226,18 +231,19 @@ class Simulation:
         models = load_nna_models(self.path_project, tuple(feature for features in bound_features for feature in features) + combined_models,
                                  analysis_parameters = analysis_parameters,
                                  include_configured = any(combined.values()),
-                                 simulation_precision=self.__precision, simulation_models=self.__neuralNetworks)
+                                 inference_precision=getattr(self,'_Simulation__inferencePrecision',32), simulation_models=self.__neuralNetworks)
         from .gpu.streaming import supports_streaming
         self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
-                                                precision=64 if self.__precision == 64 else 32)
+                                                precision=precision_groups.analysis)
         self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
                                   analysis_parameters=analysis_parameters, models=models, combined=combined,
-                                  external_inputs=external_inputs, specifications=tuple(specifications), mixed=mixed)
+                                  external_inputs=external_inputs, specifications=tuple(specifications), mixed=mixed,
+                                  precision_groups=precision_groups)
         # These objects are immutable during a run. Model state remains in the
         # engine continuation, separate from the trusted strategy descriptor.
         self.__gpuSettings.update(strategy=strategy,
-            candidates=torch.tensor([parameters], dtype=torch.float64 if self.__precision == 64 else torch.float32,
+            candidates=torch.tensor([parameters], dtype=torch.float64 if precision_groups.analysis_carrier == 64 else torch.float32,
                                     device='cuda'),
             report_configurations={symbol:self.__tradeConfigurations[definition['tradeConfigurationCode']]
                                    for symbol,definition in definitions.items()})
@@ -246,7 +252,8 @@ class Simulation:
             from .gpu.streaming_combined import CombinedStreamingAnalysis
             self.__gpuAnalysis = CombinedStreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
                 features_by_symbol, configuration=combined, registry=registry, models=models,
-                analysis_parameters=analysis_parameters, precision=self.__precision)
+                analysis_parameters=analysis_parameters, precision=precision_groups.analysis,
+                engine_precision=precision_groups.engine)
             self.__gpuStreaming = True
         self.__gpuContinuation = None
         self.__gpuReportState = None
@@ -268,6 +275,7 @@ class Simulation:
         if not math.isclose(sum(d['assumedRatio'] for d in definitions.values()), 1.0):
             raise ValueError('GPU Simulation requires assumedRatio values summing to one')
         settings = self.__gpuSettings
+        precision_groups=settings['precision_groups']
         quote, configs, spec, parameters = (settings[key] for key in ('quote', 'configs', 'spec', 'parameters'))
         analysis_parameters, models = settings['analysis_parameters'], settings['models']
         if replay_raw is None:
@@ -305,9 +313,9 @@ class Simulation:
             from .gpu.streaming import StreamingAnalysis
             if self.__gpuAnalysis is None:
                 self.__gpuAnalysis = StreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
-                    settings['features_by_symbol'], precision=self.__precision,
+                    settings['features_by_symbol'], precision=precision_groups.analysis,
                     max_bytes=analysis_budget, include_depth=False,
-                    models=models, analysis_parameters=analysis_parameters)
+                    models=models, analysis_parameters=analysis_parameters,engine_precision=precision_groups.engine)
             if settings.get('combined') and hasattr(self.__gpuAnalysis, 'inputs'):
                 self.__gpuAnalysis.max_bytes = analysis_budget
                 self.__gpuAnalysis.inputs.max_bytes = analysis_budget
@@ -316,14 +324,14 @@ class Simulation:
             feature_groups = settings['features_by_symbol']
             if all(features == settings['features'] for features in feature_groups.values()):
                 prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-                    settings['features'], precision=self.__precision, max_bytes=analysis_budget,
-                    analysis_parameters=analysis_parameters, models=models)
+                    settings['features'], precision=precision_groups.analysis, max_bytes=analysis_budget,
+                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine)
             else:
                 from .gpu.pipeline import prepare_market, PreparedAnalysis
                 context = prepare_market(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
                     tuple(feature for features in feature_groups.values() for feature in features),
-                    precision=self.__precision, max_bytes=analysis_budget,
-                    analysis_parameters=analysis_parameters, models=models)
+                    precision=precision_groups.analysis, max_bytes=analysis_budget,
+                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine)
                 try:
                     prepared = PreparedAnalysis(context.symbols, context.timestamps, context.prices,
                                                 context.build_features(feature_groups))
@@ -343,11 +351,11 @@ class Simulation:
                             not np.array_equal(external_times[indices], prepared.timestamps)):
                         raise ValueError('Target inputs do not match prepared symbol timestamps')
                     transformed[index, :, :2] = torch.tensor(np.asarray(external_values[indices]),
-                        dtype=prepared.prices.dtype, device=prepared.prices.device)
+                        dtype=prepared.features.dtype, device=prepared.prices.device)
                 elif selected.name == 'sma':
                     sma = prepared.features[index, :, 0]
-                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3] >= sma, 1., -1.)
-                    transformed[index, :, 1] = torch.isfinite(sma).to(prepared.prices.dtype)
+                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3].to(sma.dtype) >= sma, 1., -1.)
+                    transformed[index, :, 1] = torch.isfinite(sma).to(sma.dtype)
             prepared = PreparedAnalysis(prepared.symbols, prepared.timestamps, prepared.prices, transformed)
             transformed = None
         elif spec.name == 'target':
@@ -363,13 +371,13 @@ class Simulation:
                         not np.array_equal(external_times[indices], prepared.timestamps)):
                     raise ValueError('Target inputs do not match prepared symbol timestamps')
                 columns.append(torch.tensor(np.asarray(external_values[indices]),
-                    dtype=prepared.prices.dtype, device=prepared.prices.device))
+                    dtype=prepared.features.dtype, device=prepared.prices.device))
             prepared.features = torch.stack(columns)
             columns = None
         elif spec.name == 'sma':
             sma = prepared.features[:, :, 0]
-            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3] >= sma, 1., -1.),
-                torch.isfinite(sma).to(prepared.prices.dtype)), dim=-1)
+            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3].to(sma.dtype) >= sma, 1., -1.),
+                torch.isfinite(sma).to(sma.dtype)), dim=-1)
             sma = None
         depth = None
         if self.__considerSlippage and isinstance(first_table, DenseMarketTable):
@@ -444,7 +452,8 @@ class Simulation:
             settings['candidates'], configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
             record_events=True, depth=depth, consider_slippage=self.__considerSlippage,
-            timestamps=device_timestamps, **options)
+            timestamps=device_timestamps,engine_precision=precision_groups.engine,
+            analysis_precision=precision_groups.analysis,inference_precision=precision_groups.inference,**options)
         if self.__gpuStreaming:
             self.__gpuContinuation = result.continuation
         self.__gpuReplay = dict(timestamps = times, symbols = symbols, overlap = overlap,

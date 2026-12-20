@@ -1,4 +1,7 @@
 """Floating-point precision supported by the Research CUDA kernels."""
+from dataclasses import dataclass
+import warnings
+
 DATATYPE_PRECISION = 32
 
 
@@ -15,6 +18,61 @@ def get_precision():
 
 _ALLOWED = {'optimization': (16, 32), 'simulation': (16, 32, 64)}
 _DEFAULTS = {'optimization': 32, 'simulation': 64}
+
+
+@dataclass(frozen=True)
+class PrecisionGroups:
+    engine: int
+    analysis: int
+    inference: int
+    adjustments: tuple = ()
+
+    @property
+    def engine_carrier(self):
+        return 64 if self.engine in (16,64) else 32
+
+    @property
+    def analysis_carrier(self):
+        return 64 if self.analysis == 64 else 32
+
+    def metadata(self):
+        return dict(enginePrecision=self.engine,analysisPrecision=self.analysis,inferencePrecision=self.inference,
+            engineArithmetic='FP16_CANDIDATES_FP64_ACCOUNTS' if self.engine==16 else 'FP'+str(self.engine),
+            engineHalfOperations=['declared_safe_float_candidate_conversion'] if self.engine==16 else [],
+            protectedEngineFields=['prices','quantities','balances','margin','fees','time','statistics'])
+
+
+def resolve_precision_groups(kind, precision=None, *, engine_precision=None, analysis_precision=None,
+                             inference_precision=None):
+    """Resolve the legacy shorthand and three independent, capped selections."""
+    from ..inference_precision import resolve_inference_precision
+    legacy=resolve_precision(kind,precision)
+    def bits(value,allowed,label):
+        if isinstance(value,str):
+            token=value.strip().upper().removeprefix('FP')
+            value=int(token) if token in ('8','16','32','64') else value
+        if type(value) is not int or value not in allowed:
+            raise ValueError(label+' must be one of '+', '.join('FP'+str(bit) for bit in allowed))
+        return value
+    engine=bits((32 if legacy==16 else legacy) if engine_precision is None else engine_precision,
+                (32,64) if kind=='simulation' else (16,32),'enginePrecision')
+    analysis=bits(legacy if analysis_precision is None else analysis_precision,(16,32,64),'analysisPrecision')
+    inference=resolve_inference_precision(inference_precision)
+    adjusted=[]
+    cap=min(engine,64 if kind=='simulation' else 32)
+    if analysis>cap:
+        adjusted.append('analysisPrecision FP%d lowered to FP%d to respect enginePrecision'%(analysis,cap))
+        analysis=cap
+    if inference>engine:
+        adjusted.append('inferencePrecision FP%d lowered to FP%d to respect enginePrecision'%(inference,engine))
+        inference=engine
+    return PrecisionGroups(engine,analysis,inference,tuple(adjusted))
+
+
+def announce_precision_adjustments(groups):
+    for message in groups.adjustments:
+        print('[Research precision] '+message,flush=True)
+        warnings.warn(message,UserWarning,stacklevel=2)
 
 
 def resolve_precision(kind, precision = None):

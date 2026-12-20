@@ -56,12 +56,13 @@ class CombinedStreamingAnalysis:
     def __init__(self, precisions, features_by_symbol, *, configuration, registry,
                  models=None, analysis_parameters=None, precision=64, device='cuda',
                  max_bytes=512 * 1024 * 1024, include_depth=False, prediction_cache=None, callback_cache=None,
-                 parallelism=1,streams=None):
+                 parallelism=1,streams=None,engine_precision=None):
         from common.market_analysis.combined_analysis import CombinedAnalysis
         from common.neural_networks.features import _fieldIndexes, validateInputs
         from .streaming import StreamingAnalysis
         self.features, self.engines, self.series, self.bindings = features_by_symbol, {}, {}, {}
         self.device, self.precision = torch.device(device), precision
+        self.engine_precision = engine_precision
         self.dtype = torch.float64 if precision == 64 else torch.float32
         self.models, self.max_bytes = models or {}, max_bytes
         self.prediction_cache = prediction_cache
@@ -163,7 +164,7 @@ class CombinedStreamingAnalysis:
                 'timestamp', 0, closed=False) for index in range(len(features), width))
         self.inputs = StreamingAnalysis(precisions, selected, models=self.models,
             analysis_parameters=analysis_parameters, precision=precision, device=device,
-            max_bytes=max_bytes, include_depth=include_depth)
+            max_bytes=max_bytes, include_depth=include_depth,engine_precision=engine_precision)
 
     @staticmethod
     def _cached_callback(callback, cache, symbol, code):
@@ -374,7 +375,7 @@ class CombinedStreamingAnalysis:
             for index in combined:
                 feature = self.features[symbol][index]
                 value = values.get('combined_'+feature.analysis+'_'+feature.field)
-                combined[index].append(prepared.prices.new_full((),float('nan')) if value is None else value)
+                combined[index].append(torch.full((),float('nan'),dtype=self.dtype,device=self.device) if value is None else value)
         ordinary_index,columns = 0,[]
         for index,feature in enumerate(self.features[symbol]):
             if feature.source == 'combined':
@@ -382,7 +383,7 @@ class CombinedStreamingAnalysis:
             else:
                 columns.append(prepared.features[symbol_index,:,ordinary_index])
                 ordinary_index += 1
-        return torch.stack(columns,dim=-1) if columns else prepared.prices.new_empty((len(prepared.timestamps),0))
+        return torch.stack(columns,dim=-1) if columns else torch.empty((len(prepared.timestamps),0),dtype=self.dtype,device=self.device)
 
     def clear(self):
         self.inputs.clear()

@@ -29,6 +29,23 @@ def _load(path, name):
 
 
 class GPUSettingsTests(unittest.TestCase):
+    def test_independent_precision_groups_keep_legacy_and_cap_subsystems(self):
+        from research.core.simulation.gpu.precision import resolve_precision_groups
+        legacy=resolve_precision_groups('simulation',16)
+        self.assertEqual((legacy.engine,legacy.analysis,legacy.inference),(32,16,32))
+        selected=resolve_precision_groups('simulation',engine_precision=64,analysis_precision=32,inference_precision=16)
+        self.assertEqual((selected.engine_carrier,selected.analysis_carrier,selected.inference),(64,32,16))
+        capped=resolve_precision_groups('optimization',engine_precision=16,analysis_precision=32,inference_precision=32)
+        self.assertEqual((capped.engine,capped.analysis,capped.inference),(16,16,16))
+        self.assertEqual(capped.engine_carrier,64)
+        self.assertEqual(len(capped.adjustments),2)
+        self.assertEqual(capped.metadata()['engineArithmetic'],'FP16_CANDIDATES_FP64_ACCOUNTS')
+        self.assertEqual(resolve_precision_groups('simulation',inference_precision=8).inference,8)
+        for kind,options in (('simulation',{'engine_precision':16}),('optimization',{'engine_precision':64}),
+                             ('simulation',{'inference_precision':64})):
+            with self.subTest(kind=kind,options=options),self.assertRaises(ValueError):
+                resolve_precision_groups(kind,**options)
+
     def test_legacy_tef_tuple_preserves_pathfinder_descriptor_order(self):
         from research.core.simulation.gpu.strategy_registry import registry, PATHFINDER_PARAMETERS
         from research.core.simulation.gpu_replay import _pack_strategy_parameters
@@ -78,6 +95,43 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def test_fp64_accounts_execute_actual_fp32_callback_state_and_protect_market_prices(self):
+        # 2**24+1 distinguishes genuine FP32 recurrence from a FP64 callback
+        # that merely carries a lower-precision label.
+        source='''
+__device__ void strategy_step(const real* prices,const real* analysis,const real* p,real* state,
+ int symbol,int t,int bars,int features,real* direction,real* target) {
+ if(state[1]==0){state[0]=p[1];state[1]=1;}
+ state[0]=state[0]+p[0];*direction=1;*target=state[0]-p[1];
+}'''
+        strategy=CUDAStrategy('typed_recurrence_fixture',source,2,1,2)
+        prices=torch.full((1,4,4),100.,device='cuda',dtype=torch.float64)
+        analysis=torch.zeros((1,4,1),device='cuda',dtype=torch.float32)
+        simulator=GPUSimulator()
+        common=dict(strategy=strategy,record_events=True,engine_precision=64,inference_precision=16)
+        low=simulator.evaluate(prices,analysis,[[1.,16777216.]],[SymbolConfig()],analysis_precision=32,**common)
+        high=simulator.evaluate(prices,analysis.double(),[[1.,16777216.]],[SymbolConfig()],analysis_precision=64,**common)
+        self.assertEqual(low.field('trade_count').item(),0)
+        self.assertGreater(high.field('trade_count').item(),0)
+        self.assertEqual(low.positions.dtype,torch.float64)
+        from research.core.simulation.gpu.strategies import order_batch_strategy
+        precise=torch.full((1,4,4),100000000.13,device='cuda',dtype=torch.float64)
+        handlers=torch.zeros((1,4,8),device='cuda',dtype=torch.float32)
+        handlers[0,0]=torch.tensor((1,1,.125,0,0,0,0,0),device='cuda')
+        result=simulator.evaluate(precise,handlers,[[1.]],[SymbolConfig(quantity_precision=8)],
+            strategy=order_batch_strategy(1),engine_precision=64,analysis_precision=32,
+            inference_precision=16,initial_balance=1e9,record_events=True)
+        self.assertEqual(result.fill_events()[0]['price'],100000000.13)
+        self.assertEqual(result.fill_events()[0]['quantity'],.125)
+        self.assertEqual(result.positions.dtype,torch.float64)
+        first=simulator.evaluate(precise[:,:3],handlers[:,:3],[[1.]],[SymbolConfig(quantity_precision=8)],
+            strategy=order_batch_strategy(1),engine_precision=64,analysis_precision=32,
+            inference_precision=16,initial_balance=1e9,record_events=True,return_continuation=True)
+        with self.assertRaisesRegex(ValueError,'Continuation strategy, precision'):
+            simulator.evaluate(precise[:,2:],handlers[:,2:],[[1.]],[SymbolConfig(quantity_precision=8)],
+                strategy=order_batch_strategy(1),engine_precision=64,analysis_precision=32,
+                inference_precision=32,initial_balance=1e9,record_events=True,continuation=first.continuation)
+
     def test_recorded_multisymbol_stop_options_match_unrecorded_execution(self):
         """Disabled, one-sided and zero-distance stops keep every execution field."""
         from research.core.simulation.gpu.strategies import order_batch_strategy
@@ -734,7 +788,7 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
             resume(a=analysis[:,2:]+1)
         with self.assertRaisesRegex(ValueError,'parameters changed'):
             resume(candidates=((.5,),))
-        with self.assertRaisesRegex(ValueError,'simulation with record_events=True'):
+        with self.assertRaisesRegex(ValueError,'^Continuation requires recorded simulation or unrecorded optimization$'):
             resume(operation='optimization')
 
     def test_streaming_local_pathfinder_all_precisions(self):
@@ -902,7 +956,10 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
             self.assertEqual(len(saved), 1)
             outputs.append(saved[0])
         self.assertTrue(outputs[0]['tradeLogs'])
-        self.assertEqual(outputs[0], outputs[1])
+        self.assertNotIn('enginePrecision',outputs[0])
+        self.assertNotIn('analysisPrecision',outputs[0])
+        self.assertEqual(outputs[0]['inferencePrecision'],32)
+        self.assertEqual(dict(outputs[0],enginePrecision=64,analysisPrecision=64),outputs[1])
         sim._Simulation__positions_def['BTCUSDT']['assumedRatio'] = .1
         with self.assertRaisesRegex(ValueError, 'assumedRatio'):
             sim._Simulation__buildGPUReplay()

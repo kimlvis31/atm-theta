@@ -29,6 +29,8 @@ def loadCoreClass(relativePath, className, **dependencies):
     tree = ast.parse(sourcePath.read_text(encoding = 'utf-8'))
     classNode = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == className)
     namespace = dict(dependencies, __name__ = 'research_core_test_runtime')
+    if relativePath.startswith('src/research/core/simulation/'):
+        namespace['__package__'] = 'research.core.simulation'
     if relativePath == 'src/research/core/simulation/simulation.py' and className == 'Simulation':
         namespace['__package__'] = 'research.core.simulation'
         # Preserve the production inheritance while retaining these tests' local
@@ -652,11 +654,11 @@ class ResearchCoreSplitTests(unittest.TestCase):
         with mock.patch('research.core.simulation.nna_inference.create_research_inference_model',
                         wraps=create_research_inference_model) as factory:
             instance.start()
-        factory.assert_called_once_with(metadata, device='cpu', precision=64)
+        factory.assert_called_once_with(metadata, device='cpu', precision=32)
         model = instance._Simulation__neuralNetworks['MODEL']
         self.assertEqual(model.getDevice(), 'cpu')
-        self.assertEqual(model.inference_dtype, torch.float64)
-        self.assertTrue(all(value.device.type == 'cpu' and value.dtype == torch.float64
+        self.assertEqual(model.inference_dtype, torch.float32)
+        self.assertTrue(all(value.device.type == 'cpu' and value.dtype == torch.float32
                             for value in model._InferenceModel__model.parameters()))
         self.assertEqual(instance.getStatus(), 'PROCESSING')
         loader.assert_called_once_with('unused-project', 'MODEL')
@@ -731,7 +733,7 @@ class ResearchCoreSplitTests(unittest.TestCase):
                 self.assertEqual(simulation._Simulation__nextAnalysisTarget, 100)
                 if useModel:
                     loadModel.assert_called_once_with('unused-project', 'MODEL')
-                    networkFactory.assert_called_once_with(storedModel, device='cpu', precision=64)
+                    networkFactory.assert_called_once_with(storedModel, device='cpu', precision=32)
                     self.assertIs(simulation._Simulation__neuralNetworks['MODEL'], network)
                     self.assertEqual(simulation._Simulation__neuralNetworks['MODEL'].getDevice(), 'cpu')
                 else:

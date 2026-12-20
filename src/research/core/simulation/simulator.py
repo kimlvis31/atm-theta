@@ -141,7 +141,7 @@ class Simulator:
             return
         ctSim.setActivation(activation = activation)
     
-    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False):
+    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None):
         #[1]: Requester Check
         if requester != 'SIMULATIONMANAGER': return
         if type(partialLimitFills) is not bool:
@@ -161,6 +161,9 @@ class Simulator:
                                     creationTime                   = creationTime,
                                     device                         = device,
                                     precision                      = precision,
+                                    enginePrecision                = enginePrecision,
+                                    analysisPrecision              = analysisPrecision,
+                                    inferencePrecision             = inferencePrecision,
                                     **({'partialLimitFills': True} if partialLimitFills else {}))
         self.__simulations[simulationCode] = sim
         self.__simulations_handlingQueue.append(simulationCode)

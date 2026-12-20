@@ -9,10 +9,11 @@ from .runtime import compile_kernel
 
 
 def load_nna_models(project, features, *, analysis_parameters = None, include_configured = False,
-                    device = 'cuda', simulation_precision=None, simulation_models=None):
+                    device = 'cuda', inference_precision=None, simulation_models=None):
     """Load only explicitly configured saved models, with CUDA inference enabled."""
-    from common.neural_networks.model_registry import createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
+    from ..inference_precision import resolve_inference_precision
+    selected_precision = resolve_inference_precision(inference_precision)
     feature_groups = features.values() if isinstance(features, dict) else (features,)
     codes = {dict(feature.parameters)['nnCode'] for group in feature_groups for feature in group
              if feature.source == 'indicator' and feature.analysis == 'NNA'}
@@ -28,22 +29,15 @@ def load_nna_models(project, features, *, analysis_parameters = None, include_co
             existing = torch.device(prepared.getDevice())
             if existing.type != 'cuda' or (selected.index is not None and existing != selected):
                 raise ValueError('Prepared simulation NNA model must already use the selected CUDA device: ' + code)
-            if getattr(prepared, 'inference_precision', None) != simulation_precision:
+            if getattr(prepared, 'inference_precision', None) != selected_precision:
                 raise ValueError('Prepared simulation NNA inference precision changed: ' + code)
-            if prepared.getInputs() is None and simulation_precision != 64:
-                raise ValueError('GPU NNA requires formatVersion 2 metadata: ' + code)
             models[code] = prepared
             continue
         metadata = loadInferenceData(project, code)
         if metadata is None:
             raise ValueError('GPU NNA model is unavailable: ' + code)
-        if metadata.get('formatVersion') != 2 and simulation_precision != 64:
-            raise ValueError('GPU NNA requires formatVersion 2 metadata: ' + code)
-        if simulation_precision is not None:
-            from ..nna_inference import create_research_inference_model
-            models[code] = create_research_inference_model(metadata, device=device, precision=simulation_precision)
-        else:
-            models[code] = createInferenceModel(metadata, device = device)
+        from ..nna_inference import create_research_inference_model
+        models[code] = create_research_inference_model(metadata, device=device, precision=selected_precision)
     return models
 
 
@@ -116,7 +110,8 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
         return None
     seed_capacity = min(4096, seed_capacity)
     capacity = min(128, max(1, budget // max(1, 8 * (width + fields) * 8)))
-    result = context.prices.new_empty(len(indices))
+    result = torch.empty(len(indices),dtype=getattr(context,'dtype',torch.float64 if context.precision==64 else torch.float32),
+                         device=context.prices.device)
     groups = {}
     for row, (index, group) in enumerate(zip(indices, current)):
         groups.setdefault(group, []).append((row, index))
@@ -137,7 +132,8 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
             check_stop()
             tile = requested[begin:begin + capacity]
             row_numbers, raw_indices = zip(*tile)
-            inputs = {name: state['tensors'][name] for name in required}
+            tables = state['ivp_tensors'] if analysis_type=='IVP' and context.precision!=64 else state['tensors']
+            inputs = {name: tables[name] for name in required}
             sources = {name: state['sources'][name] for name in required}
             # Contiguous decisions scan the earlier candle prefix once, in the
             # canonical arithmetic order. Sparse/duplicate indices retain the
@@ -177,7 +173,8 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
         raise ValueError('GPU NNA requires formatVersion 2 feature metadata')
     validateInputs(inputs, 'combined')
     count = model.getNKlines()
-    output = context.prices.new_full((len(indices), count, len(inputs)), float('nan'))
+    output = torch.full((len(indices), count, len(inputs)),float('nan'),
+        dtype=getattr(context,'dtype',torch.float64 if context.precision==64 else torch.float32),device=context.prices.device)
     indices = tuple(indices)
     device_indices = torch.tensor(indices, dtype = torch.int64, device = context.prices.device)
     offsets = torch.arange(count - 1, -1, -1, dtype = torch.int64, device = context.prices.device)
@@ -207,8 +204,10 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
             continue
         # Keep complete aggregate/indicator history shared. Gather independent
         # timeframe windows directly rather than copying the whole prefix.
-        context.prefix(symbol, interval, indices[0])
-        openings, bases = state['prefix_bases'][interval]
+        protected = source=='analysis' and target.split('_')[0]=='IVP' and context.precision!=64
+        context.prefix(symbol, interval, indices[0],ivp=protected)
+        key = (interval,'IVP') if protected else interval
+        openings, bases = state['prefix_bases'][key]
         from bisect import bisect_right
         current = [bisect_right(openings, context.timestamps[index]) - 1 for index in indices]
         positions = torch.tensor(current, dtype = torch.int64, device = output.device)[:, None] - offsets[None, :]
@@ -223,9 +222,17 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                 raise ValueError('Missing GPU NNA analysis input configuration: ' + target)
             caches = state.setdefault('nna_analysis_caches', {})
             if interval not in caches:
-                caches[interval] = AnalysisCache({interval: bases}, context.precisions[symbol],
+                ordinary_bases = bases
+                if protected:
+                    context.prefix(symbol,interval,indices[0])
+                    ordinary_bases = state['prefix_bases'][interval][1]
+                caches[interval] = AnalysisCache({interval: ordinary_bases}, context.precisions[symbol],
                     precision = context.precision, max_bytes = context.max_bytes // 8 // len(context.symbols) // max(1, len(state['market'])))
-            vector = caches[interval].get(interval, analysis_type, parameters)[field]
+            cache = caches[interval]
+            if protected and cache.ivp_market[interval] is not bases['kline']:
+                cache.ivp_market[interval] = bases['kline']
+                cache._versions.append((bases['kline'],bases['kline']._version))
+            vector = cache.get(interval, analysis_type, parameters)[field]
         output[:, :, column] = vector[positions.clamp(min = 0)].masked_fill(positions < 0, float('nan'))
         if source == 'aggregated':
             from common import auxiliaries
@@ -255,7 +262,7 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                 if should_stop is not None and should_stop():
                     from ...optimization.parameter_optimizer import OptimizationCancelled
                     raise OptimizationCancelled()
-                tables = context.prefix(symbol, interval, index)
+                tables = context.prefix(symbol, interval, index,ivp=protected)
                 cache = AnalysisCache({interval: tables}, context.precisions[symbol],
                     precision = context.precision, max_bytes = context.max_bytes // 8 // len(context.symbols) // max(1, len(state['market'])))
                 output[row, -1, column] = cache.get(interval, analysis_type, parameters)[field][-1]
@@ -268,7 +275,7 @@ def infer_windows(model, windows):
     """Apply the established float64 per-column normalization on CUDA."""
     valid = torch.isfinite(windows).all(dim = (1, 2))
     inputs = model.getInputs()
-    grouped = windows.device.type == 'cuda' and getattr(model, 'inference_precision', None) == 64
+    grouped = windows.device.type == 'cuda' and getattr(model, '_research_inference', False) is True
     single_kind = grouped and inputs and inputs[0]['normalization'] in ('minmax','maxabs') and all(
         spec['normalization'] == inputs[0]['normalization'] for spec in inputs)
     # A complete grouped normalization produces its own output; no initial full
@@ -336,8 +343,8 @@ def infer_windows(model, windows):
 
 def inference_batch_capacity(model, window, fields, *, max_bytes, device,
                              batch_size=128, reserved_bytes=0):
-    """Keep legacy search batches; budget large Research FP64 CUDA inference."""
-    research = torch.device(device).type == 'cuda' and getattr(model, 'inference_precision', None) == 64
+    """Budget actual Research network dtype without coupling account precision."""
+    research = torch.device(device).type == 'cuda' and getattr(model, '_research_inference', False) is True
     # Grouped normalization can retain a selected-column copy and elementwise
     # temporaries; network input/activations are accounted by model metadata.
     row_bytes = window * fields * (40 if research else 24) + 8 + getattr(model, 'inference_workspace_bytes_per_row', 0)
@@ -346,7 +353,8 @@ def inference_batch_capacity(model, window, fields, *, max_bytes, device,
         free, _ = torch.cuda.mem_get_info(device)
         # Half remains reserved for dependency preparation/continuations. Model
         # weights are already resident and excluded by the free-VRAM check.
-        budget = min(max_bytes // 2 - reserved_bytes, int(free * .75))
+        fixed = getattr(model,'inference_workspace_fixed_bytes',0)
+        budget = min(max_bytes // 2 - reserved_bytes - fixed, int(free * .75) - fixed)
     capacity = min(batch_size, max(0, budget) // row_bytes)
     if capacity < 1:
         raise MemoryError('GPU NNA window requires ' + str(row_bytes) +
@@ -361,10 +369,13 @@ def infer_legacy_windows(model, windows, counts, start):
     original CPU generator's zero score; subsequent missing cells use the last
     close/zero-volume rules before the established FP32 normalization boundary.
     """
-    if model.getInputs() is not None or getattr(model, 'inference_precision', None) != 64:
-        raise ValueError('Legacy CUDA NNA requires a Research FP64 interval model')
-    if windows.device.type != 'cuda' or windows.dtype != torch.float64 or windows.shape[2] != 6:
-        raise ValueError('Legacy CUDA NNA requires FP64 [batch,window,6] interval rows')
+    if model.getInputs() is not None or getattr(model, 'inference_precision', None) not in (8,16,32):
+        raise ValueError('Legacy CUDA NNA requires a Research FP8/FP16/FP32 interval model')
+    if windows.device.type != 'cuda' or windows.dtype not in (torch.float32,torch.float64) or windows.shape[2] != 6:
+        raise ValueError('Legacy CUDA NNA requires floating [batch,window,6] interval rows')
+    # The original six-column normalizer uses double source arithmetic before
+    # its FP32 boundary, independently of the selected network dtype.
+    windows = windows.to(dtype=torch.float64)
     rows, window, _ = windows.shape
     prepared = torch.empty((rows, window, 6), dtype=torch.float32, device=windows.device)
     valid = torch.empty(rows, dtype=torch.uint8, device=windows.device)
@@ -426,9 +437,13 @@ def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
     if type(alpha) not in (int, float) or not .01 <= alpha <= 1 or type(beta) is not int or not 2 <= beta <= 20:
         raise ValueError('Invalid GPU NNA alpha or beta')
     window = model.getNKlines()
-    fields = len(model.getInputs() or ())
+    fields = 6 if model.getInputs() is None else len(model.getInputs())
     if window < 1 or fields < 1:
         raise ValueError('GPU NNA requires positive window and input counts')
+    if getattr(model,'_research_inference',False) is True:
+        capacity=inference_batch_capacity(model,window,fields,max_bytes=context.max_bytes//2,
+            device=context.prices.device,batch_size=batch_size,reserved_bytes=len(context.timestamps)*6)
+        return model,capacity
     max_batch_bytes = min(max_batch_bytes, context.max_bytes // 8)
     capacity = min(batch_size, max_batch_bytes // (window * fields * 24 + 8 +
         getattr(model, 'inference_workspace_bytes_per_row', 0)))
@@ -437,38 +452,68 @@ def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
     return model, capacity
 
 
+def _legacy_market_windows(context,symbol,model,indices,interval,should_stop):
+    from bisect import bisect_right
+    inputs=[dict(source='aggregated',target='kline',field=field,intervalID=interval,normalization='none')
+            for field in ('OPENPRICE','HIGHPRICE','LOWPRICE','CLOSEPRICE','VOLBASE','VOLBASETAKERBUY')]
+    class WindowSpec:
+        def getInputs(self):return inputs
+        def getNKlines(self):return model.getNKlines()
+    indices=tuple(indices)
+    windows=market_windows(context,symbol,WindowSpec(),indices,should_stop=should_stop)
+    if interval==0:
+        counts=indices
+    else:
+        context.prefix(symbol,interval,indices[0])
+        openings=context.states[symbol]['prefix_bases'][interval][0]
+        counts=[bisect_right(openings,context.timestamps[index])-1 for index in indices]
+    from .streaming_work import stage_values
+    return windows,stage_values(counts,dtype=torch.int64,device=windows.device)
+
+
 def precompute_market_nna_predictions(context, symbol, params, *, should_stop = None,
                                       batch_size = 128, max_batch_bytes = 16 * 1024 * 1024):
     """Retain inference results without changing the canonical inference batches."""
     model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
     predictions = torch.empty((len(context.timestamps), 1), dtype=torch.float32, device=context.prices.device)
     valid = torch.empty(len(context.timestamps), dtype=torch.uint8, device=context.prices.device)
+    legacy=model.getInputs() is None
+    zero=torch.empty_like(valid) if legacy else None
     for start in range(0, len(context.timestamps), capacity):
         if should_stop is not None and should_stop():
             from ...optimization.parameter_optimizer import OptimizationCancelled
             raise OptimizationCancelled()
         count = min(capacity, len(context.timestamps) - start)
-        windows = market_windows(context, symbol, model, range(start, start + count), should_stop=should_stop)
-        predicted, usable = infer_windows(model, windows)
+        if legacy:
+            windows,counts=_legacy_market_windows(context,symbol,model,range(start,start+count),
+                params.get('_legacy_interval',0),should_stop)
+            predicted,usable,empty=infer_legacy_windows(model,windows,counts,0)
+            zero[start:start+count]=empty
+        else:
+            windows = market_windows(context, symbol, model, range(start, start + count), should_stop=should_stop)
+            predicted, usable = infer_windows(model, windows)
         predictions[start:start+count] = predicted
         valid[start:start+count] = usable
-    return predictions, valid
+    return (predictions,valid,zero) if legacy else (predictions,valid)
 
 
 def precompute_market_nna(context, symbol, params, *, should_stop = None,
                           batch_size = 128, max_batch_bytes = 16 * 1024 * 1024,
                           predictions = None):
     model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
+    legacy=model.getInputs() is None
     alpha, beta = params.get('alpha', .5), params.get('beta', 2)
     if predictions is not None:
-        if (not isinstance(predictions, tuple) or len(predictions) != 2 or
+        if (not isinstance(predictions, tuple) or len(predictions) != (3 if legacy else 2) or
                 any(not isinstance(value, torch.Tensor) for value in predictions) or
                 predictions[0].shape != (len(context.timestamps), 1) or
                 predictions[1].shape != (len(context.timestamps),) or
                 predictions[0].dtype != torch.float32 or predictions[1].dtype != torch.uint8 or
+                (legacy and (predictions[2].shape!=(len(context.timestamps),) or predictions[2].dtype!=torch.uint8)) or
                 any(value.device != context.prices.device or not value.is_contiguous() for value in predictions)):
             raise ValueError('GPU NNA predictions require aligned contiguous float32 predictions and uint8 validity')
-    output = context.prices.new_full((len(context.timestamps),), float('nan'))
+    output = torch.full((len(context.timestamps),),float('nan'),
+        dtype=getattr(context,'dtype',torch.float64 if context.precision==64 else torch.float32),device=context.prices.device)
     path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
     source = ('typedef ' + ('double' if context.precision == 64 else 'float') + ' real;\n' +
               'typedef ' + ('double' if context.precision == 64 else 'float') + ' score_type;\n' +
@@ -480,10 +525,18 @@ def precompute_market_nna(context, symbol, params, *, should_stop = None,
             raise OptimizationCancelled()
         count = min(capacity, len(context.timestamps) - start)
         if predictions is None:
-            windows = market_windows(context, symbol, model, range(start, start + count), should_stop = should_stop)
-            predicted, valid = infer_windows(model, windows)
+            if legacy:
+                windows,counts=_legacy_market_windows(context,symbol,model,range(start,start+count),
+                    params.get('_legacy_interval',0),should_stop)
+                predicted,valid,zero=infer_legacy_windows(model,windows,counts,0)
+            else:
+                windows = market_windows(context, symbol, model, range(start, start + count), should_stop = should_stop)
+                predicted, valid = infer_windows(model, windows)
         else:
-            predicted, valid = (values[start:start+count] for values in predictions)
+            predicted,valid=(values[start:start+count] for values in predictions[:2])
+            if legacy:zero=predictions[2][start:start+count]
         score((count + 127) // 128, 128, (predicted, valid, output, ctypes.c_int(count), ctypes.c_int(start),
               ctypes.c_double(alpha), ctypes.c_int(beta)))
+        if legacy:
+            output[start:start+count].masked_fill_(zero.to(torch.bool),0.)
     return {'NNA': output}

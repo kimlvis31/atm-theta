@@ -15,9 +15,18 @@ class PreparedAnalysis:
     features: object
 
 
+def _price_dtype(analysis_precision, engine_precision):
+    if engine_precision is None:
+        return torch.float64 if analysis_precision==64 else torch.float32
+    if type(engine_precision) is not int or engine_precision not in (16,32,64):
+        raise ValueError('Resolved engine precision must be 16, 32 or 64')
+    # Explicit optimizer FP16 protects prices/accounts/orders in FP64.
+    return torch.float64 if engine_precision in (16,64) else torch.float32
+
+
 def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval = 0,
                    precision = 64, device = 'cuda', max_bytes = 512 * 1024 * 1024,
-                   analysis_parameters = None, models = None, include_depth = False):
+                   analysis_parameters = None, models = None, include_depth = False, engine_precision = None):
     """Build [symbol, decision bar, OHLC/feature] CUDA inputs.
 
     Decisions occur at the raw simulation bar close. Higher interval indicators
@@ -28,6 +37,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
 
     if precision not in (16, 32, 64) or max_bytes <= 0:
         raise ValueError('Invalid arithmetic precision or memory budget')
+    price_dtype = _price_dtype(precision,engine_precision)
     if simulation_interval != constants.KLINTERVAL:
         raise NotImplementedError('Simulation currently requires the canonical raw interval')
     if not raw_by_symbol:
@@ -59,7 +69,8 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     ivp = (any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in features) or
            any(spec['source'] == 'analysis' and spec['target'].split('_')[0] == 'IVP'
                for model in (models or {}).values() for spec in model.getInputs() or ()))
-    estimate = len(symbols) * len(timestamps) * (sum(widths.values()) * len(intervals) + 4 + len(features)) * (8 if precision == 64 or ivp else 4)
+    item_bytes = 12 if price_dtype==torch.float64 and precision!=64 else 8 if precision==64 or ivp else 4
+    estimate = len(symbols) * len(timestamps) * (sum(widths.values()) * len(intervals) + 4 + len(features)) * item_bytes
     if models:
         estimate *= 2
     if estimate + max_bytes // 2 > max_bytes:
@@ -81,14 +92,27 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
             raise ValueError('Simulation decisions require completed canonical raw bars')
         tensors = {name: torch.tensor([[float('nan') if value is None else value
                     for value in raw[name][key][:width]] for key in timestamps],
-                    dtype = torch.float64 if ivp and name == 'kline' else dtype, device = device) for name, width in widths.items()}
+                    dtype = torch.float64 if (ivp and name == 'kline') or (price_dtype==torch.float64 and
+                        (name=='kline' or include_depth and name=='depth')) else dtype, device = device) for name, width in widths.items()}
         sources = {name: torch.tensor([raw[name][key][width + 1] for key in timestamps],
                     dtype = torch.int64, device = device) for name, width in widths.items()}
         decision = torch.tensor([raw['kline'][key][1] for key in timestamps], dtype = torch.int64, device = device)
-        market, closes, opens = {}, {}, {}
+        price_outputs.append(tensors['kline'][:,2:6].to(dtype=price_dtype))
+        if price_dtype!=dtype and not ivp:
+            price_outputs[-1] = price_outputs[-1].clone(memory_format=torch.contiguous_format)
+        if include_depth:
+            depth_outputs.append(torch.cat((tensors['depth'][:,2:14].to(dtype=price_dtype),
+                                            sources['depth'][:,None].to(price_dtype)),dim=1))
+        # Analysis retains its own carrier and aggregation arithmetic. Casting
+        # a previously quantized FP32 price back to double cannot recover it.
+        ivp_tensors = {'kline':tensors['kline']} if ivp and dtype!=torch.float64 else None
+        tensors = {name:value.to(dtype=dtype) for name,value in tensors.items()}
+        market, closes, opens, ivp_market = {}, {}, {}, {}
         for interval in intervals:
             if interval == simulation_interval:
                 market[interval] = tensors
+                if ivp_tensors is not None:
+                    ivp_market[interval] = ivp_tensors['kline']
                 opens[interval] = timestamps
                 closes[interval] = decision
                 continue
@@ -111,6 +135,8 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
             market[interval] = {name: _aggregate_cuda(tensor, sources[name], bounds, name,
                                                      precisions[symbol])
                                 for name, tensor in tensors.items()}
+            if ivp_tensors is not None:
+                ivp_market[interval] = _aggregate_cuda(ivp_tensors['kline'],sources['kline'],bounds,'kline',precisions[symbol])
             closes[interval] = bounds[:, 3].contiguous()
         # A valid raw window can end before its first completed higher candle.
         # Keep that interval's empty alignment metadata for closed/forming
@@ -118,39 +144,44 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
         completed_market = {interval: tables for interval,tables in market.items() if len(closes[interval])}
         cache = AnalysisCache(completed_market, precisions[symbol], precision = precision, device = device,
                               max_bytes = max_bytes // 2 // len(symbols))
+        cache.ivp_market.update(ivp_market)
+        cache._versions.extend((tensor,tensor._version) for tensor in ivp_market.values())
         states[symbol] = {'tensors': tensors, 'sources': sources, 'decision': decision,
-                          'market': market, 'opens': opens, 'closes': closes, 'cache': cache}
-        price_outputs.append(tensors['kline'][:, 2:6].to(dtype = dtype))
-        if include_depth:
-            depth_outputs.append(torch.cat((tensors['depth'][:, 2:14], sources['depth'][:, None].to(dtype)), dim = 1))
+                          'market': market, 'opens': opens, 'closes': closes, 'cache': cache,
+                          'ivp_tensors':ivp_tensors if ivp_tensors is not None else tensors}
     return PreparedMarket(symbols, timestamps, torch.stack(price_outputs), states, precisions,
                           precision, max_bytes, analysis_parameters or {}, models or {},
-                          torch.stack(depth_outputs) if depth_outputs else None)
+                          torch.stack(depth_outputs) if depth_outputs else None,engine_precision)
 
 
 class PreparedMarket:
     def __init__(self, symbols, timestamps, prices, states, precisions, precision, max_bytes,
-                 analysis_parameters, models, depth):
+                 analysis_parameters, models, depth, engine_precision=None):
         self.symbols = symbols
         self.timestamps = timestamps
         self.prices = prices
         self.states = states
         self.precisions = precisions
         self.precision = precision
+        self.dtype = torch.float64 if precision==64 else torch.float32
+        self.engine_precision = engine_precision
         self.max_bytes = max_bytes
         self.analysis_parameters = analysis_parameters
         self.models = dict(models)
         self.depth = depth
 
-    def prefix(self, symbol, interval, index):
+    def prefix(self, symbol, interval, index, *, ivp=False):
         from common import auxiliaries
         state = self.states[symbol]
+        protected = ivp and self.precision!=64
+        tensors = state['ivp_tensors'] if protected else state['tensors']
         if interval == 0:
-            return {name: tensor[:index + 1] for name, tensor in state['tensors'].items()}
+            return {name: tensor[:index + 1] for name, tensor in tensors.items()}
         tick = auxiliaries.getNextIntervalTickTimestamp
         opening = tick(intervalID = interval, timestamp = self.timestamps[0], nTicks = 0)
         prefix_bases = state.setdefault('prefix_bases', {})
-        if interval not in prefix_bases:
+        key = (interval,'IVP') if protected else interval
+        if key not in prefix_bases:
             groups = []
             while opening <= self.timestamps[-1]:
                 ending = tick(intervalID = interval, timestamp = opening, nTicks = 1)
@@ -159,9 +190,9 @@ class PreparedMarket:
                 opening = ending
             bounds = torch.tensor(groups, dtype = torch.int64, device = self.prices.device)
             bases = {name: _aggregate_cuda(tensor, state['sources'][name], bounds, name, self.precisions[symbol])
-                     for name, tensor in state['tensors'].items()}
-            prefix_bases[interval] = (tuple(group[2] for group in groups), bases)
-        openings, bases = prefix_bases[interval]
+                     for name, tensor in tensors.items()}
+            prefix_bases[key] = (tuple(group[2] for group in groups), bases)
+        openings, bases = prefix_bases[key]
         from bisect import bisect_right
         current = bisect_right(openings, self.timestamps[index]) - 1
         opening = openings[current]
@@ -171,7 +202,7 @@ class PreparedMarket:
         # Completed history is immutable; only the current forming row is rebuilt.
         return {name: torch.cat((bases[name][:current],
                     _aggregate_cuda(tensor, state['sources'][name], bounds, name, self.precisions[symbol])), dim = 0)
-                for name, tensor in state['tensors'].items()}
+                for name, tensor in tensors.items()}
 
     def build_features(self, features_by_symbol, *, should_stop = None):
         outputs = []
@@ -183,11 +214,15 @@ class PreparedMarket:
                     from ...optimization.parameter_optimizer import OptimizationCancelled
                     raise OptimizationCancelled()
                 if feature.source == 'timestamp':
-                    columns.append((state['decision'] - state['decision'][0]).to(self.prices.dtype))
+                    columns.append((state['decision'] - state['decision'][0]).to(self.dtype))
                     continue
                 if feature.source == 'indicator' and feature.analysis == 'NNA':
                     from .nna import precompute_market_nna
-                    scores = precompute_market_nna(self, symbol, dict(feature.parameters), should_stop = should_stop)['NNA']
+                    parameters = dict(feature.parameters)
+                    model = self.models.get(parameters.get('nnCode'))
+                    if model is not None and model.getInputs() is None:
+                        parameters['_legacy_interval'] = feature.interval
+                    scores = precompute_market_nna(self, symbol, parameters, should_stop = should_stop)['NNA']
                     if feature.closed and feature.interval != 0:
                         closes = state['closes'][feature.interval]
                         if not len(closes):
@@ -201,7 +236,8 @@ class PreparedMarket:
                 if not feature.closed:
                     values = []
                     for index in range(len(self.timestamps)):
-                        tables = self.prefix(symbol, feature.interval, index)
+                        tables = self.prefix(symbol, feature.interval, index,
+                                             ivp=feature.source=='indicator' and feature.analysis=='IVP')
                         if feature.source == 'indicator':
                             cache = AnalysisCache({feature.interval: tables}, self.precisions[symbol],
                                 precision = self.precision, max_bytes = self.max_bytes // 2)
@@ -217,9 +253,9 @@ class PreparedMarket:
                 closes = state['closes'][feature.interval]
                 if not len(closes):
                     if feature.source == 'closed':
-                        columns.append(torch.zeros(len(self.timestamps), dtype = self.prices.dtype, device = self.prices.device))
+                        columns.append(torch.zeros(len(self.timestamps), dtype = self.dtype, device = self.prices.device))
                         continue
-                    columns.append(torch.full((len(self.timestamps),), float('nan'), dtype = self.prices.dtype, device = self.prices.device))
+                    columns.append(torch.full((len(self.timestamps),), float('nan'), dtype = self.dtype, device = self.prices.device))
                     continue
                 indices = torch.searchsorted(closes, state['decision'], right = True) - 1
                 if feature.source == 'indicator':
@@ -228,12 +264,13 @@ class PreparedMarket:
                 elif feature.source in state['market'][feature.interval]:
                     vector = state['market'][feature.interval][feature.source][:, feature.field]
                 elif feature.source == 'closed':
-                    columns.append(((indices >= 0) & (closes[indices.clamp(min = 0)] == state['decision'])).to(self.prices.dtype))
+                    columns.append(((indices >= 0) & (closes[indices.clamp(min = 0)] == state['decision'])).to(self.dtype))
                     continue
                 else:
                     raise ValueError('Unsupported feature source: ' + str(feature.source))
                 columns.append(vector[indices.clamp(min = 0)].masked_fill(indices < 0, float('nan')))
-            outputs.append(torch.stack([column.to(dtype=self.prices.dtype) for column in columns], dim = -1) if columns else self.prices.new_empty((len(self.timestamps), 0)))
+            outputs.append(torch.stack([column.to(dtype=self.dtype) for column in columns], dim = -1) if columns else
+                           torch.empty((len(self.timestamps),0),dtype=self.dtype,device=self.prices.device))
         return torch.stack(outputs)
 
     def clear(self):

@@ -8,6 +8,22 @@ from common.cli.console import safeFields
 from research.core.cli.launch import parseStart, readInput
 
 
+def precision_selection(data,*,kind='simulation',requested=None,groups=None):
+    """Only public numeric precision choices belong in the CLI confirmation."""
+    fields=('precision','enginePrecision','analysisPrecision','inferencePrecision')
+    original={name:(requested or data).get(name) for name in fields}
+    if kind=='simulation' and data.get('device','CPU')=='CPU':
+        return dict(requested=original,selected=dict(engine='existing CPU',analysis='existing CPU',
+            inferencePrecision=data.get('inferencePrecision',32)),adjustments=[])
+    if groups is None:
+        from research.core.simulation.gpu.precision import resolve_precision_groups
+        groups=resolve_precision_groups(kind,(requested or data).get('precision'),
+            engine_precision=(requested or data).get('enginePrecision'),
+            analysis_precision=(requested or data).get('analysisPrecision'),
+            inference_precision=(requested or data).get('inferencePrecision'))
+    return dict(requested=original,selected=groups.metadata(),adjustments=list(groups.adjustments))
+
+
 class ResearchCommands:
     help = ('simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
             'simulation list|queue | simulation status ID | simulation start [--file NAME.json]\n'
@@ -19,7 +35,10 @@ class ResearchCommands:
             'simulation gpu start --file NAME.json | simulation gpu status|result|stop\n'
             'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
             'optimization indicator fields: interval.analysisCode.parameter (data.market.analysisSettings)\n'
-            'GPU JSON precision: optimization FP16/FP32 (default FP32); simulation FP16/FP32/FP64\n'
+            'Precision JSON: enginePrecision, analysisPrecision (indicators+strategy), inferencePrecision; each lower group is capped by engine\n'
+            'GPU simulation: engine FP32/FP64; analysis FP16/FP32/FP64. Optimization: engine/analysis FP16/FP32\n'
+            'Neural inference: default FP32; CPU FP16/FP32; supported GPU FP8/FP16/FP32, unsupported kernels fail explicitly\n'
+            'Legacy JSON precision remains supported; legacy FP16 means engine FP32 + analysis FP16\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
@@ -57,7 +76,9 @@ class ResearchCommands:
                 prepared['ipcA'] = getattr(self.console, 'ipcA', None)
                 self.console.show({'jobCode':prepared['input'].get('jobCode','gpu_job'),
                                    'kind':kind,'symbols':list(prepared['input']['symbols']),
-                                   'precision':'FP'+str(prepared['input']['precision']),
+                                   'legacyPrecision':prepared.get('_requestedPrecisions',{}).get('precision'),
+                                   'precisionSelection':precision_selection(dict(prepared['input'],device='GPU'),kind=kind,
+                                       requested=prepared.get('_requestedPrecisions'),groups=prepared.get('_precisionGroups')),
                                    'scope':'Local offline GPU job; shared quote wallet; no live trading'})
                 if (await ask('Start offline GPU '+kind+'? [y/N]: ')).strip().lower() not in ('y','yes'):
                     self.console.notify('GPU start canceled.');return True
@@ -103,9 +124,13 @@ class ResearchCommands:
                     data['controlKey'] = await ask('Control key (hidden): ', secret = True)
                 secret = data.get('controlKey') if isinstance(data.get('controlKey'), str) else None
             params = module.validate(data)
+            if kind=='simulation':
+                self.console.show({'precisionSelection':precision_selection(params,requested=data)})
             if kind == 'batch':
                 self.console.show({'batchCode': params['batchCode'], 'simulationCodes': [run['simulationCode'] for run in params['runs']],
-                                   'runCount': len(params['runs']), 'scope': 'Existing historical simulation queue; simulator activation is unchanged.'})
+                                   'runCount': len(params['runs']),
+                                   'precisionSelection':precision_selection(params['runs'][0],requested=data['baseSimulation']),
+                                   'scope': 'Existing historical simulation queue; simulator activation is unchanged.'})
             # No configuration dump: the confirmation and all results exclude credentials.
             if (await ask(f'Start {kind}? [y/N]: ')).strip().lower() not in ('y', 'yes'):
                 self.console.notify(kind.title() + ' start canceled; no request was sent.')

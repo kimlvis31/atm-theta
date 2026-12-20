@@ -26,8 +26,8 @@ def _dependencies(features_by_symbol, models, analysis_parameters):
             inputs = model.getInputs()
             model_code = code
             if inputs is None:
-                if getattr(model, 'inference_precision', None) != 64:
-                    raise ValueError('GPU legacy NNA requires Research FP64 inference')
+                if getattr(model, 'inference_precision', None) not in (8,16,32):
+                    raise ValueError('GPU legacy NNA requires Research FP8/FP16/FP32 inference')
                 model_code = (code, feature.interval)
                 inputs = [dict(source='aggregated', target='kline', field=field,
                                intervalID=feature.interval, normalization='none')
@@ -160,7 +160,7 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
         self.score = compile_kernel(source, 'score_nna', device=device)
         self.window = compile_kernel(source, 'gather_nna_column', device=device)
         self.batch_window = (compile_kernel(source, 'gather_nna_windows', device=device) if any(
-            getattr(model, 'inference_precision', None) == 64
+            getattr(model, '_research_inference', False) is True
             for requests in self.requests.values() for model in requests.values()) else None)
 
     def _research_inputs(self, prepared, symbol_index, symbol, code, window, groups, history):
@@ -257,7 +257,7 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
             for code, (model, score_keys) in model_requests.items():
                 legacy = model.getInputs() is None
                 window, fields = model.getNKlines(), 6 if legacy else len(model.getInputs())
-                research = getattr(model, 'inference_precision', None) == 64
+                research = getattr(model, '_research_inference', False) is True
                 capacity = (None if research else inference_batch_capacity(model,window,fields,
                     max_bytes=self.max_bytes,device=prepared.prices.device))
                 # Only one retained history per model, even for multiple scores.
@@ -295,7 +295,8 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                     keep = min(window - 1, len(completed_openings))
                     updates[column] = (completed_openings[-keep:] if keep else (),
                                        completed[-keep:].clone() if keep else completed[:0].clone())
-                outputs = {key: prepared.prices.new_full((len(timestamps),), float('nan'))
+                outputs = {key: torch.full((len(timestamps),),float('nan'),device=prepared.prices.device,
+                                          dtype=torch.float64 if self.precision==64 else torch.float32)
                            for key in score_keys}
                 output = outputs[score_keys[0]]
                 if research:

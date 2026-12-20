@@ -1,5 +1,6 @@
 """Opt-in fixed-data benchmarks. No DB, account or model files are used."""
 import hashlib
+import json
 import os
 import statistics
 import time
@@ -13,6 +14,40 @@ from research.core.simulation.gpu.ivp import StreamingIVP
 from research.core.simulation.gpu.strategy_registry import FeatureSpec
 from research.core.simulation.gpu.streaming import IndicatorContinuation, StreamingAnalysis
 from test_gpu_analysis import PRECISIONS, STS_PARAMS, cudaTables, marketRows
+
+
+def precision_range(value):
+    """Observe a snapshot; half conversions never feed the production run."""
+    value = value.detach().cpu()
+    finite = value[torch.isfinite(value)].double()
+    nonzero = finite[finite!=0].abs()
+    half = finite.half().double()
+    return dict(dtype=str(value.dtype),count=value.numel(),finite=finite.numel(),
+        nan=int(torch.isnan(value).sum()),infinite=int(torch.isinf(value).sum()),
+        minimum=float(finite.min()) if finite.numel() else None,
+        maximum=float(finite.max()) if finite.numel() else None,
+        minimum_nonzero_absolute=float(nonzero.min()) if nonzero.numel() else None,
+        half_overflow=int((~torch.isfinite(half)).sum()),
+        half_zeroed=int(((finite!=0)&(half==0)).sum()),half_changed=int((half!=finite).sum()))
+
+
+def precision_error(actual, reference):
+    if actual.shape!=reference.shape:
+        raise ValueError('Precision comparison requires identical observation shapes')
+    actual,reference = actual.detach().cpu().double(),reference.detach().cpu().double()
+    both = torch.isfinite(actual)&torch.isfinite(reference)
+    error = (actual[both]-reference[both]).abs()
+    nonzero = both&(reference!=0)
+    relative = ((actual[nonzero]-reference[nonzero])/reference[nonzero]).abs()
+    equal = (actual==reference)|(torch.isnan(actual)&torch.isnan(reference))
+    return dict(checked=actual.numel(),finite_pairs=int(both.sum()),exact_mismatch=int((~equal).sum()),
+        nan_mismatch=int((torch.isnan(actual)^torch.isnan(reference)).sum()),
+        nonfinite_mismatch=int((torch.isfinite(actual)^torch.isfinite(reference)).sum()),
+        sign_mismatch=int(((actual.sign()!=reference.sign())&both).sum()),
+        maximum_absolute=float(error.max()) if error.numel() else None,
+        mean_absolute=float(error.mean()) if error.numel() else None,
+        maximum_relative_nonzero_reference=float(relative.max()) if relative.numel() else None,
+        reference_zero_changed=int(((reference==0)&(actual!=0)&both).sum()))
 
 
 def settings():
@@ -47,6 +82,24 @@ class ProfileModel:
     def forward(self, inputData):
         with torch.no_grad():
             return self.model(inputData.float())
+
+
+class PrecisionProfileStatistics(unittest.TestCase):
+    def test_ranges_distinguish_missing_overflow_and_nonzero_values_rounded_to_zero(self):
+        report = precision_range(torch.tensor([0.,1.,65504.,70000.,2.**-26,float('nan'),float('inf'),-1.],dtype=torch.float64))
+        self.assertEqual((report['finite'],report['nan'],report['infinite']),(6,1,1))
+        self.assertEqual((report['half_overflow'],report['half_zeroed'],report['half_changed']),(1,1,2))
+        self.assertEqual((report['minimum'],report['maximum']),(-1.,70000.))
+        self.assertEqual(report['minimum_nonzero_absolute'],2.**-26)
+
+    def test_errors_count_missing_sign_and_zero_changes_without_relative_epsilon(self):
+        report = precision_error(torch.tensor([1.25,0.,-1.,float('nan'),5.]),
+                                 torch.tensor([1.,0.,1.,float('nan'),float('nan')]))
+        self.assertEqual((report['checked'],report['finite_pairs'],report['exact_mismatch']),(5,3,3))
+        self.assertEqual((report['nan_mismatch'],report['nonfinite_mismatch'],report['sign_mismatch']),(1,1,1))
+        self.assertEqual((report['maximum_absolute'],report['mean_absolute']),(2.,.75))
+        self.assertEqual(report['maximum_relative_nonzero_reference'],2.)
+        with self.assertRaises(ValueError):precision_error(torch.zeros(2),torch.zeros(3))
 
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
@@ -86,6 +139,7 @@ class IndicatorProfile(unittest.TestCase):
         process = psutil.Process()
         times, peaks, rss = [], [], []
         reference = None
+        cold_seconds = None
         for run in range(4):
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
@@ -94,6 +148,7 @@ class IndicatorProfile(unittest.TestCase):
             output = execute()
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - start
+            if not run: cold_seconds = elapsed
             if run:
                 times.append(elapsed)
                 peaks.append(torch.cuda.max_memory_allocated() - used)
@@ -110,8 +165,12 @@ class IndicatorProfile(unittest.TestCase):
         seconds = statistics.median(times)
         print('PROFILE', name, precision, bars, round(seconds * 1000, 4), round(bars / seconds / 1000, 3),
               max(peaks), max(rss), reference, flush = True)
+        return dict(cold_seconds=cold_seconds,warm_seconds=times,median_seconds=seconds,
+                    median_kips=bars/seconds/1000,peak_additional_cuda_bytes=max(peaks),rss_bytes=max(rss),sha256=reference)
 
     def test_profiles(self):
+        if os.environ.get('ATM_PROFILE_PRECISION') == 'confirm':
+            return self.precision_profiles()
         if os.environ.get('ATM_PROFILE_MA') == 'confirm':
             return self.moving_averages()
         if os.environ.get('ATM_PROFILE_ACCOUNT') == 'confirm':
@@ -150,6 +209,82 @@ class IndicatorProfile(unittest.TestCase):
                     self.measure(code, precision, count, run)
             if not only or only == 'ALL':
                 self.multi('ALL', precision, cases, rows, model)
+
+    def precision_profiles(self):
+        """Measure unchanged streaming calls; inspect endpoint state separately.
+
+        ATM_PROFILE_INDICATORS=confirm ATM_PROFILE_PRECISION=confirm enables
+        this report. ATM_PROFILE_BARS and ATM_PROFILE_MODULE retain their usual
+        meanings. FP64 GPU is the reference, not a replacement CPU oracle.
+        Register/local scratch is not exposed by the production kernels: state
+        ranges describe the completed-run checkpoint, not every hidden operand.
+        """
+        from research.core.simulation.gpu.analysis import _TABLE_COLUMNS
+        from research.core.simulation.gpu.market_input import array_payload
+        cases = settings()
+        self.assertEqual(len(cases),17)
+        count = int(os.environ.get('ATM_PROFILE_BARS','4320'))
+        self.assertIn(count,(1440,4320,43200))
+        only = os.environ.get('ATM_PROFILE_MODULE')
+        self.assertIn(only,(None,'ALL',*cases))
+        rows,model = marketRows(count,missing=True),ProfileModel()
+        raw_ranges = {}
+        for target,table in rows.items():
+            values = torch.from_numpy(array_payload(table.values(),target)['values'])
+            raw_ranges[target] = {str(column):precision_range(values[:,column]) for column in range(_TABLE_COLUMNS[target])}
+        print('PRECISION_INPUT_RANGE',json.dumps(raw_ranges,sort_keys=True,allow_nan=False),flush=True)
+        print('PRECISION_SCOPE','unchanged production StreamingAnalysis.prepare; timing includes preparation and cleanup; '
+              'checkpoint copies/casts/errors excluded from timing; half probes are observations only; '
+              'ordinary requested16 computes32; IVP half coefficients/FP32 accumulation/FP64 grid; '
+              'NNA ProfileModel inference remains FP32 in every mode; no hidden-register range claim',flush=True)
+        for code,parameters in cases.items():
+            if only not in (None,'ALL',code): continue
+            fields = ('NNA',) if code=='NNA' else _PACKAGES[code][1]
+            specs = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()),
+                                      closed=code!='NNA') for field in fields)
+            references = {}
+            for bits in (64,32,16):
+                def execute(capture=False):
+                    stream = StreamingAnalysis({'TEST':PRECISIONS},{'TEST':specs},precision=bits,
+                        models={'profile':model},max_bytes=128*1024*1024)
+                    checkpoint = {}
+                    try:
+                        prepared = stream.prepare({'TEST':rows})
+                        output = {field:prepared.features[0,:,index] for index,field in enumerate(fields)}
+                        if capture:
+                            engines = stream.states['TEST']['engines'].values()
+                            for engine in engines:
+                                for name in ('state','parameters','metadata_state','profile_metadata'):
+                                    value = getattr(engine,name,None)
+                                    if value is not None:
+                                        for slot in range(value.numel()):
+                                            checkpoint[name+'['+str(slot)+']'] = value.reshape(-1)[slot:slot+1].detach().cpu().clone()
+                                profile = getattr(engine,'previous_profile',None)
+                                if profile is not None:checkpoint['previous_profile'] = profile.detach().cpu().clone()
+                                tail = engine.tail
+                                if isinstance(tail,torch.Tensor):tail = {'kline':tail}
+                                for target,value in tail.items():
+                                    for column in range(value.shape[1]):
+                                        checkpoint['tail.'+target+'['+str(column)+']'] = value[:,column].detach().cpu().clone()
+                                tail = getattr(engine,'output_tail',None)
+                                if tail is not None:
+                                    for index,field in enumerate(engine.names):
+                                        checkpoint['output_tail.'+field] = tail[index].detach().cpu().clone()
+                        return (output,checkpoint) if capture else output
+                    finally:
+                        stream.clear()
+                timing = self.measure('PRECISION_'+code,bits,count,execute)
+                output,checkpoint = execute(capture=True)
+                output = {name:value.detach().cpu().clone() for name,value in output.items()}
+                observation = dict(output=output,checkpoint=checkpoint)
+                errors = {str(reference_bits):{kind:{name:precision_error(value,references[reference_bits][kind][name])
+                    for name,value in values.items()} for kind,values in observation.items()} for reference_bits in references}
+                print('PRECISION_REPORT',json.dumps(dict(module=code,requested_bits=bits,bars=count,
+                    timing=timing,reference='FP64 GPU / FP32 GPU',checkpoint_scope='completed run only',
+                    output_ranges={name:precision_range(value) for name,value in output.items()},
+                    checkpoint_ranges={name:precision_range(value) for name,value in checkpoint.items()},
+                    errors=errors),sort_keys=True,allow_nan=False),flush=True)
+                if bits!=16:references[bits] = observation
 
     def moving_averages(self):
         """Benchmark both unedited adapter revisions in alternating order on identical inputs."""

@@ -38,18 +38,54 @@
 
 | 계산 영역 | 현재 계약 |
 |---|---|
-| 일반 지표·streaming 분석 | FP32 또는 FP64; `real`은 선택한 분석 dtype |
+| 시스템 엔진 | `enginePrecision`: simulation은 64/32, optimization은 32/16; 탐색 16은 후보 변환 전용 혼합정밀 모드 |
+| 일반 지표·전략 | `analysisPrecision=64/32/16`(탐색은 32/16); 일반 지표 16은 아래 혼합정밀 범위, 전략은 모듈별 native FP16 계약 적용 |
 | 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
-| NNA | 입력·최종 예측의 FP32 계약 유지; Research FP64 simulation의 모델 연산은 FP64, score는 선택한 분석 dtype |
-| 전략 평가 | simulation은 FP16/32/64, optimization은 FP16/32 선택 가능 |
+| NNA | `inferencePrecision=32` 기본, 명시적 16/8; 실제 장치·모델 구현 검증 후 실행하며 64는 거부 |
 | FP16 전략 | 명시적인 native `fp16_source`가 필요; 시장·계정·주문 계산을 전부 FP16으로 바꾸는 기능이 아님 |
 | 누적 평가 통계 | `engine.py`의 별도 FP64 통계 경로 |
 
-FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 입력을 FP16 지표 ABI로 바꾸지 않습니다. FP32 결과를 CPU FP64와 bit 단위로 같다고 간주하면 안 됩니다. 현재 CLI job 준비는 precision을 생략하면 FP32를 전달하고, `resolve_precision()` 자체의 기본값과는 구분됩니다. 재현 실험에서는 precision을 명시합니다.
+`enginePrecision`·`analysisPrecision`·`inferencePrecision`은 독립 선택이며 하위 그룹이 설정상 엔진 등급보다 크면 낮추고 안내합니다. 잘못된 엔진 선택(simulation 16, optimization 64)과 NN 64는 거부합니다. 기존 `precision=16`은 엔진 FP32+지표·전략 FP16 shorthand를 유지하며 새 후보 변환을 켜지 않습니다. 기존 `precision=32/64`도 허용된 실행 종류에서 기본 엔진·분석 등급을 함께 지정하고, 명시한 새 필드는 해당 기본값을 덮어씁니다. NN 기본값은 32입니다.
+
+명시적인 탐색 `enginePrecision=16`은 별도 모드로, 원본 FP64 탐색 행렬을 보존하고 변동 실수 파라미터의 평가용 복사본만 FP16으로 변환합니다. 대상은 `ParameterSpec`에서 고정값이 없고 검색 구간이 있으며 `decimals>0`인 열입니다. 정수·고정 열, 0 이외의 half 정상 범위 밖 값(`abs(value)<2^-14` 또는 `>65504`), 변환 후 검색 경계를 벗어나는 값은 이 변환에서 제외합니다. 이 보호는 후보 변환 단계의 계약이며, 이후 지표·전략 자체가 선언한 FP16 연산 계약을 없애지 않습니다. 가격·수량·주문·잔고·증거금·배정비율·누적 통계는 FP64이며 이 모드가 FP64 탐색 설정을 허용하는 것은 아닙니다. 추가 FP16 배정비율 계산이나 FP16 계좌 계산은 수행하지 않습니다.
+
+관리용 `OptimizationResult.best_parameters`는 원래 검색 격자의 값을 유지합니다. `best_evaluated_parameters`와 개선 기록의 `tradeParams`·`modelParams`는 실제 평가용 값을 사용하며, 저장 경로는 이를 `.tc`·`analysisParameters`로 내보냅니다. 예를 들어 원본 `0.3`은 안전 조건을 만족하면 `0.300048828125`로 평가되므로 재실행에도 후자를 전달해야 합니다. 관리용 값을 대신 사용하거나 다시 소수점 자릿수로 반올림하면 같은 평가를 재현하지 못할 수 있습니다.
+
+엔진 FP64+전략 FP32/16에서는 typed callback bridge가 전략 전용 입력·파라미터와 실제 FP32 상태 연산을 사용합니다. FP16은 해당 모듈의 native half 연산을 FP32 입출력 carrier 안에서 수행하므로 모든 중간값을 half로 일괄 변환하지 않습니다. callback이 받는 가격·계좌 snapshot은 선택한 전략 carrier로 변환되지만, 체결에 사용하는 원본 가격과 엔진 주문·계좌 계산은 FP64를 유지합니다. callback이 결정한 수량·지정가의 정밀도를 엔진이 되돌려 복원하는 것은 아닙니다. 전략 상태 저장 시 FP32 값을 정확히 넓혀 보존하며, 혼합 전략도 구성 callback에 이 경계를 적용합니다. 전략별로 서로 다른 정밀도를 고르는 입력은 없습니다.
+
+재개 signature는 세 그룹을 모두 포함하므로 등급을 바꿔 같은 checkpoint를 이어 쓸 수 없습니다. 메모리 계획은 callback 가격 복사와 엔진·분석 carrier를 각각 반영합니다. 따라서 탐색 엔진 16이 계좌 메모리를 반으로 줄이거나 FP32 엔진보다 빠르다는 보장은 없습니다. GPU의 FP64 실행 지원과 예산도 필요합니다. 임의 `GPUSimulator.evaluate()` 호출은 후보 metadata 없이 이 모드를 켤 수 없으며, 검증된 `SimulationObjective`의 후보 준비 경로를 사용합니다. CPU 일반 엔진·지표는 기존 정밀도를 유지하고 새 두 필드의 선택은 거부하며 신경망 정밀도만 선택합니다.
 
 선택 모듈에 별도의 입력·상태 정밀도 계약이 있으면 해당 공개 metadata와 지원 검증을 따릅니다. 전략 정밀도만 보고 모든 내부 계산 dtype을 같은 형식으로 바꾸지 않습니다.
 
-Research simulation은 CPU 모델을 CPU에, GPU 모델을 CUDA에 직접 생성하며 프로세스 공통 모델 cache를 사용하지 않습니다. FP64 simulation은 동일한 저장 FP32 가중치와 기존 정규화 FP32 입력을 FP64로 승격해 MLP/CNN/RNN을 계산한 뒤 최종 prediction을 FP32로 반환합니다. 기존 CPU FP32 추론과 출력이 달라질 수 있는 명시적 정밀도 변경입니다. Live·학습기·최적화 탐색과 FP16/32 simulation의 FP32 모델 연산은 유지합니다. v1은 원래 6열 interval 입력, v2는 기존 interval/combined 입력 규약을 사용하며 v1에 임의 입력 metadata나 combined scope를 추가하지 않습니다.
+일반 지표의 `analysisPrecision=16`은 전체 분석을 half로 계산하거나 출력 tensor를 half로 저장한다는 뜻이 아닙니다. 현재 적용 범위는 다음과 같으며, FP32/FP64 선택의 기존 수식·합산 순서·반올림은 유지합니다.
+
+| 지표 영역 | 선택 16의 실제 계산·저장 |
+|---|---|
+| SMA·EMA·WMA·VOL·BOL·MST·NES·WOI·MFI·DMIxADX·STS·PSAR·SWING·TPD·MMACD | 기존 FP32 시장 집계·파라미터·수치 연산·출력, continuation 상태 저장 FP64; 별도 half 수식이나 고정 파라미터 일괄 변환 없음 |
+| IVP | 분배 비율·감쇠 계수는 native half 변환. Gaussian 비율은 half 변환하고 그 제곱과 `-0.5` 곱은 native half 연산; 지수 함수 자체는 FP32이고 결과 계수는 half 변환. 거래량 profile 누적·가중 곱·평활 합산은 FP32, 가격 격자·metadata·경계 가격 계산은 FP64 |
+| NNA | 신경망 연산은 독립 `inferencePrecision` 선택을 따르며 일반 지표의 16 선택만으로 half 신경망을 만들지 않음; score 출력 carrier는 FP32 |
+
+탐색 엔진 16이 허용한 변동 실수 파라미터만 앞서 설명한 안전 조건으로 half 변환한 뒤 각 지표에 전달합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 추가로 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다.
+
+분석 입력과 체결 입력은 별도로 보존합니다. 엔진 64 또는 명시적 탐색 엔진 16에서는 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier의 실제 바이트 크기를 반영합니다.
+
+Research는 CPU 모델을 CPU에, GPU 모델을 CUDA에 직접 생성하며 프로세스 공통 모델 cache를 사용하지 않습니다. 엔진 FP64도 신경망은 기본 FP32이고, FP16/8은 별도 명시 선택입니다. 지원하지 않는 장치·모델은 조용히 다른 정밀도로 실행하지 않고 오류를 반환합니다. v1은 원래 6열 interval 입력, v2는 기존 interval/combined 입력 규약을 사용하며 v1에 임의 입력 metadata나 combined scope를 추가하지 않습니다. Live의 추론 경로는 변경하지 않습니다.
+
+CPU는 NN FP16/FP32만 선택하며 FP8은 입력 경계에서도 거부합니다. GPU FP8은 CUDA capability 8.9 이상과 실제 `torch._scaled_mm`를 요구하고, MLP·CNN·RNN 각각의 모델 probe가 성공해야 합니다. 저장된 FP32 가중치는 변경하지 않고 E4M3 가중치와 행별 활성값 scaling으로 native FP8 곱·FP32 누적을 수행합니다. CNN은 padding/unfold+GEMM, RNN은 최대 32시점의 입력 투영과 순차 recurrent GEMM을 사용하며 bias·활성화·pooling은 FP32입니다. FP8 가중치 padding과 생성 중 FP32 변환 공간, 배치 scratch도 예산에 포함합니다. 현재 RTX 3080 Ti(capability 8.6)에서는 명시적 거부가 올바른 결과이며, 이 장치로 FP8 실행 정합성·속도를 검증했다고 해석하면 안 됩니다.
+
+GPU 대화형 입력은 엔진·지표/전략·NN 세 선택만 묻고, 기존 JSON `precision` shorthand는 유지합니다. CLI 확인에는 요청값·최종 선택·하향 사유를 매번 표시하며 하향 안내는 warning 필터와 별도로 출력합니다. `test_gpu_analysis`는 원래 CPU FP32와 현재 CPU FP32, 원래 GPU 방식과 현재 GPU 방식을 각각 정확 비교하고 CPU/GPU 사이의 실제 NN prediction·score 차이도 그대로 기록합니다. 대형 시험의 `ATM_RESEARCH_NNA_STAGES=confirm`은 입력·정규화·추론·점수의 동기화된 진단 시간을 추가하며 일반 성능 실행 시간과 구분합니다. 실제 점수 불일치에 대한 기존 정확 단언을 느슨하게 바꾸지 않습니다.
+
+다음은 job/시뮬레이션 입력의 정밀도 필드 예시입니다. 나머지 필수 시장·전략 설정은 기존 입력 규격을 따릅니다. Python 평가 API에서는 각각 `engine_precision`·`analysis_precision`·`inference_precision`을 사용합니다.
+
+| 실행·입력 예시 | 적용되는 엔진 / 지표·전략 / NN | 실제 엔진 수치 경계 |
+|---|---|---|
+| GPU simulation `{ "enginePrecision": 64, "analysisPrecision": 32, "inferencePrecision": 16 }` | 64 / 32 / 16 | FP64 체결·계좌 + FP32 callback + 지원되는 FP16 NN |
+| GPU simulation `{ "enginePrecision": 32, "analysisPrecision": 64, "inferencePrecision": 32 }` | 32 / 32 / 32, 분석 하향 안내 | 기존 FP32 체결·계좌, 누적 평가 통계 FP64 |
+| optimization `{ "enginePrecision": 16, "analysisPrecision": 32, "inferencePrecision": 32 }` | 16 / 16 / 16, 두 하향 안내 | 후보만 선택적 FP16 변환, 체결·계좌 FP64 |
+| optimization `{ "precision": 16 }` | 32 / 16 / 32 | 기존 shorthand; 체결·계좌 FP32, 새 후보 변환 없음 |
+| GPU simulation `{ "enginePrecision": 64, "analysisPrecision": 16, "inferencePrecision": 8 }` | 64 / 16 / 8 | 실제 FP8 장치·모델 지원 확인이 추가로 필요 |
+
+현재 신규 경계 회귀 3건은 실행 담당자의 통과 보고를 확인했습니다. `test_gpu_simulation`의 설정 상한·legacy 호환 검사와 FP32 callback 상태/FP64 체결 가격·수량/재개 등급 변경 거부 검사, `test_parameter_optimizer`의 후보 원본 보존·실제 평가값 기록·GPU64+전략16 재평가 점수 일치 검사입니다. 이 사례에는 실제 NN forward가 없으므로 NN 16/8 추론 성공을 뜻하지 않습니다. 전체 기존 두 모듈 회귀, 모든 등록·혼합 전략과 세 정밀도 조합의 실데이터 검증, 실제 FP8 장치의 추론 및 성능·peak 메모리 수치는 이 3건으로 확인하지 않았습니다. 위 표는 해석 규칙이며 성능 실측표가 아닙니다.
 
 ### CUDA 실행
 
@@ -311,7 +347,7 @@ standalone `Simulation`은 같은 계좌 안에서 종목별로 다른 등록 �
 
 `tradeConfigurations`에 두 거래 설정을, `currencyAnalysisConfigurations`에 두 분석 설정을 각각 정의합니다. 같은 전략을 여러 종목에 적용하면서 `nSamples` 등 분석 파라미터만 다르게 설정해도 됩니다. 각 전략이 요청한 interval·analysisCode가 해당 종목의 분석 설정에서 명확하게 활성화되어 있어야 합니다. CPU 원본 Simulation은 빈 분석 설정을 허용하지 않으므로 CPU 대조에도 유효한 분석 설정을 제공합니다.
 
-계좌는 공통 quote asset 하나를 사용하며 `positions`의 `assumedRatio` 합은 1이어야 합니다. 시장 timestamp와 종목 순서를 유지하고, 구간 재개 중에 전략·파라미터·분석 설정을 바꾸면 안 됩니다. 정밀도는 시뮬레이션 전체에 FP16/32/64 중 하나를 지정하며 FP16에서는 모든 선택 전략에 명시적 구현이 필요합니다. 종목별 상태와 입력 순서를 유지한 채 실제 등록 callback을 호출하고, TARGET의 기존 처리 순서와 persistent 주문의 수명을 각각 보존합니다. 분석 폭이 다른 혼합은 callback에 원래 선언 폭을 전달하기 위한 별도 GPU 입력 공간을 사용하므로 기존 메모리 예산 검증도 적용됩니다.
+계좌는 공통 quote asset 하나를 사용하며 `positions`의 `assumedRatio` 합은 1이어야 합니다. 시장 timestamp와 종목 순서를 유지하고, 구간 재개 중에 전략·파라미터·분석 설정과 세 정밀도 그룹을 바꾸면 안 됩니다. 지표·전략 FP16에서는 모든 선택 전략에 명시적 구현이 필요합니다. 종목별 상태와 입력 순서를 유지한 채 실제 등록 callback을 호출하고, TARGET의 기존 처리 순서와 persistent 주문의 수명을 각각 보존합니다. 분석 폭이나 엔진·전략 carrier가 다른 혼합은 원래 callback 폭·계산 타입을 위한 별도 GPU 입력 공간이 필요하므로 메모리 예산 검증도 적용됩니다.
 
 `target`은 종목별 외부 입력을 반드시 제공하고 `sma`는 각 종목의 명시적 `nSamples`를 사용합니다. 두 전략은 종합분석 설정을 소비하지 않습니다. interval NNA 모델은 `analysisScope='interval'`이고 분석 입력의 intervalID가 NNA 설정 interval과 같아야 하며, `combined` scope 모델은 종합분석에 설정합니다. CPU 대조는 실제 CPU 구현이 설치된 전략에 한합니다.
 

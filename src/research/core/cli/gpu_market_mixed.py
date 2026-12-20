@@ -96,12 +96,15 @@ def build_local_sma(job, prices, analysis, raw_by_symbol):
     """Recalculate only SMA rows; retain the supplied other registered inputs."""
     from .gpu_market import build_sma_analysis
     symbols = tuple(job['input']['symbols'])
+    from .gpu_jobs import _job_precision_groups
+    groups=_job_precision_groups(job['input'],job['kind'])
     children = {}
     limit = job['input'].get('memoryLimitMiB', 1024) * 1024 * 1024
     for symbol, raw in raw_by_symbol.items():
         index = symbols.index(symbol)
         children[symbol] = build_sma_analysis(raw.unsqueeze(0), prices[index:index+1],
-            [job['configs'][index]], [symbol], limit // len(symbols), execution_scope=job.get('_executionScope'))
+            [job['configs'][index]], [symbol], limit // len(symbols), execution_scope=job.get('_executionScope'),
+            analysis_precision=groups.analysis)
     def build(parameters, *, should_stop=None):
         result = analysis.clone()
         for symbol, child in children.items():
@@ -171,6 +174,8 @@ class SelectedMarketBuilder:
         import torch
         self.job, self.raw, self.precisions, self.bindings = job, raw, precisions, bindings
         self.models, self.registry, self.max_bytes = models, registry, max_bytes
+        from .gpu_jobs import _job_precision_groups
+        self.groups=_job_precision_groups(job['input'],job['kind'])
         self.symbols = tuple(raw)
         self.timestamps = tuple(sorted(raw[self.symbols[0]]['kline']))
         self.shape, self.device = (len(self.symbols), len(self.timestamps), 4), torch.device('cuda')
@@ -195,7 +200,7 @@ class SelectedMarketBuilder:
             settings, features, combined = self._resolve({symbol: {} for symbol in self.symbols})
             preparation = _preparation_features(feature for symbol in self.symbols for feature in
                                 _dependencies(features[symbol], settings[symbol], combined[symbol]))
-            self.context = prepare_market(raw, precisions, preparation, precision=job['input']['precision'],
+            self.context = prepare_market(raw, precisions, preparation, precision=self.groups.analysis,engine_precision=self.groups.engine,
                 max_bytes=max_bytes, analysis_parameters=settings, models=models,
                 include_depth=job['input'].get('considerSlippage', False))
             self.history = MarketAnalysisBuilder(self.context, raw, registry=registry,
@@ -226,7 +231,7 @@ class SelectedMarketBuilder:
             name = self.bindings[symbol].name
             if name == 'sma':
                 sma = values[index, :, 0].clone()
-                values[index, :, 0] = torch.where(prices[index, :, 3] >= sma, 1.0, -1.0)
+                values[index, :, 0] = torch.where(prices[index, :, 3].to(dtype=values.dtype) >= sma, 1.0, -1.0)
                 values[index, :, 1] = torch.isfinite(sma).to(values.dtype)
             elif name == 'target':
                 times, external = self.external[symbol]
@@ -270,7 +275,7 @@ class SelectedMarketBuilder:
             settings, features, combined = self._resolve(parameters)
             provider = StreamingMarketAnalysis(self.raw, self.precisions, features_by_symbol=features,
                 analysis_parameters=settings, models=self.models, registry=self.registry, combined=combined,
-                precision=self.job['input']['precision'], device=self.device, max_bytes=self.max_bytes,
+                precision=self.groups.analysis,engine_precision=self.groups.engine,device=self.device,max_bytes=self.max_bytes,
                 include_depth=self.job['input'].get('considerSlippage', False),
                 partial_limit_fills=self.job['input'].get('partialLimitFills', False))
             iterator = provider.iter_chunks(chunk_bars=chunk_bars, should_stop=should_stop)
@@ -304,6 +309,8 @@ def load_market(job, ipc, should_stop=None):
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
     data = job['input']
+    from .gpu_jobs import _job_precision_groups
+    groups=_job_precision_groups(data,job.get('kind','optimization'))
     market = validate_market(data, streaming=job.get('kind')=='optimization' and job['_strategy'].continuation_safe)
     specs = job.get('_strategySpecs') or _resolve_strategies(data, job['project'])[1]
     parameter_specs = tuple(ParameterSpec(**entry) for entry in data.get('parameterSpecs', ()))
@@ -318,7 +325,7 @@ def load_market(job, ipc, should_stop=None):
         (('nnCode', configuration['nnCode']),)) for index, configuration in enumerate(configuration
         for entries in combined.values() for configuration in entries.values() if configuration['analysisType'] == 'NNA'))
     allocated = torch.cuda.memory_allocated()
-    models = load_nna_models(job['project'], model_features, analysis_parameters=settings,
+    models = load_nna_models(job['project'], model_features, analysis_parameters=settings,inference_precision=groups.inference,
                              include_configured=any(combined.values()))
     model_bytes = torch.cuda.memory_allocated() - allocated
     for configurations in combined.values():
@@ -348,7 +355,7 @@ def load_market(job, ipc, should_stop=None):
     from ..simulation.gpu.streaming import supports_streaming
     eligible = supports_streaming({symbol:tuple(feature for feature in _dependencies(
         binding.features({}, width), settings[symbol], combined[symbol]) if feature.source != 'combined')
-        for symbol, binding in bindings.items()}, models=models, analysis_parameters=settings, precision=32)
+        for symbol, binding in bindings.items()}, models=models, analysis_parameters=settings, precision=groups.analysis)
     stream = (job.get('kind') == 'optimization' and (end - start) // 60 > 43200 and
               job['_strategy'].continuation_safe and eligible)
     if (end - start) // 60 > 43200 and not stream:

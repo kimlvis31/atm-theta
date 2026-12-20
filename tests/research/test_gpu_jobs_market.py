@@ -121,6 +121,228 @@ class AnalysisBindingTests(unittest.TestCase):
             self.assertIsNotNone(result.best_metrics)
 
 class MarketTests(unittest.TestCase):
+    def test_ivp_does_not_change_ordinary_higher_aggregation_in_any_market_path(self):
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.optimization.streaming_market_analysis import StreamingMarketAnalysis
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from research.core.simulation.gpu.nna import market_windows
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows,PRECISIONS
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        raw = {'BTC':marketRows(61)}
+        for index,row in enumerate(raw['BTC']['kline'].values()):row[7] = 100000.1+index*.017
+        field = _PACKAGES['MFI'][1][-1]
+        normal = (FeatureSpec('forming',2,'indicator',field,'MFI',(('nSamples',2),),closed=False),
+            FeatureSpec('completed',2,'indicator',field,'MFI',(('nSamples',2),)),
+            FeatureSpec('volume',2,'kline',7,closed=False))
+        params = dict(nSamples=3,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        protected = (FeatureSpec('grid',2,'indicator','NB4','IVP',tuple(params.items()),closed=False),
+                     FeatureSpec('closed_grid',2,'indicator','NB5','IVP',tuple(params.items())))
+        class Model:
+            def __init__(self,ivp):self.ivp = ivp
+            def getNKlines(self):return 2
+            def getInputs(self):
+                return [dict(source='analysis',target='MFI_0',field=field,intervalID=2,normalization='none'),
+                    dict(source='aggregated',target='kline',field='VOLBASE',intervalID=2,normalization='none')] + ([
+                    dict(source='analysis',target='IVP',field='NB4',intervalID=2,normalization='none')] if self.ivp else [])
+        settings = {'BTC':{2:{'MFI_0':dict(nSamples=2),'IVP':params}}}
+        precision = {'BTC':PRECISIONS}
+        for bits in (16,32,64):
+            with self.subTest(precision=bits):
+                def streaming(features):
+                    return StreamingAnalysis(precision,{'BTC':features},precision=bits,engine_precision=64,max_bytes=64*2**20)
+                baseline,grid = streaming(normal),streaming(protected)
+                context = history = plain = None
+                try:
+                    expected,ivp_expected = baseline.prepare(raw),grid.prepare(raw)
+                    context = prepare_market(raw,precision,normal+protected,precision=bits,engine_precision=64,
+                        max_bytes=64*2**20,models={'window':Model(True)},analysis_parameters=settings)
+                    plain = prepare_market(raw,precision,normal,precision=bits,engine_precision=64,
+                        max_bytes=64*2**20,models={'window':Model(False)},analysis_parameters=settings)
+                    history = MarketAnalysisBuilder(context,raw)
+                    generic = context.build_features({'BTC':normal+protected})
+                    cached = history.build_features({'BTC':normal+protected})
+                    for actual in (generic,cached):
+                        torch.testing.assert_close(actual[:,:,:len(normal)],expected.features,rtol=0,atol=0,equal_nan=True)
+                        torch.testing.assert_close(actual[:,:,len(normal):],ivp_expected.features,rtol=0,atol=0,equal_nan=True)
+                    if bits!=64:
+                        ordinary = context.prefix('BTC',2,28)['kline'][:,7]
+                        original = context.prefix('BTC',2,28,ivp=True)['kline'][:,7]
+                        self.assertEqual(original.dtype,torch.float64)
+                        self.assertFalse(torch.equal(ordinary,original.float()))
+                    indices = (9,14,27,44,60)
+                    windows = market_windows(context,'BTC',context.models['window'],indices)
+                    normal_windows = market_windows(plain,'BTC',plain.models['window'],indices)
+                    torch.testing.assert_close(windows[:,:,:2],normal_windows,rtol=0,atol=0,equal_nan=True)
+                    self.assertTrue(bool(torch.isfinite(windows[:,:,2]).any()))
+                    for size in (17,61):
+                        provider = StreamingMarketAnalysis(raw,precision,features_by_symbol={'BTC':normal+protected},
+                            precision=bits,engine_precision=64,max_bytes=64*2**20)
+                        begin = 0
+                        for chunk in provider.iter_chunks(chunk_bars=size):
+                            end = begin+len(chunk.timestamps)
+                            torch.testing.assert_close(chunk.features[:,:,:len(normal)],expected.features[:,begin:end],rtol=0,atol=0,equal_nan=True)
+                            torch.testing.assert_close(chunk.features[:,:,len(normal):],ivp_expected.features[:,begin:end],rtol=0,atol=0,equal_nan=True)
+                            torch.testing.assert_close(chunk.prices,expected.prices[:,begin:end],rtol=0,atol=0)
+                            begin = end
+                            del chunk
+                        self.assertEqual(begin,61)
+                finally:
+                    baseline.clear();grid.clear()
+                    if history is not None:history.clear()
+                    if context is not None:context.clear()
+                    if plain is not None:plain.clear()
+
+    def test_fp16_ordinary_indicators_keep_fp32_arithmetic_and_large_fields(self):
+        import torch
+        from research.core.simulation.gpu.analysis import _PACKAGES
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows,PRECISIONS
+        from test_gpu_indicator_profile import settings
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        raw = marketRows(96)
+        origin = 1719792000
+        raw = {name:{timestamp+origin:[row[0]+origin,row[1]+origin,*row[2:]]
+                     for timestamp,row in table.items()} for name,table in raw.items()}
+        cases = {code:parameters for code,parameters in settings().items() if code not in ('IVP','NNA')}
+        features = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(parameters.items()))
+            for code,parameters in cases.items() for field in _PACKAGES[code][1])
+        self.assertEqual(len(cases),15)
+        outputs = []
+        for bits in (16,32):
+            engine = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=bits,max_bytes=64*2**20)
+            try:
+                values = engine.prepare({'BTC':raw}).features
+                self.assertEqual(values.dtype,torch.float32)
+                outputs.append(values)
+            finally:engine.clear()
+        torch.testing.assert_close(outputs[0],outputs[1],rtol=0,atol=0,equal_nan=True)
+        column = next(index for index,feature in enumerate(features) if feature.name=='SWING_LSTIMESTAMP')
+        timestamps = outputs[0][0,:,column]
+        timestamps = timestamps[torch.isfinite(timestamps)]
+        self.assertGreater(len(timestamps),0)
+        self.assertTrue(bool((timestamps>torch.finfo(torch.float16).max).all()))
+
+    def test_research_inference_cache_tracks_precision_weights_and_rejects_forward_hooks(self):
+        from types import SimpleNamespace
+        import torch
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import ResearchInferenceModel
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        metadata = dict(formatVersion=2,neuralNetworkType='MLP',nKlines=2,hiddenSize=3,analysisScope='interval',
+            inputs=[dict(source='raw',target='kline',field='CLOSEPRICE',normalization='minmax')])
+        weights = createModel(metadata).eval()
+        model = ResearchInferenceModel(weights,2,'cpu',32)
+        context = SimpleNamespace(symbols=('BTC',),max_bytes=4096,precisions={'BTC':{}},analysis_parameters={},
+            models={'saved':model},precision=32,prices=torch.zeros((1,4,4)),timestamps=(0,60,120,180))
+        history = MarketAnalysisBuilder(context,{'BTC':{}})
+        self.assertTrue(history.model_cache_safe(model))
+        first = history._prediction_key('BTC',{'nnCode':'saved'})
+        self.assertEqual(first,history._prediction_key('BTC',{'nnCode':'saved'}))
+        model._input_compute_dtype = torch.float16
+        self.assertNotEqual(first,history._prediction_key('BTC',{'nnCode':'saved'}))
+        model._input_compute_dtype = torch.float32
+        with torch.no_grad():weights.output.bias.add_(.1)
+        self.assertNotEqual(first,history._prediction_key('BTC',{'nnCode':'saved'}))
+        handle = weights.hidden.register_forward_hook(lambda module,args,result:result)
+        try:self.assertFalse(history.model_cache_safe(model))
+        finally:handle.remove()
+        model.forward = lambda value:value
+        self.assertFalse(history.model_cache_safe(model))
+        del model.forward
+        self.assertTrue(history.model_cache_safe(model))
+        weights.train()
+        self.assertFalse(history.model_cache_safe(model))
+        history.clear()
+
+    def test_engine_price_depth_dtype_preserves_raw_values_without_promoting_analysis(self):
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.optimization.streaming_market_analysis import StreamingMarketAnalysis
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows,PRECISIONS
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        raw = {'BTC':marketRows(73)}
+        for row in raw['BTC']['kline'].values():
+            for column in range(2,6):row[column]+=100000.123456789
+        for row in raw['BTC']['depth'].values():
+            for column in range(2,14):row[column]+=100000.123456789
+        features = (FeatureSpec('raw',0,'kline',5),
+            FeatureSpec('average',0,'indicator','SMA','SMA',(('nSamples',5),)),
+            FeatureSpec('higher',2,'kline',5),FeatureSpec('time',0,'timestamp',0,closed=False))
+        expected_prices = torch.tensor([[row[2:6] for row in raw['BTC']['kline'].values()]],dtype=torch.float64,device='cuda')
+        expected_depth = torch.tensor([[row[2:14]+[row[15]] for row in raw['BTC']['depth'].values()]],dtype=torch.float64,device='cuda')
+        self.assertFalse(torch.equal(expected_prices,expected_prices.float().double()))
+        for bits,engine_bits in ((16,16),(32,64),(64,64)):
+            with self.subTest(analysis=bits,engine=engine_bits):
+                base = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,max_bytes=64*2**20)
+                context = prepare_market(raw,{'BTC':PRECISIONS},features,precision=bits,engine_precision=engine_bits,
+                                         include_depth=True,max_bytes=64*2**20)
+                history = MarketAnalysisBuilder(context,raw)
+                stream = StreamingAnalysis({'BTC':PRECISIONS},{'BTC':features},precision=bits,
+                    engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
+                try:
+                    expected = base.build_features({'BTC':features})
+                    torch.testing.assert_close(context.prices,expected_prices,rtol=0,atol=0)
+                    torch.testing.assert_close(context.depth,expected_depth,rtol=0,atol=0)
+                    torch.testing.assert_close(context.build_features({'BTC':features}),expected,rtol=0,atol=0,equal_nan=True)
+                    cached = history.build_features({'BTC':features})
+                    self.assertEqual(cached.dtype,torch.float64 if bits==64 else torch.float32)
+                    torch.testing.assert_close(cached,expected,rtol=0,atol=0,equal_nan=True)
+                    actual = stream.prepare(raw)
+                    self.assertEqual(actual.features.dtype,cached.dtype)
+                    torch.testing.assert_close(actual.prices,expected_prices,rtol=0,atol=0)
+                    torch.testing.assert_close(actual.depth,expected_depth,rtol=0,atol=0)
+                    torch.testing.assert_close(actual.features,expected,rtol=0,atol=0,equal_nan=True)
+                    provider = StreamingMarketAnalysis(raw,{'BTC':PRECISIONS},features_by_symbol={'BTC':features},
+                        precision=bits,engine_precision=engine_bits,include_depth=True,max_bytes=64*2**20)
+                    begin = 0
+                    for chunk in provider.iter_chunks(chunk_bars=19):
+                        end = begin+len(chunk.timestamps)
+                        torch.testing.assert_close(chunk.prices,expected_prices[:,begin:end],rtol=0,atol=0)
+                        torch.testing.assert_close(chunk.depth,expected_depth[:,begin:end],rtol=0,atol=0)
+                        torch.testing.assert_close(chunk.features,expected[:,begin:end],rtol=0,atol=0,equal_nan=True)
+                        begin = end
+                        del chunk
+                    self.assertEqual(begin,len(base.timestamps))
+                finally:
+                    stream.clear();history.clear();context.clear();base.clear()
+
+    def test_legacy_nna_prediction_keys_and_direct_inputs_keep_the_feature_interval(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        import torch
+        from common.neural_networks.inference import createModel
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.nna_inference import ResearchInferenceModel
+        from research.core.simulation.gpu.pipeline import PreparedMarket
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        model = ResearchInferenceModel(createModel(dict(formatVersion=1,neuralNetworkType='MLP',nKlines=2,hiddenSize=3)).eval(),
+                                       2,'cpu',32)
+        context = SimpleNamespace(symbols=('BTC',),max_bytes=4096,precisions={'BTC':{}},analysis_parameters={},
+            models={'saved':model},precision=32,prices=torch.zeros((1,4,4)),timestamps=(0,60,120,180))
+        history = MarketAnalysisBuilder(context,{'BTC':{}})
+        features = tuple(FeatureSpec('legacy_'+str(interval),interval,'indicator','NNA','NNA',
+                         (('nnCode','saved'),('alpha',.5),('beta',2)),closed=False) for interval in (0,2))
+        try:
+            parameters = tuple(history._nna_parameters(feature) for feature in features)
+            self.assertEqual(tuple(value['_legacy_interval'] for value in parameters),(0,2))
+            self.assertNotEqual(history._prediction_key('BTC',parameters[0]),history._prediction_key('BTC',parameters[1]))
+            direct = PreparedMarket(context.symbols,context.timestamps,context.prices,{'BTC':{}},context.precisions,
+                32,4096,{},context.models,None)
+            with mock.patch('research.core.simulation.gpu.nna.precompute_market_nna',
+                            return_value={'NNA':torch.zeros(4)}) as scoring:
+                direct.build_features({'BTC':features})
+            self.assertEqual(tuple(call.args[2]['_legacy_interval'] for call in scoring.call_args_list),(0,2))
+            self.assertTrue(all('_legacy_interval' not in dict(feature.parameters) for feature in features))
+        finally:history.clear()
+
     def test_short_market_keeps_uncompleted_higher_bars_missing_and_rejects_empty_raw(self):
         import torch
         from common import constants
@@ -1051,7 +1273,7 @@ class NNAHigherWindowVectorizationTests(unittest.TestCase):
             interval=0 if spec['source']=='raw' else spec['intervalID']
             field=_fieldIndexes(spec['target'])[spec['field'].upper()] if spec['source'] in ('raw','aggregated') else spec['field']
             for row,index in enumerate(indices):
-                tables=context.prefix('TEST',interval,index)
+                tables=context.prefix('TEST',interval,index,ivp=spec['source']=='analysis' and spec['target'].split('_')[0]=='IVP')
                 if spec['source'] in ('raw','aggregated'):
                     vector=tables[spec['target']][:,field]
                 else:

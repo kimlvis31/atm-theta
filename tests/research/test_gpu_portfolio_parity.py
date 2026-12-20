@@ -609,8 +609,8 @@ class ResearchLegacyNNAStreamingTests(unittest.TestCase):
             with torch.random.fork_rng(devices=[]):
                 torch.random.default_generator.manual_seed(7149)
                 metadata['stateDict'] = createModel(metadata).state_dict()
-            cpu = create_research_inference_model(metadata, device='cpu', precision=64)
-            gpu = create_research_inference_model(metadata, device='cuda', precision=64)
+            cpu = create_research_inference_model(metadata, device='cpu', precision=32)
+            gpu = create_research_inference_model(metadata, device='cuda', precision=32)
             self.assertEqual(cpu.getDevice(), 'cpu')
             self.assertEqual(torch.device(gpu.getDevice()).type, 'cuda')
             self.assertIsNone(cpu.getInputs())
@@ -660,7 +660,6 @@ class ResearchLegacyNNAStreamingTests(unittest.TestCase):
                     whole = StreamingAnalysis({'TEST': PRECISIONS}, specs, precision=64, models={'legacy': gpu})
                     try:
                         actual = whole.prepare({'TEST': raw}).features
-                        torch.testing.assert_close(actual.cpu(), reference, rtol=0, atol=0, equal_nan=True)
                         parts, begin = [], 0
                         times = tuple(raw['kline'])
                         for end in (1, 3, 7, 13, 20, 31, 64, 145):
@@ -668,7 +667,17 @@ class ResearchLegacyNNAStreamingTests(unittest.TestCase):
                                      for target, table in raw.items()}
                             parts.append(stream.prepare({'TEST': chunk}).features)
                             begin = end
-                        torch.testing.assert_close(torch.cat(parts, dim=1).cpu(), reference, rtol=0, atol=0, equal_nan=True)
+                        chunked=torch.cat(parts,dim=1)
+                        torch.testing.assert_close(chunked,actual,rtol=0,atol=0,equal_nan=True)
+                        observed=actual.cpu()
+                        same=(observed==reference)|(observed.isnan()&reference.isnan())
+                        finite=observed.isfinite()&reference.isfinite()
+                        import json
+                        print('RESEARCH_NNA_LEGACY_FP32 '+json.dumps(dict(network=network,edge_cases=edge_cases,
+                            mismatches=int((~same).sum()),mismatch_ratio=float((~same).sum())/same.numel(),
+                            maximum=float((observed[finite]-reference[finite]).abs().max()) if bool(finite.any()) else 0.,
+                            original_gpu_chunks_equal=True)),flush=True)
+                        torch.testing.assert_close(observed,reference,rtol=0,atol=0,equal_nan=True)
                     finally:
                         stream.clear()
                         whole.clear()

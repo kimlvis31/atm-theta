@@ -27,7 +27,7 @@ def _validate(data):
     inputs._object(data, 'batch', ('batchCode', 'baseSimulation', 'strategies'))
     code = inputs._name(data['batchCode'], 'batchCode')
     base = data['baseSimulation']
-    inputs._object(base, 'baseSimulation', inputs._FIELDS)
+    inputs._object(base,'baseSimulation',inputs._FIELDS,optional=inputs._OPTIONAL_FIELDS)
     strategies = data['strategies']
     if type(strategies) is not list or not 1 <= len(strategies) <= MAX_RUNS:
         raise ValueError('strategies: provide 1-100 strategy entries')

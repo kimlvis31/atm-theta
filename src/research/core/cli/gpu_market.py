@@ -323,7 +323,9 @@ def load_market(job, ipc, should_stop=None):
              (data['data']['market']['simulationRange'][1] - data['data']['market']['simulationRange'][0]) // 60 > 43200)):
         from .gpu_market_mixed import load_market as load_selected_market
         return load_selected_market(job, ipc, should_stop=should_stop)
-    selectedPrecision = resolve_precision(job.get('kind', 'simulation'), data.get('precision', 32))
+    from .gpu_jobs import _job_precision_groups
+    groups=_job_precision_groups(data,job.get('kind','simulation'))
+    selectedPrecision = groups.analysis
     market = validate_market(data)
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
@@ -372,7 +374,7 @@ def load_market(job, ipc, should_stop=None):
         allocationStart = torch.cuda.memory_allocated()
         modelOptions = {'analysis_parameters': {symbol: settings for symbol in data['symbols']},
                         'include_configured': True} if hasCombined else {}
-        models = load_nna_models(job['project'], modelFeatures, **modelOptions)
+        models = load_nna_models(job['project'], modelFeatures,inference_precision=groups.inference, **modelOptions)
         modelBytes = torch.cuda.memory_allocated() - allocationStart
         for configuration in combined.values():
             if configuration['analysisType'] != 'NNA':
@@ -430,7 +432,7 @@ def load_market(job, ipc, should_stop=None):
         from ..simulation.gpu.pipeline import prepare_market
         from ..optimization.market_analysis import MarketAnalysisBuilder
         binding = AnalysisParameterBinding(spec.features, market.get('analysisSettings', {}), combined)
-        context = prepare_market(raw, precisions, preparationFeatures, precision = selectedPrecision, max_bytes = analysisLimit,
+        context = prepare_market(raw, precisions, preparationFeatures, precision = selectedPrecision,engine_precision=groups.engine,max_bytes = analysisLimit,
                                  include_depth = data.get('considerSlippage', False),
                                  analysis_parameters = analysisParameters, models = models)
         history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']),
@@ -488,7 +490,7 @@ def load_market(job, ipc, should_stop=None):
     if data.get('considerSlippage', False):
         from types import SimpleNamespace
         from ..simulation.gpu.pipeline import prepare_market
-        context = prepare_market(raw, precisions, selectedFeatures, precision = selectedPrecision, max_bytes = analysisLimit,
+        context = prepare_market(raw, precisions, selectedFeatures, precision = selectedPrecision,engine_precision=groups.engine,max_bytes = analysisLimit,
                                  include_depth = True, analysis_parameters = analysisParameters, models = models)
         job['_depth'] = context.depth
         result = SimpleNamespace(prices = context.prices, features = context.build_features(
@@ -496,7 +498,7 @@ def load_market(job, ipc, should_stop=None):
         result.timestamps = context.timestamps
         context.clear()
     else:
-        result = build_analysis(raw, precisions, selectedFeatures, precision=selectedPrecision, max_bytes=analysisLimit,
+        result = build_analysis(raw, precisions, selectedFeatures, precision=selectedPrecision,engine_precision=groups.engine,max_bytes=analysisLimit,
                                 analysis_parameters = analysisParameters, models = models)
     if hasattr(result, 'timestamps'):
         job['_timestamps'] = torch.tensor(result.timestamps, dtype = torch.int64, device = result.prices.device)
@@ -507,19 +509,21 @@ def load_market(job, ipc, should_stop=None):
     builder = None
     if data['strategy'] == 'sma':
         symbols = tuple(raw)
-        tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda', dtype=result.prices.dtype) for symbol in symbols])
+        tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda',
+            dtype=torch.float64 if selectedPrecision==64 else torch.float32) for symbol in symbols])
         builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, limit,
-                                     execution_scope=job.get('_executionScope'))
+                                     execution_scope=job.get('_executionScope'),analysis_precision=selectedPrecision)
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
-def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None):
+def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None):
     from collections import OrderedDict
     from threading import Lock
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
     from ..simulation.gpu.streaming import IndicatorContinuation
     symbols = tuple(symbols)
-    dataPrecision = 64 if prices.dtype == torch.float64 else 32
+    dataPrecision = (64 if prices.dtype == torch.float64 else 32) if analysis_precision is None else analysis_precision
+    analysis_dtype=torch.float64 if dataPrecision==64 else torch.float32
     caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=dataPrecision, max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
     histories = [OrderedDict() for symbol in symbols]
     sizes = [0 for symbol in symbols]
@@ -556,7 +560,8 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                 sizes[index] += size
         if sma.is_cuda:
             sma.record_stream(torch.cuda.current_stream(prices.device))
-        return torch.stack((torch.where(prices[index,:,3]>=sma,1.0,-1.0),torch.isfinite(sma).to(prices.dtype)),dim=-1)
+        return torch.stack((torch.where(prices[index,:,3].to(dtype=analysis_dtype)>=sma,1.0,-1.0),
+                            torch.isfinite(sma).to(analysis_dtype)),dim=-1).to(dtype=analysis_dtype)
 
     def calculate(parameters, *, should_stop=None):
         nonlocal streams

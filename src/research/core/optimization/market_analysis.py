@@ -1,6 +1,7 @@
 """Bounded immutable histories with explicitly independent CUDA preparation."""
 from collections import OrderedDict
 from dataclasses import replace
+import inspect
 import threading
 
 import torch
@@ -18,9 +19,11 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
     def __init__(self, context, symbol, features, max_bytes):
         self.prepared_state = context.states[symbol]
         self.prepared_timestamps = context.timestamps
+        self.prepared_prices = context.prices[context.symbols.index(symbol)]
         super().__init__({symbol: context.precisions[symbol]}, {symbol: features},
             analysis_parameters={symbol: context.analysis_parameters.get(symbol, {})},
-            precision=context.precision, device=context.prices.device, max_bytes=max_bytes)
+            precision=context.precision, device=context.prices.device, max_bytes=max_bytes,
+            engine_precision=inspect.getattr_static(context,'engine_precision',None))
 
     def _pack_market(self, raw, specs, timestamps):
         from ..simulation.gpu.analysis import _REQUIRED, _TABLE_COLUMNS
@@ -35,7 +38,8 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
             raise MemoryError('Prepared streaming input exceeds the configured memory budget')
         # PreparedMarket validated timestamp/source/closed rows and owns these
         # tensors throughout the search. Kernels read them without mutation.
-        tables = {name: self.prepared_state['tensors'][name].to(
+        inputs = self.prepared_state['ivp_tensors'] if ivp else self.prepared_state['tensors']
+        tables = {name: inputs[name].to(
             dtype=torch.float64 if ivp and name == 'kline' else self.dtype) for name in required}
         return tables, {name: self.prepared_state['sources'][name] for name in required}
 
@@ -56,6 +60,7 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
         self.first_timestamp = timestamps[0]
         tables,sources = self._pack_market(raw_by_symbol[symbol],self.features[symbol],timestamps)
         prices,features,depth = self._prepare_symbol(symbol,raw_by_symbol[symbol],timestamps,tables,sources,{})
+        prices = self.prepared_prices
         self.last_timestamp = timestamps[-1]
         # These are single-symbol views of the exact module-owned buffers.
         # Avoid allocating a second full history merely to add its symbol axis.
@@ -82,6 +87,7 @@ class MarketAnalysisBuilder:
     def __init__(self, context, raw, *, registry=None, combined=None, execution_scope=None):
         from ..simulation.gpu.market_input import DenseMarketTable, array_payload
         self.context, self.raw = context, {}
+        self.dtype = torch.float64 if context.precision==64 else torch.float32
         # Pack the read-only host input once across all parameter groups.
         for symbol, tables in raw.items():
             self.raw[symbol] = {}
@@ -123,14 +129,23 @@ class MarketAnalysisBuilder:
     @staticmethod
     def model_cache_safe(model):
         from common.neural_networks.inference import _InferenceModel, _Model
+        from ..simulation.nna_inference import ResearchInferenceModel
+        from ..simulation.nna_fp8 import FP8Model, _FP8Linear
         marker = getattr(model, 'optimization_cache_safe', None)
         if marker is True:
             return True
-        if marker is False or type(model) is not _InferenceModel or 'forward' in vars(model):
+        if marker is False or type(model) not in (_InferenceModel,ResearchInferenceModel) or any(
+                name in vars(model) for name in ('forward','getInputs','getDevice','getNKlines','getAnalysisScope','getMinInterval')):
             return False
         weights = getattr(model,'_InferenceModel__model',None)
-        return (type(weights) is _Model and not weights.training and 'forward' not in vars(weights) and
-                not weights._forward_hooks and not weights._forward_pre_hooks and
+        allowed = (_Model,FP8Model) if type(model) is ResearchInferenceModel else (_Model,)
+        if type(weights) not in allowed:
+            return False
+        known_modules = (_Model,FP8Model,_FP8Linear,torch.nn.Linear,torch.nn.Conv1d,torch.nn.RNN)
+        hooks = torch.nn.modules.module
+        return (not hooks._global_forward_hooks and not hooks._global_forward_pre_hooks and
+                all(type(module) in known_modules and not module.training and 'forward' not in vars(module) and
+                    not module._forward_hooks and not module._forward_pre_hooks for module in weights.modules()) and
                 all(not value.is_inference() for value in weights.state_dict(keep_vars=True).values()))
 
     def overlap_safe(self, features_by_symbol):
@@ -216,11 +231,18 @@ class MarketAnalysisBuilder:
     def _key(self, symbol, feature):
         from ..simulation.gpu.analysis import _TABLE_COLUMNS
         nna = feature.source == 'indicator' and feature.analysis == 'NNA'
-        dependencies = self._prediction_key(symbol, dict(feature.parameters)) if nna else None
+        dependencies = self._prediction_key(symbol,self._nna_parameters(feature)) if nna else None
         return (symbol, feature.interval, feature.source, feature.analysis,
                 freeze(dict(feature.parameters)), feature.closed,
                 None if feature.source in (*_TABLE_COLUMNS, 'indicator') else feature.field,
                 freeze(dependencies), feature.linearized)
+
+    def _nna_parameters(self, feature):
+        parameters = dict(feature.parameters)
+        model = self.context.models.get(parameters.get('nnCode'))
+        if model is not None and model.getInputs() is None:
+            parameters['_legacy_interval'] = feature.interval
+        return parameters
 
     def _prediction_key(self, symbol, parameters):
         code = parameters.get('nnCode')
@@ -246,7 +268,9 @@ class MarketAnalysisBuilder:
                              for spec in inputs if spec['source'] == 'analysis')
         return ('nna_predictions', symbol, code, self._model_versions[code][1], revision,
                 str(model.getDevice()), str(self.context.prices.device), self.context.precision,
-                model.getNKlines(), freeze(inputs), dependencies)
+                model.getNKlines(), freeze(inputs), dependencies,parameters.get('_legacy_interval'),
+                tuple(vars(model).get(name) for name in ('inference_precision','inference_dtype',
+                                                        '_input_compute_dtype','_research_input_size')))
 
     def _nna_scores(self, symbol, parameters, should_stop):
         from ..simulation.gpu.nna import precompute_market_nna, precompute_market_nna_predictions
@@ -300,7 +324,7 @@ class MarketAnalysisBuilder:
                                      for index, field in enumerate(fields))
                     if nna:
                         # Keep the exact model batching and score path unchanged.
-                        scores = self._nna_scores(symbol, dict(feature.parameters), should_stop)
+                        scores = self._nna_scores(symbol,self._nna_parameters(feature),should_stop)
                         if feature.closed and feature.interval != 0:
                             state = self.context.states[symbol]
                             closes = state['closes'][feature.interval]
@@ -336,7 +360,7 @@ class MarketAnalysisBuilder:
                 for index, field in destinations:
                     columns[index] = values[:, fields.index(field)]
             outputs.append(torch.stack(columns, dim=-1) if columns else
-                           self.context.prices.new_empty((len(self.context.timestamps), 0)))
+                           torch.empty((len(self.context.timestamps),0),dtype=self.dtype,device=self.context.prices.device))
         return torch.stack(outputs)
 
     def ordinary(self, features_by_symbol, *, should_stop=None, symbols=None):
@@ -370,7 +394,7 @@ class MarketAnalysisBuilder:
                 caller.wait_stream(stream)
             record_tensors(columns, caller)
             return torch.stack([torch.stack(columns[symbol],dim=-1) if columns[symbol] else
-                self.context.prices.new_empty((len(self.context.timestamps),0)) for symbol in symbols])
+                torch.empty((len(self.context.timestamps),0),dtype=self.dtype,device=self.context.prices.device) for symbol in symbols])
         except BaseException as error:
             for stream in streams:
                 try:
@@ -480,9 +504,9 @@ class MarketAnalysisBuilder:
             return {field:cached[row,index] if present[index] else None for index,field in enumerate(fields)}
         if cached is None:
             capacity = 2*len(self.context.timestamps)+1
-            if capacity*len(fields)*self.context.prices.element_size() > self.cache_limit:
+            if capacity*len(fields)*(8 if self.dtype==torch.float64 else 4) > self.cache_limit:
                 return
-            cached = self.context.prices.new_empty((capacity,len(fields)))
+            cached = torch.empty((capacity,len(fields)),dtype=self.dtype,device=self.context.prices.device)
             self._remember(key,cached,fields)
             if key not in self.entries:
                 return
@@ -547,7 +571,7 @@ class MarketAnalysisBuilder:
                 self.combined_misses += 1
                 missing[symbol], configurations[symbol] = selected, configuration
             else:
-                combined[symbol] = self.context.prices.new_empty((len(self.context.timestamps),0))
+                combined[symbol] = torch.empty((len(self.context.timestamps),0),dtype=self.dtype,device=self.context.prices.device)
         if missing:
             prepared = self._combined_uncached(missing, configuration=configurations, should_stop=should_stop)
             for index, symbol in enumerate(missing):
@@ -603,6 +627,7 @@ class MarketAnalysisBuilder:
             configuration=self.combined if configuration is None else configuration, registry=self.registry, models=self.context.models,
             analysis_parameters=self.context.analysis_parameters, precision=self.context.precision,
             device=self.context.prices.device, max_bytes=self.workspace_limit,
+            engine_precision=inspect.getattr_static(self.context,'engine_precision',None),
             prediction_cache=prediction_cache,callback_cache=callback_cache,
             parallelism=parallelism,streams=self._preparation_streams() if parallelism>1 else None)
         engine.inputs_features = engine.inputs.features

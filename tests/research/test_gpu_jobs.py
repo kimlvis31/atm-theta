@@ -12,6 +12,48 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_cli_precision_summary_and_repeated_adjustment_notices_are_visible(self):
+        import warnings
+        from research.core.cli.commands import precision_selection
+        from research.core.simulation.gpu.precision import resolve_precision_groups,announce_precision_adjustments
+        requested=dict(device='GPU',enginePrecision=32,analysisPrecision=64,inferencePrecision=16)
+        groups=resolve_precision_groups('simulation',engine_precision=32,analysis_precision=64,inference_precision=16)
+        selected=precision_selection(requested,requested=requested,groups=groups)
+        self.assertEqual(selected['requested']['analysisPrecision'],64)
+        self.assertEqual(selected['selected']['analysisPrecision'],32)
+        self.assertTrue(selected['adjustments'])
+        with warnings.catch_warnings(),mock.patch('builtins.print') as shown:
+            warnings.simplefilter('ignore')
+            announce_precision_adjustments(groups)
+            announce_precision_adjustments(groups)
+        self.assertEqual(shown.call_count,2)
+        self.assertIn('FP64',shown.call_args.args[0])
+        self.assertIn('FP32',shown.call_args.args[0])
+        self.assertIn('enginePrecision',ResearchCommands.help)
+        self.assertIn('analysisPrecision',ResearchCommands.help)
+        self.assertIn('inferencePrecision',ResearchCommands.help)
+    def test_explicit_job_precision_groups_preserve_legacy_and_cap_search_parameters(self):
+        from copy import deepcopy
+        legacy={'precision':16}
+        original=deepcopy(legacy)
+        groups=gpu_jobs._job_precision_groups(legacy,'optimization')
+        self.assertEqual((groups.engine,groups.analysis,groups.inference),(32,16,32))
+        self.assertEqual(legacy['precision'],16)
+        self.assertEqual(legacy,original)
+        legacy['precision']=32
+        changed=gpu_jobs._job_precision_groups(legacy,'optimization')
+        self.assertEqual((changed.engine,changed.analysis,changed.inference),(32,32,32))
+        explicit={'enginePrecision':16,'analysisPrecision':32,'inferencePrecision':32}
+        original=deepcopy(explicit)
+        with self.assertWarns(UserWarning):
+            groups=gpu_jobs._job_precision_groups(explicit,'optimization',announce=True)
+        self.assertEqual((groups.engine,groups.analysis,groups.inference),(16,16,16))
+        self.assertEqual(groups.engine_carrier,64)
+        self.assertEqual(groups.analysis_carrier,32)
+        self.assertTrue(groups.adjustments)
+        self.assertEqual(explicit,original)
+        with self.assertRaisesRegex(ValueError,'enginePrecision'):
+            gpu_jobs._job_precision_groups({'enginePrecision':64},'optimization')
     def test_saved_trade_configs_round_trip_market_offset_and_integral_leverage(self):
         from copy import deepcopy
         import json
@@ -316,7 +358,7 @@ class GPUJobLifecycleTests(unittest.TestCase):
         self.assertEqual(status['precision'],16)
         self.assertEqual(status['precisionMode'],'FP16')
         self.assertIn('native FP16 unavailable',status['error'])
-        required.assert_called_once_with('optimization','FP16')
+        required.assert_called_once_with('optimization',16)
         load.assert_not_called()
 
     def test_nonblocking_start_stop_and_join(self):

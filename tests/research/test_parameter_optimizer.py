@@ -512,6 +512,43 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
+    def test_explicit_engine16_preserves_fp64_management_and_exports_evaluated_parameters(self):
+        from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
+        prices=torch.full((1,4,4),100.,device='cuda',dtype=torch.float64)
+        analysis=torch.tensor([[[1.,.5]]*4],device='cuda')
+        space=ParameterSpace((ParameterSpec('scale',.3,.3001,decimals=4),),('BTC',))
+        candidates=torch.tensor([[.3],[.3001]],device='cuda',dtype=torch.float64)
+        original=candidates.clone()
+        objective=SimulationObjective(space,prices,[SymbolConfig(quantity_precision=6)],
+            strategy_parameters=('scale',),analysis=analysis,engine_precision=16,
+            analysis_precision=16,inference_precision=16,record_metrics=True)
+        scores=objective(candidates)
+        self.assertTrue(torch.equal(candidates,original))
+        self.assertEqual(objective.best_evaluated_parameters['strategy']['shared']['scale'],
+            float(torch.tensor(.3,dtype=torch.float64).half().double()))
+        effective=objective.best_evaluated_parameters['strategy']['shared']['scale']
+        rerun=GPUSimulator().evaluate(prices,analysis,[[effective]],[SymbolConfig(quantity_precision=6)],
+            engine_precision=64,analysis_precision=16,inference_precision=16,precision=16,
+            initial_balance=1000.,record_events=True)
+        self.assertEqual(rerun.positions.dtype,torch.float64)
+        self.assertEqual(float(score_results(rerun)[0]),float(scores.max()))
+        result=ParameterOptimizer(space,objective,OptimizerConfig(seeker_points=1,batch_size=8,max_steps=1),
+            device='cuda',precision=16).run()
+        self.assertEqual(result.records[-1]['tradeParams']['shared']['scale'],effective)
+        self.assertEqual(result.best_evaluated_parameters['strategy']['shared']['scale'],effective)
+        self.assertIn(result.best_parameters['strategy']['shared']['scale'],(.3,.3001))
+        self.assertNotEqual(result.best_parameters,result.best_evaluated_parameters)
+        protected_space=ParameterSpace((ParameterSpec('scale',.2,.8,decimals=4),
+            ParameterSpec('fixed',.125,.125,decimals=4,kind='analysis'),
+            ParameterSpec('period',3,7,decimals=0,kind='analysis'),
+            ParameterSpec('tiny',1e-8,3e-8,decimals=12,kind='analysis')),('BTC',))
+        protected=SimulationObjective(protected_space,prices,[SymbolConfig()],strategy_parameters=('scale',),
+            analysis_builder=lambda parameters:analysis,engine_precision=16,analysis_precision=16,inference_precision=16)
+        raw=torch.tensor([[.3,.125,5.,2e-8]],device='cuda',dtype=torch.float64)
+        converted=protected._engine_candidates(raw)
+        self.assertTrue(torch.equal(converted[:,1:],raw[:,1:]))
+        self.assertNotEqual(converted[0,0].item(),raw[0,0].item())
+
     def test_thirty_day_plus_one_objective_executes_final_bridge_once(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
         bars=30*1440+1

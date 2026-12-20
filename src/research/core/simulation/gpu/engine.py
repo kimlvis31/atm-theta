@@ -25,7 +25,7 @@ _VALIDATION_SOURCE = '''
 #ifndef THETA_POSITIVE_PARAMETER
 #define THETA_POSITIVE_PARAMETER(column,row) positive_parameters
 #endif
-extern "C" __global__ void validate_inputs(const real* prices,const real* parameters,
+extern "C" __global__ void validate_inputs(const price_type* prices,const parameter_type* parameters,
  int* errors,long long rows,long long values,int positive_parameters,
  int parameter_columns,int parameter_stride) {
  long long total=rows>values?rows:values;
@@ -33,7 +33,7 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
      i+=(long long)gridDim.x*blockDim.x) {
   int flags=0;
   if(i<rows) {
-   real o=prices[i*4],h=prices[i*4+1],l=prices[i*4+2],c=prices[i*4+3];
+   price_type o=prices[i*4],h=prices[i*4+1],l=prices[i*4+2],c=prices[i*4+3];
    if(!isfinite(o)||!isfinite(h)||!isfinite(l)||!isfinite(c)||o<=0||h<=0||l<=0||c<=0) flags|=1;
    if(!(h>=o&&h>=c&&l<=o&&l<=c)) flags|=2;
   }
@@ -42,7 +42,7 @@ extern "C" __global__ void validate_inputs(const real* prices,const real* parame
    long long row=i/parameter_columns;
    long long offset=parameter_stride==parameter_columns?i:
        (i/parameter_columns)*parameter_stride+i%parameter_columns;
-   real p=parameters[offset];
+   parameter_type p=parameters[offset];
    if(!isfinite(p)) flags|=4;
    if(THETA_POSITIVE_PARAMETER(column,row) && !(p>0)) flags|=8;
 #if THETA_HALF_VALIDATION
@@ -65,6 +65,7 @@ def _validate_data(prices, candidates, precision, positive_parameters,
     """Validate all input values with one four-byte reduction, no boolean history."""
     flags=torch.zeros((1,),device=prices.device,dtype=torch.int32)
     source='typedef '+('float' if precision==32 else 'double')+' real;\n'
+    source+='typedef real price_type;\ntypedef '+('double' if candidates.dtype==torch.float64 else 'float')+' parameter_type;\n'
     def selected_columns(attribute):
         choices=[]
         for index, component in enumerate(symbol_strategies):
@@ -236,7 +237,8 @@ class GPUSimulator:
                  strategy = None, precision = None, consider_slippage = False, trace = None,
                  block_size = None, record_events = False, _allow_pipeline = True, depth = None, timestamps = None, operation = 'simulation',
                  continuation = None, return_continuation = False, _account_snapshot_max_bytes = None,
-                 partial_limit_fills = False, liquidity = None):
+                 partial_limit_fills = False, liquidity = None, engine_precision = None,
+                 analysis_precision = None, inference_precision = None, _candidate_precision_prepared = False):
         """Evaluate [C,P] or [C,S,P] candidates against shared [S,T,F] data.
 
         All symbols share one quote wallet; isolated and CROSS margin may mix.
@@ -250,7 +252,8 @@ class GPUSimulator:
         window requests return_continuation=True and defers its last decision;
         the following window repeats that final input bar exactly once.
         """
-        from .precision import resolve_precision, require_precision, strategy_precision_source, get_precision
+        from .precision import (resolve_precision_groups,announce_precision_adjustments,
+            require_precision,strategy_precision_source,get_precision)
         from .strategy_precision import require_strategy_precision
         continuing = continuation is not None or return_continuation
         if type(partial_limit_fills) is not bool:
@@ -267,17 +270,25 @@ class GPUSimulator:
         bar_offset = 0 if continuation is None else continuation.bar_offset
         if type(bar_offset) is not int or bar_offset < 0:
             raise ValueError('Invalid continuation bar offset')
-        strategy_bits = resolve_precision(operation, get_precision() if precision is None else precision)
-        # FP16 is confined to explicitly implemented strategy expressions. Prices,
-        # account/order arithmetic use FP32; accumulated statistics stay FP64.
-        precision = 64 if strategy_bits == 64 else 32
+        legacy=get_precision() if precision is None and engine_precision is None and analysis_precision is None else precision
+        groups=resolve_precision_groups(operation,legacy,engine_precision=engine_precision,
+            analysis_precision=analysis_precision,inference_precision=inference_precision)
+        announce_precision_adjustments(groups)
+        strategy_bits,engine_bits=groups.analysis,groups.engine
+        precision=groups.engine_carrier
+        if engine_bits==16 and not _candidate_precision_prepared:
+            raise ValueError('enginePrecision FP16 requires SimulationObjective variable-float candidate metadata; '
+                             'prices, quantities, orders, balances and statistics remain FP64')
         if block_size is not None and (type(block_size) is not int or block_size<32 or block_size%32):
             raise ValueError('block_size must be a positive multiple of 32, or None for the default')
         if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
             raise ValueError('prices must be a CUDA tensor; no CPU fallback is performed')
         if prices.ndim != 3 or prices.shape[2] != 4 or prices.shape[1] < 2:
             raise ValueError('prices must have shape [symbols, bars >= 2, OHLC=4]')
-        strategy_bits = require_precision(operation, strategy_bits, device=prices.device)
+        require_precision(operation,engine_bits,device=prices.device)
+        if engine_bits==16:
+            require_precision('simulation',64,device=prices.device)
+        strategy_bits = require_precision(operation,strategy_bits,device=prices.device)
         symbols, bars, _ = prices.shape
         if continuing and bar_offset+bars > 2147483647:
             raise ValueError('Continuation exceeds CUDA int32 bar index range')
@@ -324,10 +335,16 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         if strategy.state_size < 1 or strategy.parameter_count < 1:
             raise ValueError('Strategy state and parameter counts must be positive')
         dtype = torch.float32 if precision == 32 else torch.float64
+        strategy_dtype = torch.float64 if strategy_bits == 64 else torch.float32
+        bridge = dtype != strategy_dtype
         device = prices.device
         def tensor(value):
             return torch.as_tensor(value, dtype = dtype, device = device).contiguous()
-        prices, analysis = tensor(prices), tensor(analysis)
+        prices=tensor(prices)
+        analysis=torch.as_tensor(analysis,dtype=strategy_dtype,device=device).contiguous()
+        strategy_prices=prices.to(dtype=strategy_dtype) if bridge else prices
+        if bridge and not bool(torch.isfinite(strategy_prices).all()):
+            raise ValueError('Prices overflow the selected analysis/strategy precision carrier')
         if partial_limit_fills:
             if (not isinstance(liquidity, torch.Tensor) or liquidity.device != device or
                     liquidity.shape != (symbols, bars, 3) or liquidity.dtype != torch.float64):
@@ -351,7 +368,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             timestamps = timestamps.contiguous()
             if not bool((timestamps[1:] > timestamps[:-1]).all().item()):
                 raise ValueError('Order timestamps must increase strictly')
-        candidates=torch.as_tensor(candidates,dtype=dtype,device=device)
+        candidates=torch.as_tensor(candidates,dtype=strategy_dtype,device=device)
         if analysis.shape != (symbols, bars, strategy.feature_count):
             raise ValueError('analysis shape does not match strategy feature contract')
         if candidates.ndim == 2:
@@ -398,7 +415,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             needed = bars * width * analysis.element_size()
             if needed >= int(torch.cuda.mem_get_info(device)[0] * .7):
                 raise MemoryError('Mixed strategy execution inputs exceed current CUDA-memory budget')
-            execution_analysis = torch.empty((bars * width,), dtype=dtype, device=device)
+            execution_analysis = torch.empty((bars * width,), dtype=strategy_dtype, device=device)
             for index, (component, offset) in enumerate(zip(components, offsets)):
                 count = bars * component.feature_count
                 begin = bars * (head + offset)
@@ -450,7 +467,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         continuation_allocation = count * continuation_bytes
         signature = (strategy.name, strategy_source, strategy.contract, strategy.max_handlers,
                      strategy.state_size, strategy.parameter_count, strategy.feature_count,
-                     strategy_bits, tuple(config_values), tuple(c.direction for c in configs),
+                     strategy_bits,engine_bits,groups.inference,tuple(config_values),tuple(c.direction for c in configs),
                      tuple(tuple(tuple(row) for row in table) for table in tiers),
                      initial_balance, consider_slippage, tuple(candidates.shape), str(device)) if continuing else None
         if continuing and partial_limit_fills:
@@ -532,7 +549,12 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 specialization+='#define THETA_MULTI_TIERS 1\n'
                 specialization+='#define THETA_MULTI_TIER_VALUES '+','.join(
                     multi_literal(value) for table in tiers for row in table for value in row)+'\n'
+        if bridge:
+            from .strategy_bridge import build_strategy_bridge
+            strategy_source=build_strategy_bridge(strategy,strategy_source,strategy_bits)
         source = ('typedef ' + ('float' if precision == 32 else 'double') + ' real;\n' +
+                  'typedef '+('double' if strategy_bits==64 else 'float')+' strategy_real;\n'+
+                  f'#define THETA_ENGINE_PRECISION {engine_bits}\n#define THETA_STRATEGY_TYPED 1\n#define THETA_STRATEGY_BRIDGE {int(bridge)}\n'+
                   f'#define FIXED_SYMBOLS {symbols}\n#define FIXED_STATE_SIZE {state_size}\n#define FIXED_TIERS {max_tiers}\n' +
                   f'#define THETA_COMPACT {int(compact)}\n#define THETA_UNIT_MARKET {int(unit_market)}\n' +
                   f'#define THETA_TARGET_ALL_MARKET {int(target_all_market)}\n' +
@@ -567,6 +589,8 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             if continuing else ())
         if partial_limit_fills:
             continuation_arguments += (liquidity,)
+        if bridge:
+            continuation_arguments += (strategy_prices,)
         account_arguments = (account_snapshots,) if split_account_history else ()
         kernel((count+block_size-1)//block_size, block_size, (prices, execution_analysis, parameter_buffer, config_tensor, tier_tensor,
                positions, states, stats, depth if consider_slippage else stats, timestamps if strategy.contract == 'orders' else stats, trace if trace is not None else stats, events if events is not None else stats,
@@ -593,7 +617,9 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 initial_balance=initial_balance, strategy=strategy, precision=strategy_bits,
                 consider_slippage=consider_slippage, trace=trace, block_size=128,
                 record_events=record_events, _allow_pipeline=False, depth=depth, timestamps=timestamps, operation=operation,
-                partial_limit_fills=partial_limit_fills, liquidity=liquidity)
+                partial_limit_fills=partial_limit_fills, liquidity=liquidity,engine_precision=engine_bits,
+                analysis_precision=strategy_bits,inference_precision=groups.inference,
+                _candidate_precision_prepared=_candidate_precision_prepared)
         saved = None
         if return_continuation:
             saved = GPUContinuation(continuation_buffer, bar_offset+bars-1, signature,

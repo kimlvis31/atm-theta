@@ -1,6 +1,9 @@
 #ifndef STRATEGY_ORDERS
 #define STRATEGY_ORDERS 0
 #endif
+#ifndef THETA_STRATEGY_TYPED
+#define strategy_real real
+#endif
 #ifndef THETA_MIXED_STRATEGIES
 #define THETA_MIXED_STRATEGIES 0
 #endif
@@ -399,10 +402,10 @@ __device__ void capture_tracker(double* event,double* snapshots,double* trackers
 // Only lane zero of a symbol's warp calls this producer. State and the previous
 // clamped target persist across chunks exactly as in the serial decision loop.
 __device__ __forceinline__ void produce_targets(
-    const real* prices,const real* analysis,const real* params,real* state,
+    const strategy_real* prices,const strategy_real* analysis,const strategy_real* params,real* state,
     real* direction,real* target,real* output,int symbol,int begin,int bars,
     int features,int parameters,int parameter_symbols) {
-    const real* parameter=params+(parameter_symbols==1?0:symbol)*parameters;
+    const strategy_real* parameter=params+(parameter_symbols==1?0:symbol)*parameters;
     int end=begin+THETA_CHUNK_BARS<bars?begin+THETA_CHUNK_BARS:bars;
     for(int t=begin;t<end;t++) {
         strategy_step(prices,analysis,parameter,state,symbol,t,bars,features,direction,target);
@@ -439,7 +442,7 @@ extern "C" __global__
 __launch_bounds__(256,3)
 #endif
 void simulate_candidates(
-    const real* prices,const real* analysis,const real* params,const real* cfg,const real* tiers_input,
+    const real* prices,const strategy_real* analysis,const strategy_real* params,const real* cfg,const real* tiers_input,
     real* positions,real* states,double* results,const real* depth,const long long* timestamps,double* trace,double* events,double* event_states,double* event_tracker,double* account_history,
 #if THETA_ACCOUNT_HISTORY_SPLIT
     double* account_snapshots,
@@ -454,7 +457,13 @@ void simulate_candidates(
 #if THETA_PARTIAL_LIMIT
     ,const double* liquidity
 #endif
+#if THETA_STRATEGY_BRIDGE
+    ,const strategy_real* strategy_prices
+#endif
     ) {
+#if !THETA_STRATEGY_BRIDGE
+    const strategy_real* strategy_prices=prices;
+#endif
     const int symbols=FIXED_SYMBOLS,state_size=FIXED_STATE_SIZE,nt=FIXED_TIERS;
 #if THETA_SPECIALIZED
     const real* tiers=theta_specialized_tiers;
@@ -584,7 +593,7 @@ void simulate_candidates(
 #endif
 #endif
 #if THETA_PIPELINED
-    if(producer) produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
+    if(producer) produce_targets(strategy_prices,analysis,params,st,&producer_direction,&producer_target,
                                 targets[0][role],role,0,bars,features,parameters,parameter_symbols);
     __syncthreads();
     for(int chunk=0;chunk<bars;chunk+=THETA_CHUNK_BARS) {
@@ -592,7 +601,7 @@ void simulate_candidates(
         // Write only the other slot while the account consumes this one. The
         // preceding barrier made this slot visible and released the other slot.
         if(producer && chunk+THETA_CHUNK_BARS<bars)
-            produce_targets(prices,analysis,params,st,&producer_direction,&producer_target,
+            produce_targets(strategy_prices,analysis,params,st,&producer_direction,&producer_target,
                             targets[slot^1][role],role,chunk+THETA_CHUNK_BARS,bars,
                             features,parameters,parameter_symbols);
         if(threadIdx.x==FIXED_SYMBOLS*32) {
@@ -610,7 +619,7 @@ void simulate_candidates(
 #else
         for(int s=0;s<symbols;s++) {
             real* p=pos+s*8;
-            const real* parameter=params+((long long)candidate*parameter_symbols+
+            const strategy_real* parameter=params+((long long)candidate*parameter_symbols+
                                           (parameter_symbols==1?0:s))*parameters;
 #if STRATEGY_INTENT
             const real* c=cfg+s*14;
@@ -623,8 +632,8 @@ void simulate_candidates(
 #endif
             AccountSnapshot account={p[0],p[1],p[2],p[3],cross,wallet(cross,isolated_total),available,current,THETA_CONFIG(c,0),p[4]};
 #if WRITE_EVENTS && TRACE_MOMENTUM
-            real previous_close=st[s*state_size],previous_timestamp=st[s*state_size+1];
-            real decision_timestamp=analysis[((long long)s*bars+t)*features];
+            strategy_real previous_close=(strategy_real)st[s*state_size],previous_timestamp=(strategy_real)st[s*state_size+1];
+            strategy_real decision_timestamp=analysis[((long long)s*bars+t)*features];
 #endif
 #if STRATEGY_ORDERS
             account.pending_action=pending[s].action;
@@ -642,7 +651,7 @@ void simulate_candidates(
             if(THETA_TRANSIENT_ORDER(s))
                 strategy_set_target(st+s*state_size,s,p[6],p[7]);
 #endif
-            strategy_orders(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
+            strategy_orders(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
                 queued+s*MAX_HANDLERS,queued_count+s);
             if(queued_count[s]<0||queued_count[s]>MAX_HANDLERS) {
                 results[(long long)candidate*10]=0.0/0.0;return;
@@ -655,7 +664,7 @@ void simulate_candidates(
                 ) {intent=queued[s*MAX_HANDLERS+k];break;}
 #else
             OrderIntent intent={0,0,0,0,0};
-            strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
+            strategy_intent(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
 #endif
             p[6]=intent.direction;p[7]=intent.quantity;
 #if WRITE_EVENTS && TRACE_MOMENTUM
@@ -663,7 +672,7 @@ void simulate_candidates(
             if(previous_close!=0) {
                 if(decision_timestamp<=previous_timestamp) tv[1]=1;
                 else {
-                    tv[0]=current/previous_close-(real)1;tv[1]=2;
+                    tv[0]=(strategy_real)current/previous_close-(strategy_real)1;tv[1]=2;
 #if THETA_PARTIAL_LIMIT && STRATEGY_ORDERS
                 if(account.pending_action!=0) tv[1]=3;
                 else
@@ -680,11 +689,11 @@ void simulate_candidates(
                 strategy_target(st+s*state_size,s,p+6,p+7);
 #endif
 #else
-            strategy_step(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
+            strategy_step(strategy_prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
 #if WRITE_EVENTS && TRACE_PATHFINDER
-            const real* a=analysis+((long long)s*bars+t)*features;
+            const strategy_real* a=analysis+((long long)s*bars+t)*features;
             if(!isnan(a[2])&&st[s*state_size+4]>(real)0.5&&st[s*state_size+6]>(real)0.5) {
-                real biased=st[s*state_size+3]+parameter[1];
+                strategy_real biased=(strategy_real)st[s*state_size+3]+parameter[1];
                 tracker_values[s*3]=biased>parameter[0]?1:(biased < -parameter[0]?-1:0);
             }
 #endif

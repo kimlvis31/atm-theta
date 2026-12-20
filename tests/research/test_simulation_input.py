@@ -22,6 +22,8 @@ def loadNode(relativePath, name, **dependencies):
     tree = ast.parse(path.read_text(encoding = 'utf-8'))
     node = next(node for node in tree.body if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name == name)
     namespace = dict(dependencies, __name__ = 'simulation_input_test_runtime')
+    if relativePath.startswith('src/research/core/simulation/'):
+        namespace['__package__'] = 'research.core.simulation'
     if relativePath == 'src/research/core/simulation/simulation.py' and name == 'Simulation':
         # Startup still uses the supplied local boundaries; inherited methods
         # come from their unchanged production component classes.
@@ -94,6 +96,38 @@ class SimulationInputTests(unittest.TestCase):
         source['device']='CPU'
         source['precision']=32
         with self.assertRaisesRegex(ValueError,'GPU'):
+            validate(source)
+
+    def testInferencePrecisionDefaultsToFP32IndependentlyAndRejectsFP64(self):
+        for device in ('CPU','GPU'):
+            source = self.example()
+            source['device'] = device
+            if device=='GPU':source['precision']=64
+            self.assertEqual(validate(source)['inferencePrecision'],32)
+            for value,bits in ((8,8),('FP8',8),(16,16),('FP16',16),(32,32),('FP32',32)):
+                source['inferencePrecision']=value
+                if device=='CPU' and bits==8:
+                    with self.assertRaisesRegex(ValueError,'CPU FP8'):
+                        validate(source)
+                else:
+                    self.assertEqual(validate(source)['inferencePrecision'],bits)
+            for value in (64,'FP64',4,True,16.0,'mixed'):
+                source['inferencePrecision']=value
+                with self.subTest(device=device,value=value),self.assertRaisesRegex(ValueError,'inferencePrecision'):
+                    validate(source)
+
+    def testGPUPrecisionGroupsCapAnalysisAndKeepCPUEngineUnchanged(self):
+        source=self.example()
+        source.update(device='GPU',precision=16)
+        selected=validate(source)
+        self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,16,32))
+        source.update(enginePrecision=32,analysisPrecision=64,inferencePrecision=16)
+        with self.assertWarnsRegex(UserWarning,'analysisPrecision'):
+            selected=validate(source)
+        self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,32,16))
+        source=self.example()
+        source['analysisPrecision']=32
+        with self.assertRaisesRegex(ValueError,'CPU'):
             validate(source)
 
     def testCombinedConfigurationRoundtripWithInactiveInterval(self):
@@ -266,6 +300,25 @@ class SimulationInputTests(unittest.TestCase):
         self.assertTrue(any(label.startswith('positions precisions price') for label in labels))
         self.assertTrue(any(label.startswith('tradeConfigurations leverage') for label in labels))
         self.assertFalse(any('_positionSymbols' in label for label in labels))
+        inference=next(label for label in labels if label.startswith('Neural-network inference'))
+        self.assertNotIn('FP8',inference)
+
+    def testGPUInteractivePrecisionAsksOnlyThreeIndependentGroups(self):
+        labels=[]
+        async def ask(label):
+            labels.append(label)
+            if label.startswith('Simulation start'):return '2026-01-01T00:00:00Z'
+            if label.startswith('Simulation end'):return '2026-01-02T00:00:00Z'
+            if label.startswith('Simulation device'):return 'GPU'
+            if label.startswith('GPU engine precision'):return 'FP32'
+            if label.startswith('GPU indicator/strategy precision'):return 'FP16'
+            if label.startswith('Neural-network inference precision'):return 'FP16'
+            return ''
+        result=validate(asyncio.run(prompt(ask)))
+        self.assertEqual((result['enginePrecision'],result['analysisPrecision'],result['inferencePrecision']),(32,16,16))
+        questions=[label for label in labels if label.startswith(('GPU engine precision','GPU indicator/strategy precision','Neural-network inference precision'))]
+        self.assertEqual(len(questions),3)
+        self.assertFalse(any(label.startswith('GPU precision ') for label in labels))
 
     def testPromptDoesNotExposeBadJSONOrSwallowCancellation(self):
         async def bad(label):
@@ -321,6 +374,7 @@ class SimulationInputTests(unittest.TestCase):
                 else:
                     self.assertNotIn('partialLimitFills',forwarded)
                 self.assertEqual(forwarded['device'], requested or 'CPU')
+                self.assertEqual(forwarded['inferencePrecision'],32)
                 if requested == 'GPU':
                     self.assertEqual(forwarded['precision'],16 if selectedPrecision is not None else 64)
                 factory = mock.Mock()
@@ -334,6 +388,7 @@ class SimulationInputTests(unittest.TestCase):
                 simulator._Simulator__simulations_handlingQueue = deque()
                 simulator._Simulator__far_addSimulation('SIMULATIONMANAGER', **forwarded)
                 self.assertEqual(factory.call_args.kwargs['device'], requested or 'CPU')
+                self.assertEqual(factory.call_args.kwargs['inferencePrecision'],32)
                 if partial:
                     self.assertIs(factory.call_args.kwargs['partialLimitFills'],True)
                 else:

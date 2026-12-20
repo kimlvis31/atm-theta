@@ -36,14 +36,27 @@ def read_json(path, maximum = 256*1024):
     return data
 
 
+def _job_precision_groups(data,kind,*,announce=False):
+    from ..simulation.gpu.precision import resolve_precision,resolve_precision_groups,announce_precision_adjustments
+    legacy=resolve_precision(kind,data.get('precision',32))
+    groups=resolve_precision_groups(kind,legacy,engine_precision=data.get('enginePrecision'),
+        analysis_precision=data.get('analysisPrecision'),inference_precision=data.get('inferencePrecision'))
+    if announce:
+        announce_precision_adjustments(groups)
+    return groups
+
+
 def _require_job_precision(job, kind):
     """Reject unavailable hardware/strategy modes before reading market data."""
     from ..simulation.gpu.precision import require_precision
     from ..simulation.gpu.strategy_precision import require_strategy_precision
-    bits = require_precision(kind, job['input'].get('precision', 32))
+    groups=_job_precision_groups(job['input'],kind,announce=True)
+    require_precision(kind,groups.analysis)
+    if groups.engine!=groups.analysis:
+        require_precision(kind,groups.engine)
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():
-        require_strategy_precision(component, bits)
+        require_strategy_precision(component, groups.analysis)
     if isinstance(job['input']['strategy'], dict):
         from ..simulation.gpu.mixed_strategies import mixed_strategy
         strategy = mixed_strategy(tuple(components[symbol] for symbol in names), job['configs'])
@@ -51,7 +64,9 @@ def _require_job_precision(job, kind):
         strategy = next(iter(components.values()))
         job['_strategySpec'] = next(iter(specs.values()))
     job['_strategySpecs'], job['_strategy'] = specs, strategy
-    return bits
+    job['_precisionGroups']=groups
+    from ..simulation.gpu.precision import resolve_precision
+    return resolve_precision(kind,job['input'].get('precision',32))
 
 
 def _resolve_strategies(data, project):
@@ -85,11 +100,13 @@ def prepare(project, name, kind):
     if not path.is_relative_to(base):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision'}
+    requested_precisions={name:data.get(name) for name in ('precision','enginePrecision','analysisPrecision','inferencePrecision')}
+    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','inferencePrecision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
+    groups=_job_precision_groups(data,kind,announce=True)
     from ..simulation.gpu.precision import resolve_precision
-    data['precision'] = resolve_precision(kind, data.get('precision', 32))
+    data['precision']=resolve_precision(kind,data.get('precision',32))
     if not isinstance(data.get('symbols'),dict) or not data['symbols']:
         raise ValueError('symbols must map symbol names to SymbolConfig settings')
     names, strategySpecs, registeredStrategies = _resolve_strategies(data, project)
@@ -192,7 +209,8 @@ def prepare(project, name, kind):
         fixed=data.get('analysisParameters')
         if not isinstance(fixed,dict) or set(fixed)!={'nSamples'} or type(fixed['nSamples']) is not int or fixed['nSamples']<2:
             raise ValueError('SMA simulation requires analysisParameters: {nSamples: integer >=2}')
-    return {'input':data,'paths':paths,'configs':configs,'kind':kind,'project':str(Path(project).resolve())}
+    return {'input':data,'paths':paths,'configs':configs,'kind':kind,'project':str(Path(project).resolve()),
+            '_precisionGroups':groups,'_requestedPrecisions':requested_precisions}
 
 
 def _load_arrays(job, should_stop = None):
@@ -204,8 +222,9 @@ def _load_arrays(job, should_stop = None):
     from ..simulation.gpu.precision import resolve_precision
     from ..simulation.gpu.strategies import target_strategy, pathfinder_strategy, momentum_strategy
     data=job['input'];paths=job['paths'];device=torch.device('cuda')
-    bits = resolve_precision(job['kind'], data.get('precision', 32))
-    dtype=torch.float64 if bits==64 else torch.float32
+    groups=_job_precision_groups(data,job['kind'])
+    dtype=torch.float64 if groups.analysis_carrier==64 else torch.float32
+    price_dtype=torch.float64 if groups.engine_carrier==64 else torch.float32
     allocation_start=torch.cuda.memory_allocated(device)
     memory_limit=data.get('memoryLimitMiB',1024)*1024*1024
     def load(path):
@@ -229,7 +248,7 @@ def _load_arrays(job, should_stop = None):
         if job['_liquidity'].ndim == 2:
             job['_liquidity'] = job['_liquidity'].unsqueeze(0)
     if 'depth' in paths:
-        job['_depth'] = tensor(load(paths['depth']))
+        job['_depth'] = tensor(load(paths['depth']),price_dtype)
         if job['_depth'].ndim == 2:
             job['_depth'] = job['_depth'].unsqueeze(0)
     if 'timestamps' in paths:
@@ -263,13 +282,13 @@ def _load_arrays(job, should_stop = None):
             array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
             if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
                 raise ValueError('Export descriptor symbol must match the requested symbol')
-            def columns(names):
+            def columns(names,selected_dtype=None):
                 if any(key not in mapping for key in names):
                     raise ValueError('Export descriptor is missing registered columns: '+', '.join(key for key in names if key not in mapping))
                 indices=[mapping[key] for key in names]
                 if array.ndim!=2 or any(type(i) is not int or i<0 or i>=array.shape[1] for i in indices):
                     raise ValueError('Export descriptor has invalid column indices')
-                return tensor(array[:,indices])
+                return tensor(array[:,indices],selected_dtype)
             time_index=mapping.get('OPENTIME')
             if type(time_index) is not int or array.ndim!=2 or not 0<=time_index<array.shape[1]:
                 raise ValueError('Export requires a valid OPENTIME column')
@@ -285,7 +304,7 @@ def _load_arrays(job, should_stop = None):
             if timestamps is not None and not numpy.array_equal(timestamps,times):
                 raise ValueError('All symbol exports must have identical OPENTIME timestamps')
             timestamps=times;array=array[order]
-            prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE']))
+            prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE'],price_dtype))
             if selectedName=='sma':
                 value = columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
                     'KLINE_CLOSEPRICE','KLINE_NTRADES','KLINE_VOLBASE','KLINE_VOLQUOTE',
@@ -307,7 +326,7 @@ def _load_arrays(job, should_stop = None):
         if name=='sma':raw=torch.stack(raws)
         else:analysis=torch.stack(analyses)
     else:
-        prices=tensor(load(paths['prices']))
+        prices=tensor(load(paths['prices']),price_dtype)
         if prices.ndim==2:
             prices=prices.unsqueeze(0)
         if name=='sma':
@@ -338,7 +357,7 @@ def _load_arrays(job, should_stop = None):
     if name=='sma':
         from .gpu_market import build_sma_analysis
         builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit,
-                                     execution_scope=job.get('_executionScope'))
+                                     execution_scope=job.get('_executionScope'),analysis_precision=groups.analysis)
     elif mixed and raw_by_symbol:
         from .gpu_market_mixed import build_local_sma
         builder = build_local_sma(job, prices, analysis, raw_by_symbol)
@@ -369,12 +388,13 @@ class GPUJobs:
             raise ValueError('Use OptimizationJobs for optimization jobs.')
         from ..simulation.gpu.precision import resolve_precision
         bits = resolve_precision('simulation', job['input'].get('precision', 32))
+        groups=_job_precision_groups(job['input'],'simulation',announce=True)
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 raise ValueError('A GPU job is already active; use status or stop')
             self._stop.clear();self._result=None
             self._state={'status':'RUNNING','kind':job['kind'],'jobCode':job['input'].get('jobCode','gpu_job'),
-                         'precision':bits,'precisionMode':'FP'+str(bits)}
+                         'precision':bits,'precisionMode':'FP'+str(bits),**groups.metadata()}
             self._thread=threading.Thread(target=self._run,args=(job,),name='research-gpu-job',daemon=False)
             self._thread.start()
 
@@ -398,6 +418,7 @@ class GPUJobs:
             from ..optimization.parameter_optimizer import OptimizationCancelled
             data=job['input']
             bits=_require_job_precision(job, 'simulation')
+            groups=job['_precisionGroups']
             prices,analysis,builder,strategy=_load_arrays(job, should_stop = self._stop.is_set)
             if self._stop.is_set():raise OptimizationCancelled()
             initial=data.get('initialBalance',1000.)
@@ -409,10 +430,12 @@ class GPUJobs:
                     initial_balance=initial,strategy=strategy, depth=job.get('_depth'),
                     consider_slippage=data.get('considerSlippage', False), timestamps=job.get('_timestamps'),
                     **({'partial_limit_fills': True, 'liquidity': job.get('_liquidity')} if data.get('partialLimitFills') else {}),
-                    precision=bits, operation='simulation')
+                    precision=bits, operation='simulation',engine_precision=groups.engine,
+                    analysis_precision=groups.analysis,inference_precision=groups.inference)
                 torch.cuda.synchronize()
                 rows=result.stats.detach().cpu().tolist()
-                output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits)}
+                output={'metrics':list(STAT_FIELDS),'candidates':rows,'precision':bits,'precisionMode':'FP'+str(bits),
+                        **groups.metadata()}
             with self._lock:
                 self._result=output;self._state['status']='STOPPED' if self._stop.is_set() else 'COMPLETED'
         except Exception as error:
@@ -440,6 +463,7 @@ class OptimizationJobs:
         self.project = project
         self._executionScope = ExecutionScope()
         self._precisions = {}
+        self._precisionGroups = {}
 
     @property
     def store(self):
@@ -450,6 +474,7 @@ class OptimizationJobs:
         import uuid
         from ..simulation.gpu.precision import resolve_precision
         bits = resolve_precision('optimization', job['input'].get('precision', 32))
+        groups=_job_precision_groups(job['input'],'optimization',announce=True)
         code = job['input'].get('jobCode') or ('opt_' + uuid.uuid4().hex)
         if self.store.exists(code):
             raise ValueError('Optimization result code already exists.')
@@ -467,6 +492,7 @@ class OptimizationJobs:
                 job.pop('_executionScope', None)
         self.manager.submit(code, run)
         self._precisions[code] = bits
+        self._precisionGroups[code] = groups.metadata()
         return code
 
     def status(self, code = None):
@@ -474,6 +500,7 @@ class OptimizationJobs:
         bits = self._precisions.get(result['code'])
         if bits is not None:
             result.update(precision=bits,precisionMode='FP'+str(bits))
+            result.update(self._precisionGroups.get(result['code'],{}))
         return result
 
     def list(self):
@@ -510,6 +537,7 @@ class OptimizationJobs:
         from ..optimization.parameter_optimizer import (ParameterSpec, ParameterSpace, SimulationObjective,
             ParameterOptimizer, OptimizerConfig, ScoreConfig, OptimizationCancelled)
         bits = _require_job_precision(job, 'optimization')
+        groups=job['_precisionGroups']
         if should_stop():
             raise OptimizationCancelled()
         begin = time.time()
@@ -539,12 +567,13 @@ class OptimizationJobs:
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
             timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope,
+            engine_precision=groups.engine,analysis_precision=groups.analysis,inference_precision=groups.inference,
             **({'market_stream': stream} if stream is not None else {}))
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
         try:
             result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
-                device = device, precision = bits).run(should_stop = should_stop, progress = progress)
+                device = device, precision = groups.analysis).run(should_stop = should_stop, progress = progress)
         finally:
             if builder is not None and callable(getattr(builder, 'close', None)):
                 builder.close()
@@ -571,6 +600,7 @@ class OptimizationJobs:
             if data.get('partialLimitFills'):
                 settings['partialLimitFills'] = True
             settings['precision'] = bits
+            settings.update(groups.metadata())
             if tefFunction is not None:
                 settings.pop('strategyType')
                 settings['exitFunctionType'] = tefFunction

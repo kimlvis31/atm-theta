@@ -21,7 +21,7 @@ class StreamingMarketAnalysis:
     def __init__(self, raw_by_symbol, precisions, *, features_by_symbol,
                  analysis_parameters=None, models=None, registry=None, combined=None,
                  precision=32, device='cuda', max_bytes=512*1024*1024,
-                 include_depth=False, partial_limit_fills=False):
+                 include_depth=False, partial_limit_fills=False, engine_precision=None):
         from common import constants
         if type(precision) is not int or precision not in (16,32,64):
             raise ValueError('Streaming market precision must be 16, 32 or 64')
@@ -47,6 +47,9 @@ class StreamingMarketAnalysis:
         if self.has_combined and registry is None:
             raise ValueError('Combined streaming requires its registered callbacks')
         self.precision, self.max_bytes = precision, max_bytes
+        from ..simulation.gpu.pipeline import _price_dtype
+        self.engine_precision = engine_precision
+        self.price_dtype = _price_dtype(precision,engine_precision)
         self.include_depth, self.partial_limit_fills = include_depth, partial_limit_fills
         self.raw, self.timestamps = {}, None
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
@@ -84,14 +87,15 @@ class StreamingMarketAnalysis:
         self.feature_count = next(iter(widths))
         self.workspace_bytes = max_bytes//2
         scalar_bytes = 8 if precision==64 else 4
-        self.output_bytes_per_row = len(self.symbols)*((4+self.feature_count+(13 if include_depth else 0))*scalar_bytes+
+        price_bytes = 8 if self.price_dtype==torch.float64 else 4
+        self.output_bytes_per_row = len(self.symbols)*((4+(13 if include_depth else 0))*price_bytes+self.feature_count*scalar_bytes+
                                                        (24 if partial_limit_fills else 0))+8
         # Reserve separate space for the returned history and the next prepared
         # chunk's staging/aggregation/continuation workspace. Kernels retain
         # their existing, stricter per-module IVP/NNA/lookback budget checks.
         from ..simulation.gpu.analysis import _TABLE_COLUMNS
         self.input_bytes_per_row = sum((sum(_TABLE_COLUMNS[name] for name in tables)*3+self.feature_count+4)*
-            (8 if precision==64 or any(feature.analysis=='IVP' for feature in self.features[symbol]) else 4)
+            (8 if precision==64 or self.price_dtype==torch.float64 or any(feature.analysis=='IVP' for feature in self.features[symbol]) else 4)
             for symbol,tables in self.raw.items())
         self._iteration_lock = threading.Lock()
 
@@ -128,7 +132,7 @@ class StreamingMarketAnalysis:
                 if not required.issubset(self.raw[symbol]):
                     raise ValueError('Streaming market lacks required inputs for '+symbol+': '+str(sorted(required-set(self.raw[symbol]))))
             estimate = sum((sum(_TABLE_COLUMNS[name] for name in self.raw[symbol])*3+len(features)+4)*
-                (8 if self.precision==64 or any(feature.analysis=='IVP' for feature in features) else 4)
+                (8 if self.precision==64 or state.get('price_dtype')==torch.float64 or any(feature.analysis=='IVP' for feature in features) else 4)
                 for symbol,features in selected.items())
             estimates.append(estimate)
             capacity = min(capacity,budget//max(1,estimate))
@@ -140,7 +144,8 @@ class StreamingMarketAnalysis:
 
     def _engine(self):
         options = dict(models=self.models,analysis_parameters=self.analysis_parameters,precision=self.precision,
-                       device=self.device,max_bytes=self.workspace_bytes,include_depth=self.include_depth)
+                       device=self.device,max_bytes=self.workspace_bytes,include_depth=self.include_depth,
+                       engine_precision=self.engine_precision)
         if self.has_combined:
             from ..simulation.gpu.streaming_combined import CombinedStreamingAnalysis
             return CombinedStreamingAnalysis(self.precisions,self.features,configuration=self.combined,

@@ -903,14 +903,173 @@ class CausalMixedNNATests(unittest.TestCase):
         self.assertTrue(bool(torch.isnan(result.features[0, 10:12, 0]).all()))
 
 
+class _NNACheckpoints:
+    """Opt-in synchronized observations; never replace numerical operations."""
+    def __init__(self,model,*,stream=None,enabled=False):
+        from contextlib import ExitStack
+        from collections import defaultdict
+        self.model,self.stream,self.enabled=model,stream,enabled
+        self.device=torch.device(model.getDevice())
+        self.seconds,self.calls=defaultdict(float),defaultdict(int)
+        self.stack=ExitStack()
+
+    def call(self,label,function,*args,**kwargs):
+        if not self.enabled:return function(*args,**kwargs)
+        import time
+        if self.device.type=='cuda':torch.cuda.synchronize(self.device)
+        started=time.perf_counter()
+        try:return function(*args,**kwargs)
+        finally:
+            if self.device.type=='cuda':torch.cuda.synchronize(self.device)
+            self.seconds[label]+=time.perf_counter()-started
+            self.calls[label]+=1
+
+    def wrap(self,label,function):
+        return lambda *args,**kwargs:self.call(label,function,*args,**kwargs)
+
+    def __enter__(self):
+        if self.enabled:
+            self.stack.enter_context(mock.patch.object(self.model,'forward',new=self.wrap('inference',self.model.forward)))
+            if self.stream is None:
+                from common.neural_networks import features
+                self.stack.enter_context(mock.patch.object(features,'_normalizeColumn',new=self.wrap('normalization',features._normalizeColumn)))
+                self.stack.enter_context(mock.patch.object(features,'buildInputTensor',new=self.wrap('input_total',features.buildInputTensor)))
+            else:
+                from research.core.simulation.gpu import streaming_nna
+                self.stack.enter_context(mock.patch.object(self.stream.inputs,'prepare',new=self.wrap('input_prepare',self.stream.inputs.prepare)))
+                for name in ('window','batch_window'):
+                    original=getattr(self.stream,name)
+                    if original is not None:
+                        self.stack.enter_context(mock.patch.object(self.stream,name,new=self.wrap('gather',original)))
+                self.stack.enter_context(mock.patch.object(self.stream,'score',new=self.wrap('score',self.stream.score)))
+                self.stack.enter_context(mock.patch.object(streaming_nna,'infer_windows',new=self.wrap('normalize_and_infer',streaming_nna.infer_windows)))
+        return self
+
+    def __exit__(self,*error):
+        try:return self.stack.__exit__(*error)
+        finally:self.model=self.stream=None
+
+    def report(self):
+        seconds=dict(self.seconds)
+        if self.device.type=='cpu':
+            seconds['input_gather_and_adapter']=max(0,seconds.get('input_total',0)-seconds.get('normalization',0))
+            seconds['score_and_adapter']=max(0,seconds.get('evaluation_total',0)-seconds.get('input_total',0)-seconds.get('inference',0))
+        else:
+            seconds['normalization_and_validity']=max(0,seconds.get('normalize_and_infer',0)-seconds.get('inference',0))
+        return dict(enabled=self.enabled,synchronized_diagnostic=self.enabled,seconds=seconds,calls=dict(self.calls))
+
+
+class ResearchInferencePolicyTests(unittest.TestCase):
+    @staticmethod
+    def metadata(network,version=2,scope='interval'):
+        from common.neural_networks.inference import createModel,createInferenceModel
+        data=dict(formatVersion=version,neuralNetworkType=network,nKlines=4,hiddenSize=5,device='cpu')
+        if version==2:
+            inputs=[dict(source='raw',target='kline',field='CLOSEPRICE',normalization='minmax')]
+            if scope=='combined':inputs.append(dict(source='combined',target='SIGNAL',field='value',normalization='none'))
+            data.update(analysisScope=scope,inputs=inputs)
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(778)
+            data['stateDict']=createModel(data).state_dict()
+        return data
+
+    def testOriginalCPUFP32IsExactlyPreservedForAllModelsAndMetadata(self):
+        from common.neural_networks.inference import createInferenceModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        for network in ('MLP','CNN','RNN'):
+            for version,scope in ((1,'interval'),(2,'interval'),(2,'combined')):
+                with self.subTest(network=network,version=version,scope=scope):
+                    data=self.metadata(network,version,scope)
+                    original=createInferenceModel(data,device='cpu')
+                    current=create_research_inference_model(data,device='cpu')
+                    fields=6 if version==1 else len(data['inputs'])
+                    values=torch.linspace(-1,1,8*4*fields,dtype=torch.float32).reshape(8,4,fields)
+                    self.assertEqual(current.inference_precision,32)
+                    self.assertEqual(current.inference_dtype,torch.float32)
+                    self.assertTrue(torch.equal(current.forward(values),original.forward(values)))
+                    for row in values:
+                        self.assertTrue(torch.equal(current.forward(row),original.forward(row)))
+                    self.assertIsNot(current._InferenceModel__model,original._InferenceModel__model)
+                    self.assertTrue(all(value.dtype==torch.float32 and value.device.type=='cpu'
+                        for value in current._InferenceModel__model.parameters()))
+                    with self.assertRaisesRegex(ValueError,'inferencePrecision'):
+                        create_research_inference_model(data,device='cpu',precision=64)
+                    with self.assertRaisesRegex(RuntimeError,'CPU FP8'):
+                        create_research_inference_model(data,device='cpu',precision=8)
+
+    def testCPUFP16UsesNativeModelOrExplicitlyReportsUnsupportedOperation(self):
+        from common.neural_networks.inference import _Model
+        from research.core.simulation.nna_inference import create_research_inference_model
+        for network in ('MLP','CNN','RNN'):
+            with self.subTest(network=network):
+                data=self.metadata(network)
+                reference=_Model(data,device='cpu',dtype=torch.float16)
+                reference.load_state_dict(data['stateDict'])
+                reference.eval()
+                values=torch.linspace(-1,1,12,dtype=torch.float32).reshape(3,4,1)
+                try:
+                    with torch.inference_mode():expected=reference(values.half()).float()
+                except (RuntimeError,NotImplementedError):
+                    with self.assertRaisesRegex(RuntimeError,'FP16 inference is unavailable'):
+                        create_research_inference_model(data,device='cpu',precision=16)
+                else:
+                    current=create_research_inference_model(data,device='cpu',precision=16)
+                    self.assertEqual(current.inference_dtype,torch.float16)
+                    self.assertTrue(torch.equal(current.forward(values),expected))
+
+
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class NNAIndicatorInputTests(unittest.TestCase):
-    def testResearchFP64MLPCNNRNNPredictionsAndScoresAreExactAcrossDevicesAndBatchSizes(self):
+    def testNativeGPUFP16AndFP8UseActualKernelsOrExplicitUnsupportedErrors(self):
+        import json
+        from common.neural_networks.inference import _Model
+        from research.core.simulation.nna_inference import create_research_inference_model
+        for network in ('MLP','CNN','RNN'):
+            with self.subTest(network=network):
+                data=ResearchInferencePolicyTests.metadata(network)
+                values=torch.linspace(-1,1,12,device='cuda',dtype=torch.float32).reshape(3,4,1)
+                reference=_Model(data,device='cuda',dtype=torch.float16)
+                reference.load_state_dict(data['stateDict'])
+                reference.eval()
+                try:
+                    with torch.inference_mode():expected=reference(values.half()).float()
+                    torch.cuda.synchronize()
+                except (RuntimeError,NotImplementedError):
+                    with self.assertRaisesRegex(RuntimeError,'FP16 inference is unavailable'):
+                        create_research_inference_model(data,device='cuda',precision=16)
+                else:
+                    half=create_research_inference_model(data,device='cuda',precision=16)
+                    self.assertTrue(torch.equal(half.forward(values),expected))
+                    self.assertTrue(all(value.dtype==torch.float16 for value in half._InferenceModel__model.parameters()))
+                capability=torch.cuda.get_device_capability()
+                if capability<(8,9) or not callable(getattr(torch,'_scaled_mm',None)):
+                    with self.assertRaisesRegex(RuntimeError,'FP8 inference requires'):
+                        create_research_inference_model(data,device='cuda',precision=8)
+                    print('RESEARCH_NNA_FP8 '+json.dumps(dict(network=network,capability=capability,
+                        native_execution=False,reason='unsupported device/backend')),flush=True)
+                else:
+                    native=torch._scaled_mm
+                    with mock.patch('torch._scaled_mm',wraps=native) as gemm:
+                        fp8=create_research_inference_model(data,device='cuda',precision=8)
+                        result=fp8.forward(values)
+                    self.assertEqual(result.dtype,torch.float32)
+                    self.assertEqual(result.device.type,'cuda')
+                    self.assertTrue(bool(torch.isfinite(result).all()))
+                    self.assertGreater(gemm.call_count,0)
+                    for call in gemm.call_args_list:
+                        self.assertEqual(call.args[0].dtype,torch.float8_e4m3fn)
+                        self.assertEqual(call.args[1].dtype,torch.float8_e4m3fn)
+                        self.assertEqual(call.kwargs['out_dtype'],torch.float32)
+                        self.assertIs(call.kwargs['use_fast_accum'],False)
+                    print('RESEARCH_NNA_FP8 '+json.dumps(dict(network=network,capability=capability,
+                        native_execution=True,native_gemm_calls=gemm.call_count)),flush=True)
+
+    def testResearchFP32MLPCNNRNNPreservesOriginalDevicesAndReportsCrossDeviceDifferences(self):
         """Isolate inference from normalization with identical prepared FP32 inputs."""
         import ctypes
         import json
         import time
-        from common.neural_networks.inference import createModel
+        from common.neural_networks.inference import createModel,createInferenceModel
         from research.core.simulation.nna_inference import create_research_inference_model
         from research.core.simulation.gpu.analysis import _HEADER
         from research.core.simulation.gpu.runtime import compile_kernel
@@ -937,14 +1096,16 @@ class NNAIndicatorInputTests(unittest.TestCase):
                     weights={name:value.clone() for name,value in initialized.state_dict().items()}
                     # Explicit Research devices must override saved preferences.
                     data=dict(metadata,stateDict=weights,device='cuda')
-                    cpu=create_research_inference_model(data,device='cpu',precision=64)
-                    gpu=create_research_inference_model(dict(data,device='cpu'),device='cuda',precision=64)
+                    cpu=create_research_inference_model(data,device='cpu',precision=32)
+                    gpu=create_research_inference_model(dict(data,device='cpu'),device='cuda',precision=32)
+                    original_cpu=createInferenceModel(data,device='cpu')
+                    original_gpu=createInferenceModel(data,device='cuda')
                     self.assertEqual(torch.device(cpu.getDevice()).type,'cpu')
                     self.assertEqual(torch.device(gpu.getDevice()).type,'cuda')
-                    self.assertEqual(cpu.inference_precision,64)
-                    self.assertEqual(gpu.inference_precision,64)
-                    self.assertEqual(cpu.inference_dtype,torch.float64)
-                    self.assertEqual(gpu.inference_dtype,torch.float64)
+                    self.assertEqual(cpu.inference_precision,32)
+                    self.assertEqual(gpu.inference_precision,32)
+                    self.assertEqual(cpu.inference_dtype,torch.float32)
+                    self.assertEqual(gpu.inference_dtype,torch.float32)
                     self.assertEqual(cpu.getNKlines(),4)
                     self.assertEqual(gpu.getNKlines(),4)
                     self.assertEqual(cpu.getInputs(),specifications)
@@ -962,6 +1123,11 @@ class NNAIndicatorInputTests(unittest.TestCase):
                     started=time.perf_counter()
                     expected=torch.stack([cpu.forward(inputData=row) for row in prepared])
                     cpu_seconds=time.perf_counter()-started
+                    original_expected=torch.stack([original_cpu.forward(inputData=row) for row in prepared])
+                    self.assertTrue(torch.equal(expected,original_expected),'Original CPU FP32 changed')
+                    self.assertTrue(torch.equal(cpu.forward(inputData=prepared),original_cpu.forward(inputData=prepared)))
+                    references={'gpu_single':torch.stack([original_gpu.forward(inputData=row.unsqueeze(0))[0]
+                        for row in device_inputs]),'gpu_batch128':original_gpu.forward(inputData=device_inputs)}
                     measured={}
                     def measure(label,call):
                         torch.cuda.synchronize(device_inputs.device)
@@ -976,8 +1142,9 @@ class NNAIndicatorInputTests(unittest.TestCase):
                         self.assertEqual(result.device,device_inputs.device)
                         self.assertEqual(result.dtype,torch.float32)
                         observed=result.cpu()
-                        self.assertTrue(torch.equal(observed,expected),label+' predictions differ: '+
-                            str(dict(different=int((observed!=expected).sum()),max_abs=float((observed-expected).abs().max()))))
+                        self.assertTrue(torch.equal(result,references[label]),label+' changed original GPU FP32 predictions')
+                        measured[label].update(cpu_prediction_differences=int((observed!=expected).sum()),
+                            cpu_prediction_maximum=float((observed-expected).abs().max()))
                         return result
                     single=measure('gpu_single',lambda:torch.stack([gpu.forward(inputData=row.unsqueeze(0))[0]
                         for row in device_inputs]))
@@ -992,18 +1159,22 @@ class NNAIndicatorInputTests(unittest.TestCase):
                     expected_scores=torch.tensor([math.copysign(abs(round(math.atan(pow(value/.5,2))*2/math.pi,5)),value)
                         for value in values],dtype=torch.float64)
                     valid=torch.ones(128,device=device_inputs.device,dtype=torch.uint8)
-                    for prediction in (single,batch):
+                    for label,prediction in (('gpu_single',single),('gpu_batch128',batch)):
                         actual=torch.empty(128,device=device_inputs.device,dtype=torch.float64)
                         score(1,128,(prediction.contiguous(),valid,actual,ctypes.c_int(128),ctypes.c_int(0),
                             ctypes.c_double(.5),ctypes.c_int(2)))
                         self.assertEqual(actual.device,device_inputs.device)
                         observed=actual.cpu()
-                        self.assertTrue(torch.equal(observed,expected_scores),'final NNA scores differ: '+
-                            str(dict(different=int((observed!=expected_scores).sum()),max_abs=float((observed-expected_scores).abs().max()))))
+                        baseline_scores=torch.empty_like(actual)
+                        score(1,128,(references[label].contiguous(),valid,baseline_scores,ctypes.c_int(128),ctypes.c_int(0),
+                            ctypes.c_double(.5),ctypes.c_int(2)))
+                        self.assertTrue(torch.equal(actual,baseline_scores),'Original GPU scores changed')
+                        measured[label].update(cpu_score_differences=int((observed!=expected_scores).sum()),
+                            cpu_score_maximum=float((observed-expected_scores).abs().max()))
                     for name,value in initialized.state_dict().items():
                         self.assertTrue(torch.equal(weights[name],value),'saved FP32 weights changed')
-                    print('RESEARCH_NNA_FP64_EXACT '+json.dumps(dict(network=network,format=version,scope=scope,
-                        rows=128,cpu_single_seconds=cpu_seconds,predictions_equal=True,scores_equal=True,**measured)),flush=True)
+                    print('RESEARCH_NNA_FP32_COMPARE '+json.dumps(dict(network=network,format=version,scope=scope,
+                        rows=128,cpu_single_seconds=cpu_seconds,original_cpu_equal=True,original_gpu_equal=True,**measured)),flush=True)
 
     def testFormingIndicatorsMatchOriginalCPUInputsAndInferenceAtEveryMinute(self):
         from common import auxiliaries
@@ -1072,6 +1243,38 @@ class NNAIndicatorInputTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class StreamingNNATests(unittest.TestCase):
+    def testLegacyFullMarketPredictionsAndCachedZeroFlagsMatchIndependentGPUStreaming(self):
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.nna import precompute_market_nna,precompute_market_nna_predictions
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        metadata=dict(formatVersion=1,neuralNetworkType='MLP',nKlines=4,hiddenSize=5,device='cpu')
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(991)
+            metadata['stateDict']=createModel(metadata).state_dict()
+        model=create_research_inference_model(metadata,device='cuda')
+        raw=marketRows(145,missing=True)
+        fields=tuple(FeatureSpec('legacy_'+str(interval),interval,'indicator','NNA','NNA',(('nnCode','legacy'),),closed=False)
+                     for interval in (0,1,2))
+        context=prepare_market({'TEST':raw},{'TEST':PRECISIONS},fields,models={'legacy':model},precision=64)
+        stream=StreamingAnalysis({'TEST':PRECISIONS},{'TEST':fields},models={'legacy':model},precision=64)
+        try:
+            reference=stream.prepare({'TEST':raw}).features[0]
+            for column,interval in enumerate((0,1,2)):
+                parameters=dict(nnCode='legacy',_legacy_interval=interval)
+                predictions=precompute_market_nna_predictions(context,'TEST',parameters)
+                self.assertEqual(len(predictions),3)
+                self.assertEqual(predictions[2].dtype,torch.uint8)
+                direct=precompute_market_nna(context,'TEST',parameters)['NNA']
+                cached=precompute_market_nna(context,'TEST',parameters,predictions=predictions)['NNA']
+                torch.testing.assert_close(cached,direct,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(cached,reference[:,column],rtol=0,atol=0,equal_nan=True)
+        finally:
+            context.clear()
+            stream.clear()
+
     def testResearchSmallContiguousNormalizationUsesOriginalValuesWithoutDeviceIndexTransfer(self):
         from common.neural_networks.inference import createModel
         from research.core.simulation.nna_inference import create_research_inference_model
@@ -1117,7 +1320,8 @@ class StreamingNNATests(unittest.TestCase):
         from research.core.simulation.gpu.nna import infer_windows
         observed = []
         class Model:
-            inference_precision = 64
+            inference_precision = 32
+            _research_inference = True
             def getInputs(self):
                 return [dict(normalization='minmax') for _ in range(300)]
             def forward(self,inputData):
@@ -1133,10 +1337,10 @@ class StreamingNNATests(unittest.TestCase):
         # live at model entry, rather than a second full FP64 window matrix.
         self.assertLessEqual(observed[0]-baseline,windows.numel()*4+1024*1024)
 
-    def testResearchBatchCapacityUsesRemainingBudgetAndFreeVRAMOnlyForFP64CUDA(self):
+    def testResearchBatchCapacityUsesRemainingBudgetAndFreeVRAMOnlyForNativeResearchCUDA(self):
         from types import SimpleNamespace
         from research.core.simulation.gpu.nna import inference_batch_capacity
-        model = SimpleNamespace(inference_precision=64,inference_workspace_bytes_per_row=44*2**20)
+        model = SimpleNamespace(inference_precision=32,_research_inference=True,inference_workspace_bytes_per_row=44*2**20)
         with mock.patch('torch.cuda.mem_get_info',return_value=(2*2**30,2*2**30)) as available:
             capacity = inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda',reserved_bytes=2**20)
             self.assertGreater(capacity,1)
@@ -1146,8 +1350,9 @@ class StreamingNNATests(unittest.TestCase):
             with self.assertRaisesRegex(MemoryError,'bytes per row'):
                 inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda')
         with mock.patch('torch.cuda.mem_get_info') as available:
-            for precision,device in ((32,'cuda'),(16,'cuda'),(64,'cpu')):
+            for precision,device in ((32,'cuda'),(16,'cuda'),(32,'cpu')):
                 model.inference_precision = precision
+                model._research_inference = False
                 with self.subTest(precision=precision,device=device),self.assertRaises(MemoryError):
                     inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device=device)
             available.assert_not_called()
@@ -1233,14 +1438,15 @@ class StreamingNNATests(unittest.TestCase):
         import json
         import os
         import time
-        from common.neural_networks.inference import createModel
+        from common.neural_networks.inference import createModel,createInferenceModel
         from common.neural_networks.features import evaluateNNA
         from research.core.simulation.nna_inference import create_research_inference_model
         from research.core.simulation.gpu.streaming_nna import StreamingNNA
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
         if os.environ.get('ATM_RESEARCH_LARGE_NNA') != 'confirm':
-            self.skipTest('Opt-in large FP64 models')
+            self.skipTest('Opt-in large FP32 inference models with FP64 market inputs')
         bars = int(os.environ.get('ATM_RESEARCH_NNA_BARS', '145'))
+        profile = os.environ.get('ATM_RESEARCH_NNA_STAGES')=='confirm'
         self.assertTrue(145 <= bars <= 43201)
         rows = marketRows(bars)
         stamps = tuple(rows['kline'])
@@ -1255,40 +1461,76 @@ class StreamingNNATests(unittest.TestCase):
                 with torch.random.fork_rng(devices=[]):
                     torch.random.default_generator.manual_seed(7149)
                     metadata['stateDict'] = createModel(metadata).state_dict()
-                cpu = create_research_inference_model(metadata, device='cpu')
                 sample = sorted({99,100,128,bars//2 if bars>200 else 123,bars-1})
-                expected = [evaluateNNA(cpu,stamps[i],rows,{}, {},.5,2) for i in sample]
+                original_cpu = createInferenceModel(metadata,device='cpu')
+                with _NNACheckpoints(original_cpu,enabled=profile) as original_cpu_stages:
+                    original_expected = [original_cpu_stages.call('evaluation_total',evaluateNNA,
+                        original_cpu,stamps[i],rows,{}, {},.5,2) for i in sample]
+                del original_cpu
+                cpu = create_research_inference_model(metadata, device='cpu')
+                with _NNACheckpoints(cpu,enabled=profile) as cpu_stages:
+                    expected = [cpu_stages.call('evaluation_total',evaluateNNA,cpu,stamps[i],rows,{}, {},.5,2) for i in sample]
                 self.assertTrue(all(value is not None for value in expected))
                 del cpu
                 baseline = torch.cuda.memory_allocated()
                 torch.cuda.reset_peak_memory_stats()
                 gpu = create_research_inference_model(metadata, device='cuda')
-                del metadata
                 stream = StreamingNNA({'TEST':PRECISIONS},{'TEST':(feature,)},models={'benchmark':gpu},
                                       precision=64, max_bytes=1024*2**20)
                 try:
                     torch.cuda.synchronize()
                     started = time.perf_counter()
                     chunks = []
-                    for begin in range(0,bars,720):
-                        piece = {key:{stamp:table[stamp] for stamp in stamps[begin:begin+720]}
-                                 for key,table in rows.items()}
-                        chunks.append(stream.prepare({'TEST':piece})['TEST'][('benchmark',.5,2)])
+                    with _NNACheckpoints(gpu,stream=stream,enabled=profile) as gpu_stages:
+                        for begin in range(0,bars,720):
+                            piece = {key:{stamp:table[stamp] for stamp in stamps[begin:begin+720]}
+                                     for key,table in rows.items()}
+                            chunks.append(stream.prepare({'TEST':piece})['TEST'][('benchmark',.5,2)])
                     output = torch.cat(chunks)
                     torch.cuda.synchronize()
                     elapsed = time.perf_counter() - started
                     self.assertTrue(output[:99].isnan().all())
                     self.assertTrue(output[99:].isfinite().all())
-                    self.assertEqual(output[sample].cpu().tolist(),expected)
-                    print('RESEARCH_NNA_LARGE',json.dumps(dict(kind=kind,bars=bars,checked=sample,
+                    observed = output[sample].cpu().tolist()
+                    capacity = stream.last_batch_capacity['TEST','benchmark']
+                    report = dict(kind=kind,bars=bars,checked=sample,inference_precision=32,market_precision=64,
                         model_bytes=gpu.parameter_bytes,elapsed=elapsed,kips=bars/elapsed/1000,
-                        peak_bytes=torch.cuda.max_memory_allocated()-baseline,
-                        valid=int(output.isfinite().sum()),distinct=int(output[99:].unique().numel()))),flush=True)
+                        peak_bytes=torch.cuda.max_memory_allocated()-baseline,batch_capacity=capacity,
+                        valid=int(output.isfinite().sum()),distinct=int(output[99:].unique().numel()),
+                        cpu_scores=expected,gpu_scores=observed,
+                        cross_device_mismatches=sum(left!=right for left,right in zip(expected,observed)),
+                        cross_device_mismatch_ratio=sum(left!=right for left,right in zip(expected,observed))/len(sample),
+                        cross_device_maximum=max(abs(left-right) for left,right in zip(expected,observed)),
+                        original_cpu_reproduced=expected==original_expected,original_cpu_scores=original_expected,
+                        checkpoints=dict(original_cpu=original_cpu_stages.report(),cpu=cpu_stages.report(),gpu=gpu_stages.report()))
+                    saved_output = output.cpu()
                     del chunks,output
                 finally:
                     stream.clear()
                     del gpu,stream
                     gc.collect()
+                # Run the original GPU FP32 factory independently, over the
+                # same market and the same native batch size. No observed CPU
+                # inputs/predictions are supplied to this GPU execution.
+                from research.core.simulation.gpu.pipeline import prepare_market
+                from research.core.simulation.gpu.nna import precompute_market_nna
+                original_gpu = createInferenceModel(metadata,device='cuda')
+                context = prepare_market({'TEST':rows},{'TEST':PRECISIONS},(feature,),
+                    models={'benchmark':original_gpu},precision=64,max_bytes=1024*2**20)
+                try:
+                    original_output = precompute_market_nna(context,'TEST',{'nnCode':'benchmark'},
+                        batch_size=capacity,max_batch_bytes=128*2**20)['NNA'].cpu()
+                    same = (saved_output==original_output)|(saved_output.isnan()&original_output.isnan())
+                    report.update(original_gpu_reproduced=bool(same.all()),
+                        original_gpu_mismatches=int((~same).sum()),
+                        original_gpu_scores=original_output[sample].tolist())
+                finally:
+                    context.clear()
+                    del original_gpu,context
+                print('RESEARCH_NNA_LARGE',json.dumps(report),flush=True)
+                self.assertTrue(report['original_cpu_reproduced'],'Original CPU FP32 changed')
+                self.assertTrue(report['original_gpu_reproduced'],'Original GPU FP32 changed')
+                self.assertEqual(observed,expected)
 
     def testMixedInputsRetainInitialPartialBarAndFormingIndicatorsAcrossChunks(self):
         from research.core.simulation.gpu import streaming_nna

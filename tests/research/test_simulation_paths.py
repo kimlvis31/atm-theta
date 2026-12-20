@@ -167,6 +167,9 @@ def _configuration(*, ticks = 120, isolated = True, orderType = 'MARKET',
                     SWING_0_LineActive = True, SWING_0_SwingRange = 0.005)
     result = validate(source)
     # Direct worker compatibility, including the pinned pre-removal worker.
+    # Both workers use their native defaults for this non-neural fixture.
+    if result.pop('inferencePrecision') != 32:
+        raise AssertionError('Research inference must default to FP32')
     result['analysisExport'] = export
     return result
 
@@ -244,6 +247,14 @@ def _snapshot(simulation, ipc):
     requests = [request for request in ipc.requests
                 if not (request[1] == 'onSimulationUpdate' and request[2]['updateType'] == 'COMPLETION')]
     requests = [(request[0], request[1], {key: value for key, value in request[2].items() if key != 'analysisExport'}, *request[3:]) for request in requests]
+    for _, function, payload, *_ in requests:
+        if function == 'saveSimulationData':
+            if hasattr(simulation,'_Simulation__inferencePrecision'):
+                if payload['inferencePrecision'] != 32:
+                    raise AssertionError('Unexpected CPU inference precision in saved settings')
+            else:
+                # The historical worker predates this field and always used FP32 inference.
+                payload.setdefault('inferencePrecision',32)
     return canonical({'state': state, 'requests': requests})
 
 

@@ -15,6 +15,7 @@ from datetime import datetime
 
 _FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage',
            'assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations')
+_OPTIONAL_FIELDS=('device','precision','enginePrecision','analysisPrecision','inferencePrecision','analysisExport','partialLimitFills')
 _TARGETS = ('kline', 'depth', 'aggTrade', 'metric')
 _MASTERS = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI', 'MMACD',
             'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')
@@ -177,22 +178,32 @@ def _validate(data):
     dataRanges describe locally available inclusive ranges, in chronological order.
     Their availability is ultimately checked by the existing data manager/worker.
     """
-    _object(data, 'simulation', _FIELDS, optional = ('device', 'precision', 'analysisExport', 'partialLimitFills'))
+    _object(data,'simulation',_FIELDS,optional=_OPTIONAL_FIELDS)
     if data.get('device', 'CPU') not in ('CPU', 'GPU'):
         _error('device', 'must be CPU or GPU')
     if 'analysisExport' in data and data['analysisExport'] is not False:
         _error('analysisExport', 'analysis export is no longer supported')
     result = copy.deepcopy(data)
+    from research.core.simulation.inference_precision import resolve_inference_precision
+    result['inferencePrecision'] = resolve_inference_precision(data.get('inferencePrecision'))
+    if data.get('device','CPU')=='CPU' and result['inferencePrecision']==8:
+        _error('inferencePrecision','CPU FP8 is unavailable; choose FP16 or FP32')
     result.pop('analysisExport', None)
     if 'partialLimitFills' in result:
         _boolean(result['partialLimitFills'], 'partialLimitFills')
         if not result['partialLimitFills']:
             result.pop('partialLimitFills')
     if data.get('device', 'CPU') == 'GPU':
-        from research.core.simulation.gpu.precision import resolve_precision
+        from research.core.simulation.gpu.precision import resolve_precision,resolve_precision_groups,announce_precision_adjustments
         result['precision'] = resolve_precision('simulation', data.get('precision'))
+        groups = resolve_precision_groups('simulation',result['precision'],engine_precision=data.get('enginePrecision'),
+            analysis_precision=data.get('analysisPrecision'),inference_precision=result['inferencePrecision'])
+        announce_precision_adjustments(groups)
+        result.update(enginePrecision=groups.engine,analysisPrecision=groups.analysis,inferencePrecision=groups.inference)
     elif 'precision' in data:
         _error('precision', 'applies only to GPU simulation')
+    elif 'enginePrecision' in data or 'analysisPrecision' in data:
+        _error('enginePrecision/analysisPrecision','apply only to GPU simulation; CPU retains its existing engine and indicators')
     code = result['simulationCode']
     if code is not None:
         _name(code, 'simulationCode')
@@ -403,7 +414,10 @@ async def _prompt(ask):
         result['partialLimitFills'] = True
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     if result['device'] == 'GPU':
-        result['precision'] = await text('GPU precision FP16/FP32/FP64', 'FP64')
+        result['enginePrecision'] = await text('GPU engine precision FP32/FP64', 'FP64')
+        result['analysisPrecision'] = await text('GPU indicator/strategy precision FP16/FP32/FP64', 'FP64')
+    choices='FP8/FP16/FP32' if result['device']=='GPU' else 'FP16/FP32'
+    result['inferencePrecision'] = await text('Neural-network inference precision '+choices,'FP32')
     result['assets'] = {}
     for index in range(await count('assets count')):
         name = await text(f'assets entry {index + 1} name USDT/USDC', 'USDT' if index == 0 else 'USDC')

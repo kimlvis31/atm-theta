@@ -11,7 +11,7 @@ import threading
 import torch
 
 from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS, select_indicator_field
-from .pipeline import PreparedAnalysis, _aggregate_cuda
+from .pipeline import PreparedAnalysis, _aggregate_cuda, _price_dtype
 from .plugins import get_plugin, plugins
 from .runtime import compile_kernel
 
@@ -210,7 +210,7 @@ class StreamingAnalysis:
 
     def __init__(self, precisions, features_by_symbol, *, precision = 64, device = 'cuda',
                  max_bytes = 512 * 1024 * 1024, include_depth = False,
-                 models = None, analysis_parameters = None):
+                 models = None, analysis_parameters = None, engine_precision = None):
         if precision not in (16, 32, 64) or max_bytes <= 0:
             raise ValueError('Invalid streaming precision or memory budget')
         if not supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters, precision=precision):
@@ -227,6 +227,8 @@ class StreamingAnalysis:
         self.symbols = tuple(features_by_symbol)
         self.precision, self.device, self.max_bytes = precision, device, max_bytes
         self.dtype = torch.float64 if precision == 64 else torch.float32
+        self.engine_precision = engine_precision
+        self.price_dtype = _price_dtype(precision,engine_precision)
         self.include_depth = include_depth
         self.states, self.last_timestamp, self.first_timestamp = {}, None, None
         self._prepare_lock = threading.Lock()
@@ -281,13 +283,16 @@ class StreamingAnalysis:
                    not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
                 raise ValueError('Streaming decisions require completed canonical raw bars')
         ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
-        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (8 if self.precision == 64 or ivp else 4)
+        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (
+            8 if self.precision == 64 or ivp or self.price_dtype==torch.float64 else 4)
         if estimate > self.max_bytes:
             raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
         dtype = numpy.float64 if self.precision == 64 else numpy.float32
         tables, sources = {}, {}
         for name in required:
             width = _TABLE_COLUMNS[name]
+            protected = self.price_dtype==torch.float64 and (name=='kline' or self.include_depth and name=='depth')
+            table_dtype = torch.float64 if protected or ivp and name=='kline' else self.dtype
             if dense:
                 rows = raw[name].rows
                 metadata = rows[:, width + 1]
@@ -295,14 +300,14 @@ class StreamingAnalysis:
                     raise ValueError('Research market source must fit int64')
                 # Copy directly into the final pinned staging buffers. The
                 # transport arrays stay FP64, including when analysis uses FP32.
-                tables[name] = torch.empty((len(timestamps), width), dtype=torch.float64 if ivp and name == 'kline' else self.dtype, pin_memory=True)
+                tables[name] = torch.empty((len(timestamps), width), dtype=table_dtype, pin_memory=True)
                 array = tables[name].numpy()
                 array[:] = rows[:, :width]
                 sources[name] = torch.empty(len(timestamps), dtype=torch.int64, pin_memory=True)
                 sources[name].numpy()[:] = metadata
             else:
                 rows = [raw[name][stamp] for stamp in timestamps]
-                array = numpy.asarray([row[:width] for row in rows], dtype=numpy.float64 if ivp and name == 'kline' else dtype)
+                array = numpy.asarray([row[:width] for row in rows], dtype=numpy.float64 if table_dtype==torch.float64 else dtype)
                 source = numpy.fromiter((row[width + 1] for row in rows), dtype=numpy.int64, count=len(rows))
                 tables[name] = torch.from_numpy(array).pin_memory()
                 sources[name] = torch.from_numpy(source).pin_memory()
@@ -325,6 +330,15 @@ class StreamingAnalysis:
         tick = auxiliaries.getNextIntervalTickTimestamp
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         specs = self.features[symbol]
+        prices = tables['kline'][:,2:6].to(dtype=self.price_dtype)
+        depth = torch.cat((tables['depth'][:,2:14].to(dtype=self.price_dtype),
+                           sources['depth'][:,None].to(self.price_dtype)),dim=1) if self.include_depth else None
+        ivp = any(feature.source=='indicator' and feature.analysis=='IVP' for feature in specs)
+        ivp_tables = {name:value.to(dtype=torch.float64 if ivp and name=='kline' else self.dtype)
+                      for name,value in tables.items()}
+        # IVP protects its price grid with the original FP64 kline. Ordinary
+        # aggregation must not acquire different arithmetic when IVP is added.
+        tables = {name:value.to(dtype=self.dtype) for name,value in ivp_tables.items()}
         state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
         columns = [None] * len(specs)
         ordinary_specs = [(index, feature) for index, feature in enumerate(specs)
@@ -357,8 +371,15 @@ class StreamingAnalysis:
         for interval in sorted({feature.interval for _, feature in ordinary_specs}):
             selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
             if interval != constants.KLINTERVAL:
-                work.append(lambda interval=interval, selected=selected:
-                    self._higher(state, interval, selected, timestamps, tables, sources, raw, columns))
+                partitions = ((selected,tables,None),)
+                if ivp and self.dtype!=torch.float64:
+                    normal = [(index,feature) for index,feature in selected if feature.analysis!='IVP']
+                    protected = [(index,feature) for index,feature in selected if feature.analysis=='IVP']
+                    partitions = ((normal,tables,None),(protected,ivp_tables,(interval,'IVP')))
+                for chosen,inputs,history_key in partitions:
+                    if chosen:
+                        work.append(lambda interval=interval, selected=chosen, inputs=inputs, history_key=history_key:
+                            self._higher(state,interval,selected,timestamps,inputs,sources,raw,columns,history_key=history_key))
                 continue
             indicator_groups = {}
             for index, feature in selected:
@@ -374,16 +395,15 @@ class StreamingAnalysis:
             for selected in indicator_groups.values():
                 def compute(selected=selected, interval=interval):
                     engine = self._engine(state,interval,True,selected[0][1],first_batch_bars=len(timestamps))
-                    values = engine.advance(tables)
+                    values = engine.advance(ivp_tables if selected[0][1].analysis=='IVP' else tables)
                     for index, feature in selected:
                         columns[index] = select_indicator_field(feature, values)
                 work.append(compute)
         from .streaming_work import record_tensors, run_work
-        run_work(self, work, (tables, sources), state)
+        run_work(self, work, (tables, ivp_tables, sources), state)
         record_tensors(columns, torch.cuda.current_stream(self.device))
-        prices = tables['kline'][:, 2:6].to(dtype=self.dtype)
-        features = torch.stack([column.to(dtype=self.dtype) for column in columns], dim=-1) if columns else prices.new_empty((len(timestamps), 0))
-        depth = torch.cat((tables['depth'][:, 2:14], sources['depth'][:, None].to(self.dtype)), dim=1) if self.include_depth else None
+        features = torch.stack([column.to(dtype=self.dtype) for column in columns], dim=-1) if columns else torch.empty(
+            (len(timestamps),0),dtype=self.dtype,device=self.device)
         return prices, features, depth
 
     def prepare(self, raw_by_symbol):
@@ -420,10 +440,10 @@ class StreamingAnalysis:
         if not hasattr(self, '_streams'):
             pool = tuple(torch.cuda.Stream(device=self.device) for _ in range(min(4, len(self.symbols)))) if len(self.symbols) > 1 else ()
             self._streams = {symbol: pool[index % len(pool)] for index, symbol in enumerate(self.symbols)} if pool else {}
-        prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.dtype, device=self.device)
+        prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.price_dtype, device=self.device)
         features = torch.empty((len(self.symbols), len(timestamps), feature_count),
                                dtype=self.dtype, device=self.device)
-        depth = torch.empty((len(self.symbols), len(timestamps), 13), dtype=self.dtype,
+        depth = torch.empty((len(self.symbols), len(timestamps), 13), dtype=self.price_dtype,
                             device=self.device) if self.include_depth else None
         used = []
         try:
@@ -495,11 +515,11 @@ class StreamingAnalysis:
         width = sum(value.shape[1] for value in inputs.values())
         return max(0, (budget - 6 * 8) // sum(value.shape[1] * value.element_size() for value in inputs.values()))
 
-    def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns):
+    def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns, *, history_key=None):
         from common import auxiliaries, constants
         tick = auxiliaries.getNextIntervalTickTimestamp
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
-        history = state['intervals'].setdefault(interval, {'carry': None, 'last': {}})
+        history = state['intervals'].setdefault(interval if history_key is None else history_key, {'carry': None, 'last': {}})
         groups, opening, index = [], tick(intervalID = interval, timestamp = timestamps[0], nTicks = 0), 0
         while index < len(timestamps):
             ending = tick(intervalID = interval, timestamp = opening, nTicks = 1)
