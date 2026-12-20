@@ -1247,14 +1247,14 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
         if width:
             self.assertIn(width, (10, 30, 50))
             if days != 1 and not observe:
-                self.assertIn(selected, ('CPU', 'GPU64'))
+                self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
             self.assertEqual(os.environ.get('ATM_RESEARCH_PROCESS_IPC'), 'confirm')
             self.assertEqual(os.environ.get('ATM_RESEARCH_VERIFY_SHARED'), 'confirm')
             markets = _scaleMarkets(start, bars)
             SYMBOLS = tuple(markets)[:width]
             self.assertEqual(len(SYMBOLS), width)
             if selected:
-                self.assertIn(selected, ('CPU', 'GPU64'))
+                self.assertIn(selected, ('CPU', 'GPU16', 'GPU32', 'GPU64'))
             modes = (selected,) if selected else ('GPU64', 'GPU64')
             if observe and not reference:
                 modes = ('GPU64', 'CPU')

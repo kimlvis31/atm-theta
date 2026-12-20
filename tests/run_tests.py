@@ -128,7 +128,13 @@ def main():
     modules = tuple(TEST_MODULES) + tuple(OPTIONAL_TEST_MODULES)
     parser = argparse.ArgumentParser(description='Run selected ATM test modules.')
     parser.add_argument('modules', nargs='*', metavar='MODULE', help=', '.join(modules))
-    selected = parser.parse_args().modules or tuple(TEST_MODULES)
+    parser.add_argument('--case', action='append', default=[], metavar='[MODULE.]CLASS.METHOD')
+    args = parser.parse_args()
+    selected = args.modules or tuple(TEST_MODULES)
+    if args.case and not args.modules:
+        parser.error('--case requires explicit modules.')
+    if args.case and len(set(selected)) != len(selected):
+        parser.error('Duplicate module selection.')
     if 'test_teffpseeker_baseline' in selected and len(selected) != 1:
         parser.error('Run the external Seeker baseline in a dedicated process.')
     if 'test_analyzer_original' in selected and len(selected) != 1:
@@ -137,10 +143,38 @@ def main():
         if name not in modules:
             parser.error(f'Unknown test module: {name}')
 
+    cases = {}
+    for case in args.case:
+        parts = case.split('.')
+        if len(parts) == 2 and len(selected) == 1:
+            name, (cls, method) = selected[0], parts
+        elif len(parts) == 3:
+            name, cls, method = parts
+        else:
+            parser.error(f'Invalid or ambiguous case: {case}')
+        if name not in selected or not cls.isidentifier() or not method.isidentifier() or not method.startswith('test'):
+            parser.error(f'Invalid case: {case}')
+        key = (name, cls, method)
+        if key in cases:
+            parser.error(f'Duplicate case: {case}')
+        cases[key] = case
+
     suite = unittest.TestSuite()
     for name in selected:
         module = importlib.import_module(name)
-        suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
+        if not args.case:
+            suite.addTests(unittest.defaultTestLoader.loadTestsFromModule(module))
+            continue
+        module_cases = [(cls, method) for mod, cls, method in cases if mod == name]
+        if not module_cases:
+            parser.error(f'No cases specified for module: {name}')
+        for cls, method in module_cases:
+            test_class = getattr(module, cls, None)
+            if (not isinstance(test_class, type) or not issubclass(test_class, unittest.TestCase)
+                    or test_class.__module__ != module.__name__
+                    or not callable(getattr(test_class, method, None))):
+                parser.error(f'Unknown case: {name}.{cls}.{method}')
+            suite.addTest(test_class(method))
 
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     return 0 if result.wasSuccessful() else 1

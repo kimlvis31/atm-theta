@@ -10,13 +10,13 @@ extern "C" __global__ void generate_analysis(INPUTS) {
         real previous=average;
         if(!ready) {
             bool complete=i>=samples-1;
-            real sum=0;
+            real sum=0,correction=0;
             if(complete) for(int j=0;j<samples;++j) {
                 real raw=out[i-j];
                 if(isnan(raw)) {complete=false;break;}
-                sum+=raw;
+                python_sum_add(&sum,&correction,raw);
             }
-            average=complete ? rounded(sum/samples,(int)p[4]) : NA;
+            average=complete ? rounded(python_sum_result(sum,correction)/samples,(int)p[4]) : NA;
             if(complete) ready=true;
         } else if(!isnan(value)) average=rounded(value*alpha+previous*((real)1-alpha),(int)p[4]);
         absolute=absolute_ma(average,previous,absolute,absAlpha);

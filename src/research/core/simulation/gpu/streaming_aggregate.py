@@ -31,8 +31,7 @@ def forming_tables(owner, groups, prefix, inputs, sources, precisions, *, row_st
     }
 }
 ''', 'forming aggregate')
-    source = 'typedef ' + ('double' if owner.precision == 64 else 'float') + ' real;\n' + _HEADER + source
-    kernel = compile_kernel(source, 'aggregate_prefix', device = owner.device)
+    body = source
     # A tile still scans the candle's full earlier prefix in the original order;
     # only its requested rows are written. No rounded prefix is summed twice.
     selected_groups = enumerate(groups) if group_number is None else ((group_number, groups[group_number]),)
@@ -44,6 +43,8 @@ def forming_tables(owner, groups, prefix, inputs, sources, precisions, *, row_st
     bounds = owner._device_values(selected, dtype = torch.int64)
     outputs = {}
     for name, value in inputs.items():
+        source = 'typedef ' + ('double' if value.dtype == torch.float64 else 'float') + ' real;\n' + _HEADER + body
+        kernel = compile_kernel(source, 'aggregate_prefix', device = owner.device)
         output = value.new_empty((row_stop - row_start, value.shape[1]))
         kernel((len(selected) + 127) // 128, 128,
             (value, sources[name], bounds, output, ctypes.c_int(value.shape[1]), ctypes.c_int(len(selected)),

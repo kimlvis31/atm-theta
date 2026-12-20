@@ -100,7 +100,7 @@ class StreamingNNA:
         for symbol, requests in self.requests.items():
             if any(torch.device(model.getDevice()).type != 'cuda' for model in requests.values()):
                 raise ValueError('GPU NNA model must be loaded on CUDA')
-        retained = sum((model.getNKlines() - 1) * len(model.getInputs()) * (precision // 8)
+        retained = sum((model.getNKlines() - 1) * len(model.getInputs()) * (8 if precision == 64 else 4)
                        for requests in self.requests.values()
                        for model in {key[0]: model for key, model in requests.items()}.values())
         if retained * 3 > max_bytes // 2:

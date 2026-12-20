@@ -37,7 +37,18 @@ __device__ double decimal_round(double x, int digits) {
     for (int j=0; j<digits; ++j) scale *= 10.0;
     double value = (double)x;
     double product = value*scale;
-    if (fabs(product) >= 4503599627370496.0) return x;
+    if (isinf(product)) return x;
+    if (fabs(product) >= 4503599627370496.0) {
+        // The product is integral, but the exact decimal integer can differ
+        // by a unit smaller than its ULP. Preserve that unit through division.
+        double residual=fma(value,scale,-product);
+        double integer=nearbyint(residual);
+        if(fabs(residual-integer)==0.5 && fmod(product,2.0)!=0.0)
+            integer=residual>integer ? integer+1.0 : integer-1.0;
+        double quotient=product/scale;
+        double correction=(fma(-quotient,scale,product)+integer)/scale;
+        return quotient+correction;
+    }
     double lo = floor(product), fraction = product-lo;
     double error = fma(value, scale, -product);
     double delta = (fraction-0.5)+error;
@@ -69,20 +80,20 @@ __device__ real relative(real value, real average) {
 }
 __device__ real imbalance(const real *data, int stride, int i, bool ascendingAsks) {
     const real distances[6] = {(real)4.5,(real)3.5,(real)2.5,(real)1.5,(real)0.6,(real)0.1};
-    real bids=0, asks=0;
+    real bids=0, asks=0,bidCorrection=0,askCorrection=0;
     for (int j=0;j<6;++j) {
         real value=data[i*stride+2+j];
         if (isnan(value)) return NA;
-        bids += value/distances[j];
+        python_sum_add(&bids,&bidCorrection,value/distances[j],!ascendingAsks);
     }
     for (int j=0;j<6;++j) {
         int column=ascendingAsks ? 8+j : 13-j;
         real distance=ascendingAsks ? distances[5-j] : distances[j];
         real value=data[i*stride+column];
         if (isnan(value)) return NA;
-        asks += value/distance;
+        python_sum_add(&asks,&askCorrection,value/distance,!ascendingAsks);
     }
-    return bids-asks;
+    return python_sum_result(bids,bidCorrection)-python_sum_result(asks,askCorrection);
 }
 __device__ void moving_average(const real *data, int N, int stride, int column,
                                int samples, int kind, int digits, bool resetMissing,
@@ -202,14 +213,15 @@ class AnalysisCache:
         if precision is None:
             from .precision import get_precision
             precision = get_precision()
-        if type(precision) is not int or precision not in (32, 64):
-            raise ValueError('precision must be 32 or 64')
+        if type(precision) is not int or precision not in (16, 32, 64):
+            raise ValueError('precision must be 16, 32 or 64')
         if type(max_bytes) is not int or max_bytes <= 0 or type(max_entries) is not int or max_entries <= 0:
             raise ValueError('Cache limits must be positive integer byte/entry counts')
         if not market_by_interval:
             raise ValueError('At least one dense interval is required')
         self.precision = precision
-        self.dtype = torch.float32 if precision == 32 else torch.float64
+        self.dtype = torch.float64 if precision == 64 else torch.float32
+        self.ivp_market = {}
         self.max_bytes, self.max_entries = max_bytes, max_entries
         self.precisions = dict(precisions)
         for key in ('price', 'quantity', 'quote'):
@@ -242,6 +254,8 @@ class AnalysisCache:
                 if bool(torch.isinf(table).any()):
                     raise ValueError('Infinite market values are unsupported; use NaN for missing data')
                 converted = table.to(dtype = self.dtype).contiguous()
+                if name == 'kline':
+                    self.ivp_market[interval] = table
                 if converted.dtype != table.dtype and bool(torch.isinf(converted).any()):
                     raise ValueError('Market values overflow the selected arithmetic precision')
                 self._versions.extend(((table, table._version), (converted, converted._version)))
@@ -271,6 +285,9 @@ class AnalysisCache:
             # Module callback follows the established (cache key, packed CUDA
             # values) contract. Legacy indicators keep their validators below.
             return pack(values, dict(self.precisions))
+        if analysisType == 'IVP':
+            validated = validate_ivp_parameters(values)
+            return tuple(sorted(validated.items())), []
         if analysisType == 'TPD':
             names = ('viewLength', 'nSamples', 'nSamplesMA')
             if set(values) != set(names) or any(type(values[name]) is not int or not 1 < values[name] < 16777216 for name in names):
@@ -364,7 +381,7 @@ class AnalysisCache:
             if key in self._entries:
                 self._entries.move_to_end(key)
                 return self._entries[key][0]
-            result = precompute_ivp_hybrid(self.market[intervalID]['kline'], self.precisions, normalized,
+            result = precompute_ivp_hybrid(self.ivp_market[intervalID].to(dtype = torch.float64), self.precisions, normalized,
                 precision = self.precision, max_profile_bytes = self.max_bytes // 2,
                 max_output_bytes = self.max_bytes // 2)
             size = sum(value.numel() * value.element_size() for value in result.values())
@@ -391,7 +408,7 @@ class AnalysisCache:
             raise ValueError('TPD cannot divide by a zero closing price')
         bars = next(iter(tables.values())).shape[0]
         package, fields = _PACKAGES[analysisType]
-        size = len(fields) * bars * (self.precision // 8)
+        size = len(fields) * bars * (8 if self.precision == 64 else 4)
         if len(fields) * bars > 2147483647:
             raise ValueError('Analysis history exceeds the CUDA index limit')
         if size > self.max_bytes:
@@ -402,7 +419,7 @@ class AnalysisCache:
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis' / package / 'analysis.cu'
         if not path.is_file():
             raise NotImplementedError('CUDA source is unavailable for ' + analysisType + ': ' + str(path))
-        source = 'typedef ' + ('float' if self.precision == 32 else 'double') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        source = 'typedef ' + ('double' if self.precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
         kernel = compile_kernel(source, 'generate_analysis', device = self.device)
         output = torch.empty((len(fields), bars), dtype = self.dtype, device = self.device)
         parameters = torch.tensor(packed, dtype = self.dtype, device = self.device)
@@ -432,6 +449,8 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
     the model's own architecture-dependent workspace is managed by PyTorch.
     This function performs no model loading, market fetches or CPU inference.
     """
+    if precision == 16:
+        precision = 32
     if precision is None:
         from .precision import get_precision
         precision = get_precision()
@@ -513,28 +532,7 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
     return {'NNA': output}
 
 
-def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
-                          max_profile_bytes = 64 * 1024 * 1024,
-                          max_output_bytes = 512 * 1024 * 1024):
-    """CUDA-only IVP profiles, Gaussian filtering and boundary selection.
-
-    The historical function name remains compatible with existing callers.
-    Only profile allocation metadata is returned to the host.
-    """
-    if precision is None:
-        from .precision import get_precision
-        precision = get_precision()
-    if type(precision) is not int or precision != 64:
-        raise NotImplementedError('Exact CUDA IVP profiles support precision=64 only')
-    if (not isinstance(klines, torch.Tensor) or klines.device.type != 'cuda' or
-        klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
-        raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns]')
-    for name, limit in (('max_profile_bytes', max_profile_bytes), ('max_output_bytes', max_output_bytes)):
-        if type(limit) is not int or limit <= 0:
-            raise ValueError(name + ' must be a positive integer')
-    digits = precisions.get('price')
-    if type(digits) is not int or not 0 <= digits <= 12:
-        raise ValueError('IVP price precision must be an integer from 0 to 12')
+def validate_ivp_parameters(params):
     values = dict(params)
     values.pop('analysisCode', None)
     values.pop('lineIndex', None)
@@ -551,6 +549,37 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
                                       ('prominence', prominence, .01, 1.), ('height', height, 0., 1.)):
         if type(value) not in (int, float) or not math.isfinite(value) or not lower <= value <= upper:
             raise ValueError(f'IVP {name} must be finite and in [{lower}, {upper}]')
+    return values
+
+
+def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
+                          max_profile_bytes = 64 * 1024 * 1024,
+                          max_output_bytes = 512 * 1024 * 1024):
+    """CUDA-only IVP profiles, Gaussian filtering and boundary selection.
+
+    The historical function name remains compatible with existing callers.
+    Only profile allocation metadata is returned to the host.
+    FP32 profiles accumulate in float32. FP16 quantizes distribution/decay
+    coefficients and uses native half Gaussian products with float32 volume
+    accumulation, allowing volumes above 65504. Price metadata and returned
+    boundary prices remain float64 in every mode. Lower precision can change
+    peak identity, plateau ties and prominence decisions; it is approximate.
+    """
+    if precision is None:
+        from .precision import get_precision
+        precision = get_precision()
+    if type(precision) is not int or precision not in (16, 32, 64):
+        raise ValueError('IVP precision must be 16, 32 or 64')
+    if (not isinstance(klines, torch.Tensor) or klines.device.type != 'cuda' or
+        klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
+        raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns]')
+    for name, limit in (('max_profile_bytes', max_profile_bytes), ('max_output_bytes', max_output_bytes)):
+        if type(limit) is not int or limit <= 0:
+            raise ValueError(name + ' must be a positive integer')
+    digits = precisions.get('price')
+    if type(digits) is not int or not 0 <= digits <= 12:
+        raise ValueError('IVP price precision must be an integer from 0 to 12')
+    values = validate_ivp_parameters(params)
     bars, stride = klines.shape
     if klines.numel() > 2147483647:
         raise ValueError('IVP klines exceed the CUDA index limit')
@@ -562,5 +591,5 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
     if bool((klines[:, 2:6] < 0).any()) or bool((klines[:, 4] > klines[:, 3]).any()):
         raise ValueError('IVP requires nonnegative prices and low <= high')
     from .ivp import compute_ivp
-    return compute_ivp(klines, precisions, values, max_profile_bytes = max_profile_bytes,
+    return compute_ivp(klines, precisions, values, precision = precision, max_profile_bytes = max_profile_bytes,
                        max_output_bytes = max_output_bytes)

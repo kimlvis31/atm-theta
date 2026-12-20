@@ -26,7 +26,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     """
     from common import auxiliaries, constants
 
-    if precision not in (32, 64) or max_bytes <= 0:
+    if precision not in (16, 32, 64) or max_bytes <= 0:
         raise ValueError('Invalid arithmetic precision or memory budget')
     if simulation_interval != constants.KLINTERVAL:
         raise NotImplementedError('Simulation currently requires the canonical raw interval')
@@ -56,7 +56,10 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
             required.add(feature.source)
     widths = {name: width for name, width in available_widths.items() if name in required}
     # Conservative bound includes aggregate tables, indicator cache and outputs.
-    estimate = len(symbols) * len(timestamps) * (sum(widths.values()) * len(intervals) + 4 + len(features)) * (precision // 8)
+    ivp = (any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in features) or
+           any(spec['source'] == 'analysis' and spec['target'].split('_')[0] == 'IVP'
+               for model in (models or {}).values() for spec in model.getInputs() or ()))
+    estimate = len(symbols) * len(timestamps) * (sum(widths.values()) * len(intervals) + 4 + len(features)) * (8 if precision == 64 or ivp else 4)
     if models:
         estimate *= 2
     if estimate + max_bytes // 2 > max_bytes:
@@ -78,7 +81,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
             raise ValueError('Simulation decisions require completed canonical raw bars')
         tensors = {name: torch.tensor([[float('nan') if value is None else value
                     for value in raw[name][key][:width]] for key in timestamps],
-                    dtype = dtype, device = device) for name, width in widths.items()}
+                    dtype = torch.float64 if ivp and name == 'kline' else dtype, device = device) for name, width in widths.items()}
         sources = {name: torch.tensor([raw[name][key][width + 1] for key in timestamps],
                     dtype = torch.int64, device = device) for name, width in widths.items()}
         decision = torch.tensor([raw['kline'][key][1] for key in timestamps], dtype = torch.int64, device = device)
@@ -113,7 +116,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
                               max_bytes = max_bytes // 2 // len(symbols))
         states[symbol] = {'tensors': tensors, 'sources': sources, 'decision': decision,
                           'market': market, 'opens': opens, 'closes': closes, 'cache': cache}
-        price_outputs.append(tensors['kline'][:, 2:6])
+        price_outputs.append(tensors['kline'][:, 2:6].to(dtype = dtype))
         if include_depth:
             depth_outputs.append(torch.cat((tensors['depth'][:, 2:14], sources['depth'][:, None].to(dtype)), dim = 1))
     return PreparedMarket(symbols, timestamps, torch.stack(price_outputs), states, precisions,
@@ -224,7 +227,7 @@ class PreparedMarket:
                 else:
                     raise ValueError('Unsupported feature source: ' + str(feature.source))
                 columns.append(vector[indices.clamp(min = 0)].masked_fill(indices < 0, float('nan')))
-            outputs.append(torch.stack(columns, dim = -1) if columns else self.prices.new_empty((len(self.timestamps), 0)))
+            outputs.append(torch.stack([column.to(dtype=self.prices.dtype) for column in columns], dim = -1) if columns else self.prices.new_empty((len(self.timestamps), 0)))
         return torch.stack(outputs)
 
     def clear(self):

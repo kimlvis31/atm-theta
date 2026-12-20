@@ -35,12 +35,17 @@ extern "C" __global__ void prepare_nna(const real *features,float *prepared,unsi
     // their model result is discarded by score_nna rather than inventing a score.
     if(!complete) for(int j=0;j<window*fields;++j) prepared[row*window*fields+j]=0.0f;
 }
+__device__ double nna_score_unrounded(double value,double alpha,int beta) {
+    // Python float_pow converts an integer exponent to double before libm pow.
+    // Avoid CUDA's integer-exponent overload and its different multiply order.
+    return atan(pow(value/alpha,(double)beta))*2.0/3.14159265358979323846;
+}
 extern "C" __global__ void score_nna(const float *predictions,const unsigned char *valid,score_type *output,
                                     int count,int start,double alpha,int beta) {
     int row=blockIdx.x*blockDim.x+threadIdx.x;
     if(row>=count) return;
     double value=(double)predictions[row]*2.0-1.0;
     if(!valid[row]||isnan(value)||isinf(value)) {output[start+row]=(score_type)nan("");return;}
-    double score=fabs(decimal_round(atan(pow(value/alpha,beta))*2.0/3.14159265358979323846,5));
+    double score=fabs(decimal_round(nna_score_unrounded(value,alpha,beta),5));
     output[start+row]=(score_type)(value>=0?score:-score);
 }

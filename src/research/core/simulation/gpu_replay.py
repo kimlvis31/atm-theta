@@ -176,7 +176,7 @@ class Simulation:
             from .gpu.streaming_combined import CombinedStreamingAnalysis
             self.__gpuAnalysis = CombinedStreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
                 features_by_symbol, configuration=combined, registry=registry, models=models,
-                analysis_parameters=analysis_parameters, precision=64 if self.__precision == 64 else 32)
+                analysis_parameters=analysis_parameters, precision=self.__precision)
             self.__gpuStreaming = True
         self.__gpuContinuation = None
         self.__gpuReportState = None
@@ -234,7 +234,7 @@ class Simulation:
             from .gpu.streaming import StreamingAnalysis
             if self.__gpuAnalysis is None:
                 self.__gpuAnalysis = StreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
-                    settings['features_by_symbol'], precision=64 if self.__precision == 64 else 32,
+                    settings['features_by_symbol'], precision=self.__precision,
                     max_bytes=analysis_budget, include_depth=False,
                     models=models, analysis_parameters=analysis_parameters)
             if settings.get('combined') and hasattr(self.__gpuAnalysis, 'inputs'):
@@ -243,7 +243,7 @@ class Simulation:
             prepared = self.__gpuAnalysis.prepare(replay_raw)
         else:
             prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
-                settings['features'], precision=64 if self.__precision == 64 else 32, max_bytes=analysis_budget,
+                settings['features'], precision=self.__precision, max_bytes=analysis_budget,
                 analysis_parameters=analysis_parameters, models=models)
         depth = None
         if self.__considerSlippage and isinstance(first_table, DenseMarketTable):

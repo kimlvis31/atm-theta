@@ -49,6 +49,36 @@ class ProfileModel:
             return self.model(inputData.float())
 
 
+@unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+class IndicatorCoverage(unittest.TestCase):
+    def test_all_registered_indicators_across_modes(self):
+        """Small coverage check. No benchmark, retries, DB or model files."""
+        from research.core.simulation.gpu.plugins import plugins
+        cases = settings()
+        self.assertEqual(set(cases), set(_PACKAGES) | {'NNA'})
+        ordinary = set(cases) - {'IVP','NNA'}
+        self.assertEqual({name for name in ordinary if plugins()[name].PARALLEL}, ordinary)
+        rows = marketRows(96)
+        specs = tuple(FeatureSpec(code,0,'indicator','NNA' if code=='NNA' else _PACKAGES[code][1][-1],
+                        code,tuple(params.items()),closed=code!='NNA') for code,params in cases.items())
+        model = ProfileModel()
+        for precision in (16,32,64):
+            with self.subTest(precision=precision):
+                engine = StreamingAnalysis({'TEST':PRECISIONS},{'TEST':specs},precision=precision,
+                                           models={'profile':model})
+                try:
+                    result = engine.prepare({'TEST':rows})
+                    self.assertEqual(tuple(result.features.shape),(1,96,len(cases)))
+                    self.assertEqual(result.features.dtype,torch.float64 if precision==64 else torch.float32)
+                    valid = torch.isfinite(result.features[0]).any(dim=0).tolist()
+                    self.assertFalse([name for name,ok in zip(cases,valid) if not ok and name!='IVP'])
+                    self.assertTrue(any(isinstance(item, StreamingIVP) and item.processed==96
+                        for item in engine.states['TEST']['engines'].values()))
+                    print('MODULE_COVERAGE',precision,len(cases),','.join(cases),flush=True)
+                finally:
+                    engine.clear()
+
+
 @unittest.skipUnless(os.environ.get('ATM_PROFILE_INDICATORS') == 'confirm' and torch.cuda.is_available(),
                      'Opt-in offline CUDA indicator profile')
 class IndicatorProfile(unittest.TestCase):
@@ -101,25 +131,25 @@ class IndicatorProfile(unittest.TestCase):
             self.assertIn(only, (*cases, 'ALL'))
         rows = marketRows(count)
         model = ProfileModel()
-        for precision in (32, 64):
-            tables = cudaTables(rows, precision)
+        for precision in (16, 32, 64):
+            carrier = 64 if precision == 64 else 32
+            tables = cudaTables(rows, carrier)
+            ivp_tables = cudaTables(rows, 64) if carrier != 64 else tables
             for code, params in cases.items():
                 if only and only != code:
-                    continue
-                if code == 'IVP' and precision != 64:
                     continue
                 with self.subTest(code = code, precision = precision):
                     if code == 'NNA':
                         self.multi('NNA', precision, {'NNA': params}, rows, model)
                         continue
                     def run():
-                        options = dict(precision = precision, device = 'cuda', max_bytes = 128 * 1024 * 1024)
+                        options = dict(precision = precision if code == 'IVP' else carrier, device = 'cuda', max_bytes = 128 * 1024 * 1024)
                         engine = (StreamingIVP(params, PRECISIONS, **options) if code == 'IVP' else
                                   IndicatorContinuation(code, params, PRECISIONS, **options))
-                        return engine.advance(tables)
+                        return engine.advance(ivp_tables if code == 'IVP' else tables)
                     self.measure(code, precision, count, run)
             if not only or only == 'ALL':
-                self.multi('ALL', precision, {k: v for k, v in cases.items() if precision == 64 or k != 'IVP'}, rows, model)
+                self.multi('ALL', precision, cases, rows, model)
 
     def moving_averages(self):
         """Benchmark both unedited adapter revisions in alternating order on identical inputs."""

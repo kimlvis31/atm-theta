@@ -55,7 +55,7 @@ def preview(engine, tables):
         rows = stop - start
         inputs = {}
         for name in engine.required:
-            current = tables[name][start:stop]
+            current = tables[name][start:stop].to(dtype=engine.dtype)
             value = current.new_empty((rows, total, current.shape[1]))
             if retained:
                 value[:, :retained] = engine.tail[name]

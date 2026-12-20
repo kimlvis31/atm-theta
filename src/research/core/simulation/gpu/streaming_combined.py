@@ -136,7 +136,7 @@ class CombinedStreamingAnalysis:
                 self.bindings[symbol][key] = (dependency, names, tuple(columns))
             retained = sum(dependency['referenceLength'] * len(names) for dependency, names, _ in self.bindings[symbol].values())
             retained += sum(engine._keep[code] * len(fields[code]) for code in fields)
-            if retained * (precision // 8) * 3 > max_bytes // 2:
+            if retained * (8 if precision == 64 else 4) * 3 > max_bytes // 2:
                 raise MemoryError('Combined CUDA retained histories exceed their memory budget')
             selected[symbol] = tuple(ordinary)
         # PreparedAnalysis requires a common width, including dependency-only columns.

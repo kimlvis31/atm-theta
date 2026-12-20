@@ -37,8 +37,7 @@ def supports_streaming(features_by_symbol, *, models = None, analysis_parameters
          callable(getattr(plugins().get(feature.analysis), 'build_continuation_source', None)) or
          feature.analysis in ('IVP', 'NNA'))
         for features in features_by_symbol.values() for feature in features)
-    if not ordinary or (precision != 64 and any(feature.source == 'indicator' and feature.analysis == 'IVP'
-            for features in features_by_symbol.values() for feature in features)):
+    if not ordinary:
         return False
     nna = any(feature.source == 'indicator' and feature.analysis == 'NNA'
               for features in features_by_symbol.values() for feature in features)
@@ -166,7 +165,7 @@ class IndicatorContinuation:
         workspace = self.kernel.workspace_bytes(total, count) if hasattr(self.kernel, 'workspace_bytes') else 0
         if size * 2 + workspace > self.max_bytes or total * max(len(self.names), 14) > 2147483647 or self.processed + count > 2147483647:
             raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
-        inputs = {name: torch.cat((self.tail[name], tables[name]), dim = 0) if retained else tables[name].contiguous()
+        inputs = {name: torch.cat((self.tail[name], tables[name].to(dtype = self.dtype)), dim = 0) if retained else tables[name].to(dtype = self.dtype).contiguous()
                   for name in self.required}
         output = torch.empty((len(self.names), total), dtype = self.dtype, device = self.device)
         if retained:
@@ -195,7 +194,7 @@ class StreamingAnalysis:
     def __init__(self, precisions, features_by_symbol, *, precision = 64, device = 'cuda',
                  max_bytes = 512 * 1024 * 1024, include_depth = False,
                  models = None, analysis_parameters = None):
-        if precision not in (32, 64) or max_bytes <= 0:
+        if precision not in (16, 32, 64) or max_bytes <= 0:
             raise ValueError('Invalid streaming precision or memory budget')
         if not supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters, precision=precision):
             raise NotImplementedError('Configuration requires the existing single-run CUDA pipeline')
@@ -231,7 +230,7 @@ class StreamingAnalysis:
                     max_bytes=self.max_bytes // max(1, len(self.symbols)))
             else:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
-                    state['precisions'], precision = self.precision, device = self.device,
+                    state['precisions'], precision = 64 if self.precision == 64 else 32, device = self.device,
                     max_bytes = self.max_bytes // max(1, len(self.symbols)))
         return state['engines'][key]
 
@@ -262,7 +261,8 @@ class StreamingAnalysis:
             if any(raw['kline'][stamp][1] != stamp + step - 1 or
                    not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
                 raise ValueError('Streaming decisions require completed canonical raw bars')
-        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (self.precision // 8)
+        ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
+        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (8 if self.precision == 64 or ivp else 4)
         if estimate > self.max_bytes:
             raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
         dtype = numpy.float64 if self.precision == 64 else numpy.float32
@@ -276,14 +276,14 @@ class StreamingAnalysis:
                     raise ValueError('Research market source must fit int64')
                 # Copy directly into the final pinned staging buffers. The
                 # transport arrays stay FP64, including when analysis uses FP32.
-                tables[name] = torch.empty((len(timestamps), width), dtype=self.dtype, pin_memory=True)
+                tables[name] = torch.empty((len(timestamps), width), dtype=torch.float64 if ivp and name == 'kline' else self.dtype, pin_memory=True)
                 array = tables[name].numpy()
                 array[:] = rows[:, :width]
                 sources[name] = torch.empty(len(timestamps), dtype=torch.int64, pin_memory=True)
                 sources[name].numpy()[:] = metadata
             else:
                 rows = [raw[name][stamp] for stamp in timestamps]
-                array = numpy.asarray([row[:width] for row in rows], dtype=dtype)
+                array = numpy.asarray([row[:width] for row in rows], dtype=numpy.float64 if ivp and name == 'kline' else dtype)
                 source = numpy.fromiter((row[width + 1] for row in rows), dtype=numpy.int64, count=len(rows))
                 tables[name] = torch.from_numpy(array).pin_memory()
                 sources[name] = torch.from_numpy(source).pin_memory()
@@ -362,8 +362,8 @@ class StreamingAnalysis:
         from .streaming_work import record_tensors, run_work
         run_work(self, work, (tables, sources), state)
         record_tensors(columns, torch.cuda.current_stream(self.device))
-        prices = tables['kline'][:, 2:6]
-        features = torch.stack(columns, dim=-1) if columns else prices.new_empty((len(timestamps), 0))
+        prices = tables['kline'][:, 2:6].to(dtype=self.dtype)
+        features = torch.stack([column.to(dtype=self.dtype) for column in columns], dim=-1) if columns else prices.new_empty((len(timestamps), 0))
         depth = torch.cat((tables['depth'][:, 2:14], sources['depth'][:, None].to(self.dtype)), dim=1) if self.include_depth else None
         return prices, features, depth
 
@@ -434,7 +434,7 @@ class StreamingAnalysis:
         # The prefix kernel writes directly to its sole output allocation.
         # Its six-int64 bounds per candle are the only additional workspace.
         budget = self.max_bytes // 8 // max(1, len(self.symbols))
-        if count * width * (self.precision // 8) + len(groups) * 6 * 8 > budget:
+        if count * sum(value.shape[1] * value.element_size() for value in inputs.values()) + len(groups) * 6 * 8 > budget:
             return None
         from .streaming_aggregate import forming_tables
         return forming_tables(self, groups, prefix, inputs, sources, precisions)
@@ -442,7 +442,7 @@ class StreamingAnalysis:
     def _forming_capacity(self, inputs):
         budget = self.max_bytes // 8 // max(1, len(self.symbols))
         width = sum(value.shape[1] for value in inputs.values())
-        return max(0, (budget - 6 * 8) // (width * (self.precision // 8)))
+        return max(0, (budget - 6 * 8) // sum(value.shape[1] * value.element_size() for value in inputs.values()))
 
     def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns):
         from common import auxiliaries, constants

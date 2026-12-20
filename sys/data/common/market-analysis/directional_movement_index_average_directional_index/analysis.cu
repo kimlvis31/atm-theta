@@ -22,9 +22,9 @@ extern "C" __global__ void generate_analysis(INPUTS) {
         }
         out[i]=dx;
         if(i==samples*2-1) {
-            real sum=0;
-            for(int j=1;j<samples;++j) sum+=out[i-j];
-            adx=(dx+sum)/samples;
+            real sum=0,correction=0;
+            for(int j=1;j<samples;++j) python_sum_add(&sum,&correction,out[i-j]);
+            adx=(dx+python_sum_result(sum,correction))/samples;
         } else if(i>samples*2-1) adx=(adx*(samples-1)+dx)/samples;
         real value=isnan(adx)||isnan(diPlus)||isnan(diMinus) ? NA : (diPlus-diMinus)*adx;
         absolute=absolute_ma(value,previous,absolute,alpha);previous=value;

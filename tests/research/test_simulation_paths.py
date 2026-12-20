@@ -876,26 +876,40 @@ class GPUFormingPrefixBudgetTests(unittest.TestCase):
     def test_thirty_days_three_symbols_fit_the_single_output_allocation(self):
         from research.core.simulation.gpu.streaming import StreamingAnalysis
         owner = object.__new__(StreamingAnalysis)
-        owner.max_bytes, owner.precision = 512 * 1024 * 1024, 64
+        owner.max_bytes = 512 * 1024 * 1024
         owner.symbols = ('FIRST', 'SECOND', 'THIRD')
-        inputs = {name: types.SimpleNamespace(shape=(43200, width))
-                  for name, width in (('kline', 11), ('depth', 14), ('aggTrade', 8), ('metric', 5))}
         groups = tuple((start, min(43200, start+60), start*60, (start+60)*60)
                        for start in range(0, 43200, 60))
         sentinel = object()
-        with mock.patch('research.core.simulation.gpu.streaming_aggregate.forming_tables', return_value=sentinel) as generate:
-            result = owner._forming_tables(groups, 0, inputs, {}, {})
-        self.assertIs(result, sentinel)
-        generate.assert_called_once_with(owner, groups, 0, inputs, {}, {})
         budget = owner.max_bytes // 8 // len(owner.symbols)
-        self.assertLessEqual(43200 * 38 * 8 + len(groups) * 6 * 8, budget)
-        self.assertGreater(43200 * 38 * 8 * 2, budget)
-        oversized = ((0, 100000, 0, 6000000),)
-        self.assertIsNone(owner._forming_tables(oversized, 0, inputs, {}, {}))
-        capacity = owner._forming_capacity(inputs)
-        self.assertGreater(capacity, 0)
-        self.assertLess(capacity, 100000)
-        self.assertLessEqual(capacity * 38 * 8 + 6 * 8, budget)
+        # FP64: 38*8; FP32: 38*4; mixed FP16 IVP: 11*8+27*4.
+        cases = ((64, dict.fromkeys(('kline', 'depth', 'aggTrade', 'metric'), 8), 304),
+                 (32, dict.fromkeys(('kline', 'depth', 'aggTrade', 'metric'), 4), 152),
+                 (16, {'kline': 8, 'depth': 4, 'aggTrade': 4, 'metric': 4}, 196))
+        for precision, sizes, bytes_per_row in cases:
+            with self.subTest(precision=precision, bytes_per_row=bytes_per_row):
+                owner.precision = precision
+                inputs = {name: types.SimpleNamespace(shape=(43200, width),
+                          element_size=lambda size=sizes[name]: size)
+                          for name, width in (('kline', 11), ('depth', 14), ('aggTrade', 8), ('metric', 5))}
+                with mock.patch('research.core.simulation.gpu.streaming_aggregate.forming_tables', return_value=sentinel) as generate:
+                    result = owner._forming_tables(groups, 0, inputs, {}, {})
+                self.assertIs(result, sentinel)
+                generate.assert_called_once_with(owner, groups, 0, inputs, {}, {})
+                self.assertLessEqual(43200 * bytes_per_row + len(groups) * 6 * 8, budget)
+                if precision == 64:
+                    self.assertGreater(43200 * bytes_per_row * 2, budget)
+                capacity = owner._forming_capacity(inputs)
+                self.assertEqual(capacity, (budget - 6 * 8) // bytes_per_row)
+                self.assertGreater(capacity, 0)
+                self.assertLessEqual(capacity * bytes_per_row + 6 * 8, budget)
+                self.assertGreater((capacity + 1) * bytes_per_row + 6 * 8, budget)
+                boundary = ((0, capacity, 0, capacity * 60),)
+                oversized = ((0, capacity + 1, 0, (capacity + 1) * 60),)
+                with mock.patch('research.core.simulation.gpu.streaming_aggregate.forming_tables', return_value=sentinel) as generate:
+                    self.assertIs(owner._forming_tables(boundary, 0, inputs, {}, {}), sentinel)
+                    self.assertIsNone(owner._forming_tables(oversized, 0, inputs, {}, {}))
+                generate.assert_called_once_with(owner, boundary, 0, inputs, {}, {})
 
     def test_bounded_tiles_match_full_prefixes_across_group_boundaries_and_carry(self):
         import torch

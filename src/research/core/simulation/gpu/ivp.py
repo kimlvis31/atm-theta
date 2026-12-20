@@ -10,16 +10,28 @@ from .runtime import compile_kernel
 
 
 
-def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_bytes):
+def _source(precision):
     from .analysis import _HEADER
+    from .precision import strategy_precision_source
+    path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
+    # Prices and allocation metadata always retain the exchange's FP64 grid.
+    # FP16 uses half coefficients with FP32 volume accumulation: raw traded
+    # volume routinely exceeds half's 65504 maximum.
+    prefix = 'typedef double real;\n#define IVP_PRECISION %d\n' % precision
+    if precision == 16:
+        prefix += strategy_precision_source(16)
+    return prefix + _HEADER + path.read_text(encoding = 'utf-8')
+
+
+def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_bytes, precision = 64):
     values = dict(params)
     values.pop('analysisCode', None)
     samples, gamma, delta, prominence, distance, height = (values[name] for name in
         ('nSamples', 'gammaFactor', 'deltaFactor', 'prominence', 'distance', 'height'))
     digits = precisions['price']
     bars, stride = klines.shape
-    path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
-    source = 'typedef double real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+    source = _source(precision)
+    dtype = torch.float64 if precision == 64 else torch.float32
     metadata_kernel = compile_kernel(source, 'ivp_metadata', device = klines.device)
     update = compile_kernel(source, 'update_ivp_profile', device = klines.device)
     filtering = compile_kernel(source, 'ivp_filter', device = klines.device)
@@ -29,7 +41,7 @@ def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_byt
     # Only allocation/launch metadata crosses to the host; profiles remain CUDA.
     layouts = metadata.cpu().tolist()
     output = torch.full((10, bars), float('nan'), dtype = torch.float64, device = klines.device)
-    empty = torch.empty(0, dtype = torch.float64, device = klines.device)
+    empty = torch.empty(0, dtype = dtype, device = klines.device)
     previous = None
     old_height = 0
     for index, (division, bin_count, opened) in enumerate(layouts):
@@ -45,7 +57,7 @@ def compute_ivp(klines, precisions, params, *, max_profile_bytes, max_output_byt
         if previous is None and bool(torch.isnan(klines[index - samples + 1:index + 1][:, [7, 4, 3]]).any()):
             continue
         mode = 0 if previous is None else 1 if previous.numel() == bins and old_height == division else 2
-        current = torch.empty(bins, dtype = torch.float64, device = klines.device)
+        current = torch.empty(bins, dtype = dtype, device = klines.device)
         update((bins + 127) // 128, 128, (klines, empty if previous is None else previous, current,
             *(ctypes.c_int(value) for value in (index, stride, samples, bins, 0 if previous is None else previous.numel())),
             ctypes.c_double(division), ctypes.c_double(old_height), ctypes.c_int(digits), ctypes.c_int(mode), ctypes.c_double(1 - 1 / samples)))
@@ -73,9 +85,10 @@ class StreamingIVP:
     A preview advances private state and leaves every committed tensor untouched.
     """
     def __init__(self, parameters, precisions, *, precision, device, max_bytes):
-        from .analysis import _HEADER
-        if type(precision) is not int or precision != 64:
-            raise NotImplementedError('Exact CUDA IVP profiles support precision=64 only')
+        if type(precision) is not int or precision not in (16, 32, 64):
+            raise ValueError('IVP precision must be 16, 32 or 64')
+        self.precision = precision
+        self.dtype = torch.float64 if precision == 64 else torch.float32
         if type(max_bytes) is not int or max_bytes <= 0:
             raise ValueError('IVP streaming max_bytes must be a positive integer')
         self.device = torch.device('cuda', device) if type(device) is int else torch.device(device)
@@ -110,9 +123,8 @@ class StreamingIVP:
         self.profile_metadata = None
         self._division = 0
         self.processed, self.tail = 0, None
-        self._empty = torch.empty(0, dtype = torch.float64, device = self.device)
-        path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu'
-        source = 'typedef double real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        self._empty = torch.empty(0, dtype = self.dtype, device = self.device)
+        source = _source(precision)
         self._metadata = compile_kernel(source, 'ivp_stream_metadata', device = self.device)
         self._update = compile_kernel(source, 'update_ivp_profile', device = self.device)
         self._filter = compile_kernel(source, 'ivp_filter', device = self.device)
@@ -133,7 +145,7 @@ class StreamingIVP:
                 fixed_bytes + previous_bytes + capacity * 37 + 16 > self.max_bytes):
             return None
         bars = len(layouts)
-        profiles = torch.empty((2, capacity), dtype = torch.float64, device = self.device)
+        profiles = torch.empty((2, capacity), dtype = self.dtype, device = self.device)
         state = torch.empty(4, dtype = torch.int32, device = self.device)
         # Bound each launch for Windows' display-driver watchdog. Independent
         # row processing uses bounded tiles; the profile recurrence stays in
@@ -144,10 +156,10 @@ class StreamingIVP:
         staged = capacity <= 2048 and parallel_bars >= 2
         if staged:
             tile_bars = parallel_bars
-            tile_profiles = torch.empty((tile_bars, capacity), dtype = torch.float64, device = self.device)
+            tile_profiles = torch.empty((tile_bars, capacity), dtype = self.dtype, device = self.device)
             tile_bins = torch.empty(tile_bars, dtype = torch.int32, device = self.device)
         else:
-            smooth = torch.empty(capacity, dtype = torch.float64, device = self.device)
+            smooth = torch.empty(capacity, dtype = self.dtype, device = self.device)
             candidates = torch.empty(capacity, dtype = torch.int32, device = self.device)
             selected = torch.empty(capacity, dtype = torch.uint8, device = self.device)
         for begin in range(0, bars, tile_bars):
@@ -228,7 +240,7 @@ class StreamingIVP:
                 if previous is None and bool(torch.isnan(history[row - self.samples + 1:row + 1][:, [7, 4, 3]]).any()):
                     continue
                 mode = 0 if previous is None else 1 if previous.numel() == bins and old_height == division else 2
-                current = torch.empty(bins, dtype = torch.float64, device = self.device)
+                current = torch.empty(bins, dtype = self.dtype, device = self.device)
                 self._update((bins + 127) // 128, 128, (history, self._empty if previous is None else previous, current,
                     *(ctypes.c_int(value) for value in (row, stride, self.samples, bins, 0 if previous is None else previous.numel())),
                     ctypes.c_double(division), ctypes.c_double(old_height), ctypes.c_int(self.digits), ctypes.c_int(mode),

@@ -163,18 +163,37 @@ class GPUStreamingAnalysisTests(unittest.TestCase):
         from research.core.simulation.gpu.ivp import StreamingIVP
         parameters = {'nSamples': 3, 'gammaFactor': .05, 'deltaFactor': 1.,
                       'prominence': .1, 'distance': 5, 'height': .5}
-        with self.assertRaises(NotImplementedError):
-            StreamingIVP(parameters, PRECISIONS, precision = 32, device = 'cuda', max_bytes = 1024 * 1024)
+        with self.assertRaisesRegex(ValueError, '16, 32 or 64'):
+            StreamingIVP(parameters, PRECISIONS, precision = 8, device = 'cuda', max_bytes = 1024 * 1024)
         tables = cudaTables(marketRows(bars = 8))
-        stream = StreamingIVP(parameters, PRECISIONS, precision = 64, device = 'cuda', max_bytes = 1024 * 1024)
-        stream.advance({'kline': tables['kline'][:4]})
-        before = stream.metadata_state.clone()
-        invalid = tables['kline'][4:].clone()
-        invalid[0, 4] = invalid[0, 3] + 1
-        with self.assertRaisesRegex(ValueError, 'low <= high'):
-            stream.advance({'kline': invalid})
-        self.assertEqual(stream.processed, 4)
-        torch.testing.assert_close(stream.metadata_state, before, rtol = 0, atol = 0, equal_nan = True)
+        valid = tables['kline'][4:]
+        reversed_prices = valid.clone()
+        reversed_prices[0, 4] = reversed_prices[0, 3] + 1
+        infinite = valid.clone()
+        infinite[0, 7] = float('inf')
+        zero_close = valid.clone()
+        zero_close[0, 5] = 0
+        cases = ((reversed_prices, 'low <= high'), (infinite, 'infinite market values'),
+                 (valid.to(dtype=torch.float32), 'CUDA float64'), (zero_close, 'math domain error'))
+        for precision in (16, 32, 64):
+            stream = StreamingIVP(parameters, PRECISIONS, precision = precision, device = 'cuda', max_bytes = 1024 * 1024)
+            stream.advance({'kline': tables['kline'][:4]})
+            before = {name: getattr(stream, name).clone() for name in
+                      ('metadata_state', 'previous_profile', 'profile_metadata', 'tail')}
+            division = stream._division
+            expected = stream.advance({'kline': valid}, commit=False)
+            for invalid, message in cases:
+                for commit in (False, True):
+                    with self.subTest(precision=precision, invalid=message, commit=commit):
+                        with self.assertRaisesRegex(ValueError, message):
+                            stream.advance({'kline': invalid}, commit=commit)
+                        self.assertEqual(stream.processed, 4)
+                        self.assertEqual(stream._division, division)
+                        for name, value in before.items():
+                            torch.testing.assert_close(getattr(stream, name), value, rtol=0, atol=0, equal_nan=True)
+            actual = stream.advance({'kline': valid})
+            for name in expected:
+                torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0, equal_nan=True)
 
     def test_all_indicator_recurrences_keep_exact_chunk_boundary_state(self):
         from research.core.simulation.gpu.streaming import IndicatorContinuation
@@ -287,6 +306,116 @@ class GPUStreamingAnalysisTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA device is required; no CPU fallback')
 class GPUAnalysisTests(unittest.TestCase):
+    def test_fp64_decimal_round_large_scaled_values(self):
+        import ctypes
+        from research.core.simulation.gpu.analysis import _HEADER
+        from research.core.simulation.gpu.runtime import compile_kernel
+        values = [sign * (123456789.1234567 + index * .00000001)
+                  for sign in (1, -1) for index in range(80)]
+        data = torch.tensor(values, dtype=torch.float64, device='cuda')
+        result = torch.empty_like(data)
+        source = 'typedef double real;\n' + _HEADER + '''
+extern "C" __global__ void test_round(const double *values,double *output,int count,int digits) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count) output[i]=decimal_round(values[i],digits);
+}
+'''
+        kernel = compile_kernel(source, 'test_round', device=data.device)
+        for digits in (5, 7, 8, 10, 12):
+            kernel(2, 128, (data, result, ctypes.c_int(len(values)), ctypes.c_int(digits)))
+            self.assertEqual(result.cpu().tolist(), [round(value, digits) for value in values])
+
+    def test_fp64_woi_and_dmi_initial_sums_match_python(self):
+        rows = marketRows(bars=480)
+        for index, row in enumerate(rows['depth'].values()):
+            for column in range(2, 14):
+                row[column] *= 1.e8 if (index + column) % 3 == 0 else .03
+        tables = cudaTables(rows)
+        cache = AnalysisCache({0: tables}, PRECISIONS, precision=64)
+        for code in ('WOI', 'DMIxADX'):
+            params = {'nSamples': 13}
+            actual = cache.get(0, code, params)
+            module = importlib.import_module('data.common.market-analysis.' + PACKAGES[code] + '.analysis')
+            expected = {}
+            for timestamp in rows['kline']:
+                module.generate(intervalID=0, precisions=PRECISIONS, timestamp=timestamp,
+                    klines=rows['kline'], depths=rows['depth'], analysisResults=expected, **params)
+            for field, vector in actual.items():
+                reference = torch.tensor([float('nan') if row[field] is None else row[field]
+                    for row in expected.values()], dtype=torch.float64)
+                torch.testing.assert_close(vector.cpu(), reference, rtol=0, atol=0, equal_nan=True)
+
+    def test_fp64_volume_rounding_at_large_quote_volume(self):
+        rows = marketRows(bars=160)
+        precisions = dict(PRECISIONS, quote=8)
+        for index, row in enumerate(rows['kline'].values()):
+            row[8] = 123456789.1234567 + index * .00000001
+            row[10] = 98765432.9876543 + index * .00000001
+        cache = AnalysisCache({0: cudaTables(rows)}, precisions, precision=64)
+        module = importlib.import_module('data.common.market-analysis.volume.analysis')
+        for kind in ('SMA', 'EMA', 'WMA'):
+            actual = cache.get(0, 'VOL', {'nSamples': 5, 'MAType': kind})
+            expected = {}
+            for timestamp in rows['kline']:
+                module.generate(intervalID=0, precisions=precisions, timestamp=timestamp,
+                    klines=rows['kline'], analysisResults=expected, nSamples=5, MAType=kind)
+            for field, vector in actual.items():
+                reference = torch.tensor([float('nan') if row[field] is None else row[field]
+                    for row in expected.values()], dtype=torch.float64)
+                torch.testing.assert_close(vector.cpu(), reference, rtol=0, atol=0, equal_nan=True)
+
+    def test_ivp_low_precision_profiles_and_streaming_keep_price_grid(self):
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters = {'nSamples': 5, 'gammaFactor': .1, 'deltaFactor': 1.,
+                      'prominence': .01, 'distance': 2, 'height': 0.}
+        rows = marketRows(bars=80)
+        for index, row in enumerate(rows['kline'].values()):
+            row[7] *= 100000.123
+            if index >= 35:
+                for column in range(2, 6):
+                    row[column] *= 1.2
+        tables = cudaTables(rows)
+        profiles = []
+        for precision in (16, 32, 64):
+            expected = precompute_ivp_hybrid(tables['kline'], PRECISIONS, parameters, precision=precision)
+            stream = StreamingIVP(parameters, PRECISIONS, precision=precision, device='cuda', max_bytes=64*1024*1024)
+            pieces = {name: [] for name in expected}
+            start = 0
+            for stop in (4, 5, 19, 35, 36, 80):
+                chunk = {'kline': tables['kline'][start:stop]}
+                preview = stream.advance(chunk, commit=False)
+                values = stream.advance(chunk)
+                for name in expected:
+                    torch.testing.assert_close(preview[name], values[name], rtol=0, atol=0, equal_nan=True)
+                    pieces[name].append(values[name])
+                start = stop
+            self.assertEqual(stream.previous_profile.dtype, torch.float64 if precision == 64 else torch.float32)
+            self.assertTrue(torch.isfinite(stream.previous_profile).all().item())
+            profiles.append(stream.previous_profile.to(dtype=torch.float64))
+            for name in expected:
+                torch.testing.assert_close(torch.cat(pieces[name]), expected[name], rtol=0, atol=0, equal_nan=True)
+                for value in expected[name].cpu().tolist():
+                    if math.isfinite(value):
+                        self.assertEqual(value, round(value, PRECISIONS['price']))
+        self.assertFalse(torch.equal(profiles[0], profiles[2]))
+        self.assertFalse(torch.equal(profiles[1], profiles[2]))
+
+    def test_ivp_and_other_indicators_share_low_precision_pipeline(self):
+        from research.core.simulation.gpu.pipeline import build_analysis
+        from research.core.simulation.gpu.streaming import StreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        specs = (FeatureSpec('boundary', 0, 'indicator', 'NB5', 'IVP',
+                 tuple({'nSamples': 5, 'gammaFactor': .1, 'deltaFactor': 1., 'prominence': .01,
+                        'distance': 2, 'height': 0.}.items())),
+                 FeatureSpec('average', 0, 'indicator', 'SMA', 'SMA', (('nSamples', 5),)))
+        rows = marketRows(bars=45)
+        for precision in (16, 32):
+            expected = build_analysis({'TEST': rows}, {'TEST': PRECISIONS}, specs, precision=precision)
+            stream = StreamingAnalysis({'TEST': PRECISIONS}, {'TEST': specs}, precision=precision)
+            actual = stream.prepare({'TEST': rows})
+            self.assertEqual(actual.features.dtype, torch.float32)
+            torch.testing.assert_close(actual.features, expected.features, rtol=0, atol=0, equal_nan=True)
+
     def compare(self, code, params, *, precision = 64, missing = False, intervalID = 0):
         step = 60 if intervalID == 0 else 180
         rows = marketRows(step = step, missing = missing)
@@ -429,6 +558,127 @@ class GPUAnalysisTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'already be on CUDA'):
                 precompute_nna(cpu, features)
 
+    def test_saved_mlp_separates_nna_normalization_inference_and_scoring_differences(self):
+        import ctypes
+        import json
+        from common.neural_networks.features import buildInputTensor, _fieldIndexes
+        from common.neural_networks.inference import createInferenceModel
+        from common.neural_networks.model_store import loadInferenceData
+        from research.core.simulation.gpu.analysis import _HEADER
+        from research.core.simulation.gpu.nna import infer_windows
+        from research.core.simulation.gpu.runtime import compile_kernel
+        code = 'ATM_PAPER_FIXTURE_MLP_INTERVAL_CPU'
+        data = loadInferenceData(PROJECT, code)
+        if data is None:
+            self.skipTest('Existing untrained paper MLP fixture is absent; no model is created')
+        self.assertEqual(data['neuralNetworkType'], 'MLP')
+        cpu = createInferenceModel(data, device='cpu')
+        gpu = createInferenceModel(data, device='cuda')
+        inputs, window = cpu.getInputs(), cpu.getNKlines()
+        self.assertTrue(all(spec['source'] == 'raw' for spec in inputs))
+        rows = marketRows(bars=window + 255)
+        stamps = tuple(rows['kline'])[window - 1:]
+        # The same CPU-built FP32 windows isolate inference-device and batch
+        # differences from normalization. The production GPU preparation is
+        # separately measured against these inputs, without replacing it.
+        cpu_inputs = torch.stack([buildInputTensor(inputs, window, stamp, rows, {}) for stamp in stamps])
+        # InferenceClient's _ModelProxy uses the original NumPy normalization;
+        # direct inference models use the Torch CPU normalization above.
+        numpy_inputs = torch.stack([torch.from_numpy(buildInputTensor(inputs, window, stamp, rows, {},
+            usesNumpyInput=True)) for stamp in stamps])
+        raw_windows = torch.tensor([[[rows[spec['target']][stamp - (window - t - 1)*60]
+            [_fieldIndexes(spec['target'])[spec['field'].upper()]] for spec in inputs]
+            for t in range(window)] for stamp in stamps], dtype=torch.float64, device='cuda')
+        captured = []
+        forward = gpu.forward
+        def capture(inputData):
+            captured.append(inputData.clone())
+            return forward(inputData=inputData)
+        with mock.patch.object(gpu, 'forward', side_effect=capture):
+            prepared_predictions, valid = infer_windows(gpu, raw_windows)
+        self.assertTrue(valid.all().item())
+        same_gpu_inputs = cpu_inputs.cuda()
+        cpu_single = torch.stack([cpu.forward(inputData=row)[0] for row in cpu_inputs])[:, None]
+        cpu_batch = cpu.forward(inputData=cpu_inputs)
+        cpu_numpy_single = torch.stack([cpu.forward(inputData=row)[0] for row in numpy_inputs])[:, None]
+        gpu_single = torch.stack([gpu.forward(inputData=row)[0] for row in same_gpu_inputs])[:, None]
+        gpu_batch = gpu.forward(inputData=same_gpu_inputs)
+        self.assertTrue(all(value.dtype == torch.float32 for value in
+                            (cpu_single, cpu_batch, gpu_single, gpu_batch)))
+        diagnostics = {'model': code, 'revision': data['revision'], 'rows': len(stamps), 'inference_bits': 32}
+        def compare(label, first, second):
+            first, second = first.detach().cpu().double(), second.detach().cpu().double()
+            diagnostics[label] = {'different': int((first != second).sum()),
+                                  'max_abs': float((first - second).abs().max())}
+        compare('normalization', cpu_inputs, captured[0])
+        compare('normalization_numpy', numpy_inputs, captured[0])
+        compare('cpu_torch_numpy_normalization', cpu_inputs, numpy_inputs)
+        compare('cpu_normalization_prediction_effect', cpu_single, cpu_numpy_single)
+        compare('normalization_prediction_effect', gpu_batch, prepared_predictions)
+        compare('cpu_batch_effect', cpu_single, cpu_batch)
+        compare('gpu_batch_effect', gpu_single, gpu_batch)
+        compare('single_device_effect', cpu_single, gpu_single)
+        compare('batch_device_effect', cpu_batch, gpu_batch)
+        path = PROJECT / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
+        source = 'typedef double real;\ntypedef double score_type;\n' + _HEADER + path.read_text(encoding='utf-8')
+        source += '''
+extern "C" __global__ void trace_nna(const float *prediction,double *trace,int count,double alpha,int beta) {
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=count)return;
+    double value=(double)prediction[i]*2.0-1.0;
+    trace[i]=value;
+    trace[count+i]=pow(value/alpha,(double)beta);
+    trace[2*count+i]=atan(trace[count+i]);
+    trace[3*count+i]=nna_score_unrounded(value,alpha,beta);
+}
+'''
+        score = compile_kernel(source, 'score_nna', device='cuda')
+        trace_kernel = compile_kernel(source, 'trace_nna', device='cuda')
+        count = len(stamps)
+        flags = torch.ones(count, dtype=torch.uint8, device='cuda')
+        for alpha, beta in ((.5, 2), (.17, 3), (.01, 20)):
+            python_scores = {}
+            for label, predictions in (('cpu_single', cpu_single), ('cpu_batch', cpu_batch),
+                    ('gpu_single', gpu_single), ('gpu_batch', gpu_batch), ('prepared', prepared_predictions),
+                    ('cpu_numpy_single', cpu_numpy_single)):
+                centered_values = [value*2-1 for value in predictions.cpu().flatten().tolist()]
+                python_scores[label] = torch.tensor([math.copysign(abs(round(
+                    math.atan(pow(value/alpha, beta))*2/math.pi, 5)), value)
+                    for value in centered_values], dtype=torch.float64)
+            for label, first, second in (('cpu_batch_score_effect', 'cpu_single', 'cpu_batch'),
+                    ('gpu_batch_score_effect', 'gpu_single', 'gpu_batch'),
+                    ('single_device_score_effect', 'cpu_single', 'gpu_single'),
+                    ('batch_device_score_effect', 'cpu_batch', 'gpu_batch'),
+                    ('normalization_score_effect', 'gpu_batch', 'prepared'),
+                    ('cpu_single_gpu_batch_score_effect', 'cpu_single', 'gpu_batch'),
+                    ('cpu_normalization_score_effect', 'cpu_single', 'cpu_numpy_single'),
+                    ('cpu_proxy_gpu_prepared_score_effect', 'cpu_numpy_single', 'prepared')):
+                compare('alpha%s_beta%d_%s' % (alpha, beta, label), python_scores[first], python_scores[second])
+            for label, predictions in (('cpu_single', cpu_single), ('gpu_batch', gpu_batch)):
+                prediction_values = predictions.cpu().flatten().tolist()
+                prediction_tensor = predictions.to(device='cuda').contiguous()
+                actual = torch.empty(count, dtype=torch.float64, device='cuda')
+                trace = torch.empty((4, count), dtype=torch.float64, device='cuda')
+                arguments = (ctypes.c_int(count), ctypes.c_double(alpha), ctypes.c_int(beta))
+                trace_kernel((count + 127)//128, 128, (prediction_tensor, trace, *arguments))
+                score((count + 127)//128, 128, (prediction_tensor, flags, actual,
+                    ctypes.c_int(count), ctypes.c_int(0), ctypes.c_double(alpha), ctypes.c_int(beta)))
+                centered = [value*2 - 1 for value in prediction_values]
+                powers = [pow(value/alpha, beta) for value in centered]
+                angles = [math.atan(value) for value in powers]
+                raw_scores = [value*2/math.pi for value in angles]
+                expected = [math.copysign(abs(round(value, 5)), centered[index])
+                            for index, value in enumerate(raw_scores)]
+                prefix = '%s_alpha%s_beta%d_' % (label, alpha, beta)
+                for stage, reference, observed in zip(('center', 'pow', 'atan', 'unrounded'),
+                        (centered, powers, angles, raw_scores), trace):
+                    compare(prefix + stage, torch.tensor(reference, dtype=torch.float64), observed)
+                compare(prefix + 'rounded', torch.tensor(expected, dtype=torch.float64), actual)
+                torch.testing.assert_close(actual.cpu(), torch.tensor(expected, dtype=torch.float64), rtol=0, atol=0)
+        # Device/batch inference may differ. Observe these differences without
+        # changing weights, model execution, tolerance, or production batches.
+        print('NNA_STAGE_COMPARISON ' + json.dumps(diagnostics, sort_keys=True))
+
     def testUnsupportedCalculationsParametersShapesAndInputMutationFailExplicitly(self):
         tables = cudaTables(marketRows(12))
         cache = AnalysisCache({0: tables}, PRECISIONS, precision = 64)
@@ -543,8 +793,8 @@ class GPUAnalysisTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 run()
         klines = cudaTables(zero)['kline']
-        with self.assertRaisesRegex(NotImplementedError, 'precision=64 only'):
-            precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 32)
+        with self.assertRaisesRegex(ValueError, '16, 32 or 64'):
+            precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 8)
         with self.assertRaisesRegex(ValueError, 'max_profile_bytes'):
             precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64, max_profile_bytes = 1)
         with self.assertRaisesRegex(ValueError, 'max_output_bytes'):

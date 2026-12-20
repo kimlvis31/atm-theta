@@ -38,13 +38,15 @@
 |---|---|
 | 일반 지표·streaming 분석 | FP32 또는 FP64; `real`은 선택한 분석 dtype |
 | 일반 continuation 상태 저장 | 분석 dtype과 별도로 `double`/`torch.float64` |
-| IVP | 현재 정확 계산 경로는 FP64만 지원 |
+| IVP | FP64 profile 또는 FP32 profile; FP16은 half 계수·가우시안 곱셈과 FP32 거래량 누적을 사용하며 가격 메타데이터·경계 산출은 모든 모드에서 FP64 유지 |
 | NNA | 입력 window는 분석 정밀도를 따르고, 기존 추론 경로에서 모델 입력·예측은 FP32로 처리; score는 선택한 분석 dtype |
 | 전략 평가 | simulation은 FP16/32/64, optimization은 FP16/32 선택 가능 |
 | FP16 전략 | 명시적인 native `fp16_source`가 필요; 시장·계정·주문 계산을 전부 FP16으로 바꾸는 기능이 아님 |
 | 누적 평가 통계 | `engine.py`의 별도 FP64 통계 경로 |
 
 FP16 전략 모드에서도 시장·계정·주문 계산은 FP32이며, 분석 입력을 FP16 지표 ABI로 바꾸지 않습니다. FP32 결과를 CPU FP64와 bit 단위로 같다고 간주하면 안 됩니다. 현재 CLI job 준비는 precision을 생략하면 FP32를 전달하고, `resolve_precision()` 자체의 기본값과는 구분됩니다. 재현 실험에서는 precision을 명시합니다.
+
+IVP를 사용하는 FP16·FP32 분석은 원본 kline의 가격을 FP64로 적재·집계하고 일반 지표 입력은 기존 FP32로 변환합니다. IVP의 분배·감쇠 계수와 Gaussian 계산은 선택한 모드를 따릅니다. FP16의 거래량 누적은 FP32로 유지하므로 65,504를 넘는 거래량도 처리할 수 있습니다. 반환 경계 가격은 FP64 거래소 가격 격자를 따르지만, profile의 낮은 정밀도로 peak·plateau·prominence 판정과 선택된 경계가 FP64와 달라질 수 있습니다. 전략 입력은 기존 전략 모드 dtype으로 전달됩니다.
 
 ### CUDA 실행
 
