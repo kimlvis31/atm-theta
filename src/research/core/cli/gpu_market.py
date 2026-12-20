@@ -224,13 +224,21 @@ def normalize_combined_settings(settings):
     return result
 
 
-def validate_market(data):
+def validate_market(data, *, streaming=False):
     source = data.get('data', {})
     if set(source) != {'market'} or not isinstance(source['market'], dict):
         raise ValueError('data requires only market settings')
     market = source['market']
-    if set(market) - {'simulationRange', 'timeoutSeconds', 'analysisSettings', 'combinedSettings'}:
+    if set(market) - {'simulationRange', 'timeoutSeconds', 'analysisSettings', 'combinedSettings',
+                      'analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs'}:
         raise ValueError('Unknown market settings')
+    for name in ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs'):
+        if name in market and (not isinstance(market[name], dict) or set(market[name]) - set(data['symbols'])):
+            raise ValueError(name + ' must map configured symbols to settings')
+    for settings in market.get('analysisSettingsBySymbol', {}).values():
+        normalize_analysis_settings(settings)
+    for settings in market.get('combinedSettingsBySymbol', {}).values():
+        normalize_combined_settings(settings)
     normalize_combined_settings(market.get('combinedSettings', {}))
     from .simulation_input import _range
     span = list(_range(market.get('simulationRange'), 'data.market.simulationRange'))
@@ -239,8 +247,11 @@ def validate_market(data):
     timeout = market.get('timeoutSeconds', 60)
     if type(timeout) not in (int, float) or not 0 < timeout <= 600:
         raise ValueError('timeoutSeconds must be positive and <=600')
-    if (span[1] - span[0]) // 60 + 1 > data.get('memoryLimitMiB', 1024) * 1024 * 1024 // 4096 // len(data['symbols']):
-        raise ValueError('Market range exceeds conservative host/device memory budget')
+    long_search = streaming and data.get('parameterSpecs') is not None and (span[1] - span[0]) // 60 > 43200
+    # Host-backed long search checks the actual source widths before fetching.
+    # Full-context/custom strategies retain the original conservative gate.
+    if not long_search and (span[1] - span[0]) // 60 + 1 > data.get('memoryLimitMiB', 1024) * 1024 * 1024 // 4096 // len(data['symbols']):
+        raise ValueError('Market range exceeds conservative host/device memory budget; full-context strategies must declare continuation_safe before chunking')
     if data['strategy'] == 'PATHFINDER' and (not isinstance(market.get('analysisSettings'), dict)):
         raise ValueError('PATHFINDER requires explicit analysisSettings keyed by interval')
     return dict(market, simulationRange=span)
@@ -305,6 +316,13 @@ def load_market(job, ipc, should_stop=None):
     from ..simulation.gpu.precision import resolve_precision
     from ..simulation.gpu.analysis import _REQUIRED
     data = job['input']
+    if (isinstance(data['strategy'], dict) or any(key in data['data']['market'] for key in
+            ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs')) or
+            (job.get('kind') == 'optimization' and
+             getattr(job.get('_strategy'), 'continuation_safe', False) and
+             (data['data']['market']['simulationRange'][1] - data['data']['market']['simulationRange'][0]) // 60 > 43200)):
+        from .gpu_market_mixed import load_market as load_selected_market
+        return load_selected_market(job, ipc, should_stop=should_stop)
     selectedPrecision = resolve_precision(job.get('kind', 'simulation'), data.get('precision', 32))
     market = validate_market(data)
     if ipc is None:

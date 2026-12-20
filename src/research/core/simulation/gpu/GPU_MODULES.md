@@ -313,7 +313,13 @@ standalone `Simulation`은 같은 계좌 안에서 종목별로 다른 등록 �
 
 계좌는 공통 quote asset 하나를 사용하며 `positions`의 `assumedRatio` 합은 1이어야 합니다. 시장 timestamp와 종목 순서를 유지하고, 구간 재개 중에 전략·파라미터·분석 설정을 바꾸면 안 됩니다. 정밀도는 시뮬레이션 전체에 FP16/32/64 중 하나를 지정하며 FP16에서는 모든 선택 전략에 명시적 구현이 필요합니다. 종목별 상태와 입력 순서를 유지한 채 실제 등록 callback을 호출하고, TARGET의 기존 처리 순서와 persistent 주문의 수명을 각각 보존합니다. 분석 폭이 다른 혼합은 callback에 원래 선언 폭을 전달하기 위한 별도 GPU 입력 공간을 사용하므로 기존 메모리 예산 검증도 적용됩니다.
 
-`target`은 종목별 외부 입력을 반드시 제공하고 `sma`는 각 종목의 명시적 `nSamples`를 사용합니다. 두 전략은 종합분석 설정을 소비하지 않습니다. interval NNA 모델은 `analysisScope='interval'`이고 분석 입력의 intervalID가 NNA 설정 interval과 같아야 하며, `combined` scope 모델은 종합분석에 설정합니다. CPU 대조는 실제 CPU 구현이 설치된 전략에 한합니다. 이 종목별 혼합 설정은 standalone simulation의 지원 범위이며, optimization job의 단일 `input.strategy` 선택 계약은 유지합니다.
+`target`은 종목별 외부 입력을 반드시 제공하고 `sma`는 각 종목의 명시적 `nSamples`를 사용합니다. 두 전략은 종합분석 설정을 소비하지 않습니다. interval NNA 모델은 `analysisScope='interval'`이고 분석 입력의 intervalID가 NNA 설정 interval과 같아야 하며, `combined` scope 모델은 종합분석에 설정합니다. CPU 대조는 실제 CPU 구현이 설치된 전략에 한합니다.
+
+최적화 job은 기존 `strategy: "등록명"`과 함께 `strategy: {"BTCUSDT": "sma", "ETHUSDT": "example_momentum"}`을 지원합니다. mapping은 `symbols`의 모든 종목을 정확히 지정하고, 실행 순서는 `symbols` 순서입니다. 실제 등록 callback을 한 계좌에서 실행하며 각 종목의 `parameter_names` 순서로 탐색값을 전달합니다. `scope: "shared"`인 전략 파라미터는 해당 이름을 선언한 전략에만 적용하고, 종목 scope를 쓰면 그 이름을 사용하는 모든 종목을 지정해야 합니다. 분석 파라미터는 필요한 종목만 scope로 지정할 수 있습니다.
+
+`data.market.analysisSettingsBySymbol`과 `combinedSettingsBySymbol`은 지정 종목의 기본 `analysisSettings`/`combinedSettings`를 전체 대체합니다. 지표 검색 이름은 기존 `interval.analysisCode.parameter` 형식을 유지합니다. SMA는 해당 종목의 정수 `nSamples` 분석 탐색값을 사용합니다. TARGET은 `market.externalInputs[symbol]`에 기존 `gpuInputs`와 같은 `{symbol, analysis, timestamps}`의 프로젝트 상대 `.npy` 경로를 명시해야 하며, 전체 분봉 timestamp가 시장 범위와 정확히 일치해야 합니다. 고정 export는 각 종목의 실제 등록 feature 열 순서를 사용하며 지표 재탐색에는 원본 market 입력이 필요합니다. 혼합 local 배열은 `[symbol, bar, max_feature_count]`이고 각 종목의 원래 feature를 앞쪽에 둡니다. SMA가 포함되면 `data.kline` 원본 배열도 필요합니다.
+
+결과는 각 종목의 실제 전략명 또는 TEF 함수 유형, 실제 파라미터 순서와 최종 분석 설정을 기존 형식으로 저장합니다. `strategySelection`은 원래 종목별 선택을 보존하며, 저장된 `analysisParameters`/`combinedParameters`를 새 입력의 종목별 설정에 그대로 사용할 수 있습니다. 탐색은 기존 FP16/32만 사용합니다. 실행 예시는 `scripts/research/optimization/example_mixed_market.json`이며 콘솔의 `optimization start --file example_mixed_market.json`으로 선택합니다. 이는 실행 결과를 보증하는 성능 측정 기록이 아닙니다.
 
 실제 DB 대조는 `test_gpu_portfolio_parity.ActualStrategyMarketParityTests`를 사용합니다. `ATM_STRATEGY_MARKET_PARITY=confirm`, `ATM_PORTFOLIO_TEST=confirm`으로 선택하고 `ATM_STRATEGY_MARKET_BARS`는 기본 1,441봉, 최대 43,201봉(30일+1분)입니다. NNA 소비 시험은 warmup을 포함해 최소 32봉이 필요합니다. 결과의 `ACTUAL_STRATEGY_MARKET`에 전략별 거래·중간 판단, CPU/GPU 최종 잔고, 원본 분석 설정, 관측을 포함한 시간·메모리와 정확 비교 오류를 기록합니다.
 
@@ -479,13 +485,17 @@ python tests/run_tests.py test_research_launch
 | NNA higher clock·window 준비 | 지원 지표 window 준비 연결 | 기존 window·normalization·batch·score, 지원하지 않는 입력의 기존 경로 유지 |
 | 종합분석 재계산 방지 | 의존성별 완료 이력·callback 결과·NNA 예측 cache | 명시적 순수성, 모델 identity/version, 새 scheduler 격리 |
 | 심볼·지표 준비와 그룹 평가 | 안전 경로에서 각각 최대 두 독립 작업 | event 대기·수명 추적·예산 선검사·canonical 결과 순서 |
-| raw replay chunk continuation | 직접 적용 불가 | 현재 `GPUSimulator` continuation은 event-recorded simulation 전용이며 optimization에서 거부 |
+| 장기 raw replay chunk continuation | 선언된 안전 전략의 비기록 다후보 최적화 | 분석 그룹별 새 상태와 후보별 독립 계좌·주문·전체 통계, 한 봉 거래 overlap 유지 |
 
 `ParallelIndicatorKernel`은 serial continuation ABI에 state/start/offset을 포함한 wrapper입니다. `AnalysisCache.get()`의 전체 이력 kernel을 치환하지 않고, optimizer의 독립 준비에서 새 streaming engine을 사용합니다.
 
 일반 지표의 점화식 state는 `(심볼, interval, closed/forming, 지표, 파라미터, 정밀도)`에 맞춰 격리해야 합니다. 후보의 period가 바뀌었는데 이전 후보의 누적 state를 이어 쓰면 다른 분석이 됩니다. 서로 다른 후보가 같은 파라미터로 묶일 때는 완성된 불변 출력 이력을 공유하고, mutable state의 공유와 구분합니다.
 
 종합분석도 후보별 dependency 값·minimum period·마지막 실행 시각·history가 달라질 수 있으므로 mutable scheduler를 공유하지 않습니다. cache로 완료 이력을 공급하지 못하는 실행은 새 scheduler를 사용합니다. 같은 분석 파라미터 그룹 안의 전략 후보는 완성된 최종 feature tensor를 공유합니다.
+
+장기 최적화는 최대 30일의 연속된 raw 구간과 잔여 구간을 순서대로 처리합니다. host 기반 `market_stream`은 전체 GPU 시장 context를 만들기 전에 메모리를 제한하며, 각 분석 파라미터 그룹에 새 streaming 분석·종합분석 세션을 만듭니다. 분석 입력은 겹치지 않고 거래 실행에만 직전 마지막 봉을 붙입니다. 후보마다 전략 상태·포지션·미체결 주문·예약금·마진·손절·누적 통계를 독립 보존하며 최종 점수와 원래 후보 순서로 순위를 계산합니다. 메모리 계획에는 두 체크포인트와 입력 복사·혼합 전략 입력 공간을 포함하고, 예산에 따라 구간을 줄입니다. 기존 전체 이력 builder를 사용하는 경우에는 그 전체 분석 메모리를 계속 계산합니다. 단기 입력은 기존 실행 경로를 유지합니다.
+
+`CUDAStrategy.continuation_safe=True`는 개발자용 명시 계약입니다. callback은 현재 행과 자기 저장 상태만으로 판단을 이어갈 수 있어야 하며, 지역 `t`의 초기값이나 구간 밖 과거 배열에 의존해서는 안 됩니다. 확인된 기본 전략·등록 변환 전략은 이 계약을 선언하고 혼합은 모든 구성 전략이 선언해야 합니다. 임의 외부 callback의 기본값은 `False`이며 기존 전체 이력 경로와 메모리 제한을 유지합니다. 이때 한도를 넘기면 분할 지원 선언이 없어 전체 이력을 유지했다는 원인을 오류에 표시합니다. 이 metadata는 사용자 job 설정이 아니며 원본 callback을 재작성하지 않습니다.
 
 ### 제한된 동시성과 예산
 
@@ -509,7 +519,7 @@ builder 호출과 설정 바인딩은 host에서 순서대로 진행합니다. �
 
 실행 추천 회귀는 `test_parameter_optimizer`, `test_gpu_jobs_market`, `test_gpu_jobs`, `test_gpu_analysis`, `test_simulation_paths`입니다. 특히 analysis grouping, family/tie 순서, cancellation, builder memory budget, NNA window·score 정합성을 함께 확인합니다. 후보 수가 큰 기존 테스트의 실행 시간은 별도로 확보합니다. 이식 후 성능은 해당 변경을 적용한 동일 입력·정밀도 실험 결과로 판단합니다.
 
-짧은 관리 회귀에는 `test_gpu_jobs`의 실제 CLI→읽기 전용 market IPC→GPU 최적화→저장 payload 경로(전략만 검색·공통 분석 검색·심볼별 분석 설정)와 `test_parameter_optimizer`의 공개 SMA 변환 exact 대조·period 재사용 검증이 있습니다. 파일 입출력 경계만 메모리로 공급하며 가짜 연산 엔진을 사용하지 않습니다. 저장된 `analysisParameters`와 `combinedParameters`는 기존 `analysisSettings`와 `combinedSettings` 형식입니다. 다중 심볼별 설정을 한 입력에서 재사용하는 새 입력 형식은 추가하지 않습니다. 이 문서의 회귀 항목 나열은 실행 성공이나 성능 개선의 실측 보고가 아닙니다.
+짧은 관리 회귀에는 `test_gpu_jobs`의 실제 CLI→읽기 전용 market IPC→GPU 최적화→저장 payload 경로(전략만 검색·공통 분석 검색·심볼별 분석 설정)와 `test_parameter_optimizer`의 공개 SMA 변환 exact 대조·period 재사용 검증이 있습니다. 혼합 회귀는 SMA·momentum·외부 TARGET의 FP16/32 탐색 후 저장된 우승 후보를 원래 등록 전략으로 다시 실행하여 잔고·거래 수를 정확 비교합니다. 파일 입출력 경계만 메모리로 공급하며 가짜 연산 엔진을 사용하지 않습니다. 이 문서의 회귀 항목 나열은 실행 성공이나 성능 개선의 실측 보고가 아닙니다.
 
 ## 8. 공개 배포와 범위
 

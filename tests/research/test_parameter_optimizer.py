@@ -512,6 +512,173 @@ class ParameterOptimizerTests(unittest.TestCase):
 
 
 class CudaParameterOptimizerTests(unittest.TestCase):
+    def test_thirty_day_plus_one_objective_executes_final_bridge_once(self):
+        from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
+        bars=30*1440+1
+        prices=torch.full((2,bars,4),100.,device='cuda')
+        analysis=torch.zeros((2,bars,2),device='cuda');analysis[:,:,0]=1
+        analysis[:,-4:,1]=torch.tensor((.3,.6,.2,.5),device='cuda')
+        configs=[SymbolConfig(leverage=2,allocation_ratio=.5) for _ in range(2)]
+        space=ParameterSpace((ParameterSpec('scale',.1,1.),),('BTC','ETH'))
+        candidates=torch.tensor([[.3],[.6],[1.]],device='cuda',dtype=torch.float64)
+        parameters=space.strategy_tensor(candidates,('scale',)).float()
+        full=GPUSimulator().evaluate(prices,analysis,parameters,configs,precision=32,
+            operation='optimization',_allow_pipeline=False)
+        objective=SimulationObjective(space,prices,configs,strategy_parameters=('scale',),
+            analysis=analysis,record_metrics=True)
+        expected=score_results(full)
+        self.assertGreater(full.field('trade_count').sum().item(),0)
+        self.assertTrue(torch.equal(objective(candidates),expected))
+        self.assertEqual(objective.last_plan.window_count,2)
+        best=int(expected.argmax())
+        self.assertEqual(objective.best_metrics['nTrades'],int(full.field('trade_count')[best]))
+        self.assertEqual(objective.best_metrics['finalBalance'],float(full.field('wallet_balance')[best]))
+
+    def test_unrecorded_candidate_checkpoints_preserve_every_statistic_position_and_rank(self):
+        from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
+        from research.core.simulation.gpu.strategies import target_strategy,momentum_strategy,order_batch_strategy
+        bars=13
+        levels=(100.,100.,101.,104.,98.,100.,103.,2.,100.,101.,98.,102.,100.)
+        prices=torch.tensor([[[v,v+2,max(.5,v-2),v] for v in levels]]*2,device='cuda',dtype=torch.float32)
+        target=torch.tensor([[[1 if t<9 else -1,(.6,.9,.6,.3,1.,.4,.7)[t%7]] for t in range(bars)]]*2,
+            device='cuda',dtype=torch.float32)
+        times=torch.arange(bars,device='cuda',dtype=torch.int64)*60+1767225600
+        clock=(times-times[0]).to(torch.float32).view(1,bars,1).expand(2,-1,-1).contiguous()
+        orders=torch.zeros((2,bars,16),device='cuda')
+        for t,handlers in {0:((1,1,8.,1,99.,0,120,0),),
+                2:((4,1,0.,0,0.,0,0,0),(1,1,3.,0,0.,0,0,0)),
+                4:((3,-1,.5,1,100.,2,0,1),),9:((2,-1,0.,0,0.,0,0,1),)}.items():
+            for slot,handler in enumerate(handlers):
+                orders[:,t,slot*8:(slot+1)*8]=torch.tensor(handler,device='cuda')
+        configs=[SymbolConfig(leverage=10,isolated=False,allocation_ratio=.5,order_type='LIMIT',order_offset=.0005),
+            SymbolConfig(leverage=10,allocation_ratio=.5,order_type='ADAPTIVE',order_offset=0,
+                fsl_immediate=.03,fsl_close=.02)]
+        depth=torch.full((2,bars,13),10000.,device='cuda');depth[:,:,12]=0
+        liquidity=torch.tensor([[[10.,5.,0.]]*bars]*2,device='cuda',dtype=torch.float64)
+        cases=((target_strategy(),target,[[1.],[.5],[.3]],(16,32)),
+            (momentum_strategy(),clock,[[.001,1.],[.015,5.],[.03,10.]],(16,32)),
+            (order_batch_strategy(2),orders,[[1.],[2.],[3.]],(32,)))
+        for strategy,analysis,candidates,precisions in cases:
+            for bits in precisions:
+                with self.subTest(strategy=strategy.name,bits=bits):
+                    simulator=GPUSimulator()
+                    def evaluate(begin,end,continuation=None,nonfinal=False):
+                        return simulator.evaluate(prices[:,begin:end],analysis[:,begin:end],candidates,configs,
+                            strategy=strategy,precision=bits,operation='optimization',initial_balance=1000.,
+                            timestamps=times[begin:end],consider_slippage=True,depth=depth[:,begin:end],
+                            partial_limit_fills=True,liquidity=liquidity[:,begin:end],
+                            continuation=continuation,return_continuation=nonfinal,_allow_pipeline=False)
+                    full=evaluate(0,bars)
+                    self.assertTrue(torch.isfinite(full.stats).all().item())
+                    self.assertGreater(full.field('trade_count').sum().item(),0)
+                    begin=0;continuation=None
+                    for end in (4,8,12,bars):
+                        result=evaluate(begin,end,continuation,end!=bars)
+                        self.assertIsNone(result.events)
+                        self.assertIsNone(result.account_history)
+                        continuation=result.continuation;begin=end-1
+                        if end!=bars:
+                            self.assertEqual(tuple(continuation.trade_count.shape),(3,))
+                            self.assertEqual(continuation.bar_offset,end-1)
+                    torch.testing.assert_close(result.stats,full.stats,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(result.positions,full.positions,rtol=0,atol=0,equal_nan=True)
+                    expected,actual=score_results(full),score_results(result)
+                    self.assertTrue(torch.equal(actual,expected))
+                    self.assertTrue(torch.equal(torch.argsort(actual,descending=True,stable=True),
+                        torch.argsort(expected,descending=True,stable=True)))
+
+    def test_streamed_objective_bounds_before_iteration_and_keeps_group_winner_metrics(self):
+        from research.core.simulation.gpu.engine import SymbolConfig
+        symbols=('BTC','ETH')
+        bars=13
+        host_prices=torch.tensor([[[100.,102.,98.,100.]]*bars]*2)
+        host_analysis=torch.tensor([[[1 if t<8 else -1,(.25,.5,.75)[t%3]] for t in range(bars)]]*2)
+        prices,analysis=host_prices.cuda(),host_analysis.cuda()
+        space=ParameterSpace((ParameterSpec('scale',.1,1.,decimals=2),
+            ParameterSpec('factor',1,2,decimals=0,kind='analysis')),symbols)
+        candidates=torch.tensor([[.5,1.],[.8,2.],[.5,1.],[.3,1.]],device='cuda',dtype=torch.float64)
+        configs=[SymbolConfig(allocation_ratio=.5),SymbolConfig(allocation_ratio=.5,isolated=False)]
+        def build(parameters):
+            output=analysis.clone();output[:,:,1]*=parameters[symbols[0]]['factor']
+            return output
+        class Source:
+            shape=tuple(host_prices.shape)
+            device=prices.device
+            workspace_bytes=0
+            calls=closed=yielded=0
+            gap=False
+            def iter_chunks(self,parameters,*,chunk_bars,should_stop=None):
+                self.calls+=1
+                try:
+                    for start in range(0,bars,chunk_bars):
+                        end=min(bars,start+chunk_bars)
+                        features=host_analysis[:,start:end].clone()
+                        features[:,:,1]*=parameters[symbols[0]]['factor']
+                        self.yielded+=1
+                        shift=60 if self.gap and start else 0
+                        yield SimpleNamespace(symbols=symbols,timestamps=tuple(range(start*60+shift,end*60+shift,60)),
+                            prices=host_prices[:,start:end].cuda(),features=features.cuda())
+                finally:
+                    self.closed+=1
+        source=Source();source.symbols=symbols
+        full=SimulationObjective(space,prices,configs,strategy_parameters=('scale',),analysis_builder=build,record_metrics=True)
+        chunked=SimulationObjective(space,prices,configs,strategy_parameters=('scale',),analysis_builder=build,
+            record_metrics=True,chunk_bars=4)
+        streamed=SimulationObjective(space,None,configs,strategy_parameters=('scale',),market_stream=source,
+            record_metrics=True,chunk_bars=4)
+        expected=full(candidates)
+        for objective in (chunked,streamed):
+            torch.testing.assert_close(objective(candidates),expected,rtol=0,atol=0)
+            self.assertEqual(objective.best_metrics,full.best_metrics)
+            self.assertEqual(objective._best_rank,full._best_rank)
+            self.assertEqual(objective.last_plan.window_count,4)
+            self.assertGreater(objective.last_plan.checkpoint_bytes,0)
+        self.assertEqual(source.calls,source.closed)
+        streamed.chunkBars=3
+        streamed.memoryLimit=streamed._plan(4,[3,1],32,8).estimated_gpu_additional_bytes
+        torch.testing.assert_close(streamed(candidates),expected,rtol=0,atol=0)
+        self.assertLessEqual(streamed.chunkBars,3)
+        self.assertLessEqual(streamed.last_plan.estimated_gpu_additional_bytes,streamed.memoryLimit)
+        calls=source.calls
+        streamed.memoryLimit=1
+        with self.assertRaises(MemoryError): streamed(candidates)
+        self.assertEqual(source.calls,calls)
+        streamed.memoryLimit=None;source.yielded=0
+        with self.assertRaises(OptimizationCancelled):
+            streamed(candidates,should_stop=lambda:source.yielded>=2)
+        self.assertEqual(source.calls,source.closed)
+        torch.testing.assert_close(streamed(candidates),expected,rtol=0,atol=0)
+        source.gap=True
+        with self.assertRaisesRegex(ValueError,'consecutive raw minutes'):
+            streamed(candidates)
+        self.assertEqual(source.calls,source.closed)
+
+    def test_unknown_strategy_retains_full_history_and_reports_why_it_cannot_split(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
+        from research.core.simulation.gpu.strategies import target_strategy
+        strategy=replace(target_strategy(),name='external_history_callback',continuation_safe=False)
+        prices=torch.tensor([[[100.,101.,99.,100.]]*13],device='cuda')
+        analysis=torch.tensor([[[1.,.5]]*13],device='cuda')
+        space=ParameterSpace((ParameterSpec('scale',.1,1.),),('BTC',))
+        candidates=torch.tensor([[.5],[.7]],device='cuda',dtype=torch.float64)
+        simulator=GPUSimulator()
+        objective=SimulationObjective(space,prices,[SymbolConfig()],strategy_parameters=('scale',),
+            strategy=strategy,analysis=analysis,simulator=simulator,chunk_bars=4)
+        with mock.patch.object(simulator,'evaluate',wraps=simulator.evaluate) as calls:
+            expected=objective(candidates)
+            self.assertEqual(calls.call_count,1)
+            self.assertIs(calls.call_args.args[0],prices)
+            self.assertNotIn('return_continuation',calls.call_args.kwargs)
+        self.assertTrue(torch.isfinite(expected).any().item())
+        self.assertEqual(objective.last_plan.window_count,1)
+        objective.memoryLimit=1
+        with self.assertRaisesRegex(MemoryError,'does not declare continuation_safe'):
+            objective(candidates)
+        with self.assertRaisesRegex(ValueError,'developer-declared continuation_safe'):
+            simulator.evaluate(prices,analysis,[[.5]],[SymbolConfig()],strategy=strategy,
+                precision=32,operation='optimization',return_continuation=True)
+
     def test_bounded_group_overlap_matches_serial_scores_winner_and_budget(self):
         from research.core.cli.gpu_market import build_sma_analysis
         from research.core.simulation.gpu.engine import SymbolConfig

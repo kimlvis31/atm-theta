@@ -12,6 +12,69 @@ from research.core.cli.commands import ResearchCommands
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_mixed_registered_strategy_parameters_use_own_order_and_zero_padding(self):
+        import torch
+        from research.core.optimization.parameter_optimizer import ParameterSpace, ParameterSpec
+        names = {'BTC':('scale',), 'ETH':('quantity','threshold'), 'XRP':('scale',)}
+        specs = [ParameterSpec('scale',.2,.8), ParameterSpec('threshold',.01,.02),
+                 ParameterSpec('quantity',1,2),
+                 ParameterSpec('nSamples',3,5,decimals=0,kind='analysis',scope='BTC')]
+        space = ParameterSpace(specs, names, strategy_parameters=names)
+        row = torch.tensor([[.5,.01,2,3],[.8,.02,1,5]],dtype=torch.float64)
+        self.assertTrue(torch.equal(space.strategy_tensor(row,names),
+            torch.tensor([[[.5,0],[2,.01],[.5,0]],[[.8,0],[1,.02],[.8,0]]],dtype=torch.float64)))
+        self.assertEqual(space.for_symbols(row[0],'strategy'),
+                         {'BTC':{'scale':.5},'ETH':{'quantity':2.,'threshold':.01},'XRP':{'scale':.5}})
+        self.assertEqual(space.for_symbols(row[0],'analysis'),
+                         {'BTC':{'nSamples':3.},'ETH':{},'XRP':{}})
+        with self.assertRaisesRegex(ValueError,'owning symbols'):
+            ParameterSpace([ParameterSpec('scale',.1,1,scope='ETH'),*specs[1:]],names,strategy_parameters=names)
+
+    def test_mixed_market_settings_bind_only_the_selected_symbol_and_reuse_saved_values(self):
+        from copy import deepcopy
+        from research.core.cli.gpu_market_mixed import make_bindings, validate_bindings
+        from research.core.optimization.parameter_optimizer import ParameterSpec
+        from research.core.simulation.gpu.strategy_registry import StrategySpec, FeatureSpec
+        feature = (FeatureSpec('mean',0,'indicator','SMA','SMA'),)
+        specs = {symbol:StrategySpec(symbol,lambda project:None,('scale',),feature) for symbol in ('BTC','ETH')}
+        data = {'strategy':{'BTC':'mean_a','ETH':'mean_b'}}
+        market = {'analysisSettings':{'0':{'SMA_0':{'nSamples':3}}},
+                  'analysisSettingsBySymbol':{'ETH':{'0':{'SMA_0':{'nSamples':7}}}}}
+        original = deepcopy(market)
+        parameters = [ParameterSpec('0.SMA_0.nSamples',4,5,decimals=0,kind='analysis',scope='BTC')]
+        validate_bindings(data,specs,parameters,market)
+        bindings = make_bindings(data,specs,parameters,market)
+        self.assertEqual(dict(bindings['BTC'].features({'0.SMA_0.nSamples':5},1)[0].parameters),{'nSamples':5})
+        self.assertEqual(dict(bindings['ETH'].features({},1)[0].parameters),{'nSamples':7})
+        resolved = {symbol:binding.resolve({'0.SMA_0.nSamples':5} if symbol=='BTC' else {})
+                    for symbol,binding in bindings.items()}
+        rebound = make_bindings(data,specs,[],{'analysisSettingsBySymbol':resolved})
+        self.assertEqual({symbol:binding.resolve({}) for symbol,binding in rebound.items()},resolved)
+        self.assertEqual(market,original)
+        parameters[0] = ParameterSpec('0.SMA_0.unknown',4,5,decimals=0,kind='analysis',scope='BTC')
+        with self.assertRaises(ValueError):validate_bindings(data,specs,parameters,market)
+
+    def test_mixed_cli_requires_exact_strategy_symbols_and_external_target_inputs(self):
+        from copy import deepcopy
+        project = Path(__file__).resolve().parents[2]
+        data = {'strategy':{'BTC':'sma','ETH':'example_momentum','XRP':'target'},
+            'symbols':{symbol:{'allocation_ratio':.3} for symbol in ('BTC','ETH','XRP')},
+            'data':{'market':{'simulationRange':[0,1440]}},'parameterSpecs':[
+                {'name':'scale','minimum':.5,'maximum':1},
+                {'name':'threshold','minimum':.001,'maximum':.002},
+                {'name':'quantity','minimum':.01,'maximum':.02},
+                {'name':'nSamples','minimum':3,'maximum':5,'decimals':0,'kind':'analysis','scope':'BTC'}]}
+        with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name),\
+             mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+            with self.assertRaisesRegex(ValueError,'externalInputs'):
+                gpu_jobs.prepare(project,'mixed.json','optimization')
+            data['data']['market']['externalInputs'] = {'XRP':{'symbol':'XRP','analysis':'controls.npy','timestamps':'times.npy'}}
+            job = gpu_jobs.prepare(project,'mixed.json','optimization')
+            self.assertEqual(tuple(job['input']['strategy']),('BTC','ETH','XRP'))
+            data['strategy'].pop('ETH')
+            with self.assertRaisesRegex(ValueError,'every configured symbol'):
+                gpu_jobs.prepare(project,'mixed.json','optimization')
+
     def test_momentum_job_accepts_inherited_limit_and_adaptive_orders(self):
         from copy import deepcopy
         project = Path(__file__).resolve().parents[2]
@@ -228,6 +291,88 @@ class GPUJobLifecycleTests(unittest.TestCase):
 
 
 class GPUActualWorkerTests(unittest.TestCase):
+    def test_mixed_market_search_saves_own_parameters_and_replays_winner_exactly(self):
+        from copy import deepcopy
+        import numpy as np
+        import torch
+        from research.core.simulation.gpu.engine import GPUSimulator
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available():self.skipTest('CUDA is required')
+        project = Path(__file__).resolve().parents[2]
+        rows = marketRows(48)
+        times = np.arange(48,dtype=np.int64)*60
+        controls = np.column_stack((np.where(np.arange(48)%12<6,1.,-1.),np.full(48,.5)))
+        class IPC:
+            def sendFAR(self, **request):
+                parameters = request['functionParams']
+                first,last = parameters['fetchRange']
+                request['farrHandler']('DATAMANAGER',1,{'result':'SDF','data':[
+                    row for timestamp,row in rows[parameters['target']].items() if first<=timestamp<=last]})
+                return 1
+        data = {'strategy':{'BTC':'sma','ETH':'example_momentum','XRP':'target'},
+            'symbols':{symbol:{'allocation_ratio':.3,'market_fee':0,'limit_fee':0} for symbol in ('BTC','ETH','XRP')},
+            'data':{'market':{'simulationRange':[0,48*60], 'externalInputs':{
+                'XRP':{'symbol':'XRP','analysis':'controls.npy','timestamps':'times.npy'}}}},
+            'parameterSpecs':[{'name':'scale','minimum':.4,'maximum':.6,'decimals':1},
+                {'name':'threshold','minimum':.001,'maximum':.002,'decimals':3},
+                {'name':'quantity','minimum':.01,'maximum':.02,'decimals':2},
+                {'name':'nSamples','minimum':3,'maximum':5,'decimals':0,'kind':'analysis','scope':'BTC'}],
+            'optimizer':{'seeker_points':2,'batch_size':8,'max_steps':1,'repetitions':1},
+            'memoryLimitMiB':256,'partialLimitFills':True}
+        original = deepcopy(data)
+        jobs = gpu_jobs.OptimizationJobs(project)
+        self.addCleanup(jobs.close)
+        with mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name),\
+             mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)),\
+             mock.patch('numpy.load',side_effect=lambda path,**options:controls if Path(path).name=='controls.npy' else times),\
+             mock.patch('research.core.optimization.results.OptimizationResultStore.save',side_effect=lambda code,time,results:results):
+            for bits in (16,32):
+                with self.subTest(precision=bits):
+                    data['precision'] = bits
+                    job = gpu_jobs.prepare(project,'mixed.json','optimization')
+                    job['ipcA'] = IPC()
+                    saved = jobs._run(job,'mixed'+str(bits),should_stop=lambda:False,progress=lambda summary:None)
+                    winning = {symbol:saved[str(index)]['bestResult'] for index,symbol in enumerate(data['symbols'])}
+                    for index,(symbol,name) in enumerate(data['strategy'].items()):
+                        target = saved[str(index)]
+                        self.assertEqual(target['config']['strategyType'],name)
+                        self.assertEqual(target['config']['strategySelection'],data['strategy'])
+                        own = ('threshold','quantity') if name=='example_momentum' else ('scale',)
+                        self.assertEqual(set(winning[symbol]['modelParams']['strategy']),set(own))
+                    rebound = gpu_jobs.prepare(project,'mixed.json','optimization')
+                    rebound['ipcA'] = IPC()
+                    gpu_jobs._require_job_precision(rebound,'optimization')
+                    prices,analysis,builder,strategy = gpu_jobs._load_arrays(rebound)
+                    try:
+                        parameters = {symbol:record['modelParams']['analysis'] for symbol,record in winning.items()}
+                        analysis = builder(parameters)
+                        names = {symbol:spec.parameter_names for symbol,spec in rebound['_strategySpecs'].items()}
+                        packed = [[winning[symbol]['modelParams']['strategy'][name] for name in names[symbol]]+
+                            [0.]*(strategy.parameter_count-len(names[symbol])) for symbol in data['symbols']]
+                        result = GPUSimulator().evaluate(prices,analysis,[packed],rebound['configs'],strategy=strategy,
+                            timestamps=rebound['_timestamps'],partial_limit_fills=True,liquidity=rebound['_liquidity'],
+                            precision=bits,operation='optimization')
+                        expected = next(iter(winning.values()))
+                        self.assertEqual(result.field('wallet_balance')[0].item(),expected['finalBalance'])
+                        self.assertEqual(int(result.field('trade_count')[0].item()),expected['nTrades'])
+                        from research.core.cli.gpu_market_mixed import SelectedMarketBuilder
+                        streaming = SelectedMarketBuilder(rebound,{symbol:dict(tables) for symbol,tables in builder.raw.items()},
+                            builder.precisions,builder.bindings,builder.models,builder.registry,builder.max_bytes,stream=True)
+                        try:
+                            chunks, stamps = [], []
+                            for prepared in streaming.iter_chunks(parameters,chunk_bars=7):
+                                chunks.append(prepared.features)
+                                stamps.extend(prepared.timestamps)
+                            streamed = torch.cat(chunks,dim=1)
+                            self.assertEqual(tuple(stamps),builder.timestamps)
+                            self.assertTrue(bool(((streamed==analysis)|(torch.isnan(streamed)&torch.isnan(analysis))).all()))
+                        finally:
+                            streaming.close()
+                    finally:
+                        builder.close()
+        data.pop('precision')
+        self.assertEqual(data,original)
+
     def test_tef_metadata_saves_legacy_function_type_and_ordered_parameters(self):
         from dataclasses import replace
         import numpy

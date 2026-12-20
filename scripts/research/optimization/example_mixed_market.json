@@ -1,0 +1,22 @@
+{
+  "jobCode": "mixed_market_search",
+  "strategy": {"BTCUSDT": "sma", "ETHUSDT": "sma", "XRPUSDT": "example_momentum"},
+  "precision": 32,
+  "data": {"market": {"simulationRange": [1719792000, 1719806400]}},
+  "symbols": {
+    "BTCUSDT": {"allocation_ratio": 0.3, "price_precision": 1, "quantity_precision": 3},
+    "ETHUSDT": {"allocation_ratio": 0.3, "price_precision": 2, "quantity_precision": 3},
+    "XRPUSDT": {"allocation_ratio": 0.3, "price_precision": 4, "quantity_precision": 1}
+  },
+  "initialBalance": 1000,
+  "memoryLimitMiB": 1024,
+  "parameterSpecs": [
+    {"name": "scale", "minimum": 0.2, "maximum": 1, "decimals": 2},
+    {"name": "threshold", "minimum": 0.001, "maximum": 0.01, "decimals": 4},
+    {"name": "quantity", "minimum": 1, "maximum": 10, "decimals": 0},
+    {"name": "nSamples", "minimum": 5, "maximum": 10, "decimals": 0, "kind": "analysis", "scope": "BTCUSDT"},
+    {"name": "nSamples", "minimum": 15, "maximum": 20, "decimals": 0, "kind": "analysis", "scope": "ETHUSDT"}
+  ],
+  "optimizer": {"seeker_points": 2, "batch_size": 16, "max_steps": 2, "repetitions": 1},
+  "scoring": {"mode": "FINALBALANCE", "max_drawdown": 1}
+}

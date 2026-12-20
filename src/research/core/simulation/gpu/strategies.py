@@ -23,6 +23,9 @@ class CUDAStrategy:
     # Empty for the unchanged homogeneous ABI. Mixed simulations retain each
     # actual trusted descriptor in the original market/position order.
     symbol_strategies: tuple = ()
+    # Trusted opt-in: current input row plus saved state is sufficient after a
+    # chunk boundary; no local-t initialization or preceding-array access.
+    continuation_safe: bool = False
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
@@ -60,7 +63,7 @@ __device__ void strategy_step(const real* prices, const real* analysis,
     const real* a = analysis + ((long long)symbol*bars+t)*features;
     *direction = a[0]; *target = fmin((real)1, fmax((real)0, a[1]*p[0]));
 }
-''', 1, 2, 1, fp16_source=target_fp16_source, fp16_parameter_indices=(0,))
+''', 1, 2, 1, fp16_source=target_fp16_source, fp16_parameter_indices=(0,), continuation_safe=True)
 
 
 def momentum_strategy():
@@ -89,7 +92,7 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
   order->action=1;order->direction=change>=p[0]?1:-1;order->quantity=p[1];
  }
 }''',2,1,2,contract='intent',fp16_source=momentum_fp16_source,
-        fp16_parameter_indices=(0,),fp16_positive_parameters=(0,))
+        fp16_parameter_indices=(0,),fp16_positive_parameters=(0,),continuation_safe=True)
 
 
 def pathfinder_strategy(project_path):
@@ -102,7 +105,7 @@ def pathfinder_strategy(project_path):
     from .strategy_precision import pathfinder_fp16_source
     return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16,
                         independent_targets=True,fp16_source=pathfinder_fp16_source,
-                        fp16_parameter_indices=tuple(range(24)))
+                        fp16_parameter_indices=tuple(range(24)),continuation_safe=True)
 
 
 def order_batch_strategy(max_handlers=4):
@@ -140,4 +143,4 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         (*count)++;
     }
 }
-''',1,max_handlers*8,1,contract='orders',max_handlers=max_handlers)
+''',1,max_handlers*8,1,contract='orders',max_handlers=max_handlers,continuation_safe=True)

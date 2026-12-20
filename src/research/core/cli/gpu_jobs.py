@@ -39,14 +39,40 @@ def read_json(path, maximum = 256*1024):
 def _require_job_precision(job, kind):
     """Reject unavailable hardware/strategy modes before reading market data."""
     from ..simulation.gpu.precision import require_precision
-    from ..simulation.gpu.strategy_registry import load_registry
     from ..simulation.gpu.strategy_precision import require_strategy_precision
     bits = require_precision(kind, job['input'].get('precision', 32))
-    spec = load_registry(job['project']).resolve(job['input']['strategy'])
-    strategy = spec.build(job['project'])
-    require_strategy_precision(strategy, bits)
-    job['_strategySpec'], job['_strategy'] = spec, strategy
+    names, specs, components = _resolve_strategies(job['input'], job['project'])
+    for component in components.values():
+        require_strategy_precision(component, bits)
+    if isinstance(job['input']['strategy'], dict):
+        from ..simulation.gpu.mixed_strategies import mixed_strategy
+        strategy = mixed_strategy(tuple(components[symbol] for symbol in names), job['configs'])
+    else:
+        strategy = next(iter(components.values()))
+        job['_strategySpec'] = next(iter(specs.values()))
+    job['_strategySpecs'], job['_strategy'] = specs, strategy
     return bits
+
+
+def _resolve_strategies(data, project):
+    """Resolve trusted factories in account symbol order, once per name."""
+    from ..simulation.gpu.strategy_registry import load_registry
+    selected = data.get('strategy')
+    symbols = data.get('symbols')
+    if isinstance(selected, dict):
+        if not isinstance(symbols, dict) or set(selected) != set(symbols):
+            raise ValueError('strategy mapping must name every configured symbol exactly')
+        names = {symbol: selected[symbol] for symbol in symbols}
+    else:
+        names = {symbol: selected for symbol in symbols or (None,)}
+    if any(not isinstance(name, str) or not name for name in names.values()):
+        raise ValueError('strategy must contain registered strategy names')
+    registry = load_registry(project)
+    specs, built = {}, {}
+    for name in dict.fromkeys(names.values()):
+        spec = registry.resolve(name)
+        specs[name], built[name] = spec, spec.build(project)
+    return names, {symbol: specs[name] for symbol, name in names.items()}, {symbol: built[name] for symbol, name in names.items()}
 
 
 def prepare(project, name, kind):
@@ -64,11 +90,13 @@ def prepare(project, name, kind):
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     from ..simulation.gpu.precision import resolve_precision
     data['precision'] = resolve_precision(kind, data.get('precision', 32))
-    from ..simulation.gpu.strategy_registry import load_registry
-    strategySpec = load_registry(project).resolve(data.get('strategy'))
-    registeredStrategy = strategySpec.build(project)
     if not isinstance(data.get('symbols'),dict) or not data['symbols']:
         raise ValueError('symbols must map symbol names to SymbolConfig settings')
+    names, strategySpecs, registeredStrategies = _resolve_strategies(data, project)
+    mixed = isinstance(data['strategy'], dict)
+    if mixed and kind != 'optimization':
+        raise ValueError('Per-symbol CLI strategy selections require optimization')
+    strategySpec = next(iter(strategySpecs.values()))
     from ..simulation.gpu.engine import SymbolConfig
     configs=[]
     for symbol,settings in data['symbols'].items():
@@ -80,7 +108,8 @@ def prepare(project, name, kind):
         raise ValueError('considerSlippage must be boolean')
     if type(data.get('partialLimitFills', False)) is not bool:
         raise ValueError('partialLimitFills must be boolean')
-    if getattr(registeredStrategy, 'contract', 'target') != 'orders' and any(getattr(c, 'direction', 'BOTH') != 'BOTH' for c in configs):
+    if any(getattr(registeredStrategies[symbol], 'contract', 'target') != 'orders' and
+           getattr(config, 'direction', 'BOTH') != 'BOTH' for symbol, config in zip(names, configs)):
         raise ValueError('Directional restrictions require a registered orders strategy')
     if sum(c.allocation_ratio for c in configs)>1+1e-12:
         raise ValueError('Symbol allocation ratios must sum to <= 1')
@@ -90,7 +119,8 @@ def prepare(project, name, kind):
     paths={}
     if 'market' in source:
         from .gpu_market import validate_market
-        paths = {'market': validate_market(data)}
+        paths = {'market': validate_market(data, streaming=kind=='optimization' and all(
+            getattr(value, 'continuation_safe', False) for value in registeredStrategies.values()))}
     elif 'exports' in source:
         if data.get('partialLimitFills'):
             raise ValueError('partialLimitFills requires data.market or explicit data.liquidity; exports lack volume source metadata')
@@ -105,6 +135,8 @@ def prepare(project, name, kind):
             paths['exports'].append((safe_path(project,entry['data'],'.npy'),safe_path(project,entry['descriptor'],'.json')))
     else:
         required={'prices','kline' if data['strategy']=='sma' else 'analysis'}
+        if mixed and 'sma' in names.values():
+            required.add('kline')
         if 'timestamps' in source:
             required.add('timestamps')
         if data.get('considerSlippage'):
@@ -116,7 +148,7 @@ def prepare(project, name, kind):
         if set(source)!=required:
             raise ValueError('data fields must be '+', '.join(sorted(required)))
         paths={key:safe_path(project,value,'.npy') for key,value in source.items()}
-        if getattr(registeredStrategy, 'contract', 'target') == 'orders' and 'timestamps' not in paths:
+        if any(getattr(value, 'contract', 'target') == 'orders' for value in registeredStrategies.values()) and 'timestamps' not in paths:
             raise ValueError('Orders strategies require data.timestamps with absolute UTC seconds')
     initial=data.get('initialBalance',1000.)
     if type(initial) not in (int,float) or not math.isfinite(initial) or initial<=0:
@@ -130,12 +162,19 @@ def prepare(project, name, kind):
         raise ValueError('Optimization requires parameterSpecs instead of parameters')
     if kind=='optimization':
         from ..optimization.parameter_optimizer import ParameterSpec,ParameterSpace,OptimizerConfig,ScoreConfig
-        space=ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']],list(data['symbols']))
+        parameter_names = {symbol: spec.parameter_names for symbol, spec in strategySpecs.items()} if mixed else None
+        space=ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']],list(data['symbols']),
+                             **({'strategy_parameters': parameter_names} if mixed else {}))
         OptimizerConfig(**data.get('optimizer',{}));ScoreConfig(**data.get('scoring',{}))
-        if {spec.name for spec in space.specs if spec.kind == 'strategy'} != set(strategySpec.parameter_names):
+        expected = set().union(*(set(spec.parameter_names) for spec in strategySpecs.values()))
+        if {spec.name for spec in space.specs if spec.kind == 'strategy'} != expected:
             raise ValueError('Strategy parameterSpecs must match the registered strategy parameter names')
         analysisSpecs = [spec for spec in space.specs if spec.kind == 'analysis']
-        if analysisSpecs and data['strategy'] != 'sma':
+        if mixed or any(key in paths.get('market', {}) for key in
+                        ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs')):
+            from .gpu_market_mixed import validate_bindings
+            validate_bindings(data, strategySpecs, space.specs, paths.get('market'))
+        elif analysisSpecs and data['strategy'] != 'sma':
             if 'market' not in paths:
                 raise ValueError('Indicator parameter search requires data.market raw histories; fixed exports cannot be recalculated')
             from .gpu_market import AnalysisParameterBinding
@@ -202,15 +241,25 @@ def _load_arrays(job, should_stop = None):
         job['_timestamps'] = torch.tensor(numpy.asarray(times), dtype = torch.int64, device = device)
     name=data['strategy']
     from ..simulation.gpu.strategy_registry import load_registry
-    spec=job.get('_strategySpec') or load_registry(job['project']).resolve(name)
+    mixed = isinstance(name, dict)
+    specifications = job.get('_strategySpecs')
+    if mixed and specifications is None:
+        _, specifications, components = _resolve_strategies(data, job['project'])
+        from ..simulation.gpu.mixed_strategies import mixed_strategy
+        job['_strategy'] = mixed_strategy(tuple(components.values()), job['configs'])
+    spec=next(iter(specifications.values())) if mixed else job.get('_strategySpec') or load_registry(job['project']).resolve(name)
     strategy=job.get('_strategy') or spec.build(job['project'])
+    raw_by_symbol = {}
     analysis=None;builder=None;raw=None
     if 'exports' in paths:
         prices=[];analyses=[];raws=[];timestamps=None
-        keys=(['CLOSED_5','CLOSED_0','KLINE_CLOSEPRICE','5_MST_0_MST','0_STS_S'] if name=='PATHFINDER' else
-              [feature.name for feature in spec.features] if spec.tef_function_type is not None else
-              ['OPENTIME'] if name=='example_momentum' else ['GPU_DIRECTION','GPU_TARGET'])
         for symbol,(npy,desc) in zip(data['symbols'],paths['exports']):
+            selectedName = name[symbol] if mixed else name
+            selectedSpec = specifications[symbol] if mixed else spec
+            keys=(['CLOSED_5','CLOSED_0','KLINE_CLOSEPRICE','5_MST_0_MST','0_STS_S'] if selectedName=='PATHFINDER' else
+                  ['OPENTIME'] if selectedName=='example_momentum' else
+                  ['GPU_DIRECTION','GPU_TARGET'] if selectedName=='target' else
+                  [feature.name for feature in selectedSpec.features])
             array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
             if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
                 raise ValueError('Export descriptor symbol must match the requested symbol')
@@ -231,21 +280,28 @@ def _load_arrays(job, should_stop = None):
             order=numpy.argsort(times,kind='stable');times=times[order]
             if len(times)<2 or not (numpy.diff(times)>0).all():
                 raise ValueError('Export timestamps must be unique and sortable')
-            if name=='sma' and not (numpy.diff(times)==60).all():
+            if selectedName=='sma' and not (numpy.diff(times)==60).all():
                 raise ValueError('SMA exports must contain contiguous one-minute bars')
             if timestamps is not None and not numpy.array_equal(timestamps,times):
                 raise ValueError('All symbol exports must have identical OPENTIME timestamps')
             timestamps=times;array=array[order]
             prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE']))
-            if name=='sma':
-                raws.append(columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
+            if selectedName=='sma':
+                value = columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
                     'KLINE_CLOSEPRICE','KLINE_NTRADES','KLINE_VOLBASE','KLINE_VOLQUOTE',
-                    'KLINE_VOLBASETAKERBUY','KLINE_VOLQUOTETAKERBUY']))
-            elif name=='example_momentum':
+                    'KLINE_VOLBASETAKERBUY','KLINE_VOLQUOTETAKERBUY'])
+                if mixed:
+                    raw_by_symbol[symbol] = value
+                    analyses.append(value.new_zeros((len(value), strategy.feature_count)))
+                else:
+                    raws.append(value)
+            elif selectedName=='example_momentum':
                 # Preserve minute ordering in FP32: Unix seconds near 2e9 have
                 # an ULP larger than one minute. Relative seconds do not.
                 analyses.append(tensor(numpy.asarray(array[:,[mapping['OPENTIME']]],dtype=numpy.float64)-times[0]))
             else:analyses.append(columns(keys))
+            if mixed and analyses[-1].shape[1] < strategy.feature_count:
+                analyses[-1] = torch.nn.functional.pad(analyses[-1], (0,strategy.feature_count-analyses[-1].shape[1]))
         prices=torch.stack(prices)
         job['_timestamps'] = torch.tensor(timestamps, dtype = torch.int64, device = device)
         if name=='sma':raw=torch.stack(raws)
@@ -262,12 +318,31 @@ def _load_arrays(job, should_stop = None):
             if name=='example_momentum':
                 values=numpy.asarray(values,dtype=numpy.float64)
                 values=values-values[0:1] if values.ndim==2 else values-values[:,0:1,:]
+            elif mixed and 'example_momentum' in name.values():
+                values=numpy.array(values,dtype=numpy.float64,copy=True)
+                if values.ndim == 3:
+                    for index,symbol in enumerate(data['symbols']):
+                        if name[symbol]=='example_momentum':
+                            values[index,:,0] -= values[index,0,0]
             analysis=tensor(values)
             if analysis.ndim==2:analysis=analysis.unsqueeze(0)
+            if mixed:
+                if analysis.ndim != 3 or analysis.shape[:2] != prices.shape[:2] or analysis.shape[2] != strategy.feature_count:
+                    raise ValueError('Mixed analysis arrays must match [symbols,bars,max registered feature count] in symbol order')
+                if 'kline' in paths:
+                    raw = tensor(load(paths['kline']))
+                    if raw.ndim == 2:raw=raw.unsqueeze(0)
+                    if raw.ndim != 3 or raw.shape[:2] != prices.shape[:2]:
+                        raise ValueError('Mixed kline arrays must match the symbol and bar order of prices')
+                    raw_by_symbol = {symbol:raw[index] for index,symbol in enumerate(data['symbols']) if name[symbol]=='sma'}
     if name=='sma':
         from .gpu_market import build_sma_analysis
         builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), memory_limit,
                                      execution_scope=job.get('_executionScope'))
+    elif mixed and raw_by_symbol:
+        from .gpu_market_mixed import build_local_sma
+        builder = build_local_sma(job, prices, analysis, raw_by_symbol)
+        analysis = None
     if prices.ndim!=3 or prices.shape[0]!=len(job['configs']):
         raise ValueError('prices symbol count does not match symbol settings')
     return prices,analysis,builder,strategy
@@ -352,6 +427,8 @@ class GPUJobs:
             job.pop('_timestamps', None)
             job.pop('_strategy', None)
             job.pop('_strategySpec', None)
+            job.pop('_strategySpecs', None)
+            job.pop('_marketStream', None)
 
 
 class OptimizationJobs:
@@ -385,6 +462,8 @@ class OptimizationJobs:
                 job.pop('_timestamps', None)
                 job.pop('_strategy', None)
                 job.pop('_strategySpec', None)
+                job.pop('_strategySpecs', None)
+                job.pop('_marketStream', None)
                 job.pop('_executionScope', None)
         self.manager.submit(code, run)
         self._precisions[code] = bits
@@ -438,17 +517,20 @@ class OptimizationJobs:
         job['_executionScope'] = self._executionScope
         prices, analysis, builder, strategy = _load_arrays(job, should_stop = should_stop)
         data = job['input']
-        space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']))
-        from ..simulation.gpu.strategy_registry import load_registry
-        strategySpec = load_registry(job['project']).resolve(data['strategy'])
-        names = strategySpec.parameter_names
-        tefFunction = strategySpec.tef_function_type
+        mixed = isinstance(data['strategy'], dict)
+        specifications = job['_strategySpecs']
+        names = ({symbol: spec.parameter_names for symbol, spec in specifications.items()} if mixed else
+                 next(iter(specifications.values())).parameter_names)
+        space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']),
+            **({'strategy_parameters': names} if mixed else {}))
+        stream = job.get('_marketStream')
+        device = prices.device if prices is not None else stream.device
         limit = data.get('memoryLimitMiB', 1024) * 1024 * 1024
         def plan_update(plan):
-            free, _ = torch.cuda.mem_get_info(prices.device)
+            free, _ = torch.cuda.mem_get_info(device)
             if plan.estimated_gpu_additional_bytes > int(free * .75):
                 raise MemoryError('Planned GPU evaluation exceeds 75% of current free VRAM')
-            if plan.estimated_gpu_additional_bytes + torch.cuda.memory_allocated(prices.device) - allocationStart > limit:
+            if plan.estimated_gpu_additional_bytes + torch.cuda.memory_allocated(device) - allocationStart > limit:
                 raise MemoryError('Resident inputs plus planned GPU evaluation exceed memoryLimitMiB')
         objective = SimulationObjective(space, prices, job['configs'], strategy_parameters = names,
             analysis = analysis, analysis_builder = builder, strategy = strategy,
@@ -456,12 +538,13 @@ class OptimizationJobs:
             memory_limit_bytes = limit, plan_callback = plan_update, record_metrics = True,
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
-            timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope)
+            timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope,
+            **({'market_stream': stream} if stream is not None else {}))
         if builder is not None and callable(getattr(builder, 'close', None)):
             builder.memory_check = lambda: plan_update(objective.last_plan)
         try:
             result = ParameterOptimizer(space, objective, OptimizerConfig(**data.get('optimizer', {})),
-                device = prices.device, precision = bits).run(should_stop = should_stop, progress = progress)
+                device = device, precision = bits).run(should_stop = should_stop, progress = progress)
         finally:
             if builder is not None and callable(getattr(builder, 'close', None)):
                 builder.close()
@@ -471,10 +554,16 @@ class OptimizationJobs:
         targets = {}
         for index, (symbol, symbolConfig) in enumerate(data['symbols'].items()):
             config = job['configs'][index]
+            selectedSpec = specifications[symbol]
+            selectedName = data['strategy'][symbol] if mixed else data['strategy']
+            selectedNames = selectedSpec.parameter_names
+            tefFunction = selectedSpec.tef_function_type
             settings = {'leverage': config.leverage, 'isolated': config.isolated,
                 'orderType': config.order_type, 'orderOffset': config.order_offset,
                 'pslReentry': config.post_stop_loss_reentry,
-                'strategyType': data['strategy'], 'direction': getattr(config, 'direction', 'BOTH')}
+                'strategyType': selectedName, 'direction': getattr(config, 'direction', 'BOTH')}
+            if mixed:
+                settings['strategySelection'] = dict(data['strategy'])
             settings.update(parameterSpecs = data['parameterSpecs'], optimizer = data.get('optimizer', {}),
                 scoring = data.get('scoring', {}), initialBalance = data.get('initialBalance', 1000.),
                 symbols = data['symbols'], data = data['data'])
@@ -488,6 +577,7 @@ class OptimizationJobs:
             records = []
             for record in result.records:
                 strategyParams = {**record['tradeParams'].get('shared', {}), **record['tradeParams'].get(symbol, {})}
+                strategyParams = {name: strategyParams[name] for name in selectedNames}
                 analysisParams = {**record['modelParams'].get('shared', {}), **record['modelParams'].get(symbol, {})}
                 combinedParams = (builder.resolve_combined_settings({symbol: analysisParams})[symbol]
                     if builder is not None and callable(getattr(builder, 'resolve_combined_settings', None)) else {})
@@ -497,13 +587,15 @@ class OptimizationJobs:
                     'tradeParams': [config.fsl_immediate, config.fsl_close],
                     'modelParams': {'strategy': strategyParams, 'analysis': analysisParams}})
                 if tefFunction is not None:
-                    records[-1]['modelParams'] = [strategyParams[name] for name in names]
+                    records[-1]['modelParams'] = [strategyParams[name] for name in selectedNames]
                     if analysisParams:
                         records[-1]['modelParams'] = {'strategy': records[-1]['modelParams'], 'analysis': analysisParams}
                     settings['analysisParameters'] = analysisParams
                 else:
                     settings['analysisParameters'] = analysisParams
                 if combinedParams:
+                    if isinstance(records[-1]['modelParams'], list):
+                        records[-1]['modelParams'] = {'strategy':records[-1]['modelParams'], 'analysis':analysisParams}
                     records[-1]['modelParams']['combined'] = combinedParams
                     settings['combinedParameters'] = combinedParams
             descriptor = {}

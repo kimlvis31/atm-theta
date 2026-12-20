@@ -6,6 +6,7 @@ Only candidate parameters and scalar scores are retained. Simulation history is
 shared within each analysis-parameter group, never expanded across candidates.
 """
 from collections import deque
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 import inspect
@@ -30,13 +31,21 @@ class ParameterSpec:
 
 class ParameterSpace:
     """Ordered flat parameters; scope is 'shared' or an explicit symbol name."""
-    def __init__(self, specs, symbols):
+    def __init__(self, specs, symbols, *, strategy_parameters=None):
         self.specs = tuple(specs)
         self.symbols = tuple(symbols)
         if not self.specs or not self.symbols or len(set(self.symbols)) != len(self.symbols):
             raise ValueError('Nonempty parameter specifications and unique symbols are required.')
         if any(not isinstance(s, str) or not s or s == 'shared' for s in self.symbols):
             raise ValueError('Symbols must be nonempty strings; shared is reserved.')
+        self.strategy_parameters = None
+        if strategy_parameters is not None:
+            if not isinstance(strategy_parameters, Mapping) or set(strategy_parameters) != set(self.symbols):
+                raise ValueError('Mixed strategy parameters must name every ordered symbol')
+            self.strategy_parameters = {symbol: tuple(strategy_parameters[symbol]) for symbol in self.symbols}
+            if any(not names or len(set(names)) != len(names) or any(not isinstance(name, str) or not name for name in names)
+                   for names in self.strategy_parameters.values()):
+                raise ValueError('Each mixed strategy requires unique nonempty parameter names')
         self.minimum, self.maximum, self.factors, self.fixed = [], [], [], []
         self.indices = {}
         scopes = {}
@@ -73,8 +82,20 @@ class ParameterSpace:
             self.factors.append(factor)
             self.fixed.append(fixed)
         for key, selected in scopes.items():
-            if selected != {'shared'} and selected != set(self.symbols):
+            if self.strategy_parameters is not None:
+                if key[0] == 'strategy':
+                    owners = {symbol for symbol, names in self.strategy_parameters.items() if key[1] in names}
+                    if not owners or selected != {'shared'} and selected != owners:
+                        raise ValueError(f'Mixed strategy parameter {key[1]!r} must select exactly its owning symbols or shared')
+                elif 'shared' in selected and selected != {'shared'}:
+                    raise ValueError(f'Analysis parameter {key[1]!r} cannot mix shared and symbol scopes')
+            elif selected != {'shared'} and selected != set(self.symbols):
                 raise ValueError(f'Parameter {key} must be shared or specify every symbol independently.')
+        if self.strategy_parameters is not None:
+            for symbol, names in self.strategy_parameters.items():
+                for name in names:
+                    if ('strategy', name, 'shared') not in self.indices and ('strategy', name, symbol) not in self.indices:
+                        raise ValueError(f'Missing strategy parameter {name!r} for {symbol}')
 
     def decode(self, values):
         """Return {kind: {scope: {name: value}}}, retaining shared parameters."""
@@ -89,14 +110,17 @@ class ParameterSpace:
 
     def for_symbols(self, values, kind):
         parameters = self.decode(values)[kind]
-        return {symbol: {**parameters.get('shared', {}), **parameters.get(symbol, {})}
-                for symbol in self.symbols}
+        result = {symbol: {**parameters.get('shared', {}), **parameters.get(symbol, {})} for symbol in self.symbols}
+        if kind == 'strategy' and self.strategy_parameters is not None:
+            result = {symbol: {name: values[name] for name in self.strategy_parameters[symbol]}
+                      for symbol, values in result.items()}
+        return result
 
     def strategy_tensor(self, candidates, names):
         indices = []
         for symbol in self.symbols:
             row = []
-            for name in names:
+            for name in names[symbol] if isinstance(names, Mapping) else names:
                 key = ('strategy', name, 'shared')
                 if key not in self.indices:
                     key = ('strategy', name, symbol)
@@ -106,6 +130,12 @@ class ParameterSpace:
             indices.append(row)
         if all(row == indices[0] for row in indices):
             return candidates[:, indices[0]].contiguous()
+        if any(len(row) != len(indices[0]) for row in indices):
+            width = max(map(len, indices))
+            output = candidates.new_zeros((len(candidates), len(self.symbols), width))
+            for index, row in enumerate(indices):
+                output[:, index, :len(row)] = candidates[:, row]
+            return output
         return candidates[:, indices].contiguous()
 
 
@@ -176,6 +206,9 @@ class SimulationPlan:
     builder_workspace_bytes: int = 0
     estimation_note: str = 'Includes declared builder workspace; excludes undeclared builder scratch, kernel-local order scratch, CUDA compilation, and allocator overhead.'
     concurrent_groups: int = 1
+    window_count: int = 1
+    window_bars: int = 0
+    checkpoint_bytes: int = 0
 
 
 class SimulationObjective:
@@ -194,14 +227,44 @@ class SimulationObjective:
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
                  plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
                  timestamps = None, precision = None, partial_limit_fills = False, liquidity = None,
-                 execution_scope = None):
+                 execution_scope = None, chunk_bars = 30*1440, market_stream = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.precision = resolve_precision('optimization', precision)
         self._precisionChecked = False
         self.prices = prices
+        if type(chunk_bars) is not int or not 2 <= chunk_bars <= 30*1440:
+            raise ValueError('chunk_bars must be an integer from two bars through thirty days.')
+        self.chunkBars, self._chunk_cap, self.marketStream = chunk_bars, chunk_bars, market_stream
+        if market_stream is not None:
+            if prices is not None or any(value is not None for value in (analysis,depth,timestamps,liquidity)):
+                raise ValueError('market_stream owns price, analysis, depth, timestamps and liquidity chunks.')
+            if (tuple(market_stream.symbols) != space.symbols or
+                    len(market_stream.shape) != 3 or market_stream.shape[0] != len(space.symbols) or
+                    market_stream.shape[2] != 4 or type(market_stream.shape[1]) is not int or
+                    market_stream.shape[1] < 2 or not callable(market_stream.iter_chunks)):
+                raise ValueError('market_stream must declare ordered symbols, [symbols,bars,4] and iter_chunks.')
+            self._market_shape = tuple(market_stream.shape)
+            self._stream_device = torch.device(market_stream.device)
+            if self._stream_device.type != 'cuda':
+                raise ValueError('market_stream must execute on CUDA; no CPU fallback.')
+            if self._stream_device.index is None:
+                self._stream_device = torch.device('cuda',torch.cuda.current_device())
+        else:
+            if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
+                raise ValueError('SimulationObjective requires CUDA prices.')
+            self._market_shape, self._stream_device = tuple(prices.shape), prices.device
+        from ..simulation.gpu.strategies import target_strategy
+        self._continuation_safe = getattr(strategy or target_strategy(),'continuation_safe',False) is True
+        if market_stream is not None and not self._continuation_safe:
+            raise ValueError('Host streaming requires a strategy with developer-declared continuation_safe; '
+                             'use the existing full-history path and its memory limit for other callbacks.')
+        self._chunked = self._continuation_safe and (market_stream is not None or self._market_shape[1] > chunk_bars)
         self.configs = tuple(configs)
-        self.names = tuple(strategy_parameters)
+        if isinstance(strategy_parameters, Mapping) and set(strategy_parameters) != set(space.symbols):
+            raise ValueError('Mixed strategy_parameters must name every configured symbol')
+        self.names = ({symbol: tuple(strategy_parameters[symbol]) for symbol in space.symbols}
+                      if isinstance(strategy_parameters, Mapping) else tuple(strategy_parameters))
         self.analysis = analysis
         self.analysisBuilder = analysis_builder
         self.strategy = strategy
@@ -215,7 +278,7 @@ class SimulationObjective:
             raise ValueError('partial_limit_fills must be boolean.')
         self.partialLimitFills = partial_limit_fills
         self.liquidity = liquidity
-        if partial_limit_fills and (not isinstance(liquidity, torch.Tensor) or
+        if partial_limit_fills and market_stream is None and (not isinstance(liquidity, torch.Tensor) or
                 not isinstance(prices, torch.Tensor) or liquidity.device != prices.device or
                 liquidity.shape != (*prices.shape[:2], 3) or liquidity.dtype != torch.float64):
             raise ValueError('Partial LIMIT fills require FP64 liquidity [symbols,bars,3] on the price device: volume, taker-buy volume, source')
@@ -248,13 +311,10 @@ class SimulationObjective:
                     (parameter.name == 'should_stop' and parameter.kind != inspect.Parameter.POSITIONAL_ONLY)
                     for parameter in signature.parameters.values())
         self.analysisIndices = [i for i, spec in enumerate(space.specs) if spec.kind == 'analysis']
-        if (analysis is None) == (analysis_builder is None):
+        if market_stream is None and (analysis is None) == (analysis_builder is None):
             raise ValueError('Provide exactly one fixed analysis tensor or analysis_builder.')
-        if self.analysisIndices and analysis_builder is None:
+        if self.analysisIndices and analysis_builder is None and market_stream is None:
             raise ValueError('Variable analysis parameters require analysis_builder.')
-        if not isinstance(prices, torch.Tensor) or prices.device.type != 'cuda':
-            raise ValueError('SimulationObjective requires CUDA prices.')
-        self._stream_device = prices.device
         self._streams = ()
         from .execution_scope import ExecutionScope
         from types import FunctionType
@@ -268,41 +328,69 @@ class SimulationObjective:
         if isinstance(analysis_builder,FunctionType) and inherited_scope is None:
             analysis_builder.execution_scope = self.execution_scope
         self._evaluation_lock = threading.Lock()
-        if prices.shape[0] != len(space.symbols) or len(self.configs) != len(space.symbols):
+        if self._market_shape[0] != len(space.symbols) or len(self.configs) != len(space.symbols):
             raise ValueError('Symbol order must match prices and configs.')
         expected = {spec.name for spec in space.specs if spec.kind == 'strategy'}
-        if len(set(self.names)) != len(self.names) or set(self.names) != expected:
+        if isinstance(self.names, Mapping):
+            if (set(strategy_parameters) != set(space.symbols) or
+                    any(not names or len(set(names)) != len(names) for names in self.names.values()) or
+                    {name for names in self.names.values() for name in names} != expected):
+                raise ValueError('Mixed strategy_parameters must retain every symbol descriptor in kernel order')
+        elif len(set(self.names)) != len(self.names) or set(self.names) != expected:
             raise ValueError('strategy_parameters must list every strategy parameter exactly once, in kernel order.')
 
     def _plan(self, count, sizes, precision, candidate_item_size, concurrent_groups=1):
-        symbols, bars = self.prices.shape[:2]
+        symbols, total_bars = self._market_shape[:2]
+        bars = min(total_bars,self.chunkBars+1) if self._chunked else total_bars
         itemSize = precision // 8
         features = self.strategy.feature_count if self.strategy is not None else 2
         states = self.strategy.state_size if self.strategy is not None else 1
         if self.strategy is not None and getattr(self.strategy, 'contract', 'target') in ('intent', 'orders'):
             states += 3
-        analysisBytes = symbols * bars * features * itemSize * concurrent_groups
+        # A legacy builder still materializes its full history. Never advertise
+        # bounded preparation until the host-backed streaming provider is used.
+        analysis_bars = total_bars if self._chunked and self.analysisBuilder is not None and self.marketStream is None else bars
+        analysisBytes = symbols * analysis_bars * features * itemSize * concurrent_groups
         largest = max(sizes)
         # Candidate sort/gather, index map and score buffers scale with C*P;
         # simulation state scales with the largest group, never C*bars.
         groupingBytes = count * (len(self.space.specs) * candidate_item_size + 8 + 2 * 8)
-        simulationBytes = largest * (symbols * (8 + states + len(self.names)) * itemSize + 10 * 8) * concurrent_groups
+        parameters = self.strategy.parameter_count if self.strategy is not None else (
+            max(map(len,self.names.values())) if isinstance(self.names,dict) else len(self.names))
+        simulationBytes = largest * (symbols * (8 + states + parameters) * itemSize + 10 * 8) * concurrent_groups
         tiers = max(len(config.maintenance_tiers) for config in self.configs)
         configurationBytes = symbols * (14 + 4 * tiers) * itemSize * concurrent_groups
-        priceCopy = 0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else (
-            self.prices.numel() * itemSize)
-        workspace = inspect.getattr_static(self.analysisBuilder, 'workspace_bytes', 0)
+        priceCopy = (symbols*bars*4*itemSize if self.marketStream is not None or self._chunked else
+            0 if self.prices.is_contiguous() and self.prices.element_size() == itemSize else self.prices.numel()*itemSize)
+        owner = self.marketStream if self.marketStream is not None else self.analysisBuilder
+        workspace = inspect.getattr_static(owner, 'workspace_bytes', 0)
         if type(workspace) is not int or workspace < 0:
             raise ValueError('Analysis builder workspace_bytes must be a nonnegative integer.')
-        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + workspace
-        return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None else len(sizes) * symbols * bars,
-                              largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups)
+        checkpoint = 0
+        if self._chunked:
+            stride = 512 + symbols*((8+states+3)*8+128)
+            checkpoint = 2*largest*stride + largest*symbols*parameters*itemSize
+        mixed = getattr(self.strategy,'symbol_strategies',())
+        executionCopy = 0
+        if mixed and any(component.feature_count != self.strategy.feature_count for component in mixed):
+            from ..simulation.gpu.mixed_strategies import analysis_layout
+            executionCopy = analysis_layout(mixed)[2]*bars*itemSize*concurrent_groups
+        # A streamed chunk and its one-row-prefixed execution inputs can coexist.
+        overlapInputs = (symbols*bars*(4+features+(13 if self.considerSlippage else 0))*itemSize+
+                         (symbols*bars*3*8 if self.partialLimitFills else 0)+bars*8) if self.marketStream is not None else 0
+        chunkCopies = (symbols*bars*((13*itemSize if self.considerSlippage else 0)+
+                       (3*8 if self.partialLimitFills else 0))+bars*8) if self._chunked else 0
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + workspace + checkpoint + executionCopy + overlapInputs + chunkCopies
+        windows = (total_bars+self.chunkBars-1)//self.chunkBars if self._chunked else 1
+        return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None and self.marketStream is None else len(sizes)*symbols*total_bars,
+                              largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups,
+                              window_count=windows,window_bars=bars,checkpoint_bytes=checkpoint)
 
     def __call__(self, candidates, *, should_stop = None):
         if not self._evaluation_lock.acquire(blocking=False):
             raise RuntimeError('SimulationObjective cannot evaluate concurrent or recursive calls.')
         try:
-            if self.prices.device != self._stream_device:
+            if self.prices is not None and self.prices.device != self._stream_device:
                 raise ValueError('SimulationObjective cannot change its CUDA price device.')
             with torch.cuda.device(self._stream_device):
                 with self.execution_scope.use('evaluation',self,self._stream_device):
@@ -310,13 +398,119 @@ class SimulationObjective:
         finally:
             self._evaluation_lock.release()
 
+    def _parameters(self, key):
+        result = {symbol:{} for symbol in self.space.symbols}
+        for index,value in zip(self.analysisIndices,key):
+            spec = self.space.specs[index]
+            symbols = self.space.symbols if spec.scope == 'shared' else (spec.scope,)
+            for symbol in symbols:
+                result[symbol][spec.name] = round(value,spec.decimals)
+        return result
+
+    def _evaluate_chunks(self, parameters, batch, should_stop):
+        """Advance shared analysis once per group and every candidate's own ledger.
+
+        A host-backed provider returns only newly analysed rows. Its analysis
+        recurrence never sees the trading overlap; only the saved last input is
+        prefixed to the next execution. Legacy builders retain their declared
+        full-history allocation until callers adopt the provider API.
+        """
+        from types import SimpleNamespace
+        def check():
+            if should_stop is not None and should_stop():
+                raise OptimizationCancelled('Parameter search was cancelled during a market chunk.')
+        total = self._market_shape[1]
+        if self.marketStream is not None:
+            iterator = iter(self.marketStream.iter_chunks(parameters,chunk_bars=self.chunkBars,should_stop=should_stop))
+        else:
+            analysis = self.analysis
+            if self.analysisBuilder is not None:
+                analysis = (self.analysisBuilder(parameters,should_stop=should_stop) if self.cancellableBuilder else
+                            self.analysisBuilder(parameters))
+            def resident():
+                for start in range(0,total,self.chunkBars):
+                    check()
+                    end,begin = min(total,start+self.chunkBars),max(0,start-1)
+                    yield SimpleNamespace(prices=self.prices[:,begin:end],features=analysis[:,begin:end],
+                        depth=None if self.depth is None else self.depth[:,begin:end],
+                        liquidity=None if self.liquidity is None else self.liquidity[:,begin:end],
+                        cuda_timestamps=None if self.timestamps is None else self.timestamps[begin:end],
+                        new_rows=end-start)
+            iterator = resident()
+        continuation = None
+        consumed,previous = 0,None
+        result = None
+        try:
+            for prepared in iterator:
+                check()
+                prices,features = prepared.prices,prepared.features
+                depth,liquidity = getattr(prepared,'depth',None),getattr(prepared,'liquidity',None)
+                times = getattr(prepared,'cuda_timestamps',None)
+                if self.marketStream is not None:
+                    stamps = tuple(prepared.timestamps)
+                    rows = len(stamps)
+                    if (tuple(prepared.symbols) != self.space.symbols or not rows or rows>self.chunkBars or
+                            (not consumed and rows<2) or consumed+rows>total or
+                            any(type(stamp) is not int or stamp%60 or stamp!=stamps[0]+index*60
+                                for index,stamp in enumerate(stamps)) or
+                            (previous is not None and stamps[0]!=previous+60)):
+                        raise ValueError('Streamed market chunks must preserve symbol order and consecutive raw minutes.')
+                    if (prices.shape != (len(self.space.symbols),rows,4) or
+                            features.shape[:2] != prices.shape[:2] or prices.device != self._stream_device or
+                            features.device != self._stream_device or prices.dtype != torch.float32 or
+                            features.dtype != torch.float32):
+                        raise ValueError('Streamed prices and analysis must match the declared FP32 CUDA market chunk.')
+                    if self.considerSlippage and (not isinstance(depth,torch.Tensor) or
+                            depth.shape != (len(self.space.symbols),rows,13) or depth.device != self._stream_device or
+                            depth.dtype != torch.float32):
+                        raise ValueError('Streamed slippage requires aligned CUDA FP32 depth rows.')
+                    if self.partialLimitFills and (not isinstance(liquidity,torch.Tensor) or
+                            liquidity.shape != (len(self.space.symbols),rows,3) or liquidity.device != self._stream_device or
+                            liquidity.dtype != torch.float64):
+                        raise ValueError('Streamed partial LIMIT fills require aligned CUDA FP64 liquidity rows.')
+                    if times is None:
+                        times = torch.tensor(stamps,device=self._stream_device,dtype=torch.int64)
+                    elif (times.device != self._stream_device or times.dtype != torch.int64 or
+                            times.shape != (rows,) or not torch.equal(times,torch.tensor(stamps,device=times.device))):
+                        raise ValueError('Streamed device timestamps differ from the canonical minute grid.')
+                    previous = stamps[-1]
+                    if continuation is not None:
+                        prices = torch.cat((continuation.last_prices[:,None],prices),dim=1)
+                        features = torch.cat((continuation.last_analysis[:,None],features),dim=1)
+                        times = torch.cat((continuation.last_timestamp,times))
+                        if self.considerSlippage:
+                            depth = torch.cat((continuation.last_depth[:,None],depth),dim=1)
+                        if self.partialLimitFills:
+                            liquidity = torch.cat((continuation.last_liquidity[:,None],liquidity),dim=1)
+                else:
+                    rows = prepared.new_rows
+                consumed += rows
+                options = dict(continuation=continuation,return_continuation=consumed<total,
+                    _allow_pipeline=False)
+                if times is not None: options['timestamps'] = times
+                if self.considerSlippage: options.update(consider_slippage=True,depth=depth)
+                if self.partialLimitFills: options.update(partial_limit_fills=True,liquidity=liquidity)
+                result = None  # Retain only the checkpoint, not the previous positions/statistics allocation.
+                result = self.simulator.evaluate(prices,features,batch,self.configs,
+                    initial_balance=self.initialBalance,strategy=self.strategy,precision=self.precision,
+                    operation='optimization',**options)
+                continuation = result.continuation
+                del prepared,prices,features,depth,liquidity,times
+                check()
+            if consumed != total or result is None or continuation is not None:
+                raise ValueError('Streamed optimization did not cover every declared market bar.')
+            return result
+        finally:
+            close = getattr(iterator,'close',None)
+            if callable(close): close()
+
     def _evaluate(self, candidates, *, should_stop = None):
         def checkStop():
             if should_stop is not None and should_stop():
                 raise OptimizationCancelled('Parameter search was cancelled during an analysis group.')
 
         checkStop()
-        if candidates.device != self.prices.device or candidates.ndim != 2 or candidates.shape[1] != len(self.space.specs):
+        if candidates.device != self._stream_device or candidates.ndim != 2 or candidates.shape[1] != len(self.space.specs):
             raise ValueError('Candidate batch must match the CUDA price device and parameter space.')
         if not len(candidates):
             raise ValueError('Candidate batch must not be empty.')
@@ -341,7 +535,7 @@ class SimulationObjective:
             groups = {(): list(range(len(candidates)))}
         sizes = [len(indices) for indices in groups.values()]
         from ..simulation.gpu.engine import GPUSimulator
-        concurrency = 2 if (len(groups)>1 and type(self.simulator) is GPUSimulator and
+        concurrency = 2 if (not self._chunked and len(groups)>1 and type(self.simulator) is GPUSimulator and
             inspect.getattr_static(self.analysisBuilder,'overlap_safe',False) is True) else 1
         configure = inspect.getattr_static(self.analysisBuilder,'configure_parallelism',None)
         def plan():
@@ -349,18 +543,34 @@ class SimulationObjective:
             if self.planCallback is not None:
                 self.planCallback(self.last_plan)
             if self.memoryLimit is not None and self.last_plan.estimated_gpu_additional_bytes > self.memoryLimit:
+                reason = (' Full history is retained because this callback does not declare continuation_safe.'
+                          if not self._continuation_safe and self._market_shape[1]>self._chunk_cap else '')
                 raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
                                   f'bytes exceeds memory_limit_bytes={self.memoryLimit}; '
-                                  + self.last_plan.estimation_note)
+                                  + self.last_plan.estimation_note + reason)
+        if self._chunked:
+            self.chunkBars = self._chunk_cap
         try:
             plan()
         except MemoryError:
             # Negotiate a smaller schedule before allocating or submitting work.
-            if concurrency == 1 and not callable(configure):
+            if concurrency == 1 and not callable(configure) and not self._chunked:
                 raise
             concurrency = 1
             if callable(configure):
                 configure(1)
+            if self._chunked and self.memoryLimit is not None:
+                lower,upper = 2,self.chunkBars
+                best = None
+                while lower<=upper:
+                    middle = (lower+upper)//2
+                    self.chunkBars = middle
+                    proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
+                    if proposed.estimated_gpu_additional_bytes<=self.memoryLimit:
+                        best,lower = middle,middle+1
+                    else:
+                        upper = middle-1
+                self.chunkBars = 2 if best is None else best
             plan()
         checkStop()
         order = None
@@ -403,15 +613,12 @@ class SimulationObjective:
             for group, (key, indices) in enumerate(groups.items()):
                 checkStop()
                 stop = start + len(indices)
-                if self.analysisBuilder is None:
+                parameters = self._parameters(key) if self._chunked or self.analysisBuilder is not None else None
+                if self._chunked:
+                    analysis = None
+                elif self.analysisBuilder is None:
                     analysis = self.analysis
                 else:
-                    parameters = {symbol: {} for symbol in self.space.symbols}
-                    for index, value in zip(self.analysisIndices, key):
-                        spec = self.space.specs[index]
-                        symbols = self.space.symbols if spec.scope == 'shared' else (spec.scope,)
-                        for symbol in symbols:
-                            parameters[symbol][spec.name] = round(value, spec.decimals)
                     if self.cancellableBuilder:
                         analysis = self.analysisBuilder(parameters, should_stop=should_stop)
                     else:
@@ -429,9 +636,12 @@ class SimulationObjective:
                 if stream is not None:
                     stream.wait_stream(caller)
                 with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                    result = self.simulator.evaluate(self.prices,analysis,batch,self.configs,
-                        initial_balance=self.initialBalance,strategy=self.strategy,precision=precision,
-                        operation='optimization',**options)
+                    if self._chunked:
+                        result = self._evaluate_chunks(parameters,batch,should_stop)
+                    else:
+                        result = self.simulator.evaluate(self.prices,analysis,batch,self.configs,
+                            initial_balance=self.initialBalance,strategy=self.strategy,precision=precision,
+                            operation='optimization',**options)
                     groupScores = score_results(result,self.initialBalance,self.scoring)
                     if stream is not None:
                         scores.record_stream(stream)

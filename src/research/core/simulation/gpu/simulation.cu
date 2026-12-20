@@ -533,7 +533,8 @@ void simulate_candidates(
 #endif
 #if THETA_CONTINUATION
     if(resume) {
-        const SimulationContinuation* saved=(const SimulationContinuation*)continuation_input;
+        const SimulationContinuation* saved=(const SimulationContinuation*)(continuation_input+
+            (long long)candidate*THETA_CONTINUATION_BYTES);
         cross=saved->cross;isolated_total=saved->isolated_total;margin=saved->margin;
         allocatable=saved->allocatable;allocated_total=saved->allocated_total;
         allocation_pending=saved->allocation_pending;
@@ -546,12 +547,16 @@ void simulate_candidates(
         for(int j=0;j<symbols*8;j++) pos[j]=saved->positions[j];
         for(int j=0;j<symbols*state_size;j++) st[j]=saved->states[j];
         for(int s=0;s<symbols;s++) {
+#if WRITE_EVENTS
             tracker_side[s]=saved->tracker_side[s];tracker_index[s]=saved->tracker_index[s];
+#endif
 #if STRATEGY_ORDERS
             pending[s]=saved->pending[s];
 #endif
         }
+#if WRITE_EVENTS
         for(int j=0;j<symbols*3;j++) tracker_values[j]=saved->tracker_values[j];
+#endif
 #if FIXED_SYMBOLS == 1
         previous_stop_entry=saved->previous_stop_entry;cached_stop_im=saved->cached_stop_im;
 #if !THETA_SAME_STOPS
@@ -559,9 +564,11 @@ void simulate_candidates(
 #endif
         previous_stop_side=saved->previous_stop_side;stop_prices_valid=saved->stop_prices_valid;
 #endif
+#if WRITE_EVENTS
         THETA_RECORD_ACCOUNT(THETA_ACCOUNT_OUTPUT,0,prices,bars,pos,cfg,tiers,symbols,nt,cross,isolated_total);
 #if THETA_ACCOUNT_HISTORY_SPLIT
         complete_account_snapshot(account_snapshots,0,pos,cross,isolated_total);
+#endif
 #endif
     }
 #endif
@@ -1276,7 +1283,8 @@ void simulate_candidates(
 #endif
 #if THETA_CONTINUATION
     if(defer_last) {
-        SimulationContinuation* saved=(SimulationContinuation*)continuation_output;
+        SimulationContinuation* saved=(SimulationContinuation*)(continuation_output+
+            (long long)candidate*THETA_CONTINUATION_BYTES);
         saved->cross=cross;saved->isolated_total=isolated_total;saved->margin=margin;
         saved->allocatable=allocatable;saved->allocated_total=allocated_total;
         saved->allocation_pending=allocation_pending;
@@ -1289,12 +1297,16 @@ void simulate_candidates(
         for(int j=0;j<symbols*8;j++) saved->positions[j]=pos[j];
         for(int j=0;j<symbols*state_size;j++) saved->states[j]=st[j];
         for(int s=0;s<symbols;s++) {
+#if WRITE_EVENTS
             saved->tracker_side[s]=tracker_side[s];saved->tracker_index[s]=tracker_index[s];
+#endif
 #if STRATEGY_ORDERS
             saved->pending[s]=pending[s];
 #endif
         }
+#if WRITE_EVENTS
         for(int j=0;j<symbols*3;j++) saved->tracker_values[j]=tracker_values[j];
+#endif
 #if FIXED_SYMBOLS == 1
         saved->previous_stop_entry=previous_stop_entry;saved->cached_stop_im=cached_stop_im;
 #if !THETA_SAME_STOPS

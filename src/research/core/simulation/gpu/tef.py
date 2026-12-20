@@ -360,7 +360,7 @@ def register_tefs(registry, project_path):
         def build(project, model=model, name=name):
             return CUDAStrategy(name, model.source, len(model.parameter_names), len(model.inputs),
                 len(model.state) + 1, independent_targets=True, fp16_source=model.cuda(True),
-                fp16_parameter_indices=tuple(range(len(model.parameter_names))))
+                fp16_parameter_indices=tuple(range(len(model.parameter_names))),continuation_safe=True)
         registry.register(StrategySpec(name, build, tuple(model.parameter_names), tuple(_feature(key) for key in model.inputs),
                                        tef_function_type=name))
         register_tracker_decoder(name, model.decode)

@@ -245,7 +245,8 @@ class GPUSimulator:
         OHLC is rejected; no CPU computation or fallback supplies results.
         Allocation uses CPU's 0.95 base allocatable ratio. Optional FP64 single
         evaluation events retain actual fills for the ordinary simulation ledger.
-        Continuation is available only for event-recorded simulation. A nonfinal
+        Continuation supports event-recorded simulation and unrecorded batched
+        optimization, with one independent checkpoint per candidate. A nonfinal
         window requests return_continuation=True and defers its last decision;
         the following window repeats that final input bar exactly once.
         """
@@ -258,8 +259,9 @@ class GPUSimulator:
             raise ValueError('_account_snapshot_max_bytes must be a nonnegative integer or None')
         if type(return_continuation) is not bool:
             raise ValueError('return_continuation must be a boolean')
-        if continuing and (operation != 'simulation' or not record_events):
-            raise ValueError('Continuation requires simulation with record_events=True')
+        if continuing and not ((operation == 'simulation' and record_events) or
+                               (operation == 'optimization' and not record_events)):
+            raise ValueError('Continuation requires recorded simulation or unrecorded optimization')
         if continuation is not None and not isinstance(continuation, GPUContinuation):
             raise ValueError('continuation must be a GPUContinuation checkpoint')
         bar_offset = 0 if continuation is None else continuation.bar_offset
@@ -290,6 +292,8 @@ class GPUSimulator:
         if not math.isfinite(initial_balance) or initial_balance <= 0:
             raise ValueError('initial_balance must be positive and finite')
         strategy = strategy or target_strategy()
+        if continuing and operation == 'optimization' and getattr(strategy,'continuation_safe',False) is not True:
+            raise ValueError('Optimization continuation requires developer-declared continuation_safe strategy callbacks')
         components = getattr(strategy, 'symbol_strategies', ())
         if components and len(components) != symbols:
             raise ValueError('Mixed strategy descriptors must match the ordered symbol count')
@@ -339,7 +343,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             if not bool((valid_source & (~usable | valid_bins)).all().item()):
                 raise ValueError('Depth contains invalid source codes or liquidity bins')
 
-        if strategy.contract == 'orders':
+        if strategy.contract == 'orders' or (continuing and timestamps is not None):
             if timestamps is None:
                 timestamps = torch.arange(bar_offset, bar_offset+bars, dtype=torch.int64, device=device)
             elif not isinstance(timestamps, torch.Tensor) or timestamps.device != device or timestamps.shape != (bars,) or timestamps.dtype != torch.int64:
@@ -443,6 +447,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         # OrderIntent occupies at most 64 bytes (FP64 alignment). Only pending
         # accepted orders persist; emitted handler batches are rebuilt per bar.
         continuation_bytes = 512 + symbols * ((8 + state_size + 3) * 8 + 128) if continuing else 0
+        continuation_allocation = count * continuation_bytes
         signature = (strategy.name, strategy_source, strategy.contract, strategy.max_handlers,
                      strategy.state_size, strategy.parameter_count, strategy.feature_count,
                      strategy_bits, tuple(config_values), tuple(c.direction for c in configs),
@@ -450,11 +455,15 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                      initial_balance, consider_slippage, tuple(candidates.shape), str(device)) if continuing else None
         if continuing and partial_limit_fills:
             signature += ('partial_limit_fills',)
+        if continuing and operation == 'optimization':
+            signature += ('optimization',)
+        if continuing and timestamps is not None:
+            signature += ('timestamps',)
         if continuation is not None:
             if continuation.signature != signature:
                 raise ValueError('Continuation strategy, precision, candidates or account settings changed')
             if (not isinstance(continuation.buffer,torch.Tensor) or continuation.buffer.device != device
-                    or continuation.buffer.dtype != torch.uint8 or continuation.buffer.shape != (continuation_bytes,)
+                    or continuation.buffer.dtype != torch.uint8 or continuation.buffer.shape != (continuation_allocation,)
                     or not continuation.buffer.is_contiguous()):
                 raise ValueError('Invalid continuation device storage')
             def same(left, right):
@@ -467,11 +476,12 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                 raise ValueError('Continuation depth overlap changed')
             if partial_limit_fills and (continuation.last_liquidity is None or not same(liquidity[:,0], continuation.last_liquidity)):
                 raise ValueError('Continuation liquidity overlap changed')
-            if strategy.contract == 'orders' and not torch.equal(timestamps[:1], continuation.last_timestamp):
+            if timestamps is not None and (continuation.last_timestamp is None or
+                    not torch.equal(timestamps[:1], continuation.last_timestamp)):
                 raise ValueError('Continuation timestamp overlap changed')
-        continuation_buffer = torch.empty((continuation_bytes,), device=device, dtype=torch.uint8) if return_continuation else None
+        continuation_buffer = torch.empty((continuation_allocation,), device=device, dtype=torch.uint8) if return_continuation else None
         compact = 2 <= symbols <= 4 and symbols * state_size <= 64
-        pipelined = (_allow_pipeline and not record_events and automatic_block and compact and count==1 and strategy.contract=='target'
+        pipelined = (_allow_pipeline and not continuing and not record_events and automatic_block and compact and count==1 and strategy.contract=='target'
                      and getattr(strategy,'independent_targets',False))
         if pipelined:
             block_size=32*(symbols+1)
@@ -589,8 +599,8 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             saved = GPUContinuation(continuation_buffer, bar_offset+bars-1, signature,
                 candidates.clone(), prices[:,-1].clone(), analysis[:,-1].clone(),
                 depth[:,-1].clone() if consider_slippage else None,
-                timestamps[-1:].clone() if strategy.contract == 'orders' else None,
-                stats[0,STAT_FIELDS.index('trade_count')].clone(),
+                timestamps[-1:].clone() if timestamps is not None else None,
+                (stats[0,STAT_FIELDS.index('trade_count')] if count==1 else stats[:,STAT_FIELDS.index('trade_count')]).clone(),
                 liquidity[:,-1].clone() if partial_limit_fills else None)
         return GPUResult(stats, positions, events, event_states, event_tracker, account_history,
                          saved, continuation.trade_count if continuation is not None else None)

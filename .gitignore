@@ -20,6 +20,7 @@ __pycache__/
 !scripts/research/optimization/example.json
 !scripts/research/optimization/example_market.json
 !scripts/research/optimization/example_pathfinder_market.json
+!scripts/research/optimization/example_mixed_market.json
 !README.md
 !README.ko.md
 !.gitignore
