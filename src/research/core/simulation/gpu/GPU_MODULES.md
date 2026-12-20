@@ -61,13 +61,11 @@
 
 | 지표 영역 | 선택 16의 실제 계산·저장 |
 |---|---|
-| 공통 smoothing 계수를 쓰는 일반 점화식 지표 | `alpha` 계수는 native half 변환, `1-alpha`는 두 계수의 FP32 합이 정확히 1일 때만 native half 뺄셈 사용. 가격·금액을 곱하고 합산하는 점화식과 출력은 FP32, continuation 상태 저장은 FP64 |
-| BOL·PSAR·SWING 및 등록 모듈의 명시적 스케일·가중치 | band 폭, 가속 계수, swing 비율, 선언한 스케일·가중치만 guarded native half 변환. PSAR start/maximum이 half에서 같아지면 두 경계의 기존 FP32 값을 보존 |
-| SMA·WMA | 가격합·정수 기간·정수 가중치·분모의 기존 FP32 연산 유지. 별도로 half로 줄일 독립적인 실수 계수가 없어 적용하지 않음. VOL도 SMA/WMA 선택에서는 smoothing 계수 변환이 사용되지 않음 |
+| 일반 지표 15개(IVP·NNA 제외) | 기존 FP32 시장 집계·계수·파라미터·수치 연산·출력, continuation 상태 저장 FP64; 분석 그룹 16이 추가로 계수·보수·가중치·비율을 half 변환하지 않음 |
 | IVP | 분배 비율·감쇠 계수는 native half 변환. Gaussian 비율은 half 변환하고 그 제곱과 `-0.5` 곱은 native half 연산; 지수 함수 자체는 FP32이고 결과 계수는 half 변환. 거래량 profile 누적·가중 곱·평활 합산은 FP32, 가격 격자·metadata·경계 가격 계산은 FP64 |
 | NNA | 신경망 연산은 독립 `inferencePrecision` 선택을 따르며 일반 지표의 16 선택만으로 half 신경망을 만들지 않음; score 출력 carrier는 FP32 |
 
-분석 그룹 16의 위 계수 정책은 탐색 엔진 16의 변동 실수 파라미터 변환과 별개입니다. 계수·파라미터가 유한하지 않거나 0 이외의 half 정상 범위 밖이면 기존 FP32 값을 사용합니다. 작은 alpha의 half 보수가 1로 반올림돼 점화식을 증폭하는 경우에도 보수 연산은 FP32를 유지합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 일괄 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다. 같은 source adapter를 전체 이력·병렬 stages·forming preview에 적용하며, FP32/FP64 선택은 기존 소스를 그대로 사용합니다.
+탐색 엔진 16이 허용한 변동 실수 파라미터만 앞서 설명한 안전 조건으로 half 변환한 뒤 각 지표에 전달합니다. 일반 지표의 가격·거래량·누적합·시간·정수 기간·상태·모든 중간값을 추가로 half 변환하지 않습니다. SWING의 절대 timestamp, 큰 금액·가격처럼 half 범위를 넘는 값도 FP32/FP64 carrier를 유지합니다. 따라서 일반 지표 16이 FP32보다 항상 빠르거나 메모리를 절반 사용한다는 보장은 없습니다. 같은 정책을 전체 이력·병렬 stages·forming preview에 적용하며, FP32/FP64 선택은 기존 소스를 그대로 사용합니다.
 
 분석 입력과 체결 입력은 별도로 보존합니다. 엔진 64 또는 명시적 탐색 엔진 16에서는 원본 OHLC·slippage depth를 FP64로 준비하고, 일반 분석의 선택 32/16에는 별도 FP32 시장 tensor를 사용합니다. 먼저 FP32로 줄인 가격을 다시 FP64로 넓혀 체결에 사용하지 않습니다. 같은 경계를 전체 이력, 최적화 이력 cache, streaming 및 장기 chunk 입력에 적용하며 예산에는 각 carrier의 실제 바이트 크기를 반영합니다.
 
