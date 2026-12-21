@@ -61,6 +61,8 @@ class CombinedStreamingAnalysis:
         from common.neural_networks.features import _fieldIndexes, validateInputs
         from .streaming import StreamingAnalysis
         from .market_memory import resolve_memory_budget
+        from .precision import effective_analysis_precision
+        precision = effective_analysis_precision(precision)
         max_bytes = resolve_memory_budget(max_bytes,device)
         self.features, self.engines, self.series, self.bindings = features_by_symbol, {}, {}, {}
         self.device, self.precision = torch.device(device), precision

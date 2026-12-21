@@ -1,7 +1,6 @@
 """Research CUDA registration; canonical indicator arithmetic stays in analysis.cu."""
 
 CODE = 'TPD'
-MIN_PRECISION = 32
 
 def _fp16_source(source, *, kind):
     from research.core.simulation.gpu.analysis_fp16_sources import fp16_source

@@ -12,32 +12,7 @@ from research.core.cli.commands import ResearchCommands
 
 
 class AnalysisPrecisionNoticeTests(unittest.TestCase):
-    def test_fp32_and_fp64_do_not_traverse_features_or_model_metadata(self):
-        from research.core.simulation.analysis_precision import announce_analysis_precision
-        from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        nna = FeatureSpec('network', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'unused'),))
-        with mock.patch('research.core.simulation.analysis_precision.used_analysis_codes',
-                        side_effect=AssertionError('Unnecessary dependency traversal')) as collect, \
-             mock.patch('builtins.print') as output:
-            for precision in (32, 64):
-                self.assertEqual(announce_analysis_precision(precision, {'BTC': (nna,)},
-                    models={'unused': object()}), ())
-        collect.assert_not_called()
-        output.assert_not_called()
-
-    def test_legacy_nna_without_explicit_inputs_has_no_indicator_adjustments(self):
-        from research.core.simulation.analysis_precision import announce_analysis_precision
-        from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        model = mock.Mock()
-        model.getInputs.return_value = None
-        nna = FeatureSpec('network', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'legacy'),))
-        with mock.patch('builtins.print') as output:
-            self.assertEqual(announce_analysis_precision(16, {'BTC': (nna,)},
-                models={'legacy': model}), ())
-        model.getInputs.assert_called_once_with()
-        output.assert_not_called()
-
-    def test_job_capability_check_does_not_require_unused_native_fp16_analysis(self):
+    def test_fp16_request_is_raised_before_job_capability_check(self):
         job = {'input': {'strategy': 'target', 'precision': 32, 'analysisPrecision': 16},
                'project': Path('.')}
         component, spec = mock.Mock(), mock.Mock()
@@ -45,59 +20,27 @@ class AnalysisPrecisionNoticeTests(unittest.TestCase):
              mock.patch('research.core.simulation.gpu.strategy_precision.require_strategy_precision') as strategy_required, \
              mock.patch.object(gpu_jobs, '_resolve_strategies', return_value=(
                  {'BTC': 'target'}, {'BTC': spec}, {'BTC': component})), \
-             mock.patch.object(gpu_jobs, '_bind_account_symbols'):
+             mock.patch.object(gpu_jobs, '_bind_account_symbols'), \
+             self.assertWarnsRegex(UserWarning, 'analysisPrecision.*FP16.*FP32'):
             gpu_jobs._require_job_precision(job, 'optimization')
         self.assertTrue(required.called)
         self.assertTrue(all(call.args[1] == 32 for call in required.call_args_list))
         strategy_required.assert_called_once_with(component, 32)
-        self.assertEqual(job['_precisionGroups'].analysis, 16)
+        self.assertEqual(job['_precisionGroups'].analysis, 32)
 
-    def test_notice_uses_only_active_indicators_and_deduplicates_symbols(self):
-        from research.core.simulation.analysis_precision import announce_analysis_precision
-        from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        selected = (FeatureSpec('average', 0, 'indicator', 'SMA', 'SMA'),)
-        with mock.patch('builtins.print') as output:
-            changed = announce_analysis_precision(16, {'BTC': selected, 'ETH': selected},
-                analysis_parameters={'BTC': {0: {'MFI_unused': {}}}})
-        self.assertEqual(changed, (('SMA', 32),))
-        output.assert_called_once()
-        message = output.call_args.args[0]
-        self.assertIn('SMA FP16 -> FP32', message)
-        self.assertNotIn('MFI', message)
-
-    def test_supported_precision_and_nna_without_indicator_inputs_are_silent(self):
-        from research.core.simulation.analysis_precision import announce_analysis_precision
-        from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        model = mock.Mock()
-        model.getInputs.return_value = [{'source': 'raw', 'target': 'kline'}]
-        nna = FeatureSpec('network', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'raw_only'),))
-        with mock.patch('builtins.print') as output:
-            for precision in (32, 64):
-                self.assertEqual(announce_analysis_precision(precision, codes=('SMA', 'IVP')), ())
-            self.assertEqual(announce_analysis_precision(16, {'BTC': (nna,)},
-                models={'raw_only': model}), ())
-        output.assert_not_called()
-
-    def test_mixed_nna_and_combined_dependencies_are_collected_without_unused_models(self):
-        from research.core.simulation.analysis_precision import announce_analysis_precision
-        from research.core.simulation.gpu.strategy_registry import FeatureSpec
-        network = FeatureSpec('network', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'selected'),))
-        average = FeatureSpec('average', 0, 'indicator', 'SMA', 'SMA')
-        model = mock.Mock()
-        model.getInputs.return_value = [dict(source='analysis', intervalID=1, target='EMA_used')]
-        unused = mock.Mock()
-        unused.getInputs.return_value = [dict(source='analysis', intervalID=1, target='MFI_unused')]
-        combined_model = mock.Mock()
-        combined_model.getInputs.return_value = [dict(source='analysis', intervalID=1, target='IVP_used')]
-        combined = {'ETH': {
-            'callback': {'analysisType': 'custom', 'dependencies': [dict(source='analysis', intervalID=1, target='WMA_used')]},
-            'network': {'analysisType': 'NNA', 'nnCode': 'combined'}}}
-        with mock.patch('builtins.print') as output:
-            changed = announce_analysis_precision(16, {'BTC': (network,), 'ETH': (average,)},
-                combined=combined, models={'selected': model, 'unused': unused, 'combined': combined_model})
-        self.assertEqual(changed, (('EMA', 32), ('IVP', 32), ('SMA', 32), ('WMA', 32)))
-        output.assert_called_once()
-        unused.getInputs.assert_not_called()
+    def test_common_analysis_floor_keeps_strategy_and_inference_independent(self):
+        from research.core.cli.commands import precision_selection
+        from research.core.simulation.gpu.precision import resolve_precision_groups
+        requested = dict(device='GPU', enginePrecision=64, analysisPrecision=16,
+                         strategyParameterPrecision=16, inferencePrecision=16)
+        groups = resolve_precision_groups('simulation', engine_precision=64, analysis_precision=16,
+            strategy_parameter_precision=16, inference_precision=16)
+        selected = precision_selection(requested, requested=requested, groups=groups)
+        self.assertEqual(selected['requested']['analysisPrecision'], 16)
+        self.assertEqual(selected['selected']['analysisPrecision'], 32)
+        self.assertEqual(selected['selected']['strategyParameterPrecision'], 16)
+        self.assertEqual(selected['selected']['inferencePrecision'], 16)
+        self.assertTrue(any('FP16' in notice and 'FP32' in notice for notice in selected['adjustments']))
 
 
 class GPUInputTests(unittest.TestCase):
@@ -227,7 +170,7 @@ class GPUInputTests(unittest.TestCase):
         original=deepcopy(explicit)
         with self.assertWarnsRegex(UserWarning,'strategyParameterPrecision'):
             groups=gpu_jobs._job_precision_groups(explicit,'optimization',announce=True)
-        self.assertEqual((groups.engine,groups.analysis,groups.strategy_parameter,groups.inference),(32,16,32,32))
+        self.assertEqual((groups.engine,groups.analysis,groups.strategy_parameter,groups.inference),(32,32,32,32))
         self.assertEqual(groups.engine_carrier,32)
         self.assertEqual(groups.analysis_carrier,32)
         self.assertEqual(groups.metadata()['engineArithmetic'],'FP32')
@@ -491,9 +434,23 @@ class GPUInputTests(unittest.TestCase):
              mock.patch.object(precision,'DATATYPE_PRECISION',64):
             self.assertEqual(gpu_jobs.prepare(project,'example.json','optimization')['input']['precision'],32)
             data.update(enginePrecision=32,analysisPrecision=16,strategyParameterPrecision=16)
-            selected=gpu_jobs.prepare(project,'example.json','optimization')
-            self.assertEqual(selected['_precisionGroups'].analysis,16)
+            with self.assertWarnsRegex(UserWarning,'analysisPrecision.*FP16.*FP32'):
+                selected=gpu_jobs.prepare(project,'example.json','optimization')
+            self.assertEqual(selected['_precisionGroups'].analysis,32)
             self.assertEqual(selected['_precisionGroups'].strategy_parameter,16)
+            self.assertEqual(selected['input']['analysisPrecision'],32)
+            self.assertEqual(selected['_requestedPrecisions']['analysisPrecision'],16)
+            self.assertTrue(selected['_precisionGroups'].adjustments)
+            self.assertEqual(data['analysisPrecision'],16)
+            import warnings
+            with warnings.catch_warnings(record=True) as notices,mock.patch('builtins.print') as shown:
+                warnings.simplefilter('always')
+                for _ in range(2):
+                    repeated=gpu_jobs._job_precision_groups(selected['input'],'optimization',announce=True)
+                    self.assertEqual(repeated.analysis,32)
+                    self.assertEqual(repeated.strategy_parameter,16)
+            shown.assert_not_called()
+            self.assertEqual(notices,[])
             for value in (4,8,16,64,'FP16','FP4','FP8','FP64',True):
                 data['precision']=value
                 with self.subTest(precision=value),self.assertRaises(ValueError):
@@ -559,7 +516,7 @@ class GPUJobLifecycleTests(unittest.TestCase):
             status=jobs.status(code)
         self.assertEqual(status['state'],'failed')
         self.assertEqual(status['precision'],32)
-        self.assertEqual(status['analysisPrecision'],16)
+        self.assertEqual(status['analysisPrecision'],32)
         self.assertEqual(status['precisionMode'],'FP32')
         self.assertIn('engine FP32 unavailable',status['error'])
         required.assert_called_once_with('optimization',32)

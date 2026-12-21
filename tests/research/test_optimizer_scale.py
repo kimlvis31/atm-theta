@@ -406,7 +406,7 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
                 entry = saved[str(i)]
                 test.assertEqual(entry['config']['engineArithmetic'],'FP32')
                 test.assertEqual([entry['config'][key] for key in
-                    ('enginePrecision','analysisPrecision','strategyParameterPrecision')],[32,bits,bits])
+                    ('enginePrecision','analysisPrecision','strategyParameterPrecision')],[32,max(32,bits),bits])
                 test.assertEqual(entry['config']['statisticsPrecision'],64)
                 test.assertEqual(entry['positionSymbol'],symbol)
                 test.assertEqual(entry['bestResult'],entry['records'][-1])
@@ -428,7 +428,7 @@ def _evolve_registered(test,project,ipc,data,assignments,points,bits,configs):
                   cuda_peak_bytes=torch.cuda.max_memory_allocated(),balance=best['finalBalance'],
                   trades=best['nTrades'],saved_targets=len(trades),pause_resume=paused)
             return dict(assignments=assignments,trades=trades,mst=mst,span=span,
-                        enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,
+                        enginePrecision=32,analysisPrecision=max(32,bits),strategyParameterPrecision=bits,
                         inferencePrecision=data.get('inferencePrecision',32),
                         initial=data['initialBalance'],best=best)
         finally:

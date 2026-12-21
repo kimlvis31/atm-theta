@@ -37,10 +37,10 @@ class ResearchCommands:
             'GPU jobs: offline CUDA only; JSON inside scripts/research/optimization/; paths stay inside this project\n'
             'optimization indicator fields: interval.analysisCode.parameter (data.market.analysisSettings)\n'
             'Precision JSON: enginePrecision, analysisPrecision, strategyParameterPrecision, inferencePrecision; analysis/strategy parameters are capped by engine\n'
-            'GPU simulation: engine FP32/FP64; analysis/strategy parameters FP16/FP32/FP64. Optimization: engine FP32; analysis/strategy parameters FP16/FP32\n'
+            'GPU simulation: engine/analysis FP32/FP64; strategy parameters FP16/FP32/FP64. Optimization: engine/analysis FP32; strategy parameters FP16/FP32\n'
             'Strategy arithmetic follows enginePrecision; balance-trend statistics remain FP64\n'
             'Neural inference: default FP32; CPU FP16/FP32; supported GPU FP8/FP16/FP32, unsupported kernels fail explicitly\n'
-            'JSON precision accepts FP32/FP64 only; select analysisPrecision/strategyParameterPrecision explicitly for FP16\n'
+            'JSON precision accepts FP32/FP64 only; analysisPrecision FP16 is raised to FP32; strategyParameterPrecision accepts FP16 independently\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
     completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},

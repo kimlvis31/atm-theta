@@ -1031,7 +1031,7 @@ def _measurePortfolioSearch(test, ipc, width):
         config.values()
     job['paths']['market'] = validate_market(data)
     test.assertEqual(gpu_jobs._require_job_precision(job, 'optimization'),32)
-    test.assertEqual(job['_precisionGroups'].analysis,bits)
+    test.assertEqual(job['_precisionGroups'].analysis,max(32,bits))
     test.assertEqual(job['_precisionGroups'].strategy_parameter,bits)
     from research.core.cli.gpu_market import load_market
     paired = os.environ.get('ATM_RESEARCH_PAIRED_BUILDERS') == 'confirm'
@@ -1803,7 +1803,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     params = validate(dict(copy.deepcopy(gpuInput),precision=32,enginePrecision=32,
                         analysisPrecision=bits,strategyParameterPrecision=bits))
                     self.assertEqual(params['enginePrecision'],32)
-                    self.assertEqual(params['analysisPrecision'],bits)
+                    self.assertEqual(params['analysisPrecision'],max(32,bits))
                     self.assertEqual(params['strategyParameterPrecision'],bits)
                     torch.cuda.synchronize()
                     begin = time.perf_counter()
@@ -2098,7 +2098,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             if device == 'GPU':
                 if 'enginePrecision' in settings:
                     for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'):
-                        self.assertEqual(params[field],settings[field])
+                        self.assertEqual(params[field],max(32,settings[field]) if field=='analysisPrecision' else settings[field])
                 else:
                     self.assertEqual(params['precision'], int(mode[3:]))
                 torch.cuda.synchronize()
@@ -2203,7 +2203,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
             # every common field, including NN precision, to the CPU reference.
             if device == 'GPU' and not historical:
                 self.assertEqual(result['enginePrecision'],params['enginePrecision'])
-                self.assertEqual(result['analysisPrecision'],params['analysisPrecision'])
+                self.assertEqual(result['analysisPrecision'],max(32,params['analysisPrecision']))
                 print('SAVED_PRECISIONS', mode, result['enginePrecision'],result['analysisPrecision'],
                       result['inferencePrecision'],flush=True)
                 result = {key:value for key,value in result.items()
@@ -2474,7 +2474,7 @@ class ResearchIntegrationBenchmark(unittest.TestCase):
                     jobs.close()
                 target = result.read(code)['results']['0']
                 self.assertEqual(target['config']['enginePrecision'],32)
-                self.assertEqual(target['config']['analysisPrecision'],bits)
+                self.assertEqual(target['config']['analysisPrecision'],max(32,bits))
                 self.assertEqual(target['config']['strategyParameterPrecision'],bits)
                 self.assertEqual(target['bestResult'], target['records'][-1])
                 tc = result.read_trade_config(code, 0)

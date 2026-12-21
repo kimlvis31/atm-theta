@@ -232,9 +232,6 @@ class Simulation:
                                  analysis_parameters = analysis_parameters,
                                  include_configured = any(combined.values()),
                                  inference_precision=getattr(self,'_Simulation__inferencePrecision',32), simulation_models=self.__neuralNetworks)
-        from .analysis_precision import announce_analysis_precision
-        announce_analysis_precision(precision_groups.analysis, features_by_symbol,
-            analysis_parameters=analysis_parameters, combined=combined, models=models)
         from .gpu.streaming import supports_streaming
         self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
                                                 precision=precision_groups.analysis)

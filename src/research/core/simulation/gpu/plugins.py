@@ -40,7 +40,7 @@ def _legacy_private(root):
     }
     def scalar_lookback(parameters):
         return max(parameters[name] for name in ('MMACDFast', 'MMACDSlow', 'DMIxADXNSamples', 'MFINSamples', 'WOINSamples')) + 1
-    return {code: SimpleNamespace(CODE=code, MIN_PRECISION=32, PACKAGE=package, PATH=root / package,
+    return {code: SimpleNamespace(CODE=code, PACKAGE=package, PATH=root / package,
         FIELDS=fields, REQUIRED=required, STATE=tuple(states[code]), STATE_SIZE=len(states[code]),
         MOVING_AVERAGE=False, PARALLEL=({'source': 'simulation_parallel.cu', 'scratch': 5,
             'stages': ('sts_prepare', 'sts_recurrences', 'sts_finalize'),
@@ -77,22 +77,3 @@ def get_plugin(code):
         return plugins()[code]
     except KeyError:
         raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(code)) from None
-
-
-def minimum_analysis_precision(code):
-    """Return trusted module policy; legacy descriptors conservatively use FP32."""
-    module = get_plugin(code)
-    bits = getattr(module, 'MIN_PRECISION', 32)
-    allowed = (8, 16, 32) if code == 'NNA' else (16, 32)
-    if type(bits) is not int or bits not in allowed:
-        raise ValueError('Invalid MIN_PRECISION for CUDA analysis: ' + str(code))
-    return bits
-
-
-def effective_analysis_precision(code, requested):
-    """Resolve indicator arithmetic independently from engine and NNA inference."""
-    allowed = (8, 16, 32) if code == 'NNA' else (16, 32, 64)
-    if type(requested) is not int or requested not in allowed:
-        raise ValueError(('NNA inference precision must be 8, 16 or 32' if code == 'NNA'
-                          else 'Analysis precision must be 16, 32 or 64'))
-    return max(requested, minimum_analysis_precision(code))

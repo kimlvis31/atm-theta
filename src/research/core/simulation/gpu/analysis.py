@@ -16,7 +16,8 @@ import torch
 from .runtime import compile_kernel
 
 
-from .plugins import plugins, effective_analysis_precision
+from .plugins import plugins
+from .precision import effective_analysis_precision
 
 
 _PACKAGES = {code: (module.PACKAGE, module.FIELDS) for code, module in plugins().items() if code != 'NNA'}
@@ -237,6 +238,7 @@ class AnalysisCache:
             precision = get_precision()
         if type(precision) is not int or precision not in (16, 32, 64):
             raise ValueError('precision must be 16, 32 or 64')
+        precision = effective_analysis_precision(precision)
         if type(max_bytes) is not int or max_bytes <= 0 or type(max_entries) is not int or max_entries <= 0:
             raise ValueError('Cache limits must be positive integer byte/entry counts')
         if not market_by_interval:
@@ -392,7 +394,7 @@ class AnalysisCache:
         """
         if analysisType not in _PACKAGES:
             raise NotImplementedError('CUDA analysis is not supported: ' + str(analysisType))
-        precision = effective_analysis_precision(analysisType, self.precision)
+        precision = effective_analysis_precision(self.precision)
         if intervalID not in self.market:
             raise ValueError('Unknown market interval: ' + str(intervalID))
         if any(table._version != version for table, version in self._versions):
@@ -484,9 +486,7 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
     if precision is None:
         from .precision import get_precision
         precision = get_precision()
-    # Score storage follows analysis transport; model inference is independent.
-    if precision == 16:
-        precision = 32
+    precision = effective_analysis_precision(precision)
     if type(precision) is not int or precision not in (32, 64):
         raise ValueError('precision must be 32 or 64')
     for name, value in (('batch_size', batch_size), ('max_batch_bytes', max_batch_bytes), ('max_output_bytes', max_output_bytes)):
@@ -603,7 +603,7 @@ def precompute_ivp_hybrid(klines, precisions, params, *, precision = None,
         precision = get_precision()
     if type(precision) is not int or precision not in (16, 32, 64):
         raise ValueError('IVP precision must be 16, 32 or 64')
-    precision = effective_analysis_precision('IVP', precision)
+    precision = effective_analysis_precision(precision)
     if (not isinstance(klines, torch.Tensor) or klines.device.type != 'cuda' or
         klines.dtype != torch.float64 or klines.ndim != 2 or klines.shape[0] < 1 or klines.shape[1] < 11):
         raise ValueError('IVP klines must be CUDA float64 [bars, CPU market columns]')

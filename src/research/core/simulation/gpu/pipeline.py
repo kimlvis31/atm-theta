@@ -5,6 +5,7 @@ import ctypes
 import torch
 
 from .analysis import AnalysisCache, _REQUIRED, select_indicator_field
+from .precision import effective_analysis_precision
 
 
 @dataclass
@@ -37,6 +38,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
 
     if precision not in (16, 32, 64) or max_bytes <= 0:
         raise ValueError('Invalid arithmetic precision or memory budget')
+    precision = effective_analysis_precision(precision)
     price_dtype = _price_dtype(precision,engine_precision)
     if simulation_interval != constants.KLINTERVAL:
         raise NotImplementedError('Simulation currently requires the canonical raw interval')
@@ -164,6 +166,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
 class PreparedMarket:
     def __init__(self, symbols, timestamps, prices, states, precisions, precision, max_bytes,
                  analysis_parameters, models, depth, engine_precision=None):
+        precision = effective_analysis_precision(precision)
         self.symbols = symbols
         self.timestamps = timestamps
         self.prices = prices

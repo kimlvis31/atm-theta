@@ -416,7 +416,7 @@ async def _prompt(ask):
     result['device'] = await text('Simulation device CPU/GPU', 'CPU')
     if result['device'] == 'GPU':
         result['enginePrecision'] = await text('GPU engine precision FP32/FP64', 'FP64')
-        result['analysisPrecision'] = await text('GPU indicator precision FP16/FP32/FP64', 'FP64')
+        result['analysisPrecision'] = await text('GPU indicator precision FP32/FP64', 'FP64')
         result['strategyParameterPrecision'] = await text('GPU strategy parameter precision FP16/FP32/FP64', 'FP64')
     choices='FP8/FP16/FP32' if result['device']=='GPU' else 'FP16/FP32'
     result['inferencePrecision'] = await text('Neural-network inference precision '+choices,'FP32')

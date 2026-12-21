@@ -14,35 +14,21 @@ PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
 
 
 class StreamingEligibilityTests(unittest.TestCase):
-    def test_module_minimum_precision_preserves_requests_and_rejects_unknown_codes(self):
-        from types import SimpleNamespace
-        from research.core.simulation.gpu.plugins import (plugins, minimum_analysis_precision,
-                                                         effective_analysis_precision)
-        self.assertEqual(len(plugins()), 17)
-        for code in plugins():
-            with self.subTest(code=code):
-                self.assertEqual(minimum_analysis_precision(code), 8 if code == 'NNA' else 32)
-                self.assertEqual(effective_analysis_precision(code, 16), 16 if code == 'NNA' else 32)
-                self.assertEqual(effective_analysis_precision(code, 32), 32)
-                if code == 'NNA':
-                    self.assertEqual(effective_analysis_precision(code, 8), 8)
-                    with self.assertRaises(ValueError):
-                        effective_analysis_precision(code, 64)
-                else:
-                    self.assertEqual(effective_analysis_precision(code, 64), 64)
-        with self.assertRaises(NotImplementedError):
-            effective_analysis_precision('unknown', 16)
+    def test_common_analysis_minimum_preserves_fp64_and_independent_coefficients(self):
+        from research.core.simulation.gpu.precision import (effective_analysis_precision,
+                                                           resolve_precision_groups)
+        self.assertEqual(effective_analysis_precision(16), 32)
+        self.assertEqual(effective_analysis_precision(32), 32)
+        self.assertEqual(effective_analysis_precision(64), 64)
         for invalid in (8, True, '16', None):
             with self.assertRaises(ValueError):
-                effective_analysis_precision('SMA', invalid)
-        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace()):
-            self.assertEqual(effective_analysis_precision('external', 16), 32)
-        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace(MIN_PRECISION=16)):
-            self.assertEqual(effective_analysis_precision('external', 16), 16)
-            self.assertEqual(effective_analysis_precision('external', 64), 64)
-        with mock.patch('research.core.simulation.gpu.plugins.get_plugin', return_value=SimpleNamespace(MIN_PRECISION=8)):
-            with self.assertRaises(ValueError):
-                effective_analysis_precision('external', 16)
+                effective_analysis_precision(invalid)
+        for kind, engine in (('simulation',64), ('simulation',32), ('optimization',32)):
+            groups = resolve_precision_groups(kind, engine_precision=engine,
+                analysis_precision=16, strategy_parameter_precision=16, inference_precision=8)
+            self.assertEqual((groups.analysis, groups.strategy_parameter, groups.inference), (32,16,8))
+            self.assertEqual(len(groups.adjustments), 1)
+            self.assertIn('analysisPrecision FP16 raised to FP32', groups.adjustments[0])
 
     def test_engine_input_dtype_is_independent_from_analysis_dtype(self):
         from research.core.simulation.gpu.pipeline import _price_dtype
@@ -1715,8 +1701,8 @@ class ParallelSimulationIndicatorTests(unittest.TestCase):
             for code, parameters in cases:
                 # Compile the existing scalar continuation directly as the
                 # reference; product code and canonical kernels are unchanged.
-                from research.core.simulation.gpu.plugins import effective_analysis_precision
-                effective = effective_analysis_precision(code, precision)
+                from research.core.simulation.gpu.precision import effective_analysis_precision
+                effective = effective_analysis_precision(precision)
                 source = 'typedef ' + ('double' if effective == 64 else 'float') + ' real;\n' + _continuation_source(code)
                 if effective==16:
                     from research.core.simulation.gpu.analysis_fp16 import apply_fp16_source
@@ -1973,7 +1959,7 @@ class NativeNNAHardwareProfileTests(unittest.TestCase):
 
 class NativePrecisionAcceptanceTests(unittest.TestCase):
     def testAllEffectiveSimulationAndOptimizationPrecisionCombinationsExecute(self):
-        """51 effective four-field groups: CLI, SMA, NN, coefficients and execution."""
+        """51 request groups exercise FP32 analysis minimum and independent fields."""
         import asyncio
         import io
         import json
@@ -2032,8 +2018,12 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                     requested=job['_requestedPrecisions'],groups=job['_precisionGroups'])
                 self.assertEqual([selection['selected'][name] for name in
                     ('enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision')],
-                    [engine,analysis,coefficient,inference])
-                self.assertEqual(selection['adjustments'],[])
+                    [engine,max(32,analysis),coefficient,inference])
+                if analysis == 16:
+                    self.assertEqual(len(selection['adjustments']),1)
+                    self.assertIn('analysisPrecision FP16 raised to FP32',selection['adjustments'][0])
+                else:
+                    self.assertEqual(selection['adjustments'],[])
                 self.assertEqual(len(shown),1,notices)
                 self.assertEqual(shown[0]['precisionSelection'],selection)
                 self.assertEqual(notices,['GPU start canceled.'])
@@ -2084,7 +2074,7 @@ class NativePrecisionAcceptanceTests(unittest.TestCase):
                             strategy_parameter_precision=coefficient,inference_precision=inference)
                         self.assertEqual((objective.enginePrecision,objective.analysisPrecision,
                             objective.strategyParameterPrecision,objective.inferencePrecision),
-                            (engine,analysis,coefficient,inference))
+                            (engine,max(32,analysis),coefficient,inference))
                         evaluated=objective(candidate)
                         self.assertEqual(tuple(evaluated.shape),(2,))
                         self.assertTrue(bool(torch.isfinite(evaluated).all()))

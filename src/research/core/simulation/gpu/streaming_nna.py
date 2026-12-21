@@ -99,6 +99,8 @@ class StreamingNNA:
                  models = None, precision = 64, device = 'cuda', max_bytes = None, engine_precision = None):
         from .streaming import StreamingAnalysis
         from .market_memory import resolve_memory_budget
+        from .precision import effective_analysis_precision
+        precision = effective_analysis_precision(precision)
         max_bytes = resolve_memory_budget(max_bytes,device)
         if torch.device(device).type != 'cuda':
             raise ValueError('Streaming NNA requires CUDA; CPU fallback is disabled')

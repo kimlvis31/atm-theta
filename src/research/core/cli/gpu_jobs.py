@@ -63,10 +63,8 @@ def _require_job_precision(job, kind):
     from ..simulation.gpu.precision import require_precision
     from ..simulation.gpu.strategy_precision import require_strategy_precision
     groups=_job_precision_groups(job['input'],kind,announce=True)
-    # Module dispatch checks its effective arithmetic precision. The requested
-    # analysis selection alone does not imply any native FP16 work will run.
-    require_precision(kind,groups.analysis_carrier)
-    if groups.engine!=groups.analysis_carrier:
+    require_precision(kind,groups.analysis)
+    if groups.engine!=groups.analysis:
         require_precision(kind,groups.engine)
     names, specs, components = _resolve_strategies(job['input'], job['project'])
     for component in components.values():
@@ -133,6 +131,8 @@ def prepare(project, name, kind):
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     data.pop('memoryLimitMiB',None)
     groups=_job_precision_groups(data,kind,announce=True)
+    if str(data.get('analysisPrecision')).strip().upper() in ('16','FP16'):
+        data['analysisPrecision']=groups.analysis
     from ..simulation.gpu.precision import resolve_precision
     data['precision']=resolve_precision(kind,data.get('precision',32))
     if not isinstance(data.get('symbols'),dict) or not data['symbols']:

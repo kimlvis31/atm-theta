@@ -11,16 +11,14 @@ evaluates the market and account in FP32, computes indicators in FP32, rounds
 declared strategy coefficients to FP16 and runs neural inference in FP32.
 The strategy evaluates the rounded coefficients, comparisons and state updates
 at engine precision. Both `precision: 16` and `enginePrecision: 16` are rejected.
-Select FP16 explicitly for the desired component.
+Set `strategyParameterPrecision` to 16 to round strategy coefficients to FP16.
 
 Optimization uses an FP32 engine. GPU simulation supports FP32 and FP64 engines.
-Indicator and coefficient requests can be FP16 or FP32. FP64 is available
-for both in FP64 simulation. The engine reports reductions to its own precision.
-Each indicator then applies its own `MIN_PRECISION` from `gpu.py`. All 16 current
-non-neural indicators use at least FP32. An FP16 request lists the affected
-indicators before calculation. This leaves strategy coefficients and neural
-inference independent. Candidate management and balance trend statistics stay
-in FP64. Order quantities and prices follow the engine precision.
+Analysis uses a common FP32 minimum. An `analysisPrecision: 16` request is
+raised to FP32 with a notice before execution. Indicators and coefficients
+can use FP64 in an FP64 simulation. The engine reports any precision reductions.
+Candidate management and balance trend statistics stay in FP64.
+Order quantities and prices follow the engine precision.
 
 Neural inference defaults to FP32. FP16 and FP8 require a compatible GPU and
 model. CPU simulation accepts only the neural precision setting (FP32 or FP16).

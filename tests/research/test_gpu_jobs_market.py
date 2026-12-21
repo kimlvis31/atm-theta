@@ -1061,7 +1061,7 @@ class MarketTests(unittest.TestCase):
             for selected,storage in (('FP16',16),(32,32),(64,64)):
                 job['input'].update(enginePrecision=64 if storage==64 else 32,analysisPrecision=storage,strategyParameterPrecision=storage)
                 gpu_market.load_market(job,object())
-                self.assertEqual(build.call_args.kwargs['precision'],storage)
+                self.assertEqual(build.call_args.kwargs['precision'],max(32,storage))
 
     def test_joint_indicator_and_nna_search_updates_nna_dependency_settings(self):
         from types import SimpleNamespace

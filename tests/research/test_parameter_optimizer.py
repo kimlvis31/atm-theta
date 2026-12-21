@@ -1034,7 +1034,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertIsNotNone(result.best_metrics)
         for call in evaluate.call_args_list:
             self.assertEqual(call.kwargs['precision'],32)
-            self.assertEqual(call.kwargs['analysis_precision'],16)
+            self.assertEqual(call.kwargs['analysis_precision'],32)
             self.assertEqual(call.kwargs['strategy_parameter_precision'],16)
             self.assertEqual(call.kwargs['operation'],'optimization')
             self.assertEqual(call.args[0].dtype,torch.float64)

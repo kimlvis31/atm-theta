@@ -16,6 +16,13 @@ def get_precision():
     return validate_precision(DATATYPE_PRECISION)
 
 
+def effective_analysis_precision(requested):
+    """All Research CUDA analysis arithmetic has a common FP32 minimum."""
+    if type(requested) is not int or requested not in (16, 32, 64):
+        raise ValueError('Analysis precision must be 16, 32 or 64')
+    return max(32, requested)
+
+
 _ALLOWED = {'optimization': (16, 32), 'simulation': (16, 32, 64)}
 _DEFAULTS = {'optimization': 32, 'simulation': 64}
 
@@ -65,6 +72,10 @@ def resolve_precision_groups(kind, precision=None, *, engine_precision=None, ana
         (16,32,64),'strategyParameterPrecision')
     inference=resolve_inference_precision(inference_precision)
     adjusted=[]
+    effective_analysis=effective_analysis_precision(analysis)
+    if effective_analysis != analysis:
+        adjusted.append('analysisPrecision FP%d raised to FP%d to respect the common analysis minimum'%(analysis,effective_analysis))
+        analysis=effective_analysis
     cap=min(engine,64 if kind=='simulation' else 32)
     if analysis>cap:
         adjusted.append('analysisPrecision FP%d lowered to FP%d to respect enginePrecision'%(analysis,cap))

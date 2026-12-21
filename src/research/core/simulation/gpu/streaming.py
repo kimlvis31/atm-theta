@@ -12,7 +12,8 @@ import torch
 
 from .analysis import AnalysisCache, _HEADER, _PACKAGES, _REQUIRED, _TABLE_COLUMNS, select_indicator_field
 from .pipeline import PreparedAnalysis, _aggregate_cuda, _price_dtype
-from .plugins import get_plugin, plugins, effective_analysis_precision
+from .plugins import get_plugin, plugins
+from .precision import effective_analysis_precision
 from .runtime import compile_kernel
 
 
@@ -114,7 +115,7 @@ class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
     def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0,
                  defer_serial_compile=False):
-        precision = effective_analysis_precision(analysis, precision)
+        precision = effective_analysis_precision(precision)
         if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
         self.analysis, self.precision, self.device = analysis, precision, torch.device(device)
@@ -225,6 +226,7 @@ class StreamingAnalysis:
         max_bytes = resolve_memory_budget(max_bytes,device)
         if precision not in (16, 32, 64) or max_bytes <= 0:
             raise ValueError('Invalid streaming precision or memory budget')
+        precision = effective_analysis_precision(precision)
         if not supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters, precision=precision):
             raise NotImplementedError('Configuration requires the existing single-run CUDA pipeline')
         if not features_by_symbol:

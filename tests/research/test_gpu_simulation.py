@@ -35,7 +35,7 @@ class GPUSettingsTests(unittest.TestCase):
             resolve_precision_groups('simulation',16)
         selected16=resolve_precision_groups('simulation',engine_precision=32,analysis_precision=16,
             strategy_parameter_precision=16)
-        self.assertEqual((selected16.engine,selected16.analysis,selected16.strategy_parameter),(32,16,16))
+        self.assertEqual((selected16.engine,selected16.analysis,selected16.strategy_parameter),(32,32,16))
         selected=resolve_precision_groups('simulation',engine_precision=64,analysis_precision=32,inference_precision=16)
         self.assertEqual((selected.engine_carrier,selected.analysis_carrier,selected.inference),(64,32,16))
         capped=resolve_precision_groups('simulation',engine_precision=32,analysis_precision=64,

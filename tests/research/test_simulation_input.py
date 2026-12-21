@@ -120,7 +120,7 @@ class SimulationInputTests(unittest.TestCase):
         source=self.example()
         source.update(device='GPU',enginePrecision=32,analysisPrecision=16,strategyParameterPrecision=16)
         selected=validate(source)
-        self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,16,32))
+        self.assertEqual((selected['enginePrecision'],selected['analysisPrecision'],selected['inferencePrecision']),(32,32,32))
         source.update(enginePrecision=32,analysisPrecision=64,inferencePrecision=16)
         with self.assertWarnsRegex(UserWarning,'analysisPrecision'):
             selected=validate(source)
@@ -325,14 +325,15 @@ class SimulationInputTests(unittest.TestCase):
             if label.startswith('Simulation end'):return '2026-01-02T00:00:00Z'
             if label.startswith('Simulation device'):return 'GPU'
             if label.startswith('GPU engine precision'):return 'FP32'
-            if label.startswith('GPU indicator precision'):return 'FP16'
+            if label.startswith('GPU indicator precision'):return 'FP32'
             if label.startswith('GPU strategy parameter precision'):return 'FP32'
             if label.startswith('Neural-network inference precision'):return 'FP16'
             return ''
         result=validate(asyncio.run(prompt(ask)))
-        self.assertEqual((result['enginePrecision'],result['analysisPrecision'],result['strategyParameterPrecision'],result['inferencePrecision']),(32,16,32,16))
+        self.assertEqual((result['enginePrecision'],result['analysisPrecision'],result['strategyParameterPrecision'],result['inferencePrecision']),(32,32,32,16))
         questions=[label for label in labels if label.startswith(('GPU engine precision','GPU indicator precision','GPU strategy parameter precision','Neural-network inference precision'))]
         self.assertEqual(len(questions),4)
+        self.assertNotIn('FP16',next(label for label in questions if label.startswith('GPU indicator precision')))
         self.assertFalse(any(label.startswith('GPU precision ') for label in labels))
 
     def testPromptDoesNotExposeBadJSONOrSwallowCancellation(self):

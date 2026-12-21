@@ -587,7 +587,7 @@ class SimulationObjective:
         if not self._precisionChecked:
             require_precision('optimization',self.enginePrecision,device=candidates.device)
             require_precision('simulation',self.precisionGroups.engine_carrier,device=candidates.device)
-            require_precision('optimization', self.precisionGroups.analysis_carrier, device = candidates.device)
+            require_precision('optimization', self.analysisPrecision, device = candidates.device)
             from ..simulation.gpu.strategy_precision import require_strategy_precision
             from ..simulation.gpu.strategies import target_strategy
             require_strategy_precision(self.strategy or target_strategy(), self.enginePrecision)
@@ -830,6 +830,9 @@ class ParameterOptimizer:
         self.config = config or OptimizerConfig()
         self.device = torch.device(device)
         selected = objective.precision if precision is None and isinstance(objective, SimulationObjective) else precision
+        if isinstance(objective, SimulationObjective) and selected is not None:
+            from ..simulation.gpu.precision import effective_analysis_precision
+            selected = effective_analysis_precision(resolve_precision('optimization', selected))
         self.precision = resolve_precision('optimization', selected)
         if isinstance(objective, SimulationObjective) and self.precision != objective.precision:
             raise ValueError('Optimizer and simulation objective precision must match.')

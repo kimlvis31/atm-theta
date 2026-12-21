@@ -2,7 +2,8 @@
 import torch
 
 from .analysis import _HEADER
-from .plugins import get_plugin, effective_analysis_precision
+from .plugins import get_plugin
+from .precision import effective_analysis_precision
 from .runtime import compile_kernel
 
 
@@ -17,7 +18,7 @@ class ParallelIndicatorKernel:
     minimum_bars = 128
 
     def __init__(self, analysis, precision, device, serial, parameters = None):
-        precision = effective_analysis_precision(analysis, precision)
+        precision = effective_analysis_precision(precision)
         self.analysis, self.precision, self.device, self.serial = analysis, precision, device, serial
         plugin = get_plugin(analysis)
         self.source_builder = getattr(plugin, 'build_parallel_source', None)

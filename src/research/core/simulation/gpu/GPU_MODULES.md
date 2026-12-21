@@ -39,14 +39,14 @@
 | 계산 영역 | 현재 계약 |
 |---|---|
 | 시스템 엔진 | `enginePrecision`으로 시뮬레이션은 FP64 또는 FP32, 탐색은 FP32를 선택합니다. 원본 시장 입력과 가격·수량·주문·잔고·증거금·수수료 계산에 적용합니다. |
-| 일반 분석 | `analysisPrecision`은 시뮬레이션 FP64·FP32·FP16, 탐색 FP32·FP16을 요청할 수 있습니다. 현재 일반 지표와 IVP의 최소 정밀도는 모두 FP32입니다. |
+| 일반 분석 | `analysisPrecision`은 GPU 시뮬레이션에서 FP32·FP64, 탐색에서 FP32를 사용합니다. 분석 FP16 요청은 FP32로 올리고 실행 전에 안내합니다. |
 | 전략 파라미터 | `strategyParameterPrecision`은 시뮬레이션 FP64·FP32·FP16, 탐색 FP32·FP16을 지원합니다. 가중치·계수·임계값의 표현을 지정합니다. |
 | 신경망 | `inferencePrecision`의 기본값은 FP32입니다. 지원되는 GPU와 모델에서는 FP16·FP8도 선택할 수 있습니다. |
 | 잔고 추세 | 엔진 선택과 관계없이 누적합과 회귀 계산은 FP64를 유지합니다. |
 
 네 설정은 각각 지정할 수 있습니다. 지표 또는 전략 파라미터가 엔진 정밀도를 넘으면 엔진의 상한까지 낮추고 안내합니다. FP64 탐색과 FP64 신경망은 지원하지 않습니다.
 
-`enginePrecision=16`과 단축 설정 `precision=16`은 거부합니다. FP16을 적용할 지표·전략 파라미터·신경망을 개별 필드로 지정하세요. 엔진 단축 설정은 시뮬레이션 32·64, 탐색 32를 받습니다.
+`enginePrecision=16`과 단축 설정 `precision=16`은 거부합니다. 엔진 단축 설정은 시뮬레이션 32·64, 탐색 32를 받습니다. 전략 계수의 FP16은 `strategyParameterPrecision`에서 지정합니다.
 
 전략 판단식의 산술·비교·상태 갱신은 엔진 정밀도를 따릅니다. 예를 들어 엔진 FP64, 지표 FP32, 전략 파라미터 FP16인 경우 FP32로 계산된 지표 값과 FP16으로 반올림한 계수를 받아 곱셈·합산·판단을 FP64로 수행합니다. 이미 반올림한 값의 유효 자릿수는 복원되지 않습니다.
 
@@ -56,31 +56,11 @@
 
 재개 시에는 엔진·지표·전략 파라미터·신경망 정밀도를 모두 유지합니다. 원본 시장 입력은 엔진 정밀도로 준비하고 각 소비자가 필요한 형식으로 변환합니다. 분석 입력으로 변환한 값을 원본 체결 가격으로 되돌려 쓰지 않습니다.
 
-### 모듈별 최소 정밀도
+### 분석 공통 정밀도
 
-각 모듈의 `gpu.py`에서 `MIN_PRECISION`을 선언합니다. 엔진 상한을 적용한 지표 요청값과 모듈 최솟값 중 큰 쪽을 사용합니다. FP16을 요청하면 이번 실행에서 상향하는 지표를 계산 전에 안내합니다. FP32와 FP64 요청은 해당 엔진이 허용하는 범위에서 그대로 유지합니다. NNA는 별도 `inferencePrecision`을 사용합니다.
+모든 모듈에 `precision.effective_analysis_precision(requested)`를 적용합니다. 새 모듈도 자동으로 같은 기준을 따릅니다. `analysisPrecision=16`을 요청하면 실제 계산과 결과 설정에는 FP32를 사용합니다. FP64는 FP64 엔진에서 유지합니다.
 
-| 모듈 | 최저 | 판단 근거 |
-|---|---|---|
-| SMA | FP32 | 종가와 이동합이 FP16 최대 유한값 65,504를 넘을 수 있습니다. |
-| EMA | FP32 | 초기 가격 합산과 이전 평균에 대한 작은 변화를 보존해야 합니다. |
-| WMA | FP32 | 종가에 가중치를 곱해 더하는 중간 합이 커집니다. |
-| BOL | FP32 | 가격 이동평균과 편차 제곱합을 사용합니다. |
-| MMACD | FP32 | 서로 가까운 여러 이동평균의 차이를 계산합니다. |
-| DMIxADX | FP32 | 방향을 판정하기 전에 고가·저가·직전 봉 종가의 차이와 범위를 계산합니다. |
-| MFI | FP32 | 대표 가격과 거래량을 곱한 금액을 누적합니다. |
-| NES | FP32 | 큰 매수·매도 체결량의 차이를 구합니다. |
-| PSAR | FP32 | 가격 극값과 반전 조건을 비교합니다. |
-| SWING | FP32 | 고가·저가를 기준으로 전환점을 판정합니다. |
-| TPD | FP32 | 가까운 종가를 나눈 뒤 1을 빼므로 작은 변동이 사라질 수 있습니다. |
-| VOL | FP32 | 거래량과 거래대금의 이동합을 계산합니다. |
-| WOI | FP32 | 호가 잔량을 거리별로 가중 합산한 뒤 양쪽 차이를 계산합니다. |
-| MST | FP32 | 가격·미결제약정·체결량을 함께 사용합니다. |
-| STS | FP32 | 가격·자금 흐름·호가 기반 지표의 중간 상태를 함께 사용합니다. |
-| IVP | FP32 | 거래량 분포의 누적과 평활화에 적용합니다. 가격 격자와 경계는 FP64를 유지합니다. |
-| NNA | FP8 | 지원되는 GPU와 모델에서만 선택할 수 있습니다. 기본값은 FP32이며 입력 지표마다 자체 하한을 적용합니다. |
-
-새 일반 지표에서 선언을 생략하면 FP32를 사용합니다. FP16 지원을 선언하려면 출력 외에 원본 가격·거래량, 곱셈·누적·차분 범위, 구간 경계 상태도 확인하세요. FP32 하한은 FP16 범위 초과를 방지하며 모든 가격에서 호가 단위의 정밀도를 보장하지는 않습니다.
+원본 가격이나 거래량은 FP16의 최대 유한값 65,504를 넘을 수 있습니다. 출력이 작은 지표도 중간 합계나 근접 가격의 차이를 계산할 때 정보가 손실될 수 있어 공통 하한을 FP32로 둡니다. IVP 가격 격자와 경계 계산은 기존 FP64를 유지합니다. 전략 계수 설정에는 이 하한을 적용하지 않습니다.
 
 `PreparedMarket.memory_plan`은 실제 시간봉별 행수와 carrier, 공유 원본/IVP buffer, 순차 symbol 준비의 임시 피크, 최종 feature stack, forming/NNA prefix와 cache·두 준비 workspace를 구분합니다. 모든 시간봉에 raw 행수를 반복해서 곱하거나 NNA가 있다는 이유로 입력 전체를 두 배로 계산하지 않습니다. generic/NNA indicator cache는 이 상주·작업 영역을 제외한 잔여 예산을 나눠 사용하며, 단일 필수 이력조차 맞지 않으면 CUDA 입력 할당 전에 거절합니다. 모델 가중치는 loader가 분석 한도에서 이미 차감하므로 별도 항목으로 표시하고 중복 차감하지 않습니다. NNA fixed/행당 workspace metadata와 bounded batch도 반영하며, metadata가 불완전한 사용자 모델은 `models_without_complete_memory_metadata`에 표시합니다. 이 경우 임의 사용자 forward의 추가 메모리를 정확히 예측했다는 뜻은 아닙니다.
 
@@ -130,12 +110,11 @@ Python 평가 API의 키워드는 `engine_precision`, `analysis_precision`, `str
 | `PARALLEL` | 병렬 stages metadata; 미사용 시 `None`으로 선언 |
 | `SOURCE_REPLACEMENTS` | legacy continuation adapter의 명시적인 source 치환 tuple |
 | `PREVIEW_FIELDS` | 기존 preview adapter의 field별 반복 수 |
-| `MIN_PRECISION` | 일반 지표 16 또는 32, NNA 추론 8·16·32. 일반 지표 기본 하한은 32입니다. |
-| `FP16_SOURCE(source, *, kind)` | 실제 적용 정밀도가 16인 지표에만 쓰는 산술 변환 함수입니다. 종류는 scalar/continuation/parallel/preview입니다. |
+| 분석 정밀도 | 공통 실행부에서 결정합니다. 모듈에서 하한을 지정하지 않습니다. |
 
 loader는 `PACKAGE`와 `PATH`를 등록된 실제 디렉터리로 설정합니다. 이를 사용하는 source builder는 함수가 호출될 때 `PATH`를 읽도록 작성합니다. import 시점에 CUDA를 초기화하거나 kernel을 미리 실행하지 않습니다. 검색 대상은 고정된 로컬 디렉터리이며 symlink/path escape는 거부됩니다. JSON에서 Python 함수나 임의 소스 경로를 받는 방식은 지원 계약이 아닙니다.
 
-FP16 hook은 기존 source 조립과 정확 anchor 치환이 끝난 뒤 호출합니다. 공통 `analysis_fp16_sources.fp16_source()`는 4바이트 `real` wrapper와 모듈의 보호 변수 선언을 적용하고, `analysis_fp16.apply_fp16_source()`가 그 뒤 공통 산술 helper 정의를 앞에 붙입니다. helper 본문을 다시 변환하거나 원본 수식을 공개 공통 코드에 복사하지 않습니다. hook이 없는 모듈은 16 실행을 명시적으로 거절합니다.
+이전에 사용한 `FP16_SOURCE`는 저수준 검사에만 사용할 수 있습니다. 일반 실행에서는 FP32 이상의 공통 분석 경로를 사용합니다.
 
 공개 SMA의 metadata 발췌는 다음과 같습니다. 별도 디렉터리에 같은 `CODE='SMA'`를 중복 등록하는 예제가 아닙니다.
 
@@ -372,7 +351,7 @@ standalone `Simulation`은 같은 계좌 안에서 종목별로 다른 등록 �
 
 `data.market.analysisSettingsBySymbol`과 `combinedSettingsBySymbol`은 지정 종목의 기본 `analysisSettings`/`combinedSettings`를 전체 대체합니다. 지표 검색 이름은 기존 `interval.analysisCode.parameter` 형식을 유지합니다. SMA는 해당 종목의 정수 `nSamples` 분석 탐색값을 사용합니다. TARGET은 `market.externalInputs[symbol]`에 기존 `gpuInputs`와 같은 `{symbol, analysis, timestamps}`의 프로젝트 상대 `.npy` 경로를 명시해야 하며, 전체 분봉 timestamp가 시장 범위와 정확히 일치해야 합니다. 고정 export는 각 종목의 실제 등록 feature 열 순서를 사용하며 지표 재탐색에는 원본 market 입력이 필요합니다. 혼합 local 배열은 `[symbol, bar, max_feature_count]`이고 각 종목의 원래 feature를 앞쪽에 둡니다. SMA가 포함되면 `data.kline` 원본 배열도 필요합니다.
 
-결과는 각 종목의 실제 전략명 또는 TEF 함수 유형, 실제 파라미터 순서와 최종 분석 설정을 기존 형식으로 저장합니다. `strategySelection`은 원래 종목별 선택을 보존하며, 저장된 `analysisParameters`/`combinedParameters`를 새 입력의 종목별 설정에 그대로 사용할 수 있습니다. 탐색 엔진은 FP32이며 지표와 전략 계수는 각각 FP16·FP32를 지원합니다. 실행 예시는 `scripts/research/optimization/example_mixed_market.json`이며 콘솔의 `optimization start --file example_mixed_market.json`으로 선택합니다. 이는 실행 결과를 보증하는 성능 측정 기록이 아닙니다.
+결과는 각 종목의 실제 전략명 또는 TEF 함수 유형, 실제 파라미터 순서와 최종 분석 설정을 기존 형식으로 저장합니다. `strategySelection`은 원래 종목별 선택을 보존하며, 저장된 `analysisParameters`/`combinedParameters`를 새 입력의 종목별 설정에 그대로 사용할 수 있습니다. 탐색 엔진과 지표는 FP32이며 전략 계수는 FP16·FP32를 지원합니다. 실행 예시는 `scripts/research/optimization/example_mixed_market.json`이며 콘솔의 `optimization start --file example_mixed_market.json`으로 선택합니다. 이는 실행 결과를 보증하는 성능 측정 기록이 아닙니다.
 
 실제 DB 대조는 `test_gpu_portfolio_parity.ActualStrategyMarketParityTests`를 사용합니다. `ATM_STRATEGY_MARKET_PARITY=confirm`, `ATM_PORTFOLIO_TEST=confirm`으로 선택하고 `ATM_STRATEGY_MARKET_BARS`는 기본 1,441봉, 최대 43,201봉(30일+1분)입니다. NNA 소비 시험은 warmup을 포함해 최소 32봉이 필요합니다. 결과의 `ACTUAL_STRATEGY_MARKET`에 전략별 거래·중간 판단, CPU/GPU 최종 잔고, 원본 분석 설정, 관측을 포함한 시간·메모리와 정확 비교 오류를 기록합니다.
 
@@ -572,7 +551,7 @@ builder 호출과 설정 바인딩은 host에서 순서대로 진행합니다. �
 
 실행 추천 회귀는 `test_parameter_optimizer`, `test_gpu_jobs_market`, `test_gpu_jobs`, `test_gpu_analysis`, `test_simulation_paths`입니다. 특히 analysis grouping, family/tie 순서, cancellation, builder memory budget, NNA window·score 정합성을 함께 확인합니다. 후보 수가 큰 기존 테스트의 실행 시간은 별도로 확보합니다. 이식 후 성능은 해당 변경을 적용한 동일 입력·정밀도 실험 결과로 판단합니다.
 
-짧은 관리 회귀에는 `test_gpu_jobs`의 실제 CLI→읽기 전용 market IPC→GPU 최적화→저장 payload 경로(전략만 검색·공통 분석 검색·심볼별 분석 설정)와 `test_parameter_optimizer`의 공개 SMA 변환 exact 대조·period 재사용 검증이 있습니다. 혼합 회귀는 SMA·momentum·외부 TARGET의 FP16/32 탐색 후 저장된 우승 후보를 원래 등록 전략으로 다시 실행하여 잔고·거래 수를 정확 비교합니다. 파일 입출력 경계만 메모리로 공급하며 가짜 연산 엔진을 사용하지 않습니다. 이 문서의 회귀 항목 나열은 실행 성공이나 성능 개선의 실측 보고가 아닙니다.
+짧은 관리 회귀에는 `test_gpu_jobs`의 실제 CLI→읽기 전용 market IPC→GPU 최적화→저장 payload 경로(전략만 검색·공통 분석 검색·심볼별 분석 설정)와 `test_parameter_optimizer`의 공개 SMA 변환 exact 대조·period 재사용 검증이 있습니다. 혼합 회귀는 SMA·momentum·외부 TARGET의 전략 계수 FP16/32 탐색 후 저장된 우승 후보를 원래 등록 전략으로 다시 실행하여 잔고·거래 수를 정확 비교합니다. 파일 입출력 경계만 메모리로 공급하며 가짜 연산 엔진을 사용하지 않습니다. 이 문서의 회귀 항목 나열은 실행 성공이나 성능 개선의 실측 보고가 아닙니다.
 
 ## 8. 공개 배포와 범위
 

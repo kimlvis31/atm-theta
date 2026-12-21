@@ -85,17 +85,17 @@ class ProfileModel:
 
 
 class PrecisionProfileStatistics(unittest.TestCase):
-    def test_all_module_minimum_precision_declarations_and_effective_modes(self):
-        from research.core.simulation.gpu.plugins import plugins,minimum_analysis_precision,effective_analysis_precision
-        expected={code:32 for code in settings()}
-        expected['NNA']=8
-        self.assertEqual(set(expected),set(_PACKAGES)|{'NNA'})
-        for code,floor in expected.items():
+    def test_all_modules_use_shared_fp32_floor_without_module_overrides(self):
+        from research.core.simulation.gpu.plugins import plugins
+        from research.core.simulation.gpu.precision import effective_analysis_precision
+        expected=set(settings())
+        self.assertEqual(expected,set(_PACKAGES)|{'NNA'})
+        for code in expected:
             with self.subTest(module=code):
-                self.assertEqual(plugins()[code].MIN_PRECISION,floor)
-                self.assertEqual(minimum_analysis_precision(code),floor)
-                for requested in ((8,16,32) if code=='NNA' else (16,32,64)):
-                    self.assertEqual(effective_analysis_precision(code,requested),max(floor,requested))
+                self.assertFalse(hasattr(plugins()[code],'MIN_PRECISION'))
+        for requested,effective in ((16,32),(32,32),(64,64)):
+            with self.subTest(requested=requested):
+                self.assertEqual(effective_analysis_precision(requested),effective)
 
     def test_ranges_distinguish_missing_overflow_and_nonzero_values_rounded_to_zero(self):
         report = precision_range(torch.tensor([0.,1.,65504.,70000.,2.**-26,float('nan'),float('inf'),-1.],dtype=torch.float64))

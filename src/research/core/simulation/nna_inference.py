@@ -71,9 +71,6 @@ def create_research_inference_model(modelData, *, device, precision=32):
         raise ValueError('Research inference device must explicitly be cpu or cuda')
     if selected.type == 'cuda' and not torch.cuda.is_available():
         raise RuntimeError('Research CUDA inference requires an available CUDA device')
-    if selected.type == 'cuda':
-        from .gpu.plugins import effective_analysis_precision
-        precision = effective_analysis_precision('NNA', precision)
     if precision==8:
         from .nna_fp8 import require_fp8_device
         require_fp8_device(selected)
