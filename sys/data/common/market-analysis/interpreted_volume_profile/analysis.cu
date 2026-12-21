@@ -199,9 +199,9 @@ extern "C" __global__ void ivp_metadata(const double *k, double *meta, int bars,
 }
 // Research continuation only. The existing ivp_metadata entry point above is
 // unchanged. Running price metadata must outlive the finite warmup-row tail.
-extern "C" __global__ void ivp_stream_metadata(const double *k, double *meta, double *state,
+__device__ void ivp_metadata_values(const double *k, double *meta, double *state,
     int bars, int stride, int samples, int digits, double gamma) {
-    if(blockIdx.x || threadIdx.x) return;
+
     double high=state[0],opened=state[1],closed=state[2],unit=pow(10.,-digits);
     long long processed=(long long)state[3];
     for(int i=0;i<bars;i++) {
@@ -224,6 +224,11 @@ extern "C" __global__ void ivp_stream_metadata(const double *k, double *meta, do
         meta[i*3]=division;meta[i*3+1]=ceil(top/division);
     }
     state[0]=high;state[1]=opened;state[2]=closed;state[3]=(double)(processed+bars);
+}
+extern "C" __global__ void ivp_stream_metadata(const double *k,double *meta,double *state,
+    int bars,int stride,int samples,int digits,double gamma) {
+    if(blockIdx.x||threadIdx.x)return;
+    ivp_metadata_values(k,meta,state,bars,stride,samples,digits,gamma);
 }
 // Keep only the ordered prefix updates on one thread. The three existing
 // metadata columns temporarily hold high/closed/opened, then each row computes

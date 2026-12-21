@@ -400,22 +400,8 @@ class AnalysisCache:
         if any(table._version != version for table, version in self._versions):
             raise ValueError('Market inputs changed; create a new AnalysisCache for corrected data')
         if analysisType == 'IVP':
-            normalized = dict(params)
-            normalized.pop('analysisCode', None)
-            key = (intervalID, analysisType, precision, tuple(sorted(normalized.items())))
-            if key in self._entries:
-                self._entries.move_to_end(key)
-                return self._entries[key][0]
-            result = precompute_ivp_hybrid(self.ivp_market[intervalID].to(dtype = torch.float64), self.precisions, normalized,
-                precision = precision, max_profile_bytes = self.max_bytes // 2,
-                max_output_bytes = self.max_bytes // 2)
-            size = sum(value.numel() * value.element_size() for value in result.values())
-            while self._entries and (self.nbytes + size > self.max_bytes or len(self._entries) >= self.max_entries):
-                _, (_, removed) = self._entries.popitem(last = False)
-                self.nbytes -= removed
-            self._entries[key] = (result, size)
-            self.nbytes += size
-            return result
+            from .indicator_batch import get_many
+            return get_many([(self, intervalID, analysisType, params)])[0]
         keyParams, packed = self._parameters(analysisType, params)
         limits = torch.finfo(self.dtype)
         smallest = limits.tiny * limits.eps

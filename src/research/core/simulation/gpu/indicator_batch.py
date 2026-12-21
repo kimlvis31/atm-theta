@@ -337,7 +337,13 @@ def get_many(requests):
     from .analysis import _PACKAGES, _REQUIRED
     from .precision import effective_analysis_precision
     results, jobs, pending, accesses = [None] * len(requests), [], {}, []
+    ivp_indices = [index for index, request in enumerate(requests) if request[2] == 'IVP']
+    if ivp_indices:
+        for index, result in zip(ivp_indices, _get_ivp_many([requests[index] for index in ivp_indices])):
+            results[index] = result
     for index, (cache, interval, code, parameters) in enumerate(requests):
+        if code == 'IVP':
+            continue
         if code not in BATCH_CODES:
             accesses.append((index, cache, None, (interval, code, parameters)))
             continue
@@ -395,6 +401,62 @@ def get_many(requests):
                 cache.nbytes -= removed
             cache._entries[key] = (result, size)
             cache.nbytes += size
+    return results
+
+
+def _get_ivp_many(requests):
+    """Share canonical IVP histories while preserving FP64 boundary prices."""
+    from .precision import effective_analysis_precision
+    from .streaming_ivp import compute_ivp_many
+    results, pending, groups = [None] * len(requests), {}, {}
+    for index, (cache, interval, _, parameters) in enumerate(requests):
+        if interval not in cache.market:
+            raise ValueError('Unknown market interval: ' + str(interval))
+        if any(table._version != version for table, version in cache._versions):
+            raise ValueError('Market inputs changed; create a new AnalysisCache for corrected data')
+        normalized, _ = cache._parameters('IVP', parameters)
+        precision = effective_analysis_precision(cache.precision)
+        key = (interval, 'IVP', precision, normalized)
+        if key in cache._entries:
+            cache._entries.move_to_end(key)
+            results[index] = cache._entries[key][0]
+            continue
+        identity = (id(cache), key)
+        if identity in pending:
+            pending[identity]['indices'].append(index)
+            continue
+        if interval not in cache.ivp_market:
+            raise ValueError('IVP requires the kline table')
+        value = cache.ivp_market[interval].to(dtype=torch.float64)
+        job = dict(cache=cache, key=key, value=value, parameters=dict(normalized), indices=[index])
+        pending[identity] = job
+        groups.setdefault((cache.device, precision), []).append(job)
+    for (_, precision), jobs in groups.items():
+        # Retained outputs and scratch share one allowance for the partition.
+        begin = 0
+        while begin < len(jobs):
+            partition, output_bytes, budget = [], 0, jobs[begin]['cache'].max_bytes
+            for job in jobs[begin:]:
+                size = job['value'].shape[0] * 80
+                next_budget = min(budget, job['cache'].max_bytes)
+                if partition and output_bytes + size > next_budget // 2:
+                    break
+                partition.append(job)
+                budget, output_bytes = next_budget, output_bytes + size
+            generated = compute_ivp_many([(job['value'], job['cache'].precisions, job['parameters'])
+                for job in partition], max_profile_bytes=budget // 2, max_output_bytes=budget // 2,
+                precision=precision)
+            for job, result in zip(partition, generated):
+                cache, key = job['cache'], job['key']
+                size = sum(value.numel() * value.element_size() for value in result.values())
+                while cache._entries and (cache.nbytes + size > cache.max_bytes or len(cache._entries) >= cache.max_entries):
+                    _, (_, removed) = cache._entries.popitem(last=False)
+                    cache.nbytes -= removed
+                cache._entries[key] = (result, size)
+                cache.nbytes += size
+                for index in job['indices']:
+                    results[index] = result
+            begin += len(partition)
     return results
 
 

@@ -552,139 +552,160 @@ class MarketTests(unittest.TestCase):
             torch.testing.assert_close(actual.cpu(),expected,rtol=0,atol=0,equal_nan=True)
 
     def test_ivp_profile_tiles_bound_work_and_reuse_stable_grid_capacity(self):
-        from research.core.simulation.gpu.ivp import _profile_tiles
-        stable = [[1.,500.,100.]]*600
-        tiles = list(_profile_tiles(stable,0,0.,500,30,256))
-        legacy = (600+26)//27
-        self.assertLess(len(tiles),legacy)
-        self.assertEqual([index for begin,end in tiles for index in range(begin,end)],list(range(600)))
-        self.assertTrue(all((end-begin)*500*85<=8000000 for begin,end in tiles))
-        resized = [[1.+index%2,500.,100.] for index in range(600)]
-        changed = list(_profile_tiles(resized,500,1.,500,30,256))
-        self.assertGreater(len(changed),len(tiles))
-        self.assertTrue(all(sum(500*(85+(500 if index else 0)) for index in range(begin,end))<=8000000
-                            for begin,end in changed))
-        small = list(_profile_tiles(stable,0,0.,500,30,7))
-        self.assertTrue(all(end-begin<=7 for begin,end in small))
-
-    def test_ivp_fp16_floor_and_staged_tiles_preserve_fp32_fp64_profiles_and_state(self):
         from unittest import mock
         import torch
         from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu import streaming_ivp
+        if not torch.cuda.is_available():self.skipTest('CUDA required')
+        parameters=dict(nSamples=30,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        rows=torch.zeros((600,11),device='cuda',dtype=torch.float64)
+        rows[:,2:6]=torch.tensor([100.,101.,99.,100.],device='cuda',dtype=torch.float64)
+        rows[:,7]=1.
+        engines=[StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20) for _ in range(2)]
+        launches=[];layouts=[]
+        original_compile=streaming_ivp.compile_kernel
+        original_descriptors=streaming_ivp._descriptors
+        def compile_observed(source,name,**kwargs):
+            kernel=original_compile(source,name,**kwargs)
+            def launch(grid,block,args):
+                if name=='ivp_group_prepare':launches.append(grid)
+                return kernel(grid,block,args)
+            return launch
+        def descriptors(items):
+            layouts.extend((item['capacity'],item['tile'],item['span']) for item in items if 'capacity' in item)
+            return original_descriptors(items)
+        with mock.patch.object(streaming_ivp,'compile_kernel',side_effect=compile_observed),mock.patch.object(streaming_ivp,'_descriptors',side_effect=descriptors):
+            results=streaming_ivp.advance_ivp_many([(engine,{'kline':rows}) for engine in engines])
+        self.assertTrue(launches)
+        self.assertTrue(all(grid==2 for grid in launches))
+        self.assertLess(len(launches),(600+26)//27)
+        self.assertTrue(all(span*capacity*(85+64)<=8000000 for capacity,tile,span in layouts))
+        self.assertTrue(all(tile<=64 for capacity,tile,span in layouts))
+        torch.testing.assert_close(engines[0].previous_profile,engines[1].previous_profile,rtol=0,atol=0)
+        for field in results[0]:
+            torch.testing.assert_close(results[0][field],results[1][field],rtol=0,atol=0,equal_nan=True)
+
+    def test_ivp_fp16_floor_and_staged_tiles_preserve_fp32_fp64_profiles_and_state(self):
+        import torch
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        from test_gpu_simulation import GPUSimulationTests
         from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
         if not torch.cuda.is_available():self.skipTest('CUDA required')
-        table = cudaTables(marketRows(400,missing=True))['kline']
-        parameters = dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
-        def original_tiles(layouts,previous_bins,previous_height,capacity,samples,tile_bars):
-            size = min(tile_bars,max(1,8000000//(capacity*(capacity+max(samples,85)))))
-            return ((begin,min(len(layouts),begin+size)) for begin in range(0,len(layouts),size))
+        table=cudaTables(marketRows(400,missing=True))['kline']
+        parameters=dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
         for bits in (16,32,64):
             with self.subTest(precision=bits):
-                actual = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
-                effective=64 if bits==64 else 32
-                self.assertEqual(actual.precision,effective)
-                reference = StreamingIVP(parameters,PRECISIONS,precision=effective,device='cuda',max_bytes=64*1024*1024)
+                actual=StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                self.assertEqual(actual.precision,64 if bits==64 else 32)
                 for begin,end in ((0,171),(171,400)):
-                    with mock.patch('research.core.simulation.gpu.ivp._profile_tiles',side_effect=original_tiles):
-                        expected = reference.advance({'kline':table[begin:end]})
-                    values = actual.advance({'kline':table[begin:end]})
+                    expected,profile,division,state=GPUSimulationTests._ivp_legacy_reference(table[:end],parameters,
+                        digits=PRECISIONS['price'],precision=bits)
+                    values=actual.advance({'kline':table[begin:end]})
                     for field in expected:
-                        torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
-                    for name in ('metadata_state','tail','previous_profile','profile_metadata'):
-                        torch.testing.assert_close(getattr(actual,name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
-                    self.assertEqual(actual.processed,reference.processed)
-                    self.assertEqual(actual._division,reference._division)
+                        torch.testing.assert_close(values[field],expected[field][begin:end],rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.metadata_state,state,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.tail,table[end-actual.lookback:end],rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.previous_profile,profile,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.profile_metadata,torch.tensor([division,len(profile)],device='cuda',dtype=torch.float64),rtol=0,atol=0)
+                    self.assertEqual(actual.processed,end)
+                    self.assertEqual(actual._division,division)
 
     def test_ivp_parallel_grid_metadata_and_shared_contributions_match_original_kernels(self):
         import ctypes
         from unittest import mock
         import torch
-        from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu.ivp import StreamingIVP,_source
+        from research.core.simulation.gpu import streaming_ivp
+        from research.core.simulation.gpu.runtime import compile_kernel
+        from test_gpu_simulation import GPUSimulationTests
         from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
         if not torch.cuda.is_available():self.skipTest('CUDA required')
-        rows = marketRows(257,missing=True)
+        rows=marketRows(257,missing=True)
         for index,row in enumerate(rows['kline'].values()):
-            factor = (1.,1.7,.6)[(index//17)%3]
+            factor=(1.,1.7,.6)[(index//17)%3]
             for column in range(2,6):
                 if row[column] is not None:row[column]*=factor
-        rows['kline'][31*60][7] = -5. # Preserve the original per-source nonnegative clamp.
-        table = cudaTables(rows)['kline']
-        parameters = dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        rows['kline'][31*60][7]=-5.
+        table=cudaTables(rows)['kline']
+        parameters=dict(nSamples=5,gammaFactor=.05,deltaFactor=1.,prominence=.01,distance=2,height=0.)
         for bits in (16,32,64):
             with self.subTest(precision=bits):
-                actual = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
-                reference = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
-                def original_metadata(klines,metadata,state):
-                    reference._metadata(1,1,(klines,metadata,state,
-                        *(ctypes.c_int(value) for value in (len(klines),klines.shape[1],reference.samples,reference.digits)),
-                        ctypes.c_double(reference.gamma)))
-                divisions = []
+                actual=StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                original_metadata=compile_kernel(_source(bits),'ivp_stream_metadata',device=table.device)
+                divisions=[]
                 for begin,end in ((0,129),(129,257)):
-                    chunk = {'kline':table[begin:end]}
-                    expected_metadata = torch.empty((end-begin,3),dtype=torch.float64,device='cuda')
-                    metadata = torch.empty_like(expected_metadata)
-                    expected_state,state = reference.metadata_state.clone(),reference.metadata_state.clone()
-                    original_metadata(chunk['kline'],expected_metadata,expected_state)
-                    actual._prepare_metadata(chunk['kline'],metadata,state)
-                    torch.testing.assert_close(metadata,expected_metadata,rtol=0,atol=0,equal_nan=True)
-                    torch.testing.assert_close(state,expected_state,rtol=0,atol=0,equal_nan=True)
-                    divisions.append(metadata[:,0].cpu())
-                    # Original per-bar CUDA update/filter/boundary kernels are
-                    # independent of the new cooperative profile producer.
-                    with mock.patch.object(reference,'_prepare_metadata',side_effect=original_metadata), \
-                         mock.patch.object(reference,'_advance_profiles',return_value=None):
-                        expected = reference.advance(chunk)
-                    values = actual.advance(chunk)
+                    expected_metadata=torch.empty((end-begin,3),dtype=torch.float64,device='cuda')
+                    expected_state=actual.metadata_state.clone()
+                    original_metadata(1,1,(table[begin:end],expected_metadata,expected_state,
+                        *(ctypes.c_int(value) for value in (end-begin,table.shape[1],actual.samples,actual.digits)),ctypes.c_double(actual.gamma)))
+                    captured=[];original_descriptors=streaming_ivp._descriptors
+                    def descriptors(items):
+                        captured.extend(items)
+                        return original_descriptors(items)
+                    with mock.patch.object(streaming_ivp,'_descriptors',side_effect=descriptors):
+                        values=actual.advance({'kline':table[begin:end]})
+                    torch.testing.assert_close(captured[0]['metadata'],expected_metadata,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.metadata_state,expected_state,rtol=0,atol=0,equal_nan=True)
+                    divisions.append(expected_metadata[:,0].cpu())
+                    expected,profile,division,state=GPUSimulationTests._ivp_legacy_reference(table[:end],parameters,
+                        digits=PRECISIONS['price'],precision=bits)
                     for field in expected:
-                        torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
-                    for name in ('metadata_state','tail','previous_profile','profile_metadata'):
-                        torch.testing.assert_close(getattr(actual,name),getattr(reference,name),rtol=0,atol=0,equal_nan=True)
-                    self.assertEqual(actual.processed,reference.processed)
-                    self.assertEqual(actual._division,reference._division)
-                grid = torch.cat(divisions)
-                grid = grid[grid>0]
+                        torch.testing.assert_close(values[field],expected[field][begin:end],rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.previous_profile,profile,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.tail,table[end-actual.lookback:end],rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.metadata_state,state,rtol=0,atol=0,equal_nan=True)
+                    torch.testing.assert_close(actual.profile_metadata,torch.tensor([division,len(profile)],device='cuda',dtype=torch.float64),rtol=0,atol=0)
+                    self.assertEqual(actual.processed,end)
+                    self.assertEqual(actual._division,division)
+                grid=torch.cat(divisions);grid=grid[grid>0]
                 self.assertTrue(bool((grid[1:]==grid[:-1]).any()))
                 self.assertTrue(bool((grid[1:]!=grid[:-1]).any()))
-                with mock.patch.object(reference,'_advance_profiles',return_value=None):
-                    expected = reference._preview_serial(table[80:86])
-                values = actual.preview({'kline':table[80:86]})
-                for field in expected:
-                    torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
+                values=actual.preview({'kline':table[80:86]})
+                for index,row in enumerate(table[80:86]):
+                    expected=GPUSimulationTests._ivp_legacy_reference(row[None],parameters,previous=actual.previous_profile,
+                        division=actual._division,state=actual.metadata_state,tail=actual.tail,digits=PRECISIONS['price'],precision=bits)[0]
+                    for field in expected:
+                        torch.testing.assert_close(values[field][index],expected[field][0],rtol=0,atol=0,equal_nan=True)
 
     def test_ivp_parallel_preview_matches_independent_advance_without_commit(self):
         from unittest import mock
         import torch
         from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu import streaming_ivp
+        from test_gpu_simulation import GPUSimulationTests
         from test_gpu_analysis import marketRows,cudaTables,PRECISIONS
         if not torch.cuda.is_available():self.skipTest('CUDA required')
-        table = cudaTables(marketRows(80,missing=True))['kline']
-        parameters = dict(nSamples=5,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        table=cudaTables(marketRows(80,missing=True))['kline']
+        parameters=dict(nSamples=5,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
         for bits in (16,32,64):
             with self.subTest(precision=bits):
-                engine = StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
-                # Before warmup, each row is independently missing.
-                warmup = engine.preview({'kline':table[:4]})
+                engine=StreamingIVP(parameters,PRECISIONS,precision=bits,device='cuda',max_bytes=64*1024*1024)
+                warmup=engine.preview({'kline':table[:4]})
                 self.assertTrue(all(bool(torch.isnan(value).all()) for value in warmup.values()))
                 engine.advance({'kline':table[:40]})
-                state = {name:getattr(engine,name).clone() for name in ('metadata_state','tail','previous_profile','profile_metadata')}
-                processed,division = engine.processed,engine._division
-                rows = table[40:56].clone()
-                rows[3,2:11] = float('nan')
-                expected = engine._preview_serial(rows)
-                values = engine.preview({'kline':rows})
+                state={name:getattr(engine,name).clone() for name in ('metadata_state','tail','previous_profile','profile_metadata')}
+                processed,division=engine.processed,engine._division
+                rows=table[40:56].clone();rows[3,2:11]=float('nan')
+                expected={f'NB{i}':[] for i in range(10)}
+                for row in rows:
+                    result=GPUSimulationTests._ivp_legacy_reference(row[None],parameters,previous=engine.previous_profile,
+                        division=division,state=engine.metadata_state,tail=engine.tail,digits=PRECISIONS['price'],precision=bits)[0]
+                    for field in expected:expected[field].append(result[field][0])
+                expected={field:torch.stack(values) for field,values in expected.items()}
+                values=engine.preview({'kline':rows})
                 self.assertTrue(any(bool(torch.isfinite(value).any()) for value in expected.values()))
                 for field in expected:
                     torch.testing.assert_close(values[field],expected[field],rtol=0,atol=0,equal_nan=True)
-                engine.max_bytes = 16384
-                with mock.patch.object(engine,'_preview_profiles',wraps=engine._preview_profiles) as calls:
-                    bounded = engine.preview({'kline':rows})
-                self.assertGreater(calls.call_count,1)
+                engine.max_bytes=32768
+                original=streaming_ivp._run_group
+                with mock.patch.object(streaming_ivp,'_run_group',side_effect=lambda requests,preview,tile_limit:original(requests,preview,1)):
+                    bounded=engine.preview({'kline':rows})
                 for field in expected:
                     torch.testing.assert_close(bounded[field],expected[field],rtol=0,atol=0,equal_nan=True)
                 for name,value in state.items():
                     torch.testing.assert_close(getattr(engine,name),value,rtol=0,atol=0,equal_nan=True)
                 self.assertEqual((engine.processed,engine._division),(processed,division))
-                engine.max_bytes = 1
+                engine.max_bytes=1
                 with self.assertRaisesRegex(ValueError,'max_bytes'):
                     engine.preview({'kline':rows})
 

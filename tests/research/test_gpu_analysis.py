@@ -812,21 +812,21 @@ extern "C" __global__ void trace_nna(const float *prediction,double *trace,int c
                         del records[min(records)]
                     position[0] += 1
                 return records[index * 60]
-            originalCompile = ivp.compile_kernel
             profileCalls = [0]
-            def compileProfile(source, name, *, device):
-                original = originalCompile(source, name, device = device)
-                if name != 'update_ivp_profile':
-                    return original
-                def launch(grid, block, args):
-                    original(grid, block, args)
-                    profileCalls[0] += 1
-                    record = advance(args[3].value)
-                    profile = record['volumePriceLevelProfile']
-                    torch.testing.assert_close(args[2].cpu(), torch.from_numpy(profile), rtol = 1.e-12, atol = 1.e-10)
-                return launch
-            with self.subTest(missing = missing), mock.patch.object(ivp, 'compile_kernel', side_effect = compileProfile):
-                actual = precompute_ivp_hybrid(klines, PRECISIONS, params, precision = 64)
+            with self.subTest(missing=missing):
+                actual=precompute_ivp_hybrid(klines,PRECISIONS,params,precision=64)
+                stream=ivp.StreamingIVP(params,PRECISIONS,precision=64,device=klines.device,max_bytes=64*1024*1024)
+                for row in range(len(klines)):
+                    chunk=stream.advance({'kline':klines[row:row+1]})
+                    record=advance(row)
+                    profile=record['volumePriceLevelProfile']
+                    if profile is None:
+                        self.assertIsNone(stream.previous_profile)
+                    else:
+                        profileCalls[0]+=1
+                        torch.testing.assert_close(stream.previous_profile.cpu(),torch.from_numpy(profile),rtol=1.e-12,atol=1.e-10)
+                    for field in actual:
+                        torch.testing.assert_close(chunk[field][0],actual[field][row],rtol=0,atol=0,equal_nan=True)
             advance(klines.shape[0] - 1)
             self.assertGreater(profileCalls[0], 0)
             self.assertEqual(profileCalls[0], expectedProfileCalls[0])

@@ -513,7 +513,7 @@ class StreamingAnalysis:
             pool = tuple(torch.cuda.Stream(device=self.device) for _ in range(min(4, len(self.symbols)))) if len(self.symbols) > 1 else ()
             self._streams = {symbol: pool[index % len(pool)] for index, symbol in enumerate(self.symbols)} if pool else {}
         from .indicator_batch import BATCH_CODES
-        if not any(feature.source == 'indicator' and feature.analysis in BATCH_CODES
+        if not any(feature.source == 'indicator' and (feature.analysis in BATCH_CODES or feature.analysis == 'IVP')
                    for specs in self.features.values() for feature in specs):
             return self._prepare_unbatched_symbols(raw_by_symbol, timestamps, feature_count)
         prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.price_dtype, device=self.device)

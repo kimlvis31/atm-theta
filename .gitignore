@@ -139,6 +139,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/interpreted_volume_profile/__init__.py
 !sys/data/common/market-analysis/interpreted_volume_profile/analysis.py
 !sys/data/common/market-analysis/interpreted_volume_profile/analysis.cu
+!sys/data/common/market-analysis/interpreted_volume_profile/grouped.cu
 !sys/data/common/market-analysis/interpreted_volume_profile/gpu.py
 !sys/data/common/market-analysis/swing/
 !sys/data/common/market-analysis/swing/__init__.py

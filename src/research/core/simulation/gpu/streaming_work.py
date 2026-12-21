@@ -98,18 +98,65 @@ def grouped_work(work):
     return results
 
 
+def _ivp_results(requests, *, preview=False):
+    """Share duplicate consumers and order commits to each IVP state."""
+    from .indicator_batch import _input_key
+    from .streaming_ivp import advance_ivp_many
+    pending, seen, generations, last_commits = [], {}, {}, {}
+    results = [None] * len(requests)
+    for index, (engine, tables, commit) in enumerate(requests):
+        if type(commit) is not bool:
+            raise ValueError('commit must be a boolean')
+        commit = commit and not preview
+        identity = (id(engine), _input_key(tables), commit)
+        generation = generations.get(id(engine), 0)
+        if commit and last_commits.get(id(engine), (None,))[0] == identity:
+            pending[last_commits[id(engine)][1]][3].append(index)
+            continue
+        key = (identity, generation)
+        if key in seen:
+            pending[seen[key]][3].append(index)
+            continue
+        seen[key] = len(pending)
+        pending.append((engine, tables, commit, [index]))
+        if commit:
+            last_commits[id(engine)] = (identity, len(pending) - 1)
+            generations[id(engine)] = generation + 1
+        else:
+            last_commits.pop(id(engine), None)
+    while pending:
+        ready, deferred, committed = [], [], set()
+        for request in pending:
+            engine, _, commit, _ = request
+            if id(engine) in committed:
+                deferred.append(request)
+                continue
+            ready.append(request)
+            if commit:
+                committed.add(id(engine))
+        values = advance_ivp_many([(engine, tables, commit) for engine, tables, commit, _ in ready], preview=preview)
+        for (_, _, _, indices), result in zip(ready, values):
+            for index in indices:
+                results[index] = result
+        pending = deferred
+    return results
+
+
 def execute_grouped(owner, work, state):
     """Drain recurrence waves with bounded CUDA streams and no host barriers."""
     from .indicator_batch import BATCH_CODES, advance_many, preview_many
+    from .ivp import StreamingIVP
     driver = grouped_work(work)
     try:
         requests = next(driver)
         while True:
             results = [None] * len(requests)
-            advances, previews, fallback = [], [], []
+            advances, previews, ivp_advances, ivp_previews, fallback = [], [], [], [], []
             for index, (kind, engine, tables, commit) in enumerate(requests):
                 if getattr(engine, 'analysis', None) in BATCH_CODES:
                     (previews if kind == 'preview' else advances).append((index, engine, tables, commit))
+                elif isinstance(engine, StreamingIVP):
+                    (ivp_previews if kind == 'preview' else ivp_advances).append((index, engine, tables, commit))
                 else:
                     def compute(index=index, kind=kind, engine=engine, tables=tables, commit=commit):
                         results[index] = engine.preview(tables) if kind == 'preview' else engine.advance(tables, commit=commit)
@@ -122,6 +169,11 @@ def execute_grouped(owner, work, state):
                 values = preview_many([(engine, tables) for _, engine, tables, _ in previews])
                 for (index, _, _, _), value in zip(previews, values):
                     results[index] = value
+            for selected, preview in ((ivp_advances, False), (ivp_previews, True)):
+                if selected:
+                    values = _ivp_results([(engine, tables, commit) for _, engine, tables, commit in selected], preview=preview)
+                    for (index, _, _, _), value in zip(selected, values):
+                        results[index] = value
             # Preserve overlap for modules outside the grouped moving averages.
             # Engines are created lazily when a timeline first reaches them.
             state['engines'] = {(symbol, key): engine for symbol, item in owner.states.items()

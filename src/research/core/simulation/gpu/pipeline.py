@@ -192,7 +192,7 @@ class PreparedMarket:
         from .plugins import get_plugin
         requests, seen, sizes, counts = [], set(), {}, {}
         def add(symbol, interval, code, parameters):
-            if code not in BATCH_CODES:
+            if code not in BATCH_CODES and code != 'IVP':
                 return
             cache = self.states[symbol]['cache']
             if interval not in cache.market:
@@ -203,7 +203,7 @@ class PreparedMarket:
                 return
             seen.add(key)
             bars = next(iter(cache.market[interval].values())).shape[0]
-            size = len(get_plugin(code).FIELDS) * bars * (8 if self.precision==64 else 4)
+            size = len(get_plugin(code).FIELDS) * bars * (8 if self.precision==64 or code=='IVP' else 4)
             used = sizes.get(id(cache), 0)
             count = counts.get(id(cache), 0)
             if used+size>cache.max_bytes or count>=cache.max_entries:
@@ -273,27 +273,28 @@ class PreparedMarket:
         itemsize = 8 if self.precision==64 else 4
         for symbol, features in features_by_symbol.items():
             for position, feature in enumerate(features):
-                if (feature.source!='indicator' or feature.analysis not in BATCH_CODES or
+                if (feature.source!='indicator' or (feature.analysis not in BATCH_CODES and feature.analysis!='IVP') or
                         feature.closed or feature.interval==0):
                     continue
-                key = (symbol,feature.interval)
+                key = (symbol,feature.interval,feature.analysis=='IVP')
                 groups.setdefault(key,[]).append((position,feature))
         # A partition owns both its prefix inputs and all returned field vectors.
         # Oversized groups retain the existing one-feature prefix path below.
         partitions, pending, size = [], [], 0
-        for (symbol,interval), selected in groups.items():
+        for (symbol,interval,ivp), selected in groups.items():
             state = self.states[symbol]
             rows = len(state['closes'][interval])+2
             unique = {(feature.analysis,state['cache']._parameters(feature.analysis,dict(feature.parameters))[0]):feature
                       for _,feature in selected}
             fields = sum(len(get_plugin(feature.analysis).FIELDS) for feature in unique.values())
-            estimate = rows*(sum(table.shape[1] for table in state['tensors'].values())+fields)*itemsize
+            source = state['ivp_tensors'] if ivp and self.precision!=64 else state['tensors']
+            estimate = rows*(sum(table.shape[1] for table in source.values())+fields)*(8 if ivp else itemsize)
             if estimate>budget:
                 continue
             if pending and size+estimate>budget:
                 partitions.append(pending)
                 pending, size = [], 0
-            pending.append((symbol,interval,selected))
+            pending.append((symbol,interval,ivp,selected))
             size += estimate
             for position,_ in selected:
                 outputs[symbol,position] = torch.empty(len(self.timestamps),dtype=self.dtype,device=self.prices.device)
@@ -306,8 +307,8 @@ class PreparedMarket:
             for partition in partitions:
                 caches, requests, destinations = [], [], []
                 try:
-                    for symbol,interval,selected in partition:
-                        tables = self.prefix(symbol,interval,index)
+                    for symbol,interval,ivp,selected in partition:
+                        tables = self.prefix(symbol,interval,index,ivp=ivp)
                         cache = AnalysisCache({interval:tables},self.precisions[symbol],
                             precision=self.precision,max_bytes=budget)
                         caches.append(cache)

@@ -338,7 +338,8 @@ class MarketAnalysisBuilder:
                                 raw_indices = torch.searchsorted(state['decision'], closes)
                                 scores = scores[raw_indices[completed.clamp(min=0)]].masked_fill(completed < 0, float('nan'))
                         values = scores[:, None].expand(-1, len(fields))
-                    elif (self._batch_context and feature.source=='indicator' and feature.analysis in BATCH_CODES and
+                    elif (self._batch_context and feature.source=='indicator' and
+                          (feature.analysis in BATCH_CODES or feature.analysis=='IVP') and
                           (feature.closed or feature.interval==0)):
                         from copy import copy
                         single = copy(self.context)
@@ -383,7 +384,7 @@ class MarketAnalysisBuilder:
         for symbol in symbols:
             selected = []
             for feature in features_by_symbol[symbol]:
-                if (feature.source!='indicator' or feature.analysis not in BATCH_CODES or
+                if (feature.source!='indicator' or (feature.analysis not in BATCH_CODES and feature.analysis!='IVP') or
                         feature.closed or feature.interval==0):
                     continue
                 key = self._key(symbol,feature)

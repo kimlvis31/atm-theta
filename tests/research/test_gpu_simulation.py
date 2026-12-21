@@ -712,82 +712,166 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
             self._assert_streaming_splits(prices,analysis,[[1.]],[SymbolConfig(quantity_precision=2)],
                 order_batch_strategy(),bits,timestamps=timestamps,initial_balance=100000)
 
-    def test_fused_streaming_ivp_matches_per_bar_chunks_profiles_and_preview(self):
+    @staticmethod
+    def _ivp_legacy_reference(market, parameters, *, previous=None, division=0., state=None, tail=None,
+            digits=2, precision=64):
+        """Independent pre-grouping kernels preserve the original per-bar path."""
+        from research.core.simulation.gpu.ivp import _source
+        from research.core.simulation.gpu.precision import effective_analysis_precision
+        dtype=torch.float64 if effective_analysis_precision(precision)==64 else torch.float32
+        source=_source(precision)
+        kernels={name:compile_kernel(source,name,device=market.device) for name in
+            ('ivp_stream_metadata','update_ivp_profile','ivp_filter','ivp_boundaries')}
+        samples=parameters['nSamples']
+        metadata=torch.empty((len(market),3),device=market.device,dtype=torch.float64)
+        state=(torch.tensor([float('nan')]*3+[0.],device=market.device,dtype=torch.float64)
+            if state is None else state.clone())
+        history=market if tail is None else torch.cat((tail,market))
+        retained=0 if tail is None else len(tail)
+        kernels['ivp_stream_metadata'](1,1,(market.contiguous(),metadata,state,
+            *(ctypes.c_int(v) for v in (len(market),market.shape[1],samples,digits)),ctypes.c_double(parameters['gammaFactor'])))
+        output=torch.full((10,len(market)),float('nan'),device=market.device,dtype=torch.float64)
+        empty=torch.empty(0,device=market.device,dtype=dtype)
+        for index,(height,count,opened) in enumerate(metadata.cpu().tolist()):
+            bins=int(count)
+            if bins<0:
+                raise ValueError('math domain error')
+            if not bins:
+                previous=None
+                continue
+            row=retained+index
+            if previous is None and bool(torch.isnan(history[row-samples+1:row+1][:,[7,4,3]]).any()):
+                continue
+            mode=0 if previous is None else 1 if previous.numel()==bins and division==height else 2
+            current=torch.empty(bins,device=market.device,dtype=dtype)
+            kernels['update_ivp_profile']((bins+127)//128,128,(history,empty if previous is None else previous,current,
+                *(ctypes.c_int(v) for v in (row,market.shape[1],samples,bins,0 if previous is None else previous.numel())),
+                ctypes.c_double(height),ctypes.c_double(division),ctypes.c_int(digits),ctypes.c_int(mode),ctypes.c_double(1-1/samples)))
+            if math.isnan(opened) and bool(current.sum()!=0):
+                raise TypeError('IVP opening price is missing')
+            smooth=torch.empty_like(current)
+            candidates=torch.empty(bins,device=market.device,dtype=torch.int32)
+            selected=torch.empty(bins,device=market.device,dtype=torch.uint8)
+            kernels['ivp_filter']((bins+127)//128,128,(current,smooth,ctypes.c_int(bins),ctypes.c_double(parameters['deltaFactor'])))
+            kernels['ivp_boundaries'](1,1,(smooth,candidates,selected,output,
+                *(ctypes.c_int(v) for v in (len(market),index,bins)),ctypes.c_double(height),ctypes.c_double(opened),
+                ctypes.c_int(digits),ctypes.c_double(parameters['prominence']),ctypes.c_int(parameters['distance']),ctypes.c_double(parameters['height'])))
+            previous,division=current,height
+        return {f'NB{i}':output[i] for i in range(10)},previous,division,state
+
+    def test_grouped_ivp_matches_legacy_chunks_profiles_and_independent_previews(self):
         from unittest.mock import patch
         from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu import streaming_ivp
         parameters=dict(nSamples=3,gammaFactor=.1,deltaFactor=1.,prominence=.1,distance=2,height=.1)
-        market=torch.zeros((19,11),device='cuda',dtype=torch.float64)
-        for index in range(19):
+        market=torch.zeros((129,11),device='cuda',dtype=torch.float64)
+        for index in range(len(market)):
             price=(100.,105.,90.,140.,95.)[index%5]
             market[index,2:6]=torch.tensor([price,price+3,price-3,price],device='cuda',dtype=torch.float64)
             market[index,7]=index+1
         market[0,7]=float('nan')
         market[9,4]=float('nan')
-        def instance(max_bytes=1<<20):
-            return StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=max_bytes)
-        optimized,reference=instance(),instance()
-        def equal(left,right):
-            for key in left:
-                torch.testing.assert_close(left[key],right[key],rtol=0,atol=0,equal_nan=True)
-        def checkpoint_equal():
-            self.assertEqual(optimized.processed,reference.processed)
-            self.assertEqual(optimized._division,reference._division)
-            for name in ('tail','metadata_state','previous_profile','profile_metadata'):
-                left,right=getattr(optimized,name),getattr(reference,name)
-                if right is None:
-                    self.assertIsNone(left)
-                else:
-                    torch.testing.assert_close(left,right,rtol=0,atol=0,equal_nan=True)
+        markets=[market,market.clone()]
+        markets[1][:,7]*=3
+        engines=[StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20) for _ in markets]
         begin=0
-        for end in (1,3,8,10,19):
-            tables={'kline':market[begin:end]}
-            with patch.object(reference,'_advance_profiles',return_value=None):
-                expected_preview=reference.advance(tables,commit=False)
-            equal(optimized.advance(tables,commit=False),expected_preview)
-            checkpoint_equal()
-            with patch.object(reference,'_advance_profiles',return_value=None):
-                expected=reference.advance(tables)
-            equal(optimized.advance(tables),expected)
-            checkpoint_equal()
+        for end in (1,3,8,10,127,128,129):
+            requests=[(engine,{'kline':rows[begin:end]},True) for engine,rows in zip(engines,markets)]
+            before=[engine.metadata_state.clone() for engine in engines]
+            previews=streaming_ivp.advance_ivp_many(requests,preview=True)
+            for engine,rows,actual,old in zip(engines,markets,previews,before):
+                torch.testing.assert_close(engine.metadata_state,old,rtol=0,atol=0,equal_nan=True)
+                for offset,row in enumerate(rows[begin:end]):
+                    expected=self._ivp_legacy_reference(row[None],parameters,previous=engine.previous_profile,
+                        division=engine._division,state=engine.metadata_state,tail=engine.tail)[0]
+                    for field in actual:
+                        torch.testing.assert_close(actual[field][offset],expected[field][-1],rtol=0,atol=0,equal_nan=True)
+            result=streaming_ivp.advance_ivp_many(requests)
+            for engine,rows,actual in zip(engines,markets,result):
+                expected,profile,division,state=self._ivp_legacy_reference(rows[:end],parameters)
+                for field in actual:
+                    torch.testing.assert_close(actual[field],expected[field][begin:end],rtol=0,atol=0,equal_nan=True)
+                self.assertEqual(engine.processed,end)
+                self.assertEqual(engine._division,division)
+                if profile is None:
+                    self.assertIsNone(engine.previous_profile)
+                else:
+                    torch.testing.assert_close(engine.previous_profile,profile,rtol=0,atol=0,equal_nan=True)
+                torch.testing.assert_close(engine.metadata_state,state,rtol=0,atol=0,equal_nan=True)
             begin=end
-        full=instance().advance({'kline':market})
-        expected=instance()
-        with patch.object(expected,'_advance_profiles',return_value=None):
-            equal(full,expected.advance({'kline':market}))
+        # Prove a single producer launch receives multiple independent jobs.
+        observed=[]
+        original=streaming_ivp.compile_kernel
+        def observe(source,name,**kwargs):
+            kernel=original(source,name,**kwargs)
+            def launch(grid,block,args):
+                if name=='ivp_group_prepare':
+                    observed.append((grid,args[-3].value))
+                return kernel(grid,block,args)
+            return launch
+        fresh=[StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20) for _ in markets]
+        with patch.object(streaming_ivp,'compile_kernel',side_effect=observe):
+            streaming_ivp.advance_ivp_many([(engine,{'kline':rows}) for engine,rows in zip(fresh,markets)])
+        self.assertTrue(any(grid==2 and jobs==2 for grid,jobs in observed))
+        self.assertLess(len(observed),len(market))
 
-        long_market=market.repeat((15,1))
-        tiled=instance()
-        with patch.object(tiled,'_profiles',wraps=tiled._profiles) as kernels:
-            actual=tiled.advance({'kline':long_market})
-            self.assertGreater(kernels.call_count,1)
-        serial=instance()
-        with patch.object(serial,'_advance_profiles',return_value=None):
-            equal(actual,serial.advance({'kline':long_market}))
-        torch.testing.assert_close(tiled.previous_profile,serial.previous_profile,rtol=0,atol=0,equal_nan=True)
-
-    def test_fused_streaming_ivp_keeps_memory_fallback_and_opening_error(self):
-        from unittest.mock import patch
+    def test_grouped_ivp_large_distributions_and_ties_match_independent_legacy(self):
         from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu.streaming_ivp import advance_ivp_many
+        parameters=dict(nSamples=3,gammaFactor=.01,deltaFactor=.1,prominence=.01,distance=4,height=0.)
+        markets=[]
+        for highest in (190.,210.,390.,410.):
+            rows=torch.zeros((9,11),device='cuda',dtype=torch.float64)
+            rows[:,2:6]=torch.tensor([100.,highest,99.,100.],device='cuda',dtype=torch.float64)
+            rows[:,7]=torch.arange(1,10,device='cuda',dtype=torch.float64)
+            rows[5:,5]=110.  # Redistribute on the changed grid, preserving source order.
+            markets.append(rows)
+        engines=[StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=8<<20) for _ in markets]
+        result=advance_ivp_many([(engine,{'kline':rows}) for engine,rows in zip(engines,markets)])
+        bins=[]
+        for engine,rows,actual in zip(engines,markets,result):
+            expected,profile,_,_=self._ivp_legacy_reference(rows,parameters)
+            bins.append(profile.numel())
+            torch.testing.assert_close(engine.previous_profile,profile,rtol=0,atol=0,equal_nan=True)
+            for field in actual:
+                torch.testing.assert_close(actual[field],expected[field],rtol=0,atol=0,equal_nan=True)
+        self.assertLessEqual(bins[0],2048)
+        self.assertGreater(bins[1],2048)
+        self.assertLessEqual(bins[2],4096)
+        self.assertGreater(bins[3],4096)
+        # Equal plateaus and equidistant conflicting peaks use canonical ties.
+        engine=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=8<<20)
+        rows=markets[0][:1].clone();rows[:,7]=0
+        profile=torch.zeros(2000,device='cuda',dtype=torch.float64)
+        for location in (980,983,990,994,1000,1003,1010,1013):
+            profile[location:location+2]=1.
+        engine.previous_profile=profile.clone();engine._division=.1;engine.processed=3
+        engine.metadata_state=torch.tensor([190.,100.,100.,3.],device='cuda',dtype=torch.float64)
+        expected=self._ivp_legacy_reference(rows,parameters,previous=profile,division=.1,state=engine.metadata_state)[0]
+        actual=advance_ivp_many([(engine,{'kline':rows},False)])[0]
+        for field in actual:
+            torch.testing.assert_close(actual[field],expected[field],rtol=0,atol=0,equal_nan=True)
+
+    def test_grouped_ivp_minimum_memory_and_atomic_opening_error(self):
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        from research.core.simulation.gpu.streaming_ivp import advance_ivp_many
         parameters=dict(nSamples=3,gammaFactor=.1,deltaFactor=1.,prominence=.1,distance=2,height=.1)
         market=torch.zeros((7,11),device='cuda',dtype=torch.float64)
         market[:,2:6]=torch.tensor([100.,101.,99.,100.],device='cuda',dtype=torch.float64)
         market[:,7]=1
-        limited=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=9000)
-        with patch.object(limited,'_profiles',wraps=limited._profiles) as fused:
-            result=limited.advance({'kline':market})
-            fused.assert_not_called()
-        reference=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
-        expected=reference.advance({'kline':market})
-        for name in result:
-            torch.testing.assert_close(result[name],expected[name],rtol=0,atol=0,equal_nan=True)
-        market[:,2]=float('nan')
-        for fallback in (False,True):
-            broken=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
-            context=patch.object(broken,'_advance_profiles',return_value=None) if fallback else patch.object(broken,'_profiles',wraps=broken._profiles)
-            with context,self.assertRaisesRegex(TypeError,'opening price is missing'):
-                broken.advance({'kline':market})
-            self.assertEqual(broken.processed,0)
-            self.assertIsNone(broken.previous_profile)
+        limited=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=14000)
+        result=advance_ivp_many([(limited,{'kline':market})])[0]
+        expected=self._ivp_legacy_reference(market,parameters)[0]
+        for field in result:
+            torch.testing.assert_close(result[field],expected[field],rtol=0,atol=0,equal_nan=True)
+        valid=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
+        broken=StreamingIVP(parameters,{'price':2},precision=64,device='cuda',max_bytes=1<<20)
+        absent=market.clone();absent[:,2]=float('nan')
+        with self.assertRaisesRegex(TypeError,'opening price is missing'):
+            advance_ivp_many([(valid,{'kline':market}),(broken,{'kline':absent})])
+        for engine in (valid,broken):
+            self.assertEqual(engine.processed,0)
+            self.assertIsNone(engine.previous_profile)
 
     def test_account_history_split_matches_original_timing_all_precisions(self):
         from research.core.simulation.gpu import engine
