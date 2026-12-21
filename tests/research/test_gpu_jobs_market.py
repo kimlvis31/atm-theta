@@ -1437,6 +1437,117 @@ class MarketAnalysisFullCoverageTests(unittest.TestCase):
                     if fp32 is not None:fp32.clear()
 
 
+class StreamingScoreFamilyTests(unittest.TestCase):
+    def test_combined_score_variants_share_scheduler_approved_predictions(self):
+        import copy
+        import torch
+        from research.core.cli.gpu_market_mixed import iter_score_group_chunks
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec, CombinedSpec, StrategyRegistry
+        from test_gpu_analysis import marketRows, PRECISIONS
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        registry = StrategyRegistry()
+        def generate(timestamp, dataRaw, dataAggregated, dataCombined):
+            return {'value': next(reversed(dataRaw['kline'].values()))[5]}
+        generate.optimization_cache_safe = True
+        registry.register_combined(CombinedSpec('Echo', ('value',), generate))
+        class Model:
+            optimization_cache_safe = True
+            calls = 0
+            def getAnalysisScope(self): return 'combined'
+            def getDevice(self): return 'cuda'
+            def getMinInterval(self): return 90
+            def getNKlines(self): return 2
+            def getInputs(self):
+                return [dict(source='combined', target='VIEW', field='value', normalization='minmax')]
+            def forward(self, inputData):
+                self.calls += 1
+                return inputData[:, -1, :1] * .25 + .5
+        model = Model()
+        configuration = {'VIEW': {'analysisType': 'Echo', 'minInterval': 90,
+            'dependencies': [dict(source='raw', target='kline', referenceLength=1)], 'params': {}},
+            'MODEL': {'analysisType': 'NNA', 'nnCode': 'saved', 'alpha': .5, 'beta': 2}}
+        features = {'TEST': (FeatureSpec('view', 0, 'combined', 'value', 'VIEW'),
+                             FeatureSpec('score', 0, 'combined', 'NNA', 'MODEL'))}
+        groups = []
+        for alpha in (.25, .75):
+            changed = copy.deepcopy(configuration)
+            changed['MODEL']['alpha'] = alpha
+            groups.append(({'TEST': {}}, features, {'TEST': changed}))
+        raw, precisions = {'TEST': marketRows(17)}, {'TEST': PRECISIONS}
+        options = dict(models={'saved': model}, registry=registry, precision=64, engine_precision=64,
+                       device='cuda', max_bytes=128*1024*1024, chunk_bars=7)
+        references = [torch.cat([chunk[0].features for chunk in iter_score_group_chunks(
+            raw, precisions, (group,), **options)], dim=1) for group in groups]
+        independent_calls, model.calls = model.calls, 0
+        chunks = list(iter_score_group_chunks(raw, precisions, groups, **options))
+        self.assertEqual(model.calls * len(groups), independent_calls)
+        for index, expected in enumerate(references):
+            torch.testing.assert_close(torch.cat([chunk[index].features for chunk in chunks], dim=1),
+                                       expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_family_key_retains_non_score_dependencies_and_model(self):
+        from copy import deepcopy
+        from research.core.cli.gpu_market_mixed import score_group_key
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        feature = FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA',
+            (('nnCode', 'saved'), ('alpha', .5), ('beta', 2)), closed=False)
+        base = ({'TEST': {0: {'SMA_0': {'nSamples': 3},
+            'NNA_0': {'nnCode': 'saved', 'alpha': .5, 'beta': 2}}}},
+            {'TEST': (feature,)}, {'TEST': {}})
+        changed = deepcopy(base)
+        changed[0]['TEST'][0]['NNA_0'].update(alpha=.25, beta=4)
+        self.assertEqual(score_group_key(base), score_group_key(changed))
+        changed[0]['TEST'][0]['SMA_0']['nSamples'] = 5
+        self.assertNotEqual(score_group_key(base), score_group_key(changed))
+        changed = deepcopy(base)
+        changed[0]['TEST'][0]['NNA_0']['nnCode'] = 'different'
+        self.assertNotEqual(score_group_key(base), score_group_key(changed))
+
+    def test_multiple_nna_columns_share_inference_across_score_groups_and_residual(self):
+        import torch
+        from research.core.cli.gpu_market_mixed import iter_score_group_chunks
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows, PRECISIONS
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        class Model:
+            optimization_cache_safe = True
+            calls = 0
+            def getDevice(self): return 'cuda'
+            def getNKlines(self): return 3
+            def getInputs(self):
+                return [dict(source='raw', target='kline', field='CLOSEPRICE', normalization='maxabs')]
+            def forward(self, inputData):
+                self.calls += 1
+                return torch.sigmoid(inputData.mean(dim=(1, 2)))[:, None]
+        model = Model()
+        raw = {symbol: marketRows(17, missing=True) for symbol in ('TEST', 'OTHER')}
+        precisions = {symbol: PRECISIONS for symbol in raw}
+        groups = []
+        for alpha, beta in ((.25, 2), (.75, 4)):
+            features = tuple(FeatureSpec('score' + str(index), 0, 'indicator', 'NNA', 'NNA',
+                (('nnCode', 'saved'), ('alpha', score), ('beta', beta)), closed=False)
+                for index, score in enumerate((alpha, .5)))
+            groups.append(({symbol: {} for symbol in raw}, {symbol: features for symbol in raw}, {}))
+        options = dict(models={'saved': model}, registry=None, precision=64, engine_precision=64,
+                       device='cuda', max_bytes=128*1024*1024, chunk_bars=7)
+        reference = []
+        for group in groups:
+            chunks = list(iter_score_group_chunks(raw, precisions, (group,), **options))
+            self.assertEqual([len(chunk[0].timestamps) for chunk in chunks], [7, 7, 3])
+            reference.append(torch.cat([chunk[0].features for chunk in chunks], dim=1))
+        separate_calls = model.calls
+        model.calls = 0
+        grouped = list(iter_score_group_chunks(raw, precisions, groups, **options))
+        self.assertEqual(model.calls * len(groups), separate_calls)
+        for index, expected in enumerate(reference):
+            actual = torch.cat([chunk[index].features for chunk in grouped], dim=1)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+            self.assertTrue(all(chunk[index].features.is_contiguous() for chunk in grouped))
+            self.assertTrue(all(chunk[index].symbols == tuple(raw) for chunk in grouped))
+
+
 class NNAHigherWindowVectorizationTests(unittest.TestCase):
     """Exact forming-window comparisons; no saved models, DB or new files."""
     def _context(self, inputs, precision=64, bars=401, max_bytes=128*1024*1024):

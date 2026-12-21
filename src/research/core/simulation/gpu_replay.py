@@ -48,6 +48,17 @@ def _load_external_inputs(project, symbol, configuration, fields, start, end):
 
 
 class Simulation:
+    def setGPUBufferCount(self, count):
+        """Private benchmark control; production selects buffers automatically."""
+        if count is not None and (type(count) is not int or count not in (1, 2)):
+            raise ValueError('GPU buffer count must be None, 1 or 2')
+        if getattr(self, '_Simulation__gpuSettings', None) is not None:
+            raise RuntimeError('Select GPU buffers before starting the simulation')
+        self.__gpuBufferCount = count
+
+    def getGPUBufferDiagnostics(self):
+        return dict(getattr(self, '_Simulation__gpuBufferDiagnostics', {}))
+
     def __processGPUReplay(self):
         if self.__gpuStreaming:
             self.__processGPUChunk()
@@ -71,6 +82,9 @@ class Simulation:
         self.__saveGPUCompatibleResults()
 
     def __processGPUChunk(self):
+        if self.__gpuBufferDiagnostics['actual'] == 2:
+            self.__processGPUDoubleChunk()
+            return
         end = self.__gpuPreparedEnd
         if end is None:
             return
@@ -117,6 +131,7 @@ class Simulation:
             self.__saveGPUCompatibleResults()
 
     def __releaseGPUInputs(self):
+        self.__closeGPUPipeline()
         # Saved results do not reference market history or CPU analysis caches.
         close_transport = getattr(self, 'closeMarketTransport', None)
         if close_transport is not None:
@@ -137,6 +152,121 @@ class Simulation:
             container = getattr(self, '_Simulation__' + name, None)
             if container is not None:
                 container.clear()
+
+    def __closeGPUPipeline(self):
+        # A worker never survives process(): its executor is joined in that call.
+        # Drain array consumers before releasing continuation/model references.
+        stream = getattr(self, '_Simulation__gpuAnalysisStream', None)
+        try:
+            if stream is not None:
+                stream.synchronize()
+            for event in getattr(self, '_Simulation__gpuConsumed', ()):
+                if event is not None:
+                    event.synchronize()
+        except Exception as error:
+            # Preserve the original processing exception/status path even if a
+            # failed CUDA context also rejects cleanup synchronization.
+            diagnostics = getattr(self, '_Simulation__gpuBufferDiagnostics', None)
+            if diagnostics is not None:
+                diagnostics['cleanup_error'] = str(error)
+        finally:
+            self.__gpuPending = None
+            self.__gpuAnalysisStream = None
+            self.__gpuConsumed = [None, None]
+
+    def __prepareGPUBuffer(self, raw, slot):
+        import torch
+        stream = self.__gpuAnalysisStream
+        with torch.cuda.stream(stream):
+            consumed = self.__gpuConsumed[slot]
+            if consumed is not None:
+                stream.wait_event(consumed)
+            inputs = self.__prepareGPUReplay(raw)
+            ready = torch.cuda.Event()
+            ready.record(stream)
+        return inputs, ready, slot
+
+    def __consumeGPUBuffer(self, buffer, end, final):
+        import torch
+        from .gpu.reports import build_reports
+        inputs, ready, slot = buffer
+        torch.cuda.current_stream().wait_event(ready)
+        try:
+            self.__executeGPUReplay(inputs, final)
+            replay = self.__gpuReplay
+            reports = self.__convertGPUReports(replay, build_reports,
+                continuation=self.__gpuReportState, start_bar=replay['overlap'],
+                timestamp_origin=self.__simulationRange[0])
+            self.__gpuReportState = reports['continuation']
+            self.__tradeLogs.extend(reports['tradeLogs'])
+            self.__periodicReports.update(reports['periodicReports'])
+            self.__simulationSummary = reports['simulationSummary']
+        finally:
+            consumed = torch.cuda.Event()
+            consumed.record(torch.cuda.current_stream())
+            self.__gpuConsumed[slot] = consumed
+            self.__gpuReplay = None
+        self.__nextAnalysisTarget = end + 1
+        completion = min(1.0, (end + 1 - self.__simulationRange[0]) /
+                         (self.__simulationRange[1] + 1 - self.__simulationRange[0]))
+        self.__updateCompletion(1.0 if final else completion)
+
+    def __processGPUDoubleChunk(self):
+        import torch
+        from concurrent.futures import ThreadPoolExecutor
+        end = self.__gpuPreparedEnd
+        if end is None:
+            return
+        self.__gpuPreparedEnd = None
+        final = end >= self.__lastAnalysisTarget - 1
+        # Fetch response callbacks and raw decoding stay on the owning thread.
+        # No worker waits for IPC serviced by this same thread.
+        raw = self.__data_raw
+        self.__data_raw = {symbol: {target: {} for target in tables}
+                           for symbol, tables in raw.items()}
+        if self.__gpuAnalysisStream is None:
+            self.__gpuAnalysisStream = torch.cuda.Stream()
+            self.__gpuAnalysisStream.wait_stream(torch.cuda.current_stream())
+        pending = self.__gpuPending
+        if pending is None:
+            buffer = self.__prepareGPUBuffer(raw, 0)
+        else:
+            previous, previous_end = pending
+            # Account/model/state allocations are already reflected in free VRAM.
+            # Reserve current trace, next trace and measured analysis workspace;
+            # scale for an unusually larger following time window.
+            inputs = previous[0]
+            next_bars = len(next(iter(raw.values()))['kline'])
+            ratio = max(1., next_bars / max(1, len(inputs['times'])))
+            required = int((inputs['allocated_growth'] + inputs['event_bytes']) * ratio) + inputs['event_bytes']
+            free, _ = torch.cuda.mem_get_info()
+            if required > free * .8:
+                self.__gpuBufferDiagnostics.update(actual=1, fallback_reason='insufficient free CUDA memory for two buffers')
+                self.__gpuPending = None
+                self.__consumeGPUBuffer(previous, previous_end, False)
+                # Resume the established single-buffer path on the next tick.
+                self.__data_raw, self.__gpuPreparedEnd = raw, end
+                return
+            slot = 1 - previous[2]
+            # Only analysis runs on this worker. Account-dependent strategy,
+            # fills, reports and their monitoring hooks remain on the main thread.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix='gpu-analysis') as worker:
+                future = worker.submit(self.__prepareGPUBuffer, raw, slot)
+                try:
+                    self.__consumeGPUBuffer(previous, previous_end, False)
+                    buffer = future.result()
+                finally:
+                    # Includes cancellation/exception: join before releasing arrays.
+                    # Never promote an unconsumed analysis to a completed trade.
+                    future.cancel()
+            self.__gpuBufferDiagnostics['overlap_count'] += 1
+        self.__gpuPending = (buffer, end)
+        if final:
+            self.__consumeGPUBuffer(buffer, end, True)
+            self.__releaseGPUInputs()
+            self.__saveGPUCompatibleResults()
+        elif self.__data_nextFetchPoint is not None:
+            self.__sendMarketDataFetchRequests()
 
     def __convertGPUReports(self, replay, build_reports, **kwargs):
         return build_reports(replay['result'], replay['timestamps'],
@@ -259,6 +389,23 @@ class Simulation:
         self.__gpuReportState = None
         self.__gpuTail = None
         self.__gpuPreparedEnd = None
+        requested = getattr(self, '_Simulation__gpuBufferCount', None)
+        self.__gpuBufferDiagnostics = dict(requested=requested, actual=1 if requested == 1 else 2,
+            fallback_reason=None, prepared_chunks=0, overlap_count=0)
+        self.__gpuPending = None
+        self.__gpuAnalysisStream = None
+        self.__gpuConsumed = [None, None]
+        # Cancellation uses the existing transport-close entry point. Install
+        # cleanup only on this GPU instance; CPU source and behavior stay intact.
+        close_transport = self.closeMarketTransport
+        def close_gpu_transport():
+            try:
+                self.__closeGPUPipeline()
+            finally:
+                close_transport()
+        self.closeMarketTransport = close_gpu_transport
+        if not self.__gpuStreaming:
+            self.__gpuBufferDiagnostics.update(actual=1, fallback_reason='non-streaming analysis')
         if not self.__gpuStreaming:
             import psutil
             from common import constants
@@ -268,6 +415,9 @@ class Simulation:
                 raise MemoryError('GPU_REPLAY_MEMORY_BUDGET: full-window analysis exceeds available host memory')
 
     def __buildGPUReplay(self, replay_raw = None, final = True):
+        self.__executeGPUReplay(self.__prepareGPUReplay(replay_raw), final)
+
+    def __prepareGPUReplay(self, replay_raw = None):
         import torch
         from .gpu.engine import GPUSimulator, event_buffer_bytes
         from .gpu.pipeline import build_analysis, PreparedAnalysis
@@ -282,7 +432,7 @@ class Simulation:
             replay_raw = {symbol: {table: {ts: row for ts, row in rows.items() if ts < self.__lastAnalysisTarget}
                                   for table, rows in raw.items()} for symbol, raw in self.__data_raw.items()}
         import psutil
-        bars = len(next(iter(replay_raw.values()))['kline']) + (1 if self.__gpuTail is not None else 0)
+        bars = len(next(iter(replay_raw.values()))['kline']) + int(self.__gpuStreaming)
         # Host decoding retains raw history and up to two intent or three target fills per bar.
         host_decode_bytes = bars * len(definitions) * 6144
         host_available = psutil.virtual_memory().available
@@ -424,6 +574,27 @@ class Simulation:
                     for column in (7, 9, 12)] for row in
                     (replay_raw[symbol]['kline'][timestamp] for timestamp in times)]
                     for symbol in symbols], dtype=prices.dtype, device=prices.device)
+        allocated_growth = max(0, torch.cuda.memory_allocated() - allocated_before_analysis)
+        self.__gpuBufferDiagnostics['prepared_chunks'] += 1
+        return dict(prices=prices, features=features, times=times, symbols=symbols,
+            depth=depth, liquidity=liquidity, event_bytes=event_bytes,
+            device_budget=device_budget, allocated_growth=allocated_growth)
+
+    def __executeGPUReplay(self, inputs, final):
+        import torch
+        from .gpu.engine import GPUSimulator
+        from .gpu.streaming_work import record_tensors
+        record_tensors(inputs, torch.cuda.current_stream())
+        settings, definitions = self.__gpuSettings, self.__positions_def
+        precision_groups = settings['precision_groups']
+        quote, configs, strategy = (settings[key] for key in ('quote', 'configs', 'strategy'))
+        prices, features, times, symbols, depth, liquidity = (
+            inputs[key] for key in ('prices', 'features', 'times', 'symbols', 'depth', 'liquidity'))
+        event_bytes, device_budget, allocated_growth = (
+            inputs[key] for key in ('event_bytes', 'device_budget', 'allocated_growth'))
+        # Ownership moved into this frame. Release the original arrays before
+        # allocating bridge concatenations; observers alone may retain them.
+        inputs.clear()
         overlap = 0
         if self.__gpuStreaming:
             if self.__gpuTail is not None:
@@ -445,8 +616,8 @@ class Simulation:
             # Preserve the original analysis budget. Only optional account
             # snapshots use space left after actual input/analysis allocation;
             # the engine retains serial recording when the full buffer cannot fit.
-            allocated_growth = max(0, torch.cuda.memory_allocated(prices.device) - allocated_before_analysis)
-            options['_account_snapshot_max_bytes'] = max(0, device_budget - event_bytes - allocated_growth)
+            free_now, _ = torch.cuda.mem_get_info(prices.device)
+            options['_account_snapshot_max_bytes'] = max(0, min(device_budget - allocated_growth, free_now) - event_bytes)
         device_timestamps = torch.tensor(times, dtype=torch.int64, device=prices.device)
         result = GPUSimulator().evaluate(prices, features,
             settings['candidates'], configs,

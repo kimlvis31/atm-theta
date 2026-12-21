@@ -317,8 +317,7 @@ def load_market(job, ipc, should_stop=None):
     if (isinstance(data['strategy'], dict) or any(key in data['data']['market'] for key in
             ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs')) or
             (job.get('kind') == 'optimization' and
-             getattr(job.get('_strategy'), 'continuation_safe', False) and
-             (data['data']['market']['simulationRange'][1] - data['data']['market']['simulationRange'][0]) // 60 > 43200)):
+             getattr(job.get('_strategy'), 'continuation_safe', False))):
         from .gpu_market_mixed import load_market as load_selected_market
         return load_selected_market(job, ipc, should_stop=should_stop)
     from .gpu_jobs import _job_precision_groups

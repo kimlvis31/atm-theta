@@ -324,6 +324,102 @@ def _prepareDirect(module, case, *, positiveRemainder = False, liquidationState 
     return operation, simulation, ipc, params, before
 
 
+class GPUSimulationBufferTests(unittest.TestCase):
+    def test_mixed_symbols_two_buffers_match_single_with_one_minute_residual(self):
+        import torch
+        from research.core.simulation.simulation import Simulation
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        ticks = 2881
+        outputs = []
+        for count in (1, 2):
+            params = _configuration(ticks=ticks)
+            params.update(device='GPU', precision=64, gpuChunkDays=1)
+            params['positions']['ETHUSDT'] = copy.deepcopy(params['positions'][_SYMBOL])
+            for position in params['positions'].values():
+                position['assumedRatio'] = .5
+            params['positions']['ETHUSDT']['tradeConfigurationCode'] = 'SMA'
+            params['tradeConfigurations']['SMA'] = dict(params['tradeConfigurations']['PASSIVE'],
+                strategyType='sma', strategyParams={'scale': .25, 'nSamples': 3})
+            params['assets']['USDT']['_positionSymbols_isolated'] = [_SYMBOL, 'ETHUSDT']
+            ipc = _MemoryIPC(_rows(ticks))
+            simulation = Simulation(str(_PROJECT), 0, ipc, creationTime=_BEGIN, **params)
+            simulation.setGPUBufferCount(count)
+            simulation.start()
+            _complete(simulation, ipc)
+            diagnostics = simulation.getGPUBufferDiagnostics()
+            self.assertEqual(diagnostics['actual'], count, diagnostics)
+            self.assertEqual(diagnostics['prepared_chunks'], 3)
+            self.assertEqual(diagnostics['overlap_count'], 0 if count == 1 else 2)
+            self.assertIsNone(simulation._Simulation__gpuPending)
+            outputs.append(next(payload for _, function, payload in ipc.requests if function == 'saveSimulationData'))
+        self.assertTrue(outputs[0]['tradeLogs'])
+        self.assertEqual(outputs[0], outputs[1])
+
+    def test_cancellation_releases_prepared_buffer_and_events(self):
+        import torch
+        from research.core.simulation.simulation import Simulation
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        params = _configuration(ticks=1441)
+        params.update(device='GPU', precision=64, gpuChunkDays=1)
+        ipc = _MemoryIPC(_rows(1441))
+        simulation = Simulation(str(_PROJECT), 0, ipc, creationTime=_BEGIN, **params)
+        simulation.setGPUBufferCount(2)
+        simulation.start()
+        ipc.respond()
+        simulation.process()
+        self.assertIsNotNone(simulation._Simulation__gpuPending)
+        simulation.closeMarketTransport()
+        self.assertIsNone(simulation._Simulation__gpuPending)
+        self.assertIsNone(simulation._Simulation__gpuAnalysisStream)
+        self.assertEqual(simulation._Simulation__gpuConsumed, [None, None])
+        self.assertFalse(any(function == 'saveSimulationData' for _, function, _ in ipc.requests))
+
+    def test_buffer_selection_is_validated_before_start(self):
+        from research.core.simulation.gpu_replay import Simulation
+        simulation = Simulation()
+        for invalid in (0, 3, True, 1., '2'):
+            with self.subTest(count=invalid), self.assertRaises(ValueError):
+                simulation.setGPUBufferCount(invalid)
+        for count in (None, 1, 2):
+            simulation.setGPUBufferCount(count)
+        simulation._Simulation__gpuSettings = {}
+        with self.assertRaises(RuntimeError):
+            simulation.setGPUBufferCount(1)
+
+    def test_memory_pressure_falls_back_without_replaying_analysis(self):
+        import torch
+        from research.core.simulation.simulation import Simulation
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA required; no CPU fallback')
+        params = _configuration(ticks=1441)
+        params.update(device='GPU', precision=64, gpuChunkDays=1)
+        ipc = _MemoryIPC(_rows(1441))
+        simulation = Simulation(str(_PROJECT), 0, ipc, creationTime=_BEGIN, **params)
+        simulation.setGPUBufferCount(2)
+        simulation.start()
+        ipc.respond()
+        simulation.process()
+        ipc.respond()
+        real_info = torch.cuda.mem_get_info
+        queries = []
+        def memory_pressure(*args, **kwargs):
+            queries.append(True)
+            free, total = real_info(*args, **kwargs)
+            return (0, total) if len(queries) == 1 else (free, total)
+        # Only the scheduler's available-memory observation changes. Actual
+        # tensors, analysis continuation, orders and trading math stay native.
+        with mock.patch('torch.cuda.mem_get_info', side_effect=memory_pressure):
+            simulation.process()
+        _complete(simulation, ipc)
+        diagnostics = simulation.getGPUBufferDiagnostics()
+        self.assertEqual(diagnostics['actual'], 1)
+        self.assertIn('memory', diagnostics['fallback_reason'])
+        self.assertEqual(diagnostics['prepared_chunks'], 2)
+        self.assertEqual(diagnostics['overlap_count'], 0)
+
+
 class DenseMarketInputTests(unittest.TestCase):
     def test_complete_transport_arrays_are_reused_and_sparse_GR_dummies_match(self):
         import numpy
@@ -799,18 +895,18 @@ class GPUStreamingWorkTests(unittest.TestCase):
                            for name, value in rows.items()}
                     actual.append(many.prepare({'TEST': raw}).features)
                     if pool is None:
-                        pool = many._work_streams
+                        pool = many._streams
                     else:
-                        self.assertIs(many._work_streams,pool)
-                    self.assertEqual(many._work_depth,0)
-                    self.assertIsNone(many._work_thread)
+                        self.assertIs(many._streams,pool)
+                    self.assertEqual(getattr(many, '_work_depth', 0), 0)
+                    self.assertIsNone(getattr(many, '_work_thread', None))
                     self.assertFalse(hasattr(many,'_higher_streams'))
                     start = stop
                 torch.testing.assert_close(torch.cat(actual, dim=1), torch.cat(expected, dim=1),
                                            rtol=0, atol=0, equal_nan=True)
-                self.assertLessEqual(len(many._work_streams), 4)
+                self.assertLessEqual(len(set(many._streams.values())), 4)
                 self.assertFalse(hasattr(one,'_higher_streams'))
-                self.assertIsNot(one._work_streams,many._work_streams)
+                self.assertIsNot(one._streams,many._streams)
             finally:
                 one.clear()
                 many.clear()

@@ -607,9 +607,10 @@ class GPUActualWorkerTests(unittest.TestCase):
              mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)),\
              mock.patch('numpy.load',side_effect=lambda path,**options:controls if Path(path).name=='controls.npy' else times),\
              mock.patch('research.core.optimization.results.OptimizationResultStore.save',side_effect=lambda code,time,results:results):
-            for bits in (16,32):
-                with self.subTest(precision=bits):
-                    data.update(enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits)
+            for bits,slippage in ((16,False),(32,False),(16,True),(32,True)):
+                with self.subTest(precision=bits,considerSlippage=slippage):
+                    data.update(enginePrecision=32,analysisPrecision=bits,strategyParameterPrecision=bits,
+                        considerSlippage=slippage)
                     job = gpu_jobs.prepare(project,'mixed.json','optimization')
                     job['ipcA'] = IPC()
                     saved = jobs._run(job,'mixed'+str(bits),should_stop=lambda:False,progress=lambda summary:None)
@@ -626,32 +627,37 @@ class GPUActualWorkerTests(unittest.TestCase):
                     prices,analysis,builder,strategy = gpu_jobs._load_arrays(rebound)
                     try:
                         parameters = {symbol:record['modelParams']['analysis'] for symbol,record in winning.items()}
-                        analysis = builder(parameters)
+                        self.assertIsNone(prices)
+                        self.assertIsNone(analysis)
+                        self.assertIs(rebound['_marketStream'],builder)
+                        prepared_chunks = tuple(builder.iter_chunks(parameters,chunk_bars=48))
+                        self.assertEqual(len(prepared_chunks),1)
+                        prepared = prepared_chunks[0]
+                        prices,analysis = prepared.prices,prepared.features
+                        self.assertEqual(prepared.timestamps,tuple(map(int,times)))
+                        self.assertEqual(prepared.liquidity.dtype,prices.dtype)
                         names = {symbol:spec.parameter_names for symbol,spec in rebound['_strategySpecs'].items()}
                         packed = [[winning[symbol]['modelParams']['strategy'][name] for name in names[symbol]]+
                             [0.]*(strategy.parameter_count-len(names[symbol])) for symbol in data['symbols']]
                         result = GPUSimulator().evaluate(prices,analysis,[packed],rebound['configs'],strategy=strategy,
-                            timestamps=rebound['_timestamps'],partial_limit_fills=True,liquidity=rebound['_liquidity'],
+                            timestamps=prepared.cuda_timestamps,partial_limit_fills=True,liquidity=prepared.liquidity,
+                            consider_slippage=slippage,depth=prepared.depth,
                             engine_precision=32,analysis_precision=bits,strategy_parameter_precision=bits,operation='optimization')
                         expected = next(iter(winning.values()))
                         self.assertEqual(result.field('wallet_balance')[0].item(),expected['finalBalance'])
                         self.assertEqual(int(result.field('trade_count')[0].item()),expected['nTrades'])
-                        from research.core.cli.gpu_market_mixed import SelectedMarketBuilder
-                        streaming = SelectedMarketBuilder(rebound,{symbol:dict(tables) for symbol,tables in builder.raw.items()},
-                            builder.precisions,builder.bindings,builder.models,builder.registry,builder.max_bytes,stream=True)
-                        try:
-                            chunks, stamps = [], []
-                            for prepared in streaming.iter_chunks(parameters,chunk_bars=7):
-                                chunks.append(prepared.features)
-                                stamps.extend(prepared.timestamps)
-                            streamed = torch.cat(chunks,dim=1)
-                            self.assertEqual(tuple(stamps),builder.timestamps)
-                            self.assertTrue(bool(((streamed==analysis)|(torch.isnan(streamed)&torch.isnan(analysis))).all()))
-                        finally:
-                            streaming.close()
+                        from research.core.optimization.parameter_optimizer import score_results
+                        self.assertEqual(float(score_results(result)[0]),expected['score'])
+                        chunks, stamps = [], []
+                        for chunk in builder.iter_chunks(parameters,chunk_bars=7):
+                            chunks.append(chunk.features)
+                            stamps.extend(chunk.timestamps)
+                        streamed = torch.cat(chunks,dim=1)
+                        self.assertEqual(tuple(stamps),builder.timestamps)
+                        self.assertTrue(bool(((streamed==analysis)|(torch.isnan(streamed)&torch.isnan(analysis))).all()))
                     finally:
                         builder.close()
-        for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision'):data.pop(field)
+        for field in ('enginePrecision','analysisPrecision','strategyParameterPrecision','considerSlippage'):data.pop(field)
         self.assertEqual(data,original)
 
     def test_tef_metadata_saves_legacy_function_type_and_ordered_parameters(self):

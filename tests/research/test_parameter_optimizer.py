@@ -782,7 +782,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         chunked=SimulationObjective(space,prices,configs,strategy_parameters=('scale',),analysis_builder=build,
             record_metrics=True,chunk_bars=4)
         streamed=SimulationObjective(space,None,configs,strategy_parameters=('scale',),market_stream=source,
-            record_metrics=True,chunk_bars=4)
+            record_metrics=True,chunk_bars=4,buffer_count=1)
         expected=full(candidates)
         for objective in (chunked,streamed):
             torch.testing.assert_close(objective(candidates),expected,rtol=0,atol=0)
@@ -791,6 +791,21 @@ class CudaParameterOptimizerTests(unittest.TestCase):
             self.assertEqual(objective.last_plan.window_count,4)
             self.assertGreater(objective.last_plan.checkpoint_bytes,0)
         self.assertEqual(source.calls,source.closed)
+        ahead=SimulationObjective(space,None,configs,strategy_parameters=('scale',),market_stream=source,
+            record_metrics=True,chunk_bars=4,buffer_count=2)
+        torch.testing.assert_close(ahead(candidates),expected,rtol=0,atol=0)
+        self.assertEqual(ahead.best_metrics,full.best_metrics)
+        self.assertEqual(ahead.last_stream_diagnostics['selected_buffer_count'],2)
+        self.assertEqual(ahead.last_stream_diagnostics['prepared_chunks'],8)
+        self.assertEqual(ahead.last_stream_diagnostics['consumed_chunks'],8)
+        self.assertEqual(ahead.last_stream_diagnostics['prefetched_chunks'],6)
+        self.assertEqual(ahead.last_stream_diagnostics['max_pending_chunks'],1)
+        self.assertEqual(source.calls,source.closed)
+        budget=streamed._plan(4,[3,1],32,8).estimated_gpu_additional_bytes
+        ahead.memoryLimit=budget
+        torch.testing.assert_close(ahead(candidates),expected,rtol=0,atol=0)
+        self.assertEqual(ahead.last_stream_diagnostics['selected_buffer_count'],1)
+        self.assertEqual(ahead.last_stream_diagnostics['fallback_reason'],'available CUDA memory budget')
         streamed.chunkBars=3
         streamed.memoryLimit=streamed._plan(4,[3,1],32,8).estimated_gpu_additional_bytes
         torch.testing.assert_close(streamed(candidates),expected,rtol=0,atol=0)
@@ -808,6 +823,45 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         source.gap=True
         with self.assertRaisesRegex(ValueError,'consecutive raw minutes'):
             streamed(candidates)
+        self.assertEqual(source.calls,source.closed)
+        source.gap=False
+        source.group_key=lambda parameters:'fixed-input-family'
+        def grouped(parameters,*,chunk_bars,should_stop=None):
+            iterators=[source.iter_chunks(item,chunk_bars=chunk_bars,should_stop=should_stop) for item in parameters]
+            try:
+                yield from zip(*iterators)
+            finally:
+                for iterator in iterators: iterator.close()
+        source.iter_group_chunks=grouped
+        for buffers in (1,2):
+            grouped_objective=SimulationObjective(space,None,configs,strategy_parameters=('scale',),market_stream=source,
+                record_metrics=True,chunk_bars=4,buffer_count=buffers)
+            torch.testing.assert_close(grouped_objective(candidates),expected,rtol=0,atol=0)
+            self.assertEqual(grouped_objective.best_metrics,full.best_metrics)
+            self.assertEqual(grouped_objective._best_rank,full._best_rank)
+            self.assertEqual(grouped_objective.last_stream_diagnostics['analysis_group_width'],2)
+            self.assertEqual(grouped_objective.last_stream_diagnostics['prepared_chunks'],4)
+            self.assertEqual(grouped_objective.last_stream_diagnostics['consumed_chunks'],4)
+            self.assertEqual(source.calls,source.closed)
+            source.yielded=0
+            with self.assertRaises(OptimizationCancelled):
+                grouped_objective(candidates,should_stop=lambda:source.yielded>=2)
+            self.assertEqual(source.calls,source.closed)
+        extended_space=ParameterSpace((ParameterSpec('scale',.1,1.,decimals=2),
+            ParameterSpec('factor',1,3,decimals=0,kind='analysis')),symbols)
+        extended=torch.cat((candidates,torch.tensor([[.4,3.]],device='cuda',dtype=torch.float64)))
+        baseline=SimulationObjective(extended_space,prices,configs,strategy_parameters=('scale',),analysis_builder=build)
+        expected_extended=baseline(extended)
+        wide=SimulationObjective(extended_space,None,configs,strategy_parameters=('scale',),market_stream=source,
+            chunk_bars=4,buffer_count=1)
+        torch.testing.assert_close(wide(extended),expected_extended,rtol=0,atol=0)
+        self.assertEqual(wide.last_stream_diagnostics['analysis_group_width'],3)
+        self.assertEqual(wide.last_stream_diagnostics['consumed_chunks'],4)
+        wide._family_width=2
+        wide.memoryLimit=wide._plan(5,[3,1,1],32,8).estimated_gpu_additional_bytes
+        torch.testing.assert_close(wide(extended),expected_extended,rtol=0,atol=0)
+        self.assertEqual(wide.last_stream_diagnostics['analysis_group_width'],2)
+        self.assertEqual(wide.last_stream_diagnostics['consumed_chunks'],8)
         self.assertEqual(source.calls,source.closed)
 
     def test_unknown_strategy_retains_full_history_and_reports_why_it_cannot_split(self):
@@ -929,7 +983,8 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         liquidity = torch.tensor([[[.003,.001,0.]]*prices.shape[1]],device='cuda',dtype=torch.float64)
         space = ParameterSpace((ParameterSpec('scale',.2,.6,decimals=2),),('BTCUSDT',))
         simulator = GPUSimulator()
-        common = dict(strategy_parameters=['scale'],analysis=analysis,simulator=simulator)
+        common = dict(strategy_parameters=['scale'],analysis=analysis,simulator=simulator,
+            precision=32,engine_precision=32,analysis_precision=32)
         for value in (None, 1, 'true'):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError,'partial_limit_fills'):
                 SimulationObjective(space,prices,configs,partial_limit_fills=value,**common)

@@ -1,11 +1,96 @@
 """Host-owned market histories, replayed through bounded analysis sessions."""
 from copy import deepcopy
 import threading
+import queue
 
 import numpy
 import torch
 
 from ..simulation.gpu.market_input import DenseMarketTable, FORMAT, WIDTHS, _validate_payload, array_payload
+
+
+class _AheadMarketChunks:
+    """One analysis producer, one pending chunk, and explicit CUDA ownership.
+
+    The consumer grants exactly one new preparation when it takes a chunk.
+    Thus a trading chunk and its successor are the only live output buffers.
+    The source iterator is created, advanced and closed on its owning thread.
+    """
+    def __init__(self, factory, device, diagnostics):
+        self.factory, self.device, self.diagnostics = factory, device, diagnostics
+        self.pending = queue.Queue(maxsize=1)
+        self.consumed = 0
+        self.request = threading.Semaphore(1)
+        self.stopped = threading.Event()
+        self.stream = torch.cuda.Stream(device=device)
+        self.initial = torch.cuda.Event()
+        self.initial.record(torch.cuda.current_stream(device))
+        self.worker = threading.Thread(target=self._produce, name='Research market analysis', daemon=True)
+        self.worker.start()
+
+    def _produce(self):
+        iterator = None
+        try:
+            with torch.cuda.device(self.device), torch.cuda.stream(self.stream), torch.no_grad():
+                self.stream.wait_event(self.initial)
+                iterator = iter(self.factory())
+                while True:
+                    self.request.acquire()
+                    if self.stopped.is_set():
+                        break
+                    try:
+                        prepared = next(iterator)
+                    except StopIteration:
+                        self.pending.put((None,None,None))
+                        break
+                    ready = torch.cuda.Event()
+                    ready.record(self.stream)
+                    self.diagnostics['prepared_chunks'] += 1
+                    self.diagnostics['max_pending_chunks'] = 1
+                    self.pending.put((prepared,ready,None))
+                    del prepared,ready
+        except BaseException as error:
+            self.pending.put((None,None,error))
+        finally:
+            try:
+                # Draining only this producer also makes exceptional cleanup
+                # safe for pinned input and recurrence state lifetimes.
+                self.stream.synchronize()
+                if iterator is not None:
+                    close = getattr(iterator,'close',None)
+                    if callable(close): close()
+            except BaseException as error:
+                self.cleanup_error = error
+
+    def __iter__(self): return self
+
+    def __next__(self):
+        prepared,ready,error = self.pending.get()
+        if error is not None: raise error
+        if prepared is None: raise StopIteration
+        caller = torch.cuda.current_stream(self.device)
+        caller.wait_event(ready)
+        from ..simulation.gpu.streaming_work import record_tensors
+        for item in prepared if isinstance(prepared,(tuple,list)) else (prepared,):
+            record_tensors(vars(item),caller)
+        self.diagnostics['consumed_chunks'] += 1
+        self.consumed += 1
+        if self.consumed>1:
+            self.diagnostics['prefetched_chunks'] += 1
+        self.request.release()
+        return prepared
+
+    def close(self):
+        self.stopped.set()
+        self.request.release()
+        # A failure/cancellation can leave an unconsumed successor in the queue.
+        # Release it before joining so the producer cannot block on publication.
+        while self.worker.is_alive():
+            try: self.pending.get(timeout=.05)
+            except queue.Empty: pass
+            self.worker.join(timeout=.05)
+        if hasattr(self,'cleanup_error'):
+            raise self.cleanup_error
 
 
 class StreamingMarketAnalysis:

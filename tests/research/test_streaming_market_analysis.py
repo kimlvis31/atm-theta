@@ -135,13 +135,14 @@ class StreamingMarketAnalysisTests(unittest.TestCase):
                         linearized=True))
         specs = {symbol:features for symbol in raw}
         precisions = {symbol:PRECISIONS for symbol in raw}
-        for bits in (16,32,64):
-            with self.subTest(precision=bits):
-                baseline = StreamingAnalysis(precisions,specs,precision=bits,max_bytes=64*2**20,include_depth=True)
+        for bits,engine_bits in ((16,32),(32,32),(16,64),(32,64),(64,64)):
+            with self.subTest(precision=bits,engine_precision=engine_bits):
+                baseline = StreamingAnalysis(precisions,specs,precision=bits,engine_precision=engine_bits,
+                    max_bytes=64*2**20,include_depth=True)
                 try: expected = baseline.prepare(raw)
                 finally: baseline.clear()
                 provider = StreamingMarketAnalysis(raw,precisions,features_by_symbol=specs,precision=bits,
-                    max_bytes=128*2**20,include_depth=True,partial_limit_fills=True)
+                    engine_precision=engine_bits,max_bytes=128*2**20,include_depth=True,partial_limit_fills=True)
                 for size in (37,128):
                     begin = 0
                     for prepared in provider.iter_chunks(chunk_bars=size):
@@ -154,7 +155,10 @@ class StreamingMarketAnalysisTests(unittest.TestCase):
                         self.assertEqual(prepared.cuda_timestamps.tolist(),list(prepared.timestamps))
                         liquidity = torch.tensor([[[float('nan') if raw[symbol]['kline'][stamp][column] is None
                             else raw[symbol]['kline'][stamp][column] for column in (7,9,12)]
-                            for stamp in prepared.timestamps] for symbol in raw],dtype=torch.float64,device=prepared.prices.device)
+                            for stamp in prepared.timestamps] for symbol in raw],
+                            dtype=torch.float64 if engine_bits==64 else torch.float32,device=prepared.prices.device)
+                        self.assertEqual(prepared.prices.dtype,liquidity.dtype)
+                        self.assertEqual(prepared.liquidity.dtype,liquidity.dtype)
                         torch.testing.assert_close(prepared.liquidity,liquidity,rtol=0,atol=0,equal_nan=True)
                         output_bytes = sum(value.numel()*value.element_size() for value in
                             (prepared.prices,prepared.features,prepared.depth,prepared.liquidity,prepared.cuda_timestamps))

@@ -168,6 +168,118 @@ def _host_market_bytes(symbols, bars, targets, feature_count, gpu_limit):
     return dense + grid + conversion + staging + 256 * 1024 * 1024
 
 
+def score_group_key(resolved):
+    """Exclude only stateless NNA score coefficients from resolved inputs."""
+    from copy import deepcopy
+    from dataclasses import replace
+    from ..optimization.market_analysis import freeze
+    settings, features, combined = deepcopy(resolved)
+    for intervals in settings.values():
+        for entries in intervals.values():
+            for code, parameters in entries.items():
+                if code.split('_')[0] == 'NNA':
+                    parameters.pop('alpha', None)
+                    parameters.pop('beta', None)
+    for configurations in combined.values():
+        for configuration in configurations.values():
+            if configuration['analysisType'] == 'NNA':
+                configuration.pop('alpha', None)
+                configuration.pop('beta', None)
+    normalized = {}
+    for symbol, selected in features.items():
+        normalized[symbol] = tuple(replace(feature, parameters=tuple(
+            (name, value) for name, value in feature.parameters if name not in ('alpha', 'beta')))
+            if feature.source == 'indicator' and feature.analysis == 'NNA' else feature for feature in selected)
+    # freeze() handles numeric configuration mappings; FeatureSpec is frozen and
+    # may itself contain nested parameters, so represent every field explicitly.
+    declaration = {symbol: tuple((f.name, f.interval, f.source, f.field, f.analysis,
+        f.parameters, f.closed, f.linearized) for f in selected) for symbol, selected in normalized.items()}
+    return freeze((settings, declaration, combined))
+
+
+def iter_score_group_chunks(raw, precisions, resolved_groups, *, models, registry,
+                           precision, engine_precision, device, max_bytes,
+                           include_depth=False, partial_limit_fills=False,
+                           chunk_bars=43200, should_stop=None, transform=None):
+    """Advance a memory-budgeted score family, sharing actual inference.
+
+    Inputs are resolved (settings, feature declarations, combined configurations)
+    triples. Every yielded tuple retains the original group and feature order.
+    Only the current chunk and finite continuation histories remain allocated.
+    """
+    from copy import deepcopy
+    from dataclasses import replace
+    from ..optimization.streaming_market_analysis import StreamingMarketAnalysis
+    from ..simulation.gpu.pipeline import PreparedAnalysis
+    groups = tuple(resolved_groups)
+    if not groups:
+        raise ValueError('Score families require at least one analysis group')
+    key = score_group_key(groups[0])
+    if any(score_group_key(group) != key for group in groups[1:]):
+        raise ValueError('Score families may differ only in NNA alpha/beta')
+    if len(groups) > 1:
+        from ..optimization.market_analysis import MarketAnalysisBuilder
+        if any(not MarketAnalysisBuilder.model_cache_safe(model) for model in models.values()):
+            raise ValueError('Score families require immutable cache-safe inference models')
+        for configurations in groups[0][2].values():
+            for configuration in configurations.values():
+                if configuration['analysisType'] != 'NNA':
+                    descriptor = None if registry is None else registry.combined.get(configuration['analysisType'])
+                    if descriptor is None or getattr(descriptor.generate, 'optimization_cache_safe', False) is not True:
+                        raise ValueError('Score families require cache-safe combined callbacks')
+    symbols = tuple(raw)
+    if any(tuple(group[1]) != symbols for group in groups):
+        raise ValueError('Score family symbol order must match the market')
+    widths = {len(features) for _, selected, _ in groups for features in selected.values()}
+    if len(widths) != 1:
+        raise ValueError('Score families require equal padded feature widths')
+    width = next(iter(widths))
+    settings, _, combined = deepcopy(groups[0])
+    selected = {symbol: [] for symbol in symbols}
+    for number, (_, features, configurations) in enumerate(groups):
+        for symbol in symbols:
+            aliases = {}
+            for code, configuration in configurations.get(symbol, {}).items():
+                if configuration['analysisType'] != 'NNA' or number == 0:
+                    continue
+                # Non-NNA dependencies retain their original namespace, which
+                # makes scheduler-approved input histories identical. Combined
+                # NNA cannot be consumed by another combined node by contract.
+                alias = code + '__score_group_' + str(number)
+                while alias in combined[symbol]:
+                    alias += '_'
+                combined[symbol][alias] = deepcopy(configuration)
+                aliases[code] = alias
+            selected[symbol].extend(replace(feature, analysis=aliases[feature.analysis])
+                if feature.source == 'combined' and feature.analysis in aliases else feature
+                for feature in features[symbol])
+    selected = {symbol: tuple(features) for symbol, features in selected.items()}
+    # Reserve space for contiguous per-group output columns alongside the
+    # merged source chunk. The provider further bounds expanded NNA workspace.
+    provider = StreamingMarketAnalysis(raw, precisions, features_by_symbol=selected,
+        analysis_parameters=settings, models=models, registry=registry, combined=combined,
+        precision=precision, engine_precision=engine_precision, device=device, max_bytes=max_bytes // 2,
+        include_depth=include_depth, partial_limit_fills=partial_limit_fills)
+    iterator = provider.iter_chunks(chunk_bars=chunk_bars, should_stop=should_stop)
+    try:
+        for prepared in iterator:
+            outputs = []
+            for number in range(len(groups)):
+                # A slice has the merged row stride. CUDA strategies require
+                # contiguous columns and each transform owns its writable copy.
+                values = prepared.features[:, :, number*width:(number+1)*width].contiguous()
+                if transform is not None:
+                    values = transform(prepared.prices, values, prepared.timestamps)
+                output = PreparedAnalysis(prepared.symbols, prepared.timestamps, prepared.prices, values)
+                for attribute in ('depth', 'liquidity', 'cuda_timestamps'):
+                    setattr(output, attribute, getattr(prepared, attribute, None))
+                outputs.append(output)
+            yield tuple(outputs)
+            outputs = output = prepared = None
+    finally:
+        iterator.close()
+
+
 class SelectedMarketBuilder:
     """Own fixed host market data; create independent bound analysis sessions."""
     def __init__(self, job, raw, precisions, bindings, models, registry, max_bytes, *, stream):
@@ -189,6 +301,8 @@ class SelectedMarketBuilder:
         # already-bound callable as instance metadata like existing builders.
         self.configure_parallelism = self._configure_parallelism
         self.prefetch_many = self._prefetch_many
+        self.group_key = self._group_key
+        self.iter_group_chunks = self._iter_group_chunks
         self.external = {}
         from ..simulation.gpu_replay import _load_external_inputs
         market = job['paths']['market']
@@ -283,6 +397,52 @@ class SelectedMarketBuilder:
             self.history.parallelism = min(2, capacity)
             self.workspace_bytes = self.history.workspace_limit * self.history.parallelism
 
+    def _group_key(self, parameters):
+        from ..optimization.market_analysis import MarketAnalysisBuilder, freeze
+        resolved = self._resolve(parameters)
+        callbacks = []
+        for configurations in resolved[2].values():
+            for configuration in configurations.values():
+                if configuration['analysisType'] != 'NNA':
+                    descriptor = self.registry.combined.get(configuration['analysisType'])
+                    if descriptor is None or getattr(descriptor.generate, 'optimization_cache_safe', False) is not True:
+                        return None
+                    callbacks.append((configuration['analysisType'], id(descriptor.generate), descriptor.fields,
+                        freeze(getattr(descriptor.generate, 'optimization_cache_version', None))))
+        versions = []
+        for code, model in self.models.items():
+            if not MarketAnalysisBuilder.model_cache_safe(model):
+                return None
+            weights = getattr(model, '_InferenceModel__model', None)
+            if weights is not None and any(value.is_inference() for value in weights.state_dict(keep_vars=True).values()):
+                return None
+            tensors = () if weights is None else tuple((name, id(value), value._version,
+                str(value.device), str(value.dtype), tuple(value.shape))
+                for name, value in weights.state_dict(keep_vars=True).items())
+            versions.append((code, id(model), tensors, freeze(getattr(model, 'optimization_cache_version', None)),
+                str(model.getDevice()), model.getNKlines(), freeze(model.getInputs()),
+                tuple(vars(model).get(name) for name in ('inference_precision', 'inference_dtype',
+                    '_input_compute_dtype', '_research_input_size'))))
+        return (score_group_key(resolved), tuple(versions), tuple(callbacks))
+
+    def _iter_group_chunks(self, parameter_groups, *, chunk_bars=43200, should_stop=None):
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError('Market builder cannot run concurrent or recursive calls.')
+        iterator = None
+        try:
+            resolved = tuple(self._resolve(parameters) for parameters in parameter_groups)
+            iterator = iter_score_group_chunks(self.raw, self.precisions, resolved,
+                models=self.models, registry=self.registry, precision=self.groups.analysis,
+                engine_precision=self.groups.engine, device=self.device, max_bytes=self.max_bytes,
+                include_depth=self.job['input'].get('considerSlippage', False),
+                partial_limit_fills=self.job['input'].get('partialLimitFills', False),
+                chunk_bars=chunk_bars, should_stop=should_stop, transform=self._transform)
+            yield from iterator
+        finally:
+            if iterator is not None:
+                iterator.close()
+            self.lock.release()
+
     def iter_chunks(self, parameters, *, chunk_bars=43200, should_stop=None):
         from ..optimization.streaming_market_analysis import StreamingMarketAnalysis
         if not self.lock.acquire(blocking=False):
@@ -371,7 +531,7 @@ def load_market(job, ipc, should_stop=None):
     eligible = supports_streaming({symbol:tuple(feature for feature in _dependencies(
         binding.features({}, width), settings[symbol], combined[symbol]) if feature.source != 'combined')
         for symbol, binding in bindings.items()}, models=models, analysis_parameters=settings, precision=groups.analysis)
-    stream = (job.get('kind') == 'optimization' and (end - start) // 60 > 43200 and
+    stream = (job.get('kind') == 'optimization' and
               job['_strategy'].continuation_safe and eligible)
     if (end - start) // 60 > 43200 and not stream:
         if (end - start) // 60 + 1 > market_available // 4096 // len(data['symbols']):

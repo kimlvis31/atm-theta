@@ -229,7 +229,8 @@ class SimulationObjective:
                  plan_callback = None, record_metrics = False, depth = None, consider_slippage = False,
                  timestamps = None, precision = None, partial_limit_fills = False, liquidity = None,
                  execution_scope = None, chunk_bars = 30*1440, market_stream = None,
-                 engine_precision = None, analysis_precision = None, inference_precision = None, strategy_parameter_precision = None):
+                 engine_precision = None, analysis_precision = None, inference_precision = None, strategy_parameter_precision = None,
+                 buffer_count = None):
         from ..simulation.gpu.engine import GPUSimulator
         self.space = space
         self.precisionGroups=resolve_precision_groups('optimization',precision,engine_precision=engine_precision,
@@ -244,6 +245,12 @@ class SimulationObjective:
         if type(chunk_bars) is not int or not 2 <= chunk_bars <= 30*1440:
             raise ValueError('chunk_bars must be an integer from two bars through thirty days.')
         self.chunkBars, self._chunk_cap, self.marketStream = chunk_bars, chunk_bars, market_stream
+        if buffer_count is not None and (type(buffer_count) is not int or buffer_count not in (1,2)):
+            raise ValueError('buffer_count must be None, one or two.')
+        self.bufferCount = buffer_count
+        self._selected_buffer_count = 1
+        self._family_width = 1
+        self.last_stream_diagnostics = None
         if market_stream is not None:
             if prices is not None or any(value is not None for value in (analysis,depth,timestamps,liquidity)):
                 raise ValueError('market_stream owns price, analysis, depth, timestamps and liquidity chunks.')
@@ -392,8 +399,8 @@ class SimulationObjective:
         # A legacy builder still materializes its full history. Never advertise
         # bounded preparation until the host-backed streaming provider is used.
         analysis_bars = total_bars if self._chunked and self.analysisBuilder is not None and self.marketStream is None else bars
-        analysisBytes = symbols * analysis_bars * features * analysisItem * concurrent_groups
-        largest = max(sizes)
+        analysisBytes = symbols * analysis_bars * features * analysisItem * concurrent_groups * self._family_width
+        largest = min(count,max(sizes)*self._family_width)
         # Candidate sort/gather, index map and score buffers scale with C*P;
         # simulation state scales with the largest group, never C*bars.
         groupingBytes = count * (len(self.space.specs) * candidate_item_size + 8 + 2 * 8)
@@ -436,7 +443,7 @@ class SimulationObjective:
                          (symbols*bars*3*itemSize if self.partialLimitFills else 0)+bars*8) if self.marketStream is not None else 0
         chunkCopies = (symbols*bars*((13*itemSize if self.considerSlippage else 0)+
                        (3*itemSize if self.partialLimitFills else 0))+bars*8) if self._chunked else 0
-        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + protectedCopies + workspace + checkpoint + executionCopy + overlapInputs + chunkCopies
+        additional = groupingBytes + simulationBytes + configurationBytes + analysisBytes + priceCopy * concurrent_groups + protectedCopies + workspace + checkpoint + executionCopy + overlapInputs*self._selected_buffer_count*self._family_width + chunkCopies
         windows = (total_bars+self.chunkBars-1)//self.chunkBars if self._chunked else 1
         return SimulationPlan(count, len(sizes), 0 if self.analysisBuilder is None and self.marketStream is None else len(sizes)*symbols*total_bars,
                               largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups,
@@ -472,6 +479,70 @@ class SimulationObjective:
         return dict(engine_precision=self.enginePrecision,analysis_precision=self.analysisPrecision,
             inference_precision=self.inferencePrecision,strategy_parameter_precision=self.strategyParameterPrecision)
 
+    def _advance_chunk(self, prepared, batch, state):
+        """Advance one candidate group's ledger, independently of analysis scheduling."""
+        continuation,consumed,previous = state['continuation'],state['consumed'],state['previous']
+        total = self._market_shape[1]
+        prices,features = prepared.prices,prepared.features
+        depth=getattr(prepared,'depth',None) if self.considerSlippage else None
+        liquidity=getattr(prepared,'liquidity',None) if self.partialLimitFills else None
+        times = getattr(prepared,'cuda_timestamps',None)
+        engine_dtype=torch.float64 if self.enginePrecision==64 else torch.float32
+        if isinstance(prices,torch.Tensor):prices=prices.to(engine_dtype)
+        if isinstance(depth,torch.Tensor):depth=depth.to(engine_dtype)
+        if isinstance(liquidity,torch.Tensor):liquidity=liquidity.to(engine_dtype)
+        if self.marketStream is not None:
+            stamps = tuple(prepared.timestamps)
+            rows = len(stamps)
+            if (tuple(prepared.symbols) != self.space.symbols or not rows or rows>self.chunkBars or
+                    (not consumed and rows<2) or consumed+rows>total or
+                    any(type(stamp) is not int or stamp%60 or stamp!=stamps[0]+index*60
+                        for index,stamp in enumerate(stamps)) or
+                    (previous is not None and stamps[0]!=previous+60)):
+                raise ValueError('Streamed market chunks must preserve symbol order and consecutive raw minutes.')
+            if (prices.shape != (len(self.space.symbols),rows,4) or
+                    features.shape[:2] != prices.shape[:2] or prices.device != self._stream_device or
+                    features.device != self._stream_device or prices.dtype != (torch.float64 if self.precisionGroups.engine_carrier==64 else torch.float32) or
+                    features.dtype != (torch.float64 if self.precisionGroups.analysis_carrier==64 else torch.float32)):
+                raise ValueError('Streamed prices and analysis must match their declared precision groups.')
+            if self.considerSlippage and (not isinstance(depth,torch.Tensor) or
+                    depth.shape != (len(self.space.symbols),rows,13) or depth.device != self._stream_device or
+                    depth.dtype != prices.dtype):
+                raise ValueError('Streamed slippage requires aligned CUDA engine-precision depth rows.')
+            if self.partialLimitFills and (not isinstance(liquidity,torch.Tensor) or
+                    liquidity.shape != (len(self.space.symbols),rows,3) or liquidity.device != self._stream_device or
+                    liquidity.dtype != prices.dtype):
+                raise ValueError('Streamed partial LIMIT fills require aligned CUDA engine-precision liquidity rows.')
+            if times is None:
+                times = torch.tensor(stamps,device=self._stream_device,dtype=torch.int64)
+            elif (times.device != self._stream_device or times.dtype != torch.int64 or
+                    times.shape != (rows,) or not torch.equal(times,torch.tensor(stamps,device=times.device))):
+                raise ValueError('Streamed device timestamps differ from the canonical minute grid.')
+            previous = stamps[-1]
+            if continuation is not None:
+                prices = torch.cat((continuation.last_prices[:,None],prices),dim=1)
+                features = torch.cat((continuation.last_analysis[:,None],features),dim=1)
+                times = torch.cat((continuation.last_timestamp,times))
+                if self.considerSlippage:
+                    depth = torch.cat((continuation.last_depth[:,None],depth),dim=1)
+                if self.partialLimitFills:
+                    liquidity = torch.cat((continuation.last_liquidity[:,None],liquidity),dim=1)
+        else:
+            rows = prepared.new_rows
+        consumed += rows
+        options = dict(continuation=continuation,return_continuation=consumed<total,
+            _allow_pipeline=False)
+        if times is not None: options['timestamps'] = times
+        if self.considerSlippage: options.update(consider_slippage=True,depth=depth)
+        if self.partialLimitFills: options.update(partial_limit_fills=True,liquidity=liquidity.to(prices.dtype).contiguous())
+        state['result'] = None
+        result = self.simulator.evaluate(prices,features,batch,self.configs,
+            initial_balance=self.initialBalance,strategy=self.strategy,precision=self.enginePrecision,
+            operation='optimization',**self._precision_options(),**options)
+        continuation = result.continuation
+        state.update(continuation=continuation,consumed=consumed,previous=previous,result=result)
+        return result
+
     def _evaluate_chunks(self, parameters, batch, should_stop):
         """Advance shared analysis once per group and every candidate's own ledger.
 
@@ -486,7 +557,12 @@ class SimulationObjective:
                 raise OptimizationCancelled('Parameter search was cancelled during a market chunk.')
         total = self._market_shape[1]
         if self.marketStream is not None:
-            iterator = iter(self.marketStream.iter_chunks(parameters,chunk_bars=self.chunkBars,should_stop=should_stop))
+            factory = lambda: self.marketStream.iter_chunks(parameters,chunk_bars=self.chunkBars,should_stop=should_stop)
+            if self._selected_buffer_count==2:
+                from .streaming_market_analysis import _AheadMarketChunks
+                iterator = _AheadMarketChunks(factory,self._stream_device,self.last_stream_diagnostics)
+            else:
+                iterator = iter(factory())
         else:
             analysis = self.analysis
             if self.analysisBuilder is not None:
@@ -505,71 +581,53 @@ class SimulationObjective:
         continuation = None
         consumed,previous = 0,None
         result = None
+        state = dict(continuation=None,consumed=0,previous=None,result=None)
         try:
             for prepared in iterator:
                 check()
-                prices,features = prepared.prices,prepared.features
-                depth=getattr(prepared,'depth',None) if self.considerSlippage else None
-                liquidity=getattr(prepared,'liquidity',None) if self.partialLimitFills else None
-                times = getattr(prepared,'cuda_timestamps',None)
-                engine_dtype=torch.float64 if self.enginePrecision==64 else torch.float32
-                if isinstance(prices,torch.Tensor):prices=prices.to(engine_dtype)
-                if isinstance(depth,torch.Tensor):depth=depth.to(engine_dtype)
-                if isinstance(liquidity,torch.Tensor):liquidity=liquidity.to(engine_dtype)
-                if self.marketStream is not None:
-                    stamps = tuple(prepared.timestamps)
-                    rows = len(stamps)
-                    if (tuple(prepared.symbols) != self.space.symbols or not rows or rows>self.chunkBars or
-                            (not consumed and rows<2) or consumed+rows>total or
-                            any(type(stamp) is not int or stamp%60 or stamp!=stamps[0]+index*60
-                                for index,stamp in enumerate(stamps)) or
-                            (previous is not None and stamps[0]!=previous+60)):
-                        raise ValueError('Streamed market chunks must preserve symbol order and consecutive raw minutes.')
-                    if (prices.shape != (len(self.space.symbols),rows,4) or
-                            features.shape[:2] != prices.shape[:2] or prices.device != self._stream_device or
-                            features.device != self._stream_device or prices.dtype != (torch.float64 if self.precisionGroups.engine_carrier==64 else torch.float32) or
-                            features.dtype != (torch.float64 if self.precisionGroups.analysis_carrier==64 else torch.float32)):
-                        raise ValueError('Streamed prices and analysis must match their declared precision groups.')
-                    if self.considerSlippage and (not isinstance(depth,torch.Tensor) or
-                            depth.shape != (len(self.space.symbols),rows,13) or depth.device != self._stream_device or
-                            depth.dtype != prices.dtype):
-                        raise ValueError('Streamed slippage requires aligned CUDA engine-precision depth rows.')
-                    if self.partialLimitFills and (not isinstance(liquidity,torch.Tensor) or
-                            liquidity.shape != (len(self.space.symbols),rows,3) or liquidity.device != self._stream_device or
-                            liquidity.dtype != prices.dtype):
-                        raise ValueError('Streamed partial LIMIT fills require aligned CUDA engine-precision liquidity rows.')
-                    if times is None:
-                        times = torch.tensor(stamps,device=self._stream_device,dtype=torch.int64)
-                    elif (times.device != self._stream_device or times.dtype != torch.int64 or
-                            times.shape != (rows,) or not torch.equal(times,torch.tensor(stamps,device=times.device))):
-                        raise ValueError('Streamed device timestamps differ from the canonical minute grid.')
-                    previous = stamps[-1]
-                    if continuation is not None:
-                        prices = torch.cat((continuation.last_prices[:,None],prices),dim=1)
-                        features = torch.cat((continuation.last_analysis[:,None],features),dim=1)
-                        times = torch.cat((continuation.last_timestamp,times))
-                        if self.considerSlippage:
-                            depth = torch.cat((continuation.last_depth[:,None],depth),dim=1)
-                        if self.partialLimitFills:
-                            liquidity = torch.cat((continuation.last_liquidity[:,None],liquidity),dim=1)
-                else:
-                    rows = prepared.new_rows
-                consumed += rows
-                options = dict(continuation=continuation,return_continuation=consumed<total,
-                    _allow_pipeline=False)
-                if times is not None: options['timestamps'] = times
-                if self.considerSlippage: options.update(consider_slippage=True,depth=depth)
-                if self.partialLimitFills: options.update(partial_limit_fills=True,liquidity=liquidity.to(prices.dtype).contiguous())
-                result = None  # Retain only the checkpoint, not the previous positions/statistics allocation.
-                result = self.simulator.evaluate(prices,features,batch,self.configs,
-                    initial_balance=self.initialBalance,strategy=self.strategy,precision=self.enginePrecision,
-                    operation='optimization',**self._precision_options(),**options)
-                continuation = result.continuation
-                del prepared,prices,features,depth,liquidity,times
+                if self.marketStream is not None and self._selected_buffer_count==1:
+                    self.last_stream_diagnostics['prepared_chunks'] += 1
+                    self.last_stream_diagnostics['consumed_chunks'] += 1
+                result = None
+                result = self._advance_chunk(prepared,batch,state)
+                continuation,consumed = state['continuation'],state['consumed']
+                del prepared
                 check()
             if consumed != total or result is None or continuation is not None:
                 raise ValueError('Streamed optimization did not cover every declared market bar.')
             return result
+        finally:
+            close = getattr(iterator,'close',None)
+            if callable(close): close()
+
+    def _evaluate_family(self, parameters, batches, should_stop):
+        """Consume one bounded analysis family with separate candidate ledgers."""
+        factory = lambda: self.marketStream.iter_group_chunks(parameters,chunk_bars=self.chunkBars,
+                                                               should_stop=should_stop)
+        if self._selected_buffer_count==2:
+            from .streaming_market_analysis import _AheadMarketChunks
+            iterator = _AheadMarketChunks(factory,self._stream_device,self.last_stream_diagnostics)
+        else:
+            iterator = iter(factory())
+        states = [dict(continuation=None,consumed=0,previous=None,result=None) for _ in batches]
+        try:
+            for prepared in iterator:
+                if should_stop is not None and should_stop(): raise OptimizationCancelled()
+                if not isinstance(prepared,(tuple,list)) or len(prepared)!=len(batches):
+                    raise ValueError('Grouped market chunks must retain every ordered analysis group.')
+                if self._selected_buffer_count==1:
+                    self.last_stream_diagnostics['prepared_chunks'] += 1
+                    self.last_stream_diagnostics['consumed_chunks'] += 1
+                if any(tuple(item.timestamps)!=tuple(prepared[0].timestamps) for item in prepared):
+                    raise ValueError('Grouped market chunks must share the exact timestamp boundary.')
+                for item,batch,state in zip(prepared,batches,states):
+                    if should_stop is not None and should_stop(): raise OptimizationCancelled()
+                    self._advance_chunk(item,batch,state)
+                del prepared,item
+            if any(state['consumed']!=self._market_shape[1] or state['result'] is None or
+                   state['continuation'] is not None for state in states):
+                raise ValueError('Grouped optimization did not cover every declared market bar.')
+            return tuple(state['result'] for state in states)
         finally:
             close = getattr(iterator,'close',None)
             if callable(close): close()
@@ -605,6 +663,23 @@ class SimulationObjective:
         else:
             groups = {(): list(range(len(candidates)))}
         sizes = [len(indices) for indices in groups.values()]
+        family_key = inspect.getattr_static(self.marketStream,'group_key',None)
+        grouped_chunks = inspect.getattr_static(self.marketStream,'iter_group_chunks',None)
+        if callable(family_key):
+            family_key = self.marketStream.group_key
+        families = {}
+        offset = 0
+        for key,indices in groups.items():
+            parameters = self._parameters(key)
+            family = family_key(parameters) if callable(family_key) and callable(grouped_chunks) else None
+            family = ('private',offset) if family is None else ('shared',family)
+            families.setdefault(family,[]).append((key,indices,offset,offset+len(indices),parameters))
+            offset += len(indices)
+        self._family_width = max(map(len,families.values()))
+        self._selected_buffer_count = (2 if self.marketStream is not None and self.bufferCount!=1 else 1)
+        self.last_stream_diagnostics = dict(selected_buffer_count=self._selected_buffer_count,
+            prepared_chunks=0,consumed_chunks=0,prefetched_chunks=0,max_pending_chunks=0,fallback_reason=None,
+            analysis_group_width=self._family_width)
         from ..simulation.gpu.engine import GPUSimulator
         concurrency = 2 if (not self._chunked and len(groups)>1 and type(self.simulator) is GPUSimulator and
             inspect.getattr_static(self.analysisBuilder,'overlap_safe',False) is True) else 1
@@ -633,17 +708,36 @@ class SimulationObjective:
             if callable(configure):
                 configure(1)
             if self._chunked and self.last_memory_budget_bytes is not None:
-                lower,upper = 2,self.chunkBars
-                best = None
-                while lower<=upper:
-                    middle = (lower+upper)//2
-                    self.chunkBars = middle
-                    proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
-                    if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
-                        best,lower = middle,middle+1
-                    else:
-                        upper = middle-1
-                self.chunkBars = 2 if best is None else best
+                maximum_width = self._family_width
+                def fit_family():
+                    lower,upper,best = 1,maximum_width,None
+                    while lower<=upper:
+                        self._family_width = (lower+upper)//2
+                        proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
+                        if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
+                            best,lower = self._family_width,self._family_width+1
+                        else:
+                            upper = self._family_width-1
+                    self._family_width = 1 if best is None else best
+                    return best
+                fitting = fit_family()
+                if fitting is None and self._selected_buffer_count==2:
+                    self._selected_buffer_count = 1
+                    fitting = fit_family()
+                self.last_stream_diagnostics.update(selected_buffer_count=self._selected_buffer_count,
+                    analysis_group_width=self._family_width,fallback_reason='available CUDA memory budget')
+                if fitting is None:
+                    lower,upper = 2,self.chunkBars
+                    best = None
+                    while lower<=upper:
+                        middle = (lower+upper)//2
+                        self.chunkBars = middle
+                        proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
+                        if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
+                            best,lower = middle,middle+1
+                        else:
+                            upper = middle-1
+                    self.chunkBars = 2 if best is None else best
             plan()
         checkStop()
         order = None
@@ -683,6 +777,26 @@ class SimulationObjective:
                          ('volatility', 'log_volatility'), ('tradeVolume', 'trade_volume'),
                          ('nTrades', 'trade_count'))}
                     self.best_metrics['nTrades'] = int(self.best_metrics['nTrades'])
+        if self.marketStream is not None and self._family_width>1:
+            for family in families.values():
+                for begin in range(0,len(family),self._family_width):
+                    checkStop()
+                    unit = family[begin:begin+self._family_width]
+                    batches = tuple(self.space.strategy_tensor(orderedCandidates[start:stop],self.names).to(calculationDtype)
+                                    for _,_,start,stop,_ in unit)
+                    results = (self._evaluate_family(tuple(item[4] for item in unit),batches,should_stop)
+                               if len(unit)>1 else (self._evaluate_chunks(unit[0][4],batches[0],should_stop),))
+                    for (_,indices,start,stop,_),batch,result in zip(unit,batches,results):
+                        groupScores = score_results(result,self.initialBalance,self.scoring)
+                        scores[start:stop] = groupScores
+                        capture((result,groupScores,indices,None,None,batch))
+                    del results,batches,result,batch,groupScores
+            checkStop()
+            if order is not None:
+                restored = torch.empty_like(scores)
+                restored[order] = scores
+                scores = restored
+            return scores
         start = 0
         prefetch = inspect.getattr_static(self.analysisBuilder,'prefetch_many',None)
         prefetch_keys = iter(groups) if callable(prefetch) and not self._chunked else None
@@ -707,12 +821,15 @@ class SimulationObjective:
                 checkStop()
                 batch = self.space.strategy_tensor(orderedCandidates[start:stop], self.names).to(calculationDtype)
                 checkStop()
-                options = {} if self.depth is None and not self.considerSlippage else {
-                    'depth':self.depth,'consider_slippage':self.considerSlippage}
-                if self.timestamps is not None:
-                    options['timestamps'] = self.timestamps
-                if self.partialLimitFills:
-                    options.update(partial_limit_fills=True,liquidity=self.liquidity.to(torch.float64 if self.enginePrecision==64 else torch.float32).contiguous())
+                options = {}
+                if not self._chunked:
+                    if self.depth is not None or self.considerSlippage:
+                        options.update(depth=self.depth,consider_slippage=self.considerSlippage)
+                    if self.timestamps is not None:
+                        options['timestamps'] = self.timestamps
+                    if self.partialLimitFills:
+                        options.update(partial_limit_fills=True,liquidity=self.liquidity.to(
+                            torch.float64 if self.enginePrecision==64 else torch.float32).contiguous())
                 stream = streams[group % len(streams)] if streams else None
                 if stream is not None:
                     stream.wait_stream(caller)
