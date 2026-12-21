@@ -45,7 +45,7 @@ def _prepare(engine, tables, preview):
     old_bytes = 0 if engine.previous_profile is None else engine.previous_profile.numel()*engine.previous_profile.element_size()
     fixed = (len(rows)+retained*2)*rows.shape[1]*16 + len(rows)*104 + old_bytes + 512
     if fixed > engine.max_bytes:
-        raise ValueError('IVP continuation input/output exceeds max_bytes')
+        raise ValueError('IVP GPU memory budget is insufficient; reduce gpuWorkload.chunkBars and rerun. Original error: IVP continuation input/output exceeds max_bytes')
     # One host transfer validates all rows of this job; no bar-wise validation.
     invalid = torch.stack((torch.isinf(rows).any(), (rows[:, 2:6] < 0).any(), (rows[:, 4] > rows[:, 3]).any())).cpu().tolist()
     if invalid[0]:
@@ -104,8 +104,8 @@ def _run_group(requests, preview, tile_limit):
         tile = min(tile_limit, max(1, 8000000//work), available//row_bytes, len(item['rows']))
         if tile < 1:
             if hasattr(engine, '_profile_limit') and engine._profile_limit < capacity*size*3+16+row_bytes:
-                raise ValueError('IVP CUDA profiles and peak workspace exceed max_profile_bytes')
-            raise ValueError('IVP continuation profiles and peak workspace exceed max_bytes')
+                raise ValueError('IVP GPU memory budget is insufficient; reduce gpuWorkload.chunkBars and rerun. Original error: IVP CUDA profiles and peak workspace exceed max_profile_bytes')
+            raise ValueError('IVP GPU memory budget is insufficient; reduce gpuWorkload.chunkBars and rerun. Original error: IVP continuation profiles and peak workspace exceed max_bytes')
         item.update(capacity=capacity, tile=tile)
         item['scratch_bytes'] = capacity*size*3+16+tile*row_bytes
         item['span'] = min(64, max(1, 8000000//work)) if tile == 1 else tile
@@ -198,7 +198,7 @@ def _run_bounded(requests, preview, tile_limit=64):
         # engine has committed, so retry starts at the same chronological state.
         error.__traceback__ = None
         if len(requests) == 1 and tile_limit == 1:
-            raise RuntimeError('IVP CUDA memory is insufficient for one job and its minimum profile workspace') from error
+            raise RuntimeError('IVP CUDA memory is insufficient for one job and its minimum profile workspace; reduce gpuWorkload.chunkBars and rerun') from error
     if len(requests) == 1:
         return _run_bounded(requests, preview, max(1, tile_limit//2))
     middle = len(requests)//2
@@ -211,7 +211,7 @@ def compute_ivp_many(requests, *, max_profile_bytes, max_output_bytes, precision
     work = []
     for klines, precisions, parameters in requests:
         if len(klines)*80 > max_output_bytes:
-            raise ValueError('IVP output exceeds max_output_bytes')
+            raise ValueError('IVP GPU memory budget is insufficient; reduce gpuWorkload.chunkBars and rerun. Original error: IVP output exceeds max_output_bytes')
         engine = StreamingIVP(parameters, precisions, precision=precision, device=klines.device,
             max_bytes=max_profile_bytes+max_output_bytes+klines.numel()*16+512)
         # Full-history input/output allocations have their own budget; profile

@@ -25,7 +25,7 @@ def _price_dtype(analysis_precision, engine_precision):
 
 def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval = 0,
                    precision = 64, device = 'cuda', max_bytes = None,
-                   analysis_parameters = None, models = None, include_depth = False, engine_precision = None):
+                   analysis_parameters = None, models = None, include_depth = False, engine_precision = None, workload = None):
     """Build [symbol, decision bar, OHLC/feature] CUDA inputs.
 
     Decisions occur at the raw simulation bar close. Higher interval indicators
@@ -93,7 +93,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     memory_plan = plan_market_memory(len(symbols),len(timestamps),
         {interval:len(groups) for interval,groups in interval_groups.items()},widths,features,
         precision=precision,price_bytes=8 if price_dtype==torch.float64 else 4,ivp=ivp,
-        include_depth=include_depth,max_bytes=max_bytes,models=models)
+        include_depth=include_depth,max_bytes=max_bytes,models=models,workload=workload)
     if not memory_plan['fits']:
         raise ValueError('Analysis input exceeds the configured memory budget: resident='+str(memory_plan['resident_bytes'])+
             ', preparation_peak='+str(memory_plan['preparation_peak_bytes'])+', feature_output='+str(memory_plan['feature_output_bytes'])+
@@ -180,6 +180,7 @@ def prepare_market(raw_by_symbol, precisions, features, *, simulation_interval =
     prepared = PreparedMarket(symbols, timestamps, torch.stack(price_outputs), states, precisions,
                           precision, max_bytes, analysis_parameters or {}, models or {},
                           torch.stack(depth_outputs) if depth_outputs else None,engine_precision)
+    prepared.workload = dict(workload or {})
     prepared.memory_plan = memory_plan
     return prepared
 

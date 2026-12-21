@@ -96,7 +96,7 @@ class StreamingNNA:
     Score conversion itself is stateless in the established score_nna kernel.
     """
     def __init__(self, precisions, features_by_symbol, *, analysis_parameters = None,
-                 models = None, precision = 64, device = 'cuda', max_bytes = None, engine_precision = None):
+                 models = None, precision = 64, device = 'cuda', max_bytes = None, engine_precision = None, workload = None):
         from .streaming import StreamingAnalysis
         from .market_memory import resolve_memory_budget
         from .precision import effective_analysis_precision
@@ -106,6 +106,7 @@ class StreamingNNA:
             raise ValueError('Streaming NNA requires CUDA; CPU fallback is disabled')
         self.dependencies, self.bindings, self.requests = _dependencies(
             features_by_symbol, models or {}, analysis_parameters or {})
+        self.workload = dict(workload or {})
         self.models, self.precision, self.max_bytes = models or {}, precision, max_bytes
         for symbol, requests in self.requests.items():
             if any(torch.device(model.getDevice()).type != 'cuda' for model in requests.values()):
@@ -117,7 +118,7 @@ class StreamingNNA:
             raise MemoryError('Streaming NNA retained windows exceed the memory budget')
         self.retained_bytes = retained * 3
         self.inputs = StreamingAnalysis(precisions, self.dependencies, precision = precision,
-                                       device = device, max_bytes = max_bytes // 2, engine_precision = engine_precision)
+                                       device = device, max_bytes = max_bytes // 2, engine_precision = engine_precision, workload=self.workload)
         self.history = {}
         self.last_batch_capacity = {}
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis/neural_network_analysis/analysis.cu'
@@ -268,7 +269,7 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                 window, fields = model.getNKlines(), 6 if legacy else len(model.getInputs())
                 research = getattr(model, '_research_inference', False) is True
                 capacity = (None if research else inference_batch_capacity(model,window,fields,
-                    max_bytes=self.max_bytes,device=prepared.prices.device))
+                    max_bytes=self.max_bytes,device=prepared.prices.device, batch_size=self.workload.get('nnaBatchSize', 128)))
                 # Only one retained history per model, even for multiple scores.
                 history_key = (symbol, code)
                 history = self.history.get(history_key, {})
@@ -354,7 +355,7 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
             if getattr(model, '_research_inference', False) is True:
                 job['capacity'] = inference_batch_capacity(model, model.getNKlines(),
                     6 if model.getInputs() is None else len(model.getInputs()), max_bytes=self.max_bytes,
-                    device=prepared.prices.device, reserved_bytes=reserved)
+                    device=prepared.prices.device, reserved_bytes=reserved, batch_size=self.workload.get('nnaBatchSize', 128))
             self.last_batch_capacity[job['history_key']] = job['capacity']
         from .nna_batch import infer_window_jobs
         infer_window_jobs(inference_jobs, should_stop=should_stop, infer=infer_windows,

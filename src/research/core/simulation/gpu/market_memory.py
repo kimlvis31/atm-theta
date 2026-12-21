@@ -24,7 +24,7 @@ def _integer_attribute(value,name):
 
 
 def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,price_bytes,
-                       ivp,include_depth,max_bytes,models=None):
+                       ivp,include_depth,max_bytes,models=None,workload=None):
     scalar = 8 if precision==64 else 4
     rows = sum(interval_rows.values())
     raw_bytes = symbols*bars*sum(widths.values())*scalar
@@ -91,8 +91,8 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
         fields = len(inputs) if inputs is not None else 6
         row = window*fields*40+8+extra
         budget = max(0,workspace//2-fixed)
-        capacity = min(128,budget//max(1,row))
-        nna_minimum = max(nna_minimum,fixed+row)
+        capacity = (workload or {}).get('nnaBatchSize',128)
+        nna_minimum = max(nna_minimum,fixed+capacity*row)
         nna_bytes = max(nna_bytes,fixed+capacity*row)
     if precision==64:prefix_intervals.update(ivp_prefix_intervals)
     # Both ends can be incomplete when the request starts inside a timeframe.

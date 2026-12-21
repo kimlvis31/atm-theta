@@ -21,9 +21,8 @@ def preview(engine, tables):
     per_row = total * (sum(tables[name].shape[1]*tables[name].element_size() for name in engine.required) + fields*item_bytes)
     per_row += engine.state.numel() * 8
     available = engine.max_bytes - count * fields * item_bytes
-    capacity = min(256, available // max(1, per_row * 3),
-                   2147483647 // max(1, total * max(width, fields)))
-    if capacity < 1:
+    capacity = min(256, count)
+    if capacity*per_row*3 > available or capacity*total*max(width,fields) > 2147483647:
         raise MemoryError('Forming indicator preview exceeds its memory budget')
     if not hasattr(engine, '_preview_kernel'):
         plugin = get_plugin(engine.analysis)

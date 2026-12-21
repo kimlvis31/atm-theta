@@ -66,7 +66,7 @@ class CombinedStreamingAnalysis:
     def __init__(self, precisions, features_by_symbol, *, configuration, registry,
                  models=None, analysis_parameters=None, precision=64, device='cuda',
                  max_bytes=None, include_depth=False, prediction_cache=None, callback_cache=None,
-                 parallelism=1,streams=None,engine_precision=None):
+                 parallelism=1,streams=None,engine_precision=None,workload=None):
         from common.market_analysis.combined_analysis import CombinedAnalysis
         from common.neural_networks.features import _fieldIndexes, validateInputs
         from .streaming import StreamingAnalysis
@@ -76,6 +76,7 @@ class CombinedStreamingAnalysis:
         max_bytes = resolve_memory_budget(max_bytes,device)
         self.features, self.engines, self.series, self.bindings = features_by_symbol, {}, {}, {}
         self.device, self.precision = torch.device(device), precision
+        self.workload = dict(workload or {})
         self.engine_precision = engine_precision
         self.dtype = torch.float64 if precision == 64 else torch.float32
         self.models, self.max_bytes = models or {}, max_bytes
@@ -185,7 +186,7 @@ class CombinedStreamingAnalysis:
                 'timestamp', 0, closed=False) for index in range(len(features), width))
         self.inputs = StreamingAnalysis(precisions, selected, models=self.models,
             analysis_parameters=analysis_parameters, precision=precision, device=device,
-            max_bytes=max_bytes, include_depth=include_depth,engine_precision=engine_precision)
+            max_bytes=max_bytes, include_depth=include_depth,engine_precision=engine_precision, workload=self.workload)
 
     @staticmethod
     def _cached_callback(callback, cache, symbol, code):
@@ -327,7 +328,7 @@ class CombinedStreamingAnalysis:
 
             jobs.append(dict(model=model, count=1, device=self.device, dtype=self.dtype,
                 capacity=inference_batch_capacity(model, model.getNKlines(), len(model.getInputs()),
-                    max_bytes=self.max_bytes, device=self.device, reserved_bytes=reserved),
+                    max_bytes=self.max_bytes, device=self.device, reserved_bytes=reserved, batch_size=self.workload.get('nnaBatchSize', 128)),
                 gather=gather, consume=consume))
         infer_window_jobs(jobs, should_stop=should_stop, infer=infer_windows)
         scores = {}
@@ -422,7 +423,7 @@ class CombinedStreamingAnalysis:
             rows = len(prepared.timestamps)
             if self._nna_models:
                 capacity = min(inference_batch_capacity(model,model.getNKlines(),len(model.getInputs()),
-                    max_bytes=self.max_bytes,device=self.device,reserved_bytes=reserved) for model in self._nna_models)
+                    max_bytes=self.max_bytes,device=self.device,reserved_bytes=reserved, batch_size=self.workload.get('nnaBatchSize', 128)) for model in self._nna_models)
                 # A dirty node may run at a pending deadline and at this row's
                 # update. Bound both snapshots for every configured NNA node.
                 rows = max(1, min(rows, capacity // max(1, 2*len(self._nna_models))))

@@ -426,7 +426,7 @@ def load_market(job, ipc, should_stop=None):
         binding = AnalysisParameterBinding(spec.features, market.get('analysisSettings', {}), combined)
         context = prepare_market(raw, precisions, preparationFeatures, precision = selectedPrecision,engine_precision=groups.engine,max_bytes = analysisLimit,
                                  include_depth = data.get('considerSlippage', False),
-                                 analysis_parameters = analysisParameters, models = models)
+                                 analysis_parameters = analysisParameters, models = models, workload=data.get('gpuWorkload', {}))
         history = MarketAnalysisBuilder(context, raw, registry=load_registry(job['project']),
                                         execution_scope=job.get('_executionScope'))
         job['_timestamps'] = torch.tensor(context.timestamps, dtype = torch.int64, device = context.prices.device)
@@ -495,7 +495,7 @@ def load_market(job, ipc, should_stop=None):
         from types import SimpleNamespace
         from ..simulation.gpu.pipeline import prepare_market
         context = prepare_market(raw, precisions, selectedFeatures, precision = selectedPrecision,engine_precision=groups.engine,max_bytes = analysisLimit,
-                                 include_depth = True, analysis_parameters = analysisParameters, models = models)
+                                 include_depth = True, analysis_parameters = analysisParameters, models = models, workload=data.get('gpuWorkload', {}))
         job['_depth'] = context.depth
         result = SimpleNamespace(prices = context.prices, features = context.build_features(
             {symbol: selectedFeatures for symbol in context.symbols}, should_stop = should_stop))
@@ -503,7 +503,7 @@ def load_market(job, ipc, should_stop=None):
         context.clear()
     else:
         result = build_analysis(raw, precisions, selectedFeatures, precision=selectedPrecision,engine_precision=groups.engine,max_bytes=analysisLimit,
-                                analysis_parameters = analysisParameters, models = models)
+                                analysis_parameters = analysisParameters, models = models, workload=data.get('gpuWorkload', {}))
     if hasattr(result, 'timestamps'):
         job['_timestamps'] = torch.tensor(result.timestamps, dtype = torch.int64, device = result.prices.device)
     if data.get('partialLimitFills', False):

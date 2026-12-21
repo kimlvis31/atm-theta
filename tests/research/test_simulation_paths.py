@@ -388,7 +388,7 @@ class GPUSimulationBufferTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             simulation.setGPUBufferCount(1)
 
-    def test_memory_pressure_falls_back_without_replaying_analysis(self):
+    def test_memory_pressure_stops_job_without_reducing_two_buffers(self):
         import torch
         from research.core.simulation.simulation import Simulation
         if not torch.cuda.is_available():
@@ -412,11 +412,11 @@ class GPUSimulationBufferTests(unittest.TestCase):
         # tensors, analysis continuation, orders and trading math stay native.
         with mock.patch('torch.cuda.mem_get_info', side_effect=memory_pressure):
             simulation.process()
-        _complete(simulation, ipc)
+        self.assertEqual(simulation.getStatus(), 'ERROR')
+        self.assertIn('not reduced automatically', simulation._Simulation__errorMsg)
         diagnostics = simulation.getGPUBufferDiagnostics()
-        self.assertEqual(diagnostics['actual'], 1)
-        self.assertIn('memory', diagnostics['fallback_reason'])
-        self.assertEqual(diagnostics['prepared_chunks'], 2)
+        self.assertEqual(diagnostics['actual'], 2)
+        self.assertIsNone(diagnostics['fallback_reason'])
         self.assertEqual(diagnostics['overlap_count'], 0)
 
 
@@ -1109,7 +1109,7 @@ class GPUFormingPrefixBudgetTests(unittest.TestCase):
                 with mock.patch('research.core.simulation.gpu.streaming_aggregate.forming_tables', return_value=sentinel) as generate:
                     result = owner._forming_tables(groups, 0, inputs, {}, {})
                 self.assertIs(result, sentinel)
-                generate.assert_called_once_with(owner, groups, 0, inputs, {}, {})
+                generate.assert_called_once_with(owner, groups, 0, inputs, {}, {}, arithmetic_dtype=None)
                 self.assertLessEqual(43200 * bytes_per_row + len(groups) * 6 * 8, budget)
                 if precision == 64:
                     self.assertGreater(43200 * bytes_per_row * 2, budget)
@@ -1122,8 +1122,9 @@ class GPUFormingPrefixBudgetTests(unittest.TestCase):
                 oversized = ((0, capacity + 1, 0, (capacity + 1) * 60),)
                 with mock.patch('research.core.simulation.gpu.streaming_aggregate.forming_tables', return_value=sentinel) as generate:
                     self.assertIs(owner._forming_tables(boundary, 0, inputs, {}, {}), sentinel)
-                    self.assertIsNone(owner._forming_tables(oversized, 0, inputs, {}, {}))
-                generate.assert_called_once_with(owner, boundary, 0, inputs, {}, {})
+                    with self.assertRaisesRegex(MemoryError,'Requested forming candle chunk exceeds memory budget; reduce gpuWorkload.chunkBars and rerun'):
+                        owner._forming_tables(oversized, 0, inputs, {}, {})
+                generate.assert_called_once_with(owner, boundary, 0, inputs, {}, {}, arithmetic_dtype=None)
 
     def test_bounded_tiles_match_full_prefixes_across_group_boundaries_and_carry(self):
         import torch

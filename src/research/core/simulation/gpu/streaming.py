@@ -248,7 +248,7 @@ class StreamingAnalysis:
 
     def __init__(self, precisions, features_by_symbol, *, precision = 64, device = 'cuda',
                  max_bytes = None, include_depth = False,
-                 models = None, analysis_parameters = None, engine_precision = None):
+                 models = None, analysis_parameters = None, engine_precision = None, workload = None):
         from .market_memory import resolve_memory_budget
         max_bytes = resolve_memory_budget(max_bytes,device)
         if precision not in (16, 32, 64) or max_bytes <= 0:
@@ -268,6 +268,7 @@ class StreamingAnalysis:
         self.symbols = tuple(features_by_symbol)
         self.precision, self.device, self.max_bytes = precision, device, max_bytes
         self.dtype = torch.float64 if precision == 64 else torch.float32
+        self.workload = dict(workload or {})
         self.engine_precision = engine_precision
         self.price_dtype = _price_dtype(precision,engine_precision)
         self.include_depth = include_depth
@@ -280,7 +281,7 @@ class StreamingAnalysis:
             from .streaming_nna import StreamingNNA
             self.nna = StreamingNNA(precisions, features_by_symbol, models=models,
                 analysis_parameters=analysis_parameters, precision=precision, device=device, max_bytes=max_bytes,
-                engine_precision=engine_precision)
+                engine_precision=engine_precision, workload=self.workload)
             # One ordinary producer owns both strategy and indirect NNA inputs.
             # Preserve model binding indices and append only the extra consumers.
             from .strategy_registry import FeatureSpec
@@ -659,7 +660,7 @@ class StreamingAnalysis:
             staging = kline.numel()*arithmetic_dtype.itemsize
             per_row += kline.shape[1]*(arithmetic_dtype.itemsize+8)
         if count*per_row+staging+len(groups)*6*8 > budget:
-            return None
+            raise MemoryError('Requested forming candle chunk exceeds memory budget; reduce gpuWorkload.chunkBars and rerun')
         from .streaming_aggregate import forming_tables
         return forming_tables(self, groups, prefix, inputs, sources, precisions,arithmetic_dtype=arithmetic_dtype)
 

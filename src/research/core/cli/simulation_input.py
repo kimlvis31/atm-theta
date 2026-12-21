@@ -15,7 +15,7 @@ from datetime import datetime
 
 _FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage',
            'assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations')
-_OPTIONAL_FIELDS=('device','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision','analysisExport','partialLimitFills')
+_OPTIONAL_FIELDS=('gpuWorkload','device','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision','analysisExport','partialLimitFills')
 _TARGETS = ('kline', 'depth', 'aggTrade', 'metric')
 _MASTERS = ('SMA', 'EMA', 'WMA', 'BOL', 'DMIxADX', 'IVP', 'MST', 'MFI', 'MMACD',
             'NES', 'NNA', 'PSAR', 'STS', 'SWING', 'TPD', 'VOL', 'WOI')
@@ -183,6 +183,13 @@ def _validate(data):
         _error('device', 'must be CPU or GPU')
     if 'analysisExport' in data and data['analysisExport'] is not False:
         _error('analysisExport', 'analysis export is no longer supported')
+    if 'gpuWorkload' in data:
+        if data.get('device','CPU')!='GPU':
+            _error('gpuWorkload','applies only to GPU simulation')
+        if data['gpuWorkload'] is None:
+            _error('gpuWorkload','must be a JSON object')
+        from research.core.simulation.gpu.precision import resolve_workload
+        resolve_workload(data['gpuWorkload'])
     result = copy.deepcopy(data)
     from research.core.simulation.inference_precision import resolve_inference_precision
     result['inferencePrecision'] = resolve_inference_precision(data.get('inferencePrecision'))

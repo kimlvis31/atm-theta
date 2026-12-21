@@ -7,6 +7,8 @@ import dataclasses
 from functools import wraps
 import hashlib
 import json
+import os
+import shutil
 import platform
 import inspect
 import subprocess
@@ -139,8 +141,13 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *
     model_dir = reference_dir/'models'
     model_dir.mkdir(exist_ok=True)
     model_path = model_dir/(MODEL_CODE+'.safetensors')
+    record_baseline = bool(os.environ.get('ATM_GPU_REGRESSION_BASELINE')) and not (reference_dir/'search_baseline.npz').exists()
+    if record_baseline and (reference_dir/'search_baseline.json').exists():
+        raise FileExistsError('Incomplete versioned search baseline; refusing regeneration')
     for name in ('search_candidates.npy','search_conditions.json','search_market.json',
                  'search_baseline.npz','search_baseline.json'):
+        if record_baseline and name.startswith('search_baseline.'):
+            continue
         if not (reference_dir/name).is_file():
             raise FileNotFoundError('Preserved search fixture required; never regenerate '+name)
     if not model_path.is_file():
@@ -173,9 +180,10 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *
     test.assertEqual(json.loads(conditions_path.read_text(encoding='utf-8')), conditions,
                      'Saved search settings/candidates/model differ; preserve both runs separately')
     baseline_path = reference_dir/'search_baseline.npz'
-    baseline_metadata = json.loads((reference_dir/'search_baseline.json').read_text(encoding='utf-8'))
-    test.assertEqual(_digest(baseline_path), baseline_metadata['sha256'], 'Saved baseline file is damaged')
-    test.assertEqual(_digest(conditions_path), baseline_metadata['conditions_sha256'])
+    if not record_baseline:
+        baseline_metadata = json.loads((reference_dir/'search_baseline.json').read_text(encoding='utf-8'))
+        test.assertEqual(_digest(baseline_path), baseline_metadata['sha256'], 'Saved baseline file is damaged')
+        test.assertEqual(_digest(conditions_path), baseline_metadata['conditions_sha256'])
     try:
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=project, text=True).strip()
         changes = subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=project)
@@ -343,6 +351,12 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *
                      stats=stats, candidate_indices=np.arange(count), inference_batch_rows=np.asarray(forward_calls, dtype=np.int64))
         comparisons = {}
         baseline_path = reference_dir/'search_baseline.npz'
+        if record_baseline:
+            with (output_dir/(prefix+'.npz')).open('rb') as source, baseline_path.open('xb') as target:
+                shutil.copyfileobj(source, target)
+            with (reference_dir/'search_baseline.json').open('x', encoding='utf-8') as target:
+                json.dump(dict(sha256=_digest(baseline_path), conditions_sha256=_digest(conditions_path),
+                    inference_calls=len(forward_calls)), target, indent=2, allow_nan=False)
         if baseline_path.exists():
             baseline_metadata = json.loads((reference_dir/'search_baseline.json').read_text(encoding='utf-8'))
             test.assertEqual(_digest(baseline_path), baseline_metadata['sha256'], 'Saved baseline file is damaged')
@@ -365,9 +379,29 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *
                         max_absolute_delta=float(np.max(np.abs(actual[finite]-expected[finite]))) if finite.any() else None,
                         max_relative_error_percent=float(relative.max()) if len(relative) else None,
                         zero_reference_changed=int(np.count_nonzero((expected==0) & (actual!=expected))))
-            comparison_reused = True
+            comparison_reused = not record_baseline
         else:
             raise FileNotFoundError('Preserved search baseline disappeared during execution')
+        if record_baseline:
+            comparisons = {}
+            reference_inference_calls = None
+        original_comparison = None
+        if os.environ.get('ATM_GPU_REGRESSION_BASELINE'):
+            original_dir = Path(__file__).resolve().parent/'result_gpu_regression'/'search'
+            original_path = original_dir/'search_baseline.npz'
+            original_metadata = json.loads((original_dir/'search_baseline.json').read_text(encoding='utf-8'))
+            original_hash = _digest(original_path)
+            test.assertEqual(original_hash,original_metadata['sha256'],'Original preserved search baseline is damaged')
+            test.assertEqual(_digest(original_dir/'search_conditions.json'),original_metadata['conditions_sha256'])
+            test.assertEqual(_digest(original_dir/'search_candidates.npy'),_digest(candidate_path))
+            with np.load(original_path,allow_pickle=False) as old:
+                original_comparison=dict(sha256=original_hash,path=str(original_path),
+                    best_index_before=int(old['order'][0]),best_index_after=int(order[0]),
+                    best_score_before=float(old['scores'][old['order'][0]]),best_score_after=float(scores[order[0]]),
+                    ranks_changed=int(np.count_nonzero(ranks!=old['ranks'])),
+                    max_rank_delta=int(np.max(np.abs(ranks-old['ranks']))),
+                    trades_changed=int(np.count_nonzero(trades!=old['trades'])),
+                    trade_count_delta=float(np.sum(trades-old['trades'])))
         memory.sample()
         peak_allocated, peak_reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
         elapsed = time.perf_counter()-tick
@@ -383,7 +417,8 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *
             buffer_count=buffer_count, buffer_diagnostics=objective.last_stream_diagnostics,
             model_sha256=model_hash, candidate_sha256=_digest(candidate_path), market_sha256=market_hash,
             inference_calls=len(forward_calls), inference_rows=sum(forward_calls),
-            reference_inference_calls=reference_inference_calls, inference_call_delta=len(forward_calls)-reference_inference_calls,
+            reference_inference_calls=reference_inference_calls, inference_call_delta=None if reference_inference_calls is None else len(forward_calls)-reference_inference_calls,
+            baseline_created=record_baseline, original_baseline_comparison=original_comparison,
             inference_cache_hits=None, inference_cache_misses=None,
             trades=int(trades[order[0]]), balance=float(balances[order[0]]), best_score=float(scores[order[0]]),
             best_index=int(order[0]), no_trade_candidate_fraction=float(np.mean(trades==0)),

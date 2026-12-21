@@ -151,7 +151,7 @@ def generate(intervalID, precisions, timestamp, klines, nSamples, analysisResult
     
     #[3]: MFI computation
     #---[3-1]: TP (Typical Price) & MF (Money Flow)
-    if any(kline[daIdx] is None for daIdx in (KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSEPRICE, KLINDEX_VOLBASE)):
+    if (kline[KLINDEX_HIGHPRICE] is None or kline[KLINDEX_LOWPRICE] is None or kline[KLINDEX_CLOSEPRICE] is None or kline[KLINDEX_VOLBASE] is None):
         tp = None
         mf = None
         tp_int_sum = None

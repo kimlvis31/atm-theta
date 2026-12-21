@@ -44,6 +44,62 @@ class AnalysisPrecisionNoticeTests(unittest.TestCase):
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_gpu_workload_is_preserved_for_simulation_and_optimization(self):
+        from copy import deepcopy
+        project=Path(__file__).resolve().parents[2]
+        for kind in ('simulation','optimization'):
+            data=dict(strategy='target',symbols={'BTCUSDT':{}},
+                data=dict(prices='prices.npy',analysis='analysis.npy'),
+                gpuWorkload=dict(chunkBars=720,bufferCount=2,nnaBatchSize=19))
+            if kind=='simulation':
+                data['parameters']=[[.5]]
+                data['gpuWorkload']={'nnaBatchSize':19}
+            else:
+                data['parameterSpecs']=[dict(name='scale',minimum=.25,maximum=.75)]
+                data['optimizer']={'batch_size':37}
+            with self.subTest(kind=kind), \
+                 mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name), \
+                 mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)):
+                job=gpu_jobs.prepare(project,'workload.json',kind)
+            self.assertEqual(job['input']['gpuWorkload'],data['gpuWorkload'])
+            if kind=='optimization':self.assertEqual(job['input']['optimizer']['batch_size'],37)
+
+    def test_full_history_simulation_rejects_inapplicable_chunk_and_buffer_settings(self):
+        from copy import deepcopy
+        project=Path(__file__).resolve().parents[2]
+        for workload in ({'chunkBars':720},{'bufferCount':2}):
+            data=dict(strategy='target',symbols={'BTCUSDT':{}},parameters=[[.5]],
+                data=dict(prices='prices.npy',analysis='analysis.npy'),gpuWorkload=workload)
+            with self.subTest(workload=workload), \
+                 mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name), \
+                 mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)), \
+                 self.assertRaisesRegex(ValueError,'full-history simulation'):
+                gpu_jobs.prepare(project,'workload.json','simulation')
+
+    def test_general_gpu_simulation_validation_preserves_workload_for_delivery(self):
+        import json
+        from research.core.cli.simulation_input import validate
+        project=Path(__file__).resolve().parents[2]
+        data=json.loads((project/'scripts/research/simulation/example.json').read_text(encoding='utf-8'))
+        data.update(device='GPU',gpuWorkload=dict(chunkBars=720,bufferCount=2,nnaBatchSize=19))
+        validated=validate(data)
+        self.assertEqual(validated['gpuWorkload'],data['gpuWorkload'])
+
+    def test_invalid_gpu_workload_is_rejected_for_both_job_paths(self):
+        from copy import deepcopy
+        project=Path(__file__).resolve().parents[2]
+        for kind in ('simulation','optimization'):
+            for workload in ({'chunkBars':1},{'bufferCount':3},{'nnaBatchSize':0},{'nnaBatchSize':True},{'unknown':1}):
+                data=dict(strategy='target',symbols={'BTCUSDT':{}},
+                    data=dict(prices='prices.npy',analysis='analysis.npy'),gpuWorkload=workload)
+                if kind=='simulation':data['parameters']=[[.5]]
+                else:data['parameterSpecs']=[dict(name='scale',minimum=.25,maximum=.75)]
+                with self.subTest(kind=kind,workload=workload), \
+                     mock.patch.object(gpu_jobs,'safe_path',side_effect=lambda root,name,suffix:Path(root)/name), \
+                     mock.patch.object(gpu_jobs,'read_json',side_effect=lambda path:deepcopy(data)), \
+                     self.assertRaisesRegex(ValueError,'gpuWorkload'):
+                    gpu_jobs.prepare(project,'workload.json',kind)
+
     def test_deprecated_memory_limit_is_ignored_and_not_reintroduced_by_prepare(self):
         from copy import deepcopy
         project=Path(__file__).resolve().parents[2]

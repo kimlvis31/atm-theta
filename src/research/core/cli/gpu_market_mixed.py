@@ -254,7 +254,7 @@ def dependency_group_key(resolved, *, models):
 def iter_score_group_chunks(raw, precisions, resolved_groups, *, models, registry,
                            precision, engine_precision, device, max_bytes,
                            include_depth=False, partial_limit_fills=False,
-                           chunk_bars=43200, should_stop=None, transform=None):
+                           chunk_bars=43200, should_stop=None, transform=None, workload=None):
     """Advance a memory-budgeted score family, sharing actual inference.
 
     Inputs are resolved (settings, feature declarations, combined configurations)
@@ -313,7 +313,7 @@ def iter_score_group_chunks(raw, precisions, resolved_groups, *, models, registr
     provider = StreamingMarketAnalysis(raw, precisions, features_by_symbol=selected,
         analysis_parameters=settings, models=models, registry=registry, combined=combined,
         precision=precision, engine_precision=engine_precision, device=device, max_bytes=max_bytes // 2,
-        include_depth=include_depth, partial_limit_fills=partial_limit_fills)
+        include_depth=include_depth, partial_limit_fills=partial_limit_fills, workload=workload)
     iterator = provider.iter_chunks(chunk_bars=chunk_bars, should_stop=should_stop)
     try:
         for prepared in iterator:
@@ -370,7 +370,7 @@ class SelectedMarketBuilder:
             preparation = _preparation_features(feature for symbol in self.symbols for feature in
                                 _dependencies(features[symbol], settings[symbol], combined[symbol]))
             self.context = prepare_market(raw, precisions, preparation, precision=self.groups.analysis,engine_precision=self.groups.engine,
-                max_bytes=max_bytes, analysis_parameters=settings, models=models,
+                max_bytes=max_bytes, analysis_parameters=settings, models=models, workload=job['input'].get('gpuWorkload', {}),
                 include_depth=job['input'].get('considerSlippage', False))
             self.history = MarketAnalysisBuilder(self.context, raw, registry=registry,
                 combined=combined, execution_scope=job.get('_executionScope'))
@@ -490,7 +490,7 @@ class SelectedMarketBuilder:
                 engine_precision=self.groups.engine, device=self.device, max_bytes=self.max_bytes,
                 include_depth=self.job['input'].get('considerSlippage', False),
                 partial_limit_fills=self.job['input'].get('partialLimitFills', False),
-                chunk_bars=chunk_bars, should_stop=should_stop, transform=self._transform)
+                chunk_bars=chunk_bars, should_stop=should_stop, transform=self._transform, workload=self.job['input'].get('gpuWorkload', {}))
             yield from iterator
         finally:
             if iterator is not None:
@@ -507,7 +507,7 @@ class SelectedMarketBuilder:
                 analysis_parameters=settings, models=self.models, registry=self.registry, combined=combined,
                 precision=self.groups.analysis,engine_precision=self.groups.engine,device=self.device,max_bytes=self.max_bytes,
                 include_depth=self.job['input'].get('considerSlippage', False),
-                partial_limit_fills=self.job['input'].get('partialLimitFills', False))
+                partial_limit_fills=self.job['input'].get('partialLimitFills', False), workload=self.job['input'].get('gpuWorkload', {}))
             iterator = provider.iter_chunks(chunk_bars=chunk_bars, should_stop=should_stop)
             try:
                 for prepared in iterator:

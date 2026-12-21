@@ -114,7 +114,7 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuChunkDays = 30):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuChunkDays = 30, gpuWorkload = None):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
@@ -151,6 +151,11 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__considerSlippage               = considerSlippage
         if type(partialLimitFills) is not bool:
             raise ValueError('partialLimitFills must be a boolean')
+        if gpuWorkload is not None and self.__device != 'GPU':
+            raise ValueError('gpuWorkload applies only to GPU simulation')
+        if self.__device == 'GPU':
+            from .gpu.precision import resolve_workload
+            self.__gpuWorkload = resolve_workload(gpuWorkload,chunk_bars=gpuChunkDays*1440)
         self.__partialLimitFills = partialLimitFills
         self.__partialLimitUsed = {}
         self.__assets_def                     = assets
@@ -454,7 +459,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             try:
                 self.__initializeGPUReplay()
             except Exception as error:
-                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error) + (' GPU memory is insufficient. Adjust gpuWorkload and run again; settings were not reduced automatically.' if type(error).__name__=='OutOfMemoryError' else ''))
                 return
         self.__sendMarketDataFetchRequests()
         self.__nextAnalysisTarget = self.__simulationRange[0]
@@ -548,7 +553,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         #[2]: Fetch Range Determination
         if self.__device == 'GPU' and self.__gpuStreaming:
             range_beg = sRange[0] if nfp is None else nfp
-            range_end = min(range_beg + self.__gpuChunkDays * 86400 - 1, self.__lastAnalysisTarget - 1)
+            range_end = min(range_beg + self.__getGPUWorkload()['chunkBars'] * 60 - 1, self.__lastAnalysisTarget - 1)
             self.__data_nextFetchPoint = range_end + 1 if range_end < self.__lastAnalysisTarget - 1 else None
         else:
             if nfp is None:
@@ -723,7 +728,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                     if self.__device != 'GPU':
                         raise
                     self.__releaseGPUInputs()
-                    self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+                    self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error) + (' GPU memory is insufficient. Adjust gpuWorkload and run again; settings were not reduced automatically.' if type(error).__name__=='OutOfMemoryError' else ''))
                     return
                 del dfGroups[dfgID_min]
 
@@ -732,7 +737,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 self.__processGPUReplay()
             except Exception as error:
                 self.__releaseGPUInputs()
-                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error))
+                self.__raiseSimulationError(errorCause='GPU_REPLAY_ERROR: ' + str(error) + (' GPU memory is insufficient. Adjust gpuWorkload and run again; settings were not reduced automatically.' if type(error).__name__=='OutOfMemoryError' else ''))
             return
 
         #[3]: Simulation Processing

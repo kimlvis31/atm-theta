@@ -89,12 +89,10 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
             engine = IndicatorContinuation(analysis_type, parameters, context.precisions[symbol],
                 precision=context.precision, device=device, max_bytes=budget)
     except MemoryError:
-        # A large lookback may fit the original single-prefix cache but not a
-        # continuation's retained inputs/outputs. Preserve that established path.
-        return None
+        raise
     except ValueError as error:
         if analysis_type == 'IVP' and 'exceeds max_bytes' in str(error):
-            return None
+            raise MemoryError(str(error)) from error
         raise
     def check_stop():
         if should_stop is not None and should_stop():
@@ -105,11 +103,10 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
     width = sum(_TABLE_COLUMNS[name] for name in required)
     # Reserve input/output/state copies and retain finite history. Each engine
     # also checks its own profile/preview workspace before allocating it.
-    seed_capacity = budget // max(1, 4 * (width + fields) * item_size) - engine.lookback
-    if seed_capacity < 1:
-        return None
-    seed_capacity = min(4096, seed_capacity)
-    capacity = min(128, max(1, budget // max(1, 8 * (width + fields) * 8)))
+    seed_capacity = min(4096, len(context.timestamps))
+    capacity = min(128, len(indices))
+    if (seed_capacity+engine.lookback)*4*(width+fields)*item_size > budget or capacity*8*(width+fields)*8 > budget:
+        raise MemoryError('Requested NNA indicator windows exceed memory budget; reduce workload and rerun')
     result = torch.empty(len(indices),dtype=getattr(context,'dtype',torch.float64 if context.precision==64 else torch.float32),
                          device=context.prices.device)
     groups = {}
@@ -262,10 +259,7 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                 forming = _forming_analysis_windows(context, symbol, interval, analysis_type, parameters, field,
                     indices, current, openings, bases, should_stop=should_stop)
             except MemoryError:
-                # Some long lookbacks fit a single original prefix but not a
-                # batched continuation/preview workspace. Its local state has
-                # not been published; retain the established bounded path.
-                forming = None
+                raise
             if forming is not None:
                 output[:, -1, column] = forming
                 continue
@@ -366,10 +360,10 @@ def inference_batch_capacity(model, window, fields, *, max_bytes, device,
         # weights are already resident and excluded by the free-VRAM check.
         fixed = getattr(model,'inference_workspace_fixed_bytes',0)
         budget = min(max_bytes // 2 - reserved_bytes - fixed, int(free * .75) - fixed)
-    capacity = min(batch_size, max(0, budget) // row_bytes)
-    if capacity < 1:
-        raise MemoryError('GPU NNA window requires ' + str(row_bytes) +
-                          ' bytes per row; available batch memory budget is ' + str(max(0, budget)) + ' bytes')
+    capacity = batch_size
+    if capacity * row_bytes > max(0, budget):
+        raise MemoryError('Requested GPU NNA batchSize=' + str(batch_size) + ' requires ' + str(batch_size * row_bytes) +
+                          ' bytes; available batch memory budget is ' + str(max(0, budget)) + ' bytes')
     return capacity
 
 
@@ -438,6 +432,7 @@ extern "C" __global__ void prepare_legacy_nna(const double* windows,const long l
 
 
 def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
+    batch_size = getattr(context, 'workload', {}).get('nnaBatchSize', batch_size)
     code = params.get('nnCode')
     model = context.models.get(code)
     if model is None:
@@ -456,9 +451,8 @@ def _market_nna_configuration(context, params, batch_size, max_batch_bytes):
             device=context.prices.device,batch_size=batch_size,reserved_bytes=len(context.timestamps)*6)
         return model,capacity
     max_batch_bytes = min(max_batch_bytes, context.max_bytes // 8)
-    capacity = min(batch_size, max_batch_bytes // (window * fields * 24 + 8 +
-        getattr(model, 'inference_workspace_bytes_per_row', 0)))
-    if capacity < 1:
+    capacity = batch_size
+    if capacity * (window * fields * 24 + 8 + getattr(model, 'inference_workspace_bytes_per_row', 0)) > max_batch_bytes:
         raise MemoryError('GPU NNA window exceeds batch memory budget')
     return model, capacity
 
@@ -537,7 +531,7 @@ def precompute_market_nna_predictions_many(context, requests, *, should_stop=Non
         if getattr(model, '_research_inference', False) is True:
             job['capacity'] = min(job['capacity'], inference_batch_capacity(model, model.getNKlines(),
                 6 if model.getInputs() is None else len(model.getInputs()), max_bytes=context.max_bytes//2,
-                device=device, batch_size=batch_size, reserved_bytes=reserved))
+                device=device, batch_size=getattr(context,'workload',{}).get('nnaBatchSize',batch_size), reserved_bytes=reserved))
     infer_window_jobs(jobs, should_stop=should_stop)
     return results
 

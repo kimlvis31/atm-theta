@@ -178,3 +178,23 @@ __device__ __forceinline__ bool theta_half_CMP(float a,float b) {
 def require_precision(kind, precision = None, device = 'cuda'):
     from .capability import require_precision as require
     return require(kind, precision, device = device)
+
+
+def resolve_workload(value=None, *, chunk_bars=30*1440):
+    """Validate the shared GPU workload format without importing CUDA libraries."""
+    if value is None:
+        value = {}
+    if type(value) is not dict:
+        raise ValueError('gpuWorkload must be an object')
+    unknown = set(value)-{'chunkBars','bufferCount','nnaBatchSize'}
+    if unknown:
+        raise ValueError('Unknown gpuWorkload fields: '+', '.join(sorted(unknown)))
+    result = dict(chunkBars=chunk_bars, bufferCount=None, nnaBatchSize=128)
+    result.update(value)
+    if type(result['chunkBars']) is not int or not 2<=result['chunkBars']<=30*1440:
+        raise ValueError('gpuWorkload.chunkBars must be an integer from 2 to 43200')
+    if result['bufferCount'] is not None and (type(result['bufferCount']) is not int or result['bufferCount'] not in (1,2)):
+        raise ValueError('gpuWorkload.bufferCount must be null, one or two')
+    if type(result['nnaBatchSize']) is not int or result['nnaBatchSize']<1:
+        raise ValueError('gpuWorkload.nnaBatchSize must be a positive integer')
+    return result

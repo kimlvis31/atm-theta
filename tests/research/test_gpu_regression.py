@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -86,16 +87,43 @@ def _directory(name):
 
 
 def _worker(test, phase, output):
+    baseline = os.environ.get('ATM_GPU_REGRESSION_BASELINE')
+    if baseline is not None and not re.fullmatch(r'[a-z][a-z0-9_]{0,63}', baseline):
+        raise ValueError('Invalid ATM_GPU_REGRESSION_BASELINE version')
+    baseline_root = ROOT/'baselines'/baseline if baseline else ROOT
     with Market(DEFAULT_ARCHIVE) as market:
         if phase.startswith('search'):
             from test_optimizer_scale import run_regression_search
-            reference = ROOT/'search'
-            reference.mkdir(exist_ok=True)
+            reference = baseline_root/'search'
+            reference.mkdir(parents=True, exist_ok=True)
+            if baseline:
+                for name in ('search_candidates.npy', 'search_conditions.json', 'search_market.json'):
+                    source, target = ROOT/'search'/name, reference/name
+                    if not target.exists():
+                        with source.open('rb') as src, target.open('xb') as dst:
+                            shutil.copyfileobj(src, dst)
+                    if _digest(source) != _digest(target):
+                        raise ValueError('Versioned search fixture differs: '+name)
+                models = reference/'models'
+                models.mkdir(exist_ok=True)
+                for source in (ROOT/'search'/'models').glob('*.safetensors'):
+                    target = models/source.name
+                    if not target.exists():
+                        with source.open('rb') as src, target.open('xb') as dst:
+                            shutil.copyfileobj(src, dst)
+                    if _digest(source) != _digest(target):
+                        raise ValueError('Versioned search model differs')
             return run_regression_search(test, market, output, reference, int(phase[-1]),
                                          buffer_count=_buffer_count())
         from gpu_regression_simulation import run_regression_simulation
-        refs = ROOT/'references'
-        refs.mkdir(exist_ok=True)
+        refs = baseline_root/'references'
+        refs.mkdir(parents=True, exist_ok=True)
+        if baseline:
+            reference = refs/'cpu'
+            reference.mkdir(exist_ok=True)
+            mode, days = ('CPU', 30) if phase == 'cpu' else ('GPU64', int(phase[-1]))
+            return run_regression_simulation(test, market, output, reference, mode, days,
+                buffer_count=_buffer_count(), allow_record=phase == 'cpu')
         bundles = list(refs.glob('*/simulation_reference.json'))
         if len(bundles) > 1:
             raise ValueError('More than one published CPU baseline')
@@ -129,6 +157,7 @@ def _inventory():
             model=_digest(MODEL), market=market.archive_id, symbols=list(market.markets),
             start=market.start, history=market.history_start, bars=market.bars, search_bars=10080,
             candidates=52000, repeats=1, warmup_runs=0, phases=list(_phases()),
+            baseline=os.environ.get('ATM_GPU_REGRESSION_BASELINE'),
             buffer_count=_buffer_count(),buffer_wait_timings=os.environ.get('ATM_GPU_BUFFER_TIMINGS')=='confirm')
 
 

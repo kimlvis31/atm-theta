@@ -48,8 +48,15 @@ def _load_external_inputs(project, symbol, configuration, fields, start, end):
 
 
 class Simulation:
+    def __getGPUWorkload(self):
+        from .gpu.precision import resolve_workload
+        value=dict(getattr(self,'_Simulation__gpuWorkload',{}) or {})
+        if hasattr(self,'_Simulation__gpuBufferCount'):
+            value['bufferCount']=self.__gpuBufferCount
+        return resolve_workload(value,chunk_bars=getattr(self,'_Simulation__gpuChunkDays',30)*1440)
+
     def setGPUBufferCount(self, count):
-        """Private benchmark control; production selects buffers automatically."""
+        """Select the GPU buffer count before starting the simulation."""
         if count is not None and (type(count) is not int or count not in (1, 2)):
             raise ValueError('GPU buffer count must be None, 1 or 2')
         if getattr(self, '_Simulation__gpuSettings', None) is not None:
@@ -241,12 +248,7 @@ class Simulation:
             required = int((inputs['allocated_growth'] + inputs['event_bytes']) * ratio) + inputs['event_bytes']
             free, _ = torch.cuda.mem_get_info()
             if required > free * .8:
-                self.__gpuBufferDiagnostics.update(actual=1, fallback_reason='insufficient free CUDA memory for two buffers')
-                self.__gpuPending = None
-                self.__consumeGPUBuffer(previous, previous_end, False)
-                # Resume the established single-buffer path on the next tick.
-                self.__data_raw, self.__gpuPreparedEnd = raw, end
-                return
+                raise MemoryError('GPU replay memory is insufficient for the configured two buffers. Adjust gpuWorkload.bufferCount or chunkBars and run again; settings were not reduced automatically.')
             slot = 1 - previous[2]
             # Only analysis runs on this worker. Account-dependent strategy,
             # fills, reports and their monitoring hooks remain on the main thread.
@@ -383,13 +385,13 @@ class Simulation:
             self.__gpuAnalysis = CombinedStreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
                 features_by_symbol, configuration=combined, registry=registry, models=models,
                 analysis_parameters=analysis_parameters, precision=precision_groups.analysis,
-                engine_precision=precision_groups.engine)
+                engine_precision=precision_groups.engine,workload=self.__getGPUWorkload())
             self.__gpuStreaming = True
         self.__gpuContinuation = None
         self.__gpuReportState = None
         self.__gpuTail = None
         self.__gpuPreparedEnd = None
-        requested = getattr(self, '_Simulation__gpuBufferCount', None)
+        requested = self.__getGPUWorkload()['bufferCount']
         self.__gpuBufferDiagnostics = dict(requested=requested, actual=1 if requested == 1 else 2,
             fallback_reason=None, prepared_chunks=0, overlap_count=0)
         self.__gpuPending = None
@@ -405,6 +407,8 @@ class Simulation:
                 close_transport()
         self.closeMarketTransport = close_gpu_transport
         if not self.__gpuStreaming:
+            if requested == 2:
+                raise ValueError('gpuWorkload.bufferCount=2 requires streaming analysis; select one buffer for this simulation')
             self.__gpuBufferDiagnostics.update(actual=1, fallback_reason='non-streaming analysis')
         if not self.__gpuStreaming:
             import psutil
@@ -465,7 +469,7 @@ class Simulation:
                 self.__gpuAnalysis = StreamingAnalysis({s:d['precisions'] for s,d in definitions.items()},
                     settings['features_by_symbol'], precision=precision_groups.analysis,
                     max_bytes=analysis_budget, include_depth=False,
-                    models=models, analysis_parameters=analysis_parameters,engine_precision=precision_groups.engine)
+                    models=models, analysis_parameters=analysis_parameters,engine_precision=precision_groups.engine,workload=self.__getGPUWorkload())
             if settings.get('combined') and hasattr(self.__gpuAnalysis, 'inputs'):
                 self.__gpuAnalysis.max_bytes = analysis_budget
                 self.__gpuAnalysis.inputs.max_bytes = analysis_budget
@@ -475,13 +479,13 @@ class Simulation:
             if all(features == settings['features'] for features in feature_groups.values()):
                 prepared = build_analysis(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
                     settings['features'], precision=precision_groups.analysis, max_bytes=analysis_budget,
-                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine)
+                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine,workload=self.__getGPUWorkload())
             else:
                 from .gpu.pipeline import prepare_market, PreparedAnalysis
                 context = prepare_market(replay_raw, {s:d['precisions'] for s,d in definitions.items()},
                     tuple(feature for features in feature_groups.values() for feature in features),
                     precision=precision_groups.analysis, max_bytes=analysis_budget,
-                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine)
+                    analysis_parameters=analysis_parameters, models=models,engine_precision=precision_groups.engine,workload=self.__getGPUWorkload())
                 try:
                     prepared = PreparedAnalysis(context.symbols, context.timestamps, context.prices,
                                                 context.build_features(feature_groups))

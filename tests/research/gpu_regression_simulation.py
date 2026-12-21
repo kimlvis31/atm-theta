@@ -846,7 +846,7 @@ def _differences(left, right, path='result', limit=64):
     return differences
 
 
-def run_regression_simulation(test, market, output_dir, reference_dir, mode, chunk_days, *, buffer_count=1):
+def run_regression_simulation(test, market, output_dir, reference_dir, mode, chunk_days, *, buffer_count=1, allow_record=False):
     """Reuse preserved CPU output, or compare an actual GPU64 replay to it."""
     from common.comm import ipc
     from gpu_full_market_config import fullMarketRegistry
@@ -865,8 +865,11 @@ def run_regression_simulation(test, market, output_dir, reference_dir, mode, chu
         raise ValueError('Use separate simulation output and CPU reference directories')
     os.environ['ATM_RESEARCH_FULL_OBSERVER'] = 'confirm'
     request = _request(market)
-    identity = _identity(market, request, reference_dir, record=False)
     bundle_path = reference_dir/'simulation_reference.json'
+    record = allow_record and mode == 'CPU' and not bundle_path.exists()
+    if record and any(reference_dir.iterdir()):
+        raise FileExistsError('Incomplete CPU baseline retained; refusing to regenerate it')
+    identity = _identity(market, request, reference_dir, record=record)
     bundle = None
     if bundle_path.is_file():
         bundle = json.loads(bundle_path.read_text(encoding='utf-8'))
@@ -889,7 +892,7 @@ def run_regression_simulation(test, market, output_dir, reference_dir, mode, chu
                 reference_reused=True, reference=str(bundle_path))
             _write(output_dir/'measurement.json',reused)
             return _json_value(reused)
-    else:
+    elif not record:
         raise FileNotFoundError('Preserved CPU bundle is required; regression never regenerates it')
     if (output_dir/'measurement.json').exists() or (reference_dir/'cpu_reference.npy').exists() and mode=='CPU':
         raise FileExistsError('Refusing to overwrite an existing or interrupted replay; retain it and choose a fresh directory')

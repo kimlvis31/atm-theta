@@ -14,6 +14,23 @@ PRECISIONS = {'price': 5, 'quantity': 4, 'quote': 5}
 
 
 class StreamingEligibilityTests(unittest.TestCase):
+    def test_ivp_oom_halves_groups_then_tiles_and_reports_minimum_failure(self):
+        from research.core.simulation.gpu import streaming_ivp
+        calls=[]
+        def bounded(requests,preview,tile):
+            calls.append((tuple(requests),tile))
+            if len(requests)>1 or tile>16:
+                raise torch.cuda.OutOfMemoryError('injected IVP allocation pressure')
+            return list(requests)
+        with mock.patch.object(streaming_ivp,'_run_group',side_effect=bounded):
+            self.assertEqual(streaming_ivp._run_bounded([1,2],False),[1,2])
+        self.assertEqual(calls,[((1,2),64),((1,),64),((1,),32),((1,),16),
+                                ((2,),64),((2,),32),((2,),16)])
+        with mock.patch.object(streaming_ivp,'_run_group',side_effect=torch.cuda.OutOfMemoryError('minimum')) as run:
+            with self.assertRaisesRegex(RuntimeError,'minimum profile workspace.*chunkBars'):
+                streaming_ivp._run_bounded([1],False)
+        self.assertEqual([call.args[2] for call in run.call_args_list],[64,32,16,8,4,2,1])
+
     def test_common_analysis_minimum_preserves_fp64_and_independent_coefficients(self):
         from research.core.simulation.gpu.precision import (effective_analysis_precision,
                                                            resolve_precision_groups)
@@ -134,6 +151,58 @@ def cudaTables(tables, precision = 64):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class GPUStreamingAnalysisTests(unittest.TestCase):
+    def test_ivp_oom_retry_commits_each_chronological_row_only_once(self):
+        from research.core.simulation.gpu import streaming_ivp
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters=dict(nSamples=5,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        tables=cudaTables(marketRows(bars=24,missing=True))
+        expected=StreamingIVP(parameters,PRECISIONS,precision=64,device='cuda',max_bytes=64*1024*1024)
+        actual=StreamingIVP(parameters,PRECISIONS,precision=64,device='cuda',max_bytes=64*1024*1024)
+        expected_output=expected.advance(tables)
+        original=streaming_ivp._run_group
+        attempts=[]
+        def fail_after_private_work(requests,preview,tile):
+            result=original(requests,preview,tile)
+            attempts.append(tile)
+            self.assertEqual(actual.processed,0)
+            if len(attempts)==1:
+                raise torch.cuda.OutOfMemoryError('injected after private IVP work')
+            return result
+        with mock.patch.object(streaming_ivp,'_run_group',side_effect=fail_after_private_work):
+            output=actual.advance(tables)
+        self.assertEqual(attempts,[64,32])
+        self.assertEqual(actual.processed,24)
+        for name in expected_output:
+            torch.testing.assert_close(output[name],expected_output[name],rtol=0,atol=0,equal_nan=True)
+        for name in ('metadata_state','previous_profile','profile_metadata','tail'):
+            torch.testing.assert_close(getattr(actual,name),getattr(expected,name),rtol=0,atol=0,equal_nan=True)
+
+    def test_ivp_profile_budget_selects_smaller_tiles_before_allocation(self):
+        from research.core.simulation.gpu import streaming_ivp
+        from research.core.simulation.gpu.ivp import StreamingIVP
+        parameters=dict(nSamples=5,gammaFactor=.1,deltaFactor=1.,prominence=.01,distance=2,height=0.)
+        tables=cudaTables(marketRows(bars=24,missing=True))
+        def engine():
+            return StreamingIVP(parameters,PRECISIONS,precision=64,device='cuda',max_bytes=64*1024*1024)
+        original=streaming_ivp._descriptors
+        observed=[]
+        def capture(items):
+            observed.extend((item['capacity'],item['tile']) for item in items if 'tile' in item)
+            return original(items)
+        with mock.patch.object(streaming_ivp,'_descriptors',side_effect=capture):
+            expected=engine().advance(tables)
+        capacity=max(value[0] for value in observed)
+        bounded=engine()
+        bounded._profile_limit=capacity*8*3+16+capacity*(2*8+7)+4
+        observed.clear()
+        with mock.patch.object(streaming_ivp,'_descriptors',side_effect=capture):
+            actual=bounded.advance(tables)
+        self.assertTrue(observed)
+        self.assertTrue(all(tile==1 for _,tile in observed))
+        self.assertEqual(bounded.processed,24)
+        for name in expected:
+            torch.testing.assert_close(actual[name],expected[name],rtol=0,atol=0,equal_nan=True)
+
     def test_ivp_profile_metadata_and_previews_survive_chunk_boundaries(self):
         from research.core.simulation.gpu.ivp import StreamingIVP
         parameters = {'nSamples': 5, 'gammaFactor': .1, 'deltaFactor': 1.,
@@ -620,9 +689,12 @@ extern "C" __global__ void test_round(const double *values,double *output,int co
                     torch.testing.assert_close(inputData[local].cpu(), expected, rtol = 1.e-6, atol = 1.e-6)
                 position[0] += inputData.shape[0]
                 return original(inputData = inputData)
+            with self.assertRaisesRegex(ValueError,'NNA feature window exceeds max_batch_bytes'), mock.patch.object(gpu,'forward') as rejected:
+                precompute_nna(gpu,features,alpha=.5,beta=2,precision=64,batch_size=99,max_batch_bytes=cap)
+            rejected.assert_not_called()
             with self.subTest(network = network), mock.patch.object(gpu, 'forward', side_effect = forward) as called:
                 actual = precompute_nna(gpu, features, alpha = .5, beta = 2, precision = 64,
-                                        batch_size = 99, max_batch_bytes = cap)['NNA']
+                                        batch_size = batch, max_batch_bytes = cap)['NNA']
                 self.assertEqual(called.call_count, math.ceil((features.shape[0] - window + 1) / batch))
                 expected = [evaluateNNA(cpu, timestamp, rows, {}, {}, .5, 2) for timestamp in rows['kline']]
                 torch.testing.assert_close(actual.cpu(), torch.tensor([float('nan') if value is None else value
@@ -1379,12 +1451,15 @@ class StreamingNNATests(unittest.TestCase):
         from research.core.simulation.gpu.nna import inference_batch_capacity
         model = SimpleNamespace(inference_precision=32,_research_inference=True,inference_workspace_bytes_per_row=44*2**20)
         with mock.patch('torch.cuda.mem_get_info',return_value=(2*2**30,2*2**30)) as available:
-            capacity = inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda',reserved_bytes=2**20)
-            self.assertGreater(capacity,1)
+            capacity = inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda',reserved_bytes=2**20,batch_size=4)
+            self.assertEqual(capacity,4)
             self.assertLessEqual(capacity*(100*300*40+8+44*2**20),511*2**20)
             available.assert_called_once()
+        with mock.patch('torch.cuda.mem_get_info',return_value=(2*2**30,2*2**30)):
+            with self.assertRaisesRegex(MemoryError,'batchSize=128'):
+                inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda',reserved_bytes=2**20)
         with mock.patch('torch.cuda.mem_get_info',return_value=(2**20,2**30)):
-            with self.assertRaisesRegex(MemoryError,'bytes per row'):
+            with self.assertRaisesRegex(MemoryError,'Requested GPU NNA batchSize=128 requires 6059181056 bytes; available batch memory budget is 786432 bytes'):
                 inference_batch_capacity(model,100,300,max_bytes=1024*2**20,device='cuda')
         with mock.patch('torch.cuda.mem_get_info') as available:
             for precision,device in ((32,'cuda'),(16,'cuda'),(32,'cpu')):

@@ -152,7 +152,7 @@ def generate(intervalID, precisions, timestamp, klines, nSamples, analysisResult
         cp_prev = kline_prev[KLINDEX_CLOSEPRICE]
         hp_this = kline_this[KLINDEX_HIGHPRICE]
         lp_this = kline_this[KLINDEX_LOWPRICE]
-        if any(v is None for v in (hp_prev, lp_prev, cp_prev, hp_this, lp_this)):
+        if (hp_prev is None or lp_prev is None or cp_prev is None or hp_this is None or lp_this is None):
             dmPlus  = None
             dmMinus = None
             tr      = None
@@ -246,7 +246,7 @@ def generate(intervalID, precisions, timestamp, klines, nSamples, analysisResult
         adx = ((dmixadx_prev['ADX']*(nSamples-1))+dx)/nSamples
 
     #---[3-5]: DMIxADX
-    if any(v is None for v in (diPlus, diMinus, adx)):
+    if (diPlus is None or diMinus is None or adx is None):
         dmixadx = None
     else:
         dmixadx = (diPlus-diMinus)*adx

@@ -803,14 +803,20 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(source.calls,source.closed)
         budget=streamed._plan(4,[3,1],32,8).estimated_gpu_additional_bytes
         ahead.memoryLimit=budget
-        torch.testing.assert_close(ahead(candidates),expected,rtol=0,atol=0)
-        self.assertEqual(ahead.last_stream_diagnostics['selected_buffer_count'],1)
-        self.assertEqual(ahead.last_stream_diagnostics['fallback_reason'],'available CUDA memory budget')
+        calls=source.calls
+        with self.assertRaisesRegex(MemoryError,'not reduced automatically'):
+            ahead(candidates)
+        self.assertEqual(source.calls,calls)
+        self.assertEqual(ahead.bufferCount,2)
+        self.assertEqual(ahead.last_stream_diagnostics['selected_buffer_count'],2)
+        self.assertIsNone(ahead.last_stream_diagnostics['fallback_reason'])
         streamed.chunkBars=3
         streamed.memoryLimit=streamed._plan(4,[3,1],32,8).estimated_gpu_additional_bytes
-        torch.testing.assert_close(streamed(candidates),expected,rtol=0,atol=0)
-        self.assertLessEqual(streamed.chunkBars,3)
-        self.assertLessEqual(streamed.last_plan.estimated_gpu_additional_bytes,streamed.memoryLimit)
+        calls=source.calls
+        with self.assertRaisesRegex(MemoryError,'not reduced automatically'):
+            streamed(candidates)
+        self.assertEqual(source.calls,calls)
+        self.assertEqual(streamed.chunkBars,streamed._chunk_cap)
         calls=source.calls
         streamed.memoryLimit=1
         with self.assertRaises(MemoryError): streamed(candidates)
@@ -859,9 +865,15 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(wide.last_stream_diagnostics['consumed_chunks'],4)
         wide._family_width=2
         wide.memoryLimit=wide._plan(5,[3,1,1],32,8).estimated_gpu_additional_bytes
+        calls=source.calls
+        with self.assertRaisesRegex(MemoryError,'not reduced automatically'):
+            wide(extended)
+        self.assertEqual(source.calls,calls)
+        self.assertEqual(wide.last_stream_diagnostics['analysis_group_width'],3)
+        wide.memoryLimit=None
         torch.testing.assert_close(wide(extended),expected_extended,rtol=0,atol=0)
-        self.assertEqual(wide.last_stream_diagnostics['analysis_group_width'],2)
-        self.assertEqual(wide.last_stream_diagnostics['consumed_chunks'],8)
+        self.assertEqual(wide.last_stream_diagnostics['analysis_group_width'],3)
+        self.assertEqual(wide.last_stream_diagnostics['consumed_chunks'],4)
         self.assertEqual(source.calls,source.closed)
 
     def test_unknown_strategy_retains_full_history_and_reports_why_it_cannot_split(self):
@@ -943,9 +955,12 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         limited = objective(True)
         limited.analysisBuilder.configure_parallelism(1)
         limited.memoryLimit = limited._plan(len(candidates),[2,1,1],32,8).estimated_gpu_additional_bytes
+        with self.assertRaisesRegex(MemoryError,'not reduced automatically'):
+            limited(candidates)
+        self.assertEqual(limited.last_plan.concurrent_groups,2)
+        limited.memoryLimit=None
         torch.testing.assert_close(limited(candidates),expected,rtol=0,atol=0)
-        self.assertEqual(limited.last_plan.concurrent_groups,1)
-        self.assertLessEqual(limited.last_plan.estimated_gpu_additional_bytes,limited.memoryLimit)
+        self.assertEqual(limited.last_plan.concurrent_groups,2)
         limited.memoryLimit = 1
         with self.assertRaises(MemoryError):
             limited(candidates)
@@ -1118,7 +1133,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertGreater(result.evaluations, 0)
         for call in evaluate.call_args_list:
             self.assertLessEqual(len(call.args[2]), 2)
-            self.assertEqual(call.args[2].dtype, torch.float32)
+            self.assertEqual(call.args[2].dtype, torch.float64)
             self.assertEqual(call.args[1].shape, (1, prices.shape[1], 2))
             self.assertEqual(call.kwargs['precision'], 32)
 
@@ -1128,6 +1143,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         analysis = torch.ones((1, prices.shape[1], 2), device = prices.device)
         calls = []
         def evaluate(prices, analysis, candidates, configs, **kwargs):
+            self.assertEqual(candidates.dtype,torch.float64)
             calls.append(len(candidates))
             value = candidates[:, 0].double()
             fields = {'wallet_balance': 1000 + value * 100, 'log_growth': value / 100,
@@ -1141,7 +1157,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
             return torch.full(shape, .25, device = device, dtype = dtype)
         with mock.patch('torch.rand', side_effect = seeded):
             result = ParameterOptimizer(space, objective, config, device = prices.device).run()
-        value = float(torch.tensor(result.best_parameters['strategy']['shared']['scale'], dtype = torch.float32))
+        value = result.best_parameters['strategy']['shared']['scale']
         self.assertAlmostEqual(result.best_metrics['finalBalance'], 1000 + value * 100)
         self.assertAlmostEqual(result.best_metrics['growthRate'], value / 100)
         self.assertAlmostEqual(result.best_metrics['tradeVolume'], value * 10)
@@ -1173,7 +1189,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(result.best_metrics['finalBalance'],float(expected.field('wallet_balance')[0]))
         self.assertEqual(result.best_score,float(score_results(expected)[0]))
 
-    def testFp64ManagedFixedValueReachesSimulatorAsFp32WhileScoresStayFp64(self):
+    def testFp64ManagedFixedValueReachesSimulatorUnchangedWhileExecutionIsFp32(self):
         from research.core.simulation.gpu.engine import GPUSimulator
         prices, configs = self.market()
         fixed = .5000000001
@@ -1190,8 +1206,8 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         self.assertEqual(float(candidates[0, 0]), fixed)
         self.assertEqual(result.best_parameters['strategy']['shared']['scale'], fixed)
         for call in evaluate.call_args_list:
-            self.assertEqual(call.args[2].dtype, torch.float32)
-            self.assertEqual(float(call.args[2][0, 0]), .5)
+            self.assertEqual(call.args[2].dtype, torch.float64)
+            self.assertEqual(float(call.args[2][0, 0]), fixed)
             self.assertEqual(call.kwargs['precision'], 32)
 
     def testNeighborSimulationBatchesPreserveRealScoresGradientsAndCustomObjectiveOrder(self):

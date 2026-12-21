@@ -695,50 +695,10 @@ class SimulationObjective:
                           if not self._continuation_safe and self._market_shape[1]>self._chunk_cap else '')
                 raise MemoryError(f'Estimated additional CUDA allocation {self.last_plan.estimated_gpu_additional_bytes} '
                                   f'bytes exceeds available evaluation budget={self.last_memory_budget_bytes}; '
-                                  + self.last_plan.estimation_note + reason)
+                                  + self.last_plan.estimation_note + reason + ' Adjust optimizer.batch_size or gpuWorkload settings and run again; settings were not reduced automatically.')
         if self._chunked:
             self.chunkBars = self._chunk_cap
-        try:
-            plan()
-        except MemoryError:
-            # Negotiate a smaller schedule before allocating or submitting work.
-            if concurrency == 1 and not callable(configure) and not self._chunked:
-                raise
-            concurrency = 1
-            if callable(configure):
-                configure(1)
-            if self._chunked and self.last_memory_budget_bytes is not None:
-                maximum_width = self._family_width
-                def fit_family():
-                    lower,upper,best = 1,maximum_width,None
-                    while lower<=upper:
-                        self._family_width = (lower+upper)//2
-                        proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
-                        if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
-                            best,lower = self._family_width,self._family_width+1
-                        else:
-                            upper = self._family_width-1
-                    self._family_width = 1 if best is None else best
-                    return best
-                fitting = fit_family()
-                if fitting is None and self._selected_buffer_count==2:
-                    self._selected_buffer_count = 1
-                    fitting = fit_family()
-                self.last_stream_diagnostics.update(selected_buffer_count=self._selected_buffer_count,
-                    analysis_group_width=self._family_width,fallback_reason='available CUDA memory budget')
-                if fitting is None:
-                    lower,upper = 2,self.chunkBars
-                    best = None
-                    while lower<=upper:
-                        middle = (lower+upper)//2
-                        self.chunkBars = middle
-                        proposed = self._plan(len(candidates),sizes,32,candidates.element_size(),1)
-                        if proposed.estimated_gpu_additional_bytes<=self.last_memory_budget_bytes:
-                            best,lower = middle,middle+1
-                        else:
-                            upper = middle-1
-                    self.chunkBars = 2 if best is None else best
-            plan()
+        plan()
         checkStop()
         order = None
         if len(groups) > 1:

@@ -436,9 +436,14 @@ class TickInputEdgeTests(unittest.TestCase):
             self.assertTrue((a > 0).any(), field+' needs positive CPU direction')
             self.assertTrue((a < 0).any(), field+' needs negative CPU direction')
             changed = np.flatnonzero(np.sign(a) != np.sign(b))
+            rounded = left[valid].astype(np.float32).astype(np.float64)-origin
+            rounded_neutral = (a != 0) & (rounded == 0)
+            direction_changed = np.sign(a) != np.sign(b)
             directions[field] = dict(checked=int(valid.sum()), positive=int((a > 0).sum()),
                                     negative=int((a < 0).sum()), zero=int((a == 0).sum()),
-                                    changed=int(len(changed)))
+                                    changed=int(len(changed)),
+                                    cpu_final_fp32_rounding_neutral=int(rounded_neutral.sum()),
+                                    changed_explained_by_final_rounding=int((direction_changed & rounded_neutral & (np.sign(b)==np.sign(rounded))).sum()))
             _emit('EDGE_SIGNS',field=field, **directions[field],
                   first=[(int(np.flatnonzero(valid)[i]),float(a[i]),float(b[i])) for i in changed[:3]])
         from common import constants

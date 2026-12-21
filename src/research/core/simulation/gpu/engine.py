@@ -502,7 +502,9 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
             snapshot_budget = int(free_bytes * 0.8) - event_bytes
             if _account_snapshot_max_bytes is not None:
                 snapshot_budget = min(snapshot_budget, _account_snapshot_max_bytes)
-            split_account_history = operation == 'simulation' and snapshot_bytes <= snapshot_budget
+            if operation == 'simulation' and snapshot_bytes > snapshot_budget:
+                raise MemoryError('Requested simulation account snapshots exceed CUDA memory budget; reduce gpuWorkload.chunkBars and rerun')
+            split_account_history = operation == 'simulation'
         event_slots = strategy.max_handlers + 2 if strategy.contract == 'orders' else (2 if strategy.contract == 'intent' else 3)
         events = torch.zeros((bars, symbols, event_slots, 17), dtype=torch.float64, device=device) if record_events else None
         event_states = torch.empty((bars, symbols, strategy.state_size), dtype=torch.float64, device=device) if record_events else None

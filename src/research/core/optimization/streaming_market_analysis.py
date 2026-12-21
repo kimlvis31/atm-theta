@@ -106,7 +106,8 @@ class StreamingMarketAnalysis:
     def __init__(self, raw_by_symbol, precisions, *, features_by_symbol,
                  analysis_parameters=None, models=None, registry=None, combined=None,
                  precision=32, device='cuda', max_bytes=None,
-                 include_depth=False, partial_limit_fills=False, engine_precision=None):
+                 include_depth=False, partial_limit_fills=False, engine_precision=None, workload=None):
+        self.workload = dict(workload or {})
         from common import constants
         if type(precision) is not int or precision not in (16,32,64):
             raise ValueError('Streaming market precision must be 16, 32 or 64')
@@ -202,8 +203,9 @@ class StreamingMarketAnalysis:
 
     def _capacity(self, chunk_bars, engine=None):
         from ..simulation.gpu.analysis import _REQUIRED, _TABLE_COLUMNS
-        capacity = min(chunk_bars,30*1440,self.workspace_bytes//max(1,self.input_bytes_per_row),
-                       (self.max_bytes-self.workspace_bytes)//self.output_bytes_per_row)
+        capacity = min(chunk_bars, self.shape[1])
+        if capacity*self.input_bytes_per_row > self.workspace_bytes or capacity*self.output_bytes_per_row > self.max_bytes-self.workspace_bytes:
+            raise MemoryError('Requested chunkBars='+str(chunk_bars)+' exceeds streaming market memory budget; reduce gpuWorkload.chunkBars and rerun')
         # NNA and combined producers expand their dependency-only feature
         # columns. Inspect the actual fresh session before allocating histories;
         # their nested input engines may have smaller, separately bounded space.
@@ -224,9 +226,11 @@ class StreamingMarketAnalysis:
                 (8 if self.precision==64 or state.get('price_dtype')==torch.float64 else 4)
                 for symbol,features in selected.items())
             estimates.append(estimate)
-            capacity = min(capacity,budget//max(1,estimate))
+            if capacity*estimate > budget:
+                raise MemoryError('Requested chunkBars='+str(chunk_bars)+' exceeds streaming dependency memory budget; reduce gpuWorkload.chunkBars and rerun')
         if estimates:
-            capacity = min(capacity,self.workspace_bytes//max(1,sum(estimates)))
+            if capacity*sum(estimates) > self.workspace_bytes:
+                raise MemoryError('Requested chunkBars='+str(chunk_bars)+' exceeds streaming workspace budget; reduce gpuWorkload.chunkBars and rerun')
         if capacity<min(2,self.shape[1]):
             raise MemoryError('The first streaming market chunk requires two rows within its memory budget')
         return capacity
@@ -234,7 +238,7 @@ class StreamingMarketAnalysis:
     def _engine(self):
         options = dict(models=self.models,analysis_parameters=self.analysis_parameters,precision=self.precision,
                        device=self.device,max_bytes=self.workspace_bytes,include_depth=self.include_depth,
-                       engine_precision=self.engine_precision)
+                       engine_precision=self.engine_precision, workload=self.workload)
         if self.has_combined:
             from ..simulation.gpu.streaming_combined import CombinedStreamingAnalysis
             return CombinedStreamingAnalysis(self.precisions,self.features,configuration=self.combined,

@@ -527,8 +527,8 @@ def precompute_nna(model, features, *, alpha = .5, beta = 2, precision = None,
     if bars * (precision // 8) > max_output_bytes:
         raise ValueError('NNA score history exceeds max_output_bytes')
     perWindow = window * fields * 4 + 1 + 4
-    capacity = min(batch_size, max_batch_bytes // perWindow)
-    if capacity < 1:
+    capacity = batch_size
+    if capacity*perWindow > max_batch_bytes:
         raise ValueError('One NNA feature window exceeds max_batch_bytes')
     dtype = torch.float32 if precision == 32 else torch.float64
     output = torch.full((bars,), float('nan'), dtype = dtype, device = features.device)

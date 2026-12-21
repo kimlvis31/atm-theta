@@ -141,7 +141,7 @@ class Simulator:
             return
         ctSim.setActivation(activation = activation)
     
-    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
+    def __far_addSimulation(self, requester, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuWorkload = None):
         #[1]: Requester Check
         if requester != 'SIMULATIONMANAGER': return
         if type(partialLimitFills) is not bool:
@@ -165,7 +165,8 @@ class Simulator:
                                     analysisPrecision              = analysisPrecision,
                                     strategyParameterPrecision     = strategyParameterPrecision,
                                     inferencePrecision             = inferencePrecision,
-                                    **({'partialLimitFills': True} if partialLimitFills else {}))
+                                    **({'gpuWorkload': gpuWorkload} if gpuWorkload is not None else {}),
+                                       **({'partialLimitFills': True} if partialLimitFills else {}))
         self.__simulations[simulationCode] = sim
         self.__simulations_handlingQueue.append(simulationCode)
     

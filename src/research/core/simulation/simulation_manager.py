@@ -99,6 +99,8 @@ class SimulationManager:
                                                '_allocatedSimulator':            None,
                                                '_completion':                    None,
                                                '_simulationSummary':             sim['simulationSummary']}
+                if 'gpuWorkload' in sim:
+                    self.__simulations[simCode]['gpuWorkload'] = sim['gpuWorkload']
                 if sim.get('partialLimitFills') is True:
                     self.__simulations[simCode]['partialLimitFills'] = True
             self.ipcA.sendPRDEDIT(targetProcess = 'GUI', prdAddress = 'SIMULATIONS', prdContent = self.__simulations)
@@ -170,7 +172,7 @@ class SimulationManager:
                 'result':     activation, 
                 'message':    responseMessage}
     
-    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
+    def __addSimulation(self, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, requesterIsMain = False, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuWorkload = None):
         from .inference_precision import resolve_inference_precision
         inferencePrecision = resolve_inference_precision(inferencePrecision)
         if str(device).upper()=='CPU' and inferencePrecision==8:
@@ -271,6 +273,8 @@ class SimulationManager:
                '_completion':                    None,
                '_simulationSummary':             None}
         simulations[simCode] = sim
+        if gpuWorkload is not None:
+            sim['gpuWorkload'] = gpuWorkload
         if partialLimitFills:
             sim['partialLimitFills'] = True
 
@@ -291,6 +295,7 @@ class SimulationManager:
                                        'currencyAnalysisConfigurations': currencyAnalysisConfigurations,
                                        'tradeConfigurations':            tradeConfigurations,
                                        'creationTime':                   cTime,
+                                       **({'gpuWorkload': gpuWorkload} if gpuWorkload is not None else {}),
                                        **({'partialLimitFills': True} if partialLimitFills else {})},
                      farrHandler = None)
         simulators[simIdx_allocate]['allocated_simulationCodes'].add(simCode)
@@ -432,7 +437,7 @@ class SimulationManager:
         #[2]: Request Handling
         return self.__setSimulatorActivation(targetSimulatorIndex = targetSimulatorIndex, activation = activation)
     
-    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
+    def __far_addSimulation(self, requester, requestID, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, device = 'CPU', precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuWorkload = None):
         #[1]: Source Check
         if requester != 'MAIN' and not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('research-gui',)): return None
 
@@ -451,7 +456,8 @@ class SimulationManager:
                                     strategyParameterPrecision     = strategyParameterPrecision,
                                     inferencePrecision             = inferencePrecision,
                                     requesterIsMain                = requester == 'MAIN',
-                                    partialLimitFills              = partialLimitFills)
+                                    partialLimitFills              = partialLimitFills,
+                                    gpuWorkload                   = gpuWorkload)
     
     def __far_removeSimulation(self, requester, requestID, simulationCode):
         #[1]: Source Check

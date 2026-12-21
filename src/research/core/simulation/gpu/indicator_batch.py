@@ -481,8 +481,8 @@ def preview_many(requests):
             raise MemoryError('Forming indicator preview exceeds the CUDA index limit')
         per_row = total * (sum(value.shape[1] * value.element_size() for value in tables.values()) + fields * engine.dtype.itemsize) + engine.state.numel() * 8
         available = engine.max_bytes - count * fields * engine.dtype.itemsize
-        capacity = min(256, available // max(1, per_row * 3), 2147483647 // max(1, total * max(width, fields)))
-        if capacity < 1:
+        capacity = min(256, count)
+        if capacity*per_row*3 > available or capacity*total*max(width,fields) > 2147483647:
             raise MemoryError('Forming indicator preview exceeds its memory budget')
         output = torch.empty((fields, count), dtype=engine.dtype, device=engine.device)
         result = {name: output[field] for field, name in enumerate(engine.names)}
@@ -501,8 +501,7 @@ def preview_many(requests):
             total = (0 if engine.output_tail is None else engine.output_tail.shape[1]) + 1
             width = sum(tables[name].shape[1] for name in engine.required)
             per_row = total * (sum(value.shape[1] * value.element_size() for value in tables.values()) + len(engine.names) * engine.dtype.itemsize) + engine.state.numel() * 8
-            capacity = min(capacity, allowance // max(1, per_row * 3))
-            if capacity < 1:
+            if capacity*per_row*3 > allowance:
                 raise MemoryError('Grouped forming indicator previews exceed their shared memory budget')
             bounded.append((engine, tables, capacity, output))
         work = bounded

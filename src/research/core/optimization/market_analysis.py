@@ -23,7 +23,7 @@ class PreparedStreamingAnalysis(StreamingAnalysis):
         super().__init__({symbol: context.precisions[symbol]}, {symbol: features},
             analysis_parameters={symbol: context.analysis_parameters.get(symbol, {})},
             precision=context.precision, device=context.prices.device, max_bytes=max_bytes,
-            engine_precision=inspect.getattr_static(context,'engine_precision',None))
+            engine_precision=inspect.getattr_static(context,'engine_precision',None), workload=getattr(context,'workload',{}))
 
     def _pack_market(self, raw, specs, timestamps):
         from ..simulation.gpu.analysis import _REQUIRED, _TABLE_COLUMNS
@@ -755,7 +755,7 @@ class MarketAnalysisBuilder:
             configuration=self.combined if configuration is None else configuration, registry=self.registry, models=self.context.models,
             analysis_parameters=self.context.analysis_parameters, precision=self.context.precision,
             device=self.context.prices.device, max_bytes=self.workspace_limit,
-            engine_precision=inspect.getattr_static(self.context,'engine_precision',None),
+            engine_precision=inspect.getattr_static(self.context,'engine_precision',None), workload=getattr(self.context,'workload',{}),
             prediction_cache=prediction_cache,callback_cache=callback_cache,
             parallelism=parallelism,streams=self._preparation_streams() if parallelism>1 else None)
         engine.inputs_features = engine.inputs.features

@@ -126,7 +126,7 @@ def prepare(project, name, kind):
         raise ValueError('GPU job JSON must be inside scripts/research/optimization/')
     data=read_json(path)
     requested_precisions={name:data.get(name) for name in ('precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision')}
-    allowed={'jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'}
+    allowed={'gpuWorkload','jobCode','strategy','data','symbols','initialBalance','parameters','parameterSpecs','optimizer','scoring','analysisParameters','memoryLimitMiB','considerSlippage','partialLimitFills','precision','enginePrecision','analysisPrecision','strategyParameterPrecision','inferencePrecision'}
     if set(data)-allowed:
         raise ValueError('Unknown GPU job fields: '+', '.join(sorted(set(data)-allowed)))
     data.pop('memoryLimitMiB',None)
@@ -197,6 +197,12 @@ def prepare(project, name, kind):
         paths={key:safe_path(project,value,'.npy') for key,value in source.items()}
         if any(getattr(value, 'contract', 'target') == 'orders' for value in registeredStrategies.values()) and 'timestamps' not in paths:
             raise ValueError('Orders strategies require data.timestamps with absolute UTC seconds')
+    from ..simulation.gpu.precision import resolve_workload
+    if 'gpuWorkload' in data and data['gpuWorkload'] is None:
+        raise ValueError('gpuWorkload must be an object')
+    resolve_workload(data.get('gpuWorkload'))
+    if kind=='simulation' and set(data.get('gpuWorkload',{})) & {'chunkBars','bufferCount'}:
+        raise ValueError('gpuWorkload.chunkBars and bufferCount apply to streaming simulation or optimization; this GPU job uses full-history simulation')
     initial=data.get('initialBalance',1000.)
     if type(initial) not in (int,float) or not math.isfinite(initial) or initial<=0:
         raise ValueError('initialBalance must be positive and finite')
@@ -481,7 +487,11 @@ class GPUJobs:
         except Exception as error:
             with self._lock:
                 if type(error).__name__=='OptimizationCancelled':self._state['status']='STOPPED'
-                else:self._state.update(status='ERROR',error=str(error),errorType=type(error).__name__)
+                else:
+                    message=str(error)
+                    if isinstance(error,torch.cuda.OutOfMemoryError):
+                        message += ' GPU memory is insufficient. Adjust gpuWorkload batch sizes or optimizer.batch_size and run the job again; settings were not reduced automatically.'
+                    self._state.update(status='ERROR',error=message,errorType=type(error).__name__)
         finally:
             if builder is not None and callable(getattr(builder, 'close', None)):
                 builder.close()
@@ -519,8 +529,12 @@ class OptimizationJobs:
         if self.store.exists(code):
             raise ValueError('Optimization result code already exists.')
         def run(**callbacks):
+            import torch
             try:
                 return self._run(job, code, **callbacks)
+            except torch.cuda.OutOfMemoryError as error:
+                raise RuntimeError('GPU memory is insufficient. Adjust optimizer.batch_size or gpuWorkload '
+                                   'batch sizes and run the job again; settings were not reduced automatically.') from error
             finally:
                 job.pop('_depth', None)
                 job.pop('_liquidity', None)
@@ -590,6 +604,8 @@ class OptimizationJobs:
                  next(iter(specifications.values())).parameter_names)
         space = ParameterSpace([ParameterSpec(**entry) for entry in data['parameterSpecs']], list(data['symbols']),
             **({'strategy_parameters': names} if mixed else {}))
+        from ..simulation.gpu.precision import resolve_workload
+        workload=resolve_workload(data.get('gpuWorkload'))
         stream = job.get('_marketStream')
         device = prices.device if prices is not None else stream.device
         def plan_update(plan):
@@ -601,6 +617,8 @@ class OptimizationJobs:
             analysis = analysis, analysis_builder = builder, strategy = strategy,
             scoring = ScoreConfig(**data.get('scoring', {})), initial_balance = data.get('initialBalance', 1000.),
             plan_callback = plan_update, record_metrics = True,
+            chunk_bars=workload['chunkBars'],
+            buffer_count=workload['bufferCount'],
             depth = job.get('_depth'), consider_slippage = data.get('considerSlippage', False),
             partial_limit_fills = data.get('partialLimitFills', False), liquidity = job.get('_liquidity'),
             timestamps = job.get('_timestamps'), precision = bits, execution_scope=self._executionScope,
