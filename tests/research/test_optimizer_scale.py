@@ -31,6 +31,23 @@ def _emit(event, **values):
     print(json.dumps(dict(event=event, **values), sort_keys=True, allow_nan=False), flush=True)
 
 
+def _commodity_policy(values):
+    """Existing scale-test policy; preserve its warmup and field weighting."""
+    import torch
+    valid = torch.isfinite(values[:,1:]) & torch.isfinite(values[:,:-1])
+    delta = (values[:,1:]-values[:,:-1])/(1+values[:,:-1].abs())
+    terms = torch.where(valid, torch.tanh(delta), torch.zeros_like(delta))
+    signal = torch.nn.functional.pad(terms.mean(dim=2), (1,0))
+    direction = torch.sign(signal)
+    return torch.stack((direction, .1 + .4*signal.abs()), dim=2).contiguous()
+
+
+def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
+    """Permanent fixed-input baseline; invoked only by the opt-in regression runner."""
+    from gpu_regression_search import run_regression_search as run
+    return run(test, market, output_dir, reference_dir, chunk_days)
+
+
 _ARCHIVE = Path(__file__).resolve().parent / 'result_benchmark_public_7d' / 'market.zip'
 _START = 1719792000
 _TARGETS = ('kline', 'depth', 'metric', 'aggTrade')
@@ -886,12 +903,7 @@ def measure_optimizer_scale(test, project, ipc, coverage):
             tick = time.perf_counter()
             # Commodity policy: every requested field participates in a
             # bounded one-minute change signal; missing warmup means no contribution.
-            valid = torch.isfinite(values[:,1:]) & torch.isfinite(values[:,:-1])
-            delta = (values[:,1:]-values[:,:-1])/(1+values[:,:-1].abs())
-            terms = torch.where(valid, torch.tanh(delta), torch.zeros_like(delta))
-            signal = torch.nn.functional.pad(terms.mean(dim=2), (1,0))
-            direction = torch.sign(signal)
-            output = torch.stack((direction, .1 + .4*signal.abs()), dim=2).contiguous()
+            output = _commodity_policy(values)
             torch.cuda.synchronize()
             phase['adapter'] += time.perf_counter()-tick
             return output

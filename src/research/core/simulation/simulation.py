@@ -114,11 +114,15 @@ _PROCESSTIMEOUT_NS = 100e6
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None):
+    def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuChunkDays = 30):
         #[1]: Instances
         self.__device = str(device).upper()
         if self.__device not in ("CPU", "GPU"):
             raise ValueError("Simulation device must be CPU or GPU")
+        if self.__device == 'GPU':
+            if type(gpuChunkDays) is not int or not 1 <= gpuChunkDays <= 30:
+                raise ValueError('gpuChunkDays must be an integer from 1 to 30')
+            self.__gpuChunkDays = gpuChunkDays
         self.__precision = precision
         from .inference_precision import resolve_inference_precision
         self.__inferencePrecision = resolve_inference_precision(inferencePrecision)
@@ -544,7 +548,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         #[2]: Fetch Range Determination
         if self.__device == 'GPU' and self.__gpuStreaming:
             range_beg = sRange[0] if nfp is None else nfp
-            range_end = min(range_beg + 30 * 86400 - 1, self.__lastAnalysisTarget - 1)
+            range_end = min(range_beg + self.__gpuChunkDays * 86400 - 1, self.__lastAnalysisTarget - 1)
             self.__data_nextFetchPoint = range_end + 1 if range_end < self.__lastAnalysisTarget - 1 else None
         else:
             if nfp is None:

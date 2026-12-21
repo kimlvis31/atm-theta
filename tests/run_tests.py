@@ -41,6 +41,10 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_gpu_regression': Path('research/test_gpu_regression.py'),
+                         'gpu_regression_market': Path('research/gpu_regression_market.py'),
+                         'test_gpu_regression_causality': Path('research/test_gpu_regression_causality.py'),
+                         'test_gpu_regression_boundaries': Path('research/test_gpu_regression_boundaries.py'),
                          'test_paper_delay_evidence': Path('live/test_paper_delay_evidence.py'),
                          'test_measurement_market': Path('live/test_measurement_market.py'),
                          'test_minimum_order_selection': Path('live/test_minimum_order_selection.py'),
@@ -142,6 +146,8 @@ def main():
         parser.error('Run the external Seeker baseline in a dedicated process.')
     if 'test_analyzer_original' in selected and len(selected) != 1:
         parser.error('The original Analyzer benchmark requires its own process.')
+    if any(name in selected for name in ('test_gpu_regression','gpu_regression_market')) and len(selected) != 1:
+        parser.error('GPU regression and public market preparation each require a dedicated process.')
     for name in selected:
         if name not in modules:
             parser.error(f'Unknown test module: {name}')

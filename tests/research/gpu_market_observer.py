@@ -54,11 +54,12 @@ class FullMarketObserver:
         from gpu_full_market_config import ALL_MODULES
         from research.core.simulation.gpu.plugins import get_plugin
         self.symbols, self.features = tuple(symbols), tuple(features)
-        if len(self.symbols) != 50 or len(set(self.symbols)) != 50:
-            raise ValueError('Full-market observer requires exactly 50 distinct ordered symbols')
+        if not self.symbols or len(set(self.symbols)) != len(self.symbols):
+            raise ValueError('Full-market observer requires distinct ordered symbols')
+        self.nsymbols = len(self.symbols)
         if (type(start) is not int or start < 0 or start % 60 or type(bars) is not int or
-                (bars != 1440 and bars < 31*1440)):
-            raise ValueError('Supply a canonical minute start and either a one-day preliminary or >=31-day replay')
+                bars < 1):
+            raise ValueError('Supply a canonical minute start and a positive replay length')
         if any(type(size) is not int or size < 1 for size in (cpu_buffer_rows, gpu_copy_rows)):
             raise ValueError('Observation buffer sizes must be positive integers')
         if len(self.features) != 77:
@@ -86,22 +87,24 @@ class FullMarketObserver:
         self._rtol = np.asarray([0. if code in ('IVP', 'NNA') else 1.e-9 for code, _ in self.fields])
         self._atol = np.asarray([0. if code == 'IVP' else 2.e-5 if code == 'NNA' else 1.e-8
                                  for code, _ in self.fields])
-        self.gpu = np.empty((50, bars, 77), dtype=np.float64) if _retain_gpu else None
-        self._buffer = np.empty((cpu_buffer_rows, 50, 74), dtype=np.float64)
-        self._held_mst = np.full((50, len(self.groups['MST'])), np.nan)
-        self._checked = np.zeros((50, 74), dtype=np.int64)
+        self.gpu = np.empty((self.nsymbols, bars, 77), dtype=np.float64) if _retain_gpu else None
+        self._buffer = np.empty((cpu_buffer_rows, self.nsymbols, 74), dtype=np.float64)
+        self._held_mst = np.full((self.nsymbols, len(self.groups['MST'])), np.nan)
+        self._checked = np.zeros((self.nsymbols, 74), dtype=np.int64)
         self._exact = np.zeros_like(self._checked)
         self._outside = np.zeros_like(self._checked)
         self._nan = np.zeros_like(self._checked)
         self._cpu_finite = np.zeros_like(self._checked)
         self._gpu_finite = np.zeros_like(self._checked)
-        self._maximum = np.zeros((50, 74), dtype=np.float64)
+        self._maximum = np.zeros((self.nsymbols, 74), dtype=np.float64)
+        self._maximum_relative = np.zeros_like(self._maximum)
+        self._zero_reference_difference = np.zeros_like(self._checked)
         # Diagnostic cutoffs only. Never feed them into the actual strategy.
         self._nna_thresholds = {level:0 for level in (0.,.0001,.0002,.0003,.0004,.0005,.0006,.0007,.0008,.0009,.001,.01,.1)}
         self._nna_valid = 0
         self.first_exact, self.first_failure, self.errors = [], [], []
         self._first_failure_by_field = {}
-        self._first_failure_seen = np.zeros((50, 74), dtype=np.bool_)
+        self._first_failure_seen = np.zeros((self.nsymbols, 74), dtype=np.bool_)
         self.seconds = defaultdict(float)
         self.gpu_rows = self.cpu_rows = self._buffer_count = 0
         self.gpu_windows, self.cpu_windows = [], []
@@ -136,6 +139,8 @@ class FullMarketObserver:
             raise ValueError('Observation phase does not match Simulation device')
         if phase == 'gpu' and simulation._Simulation__precision != 64:
             raise ValueError('Full-market reference observation requires GPU64')
+        if phase == 'gpu':
+            self._chunk_bars = getattr(simulation, '_Simulation__gpuChunkDays', 30)*1440
         monitor = getattr(sys, 'monitoring', None)
         if monitor is None:
             raise RuntimeError('Local-event observation requires Python sys.monitoring')
@@ -233,8 +238,8 @@ class FullMarketObserver:
         if (values['operation'] != 'simulation' or not values['record_events'] or
                 values['precision'] != 64 or strategy.feature_count != 77 or
                 not isinstance(analysis, torch.Tensor) or not analysis.is_cuda or analysis.dtype != torch.float64 or
-                analysis.ndim != 3 or analysis.shape[0] != 50 or analysis.shape[2] != 77):
-            raise ValueError('Expected the actual 50-symbol GPU64 event-recorded 77-column input')
+                analysis.ndim != 3 or analysis.shape[0] != self.nsymbols or analysis.shape[2] != 77):
+            raise ValueError('Expected the declared-symbol GPU64 event-recorded 77-column input')
         actual_features = self._active._Simulation__gpuSettings['features_by_symbol']
         if any(self._signature(actual_features[symbol]) != self._signature(self.features) for symbol in self.symbols):
             raise ValueError('Bound GPU feature order differs from the comparison declaration')
@@ -249,7 +254,7 @@ class FullMarketObserver:
         if bool(values['continuation'] is not None) != bool(overlap):
             raise ValueError('GPU overlap and actual continuation checkpoint disagree')
         begin, end = self.gpu_rows, self.gpu_rows+length-overlap
-        for symbol in range(50):
+        for symbol in range(self.nsymbols):
             if overlap:
                 previous = analysis[symbol, 0].detach().cpu().numpy()
                 stored = self.gpu[symbol, begin-1]
@@ -290,7 +295,7 @@ class FullMarketObserver:
         if timestamp != self.start+self.cpu_rows*60 or self.cpu_rows >= self.bars:
             raise ValueError('CPU observation has a gap, duplicate minute or range overrun')
         if not isinstance(result, dict) or tuple(result) != self.symbols:
-            raise ValueError('CPU did not generate analysis for all 50 ordered symbols')
+            raise ValueError('CPU did not generate analysis for all declared ordered symbols')
         if self._plans is None:
             self._plans = self._cpu_plan(frame)
         data = frame.f_locals['dAgg']
@@ -318,7 +323,7 @@ class FullMarketObserver:
         if self.cpu_rows == boundary:
             window = self.gpu_windows[len(self.cpu_windows)]
             self.cpu_windows.append(dict(begin=window['begin'], end=boundary,
-                checked_cells=(boundary-window['begin'])*50*74))
+                checked_cells=(boundary-window['begin'])*self.nsymbols*74))
 
     def _examples(self, destination, mask, begin, cpu, gpu):
         remaining = 8-len(destination)
@@ -342,8 +347,8 @@ class FullMarketObserver:
 
     def _compare(self, cpu, gpu, begin):
         count = len(cpu)
-        if cpu.shape != gpu.shape or cpu.shape[1:] != (50, 74):
-            raise ValueError('Comparison block must contain all 50 symbols and 74 fields')
+        if cpu.shape != gpu.shape or cpu.shape[1:] != (self.nsymbols, 74):
+            raise ValueError('Comparison block must contain all declared symbols and 74 fields')
         nan_cpu, nan_gpu = np.isnan(cpu), np.isnan(gpu)
         exact = (cpu == gpu) | (nan_cpu & nan_gpu)
         finite_cpu, finite_gpu = np.isfinite(cpu), np.isfinite(gpu)
@@ -373,6 +378,11 @@ class FullMarketObserver:
         self._cpu_finite += finite_cpu.sum(axis=0)
         self._gpu_finite += finite_gpu.sum(axis=0)
         self._maximum = np.maximum(self._maximum, absolute.max(axis=0))
+        relative = np.zeros_like(absolute)
+        with np.errstate(over='ignore', invalid='ignore', divide='ignore'):
+            np.divide(absolute, reference, out=relative, where=finite & (reference != 0))
+        self._maximum_relative = np.maximum(self._maximum_relative, relative.max(axis=0))
+        self._zero_reference_difference += (finite & (reference == 0) & (absolute != 0)).sum(axis=0)
         self._examples(self.first_exact, ~exact, begin, cpu, gpu)
         self._examples(self.first_failure, ~close, begin, cpu, gpu)
         failures = (~close).any(axis=0) & ~self._first_failure_seen
@@ -401,11 +411,12 @@ class FullMarketObserver:
             self.errors.append('GPU Simulation did not complete: ' + str(status))
         self._phase = 'gpu_failed'
         _emit('FULL_OBSERVER_GPU', unique_rows=self.gpu_rows, expected_rows=self.bars,
-              input_cells=self.gpu_rows*50*77, windows=self.gpu_windows, calls=self.gpu_calls,
+              input_cells=self.gpu_rows*self.nsymbols*77, windows=self.gpu_windows, calls=self.gpu_calls,
               returns=self.gpu_returns, nested_calls=self.nested_gpu_calls,
               ram_reference_bytes=0 if self.gpu is None else self.gpu.nbytes,
               observation_seconds=self.seconds['gpu_capture'], errors=self.errors)
-        required_windows = 1 if self.bars == 1440 else 2
+        chunk = getattr(self._active, '_Simulation__gpuChunkDays', 30)*1440 if self._active is not None else getattr(self, '_chunk_bars', 43200)
+        required_windows = (self.bars+chunk-1)//chunk
         if self.errors or self.gpu_rows != self.bars or len(self.gpu_windows) < required_windows or self.gpu_calls != self.gpu_returns:
             raise AssertionError('GPU full-market observation is incomplete: ' + repr(self.errors))
         self._phase = 'gpu_done'
@@ -428,7 +439,7 @@ class FullMarketObserver:
         return self._comparison_report()
 
     def _comparison_report(self):
-        expected = self.bars*50*74
+        expected = self.bars*self.nsymbols*74
         missing_valid = []
         for symbol_index, symbol in enumerate(self.symbols):
             modules = {}
@@ -450,7 +461,7 @@ class FullMarketObserver:
         for code, indices in self.groups.items():
             maximum = float(self._maximum[:, indices].max())
             module_totals[code] = dict(checked_cells=int(self._checked[:, indices].sum()),
-                expected_cells=self.bars*50*len(indices), fields=len(indices),
+                expected_cells=self.bars*self.nsymbols*len(indices), fields=len(indices),
                 exact_mismatches=int(self._exact[:, indices].sum()),
                 nan_position_mismatches=int(self._nan[:, indices].sum()),
                 outside_tolerance=int(self._outside[:, indices].sum()),
@@ -461,10 +472,20 @@ class FullMarketObserver:
         for (symbol, field), first in sorted(self._first_failure_by_field.items()):
             failed_fields.append(dict(first, outside_tolerance=int(self._outside[symbol, field]),
                                       nan_position_mismatches=int(self._nan[symbol, field])))
-        report = dict(symbols=50, bars=self.bars, modules=17, fields=74, gpu_input_fields=77,
+        field_totals = []
+        for index, (code, field) in enumerate(self.fields):
+            relative = float(self._maximum_relative[:,index].max()*100)
+            absolute = float(self._maximum[:,index].max())
+            field_totals.append(dict(module=code,field=field,checked_cells=int(self._checked[:,index].sum()),
+                exact_mismatches=int(self._exact[:,index].sum()),outside_tolerance=int(self._outside[:,index].sum()),
+                nan_position_mismatches=int(self._nan[:,index].sum()),
+                max_absolute_error=absolute if np.isfinite(absolute) else str(absolute),
+                max_relative_error_percent_nonzero_cpu=relative if np.isfinite(relative) else str(relative),
+                zero_cpu_nonzero_difference=int(self._zero_reference_difference[:,index].sum())))
+        report = dict(symbols=self.nsymbols, bars=self.bars, modules=17, fields=74, gpu_input_fields=77,
             checked_symbols=int(np.all(self._checked == self.bars, axis=1).sum()),
             observed_symbols=int((self._checked > 0).any(axis=1).sum()),
-            module_totals=module_totals, failed_fields=failed_fields,
+            module_totals=module_totals, field_totals=field_totals, failed_fields=failed_fields,
             checked_cells=int(self._checked.sum()), expected_cells=expected, cpu_rows=self.cpu_rows,
             gpu_rows=self.gpu_rows, gpu_windows=self.gpu_windows, cpu_windows=self.cpu_windows,
             nan_position_mismatches=int(self._nan.sum()), outside_tolerance=int(self._outside.sum()),
@@ -478,6 +499,7 @@ class FullMarketObserver:
                         for code, indices in self.groups.items()})
         _emit('NNA_DECISION_SENSITIVITY', valid=self._nna_valid, discrepancies=self._nna_thresholds,
               diagnostic_only=True, policy='sign if abs(score) >= cutoff else neutral')
+        self.report = report
         _emit('FULL_OBSERVER_RESULT', **report)
         if (self.errors or self.cpu_rows != self.bars or not np.all(self._checked == self.bars) or
                 len(self.cpu_windows) != len(self.gpu_windows) or self._exact.any() or
@@ -528,7 +550,7 @@ class ReusableMarketObserver(FullMarketObserver):
         self._reference = self._manifest = self._identity_value = None
         self._details = details
         self._detail_limit = detail_limit_per_field
-        self._detail_counts = np.zeros((50, 74), dtype=np.int64)
+        self._detail_counts = np.zeros((self.nsymbols, 74), dtype=np.int64)
         self._detail_stream = self._detail_path = None
         self._last_gpu_row = None
         self._created_time = time.perf_counter()
@@ -542,11 +564,11 @@ class ReusableMarketObserver(FullMarketObserver):
             # file. The normal .npy header permits standard mmap reading later.
             with self._data_path.open('xb') as stream:
                 np.lib.format.write_array_header_2_0(stream, dict(
-                    descr=np.dtype(np.float64).str, fortran_order=False, shape=(bars, 50, 74)))
+                    descr=np.dtype(np.float64).str, fortran_order=False, shape=(bars, self.nsymbols, 74)))
                 offset = stream.tell()
-                stream.truncate(offset + bars*50*74*8)
+                stream.truncate(offset + bars*self.nsymbols*74*8)
             self._reference = np.memmap(self._data_path, mode='r+', dtype=np.float64,
-                                        shape=(bars, 50, 74), offset=offset)
+                                        shape=(bars, self.nsymbols, 74), offset=offset)
         else:
             self._load_reference()
 
@@ -555,7 +577,7 @@ class ReusableMarketObserver(FullMarketObserver):
             end_exclusive=self.start+self.bars*60, bars=self.bars, symbols=list(self.symbols),
             modules=list(self.modules), fields=[list(pair) for pair in self.fields],
             features=[list(item) for item in self._signature(self.features)],
-            dtype=np.dtype(np.float64).str, shape=[self.bars, 50, 74], expected_cells=self.bars*50*74,
+            dtype=np.dtype(np.float64).str, shape=[self.bars, self.nsymbols, 74], expected_cells=self.bars*self.nsymbols*74,
             mst_alignment='NaN before first eligible hour close, then close held',
             tolerances={code: [float(self._rtol[indices[0]]), float(self._atol[indices[0]])]
                         for code, indices in self.groups.items()})
@@ -573,15 +595,13 @@ class ReusableMarketObserver(FullMarketObserver):
                 stream.flush()
                 os.fsync(stream.fileno())
             return
-        temporary = path.with_name(path.name + '.next')
-        with temporary.open('x', encoding='utf-8') as stream:
+        with path.open('w', encoding='utf-8') as stream:
             json.dump(value, stream, sort_keys=True, allow_nan=False)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
 
     def _load_reference(self):
-        if self._pending_path.exists() or not self._manifest_path.is_file() or not self._data_path.is_file():
+        if not self._manifest_path.is_file() or not self._data_path.is_file():
             raise ValueError('CPU reference is missing or incomplete; do not use interrupted artifacts')
         for path in (self._data_path, self._manifest_path):
             if path.is_symlink() or path.resolve().parent != self.directory:
@@ -591,14 +611,14 @@ class ReusableMarketObserver(FullMarketObserver):
         if any(manifest.get(key) != value for key, value in self._static.items()):
             raise ValueError('Reference module/date/symbol/field/precision metadata does not match')
         if (manifest.get('status') != 'complete' or manifest.get('recorded_rows') != self.bars or
-                manifest.get('recorded_cells') != self.bars*50*74 or
+                manifest.get('recorded_cells') != self.bars*self.nsymbols*74 or
                 manifest.get('file_bytes') != self._data_path.stat().st_size):
             raise ValueError('CPU reference completeness or file-size check failed')
         begin = time.perf_counter()
         if self._hash(self._data_path) != manifest.get('sha256'):
             raise ValueError('CPU reference file integrity check failed')
         self._reference = np.load(self._data_path, mmap_mode='r', allow_pickle=False)
-        if (self._reference.shape != (self.bars, 50, 74) or self._reference.dtype != np.float64 or
+        if (self._reference.shape != (self.bars, self.nsymbols, 74) or self._reference.dtype != np.float64 or
                 not self._reference.flags.c_contiguous):
             raise ValueError('CPU reference .npy layout does not match the declared observations')
         self.seconds['reference_verify'] += time.perf_counter()-begin
@@ -726,7 +746,7 @@ class ReusableMarketObserver(FullMarketObserver):
         if self._manifest_path.exists():
             raise FileExistsError('Completed reference manifest already exists')
         self._write_json(self._manifest_path, manifest)
-        self._pending_path.unlink()
+        self._write_json(self._pending_path, dict(status='complete', manifest=self._manifest_path.name))
         self.seconds['reference_finalize'] += time.perf_counter()-begin
         self._phase, self._manifest = 'reference_done', manifest
         _emit('FULL_REFERENCE_COMPLETE', path=str(self._data_path), rows=self.cpu_rows,
@@ -737,6 +757,7 @@ class ReusableMarketObserver(FullMarketObserver):
     def start_gpu(self, simulation):
         if self.mode != 'compare_gpu' or self._phase != 'new':
             raise RuntimeError('GPU-only comparison starts once in compare_gpu mode')
+        self._chunk_bars = getattr(simulation, '_Simulation__gpuChunkDays', 30)*1440
         if simulation._Simulation__analyzers is not None:
             self._check_identity(simulation)
         self._install(simulation, 'gpu')
@@ -752,8 +773,8 @@ class ReusableMarketObserver(FullMarketObserver):
         if (values['operation'] != 'simulation' or not values['record_events'] or values['precision'] != 64 or
                 values['strategy'].feature_count != 77 or not isinstance(analysis, torch.Tensor) or
                 not analysis.is_cuda or analysis.dtype != torch.float64 or
-                analysis.ndim != 3 or analysis.shape[0] != 50 or analysis.shape[2] != 77):
-            raise ValueError('Expected the actual 50-symbol GPU64 77-column evaluation input')
+                analysis.ndim != 3 or analysis.shape[0] != self.nsymbols or analysis.shape[2] != 77):
+            raise ValueError('Expected the declared-symbol GPU64 77-column evaluation input')
         actual = self._active._Simulation__gpuSettings['features_by_symbol']
         if any(self._signature(actual[symbol]) != self._signature(self.features) for symbol in self.symbols):
             raise ValueError('GPU feature declaration differs from the recorded reference')
@@ -779,7 +800,7 @@ class ReusableMarketObserver(FullMarketObserver):
             self._compare(cpu, gpu, first)
         self._last_gpu_row = analysis[:, -1].detach().cpu().numpy().copy()
         self.gpu_windows.append(dict(begin=begin, end=end, overlap=overlap, input_rows=length))
-        self.cpu_windows.append(dict(begin=begin, end=end, checked_cells=(end-begin)*50*74))
+        self.cpu_windows.append(dict(begin=begin, end=end, checked_cells=(end-begin)*self.nsymbols*74))
         self.gpu_rows = self.cpu_rows = end
         _emit('FULL_REFERENCE_WINDOW', begin=begin, end=end, overlap=overlap,
               checked_cells=int(self._checked.sum()), outside_tolerance=int(self._outside.sum()),
@@ -817,8 +838,8 @@ class ReusableMarketObserver(FullMarketObserver):
     def stop_gpu(self):
         if self.mode != 'compare_gpu':
             raise RuntimeError('GPU-only reference comparison is not selected')
-        if len(self.gpu_windows) != (self.bars+43200-1)//43200:
-            self.errors.append('GPU replay did not expose every expected 30-day input window')
+        if len(self.gpu_windows) != (self.bars+self._chunk_bars-1)//self._chunk_bars:
+            self.errors.append('GPU replay did not expose every expected configured input window')
         super().stop_gpu()
         self._phase = 'done'
         return self._comparison_report()
