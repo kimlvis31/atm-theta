@@ -180,6 +180,56 @@ class PreparedMarket:
         self.models = dict(models)
         self.depth = depth
 
+    def prefetch_indicators(self, groups, *, should_stop=None):
+        """Collect independent immutable histories within each existing cache cap.
+
+        Groups contain (features_by_symbol, analysis_parameters) pairs. Model
+        inputs on the canonical interval share precisely the strategy cache;
+        higher-interval NNA windows have a different origin and keep their own
+        existing cache and preview path.
+        """
+        from .indicator_batch import BATCH_CODES, get_many
+        from .plugins import get_plugin
+        requests, seen, sizes, counts = [], set(), {}, {}
+        def add(symbol, interval, code, parameters):
+            if code not in BATCH_CODES:
+                return
+            cache = self.states[symbol]['cache']
+            if interval not in cache.market:
+                return
+            normalized, _ = cache._parameters(code, parameters)
+            key = (id(cache), interval, code, normalized)
+            if key in seen:
+                return
+            seen.add(key)
+            bars = next(iter(cache.market[interval].values())).shape[0]
+            size = len(get_plugin(code).FIELDS) * bars * (8 if self.precision==64 else 4)
+            used = sizes.get(id(cache), 0)
+            count = counts.get(id(cache), 0)
+            if used+size>cache.max_bytes or count>=cache.max_entries:
+                return
+            sizes[id(cache)], counts[id(cache)] = used+size, count+1
+            requests.append((cache, interval, code, parameters))
+        for features_by_symbol, settings in groups:
+            for symbol, features in features_by_symbol.items():
+                for feature in features:
+                    if should_stop is not None and should_stop():
+                        from ...optimization.parameter_optimizer import OptimizationCancelled
+                        raise OptimizationCancelled()
+                    if feature.source != 'indicator':
+                        continue
+                    if feature.closed or feature.interval==0:
+                        add(symbol, feature.interval, feature.analysis, dict(feature.parameters))
+                    if feature.analysis=='NNA':
+                        model = self.models.get(dict(feature.parameters).get('nnCode'))
+                        for spec in model.getInputs() or () if model is not None else ():
+                            if spec['source']=='analysis' and spec['intervalID']==0:
+                                parameters = settings.get(symbol, {}).get(0, {}).get(spec['target'])
+                                if parameters is not None:
+                                    add(symbol, 0, spec['target'].split('_')[0], parameters)
+        if requests:
+            get_many(requests)
+
     def prefix(self, symbol, interval, index, *, ivp=False):
         from common import auxiliaries
         state = self.states[symbol]
@@ -214,17 +264,82 @@ class PreparedMarket:
                     _aggregate_cuda(tensor, state['sources'][name], bounds, name, self.precisions[symbol])), dim = 0)
                 for name, tensor in tensors.items()}
 
+    def _forming_indicators(self, features_by_symbol, should_stop):
+        """Batch independent prefixes at the same decision time, never future rows."""
+        from .indicator_batch import BATCH_CODES, get_many
+        from .plugins import get_plugin
+        budget = self.max_bytes//2
+        groups, outputs = {}, {}
+        itemsize = 8 if self.precision==64 else 4
+        for symbol, features in features_by_symbol.items():
+            for position, feature in enumerate(features):
+                if (feature.source!='indicator' or feature.analysis not in BATCH_CODES or
+                        feature.closed or feature.interval==0):
+                    continue
+                key = (symbol,feature.interval)
+                groups.setdefault(key,[]).append((position,feature))
+        # A partition owns both its prefix inputs and all returned field vectors.
+        # Oversized groups retain the existing one-feature prefix path below.
+        partitions, pending, size = [], [], 0
+        for (symbol,interval), selected in groups.items():
+            state = self.states[symbol]
+            rows = len(state['closes'][interval])+2
+            unique = {(feature.analysis,state['cache']._parameters(feature.analysis,dict(feature.parameters))[0]):feature
+                      for _,feature in selected}
+            fields = sum(len(get_plugin(feature.analysis).FIELDS) for feature in unique.values())
+            estimate = rows*(sum(table.shape[1] for table in state['tensors'].values())+fields)*itemsize
+            if estimate>budget:
+                continue
+            if pending and size+estimate>budget:
+                partitions.append(pending)
+                pending, size = [], 0
+            pending.append((symbol,interval,selected))
+            size += estimate
+            for position,_ in selected:
+                outputs[symbol,position] = torch.empty(len(self.timestamps),dtype=self.dtype,device=self.prices.device)
+        if pending:
+            partitions.append(pending)
+        for index in range(len(self.timestamps)) if partitions else ():
+            if should_stop is not None and should_stop():
+                from ...optimization.parameter_optimizer import OptimizationCancelled
+                raise OptimizationCancelled()
+            for partition in partitions:
+                caches, requests, destinations = [], [], []
+                try:
+                    for symbol,interval,selected in partition:
+                        tables = self.prefix(symbol,interval,index)
+                        cache = AnalysisCache({interval:tables},self.precisions[symbol],
+                            precision=self.precision,max_bytes=budget)
+                        caches.append(cache)
+                        for position,feature in selected:
+                            requests.append((cache,interval,feature.analysis,dict(feature.parameters)))
+                            destinations.append((symbol,position,feature))
+                    results = get_many(requests)
+                    for (symbol,position,feature), result in zip(destinations,results):
+                        outputs[symbol,position][index] = select_indicator_field(feature,result)[-1]
+                finally:
+                    for cache in caches:
+                        cache.clear()
+                # Release entire histories before preparing the next partition.
+                results = requests = destinations = tables = result = caches = cache = None
+        return outputs
+
     def build_features(self, features_by_symbol, *, should_stop = None):
+        self.prefetch_indicators(((features_by_symbol,self.analysis_parameters),), should_stop=should_stop)
+        forming = self._forming_indicators(features_by_symbol,should_stop)
         outputs = []
         for symbol in self.symbols:
             state = self.states[symbol]
             columns = []
-            for feature in features_by_symbol[symbol]:
+            for position, feature in enumerate(features_by_symbol[symbol]):
                 if should_stop is not None and should_stop():
                     from ...optimization.parameter_optimizer import OptimizationCancelled
                     raise OptimizationCancelled()
                 if feature.source == 'timestamp':
                     columns.append((state['decision'] - state['decision'][0]).to(self.dtype))
+                    continue
+                if (symbol,position) in forming:
+                    columns.append(forming[symbol,position])
                     continue
                 if feature.source == 'indicator' and feature.analysis == 'NNA':
                     from .nna import precompute_market_nna
@@ -243,7 +358,7 @@ class PreparedMarket:
                             scores = scores[raw_indices[completed.clamp(min = 0)]].masked_fill(completed < 0, float('nan'))
                     columns.append(scores)
                     continue
-                if not feature.closed:
+                if not feature.closed and not (feature.source=='indicator' and feature.interval==0):
                     values = []
                     for index in range(len(self.timestamps)):
                         tables = self.prefix(symbol, feature.interval, index,

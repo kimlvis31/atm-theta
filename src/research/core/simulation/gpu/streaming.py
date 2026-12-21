@@ -26,8 +26,8 @@ def _parameter_key(parameters):
         if isinstance(value, dict):
             return tuple(sorted((key, freeze(item)) for key, item in value.items()))
         if isinstance(value, (list, tuple)):
-            return tuple(freeze(item) for item in value)
-        return value
+            return (type(value).__name__, tuple(freeze(item) for item in value))
+        return (type(value).__name__, value)
     return freeze(dict(parameters))
 
 
@@ -114,7 +114,7 @@ def _continuation_source(analysis):
 class IndicatorContinuation:
     """GPU recurrence state and finite raw/output lookbacks for one indicator."""
     def __init__(self, analysis, parameters, precisions, *, precision, device, max_bytes, first_batch_bars=0,
-                 defer_serial_compile=False):
+                 defer_serial_compile=False, defer_batch_compile=False):
         precision = effective_analysis_precision(precision)
         if analysis not in _STATE and analysis not in _MA and not callable(getattr(plugins().get(analysis), 'build_continuation_source', None)):
             raise NotImplementedError('Streaming CUDA analysis is unsupported: ' + str(analysis))
@@ -139,28 +139,38 @@ class IndicatorContinuation:
         size = self.lookback * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * item_bytes
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
-        source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
-        if precision==16:
-            from .analysis_fp16 import apply_fp16_source
-            from .precision import require_precision
-            require_precision('simulation', precision, device=self.device)
-            source = apply_fp16_source(source,analysis,kind='continuation')
-        if plugin.PARALLEL:
+        def build_source():
+            source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _continuation_source(analysis)
+            if precision==16:
+                from .analysis_fp16 import apply_fp16_source
+                from .precision import require_precision
+                require_precision('simulation', precision, device=device)
+                source = apply_fp16_source(source,analysis,kind='continuation')
+            return source
+        from .indicator_batch import BATCH_CODES
+        if analysis in BATCH_CODES and defer_batch_compile:
             from .parallel_analysis import ParallelIndicatorKernel
-            parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
-            first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*item_bytes
-            first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
-                          first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
-            if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
-                if defer_serial_compile:
-                    parallel.serial_source = source
-                else:
-                    parallel.prepare_required_pair(source)
-            else:
-                parallel.serial = compile_kernel(source,'generate_analysis',device=device)
+            parallel = ParallelIndicatorKernel(analysis, precision, device, None, packed)
+            parallel.serial_source = build_source
             self.kernel = parallel
         else:
-            self.kernel = compile_kernel(source,'generate_analysis',device=device)
+            source = build_source()
+            if plugin.PARALLEL:
+                from .parallel_analysis import ParallelIndicatorKernel
+                parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
+                first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*item_bytes
+                first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
+                              first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
+                if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
+                    if defer_serial_compile:
+                        parallel.serial_source = source
+                    else:
+                        parallel.prepare_required_pair(source)
+                else:
+                    parallel.serial = compile_kernel(source,'generate_analysis',device=device)
+                self.kernel = parallel
+            else:
+                self.kernel = compile_kernel(source,'generate_analysis',device=device)
         # Float64 also stores PSAR's integer counters exactly in float32 mode.
         self.state = torch.empty(plugin.STATE_SIZE, dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
@@ -254,8 +264,26 @@ class StreamingAnalysis:
             self.nna = StreamingNNA(precisions, features_by_symbol, models=models,
                 analysis_parameters=analysis_parameters, precision=precision, device=device, max_bytes=max_bytes,
                 engine_precision=engine_precision)
+            # One ordinary producer owns both strategy and indirect NNA inputs.
+            # Preserve model binding indices and append only the extra consumers.
+            from .strategy_registry import FeatureSpec
+            merged, self._ordinary_bindings = {}, {}
+            for symbol, dependencies in self.nna.dependencies.items():
+                selected, bindings = list(dependencies), {}
+                for index, feature in enumerate(features_by_symbol[symbol]):
+                    if feature.source == 'indicator' and feature.analysis == 'NNA':
+                        continue
+                    bindings[index] = len(selected)
+                    selected.append(feature)
+                merged[symbol], self._ordinary_bindings[symbol] = selected, bindings
+            width = max(map(len, merged.values()))
+            self.nna.inputs.features = {symbol: tuple(selected) + tuple(
+                FeatureSpec('_shared_padding_' + str(index), 0, 'timestamp', 0, closed=False)
+                for index in range(len(selected), width)) for symbol, selected in merged.items()}
+            self.nna.inputs.include_depth = include_depth
 
     def _engine(self, state, interval, closed, feature, *, first_batch_bars=0):
+        from .indicator_batch import BATCH_CODES
         key = (interval, closed, feature.analysis, _parameter_key(feature.parameters))
         if key not in state['engines']:
             if feature.analysis == 'IVP':
@@ -267,7 +295,8 @@ class StreamingAnalysis:
                 state['engines'][key] = IndicatorContinuation(feature.analysis, dict(feature.parameters),
                     state['precisions'], precision = self.precision, device = self.device,
                     max_bytes = self.max_bytes // max(1, len(self.symbols)),first_batch_bars=first_batch_bars,
-                    defer_serial_compile=self.defer_serial_compile)
+                    defer_serial_compile=self.defer_serial_compile,
+                    defer_batch_compile=feature.analysis in BATCH_CODES)
         return state['engines'][key]
 
     def _pack_market(self, raw, specs, timestamps):
@@ -339,10 +368,38 @@ class StreamingAnalysis:
         """Stage small index/metadata arrays without a blocking CUDA copy."""
         return torch.as_tensor(values, dtype=dtype).pin_memory().to(self.device, non_blocking=True)
 
-    def _prepare_symbol(self, symbol, raw, timestamps, tables, sources, scores):
+    def _align_nna_column(self, state, feature, key, vector, timestamps):
         from common import auxiliaries, constants
+        if not feature.closed or feature.interval == constants.KLINTERVAL:
+            return vector
         tick = auxiliaries.getNextIntervalTickTimestamp
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+        held = state.setdefault('nna_closed', {})
+        previous = held.get((feature.interval, key))
+        aligned = torch.full_like(vector, float('nan'))
+        begin = 0
+        for row, timestamp in enumerate(timestamps):
+            opening = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=0)
+            ending = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=1)
+            if timestamp + step == ending and opening >= self.first_timestamp:
+                if previous is not None:
+                    aligned[begin:row] = previous
+                previous, begin = vector[row], row
+        if previous is not None:
+            aligned[begin:] = previous
+            held[(feature.interval, key)] = previous.clone()
+        return aligned
+
+    def _prepare_symbol(self, symbol, raw, timestamps, tables, sources, scores):
+        """Preserve the eager single-symbol adapter used by prepared searches."""
+        from .streaming_work import execute_grouped
+        output, = execute_grouped(self,
+            [self._prepare_symbol_work(symbol, raw, timestamps, tables, sources, scores)],
+            {'engines': {}, 'intervals': self.states})
+        return output
+
+    def _prepare_symbol_work(self, symbol, raw, timestamps, tables, sources, scores):
+        from common import constants
         specs = self.features[symbol]
         prices = tables['kline'][:,2:6].to(dtype=self.price_dtype)
         depth = torch.cat((tables['depth'][:,2:14].to(dtype=self.price_dtype),
@@ -360,27 +417,10 @@ class StreamingAnalysis:
         for index, feature in enumerate(specs):
             if feature.source != 'indicator' or feature.analysis != 'NNA':
                 continue
-            params = dict(feature.parameters)
             key = self.nna.score_key(feature)
             vector = scores[symbol][key]
             vector.record_stream(torch.cuda.current_stream(self.device))
-            if feature.closed and feature.interval != constants.KLINTERVAL:
-                held = state.setdefault('nna_closed', {})
-                previous = held.get((feature.interval, key))
-                aligned = torch.full_like(vector, float('nan'))
-                begin = 0
-                for row, timestamp in enumerate(timestamps):
-                    opening = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=0)
-                    ending = tick(intervalID=feature.interval, timestamp=timestamp, nTicks=1)
-                    if timestamp + step == ending and opening >= self.first_timestamp:
-                        if previous is not None:
-                            aligned[begin:row] = previous
-                        previous, begin = vector[row], row
-                if previous is not None:
-                    aligned[begin:] = previous
-                    held[(feature.interval, key)] = previous.clone()
-                vector = aligned
-            columns[index] = vector
+            columns[index] = self._align_nna_column(state, feature, key, vector, timestamps)
         work = []
         for interval in sorted({feature.interval for _, feature in ordinary_specs}):
             selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
@@ -392,8 +432,7 @@ class StreamingAnalysis:
                     partitions = ((normal,tables,None),(protected,ivp_tables,(interval,'IVP')))
                 for chosen,inputs,history_key in partitions:
                     if chosen:
-                        work.append(lambda interval=interval, selected=chosen, inputs=inputs, history_key=history_key:
-                            self._higher(state,interval,selected,timestamps,inputs,sources,raw,columns,history_key=history_key))
+                        work.append(self._higher(state,interval,chosen,timestamps,inputs,sources,raw,columns,history_key=history_key))
                 continue
             indicator_groups = {}
             for index, feature in selected:
@@ -409,12 +448,12 @@ class StreamingAnalysis:
             for selected in indicator_groups.values():
                 def compute(selected=selected, interval=interval):
                     engine = self._engine(state,interval,True,selected[0][1],first_batch_bars=len(timestamps))
-                    values = engine.advance(ivp_tables if selected[0][1].analysis=='IVP' else tables)
+                    values, = yield [('advance', engine, ivp_tables if selected[0][1].analysis=='IVP' else tables, True)]
                     for index, feature in selected:
                         columns[index] = select_indicator_field(feature, values)
-                work.append(compute)
-        from .streaming_work import record_tensors, run_work
-        run_work(self, work, (tables, ivp_tables, sources), state)
+                work.append(compute())
+        from .streaming_work import record_tensors, grouped_work
+        yield from grouped_work(work)
         record_tensors(columns, torch.cuda.current_stream(self.device))
         features = torch.stack([column.to(dtype=self.dtype) for column in columns], dim=-1) if columns else torch.empty(
             (len(timestamps),0),dtype=self.dtype,device=self.device)
@@ -449,20 +488,97 @@ class StreamingAnalysis:
             raise ValueError('Streaming raw chunks must be contiguous and nonoverlapping')
         if self.first_timestamp is None:
             self.first_timestamp = timestamps[0]
-        scores = self.nna.prepare(raw_by_symbol) if self.nna is not None else {}
-        caller = torch.cuda.current_stream(self.device)
+        if self.nna is not None:
+            prepared = self.nna.inputs.prepare(raw_by_symbol)
+            scores = self.nna.prepare(raw_by_symbol, prepared=prepared)
+            features = torch.empty((len(self.symbols), len(timestamps), feature_count),
+                                   dtype=self.dtype, device=self.device)
+            for symbol_index, symbol in enumerate(self.symbols):
+                state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
+                for index, feature in enumerate(self.features[symbol]):
+                    if index in self._ordinary_bindings[symbol]:
+                        features[symbol_index, :, index] = prepared.features[symbol_index, :, self._ordinary_bindings[symbol][index]]
+                        continue
+                    key = self.nna.score_key(feature)
+                    vector = scores[symbol][key]
+                    features[symbol_index, :, index] = self._align_nna_column(state, feature, key, vector, timestamps)
+            self.last_timestamp = timestamps[-1]
+            self.depth = prepared.depth
+            result = PreparedAnalysis(self.symbols, timestamps, prepared.prices, features)
+            result.depth = self.depth
+            return result
+        scores = {}
         if not hasattr(self, '_streams'):
             pool = tuple(torch.cuda.Stream(device=self.device) for _ in range(min(4, len(self.symbols)))) if len(self.symbols) > 1 else ()
             self._streams = {symbol: pool[index % len(pool)] for index, symbol in enumerate(self.symbols)} if pool else {}
+        from .indicator_batch import BATCH_CODES
+        if not any(feature.source == 'indicator' and feature.analysis in BATCH_CODES
+                   for specs in self.features.values() for feature in specs):
+            return self._prepare_unbatched_symbols(raw_by_symbol, timestamps, feature_count)
         prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.price_dtype, device=self.device)
-        features = torch.empty((len(self.symbols), len(timestamps), feature_count),
-                               dtype=self.dtype, device=self.device)
+        features = torch.empty((len(self.symbols), len(timestamps), feature_count), dtype=self.dtype, device=self.device)
+        depth = torch.empty((len(self.symbols), len(timestamps), 13), dtype=self.price_dtype,
+                            device=self.device) if self.include_depth else None
+        from .streaming_work import execute_grouped
+        # Keep raw staging bounded while collecting independent symbol timelines.
+        # Engine lookbacks and prefix tiles retain their per-symbol budgets.
+        try:
+            begin = 0
+            while begin < len(self.symbols):
+                chosen, staged_bytes = [], 0
+                for symbol in self.symbols[begin:]:
+                    specs = self.features[symbol]
+                    required = {'kline'} | ({'depth'} if self.include_depth else set())
+                    for feature in specs:
+                        required.update(_REQUIRED.get(feature.analysis, ('kline',)) if feature.source == 'indicator' else
+                                        (feature.source,) if feature.source in _TABLE_COLUMNS else ())
+                    ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
+                    estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (
+                        8 if self.precision == 64 or ivp or self.price_dtype == torch.float64 else 4)
+                    if chosen and staged_bytes + estimate > self.max_bytes:
+                        break
+                    chosen.append(symbol)
+                    staged_bytes += estimate
+                work = []
+                for symbol in chosen:
+                    raw = raw_by_symbol[symbol]
+                    packed = self._pack_market(raw, self.features[symbol], timestamps)
+                    tables, sources = self._transfer_market(packed)
+                    work.append(self._prepare_symbol_work(symbol, raw, timestamps, tables, sources, scores))
+                engines = { (symbol, key): engine for symbol, item in self.states.items()
+                            for key, engine in item['engines'].items() }
+                output = execute_grouped(self, work, {'engines': engines, 'intervals': self.states})
+                for offset, value in enumerate(output):
+                    index = begin + offset
+                    if value[0].shape != prices[index].shape or value[1].shape != features[index].shape:
+                        raise ValueError('Streaming symbol outputs must match the final price and feature shapes')
+                    prices[index].copy_(value[0])
+                    features[index].copy_(value[1])
+                    if depth is not None:
+                        if value[2] is None or value[2].shape != depth[index].shape:
+                            raise ValueError('Streaming symbol depth must match the final depth shape')
+                        depth[index].copy_(value[2])
+                output = work = tables = sources = packed = None
+                begin += len(chosen)
+            self.last_timestamp = timestamps[-1]
+            self.depth = depth
+            result = PreparedAnalysis(self.symbols, timestamps, prices, features)
+            result.depth = self.depth
+            return result
+        except BaseException:
+            # Worker streams are joined/cleaned by execute_grouped/run_work.
+            raise
+
+    def _prepare_unbatched_symbols(self, raw_by_symbol, timestamps, feature_count):
+        """Retain symbol-stream overlap for analyses outside the grouped family."""
+        caller = torch.cuda.current_stream(self.device)
+        prices = torch.empty((len(self.symbols), len(timestamps), 4), dtype=self.price_dtype, device=self.device)
+        features = torch.empty((len(self.symbols), len(timestamps), feature_count), dtype=self.dtype, device=self.device)
         depth = torch.empty((len(self.symbols), len(timestamps), 13), dtype=self.price_dtype,
                             device=self.device) if self.include_depth else None
         used = []
         try:
-            for symbol_index, symbol in enumerate(self.symbols):
-                # Host packing for the next symbol overlaps prior CUDA analysis.
+            for index, symbol in enumerate(self.symbols):
                 raw = raw_by_symbol[symbol]
                 packed = self._pack_market(raw, self.features[symbol], timestamps)
                 stream = self._streams.get(symbol, caller)
@@ -471,45 +587,30 @@ class StreamingAnalysis:
                     used.append(stream)
                 with torch.cuda.stream(stream):
                     tables, sources = self._transfer_market(packed)
-                    # The pinned allocator tracks the enqueued H2D copies. No
-                    # host buffer is overwritten/reused while its copy is live.
-                    packed = None
-                    output = self._prepare_symbol(symbol, raw, timestamps, tables, sources, scores)
-                    if output[0].shape != prices[symbol_index].shape or output[1].shape != features[symbol_index].shape:
-                        raise ValueError('Streaming symbol outputs must match the final price and feature shapes')
-                    if depth is not None and (output[2] is None or output[2].shape != depth[symbol_index].shape):
-                        raise ValueError('Streaming symbol depth must match the final depth shape')
-                    # Symbols own disjoint final slices. Recording each writer
-                    # also protects the destination if a later symbol raises.
-                    prices.record_stream(stream)
-                    features.record_stream(stream)
-                    prices[symbol_index].copy_(output[0])
-                    features[symbol_index].copy_(output[1])
-                    if depth is not None:
-                        depth.record_stream(stream)
-                        depth[symbol_index].copy_(output[2])
-                    # Source tensors are consumed on their producer stream;
-                    # retain no full per-symbol output list until a final stack.
-                    output = tables = sources = None
+                    output = self._prepare_symbol(symbol, raw, timestamps, tables, sources, {})
+                    for destination, value in zip((prices, features, depth), output):
+                        if destination is not None:
+                            if value is None or destination[index].shape != value.shape:
+                                raise ValueError('Streaming symbol outputs must match final shapes')
+                            destination.record_stream(stream)
+                            destination[index].copy_(value)
+                    output = tables = sources = packed = None
             for stream in used:
                 caller.wait_stream(stream)
-            for tensor in (prices, features, depth):
-                if tensor is not None:
-                    tensor.record_stream(caller)
-            self.last_timestamp = timestamps[-1]
-            self.depth = depth
+            for value in (prices, features, depth):
+                if value is not None:
+                    value.record_stream(caller)
+            self.last_timestamp, self.depth = timestamps[-1], depth
             result = PreparedAnalysis(self.symbols, timestamps, prices, features)
-            result.depth = self.depth
+            result.depth = depth
             return result
         except BaseException as error:
-            # Do not release or reuse symbol state while another stream still
-            # accesses it after a host validation/launch failure.
             for stream in used:
                 try:
                     stream.synchronize()
-                except Exception as synchronization_error:
+                except Exception as cleanup_error:
                     if hasattr(error, 'add_note'):
-                        error.add_note('Symbol CUDA stream cleanup failed: ' + str(synchronization_error))
+                        error.add_note('Symbol CUDA stream cleanup failed: ' + str(cleanup_error))
             raise
 
     def _forming_tables(self, groups, prefix, inputs, sources, precisions):
@@ -579,7 +680,8 @@ class StreamingAnalysis:
                         if feature.source == 'indicator':
                             engine = self._engine(state, interval, True, feature)
                             if id(engine) not in computed and closed_numbers:
-                                computed[id(engine)] = engine.advance({name: value.index_select(0, closed_indices) for name, value in aggregates.items()})
+                                computed[id(engine)], = yield [('advance', engine,
+                                    {name: value.index_select(0, closed_indices) for name, value in aggregates.items()}, True)]
                             generated = computed.get(id(engine), {})
                             values = select_indicator_field(feature, generated) if generated else None
                         else:
@@ -608,11 +710,11 @@ class StreamingAnalysis:
                         elif forming is not None and hasattr(engine, 'preview'):
                             for start, stop, opening, ending in groups:
                                 current = {name: value[start:stop] for name, value in forming.items()}
-                                values = engine.preview(current)
+                                values, = yield [('preview', engine, current, False)]
                                 for field, value in values.items():
                                     per_field.setdefault(field, []).append(value)
                                 if timestamps[stop - 1] + step == ending:
-                                    engine.advance({name: value[stop - 1:stop] for name, value in forming.items()})
+                                    yield [('advance', engine, {name: value[stop - 1:stop] for name, value in forming.items()}, True)]
                             computed[preview_key] = {field: torch.cat(values) for field, values in per_field.items()}
                         elif forming is None and (engine is None or hasattr(engine, 'preview')) and self._forming_capacity(inputs):
                             from .streaming_aggregate import forming_tables
@@ -622,13 +724,15 @@ class StreamingAnalysis:
                                     end = min(stop, begin + capacity)
                                     current = forming_tables(self, groups, prefix, inputs, source_inputs,
                                         state['precisions'], row_start=begin, row_stop=end, group_number=number)
-                                    values = engine.preview(current) if engine else {
-                                        field: current[feature.source][:, field].clone()
-                                        for field in range(current[feature.source].shape[1])}
+                                    if engine:
+                                        values, = yield [('preview', engine, current, False)]
+                                    else:
+                                        values = {field: current[feature.source][:, field].clone()
+                                            for field in range(current[feature.source].shape[1])}
                                     for field, value in values.items():
                                         per_field.setdefault(field, []).append(value)
                                     if engine and end == stop and timestamps[stop - 1] + step == ending:
-                                        engine.advance({name: value[-1:] for name, value in current.items()})
+                                        yield [('advance', engine, {name: value[-1:] for name, value in current.items()}, True)]
                                     del current
                             computed[preview_key] = {field: torch.cat(values) for field, values in per_field.items()}
                         else:
@@ -640,8 +744,11 @@ class StreamingAnalysis:
                                         one_bound = self._device_values([[start + (prefix if number else 0),
                                             index + prefix + 1, opening, ending - 1]], dtype=torch.int64)
                                         current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
-                                    values = engine.advance(current, commit = timestamps[index] + step == ending) if engine else {
-                                        field: current[feature.source][:, field] for field in range(current[feature.source].shape[1])}
+                                    if engine:
+                                        values, = yield [('advance', engine, current, timestamps[index] + step == ending)]
+                                    else:
+                                        values = {field: current[feature.source][:, field]
+                                            for field in range(current[feature.source].shape[1])}
                                     for field, value in values.items():
                                         per_field.setdefault(field, []).append(value[0])
                             computed[preview_key] = {field: torch.stack(values) for field, values in per_field.items()}
@@ -653,11 +760,9 @@ class StreamingAnalysis:
         for batch in batches.values():
             local_columns, local_history = {}, {'last': {}}
             results.append((local_columns, local_history))
-            work.append(lambda batch=batch, local_columns=local_columns, local_history=local_history:
-                process(batch, local_columns, local_history))
-        from .streaming_work import record_tensors, run_work
-        run_work(self, work, (tables, source_inputs, aggregates, forming, previous_values,
-            closed_indices, closing_rows, latest), state, pool_name='_higher_streams')
+            work.append(process(batch, local_columns, local_history))
+        from .streaming_work import record_tensors, grouped_work
+        yield from grouped_work(work)
         caller = torch.cuda.current_stream(self.device)
         for local_columns, local_history in results:
             record_tensors((local_columns, local_history), caller)

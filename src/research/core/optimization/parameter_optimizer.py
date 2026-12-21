@@ -684,9 +684,15 @@ class SimulationObjective:
                          ('nTrades', 'trade_count'))}
                     self.best_metrics['nTrades'] = int(self.best_metrics['nTrades'])
         start = 0
+        prefetch = inspect.getattr_static(self.analysisBuilder,'prefetch_many',None)
+        prefetch_keys = iter(groups) if callable(prefetch) and not self._chunked else None
         try:
             for group, (key, indices) in enumerate(groups.items()):
                 checkStop()
+                if prefetch_keys is not None and group % concurrency == 0:
+                    from itertools import islice
+                    prefetch(tuple(self._parameters(item) for item in islice(prefetch_keys,concurrency)),
+                             should_stop=should_stop)
                 stop = start + len(indices)
                 parameters = self._parameters(key) if self._chunked or self.analysisBuilder is not None else None
                 if self._chunked:

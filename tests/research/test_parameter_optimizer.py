@@ -959,7 +959,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
         from research.core.cli.gpu_market import build_sma_analysis
         from research.core.simulation.gpu.analysis import AnalysisCache
         from research.core.simulation.gpu.engine import SymbolConfig
-        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        from research.core.simulation.gpu import indicator_batch
         from test_gpu_analysis import marketRows, cudaTables
         for bits in (32, 64):
             with self.subTest(precision=bits):
@@ -973,8 +973,11 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                 references = [AnalysisCache({0:{'kline':raw[index]}},
                     {'price':config.price_precision,'quantity':config.quantity_precision,'quote':config.quote_precision},
                     precision=bits) for index,config in enumerate(configs)]
-                original = IndicatorContinuation.advance
-                with mock.patch.object(IndicatorContinuation, 'advance', autospec=True, side_effect=original) as advance:
+                for reference,periods in zip(references,((3,7),(5,))):
+                    for period in periods:
+                        reference.get(0,'SMA',{'nSamples':period})
+                original = indicator_batch.launch_batch_kernel
+                with mock.patch.object(indicator_batch, 'launch_batch_kernel', side_effect=original) as launch:
                     for periods in ((3,5), (7,5), (3,5)):
                         parameters = {symbol:{'nSamples':period} for symbol,period in zip(symbols,periods)}
                         actual = builder(parameters)
@@ -984,7 +987,10 @@ class CudaParameterOptimizerTests(unittest.TestCase):
                             expected.append(torch.stack((torch.where(prices[index,:,3]>=sma,1.,-1.),
                                 torch.isfinite(sma).to(prices.dtype)),dim=-1))
                         torch.testing.assert_close(actual,torch.stack(expected),rtol=0,atol=0)
-                    self.assertEqual(advance.call_count,3)
+                    # First call batches the two symbols, the second adds only
+                    # BTC's new period, and the third reuses both histories.
+                    self.assertEqual(launch.call_count,2)
+                    self.assertEqual([len(call.args[3]) for call in launch.call_args_list],[2,1])
 
     def test_builder_workspace_is_reserved_before_evaluation(self):
         prices, configs = self.market()

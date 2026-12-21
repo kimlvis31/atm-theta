@@ -188,6 +188,7 @@ class SelectedMarketBuilder:
         # Optimizer metadata uses getattr_static deliberately; publish the
         # already-bound callable as instance metadata like existing builders.
         self.configure_parallelism = self._configure_parallelism
+        self.prefetch_many = self._prefetch_many
         self.external = {}
         from ..simulation.gpu_replay import _load_external_inputs
         market = job['paths']['market']
@@ -253,6 +254,21 @@ class SelectedMarketBuilder:
             self.history.memory_check = self.memory_check
             output = self.history.build_features(selected, should_stop=should_stop)
             return self._transform(self.context.prices, output, self.timestamps)
+        finally:
+            self.lock.release()
+
+    def _prefetch_many(self, parameter_groups, *, should_stop=None):
+        if self.history is None:
+            return
+        if not self.lock.acquire(blocking=False):
+            raise RuntimeError('Market builder cannot prefetch during an active call.')
+        try:
+            self.history.memory_check = self.memory_check
+            def groups():
+                for parameters in parameter_groups:
+                    settings, features, _ = self._resolve(parameters)
+                    yield features, settings
+            self.history.prefetch(groups(), should_stop=should_stop)
         finally:
             self.lock.release()
 

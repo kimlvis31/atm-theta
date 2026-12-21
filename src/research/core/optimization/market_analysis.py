@@ -86,7 +86,9 @@ class MarketAnalysisBuilder:
     """
     def __init__(self, context, raw, *, registry=None, combined=None, execution_scope=None):
         from ..simulation.gpu.market_input import DenseMarketTable, array_payload
+        from ..simulation.gpu.pipeline import PreparedMarket
         self.context, self.raw = context, {}
+        self._batch_context = isinstance(context,PreparedMarket)
         self.dtype = torch.float64 if context.precision==64 else torch.float32
         # Pack the read-only host input once across all parameter groups.
         for symbol, tables in raw.items():
@@ -291,6 +293,7 @@ class MarketAnalysisBuilder:
 
     def _ordinary_serial(self, features_by_symbol, *, should_stop=None, symbols=None):
         from ..simulation.gpu.streaming import supports_streaming
+        from ..simulation.gpu.indicator_batch import BATCH_CODES
         outputs = []
         for symbol in self.context.symbols if symbols is None else symbols:
             features = features_by_symbol[symbol]
@@ -335,6 +338,14 @@ class MarketAnalysisBuilder:
                                 raw_indices = torch.searchsorted(state['decision'], closes)
                                 scores = scores[raw_indices[completed.clamp(min=0)]].masked_fill(completed < 0, float('nan'))
                         values = scores[:, None].expand(-1, len(fields))
+                    elif (self._batch_context and feature.source=='indicator' and feature.analysis in BATCH_CODES and
+                          (feature.closed or feature.interval==0)):
+                        from copy import copy
+                        single = copy(self.context)
+                        single.symbols = (symbol,)
+                        index = self.context.symbols.index(symbol)
+                        single.prices = self.context.prices[index:index+1]
+                        values = single.build_features({symbol:selected}, should_stop=should_stop)[0]
                     elif supports_streaming({symbol: selected}, precision=self.context.precision):
                         engine = PreparedStreamingAnalysis(self.context, symbol, selected, self.workspace_limit)
                         try:
@@ -363,8 +374,40 @@ class MarketAnalysisBuilder:
                            torch.empty((len(self.context.timestamps),0),dtype=self.dtype,device=self.context.prices.device))
         return torch.stack(outputs)
 
+    def _prefetch_forming(self, features_by_symbol, *, should_stop=None):
+        if not self._batch_context:
+            return
+        symbols = tuple(features_by_symbol)
+        from ..simulation.gpu.indicator_batch import BATCH_CODES
+        forming, destinations = {}, {}
+        for symbol in symbols:
+            selected = []
+            for feature in features_by_symbol[symbol]:
+                if (feature.source!='indicator' or feature.analysis not in BATCH_CODES or
+                        feature.closed or feature.interval==0):
+                    continue
+                key = self._key(symbol,feature)
+                if key in self.entries and feature.field in self.entry_fields[key]:
+                    continue
+                destination = destinations.setdefault(key,[])
+                if not any(item[2]==feature.field for item in destination):
+                    destination.append((symbol,len(selected),feature.field))
+                    selected.append(feature)
+            if selected:
+                forming[symbol] = tuple(selected)
+        if forming:
+            values = self.context._forming_indicators(forming,should_stop)
+            for key, locations in destinations.items():
+                if all((symbol,index) in values for symbol,index,_ in locations):
+                    self._remember(key,torch.stack([values[symbol,index] for symbol,index,_ in locations],dim=-1),
+                                   tuple(field for _,_,field in locations))
+
     def ordinary(self, features_by_symbol, *, should_stop=None, symbols=None):
         symbols = self.context.symbols if symbols is None else symbols
+        if self._batch_context:
+            self.context.prefetch_indicators(((features_by_symbol,self.context.analysis_parameters),),
+                                             should_stop=should_stop)
+        self._prefetch_forming({symbol:features_by_symbol[symbol] for symbol in symbols},should_stop=should_stop)
         if self.parallelism < 2 or not self.overlap_safe(features_by_symbol):
             return self._ordinary_serial(features_by_symbol, should_stop=should_stop, symbols=symbols)
         from ..simulation.gpu.streaming_work import record_tensors
@@ -520,6 +563,45 @@ class MarketAnalysisBuilder:
         rows[timestamp] = row,present
         if self.context.prices.is_cuda:
             self.entry_ready[key].record(torch.cuda.current_stream(self.context.prices.device))
+
+    def prefetch(self, groups, *, should_stop=None):
+        """Warm only immutable indicator caches for a negotiated search window."""
+        if not self._build_lock.acquire(blocking=False):
+            raise RuntimeError('Prepared analysis cannot prefetch during an active build.')
+        try:
+            self._check(should_stop)
+            if not self._batch_context:
+                return
+            if self.context.prices.device != self._stream_device:
+                raise ValueError('Prepared analysis cannot change its price device.')
+            caller = torch.cuda.current_stream(self._stream_device) if self.context.prices.is_cuda else None
+            if caller is not None and self._build_ready is not None:
+                caller.wait_event(self._build_ready)
+            from contextlib import nullcontext
+            try:
+                with self.execution_scope.use('preparation',self,self._stream_device) if self.execution_scope is not None else nullcontext():
+                    groups = tuple(groups)
+                    self.context.prefetch_indicators(groups, should_stop=should_stop)
+                    forming = {}
+                    for features_by_symbol,_ in groups:
+                        for symbol,features in features_by_symbol.items():
+                            forming.setdefault(symbol,[]).extend(features)
+                    self._prefetch_forming(forming,should_stop=should_stop)
+            except BaseException as error:
+                if caller is not None:
+                    try:
+                        caller.synchronize()
+                    except Exception as cleanup_error:
+                        if hasattr(error,'add_note'):
+                            error.add_note('Analysis prefetch cleanup failed: '+str(cleanup_error))
+                raise
+            if caller is not None:
+                if self._build_ready is None:
+                    self._build_ready = torch.cuda.Event()
+                self._build_ready.record(caller)
+            self._check(should_stop)
+        finally:
+            self._build_lock.release()
 
     def build_features(self, features_by_symbol, *, should_stop=None):
         if not self._build_lock.acquire(blocking=False):

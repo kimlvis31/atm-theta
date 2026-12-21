@@ -23,6 +23,8 @@ PROJECT = ROOT.parents[2]
 MODEL = PROJECT/'sys/data/common/neural-networks/ATM_PAPER_FIXTURE_MLP_INTERVAL_CPU.safetensors'
 PHASES = ('checks', 'cpu', 'gpu1', 'gpu7', 'search7', 'search1')
 CASES = (
+    'test_gpu_indicator_batch.IndicatorBatchPerformanceTests.test_distinct_sma_jobs_for_strategy_and_model',
+    'test_gpu_indicator_batch.IndicatorBatchPerformanceTests.test_ragged_jobs_previews_and_state',
     'test_gpu_analysis.GPUStreamingAnalysisTests.test_all_indicator_recurrences_keep_exact_chunk_boundary_state',
     'test_gpu_analysis.CausalMixedNNATests.testMixedTimeframeWindowsIncludeCurrentBarWithoutFutureRows',
     'test_gpu_jobs_market.MarketAnalysisFullCoverageTests.test_all_17_analysis_fp16_request_floor_fp32_and_fp64_match_legacy_cache_and_search',

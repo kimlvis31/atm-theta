@@ -71,7 +71,8 @@ class ParallelIndicatorKernel:
         count = total - start
         if count < self.minimum_bars or not self.parallel_available:
             if self.serial is None:
-                self.serial = compile_kernel(self.serial_source, 'generate_analysis', device=self.device)
+                source = self.serial_source() if callable(self.serial_source) else self.serial_source
+                self.serial = compile_kernel(source, 'generate_analysis', device=self.device)
             self.serial(grid = grid, block = block, args = args)
             return
         if self.stages is None:

@@ -2,6 +2,11 @@
 
 CODE = 'EMA'
 
+
+def build_batch_source(*, parallel=False):
+    from research.core.simulation.gpu.indicator_batch import build_batch_source
+    return build_batch_source(CODE, PATH / 'simulation_batch.cu', parallel=parallel)
+
 def _fp16_source(source, *, kind):
     from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
     return fp16_source(source,kind=kind)

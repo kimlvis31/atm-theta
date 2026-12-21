@@ -68,3 +68,66 @@ def run_work(owner, work, inputs, state, *, pool_name = '_work_streams'):
         raise
     finally:
         owner._work_depth,owner._work_thread = 0,None
+
+
+def grouped_work(work):
+    """Suspend independent timelines together at each recurrence boundary.
+
+    Child generators may submit several requests. Responses retain their exact
+    positions, so dictionary/symbol/field ordering never affects state updates.
+    """
+    active = [(iter(job), None, False) for job in work]
+    results = [None] * len(active)
+    active = [(index, *entry) for index, entry in enumerate(active)]
+    while active:
+        pending, requests = [], []
+        for index, job, response, started in active:
+            try:
+                batch = job.send(response) if started else next(job)
+            except StopIteration as done:
+                results[index] = done.value
+                continue
+            begin = len(requests)
+            requests.extend(batch)
+            pending.append((index, job, begin, len(requests)))
+        if not pending:
+            break
+        responses = yield requests
+        active = [(index, job, responses[begin:end], True)
+                  for index, job, begin, end in pending]
+    return results
+
+
+def execute_grouped(owner, work, state):
+    """Drain recurrence waves with bounded CUDA streams and no host barriers."""
+    from .indicator_batch import BATCH_CODES, advance_many, preview_many
+    driver = grouped_work(work)
+    try:
+        requests = next(driver)
+        while True:
+            results = [None] * len(requests)
+            advances, previews, fallback = [], [], []
+            for index, (kind, engine, tables, commit) in enumerate(requests):
+                if getattr(engine, 'analysis', None) in BATCH_CODES:
+                    (previews if kind == 'preview' else advances).append((index, engine, tables, commit))
+                else:
+                    def compute(index=index, kind=kind, engine=engine, tables=tables, commit=commit):
+                        results[index] = engine.preview(tables) if kind == 'preview' else engine.advance(tables, commit=commit)
+                    fallback.append(compute)
+            if advances:
+                values = advance_many([(engine, tables, commit) for _, engine, tables, commit in advances])
+                for (index, _, _, _), value in zip(advances, values):
+                    results[index] = value
+            if previews:
+                values = preview_many([(engine, tables) for _, engine, tables, _ in previews])
+                for (index, _, _, _), value in zip(previews, values):
+                    results[index] = value
+            # Preserve overlap for modules outside the grouped moving averages.
+            # Engines are created lazily when a timeline first reaches them.
+            state['engines'] = {(symbol, key): engine for symbol, item in owner.states.items()
+                                for key, engine in item['engines'].items()}
+            run_work(owner, fallback, [request[2] for request in requests], state)
+            record_tensors(results, torch.cuda.current_stream(owner.device))
+            requests = driver.send(results)
+    except StopIteration as done:
+        return done.value

@@ -226,10 +226,10 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                   self.inputs._device_values(columns,dtype=torch.int64))
         return packed,updates,first_counts
 
-    def prepare(self, raw_by_symbol, *, should_stop = None):
+    def prepare(self, raw_by_symbol, *, should_stop = None, prepared = None):
         from common import auxiliaries, constants
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
-        prepared = self.inputs.prepare(raw_by_symbol)
+        prepared = self.inputs.prepare(raw_by_symbol) if prepared is None else prepared
         timestamps, results, pending = prepared.timestamps, {}, {}
         # Group openings and closing decisions are shared across every model.
         intervals = {feature.interval for features in self.dependencies.values() for feature in features}

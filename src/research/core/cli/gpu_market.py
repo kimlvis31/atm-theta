@@ -460,6 +460,18 @@ def load_market(job, ipc, should_stop=None):
         build.close = close
         build.history = history
         build.execution_scope = history.execution_scope
+        def prefetch_many(parameter_groups, *, should_stop=None):
+            if not build_lock.acquire(blocking=False):
+                raise RuntimeError('Market builder cannot prefetch during an active call.')
+            try:
+                history.memory_check = getattr(build, 'memory_check', None)
+                groups = (({symbol:binding.bind(parameters[symbol]) for symbol in context.symbols},
+                           {symbol:binding.resolve(parameters[symbol]) for symbol in context.symbols})
+                          for parameters in parameter_groups)
+                history.prefetch(groups, should_stop=should_stop)
+            finally:
+                build_lock.release()
+        build.prefetch_many = prefetch_many
         history.combined = {symbol:binding.resolve_combined({}) for symbol in context.symbols}
         build.overlap_safe = history.overlap_safe({symbol:binding.bind({}) for symbol in context.symbols})
         def configure_parallelism(capacity):
@@ -509,19 +521,16 @@ def load_market(job, ipc, should_stop=None):
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
 def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None):
-    from collections import OrderedDict
     from threading import Lock
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
-    from ..simulation.gpu.streaming import IndicatorContinuation
+    from ..simulation.gpu.indicator_batch import get_many
     symbols = tuple(symbols)
     dataPrecision = (64 if prices.dtype == torch.float64 else 32) if analysis_precision is None else analysis_precision
     from ..simulation.gpu.precision import effective_analysis_precision
     dataPrecision = effective_analysis_precision(dataPrecision)
     analysis_dtype=torch.float64 if dataPrecision==64 else torch.float32
     caches = [AnalysisCache({0: {'kline': raw[index]}}, {'price': config.price_precision, 'quantity': config.quantity_precision, 'quote': config.quote_precision}, precision=dataPrecision, max_bytes=min(128 * 1024 * 1024, memory_limit // 4 // len(symbols))) for index, config in enumerate(configs)]
-    histories = [OrderedDict() for symbol in symbols]
-    sizes = [0 for symbol in symbols]
     workspace = memory_limit // 4
     parallelism = min(2,len(symbols)) if prices.is_cuda else 1
     streams = ()
@@ -533,26 +542,14 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
     if not isinstance(scope,ExecutionScope):
         raise TypeError('execution_scope must be an optimization ExecutionScope.')
 
-    def column(index,symbol,parameters):
+    def sma_parameters(symbol,parameters):
         values = parameters[symbol]
         if set(values) != {'nSamples'} or int(values['nSamples']) != values['nSamples'] or values['nSamples'] < 2:
             raise ValueError('SMA requires integer nSamples >=2')
-        samples = int(values['nSamples'])
-        history, cache = histories[index], caches[index]
-        if samples in history:
-            sma = history.pop(samples)
-            history[samples] = sma
-        else:
-            engine = IndicatorContinuation('SMA', {'nSamples': samples}, cache.precisions,
-                precision=dataPrecision, device=prices.device, max_bytes=workspace)
-            sma = engine.advance(cache.market[0])['SMA']
-            size = sma.numel() * sma.element_size()
-            while history and (sizes[index] + size > cache.max_bytes or len(history) >= cache.max_entries):
-                _, removed = history.popitem(last=False)
-                sizes[index] -= removed.numel() * removed.element_size()
-            if size <= cache.max_bytes:
-                history[samples] = sma
-                sizes[index] += size
+        return {'nSamples':int(values['nSamples'])}
+
+    def column(index,symbol,parameters):
+        sma = caches[index].get(0,'SMA',sma_parameters(symbol,parameters))['SMA']
         if sma.is_cuda:
             sma.record_stream(torch.cuda.current_stream(prices.device))
         return torch.stack((torch.where(prices[index,:,3]>=sma.to(dtype=prices.dtype),1.0,-1.0),
@@ -567,6 +564,12 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
             streams = scope.streams('preparation',build,stream_device)
         used = streams[:parallelism] if parallelism>1 else ()
         try:
+            for symbol in symbols:
+                if should_stop is not None and should_stop():
+                    from ..optimization.parameter_optimizer import OptimizationCancelled
+                    raise OptimizationCancelled()
+                sma_parameters(symbol,parameters)
+            get_many([(cache,0,'SMA',sma_parameters(symbol,parameters)) for cache,symbol in zip(caches,symbols)])
             for stream in used:
                 stream.wait_stream(caller)
                 raw.record_stream(stream); prices.record_stream(stream)
@@ -621,12 +624,48 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
         finally:
             build_lock.release()
     def close():
-        for history in histories:
-            history.clear()
+        for cache in caches:
+            cache.clear()
         caches.clear()
     build.close = close
     build.execution_scope = scope
     build.overlap_safe = True
+    def prefetch_many(parameter_groups, *, should_stop=None):
+        nonlocal build_ready
+        if not build_lock.acquire(blocking=False):
+            raise RuntimeError('SMA builder cannot prefetch during an active call.')
+        try:
+            caller = torch.cuda.current_stream(stream_device)
+            if build_ready is not None:
+                caller.wait_event(build_ready)
+            requests, seen = [], set()
+            used = [0]*len(caches)
+            counts = [0]*len(caches)
+            for parameters in parameter_groups:
+                for index,(cache,symbol) in enumerate(zip(caches,symbols)):
+                    if should_stop is not None and should_stop():
+                        from ..optimization.parameter_optimizer import OptimizationCancelled
+                        raise OptimizationCancelled()
+                    selected = sma_parameters(symbol,parameters)
+                    normalized,_ = cache._parameters('SMA',selected)
+                    key = (index,normalized)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    size = len(raw[index])*(8 if dataPrecision==64 else 4)
+                    if used[index]+size>cache.max_bytes or counts[index]>=cache.max_entries:
+                        continue
+                    requests.append((cache,0,'SMA',selected))
+                    used[index] += size
+                    counts[index] += 1
+            with scope.use('preparation',build,stream_device):
+                get_many(requests)
+            if build_ready is None:
+                build_ready = torch.cuda.Event()
+            build_ready.record(caller)
+        finally:
+            build_lock.release()
+    build.prefetch_many = prefetch_many
     def configure_parallelism(capacity):
         nonlocal parallelism
         if not build_lock.acquire(blocking=False):

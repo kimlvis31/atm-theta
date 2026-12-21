@@ -107,18 +107,21 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/moving_average_simple/analysis.cu
 !sys/data/common/market-analysis/moving_average_simple/gpu.py
 !sys/data/common/market-analysis/moving_average_simple/simulation_parallel.cu
+!sys/data/common/market-analysis/moving_average_simple/simulation_batch.cu
 !sys/data/common/market-analysis/moving_average_weighted/
 !sys/data/common/market-analysis/moving_average_weighted/__init__.py
 !sys/data/common/market-analysis/moving_average_weighted/analysis.py
 !sys/data/common/market-analysis/moving_average_weighted/analysis.cu
 !sys/data/common/market-analysis/moving_average_weighted/gpu.py
 !sys/data/common/market-analysis/moving_average_weighted/simulation_parallel.cu
+!sys/data/common/market-analysis/moving_average_weighted/simulation_batch.cu
 !sys/data/common/market-analysis/moving_average_exponential/
 !sys/data/common/market-analysis/moving_average_exponential/__init__.py
 !sys/data/common/market-analysis/moving_average_exponential/analysis.py
 !sys/data/common/market-analysis/moving_average_exponential/analysis.cu
 !sys/data/common/market-analysis/moving_average_exponential/gpu.py
 !sys/data/common/market-analysis/moving_average_exponential/simulation_parallel.cu
+!sys/data/common/market-analysis/moving_average_exponential/simulation_batch.cu
 !sys/data/common/market-analysis/parabolic_stop_and_reverse/
 !sys/data/common/market-analysis/parabolic_stop_and_reverse/__init__.py
 !sys/data/common/market-analysis/parabolic_stop_and_reverse/analysis.py
@@ -131,6 +134,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/bollinger_band/analysis.cu
 !sys/data/common/market-analysis/bollinger_band/gpu.py
 !sys/data/common/market-analysis/bollinger_band/simulation_parallel.cu
+!sys/data/common/market-analysis/bollinger_band/simulation_batch.cu
 !sys/data/common/market-analysis/interpreted_volume_profile/
 !sys/data/common/market-analysis/interpreted_volume_profile/__init__.py
 !sys/data/common/market-analysis/interpreted_volume_profile/analysis.py
@@ -148,6 +152,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/market-analysis/volume/analysis.cu
 !sys/data/common/market-analysis/volume/gpu.py
 !sys/data/common/market-analysis/volume/simulation_parallel.cu
+!sys/data/common/market-analysis/volume/simulation_batch.cu
 !sys/data/common/market-analysis/neural_network_analysis/
 !sys/data/common/market-analysis/neural_network_analysis/__init__.py
 !sys/data/common/market-analysis/neural_network_analysis/analysis.py

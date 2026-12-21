@@ -1,0 +1,226 @@
+"""Research GPU measurements. Keep the original arrays and measure the same inputs again."""
+from collections import Counter
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+import unittest
+
+import numpy as np
+import torch
+
+from gpu_regression_market import DEFAULT_ARCHIVE, Market
+from research.core.simulation.gpu.plugins import get_plugin
+from research.core.simulation.gpu.pipeline import build_analysis
+from research.core.simulation.gpu.runtime import _Kernel
+from research.core.simulation.gpu.strategy_registry import FeatureSpec
+from research.core.simulation.gpu.streaming import StreamingAnalysis
+
+
+CODES = ('SMA','EMA','WMA','VOL','BOL')
+ROOT = DEFAULT_ARCHIVE.parent/'indicator_batch'
+
+
+def _features():
+    from common.constants import KLINE_INTERVAL_ID_5m
+    fields = []
+    for code in CODES:
+        for interval in (0,KLINE_INTERVAL_ID_5m):
+            for period, kind in ((5,'EMA'),(17,'WMA')):
+                parameters = dict(nSamples=period)
+                if code in ('BOL','VOL'):
+                    parameters['MAType'] = kind
+                if code == 'BOL':
+                    parameters['bandWidth'] = 2.
+                for name in get_plugin(code).FIELDS:
+                    fields.append(FeatureSpec(f'{code}_{interval}_{period}_{name}',interval,
+                        'indicator',name,code,tuple(parameters.items())))
+    return tuple(fields)
+
+
+@contextmanager
+def _launches():
+    """Observe actual driver launches on a separate run, outside the timing loop."""
+    monitor = sys.monitoring
+    slot = next(i for i in range(5,-1,-1) if monitor.get_tool(i) is None)
+    counts = Counter()
+    def observe(code, offset):
+        counts[sys._getframe(1).f_locals['self'].name] += 1
+    monitor.use_tool_id(slot,'Research indicator launches')
+    try:
+        monitor.register_callback(slot,monitor.events.PY_START,observe)
+        monitor.set_local_events(slot,_Kernel.__call__.__code__,monitor.events.PY_START)
+        yield counts
+    finally:
+        monitor.set_local_events(slot,_Kernel.__call__.__code__,0)
+        monitor.register_callback(slot,monitor.events.PY_START,None)
+        monitor.free_tool_id(slot)
+
+
+class IndicatorBatchPerformanceTests(unittest.TestCase):
+    def test_distinct_sma_jobs_for_strategy_and_model(self):
+        from test_gpu_analysis import marketRows, PRECISIONS
+        from research.core.simulation.gpu.indicator_batch import launch_batch_kernel
+
+        class Model:
+            def getInputs(self):
+                return [dict(source='analysis',target='SMA_0',field='SMA',intervalID=0,normalization='none')]
+            def getNKlines(self):
+                return 3
+            def getDevice(self):
+                return 'cuda'
+            def forward(self,inputData):
+                return torch.sigmoid(inputData.mean(dim=(1,2))*.01)[:,None]
+
+        raw = {s:marketRows(71) for s in ('A','B')}
+        for row in raw['B']['kline'].values():
+            row[5] += .25
+        settings = {s:{0:{'SMA_0':dict(nSamples=3)}} for s in raw}
+        model = FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','mlp'),),closed=False)
+        primary = FeatureSpec('price',0,'indicator','SMA','SMA',(('nSamples',3),))
+        extra = FeatureSpec('second',0,'indicator','SMA','SMA',(('nSamples',7),))
+        specs = dict(A=(primary,model,extra),B=(primary,model,primary))
+        monitor, counts = sys.monitoring, []
+        slot = next(i for i in range(5,-1,-1) if monitor.get_tool(i) is None)
+        def observe(code, offset):
+            frame = sys._getframe(1).f_locals
+            counts.append((frame['code'],len(frame['jobs'])))
+        monitor.use_tool_id(slot,'Indicator job count')
+        try:
+            monitor.register_callback(slot,monitor.events.PY_START,observe)
+            monitor.set_local_events(slot,launch_batch_kernel.__code__,monitor.events.PY_START)
+            original = None
+            for reverse in (False,True):
+                counts.clear()
+                ordered = {s:tuple(reversed(row)) if reverse else row for s,row in specs.items()}
+                engine = StreamingAnalysis(dict.fromkeys(raw,PRECISIONS),ordered,models={'mlp': Model()},
+                    analysis_parameters=settings)
+                try:
+                    result = engine.prepare(raw).features
+                finally:
+                    engine.clear()
+                self.assertEqual(counts,[('SMA',3)])
+                if reverse:
+                    torch.testing.assert_close(result.flip(-1),original,rtol=0,atol=0,equal_nan=True)
+                else:
+                    original = result
+                    self.assertTrue(bool(torch.isfinite(result[:,10:,1]).all()))
+                    self.assertFalse(torch.equal(result[0,10:,0],result[0,10:,2]))
+                    torch.testing.assert_close(result[1,:,0],result[1,:,2],rtol=0,atol=0,equal_nan=True)
+        finally:
+            monitor.set_local_events(slot,launch_batch_kernel.__code__,0)
+            monitor.register_callback(slot,monitor.events.PY_START,None)
+            monitor.free_tool_id(slot)
+
+    def test_ragged_jobs_previews_and_state(self):
+        from test_gpu_analysis import marketRows, cudaTables, PRECISIONS
+        from research.core.simulation.gpu.streaming import IndicatorContinuation
+        from research.core.simulation.gpu.indicator_batch import advance_many, preview_many
+        def equal(actual, expected):
+            torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+        for bits in (32,64):
+            jobs = []
+            for index,code in enumerate(CODES):
+                for count,period in ((1,3),(127,5),(128,7),(185,16)):
+                    params = dict(nSamples=period)
+                    if code in ('BOL','VOL'):
+                        params['MAType'] = ('SMA','WMA','EMA')[period%3]
+                    if code == 'BOL':
+                        params['bandWidth'] = 2.
+                    digits = dict(PRECISIONS,price=2+index)
+                    data = cudaTables(marketRows(count+20,missing=True),bits)['kline']
+                    single, batch = [IndicatorContinuation(code,params,digits,precision=bits,device='cuda',
+                        max_bytes=32*1024**2) for _ in range(2)]
+                    jobs.append((single,batch,data,count))
+            for step in ('seed','preview','preview','commit'):
+                requests, expected = [], []
+                for single,batch,data,count in jobs:
+                    tables = dict(kline=data[:count] if step=='seed' else data[count:])
+                    if step == 'preview':
+                        requests.append((batch,tables))
+                        expected.append(single.preview(tables))
+                    else:
+                        requests.append((batch,tables,True))
+                        expected.append(single.advance(tables))
+                actual = preview_many(requests) if step=='preview' else advance_many(requests)
+                self.assertEqual(len(actual),len(expected))
+                for (single,batch,_,count),result,reference in zip(jobs,actual,expected):
+                    with self.subTest(precision=bits,code=batch.analysis,count=count,phase=step):
+                        equal(result,reference)
+                        equal(batch.tail,single.tail)
+                        equal(batch.output_tail,single.output_tail)
+                        self.assertEqual(batch.processed,single.processed)
+                jobs.reverse()
+
+    def test_fixed_ten_symbol_requests(self):
+        self.assertTrue(torch.cuda.is_available())
+        with Market(DEFAULT_ARCHIVE) as market:
+            raw = {symbol:{'kline':market.rows(symbol,'kline',market.start,market.start+1439*60)}
+                   for symbol in market.markets}
+            precisions = market.markets
+            archive = market.archive_id
+        features = _features()
+        def full():
+            return build_analysis(raw,precisions,features,precision=64).features
+        def stream():
+            engine = StreamingAnalysis(precisions,dict.fromkeys(raw,features),precision=64)
+            try:
+                return engine.prepare(raw).features
+            finally:
+                engine.clear()
+
+        recording = os.environ.get('ATM_RECORD_INDICATOR_BASELINE') == 'confirm'
+        reference = ROOT/'original.npz'
+        metadata = ROOT/'original.json'
+        conditions = dict(symbols=list(raw), bars=1440, precision=64,
+            features=repr(features), archive=archive, gpu=torch.cuda.get_device_name(),
+            torch=str(torch.__version__), warmup=1, repeats=5)
+        if recording:
+            self.assertFalse(reference.exists() or metadata.exists(),'Preserved original already exists')
+        else:
+            original = json.loads(metadata.read_text(encoding='utf-8'))
+            self.assertEqual(original['conditions'],conditions)
+            with reference.open('rb') as stream_file:
+                self.assertEqual(hashlib.file_digest(stream_file,'sha256').hexdigest(),original['sha256'])
+        outputs, report = {}, {}
+        for name,run in (('full',full),('stream',stream)):
+            with _launches() as launches:
+                observed = run()
+            self.assertTrue(launches)
+            outputs[name] = observed.cpu().numpy()
+            del observed
+            if not recording:
+                with np.load(reference,allow_pickle=False) as saved:
+                    np.testing.assert_array_equal(outputs[name],saved[name])
+            times = []
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            for _ in range(conditions['repeats']):
+                started = time.perf_counter()
+                values = run()
+                torch.cuda.synchronize()
+                times.append(1000*(time.perf_counter()-started))
+                del values
+            median = statistics.median(times)
+            report[name] = dict(milliseconds=times,median_ms=median,kips=len(raw)*1440/median,
+                peak_allocated_mib=torch.cuda.max_memory_allocated()/2**20,
+                calls=dict(launches), driver_launches=sum(launches.values()))
+            if not recording:
+                report[name]['change_percent'] = (median/original['report'][name]['median_ms']-1)*100
+            print('INDICATOR_TIMING',name,json.dumps(report[name]),flush=True)
+        np.testing.assert_array_equal(outputs['full'],outputs['stream'])
+        ROOT.mkdir(exist_ok=True)
+        if recording:
+            with reference.open('xb') as stream_file:
+                np.savez(stream_file,**outputs)
+            with reference.open('rb') as stream_file:
+                digest = hashlib.file_digest(stream_file,'sha256').hexdigest()
+        else:
+            metadata = ROOT/(str(time.time_ns())+'.json')
+            digest = original['sha256']
+        with metadata.open('x',encoding='utf-8') as stream_file:
+            json.dump(dict(conditions=conditions,sha256=digest,report=report),stream_file,indent=2)
