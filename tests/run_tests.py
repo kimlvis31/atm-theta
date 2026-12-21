@@ -41,6 +41,10 @@ TEST_MODULES = {
 }
 
 OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation_paths.py'),
+                         'test_gpu_error_indicators': Path('research/test_gpu_error_indicators.py'),
+                         'test_gpu_error_arithmetic': Path('research/test_gpu_error_arithmetic.py'),
+                         'test_gpu_error_nna': Path('research/test_gpu_error_nna.py'),
+                         'test_gpu_error_trading': Path('research/test_gpu_error_trading.py'),
                          'test_gpu_regression': Path('research/test_gpu_regression.py'),
                          'test_gpu_indicator_batch': Path('research/test_gpu_indicator_batch.py'),
                          'gpu_regression_market': Path('research/gpu_regression_market.py'),
