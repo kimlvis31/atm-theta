@@ -1734,6 +1734,62 @@ class BinanceAPIManager:
             symbols.remove(symbol)
         frs_sbp[fetchPriority].add(symbol)
     
+    def __isFetchRequestReady(self, target, cause, request):
+        if target != 'metric' or request['_status'] != 'handleTasks':
+            return True
+        if (not self.__binance_fetchBlock
+                and (getattr(self, '_BinanceAPIManager__metricRESTThrottle', None) is None
+                     or self.__getMetricRESTReadyAt(cause) <= time.monotonic())):
+            return True
+        # Only pending REST work waits. Results may still be collected and
+        # formatted, but DM dispatch must remain behind its unfinished head.
+        tasks = request['_tasks']
+        handling = sum(task['status'] not in ('pending', 'complete') for task in tasks)
+        recoveryScheduling = cause == 'dm' and bool(getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0))
+        handlingLimit = (1 if request.get('recentRecovery', False) else 18) if recoveryScheduling else 19
+        blocked = False
+        taskIndex = -1
+        for task in tasks:
+            status = task['status']
+            if status == 'complete':
+                continue
+            taskIndex += 1
+            if status == 'pending':
+                if task['source'] != 'REST':
+                    headRetry = cause == 'dm' and taskIndex == 0 and (handling == 19
+                                or recoveryScheduling and (request.get('recentRecovery', False) or handling == 18))
+                    if handling < handlingLimit or headRetry:
+                        return True
+            elif status == 'fetched':
+                return True
+            elif status == 'waitingResult':
+                future = task.get('future')
+                if future is not None and future.done():
+                    return True
+            elif not blocked:
+                return True
+            blocked = cause == 'dm'
+        return not tasks or all(task['status'] == 'complete' for task in tasks)
+
+    def __hasReadyFetchRequest(self, symbol, streamPollOnly = False):
+        if (not self.__binance_fetchBlock
+                and (getattr(self, '_BinanceAPIManager__metricRESTThrottle', None) is None
+                     or self.__getMetricRESTReadyAt('dm') <= time.monotonic())):
+            return True
+        requests = self.__binance_fetchRequests[symbol]
+        requestIDs = _BINANCE_FETCHREQUESTIDS_STREAMPOLL
+        if not streamPollOnly and not self.__binance_fetchRequests_dmCausePause:
+            requestIDs += _BINANCE_FETCHREQUESTIDS_DM
+        for target, cause in requestIDs:
+            queue = requests.get((target, cause))
+            if queue and self.__isFetchRequestReady(target, cause, queue[0]):
+                return True
+            if target == 'metric' and cause == 'dm' and queue:
+                if any(request.get('recentRecovery', False) and self.__isFetchRequestReady(target, cause, request)
+                       for request in queue):
+                    return True
+        return False
+
     def __processFetchRequests(self):
         #[1]: First Kline Open TS Search Queue Check (If not empty, do not fetch)
         if self.__binance_firstOpenTSSearchQueue: 
@@ -1744,6 +1800,7 @@ class BinanceAPIManager:
         frs_sbp     = self.__binance_fetchRequests_SymbolsByPriority
         frs_bsp     = self.__binance_fetchRequests_ByStreamPoll
         fetchTarget = None
+        streamPollSelected = False
         #---[2-1]: Give Major Priority To Those With Requests Caused By Stream Or Poll
         if frs_bsp:
             for priority in (0, 1, 2):
@@ -1752,9 +1809,10 @@ class BinanceAPIManager:
                     continue
                 symbols = symbols & frs_bsp
                 for symbol in symbols:
-                    if symbol not in sd: 
+                    if symbol not in sd or not self.__hasReadyFetchRequest(symbol, streamPollOnly = True):
                         continue
                     fetchTarget = (symbol, priority)
+                    streamPollSelected = True
                     break
                 if fetchTarget is not None:
                     break
@@ -1763,7 +1821,7 @@ class BinanceAPIManager:
             for priority in (0, 1, 2):
                 symbols = frs_sbp[priority]
                 for symbol in symbols:
-                    if symbol not in sd: 
+                    if symbol not in sd or not self.__hasReadyFetchRequest(symbol):
                         continue
                     fetchTarget = (symbol, priority)
                     break
@@ -1771,6 +1829,7 @@ class BinanceAPIManager:
                     break
         #---[2-3]: If No Target Exists, Return 
         if fetchTarget is None:
+            self.__probeFetchDispatches()
             return
 
         # Only recent recovery may bypass a DM head; ordinary deque order stays FIFO.
@@ -1778,11 +1837,12 @@ class BinanceAPIManager:
         self.__recentRecoverySelection = None
         self.__recentRecoveryReclaim = False
         self.__recentRecoveryFutureCount = None
-        if not frs_bsp and getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0):
+        if not streamPollSelected and getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0):
             recovery = getattr(self, '_BinanceAPIManager__recentRecoveryActive', None)
             if recovery is not None:
                 queue = self.__binance_fetchRequests.get(recovery[0], {}).get(('metric', 'dm'))
-                if not queue or not any(request is recovery[2] for request in queue):
+                if (not queue or not any(request is recovery[2] for request in queue)
+                        or not self.__isFetchRequestReady('metric', 'dm', recovery[2])):
                     recovery = None
                 else:
                     currentPriority = next((fp for fp in (0, 1, 2) if recovery[0] in frs_sbp[fp]), None)
@@ -1795,12 +1855,15 @@ class BinanceAPIManager:
                     requests = self.__binance_fetchRequests[candidate]
                     queue = requests.get(('metric', 'dm'))
                     if recovery is None and queue:
-                        recentRequest = next((request for request in queue if request.get('recentRecovery', False)), None)
+                        recentRequest = next((request for request in queue if request.get('recentRecovery', False)
+                                              and self.__isFetchRequestReady('metric', 'dm', request)), None)
                         if recentRequest is not None:
                             recovery = (candidate, fp, recentRequest)
                     for candidateTarget in ('kline', 'depth', 'aggTrade', 'metric'):
                         queue = requests.get((candidateTarget, 'dm'))
                         if not queue:
+                            continue
+                        if not self.__isFetchRequestReady(candidateTarget, 'dm', queue[0]):
                             continue
                         if general is None and not queue[0].get('recentRecovery', False):
                             general = (candidate, fp, candidateTarget)
@@ -2053,14 +2116,14 @@ class BinanceAPIManager:
         frs_symbol = frs[symbol]
         fr         = None
         for rID in _BINANCE_FETCHREQUESTIDS_STREAMPOLL:
-            if rID in frs_symbol:
+            if rID in frs_symbol and self.__isFetchRequestReady(*rID, frs_symbol[rID][0]):
                 fr = frs_symbol[rID][0]
                 break
         if fr is None and not self.__binance_fetchRequests_dmCausePause:
             selection = getattr(self, '_BinanceAPIManager__recentRecoverySelection', None)
             if selection is None:
                 for rID in _BINANCE_FETCHREQUESTIDS_DM:
-                    if rID in frs_symbol:
+                    if rID in frs_symbol and self.__isFetchRequestReady(*rID, frs_symbol[rID][0]):
                         fr = frs_symbol[rID][0]
                         break
             elif selection[0] == symbol:
@@ -2076,6 +2139,9 @@ class BinanceAPIManager:
         if (self.__binance_fetchRequests_currentTarget != (symbol, target, cause)
                 or (currentRequest is not None and currentRequest is not fr)):
             recoveryPending = bool(getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0))
+            if currentRequest is not None and self.__binance_fetchRequests_currentTarget is not None:
+                currentSymbol, currentTarget, currentCause = self.__binance_fetchRequests_currentTarget
+                recoveryPending = recoveryPending or not self.__isFetchRequestReady(currentTarget, currentCause, currentRequest)
             interrupted = self.__interruptedDMFetchRequest
             if interrupted is not None and cause == 'dm':
                 if interrupted[2] is fr:
@@ -2161,6 +2227,10 @@ class BinanceAPIManager:
             for taskIndex, task in enumerate(tasks_incomplete):
                 #[7-1-1]: Handling Limit Check
                 task_status_prev = task['status']
+                if (nTasks > 1 and target == 'metric' and task['source'] == 'REST' and task_status_prev == 'pending'
+                        and (self.__binance_fetchBlock or self.__getMetricRESTReadyAt(cause) > time.monotonic())):
+                    dispatchBlocked = cause == 'dm'
+                    continue
                 # Leave reclaimed slots available to the next regular/recovery turn.
                 if task_status_prev == 'pending' and recoveryReclaim:
                     dispatchBlocked = True
@@ -2973,6 +3043,25 @@ class BinanceAPIManager:
         evidence['evicted'] = 0
         self.__logger(message = message, logType = 'Diagnostic', color = 'light_yellow')
 
+    def __getMetricRESTReadyAt(self, cause, pairStarted = False):
+        state = getattr(self, '_BinanceAPIManager__metricRESTThrottle', None)
+        if state is None:
+            return 0
+        if 'totalLimit' not in state:
+            sharing = max(1, getattr(self, 'config_BinanceAPI', {}).get('rateLimitIPSharingNumber', 1))
+            state['totalLimit'], state['dmLimit'] = int(900/sharing), int(450/sharing)
+            if cause == 'dm' and not pairStarted and state['lastDM'] is not None and state['lastDM']+1 > time.monotonic():
+                state['blocked'] = 'dm_pair_spacing'
+        readyAt = 0
+        if len(state['requests']) >= state['totalLimit']:
+            readyAt = state['requests'][0]+300 if state['requests'] else float('inf')
+        if cause == 'dm':
+            if len(state['dmRequests']) >= state['dmLimit']:
+                readyAt = max(readyAt, state['dmRequests'][0]+300 if state['dmRequests'] else float('inf'))
+            if not pairStarted and state['lastDM'] is not None:
+                readyAt = max(readyAt, state['lastDM']+1)
+        return readyAt
+
     def __allowMetricRESTRequest(self, cause, pairStarted = False):
         state = getattr(self, '_BinanceAPIManager__metricRESTThrottle', None)
         if state is None:
@@ -3439,7 +3528,7 @@ class BinanceAPIManager:
         #[2]: pending -> Fetch Metric Data From REST
         if fetchTask['status'] == 'pending':
             #[2-1]: Fetch Block Check
-            if self.__binance_fetchBlock:
+            if self.__binance_fetchBlock or self.__getMetricRESTReadyAt(cause) > time.monotonic():
                 return
 
             #[2-2]: Effective Fetch Target Range (REST Limit: 500 Intervals Per Call)

@@ -13,6 +13,8 @@ ATM_CONNECTION_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate connecti
 checks and initialized available/unavailable/recovery paths with offline inputs.
 ATM_FIRST_OPEN_1122_SPEED=1 compares unchanged 52ddc02 and candidate first-open
 search and full queue paths with offline normal and structured -1122 responses.
+ATM_METRIC_READY_SPEED=1 compares unchanged 8b1edeb and candidate Metric waiting
+handler, symbol processing and full scheduler paths with identical offline inputs.
 """
 import json
 import io
@@ -1275,6 +1277,266 @@ class MetricRollingThrottleCheckpoint(MetricHTTPCheckpoint):
         self.client.futures_open_interest_hist.assert_called_once()
         self.client.futures_global_longshort_ratio.assert_called_once()
         self.assertEqual(len(self.api._BinanceAPIManager__metricRESTThrottle['requests']), 1)
+
+
+class MetricReadySchedulingCheckpoint(unittest.TestCase):
+    """Fixed-clock scheduling through the real selector; handlers only record work."""
+    def setUp(self):
+        RecentMetricRecoveryCheckpoint.setUp(self)
+        self.api._BinanceAPIManager__binance_visionExecutor = Mock()
+        self.events = []
+        def record(**kwargs):
+            self.events.append((kwargs['symbol'], kwargs['cause'], kwargs['requestID']))
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers = {
+            (source, target): record for source in ('REST', 'VISION')
+            for target in ('metric', 'kline')}
+
+    def request(self, symbol, target='metric', requestID=7, cause='dm', **kwargs):
+        if cause == 'dm':
+            request = RecentMetricRecoveryCheckpoint.register(
+                self, symbol, target, requestID, **kwargs)
+        else:
+            self.api._BinanceAPIManager__addFetchRequest(symbol, target, cause, {
+                'requestID': requestID, 'fetchTargetRangeType': 'timestamp',
+                'fetchTargetRanges': [(START, START+59)]})
+            request = self.api._BinanceAPIManager__binance_fetchRequests[symbol][(target, cause)][-1]
+        request.update(_status='handleTasks', _tasks=[dict(
+            source='REST', status='pending', fetchTarget=(START, START+59))])
+        return request
+
+    def throttle(self, kind):
+        self.api._BinanceAPIManager__metricRESTThrottle = dict(
+            requests=deque([1000.] * (900 if kind == 'total' else 450 if kind == 'dm' else 0)),
+            dmRequests=deque([1000.] * (450 if kind == 'dm' else 0)),
+            lastDM=1000. if kind == 'spacing' else None, blocked=None)
+
+    def test_waiting_metric_yields_same_symbol_or_other_symbol_until_exact_deadline(self):
+        for kind, deadline in (('spacing', 1001.), ('dm', 1300.), ('total', 1300.)):
+            for same in (False, True):
+                with self.subTest(kind=kind, same_symbol=same):
+                    self.setUp()
+                    waiting = self.request('RECOVERY')
+                    other = 'RECOVERY' if same else 'GENERAL'
+                    self.request(other, 'kline', 8)
+                    # Deterministic symbol order, independent of hash iteration.
+                    self.api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {
+                        0: {'RECOVERY'}, 1: set() if same else {'GENERAL'}, 2: set()}
+                    self.throttle(kind)
+                    with patch('live.core.exchange.binance_api.time.monotonic', return_value=deadline-.001):
+                        self.api._BinanceAPIManager__processFetchRequests()
+                    self.assertEqual(self.events, [(other, 'dm', 8)])
+                    self.assertNotIn('_selections', waiting)
+                    # Remove the available alternative so the exact deadline proves resumption.
+                    self.api._BinanceAPIManager__binance_fetchRequests[other].pop(('kline', 'dm'))
+                    with patch('live.core.exchange.binance_api.time.monotonic', return_value=deadline):
+                        self.api._BinanceAPIManager__processFetchRequests()
+                    self.assertEqual(self.events[-1], ('RECOVERY', 'dm', 7))
+                    self.assertEqual(waiting['_selections'], 1)
+
+    def test_dm_limit_preserves_live_priority_and_recovery_bypasses_only_manual_fifo(self):
+        fill = self.request('RECOVERY', requestID=1)
+        manual = self.request('RECOVERY', requestID=2)
+        recovery = self.request('RECOVERY', requestID=3, recentRecovery=True)
+        live = self.request('LIVE', requestID=4, cause='poll')
+        self.api._BinanceAPIManager__binance_TWM_StreamingData['LIVE']['metrics'] = {'waitingFetch': True}
+        self.throttle('dm')
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1299.999):
+            self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(self.events, [('LIVE', 'poll', 4)])
+        live['_tasks'][0]['status'] = 'complete'
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1300.):
+            self.api._BinanceAPIManager__processFetchRequests()  # Remove completed poll.
+            self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(self.events[-1], ('RECOVERY', 'dm', 3))
+        queue = self.api._BinanceAPIManager__binance_fetchRequests['RECOVERY'][('metric', 'dm')]
+        self.assertEqual(list(queue), [fill, manual, recovery])
+
+    def test_cached_oi_waits_but_existing_processing_and_vision_are_not_deferred(self):
+        request = self.request('RECOVERY')
+        cached = []
+        request['_tasks'][0]['metricOI'] = cached
+        self.throttle('spacing')
+        ready = self.api._BinanceAPIManager__isFetchRequestReady
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1000.5):
+            self.assertFalse(ready('metric', 'dm', request))
+            for source, status in (('REST', 'fetched'), ('VISION', 'pending')):
+                request['_tasks'].append(dict(source=source, status=status))
+                self.assertTrue(ready('metric', 'dm', request), (source, status))
+                request['_tasks'].pop()
+            future = Mock()
+            request['_tasks'].append(dict(source='VISION', status='waitingResult', future=future))
+            for done in (False, True):
+                future.done.return_value = done
+                self.assertEqual(ready('metric', 'dm', request), done)
+            request['_tasks'].pop()
+            request['_tasks'].append(dict(source='REST', status='formatted'))
+            self.assertFalse(ready('metric', 'dm', request))  # DM dispatch stays behind its head.
+            request['_tasks'].pop()
+            request['_tasks'][0]['status'] = 'formatted'
+            self.assertTrue(ready('metric', 'dm', request))
+        self.assertIs(request['_tasks'][0]['metricOI'], cached)
+
+    def test_waiting_direct_handler_skips_rate_check_and_preserves_cache(self):
+        fixture = MetricHTTPCheckpoint()
+        fixture.setUp()
+        self.api = fixture.api
+        self.throttle('spacing')
+        cached = []
+        fixture.task['metricOI'] = cached
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1000.999):
+            self.api._BinanceAPIManager__handleFetchTask_REST_metric(
+                'ONTUSDT', 'dm', fixture.task, True, 7)
+        fixture.rate.assert_not_called()
+        self.assertFalse(fixture.client.mock_calls)
+        self.assertIs(fixture.task['metricOI'], cached)
+        self.assertEqual(fixture.task['status'], 'pending')
+
+    def test_waiting_rest_allows_later_vision_but_keeps_formatted_dispatch_order(self):
+        request = self.request('RECOVERY')
+        head = request['_tasks'][0]
+        vision = dict(source='VISION', status='pending')
+        formatted = dict(source='REST', status='formatted', fetchTarget=None,
+                         data=[(START+60, START+119, 12., 34., 1.25, True, 0)])
+        request['_tasks'].extend((vision, formatted))
+        self.throttle('spacing')
+        rate = Mock(return_value=True)
+        self.api._BinanceAPIManager__checkAPIRateLimit = rate
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers[('REST', 'metric')] = self.api._BinanceAPIManager__handleFetchTask_REST_metric
+        seen = []
+        self.api._BinanceAPIManager__binance_fetchTaskHandlers[('VISION', 'metric')] = lambda **kwargs: seen.append(
+            (kwargs['fetchTask'], kwargs['fetchTask']['_dispatchBlocked']))
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1000.5):
+            self.api._BinanceAPIManager__processFetchRequests()
+        self.assertEqual(seen, [(vision, True)])
+        self.assertEqual(request['_tasks'], [head, vision, formatted])
+        self.assertEqual([task['status'] for task in request['_tasks']], ['pending', 'pending', 'formatted'])
+        rate.assert_not_called()
+        self.api.ipcA.sendFARR.assert_not_called()
+
+    def test_all_requests_waiting_still_probe_and_accept_dispatch_ack(self):
+        self.request('RECOVERY')
+        self.throttle('spacing')
+        self.api._BinanceAPIManager__fetchDispatches = {91: (3, 998.)}
+        self.api._BinanceAPIManager__fetchDispatchRows = 3
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1000.5):
+            self.api._BinanceAPIManager__processFetchRequests()
+        self.assertFalse(self.events)
+        self.api.ipcA.sendFAR.assert_called_once_with(targetProcess='DATAMANAGER',
+            functionID='probeMarketDataFetchDispatches', functionParams={'dispatchIDs': [91]}, farrHandler=None)
+        self.api._BinanceAPIManager__far_acknowledgeMarketDataFetch('DATAMANAGER', [91])
+        self.assertFalse(self.api._BinanceAPIManager__fetchDispatches)
+        self.assertEqual(self.api._BinanceAPIManager__fetchDispatchRows, 0)
+
+    def test_existing_global_http_block_prevents_scheduler_and_direct_requests(self):
+        request = self.request('RECOVERY')
+        rate, client = Mock(return_value=True), Mock()
+        self.api._BinanceAPIManager__checkAPIRateLimit = rate
+        self.api._BinanceAPIManager__binance_client_default = client
+        self.api._BinanceAPIManager__binance_fetchBlock = True
+        self.api._BinanceAPIManager__binance_fetchRetryAfter = START+60
+        with patch('live.core.exchange.binance_api.time.monotonic', return_value=1001.):
+            self.api._BinanceAPIManager__processFetchRequests()
+            self.api._BinanceAPIManager__handleFetchTask_REST_metric(
+                'RECOVERY', 'dm', request['_tasks'][0], True, 7)
+        self.assertFalse(self.events)
+        rate.assert_not_called()
+        self.assertFalse(client.mock_calls)
+        self.assertEqual(request['_tasks'][0]['status'], 'pending')
+        self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+60)
+
+    @unittest.skipUnless(os.environ.get('ATM_METRIC_READY_SPEED') == '1',
+                         'Explicit offline Metric readiness benchmark required')
+    def test_metric_ready_original_and_candidate_speed(self):
+        import statistics
+        import subprocess
+        import types
+        from pathlib import Path
+        from live.core.exchange import binance_api
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'))
+        source = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(
+            ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        original = subprocess.check_output([
+            'git', '-C', str(root), 'show', '8b1edeb:'+source.relative_to(root).as_posix()])
+        variants = {}
+        for name, data in (('original', original), ('candidate', source.read_bytes())):
+            module = types.ModuleType('_metric_ready_'+name)
+            module.__file__ = str(source)
+            exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module
+        records = []
+        class OfflineClient:
+            def __init__(self):
+                self.calls = []
+            def futures_open_interest_hist(self, **kwargs):
+                self.calls.append(('OI', kwargs))
+                return [dict(timestamp=START*1000, sumOpenInterest='12', sumOpenInterestValue='34')]
+            def futures_global_longshort_ratio(self, **kwargs):
+                self.calls.append(('LS', kwargs))
+                return [dict(timestamp=START*1000, longShortRatio='1.25')]
+
+        for scope in ('handler_wait', 'symbol_wait', 'full_queue_wait', 'full_queue_ready'):
+            for iteration in range(105):
+                paired = []
+                pairStarted = time.monotonic()
+                for name in (('original', 'candidate') if iteration % 2 == 0 else ('candidate', 'original')):
+                    module = variants[name]
+                    self.setUp()
+                    # Use the complete original/candidate class, never transplanted methods.
+                    api = module.BinanceAPIManager.__new__(module.BinanceAPIManager)
+                    api.__dict__.update(self.api.__dict__)
+                    self.api = api
+                    api._BinanceAPIManager__fetchDispatchID = 100
+                    request = self.request('RECOVERY')
+                    api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority = {
+                        0: {'RECOVERY'}, 1: set(), 2: set()}
+                    api._BinanceAPIManager__metricRESTThrottle = dict(
+                        requests=deque(), dmRequests=deque(),
+                        lastDM=pairStarted-2 if scope == 'full_queue_ready' else pairStarted, blocked=None)
+                    api.config_BinanceAPI = {'rateLimitIPSharingNumber': 1}
+                    api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = []
+                    api._BinanceAPIManager__binance_createdOrders = {}
+                    rate = dict(interval_sec=60, limit=2400, tracker_usedLimit=100)
+                    api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {'REQUEST_WEIGHT': [rate]}
+                    logs = []
+                    api._BinanceAPIManager__logger = lambda **kwargs: logs.append(kwargs)
+                    client = OfflineClient()
+                    api._BinanceAPIManager__binance_client_default = client
+                    api._BinanceAPIManager__binance_fetchTaskHandlers[('REST', 'metric')] = api._BinanceAPIManager__handleFetchTask_REST_metric
+                    self.assertTrue(scope == 'full_queue_ready' or time.monotonic()-pairStarted < .5,
+                                    'Offline pair setup exceeded waiting-window margin')
+                    started = time.perf_counter_ns()
+                    if scope == 'handler_wait':
+                        api._BinanceAPIManager__handleFetchTask_REST_metric(
+                            'RECOVERY', 'dm', request['_tasks'][0], True, 7)
+                    elif scope == 'symbol_wait':
+                        api._BinanceAPIManager__processSymbolFetchRequests('RECOVERY')
+                    else:
+                        api._BinanceAPIManager__processFetchRequests()
+                    elapsed = time.perf_counter_ns()-started
+                    self.assertFalse(api._BinanceAPIManager__binance_fetchBlock)
+                    self.assertEqual(rate['tracker_usedLimit'], 100)
+                    if scope == 'full_queue_ready':
+                        self.assertEqual([endpoint for endpoint, _ in client.calls], ['OI', 'LS'])
+                        self.assertEqual(request['_tasks'][0]['status'], 'complete')
+                        self.assertEqual(len(api.ipcA.sendFARR.call_args_list), 1)
+                        self.assertEqual(len(api._BinanceAPIManager__metricRESTThrottle['requests']), 2)
+                    else:
+                        self.assertFalse(client.calls)
+                        api.ipcA.sendFARR.assert_not_called()
+                        self.assertEqual(request['_tasks'][0]['status'], 'pending')
+                        self.assertFalse(api._BinanceAPIManager__metricRESTThrottle['requests'])
+                    paired.append((client.calls, api.ipcA.sendFARR.call_args_list, request['_tasks'][0]))
+                    if iteration >= 5:
+                        records.append(dict(scope=scope, variant=name, elapsed_ns=elapsed))
+                self.assertEqual(paired[0], paired[1])
+        summary = [dict(scope=scope, variant=name, samples=len(values), mean_ns=statistics.mean(values),
+                        median_ns=statistics.median(values))
+                   for scope in dict.fromkeys(row['scope'] for row in records) for name in variants
+                   for values in [[row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]]]
+        print(json.dumps(dict(event='metric_ready_benchmark', baseline_revision='8b1edeb',
+            samples=records, summary=summary, external_requests=0,
+            limitation='Complete unchanged source modules; five warmup pairs and 100 alternating measured pairs per scope. Real monotonic clock, rate limiter and Metric handler; identical per-pair lastDM timestamps establish waiting or ready state. Setup and assertions excluded. Only the external client returns fixed offline rows; FARR is captured in memory. Ready full queue includes actual fetch, formatting, dispatch and queue cleanup. Per-pair client calls, FARR and final task equality asserted. No network, DB, or end-to-end throughput claim.')), flush=True)
 
 
 class APIMemoryOwnershipCheckpoint(unittest.TestCase):
