@@ -6,8 +6,8 @@ extern "C" __global__ void mfi_prepare(STREAM_INPUTS) {
     int i=stream_start+blockIdx.x*blockDim.x+threadIdx.x;
     if(i>=N) return;
     int samples=(int)p[0];
-    real tp=typical_price(k,KS,i),flow=tp*k[i*KS+7];
-    real value=money_flow(k,KS,i,samples,offset);
+    real tp=typical_price(k,KS,i),flow=tp*(real)k[i*KS+7];
+    real value=money_flow_ticks(k,KS,i,samples,(int)p[2],offset);
     out[i]=tp;out[N+i]=flow;out[2*N+i]=value;
 }
 

@@ -43,7 +43,8 @@ class ParallelIndicatorKernel:
         if self.source_builder is not None:
             body = self.source_builder()
         elif self.analysis in ('STS', 'MFI'):
-            header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
+            from .tick_inputs import indicator_header
+            header = indicator_header(self.analysis).replace('int i,int samples)', 'int i,int samples,int offset=0)')
             header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
             header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
             body = header + self.path.read_text(encoding='utf-8')

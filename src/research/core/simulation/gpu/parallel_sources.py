@@ -25,9 +25,9 @@ def build_source(analysis, path):
         replace(raw, '        real value=out[i];')
         replace('out[3*N+i]=relative(average,absolute);', '')
     elif analysis == 'DMIxADX':
-        replace('real plus,minus,range;directional(k,KS,i,&plus,&minus,&range);',
+        replace('real plus,minus,range;directional_ticks(k,KS,i,&plus,&minus,&range,(int)p[2]);',
                 'real plus=scratch[i],minus=scratch[N+i],range=scratch[2*N+i];')
-        replace('real jp,jm,jr;directional(k,KS,i-j,&jp,&jm,&jr);',
+        replace('real jp,jm,jr;directional_ticks(k,KS,i-j,&jp,&jm,&jr,(int)p[2]);',
                 'real jp=scratch[i-j],jm=scratch[N+i-j],jr=scratch[2*N+i-j];')
         replace('out[4*N+i]=relative(value,absolute);', '')
     elif analysis == 'MMACD':

@@ -10,6 +10,7 @@ from .runtime import compile_kernel
 def preview(engine, tables):
     """Evaluate rows against one immutable committed state, without future rows."""
     from .streaming import _continuation_source, _replace_anchor
+    tables = engine.input_tables(tables)
     count = next(iter(tables.values())).shape[0]
     retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
     total = retained + 1
@@ -17,7 +18,7 @@ def preview(engine, tables):
     # Inputs, output, state and their staging copies must fit the engine budget.
     width = sum(tables[name].shape[1] for name in engine.required)
     item_bytes = 8 if engine.precision==64 else 4
-    per_row = total * (width + fields) * item_bytes
+    per_row = total * (sum(tables[name].shape[1]*tables[name].element_size() for name in engine.required) + fields*item_bytes)
     per_row += engine.state.numel() * 8
     available = engine.max_bytes - count * fields * item_bytes
     capacity = min(256, available // max(1, per_row * 3),
@@ -59,7 +60,7 @@ def preview(engine, tables):
         rows = stop - start
         inputs = {}
         for name in engine.required:
-            current = tables[name][start:stop].to(dtype=engine.dtype)
+            current = tables[name][start:stop]
             value = current.new_empty((rows, total, current.shape[1]))
             if retained:
                 value[:, :retained] = engine.tail[name]

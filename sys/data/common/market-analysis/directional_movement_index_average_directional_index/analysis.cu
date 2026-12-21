@@ -3,11 +3,11 @@ extern "C" __global__ void generate_analysis(INPUTS) {
     int samples=(int)p[0];
     real alpha=(real)2/(samples*10+1),plusSum=NA,minusSum=NA,rangeSum=NA,adx=NA,previous=NA,absolute=NA;
     for(int i=0;i<N;++i) {
-        real plus,minus,range;directional(k,KS,i,&plus,&minus,&range);
+        real plus,minus,range;directional_ticks(k,KS,i,&plus,&minus,&range,(int)p[2]);
         if(i==samples) {
             plusSum=0;minusSum=0;rangeSum=0;
             for(int j=0;j<samples;++j) {
-                real jp,jm,jr;directional(k,KS,i-j,&jp,&jm,&jr);
+                real jp,jm,jr;directional_ticks(k,KS,i-j,&jp,&jm,&jr,(int)p[2]);
                 if(!isnan(jr)) {plusSum+=jp;minusSum+=jm;rangeSum+=jr;}
             }
         } else if(i>samples) {

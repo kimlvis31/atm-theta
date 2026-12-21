@@ -124,7 +124,7 @@ def launch_batch_kernel(code, precision, device, jobs):
         total = job['input'].shape[0]
         count = total - job['start']
         rows = _scratch_rows(plugin, job.get('packed', ()))
-        workspace = rows * total * job['input'].element_size()
+        workspace = rows * total * job['output'].element_size()
         working = workspace + _metadata_bytes(code, job) if plugin.PARALLEL else 0
         if plugin.PARALLEL and count >= 128 and working <= available:
             if parallel and used + working > available:
@@ -258,14 +258,14 @@ def _continuation_job(engine, tables, commit):
     count = _validate_tables(engine.analysis, tables, engine.required, engine.state.device)
     retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
     total = retained + count
-    width = sum(tables[name].shape[1] for name in engine.required)
-    size = total * (width + len(engine.names)) * engine.dtype.itemsize
+    current = engine.input_tables(tables)
+    size = total * (sum(value.shape[1] * value.element_size() for value in current.values()) + len(engine.names) * engine.dtype.itemsize)
     if (size * 2 > engine.max_bytes or total * max(len(engine.names), 14) > 2147483647 or
         engine.processed + count > 2147483647):
         raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
     device = engine.state.device
-    inputs = {name: (torch.cat((engine.tail[name], tables[name].to(dtype=engine.dtype)), dim=0) if retained
-        else tables[name].to(dtype=engine.dtype).contiguous()) for name in engine.required}
+    inputs = {name: torch.cat((engine.tail[name], current[name]), dim=0) if retained
+        else current[name] for name in engine.required}
     value = next(iter(inputs.values()))
     output = torch.empty((len(engine.names), total), dtype=engine.dtype, device=device)
     if retained:
@@ -364,7 +364,8 @@ def get_many(requests):
             continue
         if shared_key in pending:
             continue
-        tables = cache.market[interval]
+        from .tick_inputs import tick_tables
+        tables = tick_tables(code, cache.market[interval], cache.precisions['price'], packed, cache.tick_market.get(interval))
         required = _REQUIRED.get(code, ('kline',))
         bars = _validate_tables(code, tables, required, cache.device)
         inputs = {name: tables[name] for name in required}
@@ -472,12 +473,13 @@ def preview_many(requests):
             results.append(seen[key])
             continue
         count = _validate_tables(engine.analysis, tables, engine.required, engine.state.device)
+        tables = engine.input_tables(tables)
         retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
         total = retained + 1
         width, fields = sum(tables[name].shape[1] for name in engine.required), len(engine.names)
         if engine.processed + 1 > 2147483647:
             raise MemoryError('Forming indicator preview exceeds the CUDA index limit')
-        per_row = total * (width + fields) * engine.dtype.itemsize + engine.state.numel() * 8
+        per_row = total * (sum(value.shape[1] * value.element_size() for value in tables.values()) + fields * engine.dtype.itemsize) + engine.state.numel() * 8
         available = engine.max_bytes - count * fields * engine.dtype.itemsize
         capacity = min(256, available // max(1, per_row * 3), 2147483647 // max(1, total * max(width, fields)))
         if capacity < 1:
@@ -498,7 +500,7 @@ def preview_many(requests):
         for engine, tables, capacity, output in work:
             total = (0 if engine.output_tail is None else engine.output_tail.shape[1]) + 1
             width = sum(tables[name].shape[1] for name in engine.required)
-            per_row = total * (width + len(engine.names)) * engine.dtype.itemsize + engine.state.numel() * 8
+            per_row = total * (sum(value.shape[1] * value.element_size() for value in tables.values()) + len(engine.names) * engine.dtype.itemsize) + engine.state.numel() * 8
             capacity = min(capacity, allowance // max(1, per_row * 3))
             if capacity < 1:
                 raise MemoryError('Grouped forming indicator previews exceed their shared memory budget')
@@ -519,7 +521,7 @@ def preview_many(requests):
             total, rows, fields = retained + 1, stop - start, len(engine.names)
             inputs = {}
             for name in engine.required:
-                current = tables[name][start:stop].to(dtype=engine.dtype)
+                current = tables[name][start:stop]
                 inputs[name] = current.new_empty((rows, total, current.shape[1]))
                 if retained:
                     inputs[name][:, :retained] = engine.tail[name]

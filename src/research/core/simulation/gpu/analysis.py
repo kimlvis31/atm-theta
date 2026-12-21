@@ -49,7 +49,10 @@ def select_indicator_field(feature, values):
 
 _HEADER = ('#define RESEARCH_PYTHON_SUM_312 %d\n' % (sys.version_info >= (3, 12))) + r'''
 #define NA ((real)nan(""))
-#define INPUTS const real *k, const real *d, const real *a, const real *m, real *out, int N, int KS, int DS, int AS, int MS, const real *p
+#ifndef KREAL
+#define KREAL real
+#endif
+#define INPUTS const KREAL *k, const real *d, const real *a, const real *m, real *out, int N, int KS, int DS, int AS, int MS, const real *p
 // Python's round uses the exact binary value, including decimal half-way cases.
 // fma recovers the multiplication residual rather than losing it at x*scale.
 __device__ double decimal_round(double x, int digits) {
@@ -168,11 +171,11 @@ __device__ void moving_average(const real *data, int N, int stride, int column,
         }
     }
 }
-__device__ real typical_price(const real *data,int stride,int i) {
+__device__ real typical_price(const KREAL *data,int stride,int i) {
     real high=data[i*stride+3],low=data[i*stride+4],close=data[i*stride+5],volume=data[i*stride+7];
     return isnan(high)||isnan(low)||isnan(close)||isnan(volume) ? NA : (high+low+close)/3;
 }
-__device__ real money_flow(const real *data,int stride,int i,int samples) {
+__device__ real money_flow(const KREAL *data,int stride,int i,int samples) {
     if(i<samples) return NA;
     real plus=0,minus=0;
     int valid=0;
@@ -230,6 +233,9 @@ __device__ void directional(const real *data,int stride,int i,real *plus,real *m
 '''
 
 
+from .tick_inputs import indicator_header
+
+
 class AnalysisCache:
     def __init__(self, market_by_interval, precisions, *, precision = None, device = None,
                  max_bytes = 512 * 1024 * 1024, max_entries = 128):
@@ -246,6 +252,7 @@ class AnalysisCache:
         self.precision = precision
         self.dtype = torch.float64 if precision == 64 else torch.float32
         self.ivp_market = {}
+        self.tick_market = {}
         self.max_bytes, self.max_entries = max_bytes, max_entries
         self.precisions = dict(precisions)
         for key in ('price', 'quantity', 'quote'):
@@ -280,6 +287,7 @@ class AnalysisCache:
                 converted = table.to(dtype = self.dtype).contiguous()
                 if name == 'kline':
                     self.ivp_market[interval] = table
+                    self.tick_market[interval] = table
                 if converted.dtype != table.dtype and bool(torch.isinf(converted).any()):
                     raise ValueError('Market values overflow the selected arithmetic precision')
                 self._versions.extend(((table, table._version), (converted, converted._version)))
@@ -412,6 +420,8 @@ class AnalysisCache:
             self._entries.move_to_end(key)
             return self._entries[key][0]
         tables = self.market[intervalID]
+        from .tick_inputs import tick_tables
+        tables = tick_tables(analysisType, tables, self.precisions['price'], packed, self.tick_market.get(intervalID))
         for name in _REQUIRED.get(analysisType, ('kline',)):
             if name not in tables:
                 raise ValueError(analysisType + ' requires the ' + name + ' table')
@@ -430,7 +440,7 @@ class AnalysisCache:
         path = Path(__file__).resolve().parents[5] / 'sys/data/common/market-analysis' / package / 'analysis.cu'
         if not path.is_file():
             raise NotImplementedError('CUDA source is unavailable for ' + analysisType + ': ' + str(path))
-        source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + _HEADER + path.read_text(encoding = 'utf-8')
+        source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n' + indicator_header(analysisType) + path.read_text(encoding = 'utf-8')
         if precision==16:
             from .analysis_fp16 import apply_fp16_source
             from .precision import require_precision

@@ -125,9 +125,10 @@ def construct_analysis_parameters(configuration):
 
 
 
-def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
+def generate(intervalID, precisions, timestamp, klines, nSamples, analysisResults, **_):
     #[1]: Instances
     dmixadxs          = analysisResults
+    priceScale        = 10**precisions['price']
     absoluteMA_kValue = 2/(nSamples*10+1)
     func_gnitt        = auxiliaries.getNextIntervalTickTimestamp
     func_gtsl         = auxiliaries.getTimestampList_byNTicks
@@ -156,18 +157,26 @@ def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
             dmMinus = None
             tr      = None
         else:
+            hp_prev = round(hp_prev*priceScale)
+            lp_prev = round(lp_prev*priceScale)
+            cp_prev = round(cp_prev*priceScale)
+            hp_this = round(hp_this*priceScale)
+            lp_this = round(lp_this*priceScale)
             move_up   = hp_this-hp_prev
             move_down = lp_prev-lp_this
             if move_down < move_up and 0 < move_up:
                 dmPlus  = move_up
-                dmMinus = 0.0
+                dmMinus = 0
             elif move_up < move_down and 0 < move_down:
-                dmPlus  = 0.0
+                dmPlus  = 0
                 dmMinus = move_down
             else:
-                dmPlus  = 0.0
-                dmMinus = 0.0
+                dmPlus  = 0
+                dmMinus = 0
             tr = max(hp_this-lp_this, abs(hp_this-cp_prev), abs(lp_this-cp_prev))
+            dmPlus  /= priceScale
+            dmMinus /= priceScale
+            tr      /= priceScale
         
     #---[3-2]: DM+Sum, DM-Sum, TRSum
     if analysisCount < nSamples:

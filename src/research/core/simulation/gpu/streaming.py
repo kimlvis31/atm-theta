@@ -70,7 +70,8 @@ def _continuation_source(analysis):
     if builder is not None:
         return builder()
     source = (plugin.PATH / 'analysis.cu').read_text(encoding = 'utf-8')
-    header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
+    from .tick_inputs import indicator_header
+    header = indicator_header(analysis).replace('int i,int samples)', 'int i,int samples,int offset=0)')
     header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
     header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
     # directional only needs its local previous row, retained even after warmup.
@@ -99,6 +100,11 @@ def _continuation_source(analysis):
     source = source.replace('for(int i=stream_start;(i+offset)<N;++i)', 'for(int i=stream_start;i<N;++i)')
     source = source.replace('money_flow(k,KS,i,samples)', 'money_flow(k,KS,i,samples,offset)')
     source = source.replace('money_flow(k,KS,i,nm)', 'money_flow(k,KS,i,nm,offset)')
+    if analysis in ('MFI', 'STS'):
+        source = source.replace('money_flow_ticks(k,KS,i,samples,(int)p[2])', 'money_flow_ticks(k,KS,i,samples,(int)p[2],offset)')
+        source = source.replace('money_flow_ticks(k,KS,i,nm,(int)p[12])', 'money_flow_ticks(k,KS,i,nm,(int)p[12],offset)')
+    if analysis == 'STS':
+        source = re.sub(r'close_ema_ticks\(([^;\n]+?),(&[A-Za-z][A-Za-z0-9_]*)\)', r'close_ema_ticks(\1,\2,offset)', source)
     source = re.sub(r'close_ema\(([^;\n]+?),(&[A-Za-z][A-Za-z0-9_]*(?:\[j\])?)\)', r'close_ema(\1,\2,offset)', source)
     names = _STATE[analysis]
     load = '\nif(stream_start+offset) {' + ''.join(f'{name}=state[{j}];' for j, name in enumerate(names)) + '}\n'
@@ -124,6 +130,7 @@ class IndicatorContinuation:
         validator.precisions = precisions
         _, packed = validator._parameters(analysis, parameters)
         self.packed_parameters = packed
+        self.price_digits = precisions['price']
         limits = torch.finfo(self.dtype)
         if any(abs(value) > limits.max or (value != 0 and abs(value) <= limits.tiny * limits.eps / 2) for value in packed):
             raise ValueError('Streaming indicator parameters exceed the selected precision')
@@ -137,7 +144,9 @@ class IndicatorContinuation:
         self.names = _PACKAGES[analysis][1]
         self.required = _REQUIRED.get(analysis, ('kline',))
         item_bytes = 8 if precision==64 else 4
-        size = self.lookback * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * item_bytes
+        from .tick_inputs import TICK_CODES
+        input_bytes = sum(_TABLE_COLUMNS[name] * (8 if name == 'kline' and analysis in TICK_CODES else item_bytes) for name in self.required)
+        size = self.lookback * (input_bytes + len(self.names) * item_bytes)
         if size * 3 > max_bytes:
             raise MemoryError('Streaming indicator lookback exceeds the memory budget')
         def build_source():
@@ -159,7 +168,7 @@ class IndicatorContinuation:
             if plugin.PARALLEL:
                 from .parallel_analysis import ParallelIndicatorKernel
                 parallel = ParallelIndicatorKernel(analysis,precision,device,None,packed)
-                first_bytes = first_batch_bars*(sum(_TABLE_COLUMNS[name] for name in self.required)+len(self.names))*item_bytes
+                first_bytes = first_batch_bars*(input_bytes+len(self.names)*item_bytes)
                 first_fits = (first_bytes*2+parallel.workspace_bytes(first_batch_bars,first_batch_bars) <= max_bytes and
                               first_batch_bars*max(len(self.names),14) <= 2147483647 and first_batch_bars <= 2147483647)
                 if parallel.parallel_available and first_batch_bars >= parallel.minimum_bars and first_fits:
@@ -176,6 +185,12 @@ class IndicatorContinuation:
         self.state = torch.empty(plugin.STATE_SIZE, dtype = torch.float64, device = device)
         self.processed, self.tail, self.output_tail = 0, {}, None
         self.max_bytes = max_bytes
+
+    def input_tables(self, tables):
+        from .tick_inputs import TICK_CODES, tick_tables
+        tables = tick_tables(self.analysis, tables, self.price_digits, self.packed_parameters)
+        return {name: tables[name].to(dtype=torch.float64 if name == 'kline' and self.analysis in TICK_CODES else self.dtype).contiguous()
+                for name in self.required}
 
     def preview(self, tables):
         plugin = get_plugin(self.analysis)
@@ -195,11 +210,12 @@ class IndicatorContinuation:
             raise ValueError('Indicator continuation requires at least one row')
         retained = 0 if self.output_tail is None else self.output_tail.shape[1]
         total = retained + count
-        size = total * (sum(_TABLE_COLUMNS[name] for name in self.required) + len(self.names)) * (8 if self.precision==64 else 4)
+        current = self.input_tables(tables)
+        size = total * (sum(value.shape[1] * value.element_size() for value in current.values()) + len(self.names) * self.dtype.itemsize)
         workspace = self.kernel.workspace_bytes(total, count) if hasattr(self.kernel, 'workspace_bytes') else 0
         if size * 2 + workspace > self.max_bytes or total * max(len(self.names), 14) > 2147483647 or self.processed + count > 2147483647:
             raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
-        inputs = {name: torch.cat((self.tail[name], tables[name].to(dtype = self.dtype)), dim = 0) if retained else tables[name].to(dtype = self.dtype).contiguous()
+        inputs = {name: torch.cat((self.tail[name], current[name]), dim=0) if retained else current[name]
                   for name in self.required}
         output = torch.empty((len(self.names), total), dtype = self.dtype, device = self.device)
         if retained:
@@ -328,15 +344,16 @@ class StreamingAnalysis:
                    not raw['kline'][stamp][constants.KLINDEX_CLOSED] for stamp in timestamps):
                 raise ValueError('Streaming decisions require completed canonical raw bars')
         ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
-        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (
-            8 if self.precision == 64 or ivp or self.price_dtype==torch.float64 else 4)
+        tick = any(feature.source == 'indicator' and feature.analysis in ('MFI','DMIxADX','STS') for feature in specs)
+        estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * (4 if tick else 3) + len(specs) + 4) * (
+            8 if self.precision == 64 or ivp or tick or self.price_dtype==torch.float64 else 4)
         if estimate > self.max_bytes:
             raise MemoryError('Streaming raw chunk exceeds the configured memory budget')
         dtype = numpy.float64 if self.price_dtype==torch.float64 else numpy.float32
         tables, sources = {}, {}
         for name in required:
             width = _TABLE_COLUMNS[name]
-            table_dtype = self.price_dtype
+            table_dtype = torch.float64 if tick and name=='kline' else self.price_dtype
             if dense:
                 rows = raw[name].rows
                 metadata = rows[:, width + 1]
@@ -402,6 +419,9 @@ class StreamingAnalysis:
     def _prepare_symbol_work(self, symbol, raw, timestamps, tables, sources, scores):
         from common import constants
         specs = self.features[symbol]
+        tick_tables = tables
+        # Execution prices and every ordinary consumer retain engine rounding.
+        tables = {name:value.to(dtype=self.price_dtype) for name,value in tables.items()}
         prices = tables['kline'][:,2:6].to(dtype=self.price_dtype)
         depth = torch.cat((tables['depth'][:,2:14].to(dtype=self.price_dtype),
                            sources['depth'][:,None].to(self.price_dtype)),dim=1) if self.include_depth else None
@@ -411,6 +431,12 @@ class StreamingAnalysis:
         # IVP receives the engine-rounded kline in its existing FP64 grid
         # carrier. Ordinary aggregation keeps the selected analysis arithmetic.
         tables = {name:value.to(dtype=self.dtype) for name,value in ivp_tables.items()}
+        if any(feature.source=='indicator' and feature.analysis in ('MFI','DMIxADX','STS') for feature in specs):
+            carrier = tables['kline'].to(dtype=torch.float64).clone()
+            carrier[:,2:6] = tick_tables['kline'][:,2:6]
+            tick_tables = dict(tables,kline=carrier)
+        else:
+            tick_tables = tables
         state = self.states.setdefault(symbol, {'engines': {}, 'intervals': {}, 'precisions': self.precisions[symbol]})
         columns = [None] * len(specs)
         ordinary_specs = [(index, feature) for index, feature in enumerate(specs)
@@ -426,11 +452,14 @@ class StreamingAnalysis:
         for interval in sorted({feature.interval for _, feature in ordinary_specs}):
             selected = [(index, feature) for index, feature in ordinary_specs if feature.interval == interval]
             if interval != constants.KLINTERVAL:
-                partitions = ((selected,tables,None),)
-                if ivp and self.dtype!=torch.float64:
-                    normal = [(index,feature) for index,feature in selected if feature.analysis!='IVP']
-                    protected = [(index,feature) for index,feature in selected if feature.analysis=='IVP']
-                    partitions = ((normal,tables,None),(protected,ivp_tables,(interval,'IVP')))
+                normal = [(index,feature) for index,feature in selected
+                          if feature.analysis not in ('MFI','DMIxADX','STS') and not
+                          (feature.analysis=='IVP' and ivp and self.dtype!=torch.float64)]
+                protected = [(index,feature) for index,feature in selected
+                             if feature.analysis=='IVP' and ivp and self.dtype!=torch.float64]
+                ticks = [(index,feature) for index,feature in selected if feature.analysis in ('MFI','DMIxADX','STS')]
+                partitions = ((normal,tables,None),(protected,ivp_tables,(interval,'IVP')),
+                              (ticks,tick_tables,(interval,'tick')))
                 for chosen,inputs,history_key in partitions:
                     if chosen:
                         work.append(self._higher(state,interval,chosen,timestamps,inputs,sources,raw,columns,history_key=history_key))
@@ -449,7 +478,9 @@ class StreamingAnalysis:
             for selected in indicator_groups.values():
                 def compute(selected=selected, interval=interval):
                     engine = self._engine(state,interval,True,selected[0][1],first_batch_bars=len(timestamps))
-                    values, = yield [('advance', engine, ivp_tables if selected[0][1].analysis=='IVP' else tables, True)]
+                    inputs = (tick_tables if selected[0][1].analysis in ('MFI','DMIxADX','STS') else
+                              ivp_tables if selected[0][1].analysis=='IVP' else tables)
+                    values, = yield [('advance', engine, inputs, True)]
                     for index, feature in selected:
                         columns[index] = select_indicator_field(feature, values)
                 work.append(compute())
@@ -534,8 +565,9 @@ class StreamingAnalysis:
                         required.update(_REQUIRED.get(feature.analysis, ('kline',)) if feature.source == 'indicator' else
                                         (feature.source,) if feature.source in _TABLE_COLUMNS else ())
                     ivp = any(feature.source == 'indicator' and feature.analysis == 'IVP' for feature in specs)
-                    estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * 3 + len(specs) + 4) * (
-                        8 if self.precision == 64 or ivp or self.price_dtype == torch.float64 else 4)
+                    tick = any(feature.source == 'indicator' and feature.analysis in ('MFI','DMIxADX','STS') for feature in specs)
+                    estimate = len(timestamps) * (sum(_TABLE_COLUMNS[name] for name in required) * (4 if tick else 3) + len(specs) + 4) * (
+                        8 if self.precision == 64 or ivp or tick or self.price_dtype == torch.float64 else 4)
                     if chosen and staged_bytes + estimate > self.max_bytes:
                         break
                     chosen.append(symbol)
@@ -614,27 +646,37 @@ class StreamingAnalysis:
                         error.add_note('Symbol CUDA stream cleanup failed: ' + str(cleanup_error))
             raise
 
-    def _forming_tables(self, groups, prefix, inputs, sources, precisions):
+    def _forming_tables(self, groups, prefix, inputs, sources, precisions, *, arithmetic_dtype=None):
         """Batch independent prefixes; leave indicator commits chronological."""
         count = groups[-1][1]
-        width = sum(value.shape[1] for value in inputs.values())
         # The prefix kernel writes directly to its sole output allocation.
         # Its six-int64 bounds per candle are the only additional workspace.
         budget = self.max_bytes // 8 // max(1, len(self.symbols))
-        if count * sum(value.shape[1] * value.element_size() for value in inputs.values()) + len(groups) * 6 * 8 > budget:
+        per_row = sum(value.shape[1] * value.element_size() for value in inputs.values())
+        staging = 0
+        if arithmetic_dtype is not None and inputs['kline'].dtype!=arithmetic_dtype:
+            kline = inputs['kline']
+            staging = kline.numel()*arithmetic_dtype.itemsize
+            per_row += kline.shape[1]*(arithmetic_dtype.itemsize+8)
+        if count*per_row+staging+len(groups)*6*8 > budget:
             return None
         from .streaming_aggregate import forming_tables
-        return forming_tables(self, groups, prefix, inputs, sources, precisions)
+        return forming_tables(self, groups, prefix, inputs, sources, precisions,arithmetic_dtype=arithmetic_dtype)
 
-    def _forming_capacity(self, inputs):
+    def _forming_capacity(self, inputs, *, arithmetic_dtype=None):
         budget = self.max_bytes // 8 // max(1, len(self.symbols))
-        width = sum(value.shape[1] for value in inputs.values())
-        return max(0, (budget - 6 * 8) // sum(value.shape[1] * value.element_size() for value in inputs.values()))
+        per_row = sum(value.shape[1]*value.element_size() for value in inputs.values())
+        if arithmetic_dtype is not None and inputs['kline'].dtype!=arithmetic_dtype:
+            kline = inputs['kline']
+            budget -= kline.numel()*arithmetic_dtype.itemsize
+            per_row += kline.shape[1]*(arithmetic_dtype.itemsize+8)
+        return max(0,(budget-6*8)//per_row)
 
     def _higher(self, state, interval, selected, timestamps, tables, sources, raw, columns, *, history_key=None):
         from common import auxiliaries, constants
         tick = auxiliaries.getNextIntervalTickTimestamp
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
+        arithmetic_dtype = self.dtype if history_key==(interval,'tick') else None
         history = state['intervals'].setdefault(interval if history_key is None else history_key, {'carry': None, 'last': {}})
         groups, opening, index = [], tick(intervalID = interval, timestamp = timestamps[0], nTicks = 0), 0
         while index < len(timestamps):
@@ -648,7 +690,8 @@ class StreamingAnalysis:
         source_inputs = {name: torch.cat((history['sources'][name], value)) if prefix else value for name, value in sources.items()}
         bounds = self._device_values([[start + (prefix if number else 0), stop + prefix, opening, ending - 1]
             for number, (start, stop, opening, ending) in enumerate(groups)], dtype=torch.int64)
-        aggregates = {name: _aggregate_cuda(value, source_inputs[name], bounds, name, state['precisions']) for name, value in inputs.items()}
+        aggregates = {name: _aggregate_cuda(value, source_inputs[name], bounds, name, state['precisions'],
+                                          arithmetic_dtype=arithmetic_dtype if name=='kline' else None) for name, value in inputs.items()}
         complete = [number for number, (_, stop, _, ending) in enumerate(groups) if timestamps[stop - 1] + step == ending]
         closed_numbers = [number for number in complete if groups[number][2] >= self.first_timestamp]
         closed_indices = self._device_values(closed_numbers, dtype=torch.int64)
@@ -658,7 +701,7 @@ class StreamingAnalysis:
         previous_values = dict(history['last'])
         forming = None
         if any(not feature.closed and feature.source != 'timestamp' for _, feature in selected):
-            forming = self._forming_tables(groups, prefix, inputs, source_inputs, state['precisions'])
+            forming = self._forming_tables(groups, prefix, inputs, source_inputs, state['precisions'],arithmetic_dtype=arithmetic_dtype)
         batches = {}
         for column, feature in selected:
             key = (feature.source, feature.analysis, _parameter_key(feature.parameters), feature.closed)
@@ -672,7 +715,8 @@ class StreamingAnalysis:
                 if feature.source == 'timestamp':
                     columns[column] = self._device_values([stamp - self.first_timestamp for stamp in timestamps], dtype=self.dtype)
                     continue
-                vector = tables['kline'].new_full((len(timestamps),), float('nan'))
+                vector = torch.full((len(timestamps),),float('nan'),device=self.device,
+                                    dtype=self.dtype if arithmetic_dtype is not None else tables['kline'].dtype)
                 if feature.closed:
                     if feature.source == 'closed':
                         vector.zero_()
@@ -717,14 +761,15 @@ class StreamingAnalysis:
                                 if timestamps[stop - 1] + step == ending:
                                     yield [('advance', engine, {name: value[stop - 1:stop] for name, value in forming.items()}, True)]
                             computed[preview_key] = {field: torch.cat(values) for field, values in per_field.items()}
-                        elif forming is None and (engine is None or hasattr(engine, 'preview')) and self._forming_capacity(inputs):
+                        elif forming is None and (engine is None or hasattr(engine, 'preview')) and self._forming_capacity(inputs,arithmetic_dtype=arithmetic_dtype):
                             from .streaming_aggregate import forming_tables
-                            capacity = self._forming_capacity(inputs)
+                            capacity = self._forming_capacity(inputs,arithmetic_dtype=arithmetic_dtype)
                             for number, (start, stop, opening, ending) in enumerate(groups):
                                 for begin in range(start, stop, capacity):
                                     end = min(stop, begin + capacity)
                                     current = forming_tables(self, groups, prefix, inputs, source_inputs,
-                                        state['precisions'], row_start=begin, row_stop=end, group_number=number)
+                                        state['precisions'], row_start=begin, row_stop=end, group_number=number,
+                                        arithmetic_dtype=arithmetic_dtype)
                                     if engine:
                                         values, = yield [('preview', engine, current, False)]
                                     else:
@@ -744,7 +789,8 @@ class StreamingAnalysis:
                                     else:
                                         one_bound = self._device_values([[start + (prefix if number else 0),
                                             index + prefix + 1, opening, ending - 1]], dtype=torch.int64)
-                                        current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions']) for name, value in inputs.items()}
+                                        current = {name: _aggregate_cuda(value, source_inputs[name], one_bound, name, state['precisions'],
+                                            arithmetic_dtype=arithmetic_dtype if name=='kline' else None) for name, value in inputs.items()}
                                     if engine:
                                         values, = yield [('advance', engine, current, timestamps[index] + step == ending)]
                                     else:

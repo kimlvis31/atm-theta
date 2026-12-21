@@ -31,17 +31,24 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
     source_bytes = symbols*bars*(len(widths)+1)*8
     aggregate_bytes = symbols*rows*(sum(widths.values())*scalar+32)
     ivp_bytes = symbols*(bars+rows)*11*8 if ivp and precision!=64 else 0
+    from .tick_inputs import TICK_CODES
+    tick_inputs = (any(feature.source=='indicator' and feature.analysis in TICK_CODES for feature in features) or
+                   any(entry['source']=='analysis' and entry['target'].split('_')[0] in TICK_CODES
+                       for model in (models or {}).values() for entry in model.getInputs() or ()))
+    tick_bytes = symbols*(bars+rows)*11*8 if tick_inputs else 0
     prices_bytes = symbols*bars*4*price_bytes
     depth_bytes = symbols*bars*13*price_bytes if include_depth else 0
     output_bytes = symbols*bars*len(features)*scalar
     output_peak = output_bytes*(3 if any(feature.source=='combined' for feature in features) else 2)
-    resident = raw_bytes+source_bytes+aggregate_bytes+ivp_bytes+prices_bytes+depth_bytes
+    resident = raw_bytes+source_bytes+aggregate_bytes+ivp_bytes+tick_bytes+prices_bytes+depth_bytes
     # A final stack coexists with per-symbol compact depth outputs. Price
     # outputs usually alias retained raw klines; protected copies are compact.
     raw_price_bytes = 8 if ivp or price_bytes==8 else scalar
     price_copies = prices_bytes if price_bytes!=raw_price_bytes or price_bytes!=scalar and not ivp else 0
     symbol_staging = bars*sum(widths.values())*max(scalar,price_bytes)
     symbol_staging += bars*sum(widths.values())  # isinf validation mask.
+    if tick_inputs:
+        symbol_staging += bars*11*16  # Original carrier and promotion copy.
     aggregate_staging = max(interval_rows.values(),default=0)*32
     preparation_peak = resident+depth_bytes+price_copies+symbol_staging+aggregate_staging
     # Two independent bounded preparation workers and completed output cache
@@ -55,6 +62,8 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
                         not (feature.source=='indicator' and feature.analysis=='IVP')}
     ivp_prefix_intervals = {feature.interval for feature in features if feature.interval and not feature.closed and
                             feature.source=='indicator' and feature.analysis=='IVP'}
+    tick_prefix_intervals = {feature.interval for feature in features if feature.interval and not feature.closed and
+                            feature.source=='indicator' and feature.analysis in TICK_CODES}
     nna_cache_intervals = set()
     unknown_models = []
     for code,model in (models or {}).items():
@@ -76,6 +85,7 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
                 if entry['source']=='analysis':
                     nna_cache_intervals.add(interval)
                     if entry['target'].split('_')[0]=='IVP':ivp_prefix_intervals.add(interval)
+                    if entry['target'].split('_')[0] in TICK_CODES:tick_prefix_intervals.add(interval)
         cache_entries.extend((entry['intervalID'],entry['target'].split('_')[0]) for entry in inputs or ()
                              if entry['source']=='analysis' and entry['target'].split('_')[0]!='NNA')
         fields = len(inputs) if inputs is not None else 6
@@ -89,6 +99,8 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
     prefix_bytes = symbols*sum((interval_rows.get(interval,0)+2)*(sum(widths.values())*scalar+32)
                                for interval in prefix_intervals)
     if precision!=64:prefix_bytes += symbols*sum((interval_rows.get(interval,0)+2)*11*8 for interval in ivp_prefix_intervals)
+    prefix_bytes += symbols*sum((interval_rows.get(interval,0)+2)*
+        ((sum(widths.values())-11)*scalar+11*8+32) for interval in tick_prefix_intervals)
     resident += prefix_bytes
     cache = min(max_bytes//2,max_bytes-resident-output_peak-result_cache-workspace)
     minimum_cache = symbols*max((max(bars if interval==0 else interval_rows.get(interval,0),1)*
@@ -101,7 +113,7 @@ def plan_market_memory(symbols,bars,interval_rows,widths,features,*,precision,pr
         for interval,analysis in cache_entries if interval in nna_cache_intervals),default=0)
     peak = max(preparation_peak,resident+output_peak+max(cache,0)+result_cache+workspace)
     return dict(raw_bytes=raw_bytes,source_bytes=source_bytes,aggregate_bytes=aggregate_bytes,
-        ivp_bytes=ivp_bytes,price_bytes=prices_bytes,depth_bytes=depth_bytes,resident_bytes=resident,
+        ivp_bytes=ivp_bytes,tick_bytes=tick_bytes,price_bytes=prices_bytes,depth_bytes=depth_bytes,resident_bytes=resident,
         feature_output_bytes=output_bytes,feature_peak_bytes=output_peak,nna_prefix_bytes=prefix_bytes,symbol_staging_bytes=symbol_staging,
         preparation_peak_bytes=preparation_peak,indicator_cache_bytes=max(cache,0),
         ordinary_cache_bytes=ordinary_cache,nna_cache_bytes=nna_cache,nna_cache_intervals=tuple(sorted(nna_cache_intervals)),

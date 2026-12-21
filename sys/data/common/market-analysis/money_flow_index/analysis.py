@@ -125,9 +125,20 @@ def construct_analysis_parameters(configuration):
 
 
 
-def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
+def _get_tp_int_sum(result, kline, priceScale):
+    if '_TP_INT_SUM' in result: return result['_TP_INT_SUM']
+    if result['TP'] is None:    return None
+    if kline is not None and all(kline[idx] is not None for idx in (KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSEPRICE)):
+        return (round(kline[KLINDEX_HIGHPRICE]*priceScale) + round(kline[KLINDEX_LOWPRICE]*priceScale) + round(kline[KLINDEX_CLOSEPRICE]*priceScale))
+    #Legacy state without retained HLC: recover its integer price sum from TP.
+    return round(result['TP']*3*priceScale)
+
+
+
+def generate(intervalID, precisions, timestamp, klines, nSamples, analysisResults, **_):
     #[1]: Instances
     mfis              = analysisResults
+    priceScale        = 10**precisions['price']
     absoluteMA_kValue = 2/(nSamples*10+1)
     kline             = klines[timestamp]
     func_gnitt        = auxiliaries.getNextIntervalTickTimestamp
@@ -143,9 +154,11 @@ def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
     if any(kline[daIdx] is None for daIdx in (KLINDEX_HIGHPRICE, KLINDEX_LOWPRICE, KLINDEX_CLOSEPRICE, KLINDEX_VOLBASE)):
         tp = None
         mf = None
+        tp_int_sum = None
     else:
         tp = (kline[KLINDEX_HIGHPRICE]+kline[KLINDEX_LOWPRICE]+kline[KLINDEX_CLOSEPRICE])/3
         mf = tp*kline[KLINDEX_VOLBASE]
+        tp_int_sum = (round(kline[KLINDEX_HIGHPRICE]*priceScale) + round(kline[KLINDEX_LOWPRICE]*priceScale) + round(kline[KLINDEX_CLOSEPRICE]*priceScale))
 
     #---[3-2]: MFI
     #------[3-2-1]: nSamples Not Reached
@@ -162,20 +175,28 @@ def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
         mfPlusSum  = 0
         mfMinusSum = 0
         nValid     = 0
+        result_before = mfis[tsList[nSamples]]
+        tp_prev = result_before['TP']
+        try:             tp_prev_int_sum = result_before['_TP_INT_SUM']
+        except KeyError: tp_prev_int_sum = _get_tp_int_sum(result_before, klines.get(tsList[nSamples]), priceScale)
         for tsIndex in range (nSamples-1, -1, -1):
             if tsIndex == 0: 
                 tp_current = tp
                 mf_current = mf
+                tp_current_int_sum = tp_int_sum
             else:
                 mfi_ts = mfis[tsList[tsIndex]]
                 tp_current = mfi_ts['TP']
                 mf_current = mfi_ts['MF']
-            tp_prev = mfis[tsList[tsIndex+1]]['TP']
+                try:             tp_current_int_sum = mfi_ts['_TP_INT_SUM']
+                except KeyError: tp_current_int_sum = _get_tp_int_sum(mfi_ts, klines.get(tsList[tsIndex]), priceScale)
             if tp_current is not None and mf_current is not None and tp_prev is not None:
-                tpDelta = tp_current-tp_prev
+                tpDelta = tp_current_int_sum-tp_prev_int_sum
                 if   tpDelta < 0: mfMinusSum += mf_current
                 elif 0 < tpDelta: mfPlusSum  += mf_current
                 nValid += 1
+            tp_prev = tp_current
+            tp_prev_int_sum = tp_current_int_sum
 
         #[3-2-2-2]: MFR (Money Flow Ratio)
         if   nValid == 0:       mfr = None
@@ -212,6 +233,7 @@ def generate(intervalID, timestamp, klines, nSamples, analysisResults, **_):
                  'MFI_DEVABSMA':    mfi_devAbsMA, 
                  'MFI_DEVABSMAREL': mfi_devAbsMARel,
                  'analysisCount':   analysisCount}
+    mfiResult['_TP_INT_SUM'] = tp_int_sum
     mfis[timestamp] = mfiResult
 
     #[5]: Memory Optimization References

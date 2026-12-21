@@ -9,7 +9,7 @@ from .runtime import compile_kernel
 
 
 def forming_tables(owner, groups, prefix, inputs, sources, precisions, *, row_start = 0, row_stop = None,
-                   group_number = None):
+                   group_number = None, arithmetic_dtype=None):
     from common import constants
     from .streaming import _replace_anchor
     if any(value.shape[1] < 2 or value.shape[1] > 16 for value in inputs.values()):
@@ -52,4 +52,10 @@ def forming_tables(owner, groups, prefix, inputs, sources, precisions, *, row_st
              ctypes.c_int(precisions['quantity']), ctypes.c_int(precisions['quote']),
              ctypes.c_int(constants.FORMATTEDDATATYPE_EMPTY), ctypes.c_int(constants.FORMATTEDDATATYPE_DUMMY)))
         outputs[name] = output
+    if arithmetic_dtype is not None and inputs['kline'].dtype!=arithmetic_dtype:
+        ordinary = forming_tables(owner,groups,prefix,{'kline':inputs['kline'].to(dtype=arithmetic_dtype)},
+            {'kline':sources['kline']},precisions,row_start=row_start,row_stop=row_stop,group_number=group_number)
+        carrier = ordinary['kline'].to(dtype=torch.float64)
+        carrier[:,2:6] = outputs['kline'][:,2:6]
+        outputs['kline'] = carrier
     return outputs

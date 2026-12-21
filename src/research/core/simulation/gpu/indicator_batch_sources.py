@@ -14,7 +14,7 @@ BATCH_CODES = frozenset(('MFI', 'NES', 'WOI', 'DMIxADX', 'MMACD', 'MST',
 
 _LOAD_JOB = '''
     const long long *info=jobs+job*15;
-    const real *k=reinterpret_cast<const real *>(info[0]);
+    const KREAL *k=reinterpret_cast<const KREAL *>(info[0]);
     real *out=reinterpret_cast<real *>(info[1]);
     double *state=reinterpret_cast<double *>(info[2]);
     const real *parameters=reinterpret_cast<const real *>(info[3]);
@@ -37,8 +37,8 @@ def _parallel_source(code, plugin):
     if code in ('MFI', 'STS'):
         # Match ParallelIndicatorKernel's standalone source assembly. Only
         # the continuation helper ABI/warmup offset changes in this header.
-        from .analysis import _HEADER
-        header = _HEADER.replace('int i,int samples)', 'int i,int samples,int offset=0)')
+        from .tick_inputs import indicator_header
+        header = indicator_header(code).replace('int i,int samples)', 'int i,int samples,int offset=0)')
         header = header.replace('real previous,bool *ready)', 'real previous,bool *ready,int offset=0)')
         header = header.replace('if(i<samples)', 'if(i+offset<samples)').replace('if(i<samples-1)', 'if(i+offset<samples-1)')
         return header + path.read_text(encoding='utf-8')

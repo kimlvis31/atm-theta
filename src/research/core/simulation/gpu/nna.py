@@ -132,7 +132,8 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
             check_stop()
             tile = requested[begin:begin + capacity]
             row_numbers, raw_indices = zip(*tile)
-            tables = state['ivp_tensors'] if analysis_type=='IVP' and context.precision!=64 else state['tensors']
+            tick_input = analysis_type in ('MFI','DMIxADX','STS')
+            tables = state['tick_tensors'] if tick_input else state['ivp_tensors'] if analysis_type=='IVP' and context.precision!=64 else state['tensors']
             inputs = {name: tables[name] for name in required}
             sources = {name: state['sources'][name] for name in required}
             # Contiguous decisions scan the earlier candle prefix once, in the
@@ -142,12 +143,13 @@ def _forming_analysis_windows(context, symbol, interval, analysis_type, paramete
                 from .streaming_aggregate import forming_tables
                 forming = forming_tables(owner, [(raw_start, raw_indices[-1] + 1, opening, ending)],
                     0, inputs, sources, context.precisions[symbol],
-                    row_start=raw_indices[0], row_stop=raw_indices[-1] + 1)
+                    row_start=raw_indices[0], row_stop=raw_indices[-1] + 1,
+                    arithmetic_dtype=context.dtype if tick_input else None)
             else:
                 bounds = torch.tensor([(raw_start, index + 1, opening, ending - 1) for index in raw_indices],
                                       dtype=torch.int64, device=device)
                 forming = {name: _aggregate_cuda(inputs[name], sources[name], bounds, name,
-                    context.precisions[symbol]) for name in required}
+                    context.precisions[symbol],arithmetic_dtype=context.dtype if tick_input and name=='kline' else None) for name in required}
             if hasattr(engine, 'preview'):
                 values = engine.preview(forming)[field]
             else:
@@ -205,8 +207,9 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
         # Keep complete aggregate/indicator history shared. Gather independent
         # timeframe windows directly rather than copying the whole prefix.
         protected = source=='analysis' and target.split('_')[0]=='IVP' and context.precision!=64
-        context.prefix(symbol, interval, indices[0],ivp=protected)
-        key = (interval,'IVP') if protected else interval
+        tick_input = source=='analysis' and target.split('_')[0] in ('MFI','DMIxADX','STS')
+        context.prefix(symbol, interval, indices[0],ivp=protected,tick=tick_input)
+        key = (interval,'tick') if tick_input else (interval,'IVP') if protected else interval
         openings, bases = state['prefix_bases'][key]
         from bisect import bisect_right
         current = [bisect_right(openings, context.timestamps[index]) - 1 for index in indices]
@@ -223,7 +226,7 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
             caches = state.setdefault('nna_analysis_caches', {})
             if interval not in caches:
                 ordinary_bases = bases
-                if protected:
+                if protected or tick_input:
                     context.prefix(symbol,interval,indices[0])
                     ordinary_bases = state['prefix_bases'][interval][1]
                 memory_plan = vars(context).get('memory_plan')
@@ -236,6 +239,9 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
             cache = caches[interval]
             if protected and cache.ivp_market[interval] is not bases['kline']:
                 cache.ivp_market[interval] = bases['kline']
+                cache._versions.append((bases['kline'],bases['kline']._version))
+            if tick_input and cache.tick_market[interval] is not bases['kline']:
+                cache.tick_market[interval] = bases['kline']
                 cache._versions.append((bases['kline'],bases['kline']._version))
             vector = cache.get(interval, analysis_type, parameters)[field]
         output[:, :, column] = vector[positions.clamp(min = 0)].masked_fill(positions < 0, float('nan'))
@@ -267,7 +273,7 @@ def market_windows(context, symbol, model, indices, *, should_stop = None):
                 if should_stop is not None and should_stop():
                     from ...optimization.parameter_optimizer import OptimizationCancelled
                     raise OptimizationCancelled()
-                tables = context.prefix(symbol, interval, index,ivp=protected)
+                tables = context.prefix(symbol, interval, index,ivp=protected,tick=tick_input)
                 cache = AnalysisCache({interval: tables}, context.precisions[symbol],
                     precision = context.precision, max_bytes = context.max_bytes // 8 // len(context.symbols) // max(1, len(state['market'])))
                 output[row, -1, column] = cache.get(interval, analysis_type, parameters)[field][-1]
