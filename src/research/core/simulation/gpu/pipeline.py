@@ -325,9 +325,59 @@ class PreparedMarket:
                 results = requests = destinations = tables = result = caches = cache = None
         return outputs
 
+    def _nna_features(self, features_by_symbol, should_stop):
+        """Predict independent histories together, then score each consumer."""
+        from .nna import precompute_market_nna, precompute_market_nna_predictions_many
+        from .streaming import _parameter_key
+        groups, outputs = {}, {}
+        for symbol, features in features_by_symbol.items():
+            for position, feature in enumerate(features):
+                if feature.source != 'indicator' or feature.analysis != 'NNA':
+                    continue
+                parameters = dict(feature.parameters)
+                model = self.models.get(parameters.get('nnCode'))
+                legacy = model is not None and model.getInputs() is None
+                if legacy:
+                    parameters['_legacy_interval'] = feature.interval
+                key = (symbol, parameters.get('nnCode'), id(model), parameters.get('_legacy_interval') if legacy else None)
+                group = groups.setdefault(key, [symbol, parameters, {}, 6 if legacy else 5])
+                score_key = _parameter_key(parameters)
+                group[2].setdefault(score_key, [parameters, []])[1].append((symbol, position))
+        remaining = list(groups.values())
+        rows = len(self.timestamps)
+        retained = rows * sum(len(group[2]) for group in remaining) * self.dtype.itemsize
+        budget = self.max_bytes // 2 - retained
+        while remaining:
+            if should_stop is not None and should_stop():
+                from ...optimization.parameter_optimizer import OptimizationCancelled
+                raise OptimizationCancelled()
+            partition, reserved = [], 0
+            for group in remaining:
+                # Predictions/masks and score destinations coexist until this
+                # partition is consumed; inference owns the other half budget.
+                size = rows * group[3]
+                if partition and reserved + size > budget:
+                    break
+                if size > budget:
+                    raise MemoryError('NNA predictions and consumer scores exceed the shared memory budget')
+                partition.append(group)
+                reserved += size
+            predicted = precompute_market_nna_predictions_many(self,
+                [(symbol, parameters) for symbol, parameters, _, _ in partition], should_stop=should_stop)
+            for (symbol, _, consumers, _), predictions in zip(partition, predicted):
+                for parameters, destinations in consumers.values():
+                    scores = precompute_market_nna(self, symbol, parameters,
+                        should_stop=should_stop, predictions=predictions)['NNA']
+                    for destination in destinations:
+                        outputs[destination] = scores
+            predicted = predictions = None
+            remaining = remaining[len(partition):]
+        return outputs
+
     def build_features(self, features_by_symbol, *, should_stop = None):
         self.prefetch_indicators(((features_by_symbol,self.analysis_parameters),), should_stop=should_stop)
         forming = self._forming_indicators(features_by_symbol,should_stop)
+        nna = self._nna_features(features_by_symbol, should_stop)
         outputs = []
         for symbol in self.symbols:
             state = self.states[symbol]
@@ -343,12 +393,7 @@ class PreparedMarket:
                     columns.append(forming[symbol,position])
                     continue
                 if feature.source == 'indicator' and feature.analysis == 'NNA':
-                    from .nna import precompute_market_nna
-                    parameters = dict(feature.parameters)
-                    model = self.models.get(parameters.get('nnCode'))
-                    if model is not None and model.getInputs() is None:
-                        parameters['_legacy_interval'] = feature.interval
-                    scores = precompute_market_nna(self, symbol, parameters, should_stop = should_stop)['NNA']
+                    scores = nna[symbol, position]
                     if feature.closed and feature.interval != 0:
                         closes = state['closes'][feature.interval]
                         if not len(closes):

@@ -439,9 +439,14 @@ class MarketTests(unittest.TestCase):
             direct = PreparedMarket(context.symbols,context.timestamps,context.prices,{'BTC':{}},context.precisions,
                 32,4096,{},context.models,None)
             with mock.patch('research.core.simulation.gpu.nna.precompute_market_nna',
-                            return_value={'NNA':torch.zeros(4)}) as scoring:
+                            return_value={'NNA':torch.zeros(4)}) as scoring, \
+                 mock.patch('research.core.simulation.gpu.nna.precompute_market_nna_predictions_many',
+                            return_value=[(torch.zeros((4,1)),torch.ones(4,dtype=torch.uint8),
+                                           torch.zeros(4,dtype=torch.uint8)) for _ in features]) as prediction:
                 direct.build_features({'BTC':features})
             self.assertEqual(tuple(call.args[2]['_legacy_interval'] for call in scoring.call_args_list),(0,2))
+            self.assertEqual(tuple(params['_legacy_interval'] for _,params in prediction.call_args.args[1]),(0,2))
+            self.assertTrue(all(call.kwargs['predictions'] is not None for call in scoring.call_args_list))
             self.assertTrue(all('_legacy_interval' not in dict(feature.parameters) for feature in features))
         finally:history.clear()
 
@@ -881,6 +886,69 @@ class MarketTests(unittest.TestCase):
                     history.build_features({'BTC':(feature,)},should_stop=lambda:forward.call_count>0)
             self.assertEqual(history.entries,{})
             self.assertEqual(history.nbytes,0)
+        finally:
+            history.clear()
+            context.clear()
+
+    def test_nna_optimizer_groups_symbols_without_prefilling_other_candidate_dependencies(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from unittest.mock import patch
+        import torch
+        from research.core.optimization.market_analysis import MarketAnalysisBuilder
+        from research.core.simulation.gpu.nna import precompute_market_nna
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from test_gpu_analysis import marketRows
+        if not torch.cuda.is_available(): self.skipTest('CUDA required')
+        class Model:
+            optimization_cache_safe = True
+            def __init__(self, bias): self.bias = bias
+            def getDevice(self): return 'cuda'
+            def getNKlines(self): return 4
+            def getInputs(self): return [dict(source='analysis',target='SMA_0',intervalID=0,
+                                             field='SMA',normalization='maxabs')]
+            def forward(self,inputData): return torch.sigmoid(inputData.mean(dim=(1,2))+self.bias)[:,None]
+        models = {'shared':Model(0.),'isolated':Model(.25)}
+        first = FeatureSpec('first',0,'indicator','NNA','NNA',(('nnCode','shared'),),closed=False)
+        second = replace(first,name='second',parameters=(('nnCode','shared'),('alpha',.7),('beta',3)))
+        third = replace(first,name='other',parameters=(('nnCode','isolated'),))
+        requested = {symbol:(first,second,third) for symbol in ('BTC','ETH')}
+        raw = {symbol:marketRows(17,missing=True) for symbol in requested}
+        settings = {symbol:{0:{'SMA_0':dict(nSamples=3)}} for symbol in requested}
+        changed = deepcopy(settings)
+        for symbol in changed: changed[symbol][0]['SMA_0']['nSamples'] = 7
+        context = prepare_market(raw,{symbol:{'price':8,'quantity':8,'quote':8} for symbol in raw},
+            (first,second,third),precision=32,max_bytes=128*1024*1024,models=models,analysis_parameters=settings)
+        history = MarketAnalysisBuilder(context,raw)
+        def reference(features):
+            return torch.stack([torch.stack([precompute_market_nna(context,symbol,dict(feature.parameters))['NNA']
+                for feature in features[symbol]],dim=-1) for symbol in context.symbols])
+        try:
+            with patch.object(models['shared'],'forward',wraps=models['shared'].forward) as shared, \
+                 patch.object(models['isolated'],'forward',wraps=models['isolated'].forward) as isolated:
+                history.prefetch(((requested,changed),))
+                self.assertEqual((shared.call_count,isolated.call_count),(0,0))
+            self.assertEqual(context.analysis_parameters,settings)
+            self.assertFalse(any(key[0]=='nna_predictions' for key in history.entries))
+            for parameters in (settings,changed):
+                context.analysis_parameters = parameters
+                expected = reference(requested)
+                with patch.object(models['shared'],'forward',wraps=models['shared'].forward) as shared, \
+                     patch.object(models['isolated'],'forward',wraps=models['isolated'].forward) as isolated:
+                    actual = history.build_features(requested)
+                torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
+                self.assertEqual([call.kwargs['inputData'].shape[0] for call in shared.call_args_list],[34])
+                self.assertEqual([call.kwargs['inputData'].shape[0] for call in isolated.call_args_list],[34])
+                with patch.object(models['shared'],'forward',side_effect=AssertionError('Shared predictions recomputed')), \
+                     patch.object(models['isolated'],'forward',side_effect=AssertionError('Isolated predictions recomputed')):
+                    torch.testing.assert_close(history.build_features(requested),expected,rtol=0,atol=0,equal_nan=True)
+            coefficients = {symbol:(replace(first,parameters=(('nnCode','shared'),('alpha',.6),('beta',4))),)
+                            for symbol in requested}
+            expected = reference(coefficients)
+            with patch.object(models['shared'],'forward',side_effect=AssertionError('Coefficients repeated inference')):
+                torch.testing.assert_close(history.build_features(coefficients),expected,rtol=0,atol=0,equal_nan=True)
+            self.assertLessEqual(history.nbytes,history.cache_limit)
         finally:
             history.clear()
             context.clear()

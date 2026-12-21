@@ -478,28 +478,62 @@ def _legacy_market_windows(context,symbol,model,indices,interval,should_stop):
 
 def precompute_market_nna_predictions(context, symbol, params, *, should_stop = None,
                                       batch_size = 128, max_batch_bytes = 16 * 1024 * 1024):
-    """Retain inference results without changing the canonical inference batches."""
-    model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
-    predictions = torch.empty((len(context.timestamps), 1), dtype=torch.float32, device=context.prices.device)
-    valid = torch.empty(len(context.timestamps), dtype=torch.uint8, device=context.prices.device)
-    legacy=model.getInputs() is None
-    zero=torch.empty_like(valid) if legacy else None
-    for start in range(0, len(context.timestamps), capacity):
-        if should_stop is not None and should_stop():
-            from ...optimization.parameter_optimizer import OptimizationCancelled
-            raise OptimizationCancelled()
-        count = min(capacity, len(context.timestamps) - start)
-        if legacy:
-            windows,counts=_legacy_market_windows(context,symbol,model,range(start,start+count),
-                params.get('_legacy_interval',0),should_stop)
-            predicted,usable,empty=infer_legacy_windows(model,windows,counts,0)
-            zero[start:start+count]=empty
-        else:
-            windows = market_windows(context, symbol, model, range(start, start + count), should_stop=should_stop)
-            predicted, usable = infer_windows(model, windows)
-        predictions[start:start+count] = predicted
-        valid[start:start+count] = usable
-    return (predictions,valid,zero) if legacy else (predictions,valid)
+    """Retain predictions using the same grouped inference implementation."""
+    return precompute_market_nna_predictions_many(context, [(symbol, params)], should_stop=should_stop,
+        batch_size=batch_size, max_batch_bytes=max_batch_bytes)[0]
+
+
+def precompute_market_nna_predictions_many(context, requests, *, should_stop=None,
+                                         batch_size=128, max_batch_bytes=16 * 1024 * 1024):
+    """Predict compatible symbols together, sharing alpha/beta-only requests.
+
+    Returned tuples follow request order and retain the established FP32
+    prediction/uint8 mask ABI. Input histories remain local to each symbol.
+    Callers own the normal model/input revision checks of their longer caches.
+    """
+    from .nna_batch import infer_window_jobs
+    results, jobs, shared = [], [], {}
+    rows, device = len(context.timestamps), context.prices.device
+    reserved = 0
+    for symbol, params in requests:
+        model, capacity = _market_nna_configuration(context, params, batch_size, max_batch_bytes)
+        legacy = model.getInputs() is None
+        key = (symbol, id(model), params.get('_legacy_interval', 0) if legacy else None)
+        if key in shared:
+            results.append(shared[key])
+            continue
+        reserved += rows * (6 if legacy else 5)
+        if reserved > context.max_bytes // 2:
+            raise MemoryError('Grouped NNA predictions exceed their retained-result memory budget')
+        predictions = torch.empty((rows, 1), dtype=torch.float32, device=device)
+        valid = torch.empty(rows, dtype=torch.uint8, device=device)
+        result = (predictions, valid, torch.empty_like(valid)) if legacy else (predictions, valid)
+        shared[key] = result
+        results.append(result)
+
+        def gather(start, stop, symbol=symbol, model=model, legacy=legacy, params=dict(params)):
+            if legacy:
+                return _legacy_market_windows(context, symbol, model, range(start, stop),
+                    params.get('_legacy_interval', 0), should_stop)
+            return market_windows(context, symbol, model, range(start, stop), should_stop=should_stop)
+
+        def consume(start, stop, predictions, valid, zero, result=result):
+            result[0][start:stop] = predictions
+            result[1][start:stop] = valid
+            if len(result) == 3:
+                result[2][start:stop] = zero
+
+        jobs.append(dict(model=model, count=rows, capacity=capacity, device=device,
+            dtype=getattr(context, 'dtype', torch.float64 if context.precision==64 else torch.float32),
+            gather=gather, consume=consume))
+    for job in jobs:
+        model = job['model']
+        if getattr(model, '_research_inference', False) is True:
+            job['capacity'] = min(job['capacity'], inference_batch_capacity(model, model.getNKlines(),
+                6 if model.getInputs() is None else len(model.getInputs()), max_bytes=context.max_bytes//2,
+                device=device, batch_size=batch_size, reserved_bytes=reserved))
+    infer_window_jobs(jobs, should_stop=should_stop)
+    return results
 
 
 def precompute_market_nna(context, symbol, params, *, should_stop = None,

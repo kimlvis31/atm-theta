@@ -124,6 +124,7 @@ class MarketAnalysisBuilder:
         self.memory_check = None
         self.hits, self.misses = 0, 0
         self.inference_hits, self.inference_misses = 0, 0
+        self._prefetched_predictions = set()
         self._model_versions, self._next_model_version = {}, 0
         self.combined_hits, self.combined_misses = 0, 0
         self.combined_inference_hits, self.combined_inference_misses = 0, 0
@@ -279,7 +280,11 @@ class MarketAnalysisBuilder:
         key = self._prediction_key(symbol, parameters)
         predictions = self._cached(key)
         if predictions is not None:
-            self.inference_hits += 1
+            if key in self._prefetched_predictions:
+                self._prefetched_predictions.remove(key)
+                self.inference_misses += 1
+            else:
+                self.inference_hits += 1
             self.entries.move_to_end(key)
         elif len(self.context.timestamps) * 5 <= self.cache_limit:
             self.inference_misses += 1
@@ -290,6 +295,42 @@ class MarketAnalysisBuilder:
             self.inference_misses += 1
         return precompute_market_nna(self.context, symbol, parameters, should_stop=should_stop,
                                      predictions=predictions)['NNA']
+
+    def _prefetch_nna(self, features_by_symbol, *, should_stop=None):
+        """Warm independent prediction misses within the existing cache cap."""
+        if not self._batch_context:
+            return
+        from ..simulation.gpu.nna import precompute_market_nna_predictions_many
+        self._prefetched_predictions.intersection_update(self.entries)
+        available = min(self.cache_limit - self.nbytes, self.context.max_bytes // 2)
+        selected, seen, reserved = [], set(), 0
+        for symbol, features in features_by_symbol.items():
+            for feature in features:
+                self._check(should_stop)
+                if feature.source != 'indicator' or feature.analysis != 'NNA':
+                    continue
+                output_key = self._key(symbol, feature)
+                if output_key in self.entries and feature.field in self.entry_fields[output_key]:
+                    continue
+                parameters = self._nna_parameters(feature)
+                key = self._prediction_key(symbol, parameters)
+                if key in seen or key in self.entries:
+                    continue
+                seen.add(key)
+                model = self.context.models.get(parameters.get('nnCode'))
+                size = len(self.context.timestamps) * (6 if model is not None and model.getInputs() is None else 5)
+                if reserved + size > available:
+                    continue
+                selected.append((key, symbol, parameters))
+                reserved += size
+        if selected:
+            predicted = precompute_market_nna_predictions_many(self.context,
+                [(symbol, parameters) for _, symbol, parameters in selected], should_stop=should_stop)
+            self._check(should_stop)
+            for (key, _, _), result in zip(selected, predicted):
+                self._remember(key, result)
+                if key in self.entries:
+                    self._prefetched_predictions.add(key)
 
     def _ordinary_serial(self, features_by_symbol, *, should_stop=None, symbols=None):
         from ..simulation.gpu.streaming import supports_streaming
@@ -409,6 +450,7 @@ class MarketAnalysisBuilder:
             self.context.prefetch_indicators(((features_by_symbol,self.context.analysis_parameters),),
                                              should_stop=should_stop)
         self._prefetch_forming({symbol:features_by_symbol[symbol] for symbol in symbols},should_stop=should_stop)
+        self._prefetch_nna({symbol:features_by_symbol[symbol] for symbol in symbols},should_stop=should_stop)
         if self.parallelism < 2 or not self.overlap_safe(features_by_symbol):
             return self._ordinary_serial(features_by_symbol, should_stop=should_stop, symbols=symbols)
         from ..simulation.gpu.streaming_work import record_tensors
@@ -588,6 +630,9 @@ class MarketAnalysisBuilder:
                         for symbol,features in features_by_symbol.items():
                             forming.setdefault(symbol,[]).extend(features)
                     self._prefetch_forming(forming,should_stop=should_stop)
+                    # Candidate groups may carry different NNA dependency
+                    # parameters. Predict only in ordinary(), after the actual
+                    # group's settings have become the context's active mapping.
             except BaseException as error:
                 if caller is not None:
                     try:
@@ -723,6 +768,7 @@ class MarketAnalysisBuilder:
 
     def clear(self):
         self.entries.clear()
+        self._prefetched_predictions.clear()
         self.entry_fields.clear()
         self.entry_ready.clear()
         self.prediction_rows.clear()

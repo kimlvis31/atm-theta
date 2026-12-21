@@ -231,6 +231,11 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         prepared = self.inputs.prepare(raw_by_symbol) if prepared is None else prepared
         timestamps, results, pending = prepared.timestamps, {}, {}
+        inference_jobs = []
+        output_bytes = sum(len(requests) for requests in self.requests.values()) * len(timestamps) * prepared.features.element_size()
+        if self.retained_bytes + output_bytes + sum(value.numel()*value.element_size() for value in
+                (prepared.prices, prepared.features)) > self.max_bytes // 2:
+            raise MemoryError('Streaming NNA grouped inputs and scores exceed their retained memory budget')
         # Group openings and closing decisions are shared across every model.
         intervals = {feature.interval for features in self.dependencies.values() for feature in features}
         groups = {}
@@ -302,20 +307,9 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                 outputs = {key: torch.full((len(timestamps),),float('nan'),device=prepared.prices.device,
                                           dtype=torch.float64 if self.precision==64 else torch.float32)
                            for key in score_keys}
-                output = outputs[score_keys[0]]
-                if research:
-                    reserved = self.retained_bytes + sum(value.numel()*value.element_size()
-                        for value in (prepared.prices,prepared.features,*outputs.values(),*packed)) + sum(
-                        value.numel()*value.element_size() for scores in results.values() for value in scores.values())
-                    capacity = inference_batch_capacity(model,window,fields,max_bytes=self.max_bytes,
-                        device=prepared.prices.device,reserved_bytes=reserved)
-                self.last_batch_capacity[history_key] = capacity
-                for start in range(0, len(timestamps), capacity):
-                    if should_stop is not None and should_stop():
-                        from ...optimization.parameter_optimizer import OptimizationCancelled
-                        raise OptimizationCancelled()
-                    stop = min(len(timestamps), start + capacity)
-                    windows = output.new_empty((stop - start, window, fields))
+                def gather(start, stop, packed=packed, vectors=vectors, window=window,
+                           fields=fields, legacy=legacy, first_counts=first_counts):
+                    windows = prepared.features.new_empty((stop - start, window, fields))
                     if packed is not None:
                         self.batch_window(((stop-start)*window*fields+127)//128,128,
                             (*packed,windows,*(ctypes.c_int(value) for value in
@@ -327,10 +321,11 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                                  *(ctypes.c_int(value) for value in (start, stop-start, window,
                                                                    fields, column, len(completed)))))
                     if legacy:
-                        predictions, valid, zero = infer_legacy_windows(model, windows,
-                            first_counts if research else vectors[0][2], start)
-                    else:
-                        predictions, valid = infer_windows(model, windows)
+                        counts = first_counts if packed is not None else vectors[0][2]
+                        return windows, counts[start:stop]
+                    return windows
+
+                def consume(start, stop, predictions, valid, zero, outputs=outputs, legacy=legacy):
                     count = stop - start
                     for key, score_output in outputs.items():
                         _, alpha, beta = key
@@ -338,13 +333,32 @@ extern "C" __global__ void gather_nna_windows(const real *current,const real *pa
                             ctypes.c_int(start), ctypes.c_double(alpha), ctypes.c_int(beta)))
                         if legacy:
                             score_output[start:stop].masked_fill_(zero.to(torch.bool), 0.)
-                    windows = predictions = valid = None
-                    if legacy:
-                        zero = None
+                inference_jobs.append(dict(model=model, count=len(timestamps), capacity=capacity,
+                    device=prepared.prices.device, dtype=prepared.features.dtype, gather=gather, consume=consume,
+                    resources=tuple(packed) if packed is not None else tuple(value for vector in vectors for value in vector),
+                    history_key=history_key))
                 results[symbol].update(outputs)
                 # Advance the shared model history only after every score variant
                 # has consumed this chunk using the original retained history.
                 pending[history_key] = updates
+        # Keep every symbol/model's history unchanged until all independent
+        # windows have been gathered and all alpha/beta consumers are scored.
+        owned = {value.data_ptr(): value for value in (prepared.prices, prepared.features)}
+        for scores in results.values():
+            owned.update((value.data_ptr(), value) for value in scores.values())
+        for job in inference_jobs:
+            owned.update((value.data_ptr(), value) for value in job['resources'])
+        reserved = self.retained_bytes + sum(value.numel()*value.element_size() for value in owned.values())
+        for job in inference_jobs:
+            model = job['model']
+            if getattr(model, '_research_inference', False) is True:
+                job['capacity'] = inference_batch_capacity(model, model.getNKlines(),
+                    6 if model.getInputs() is None else len(model.getInputs()), max_bytes=self.max_bytes,
+                    device=prepared.prices.device, reserved_bytes=reserved)
+            self.last_batch_capacity[job['history_key']] = job['capacity']
+        from .nna_batch import infer_window_jobs
+        infer_window_jobs(inference_jobs, should_stop=should_stop, infer=infer_windows,
+                          infer_legacy=infer_legacy_windows)
         for history_key, updates in pending.items():
             self.history[history_key] = updates
         return results

@@ -1335,6 +1335,233 @@ class GPUStreamingNNAGroupedClockTests(unittest.TestCase):
             self.assertLess(sum(calls['current']), sum(calls['689a44d']))
 
 
+class GPUNNAIndependentBatchTests(unittest.TestCase):
+    def setUp(self):
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest('CUDA is required; no CPU fallback')
+        self._comparison_stats = {}
+        self._comparison_network = 'MLP'
+
+    def tearDown(self):
+        records = []
+        for (network,kind),stats in self._comparison_stats.items():
+            compared = stats['finite_count']
+            records.append(dict(network=network,kind=kind,**stats,
+                bit_equal_count=compared-stats['bit_mismatch_count'],
+                bit_mismatch_percent=100*stats['bit_mismatch_count']/compared if compared else 0.,
+                numeric_mismatch_percent=100*stats['numeric_mismatch_count']/compared if compared else 0.,
+                missing_mismatch_percent=100*stats['missing_mismatch_count']/stats['total_count'] if stats['total_count'] else 0.))
+        print('GPU_NNA_GROUPED_COMPARISON '+json.dumps(dict(test=self._testMethodName,comparisons=records),sort_keys=True),flush=True)
+
+    def _record_comparison(self, kind, actual, expected, *, rtol, atol):
+        import torch
+        left,right = actual.reshape(-1).contiguous(),expected.reshape(-1).contiguous()
+        finite = torch.isfinite(left)&torch.isfinite(right)
+        bits = torch.int64 if left.dtype==torch.float64 else torch.int32
+        mismatch = (left!=right)&finite
+        bit_mismatch = (left.view(bits)!=right.view(bits))&finite
+        permitted = mismatch&torch.isclose(left,right,rtol=rtol,atol=atol)
+        counts = torch.stack((finite.sum(),mismatch.sum(),bit_mismatch.sum(),
+            (torch.isnan(left)!=torch.isnan(right)).sum(),permitted.sum())).cpu().tolist()
+        delta = torch.where(finite,(left-right).abs(),0).amax().item() if left.numel() else 0.
+        stats = self._comparison_stats.setdefault((self._comparison_network,kind),dict(total_count=0,finite_count=0,
+            numeric_mismatch_count=0,bit_mismatch_count=0,missing_mismatch_count=0,permitted_difference_count=0,
+            maximum_absolute_difference=0.,rtol=rtol,atol=atol))
+        stats['total_count'] += left.numel()
+        for name,count in zip(('finite_count','numeric_mismatch_count','bit_mismatch_count',
+                               'missing_mismatch_count','permitted_difference_count'),counts):
+            stats[name] += count
+        stats['maximum_absolute_difference'] = max(stats['maximum_absolute_difference'],delta)
+
+    @staticmethod
+    def _model(network, *, combined=False, seed=781):
+        import torch
+        from common.neural_networks.inference import createModel
+        from research.core.simulation.nna_inference import create_research_inference_model
+        inputs = [dict(source='raw',target='kline',field='CLOSEPRICE',normalization='maxabs')]
+        if combined:
+            inputs.append(dict(source='combined',target='CUSTOM',field='VALUE',normalization='minmax'))
+        else:
+            from common import constants
+            inputs.append(dict(source='aggregated',target='kline',field='CLOSEPRICE',
+                intervalID=constants.KLINE_INTERVAL_ID_3m,normalization='minmax'))
+        metadata = dict(formatVersion=2,neuralNetworkType=network,analysisScope='combined' if combined else 'interval',
+            nKlines=3,hiddenSize=5,inputs=inputs,device='cpu')
+        if combined:
+            metadata['minInterval'] = 90
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(seed)
+            metadata['stateDict'] = createModel(metadata).state_dict()
+        return create_research_inference_model(metadata,device='cuda',precision=32)
+
+    @staticmethod
+    def _raw():
+        from test_gpu_analysis import marketRows
+        rows = {}
+        for number,symbol in enumerate(('FIRST','SECOND','THIRD')):
+            rows[symbol] = marketRows(bars=17,missing=True)
+            for stamp,row in rows[symbol]['kline'].items():
+                for column in (2,3,4,5):
+                    if row[column] is not None:
+                        row[column] += number*(1+stamp/600)
+        return rows
+
+    @staticmethod
+    def _chunk(raw, start, stop):
+        return {symbol:{name:{stamp:row for stamp,row in table.items() if start*60<=stamp<stop*60}
+                        for name,table in tables.items()} for symbol,tables in raw.items()}
+
+    def _same_scores(self, actual, expected):
+        import torch
+        # Network batch shape can move the FP32 prediction across one final
+        # five-decimal score rounding boundary; missing locations remain exact.
+        self._record_comparison('scores',actual,expected,rtol=0,atol=1e-5)
+        self.assertTrue(torch.equal(torch.isnan(actual),torch.isnan(expected)))
+        torch.testing.assert_close(actual,expected,rtol=0,atol=1e-5,equal_nan=True)
+
+    @staticmethod
+    def _forward_observer(model, outputs):
+        original = model.forward
+        def forward(inputData):
+            result = original(inputData=inputData)
+            outputs.append(result)
+            return result
+        return forward
+
+    def _same_predictions(self, actual, expected):
+        import torch
+        self._record_comparison('predictions',actual,expected,rtol=1e-6,atol=1e-6)
+        torch.testing.assert_close(actual,expected,rtol=1e-6,atol=1e-6)
+
+    def test_interval_batches_pool_symbols_keep_other_models_and_histories_isolated(self):
+        import torch
+        from test_gpu_analysis import PRECISIONS
+        from research.core.simulation.gpu.streaming_nna import StreamingNNA
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        raw = self._raw()
+        for network in ('MLP','CNN','RNN'):
+            with self.subTest(network=network):
+                shared,other = self._model(network),self._model(network,seed=782)
+                self._comparison_network = network
+                features = {symbol:(FeatureSpec('score',0,'indicator','NNA','NNA',
+                    (('nnCode','other' if symbol=='THIRD' else 'shared'),),closed=False),) for symbol in raw}
+                models = dict(shared=shared,other=other)
+                many = StreamingNNA({symbol:PRECISIONS for symbol in raw},features,models=models)
+                singles = {symbol:StreamingNNA({symbol:PRECISIONS},{symbol:features[symbol]},models=models) for symbol in raw}
+                try:
+                    for start,stop in ((0,2),(2,11),(11,17)):
+                        chunk = self._chunk(raw,start,stop)
+                        batched_predictions = {id(model):[] for model in (shared,other)}
+                        reference_predictions = {id(model):[] for model in (shared,other)}
+                        with mock.patch.object(shared,'forward',side_effect=self._forward_observer(shared,batched_predictions[id(shared)])) as shared_calls, \
+                             mock.patch.object(other,'forward',side_effect=self._forward_observer(other,batched_predictions[id(other)])) as other_calls:
+                            actual = many.prepare(chunk)
+                        self.assertEqual([call.kwargs['inputData'].shape[0] for call in shared_calls.call_args_list],[2*(stop-start)])
+                        self.assertEqual([call.kwargs['inputData'].shape[0] for call in other_calls.call_args_list],[stop-start])
+                        for symbol,single in singles.items():
+                            model = other if symbol=='THIRD' else shared
+                            with mock.patch.object(model,'forward',side_effect=self._forward_observer(model,reference_predictions[id(model)])):
+                                expected = single.prepare({symbol:chunk[symbol]})[symbol]
+                            for key,value in actual[symbol].items():
+                                self._same_scores(value,expected[key])
+                            for key,history in single.history.items():
+                                for column,(openings,values) in history.items():
+                                    observed = many.history[key][column]
+                                    self.assertEqual(observed[0],openings)
+                                    torch.testing.assert_close(observed[1],values,rtol=0,atol=0,equal_nan=True)
+                        for model in (shared,other):
+                            self._same_predictions(torch.cat(batched_predictions[id(model)]),torch.cat(reference_predictions[id(model)]))
+                finally:
+                    many.clear()
+                    for single in singles.values(): single.clear()
+
+    def test_combined_batches_preserve_minimum_interval_and_retained_scheduler_values(self):
+        import torch
+        from test_gpu_analysis import PRECISIONS
+        from research.core.simulation.gpu.streaming_combined import CombinedStreamingAnalysis
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec,CombinedSpec,StrategyRegistry
+        raw = self._raw()
+        registry = StrategyRegistry()
+        registry.register_combined(CombinedSpec('custom',('VALUE',),
+            lambda timestamp,dataRaw,**kwargs:{'VALUE':next(reversed(dataRaw['kline'].values()))[5]}))
+        for network in ('MLP','CNN','RNN'):
+            with self.subTest(network=network):
+                shared,other = self._model(network,combined=True),self._model(network,combined=True,seed=782)
+                self._comparison_network = network
+                models = dict(shared=shared,other=other)
+                configuration = {symbol:{'CUSTOM':dict(analysisType='custom',minInterval=0,dependencies=[
+                    dict(source='raw',target='kline',referenceLength=1)]),
+                    'NNA_0':dict(analysisType='NNA',nnCode='other' if symbol=='THIRD' else 'shared')} for symbol in raw}
+                features = {symbol:(FeatureSpec('score',0,'combined','NNA','NNA_0'),) for symbol in raw}
+                def engine(symbols):
+                    return CombinedStreamingAnalysis({symbol:PRECISIONS for symbol in symbols},
+                        {symbol:features[symbol] for symbol in symbols},configuration={symbol:configuration[symbol] for symbol in symbols},
+                        registry=registry,models=models,analysis_parameters={symbol:{0:{}} for symbol in symbols})
+                many,singles = engine(tuple(raw)),{symbol:engine((symbol,)) for symbol in raw}
+                try:
+                    for start,stop in ((0,7),(7,17)):
+                        chunk = self._chunk(raw,start,stop)
+                        batched_predictions = {id(model):[] for model in (shared,other)}
+                        reference_predictions = {id(model):[] for model in (shared,other)}
+                        with mock.patch.object(shared,'forward',side_effect=self._forward_observer(shared,batched_predictions[id(shared)])) as shared_calls, \
+                             mock.patch.object(other,'forward',side_effect=self._forward_observer(other,batched_predictions[id(other)])) as other_calls:
+                            actual = many.prepare(chunk)
+                        self.assertEqual(shared_calls.call_count,1)
+                        self.assertEqual(other_calls.call_count,1)
+                        self.assertGreater(shared_calls.call_args.kwargs['inputData'].shape[0],
+                                           other_calls.call_args.kwargs['inputData'].shape[0])
+                        for index,symbol in enumerate(actual.symbols):
+                            single = singles[symbol]
+                            model = other if symbol=='THIRD' else shared
+                            with mock.patch.object(model,'forward',side_effect=self._forward_observer(model,reference_predictions[id(model)])):
+                                expected = single.prepare({symbol:chunk[symbol]})
+                            self._same_scores(actual.features[index],expected.features[0])
+                            node,reference = many.engines[symbol]._nodes['NNA_0'],single.engines[symbol]._nodes['NNA_0']
+                            self.assertEqual(node['minimum'],90)
+                            self.assertEqual(node['last'],reference['last'])
+                            self.assertEqual(tuple(many.engines[symbol].results['NNA_0']),tuple(single.engines[symbol].results['NNA_0']))
+                            for key,value in many.engines[symbol]._linearized.items():
+                                reference = single.engines[symbol]._linearized[key]
+                                self.assertEqual(value is None,reference is None)
+                                if value is not None:
+                                    if key.endswith('_NNA'):
+                                        self._same_scores(value,reference)
+                                    else:
+                                        torch.testing.assert_close(value,reference,rtol=0,atol=0,equal_nan=True)
+                        for model in (shared,other):
+                            self._same_predictions(torch.cat(batched_predictions[id(model)]),torch.cat(reference_predictions[id(model)]))
+                finally:
+                    many.clear()
+                    for single in singles.values(): single.clear()
+
+    def test_full_history_predictions_pool_symbols_and_share_alpha_beta_only_requests(self):
+        import torch
+        from test_gpu_analysis import PRECISIONS
+        from research.core.simulation.gpu.pipeline import prepare_market
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        from research.core.simulation.gpu.nna import precompute_market_nna_predictions,precompute_market_nna_predictions_many
+        raw = self._raw()
+        shared,other = self._model('MLP'),self._model('MLP',seed=782)
+        features = (FeatureSpec('score',0,'indicator','NNA','NNA',(('nnCode','shared'),),closed=False),)
+        context = prepare_market(raw,{symbol:PRECISIONS for symbol in raw},features,models=dict(shared=shared,other=other))
+        requests = [('FIRST',dict(nnCode='shared',alpha=.5,beta=2)),('SECOND',dict(nnCode='shared')),
+                    ('THIRD',dict(nnCode='other')),('FIRST',dict(nnCode='shared',alpha=.8,beta=4))]
+        try:
+            with mock.patch.object(shared,'forward',wraps=shared.forward) as shared_calls, \
+                 mock.patch.object(other,'forward',wraps=other.forward) as other_calls:
+                actual = precompute_market_nna_predictions_many(context,requests)
+            self.assertEqual([call.kwargs['inputData'].shape[0] for call in shared_calls.call_args_list],[34])
+            self.assertEqual([call.kwargs['inputData'].shape[0] for call in other_calls.call_args_list],[17])
+            self.assertIs(actual[0],actual[3])
+            for result,(symbol,params) in zip(actual,requests):
+                expected = precompute_market_nna_predictions(context,symbol,params)
+                self.assertTrue(torch.equal(result[1],expected[1]))
+                self._same_predictions(result[0],expected[0])
+        finally:
+            context.clear()
+
+
 class GPUStreamingOutputOwnershipTests(unittest.TestCase):
     def _cuda(self):
         import torch
@@ -1369,12 +1596,19 @@ class GPUStreamingOutputOwnershipTests(unittest.TestCase):
         def chunk(start,stop):
             return {symbol:{name:{stamp:row for stamp,row in table.items() if start*60<=stamp<stop*60}
                             for name,table in raw[symbol].items()} for symbol in symbols}
-        for precision in (16,32,64):
-            with self.subTest(precision=precision):
+        cases = [(precision,engine_precision) for precision in (16,32) for engine_precision in (None,64,32)] + [(64,None)]
+        for precision,engine_precision in cases:
+            with self.subTest(precision=precision,engine_precision=engine_precision):
+                engine_options = {} if engine_precision is None else dict(engine_precision=engine_precision)
                 many = StreamingAnalysis({symbol:PRECISIONS for symbol in symbols},
-                    {symbol:specs for symbol in symbols},precision=precision,include_depth=True,models={'saved':Model()})
+                    {symbol:specs for symbol in symbols},precision=precision,include_depth=True,models={'saved':Model()},**engine_options)
                 singles = [StreamingAnalysis({symbol:PRECISIONS},{symbol:specs},precision=precision,
-                    include_depth=True,models={'saved':Model()}) for symbol in symbols]
+                    include_depth=True,models={'saved':Model()},**engine_options) for symbol in symbols]
+                resolved_analysis = 64 if precision==64 else 32
+                resolved_engine = resolved_analysis if engine_precision is None else engine_precision
+                self.assertEqual(many.precision,resolved_analysis)
+                self.assertEqual(many.engine_precision,engine_precision)
+                self.assertEqual(many.price_dtype,torch.float64 if resolved_engine==64 else torch.float32)
                 sources,host = [],[]
                 original_prepare,original_transfer = many._prepare_symbol,many._transfer_market
                 def observe(*args):
@@ -1398,7 +1632,8 @@ class GPUStreamingOutputOwnershipTests(unittest.TestCase):
                             for name in ('prices','features','depth'):
                                 values = getattr(actual,name)
                                 self.assertTrue(values.is_contiguous())
-                                self.assertEqual(values.dtype,torch.float64 if name in ('prices','depth') or precision==64 else torch.float32)
+                                selected_precision = resolved_engine if name in ('prices','depth') else resolved_analysis
+                                self.assertEqual(values.dtype,torch.float64 if selected_precision==64 else torch.float32)
                                 torch.testing.assert_close(values,torch.cat([getattr(value,name) for value in expected]),
                                     rtol=0,atol=0,equal_nan=True)
                             # A previous PreparedAnalysis remains independent;

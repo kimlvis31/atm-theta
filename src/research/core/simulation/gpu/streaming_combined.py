@@ -7,11 +7,21 @@ from pathlib import Path
 import torch
 
 from .analysis import _HEADER, _TABLE_COLUMNS
-from .nna import infer_windows
+from .nna import infer_windows, inference_batch_capacity
 from .pipeline import PreparedAnalysis
 from .plugins import get_plugin
 from .runtime import compile_kernel
 from .strategy_registry import FeatureSpec
+
+
+class _PendingNNAScore:
+    """A scheduler-owned score slot resolved before any prepared output escapes."""
+    def __init__(self):
+        self.value = None
+        self.callbacks = []
+
+    def __deepcopy__(self, memo):
+        return self
 
 
 class GPURow:
@@ -77,6 +87,9 @@ class CombinedStreamingAnalysis:
             raise ValueError('Combined preparation streams must use its CUDA device.')
         self._prepare_lock = threading.Lock()
         self._prepare_ready = None
+        self._pending_nna = None
+        self._nna_models = []
+        self._retained_bytes = 0
         analysis_parameters = analysis_parameters or {}
         selected, self.ordinary = {}, {}
         self._score = None
@@ -99,6 +112,7 @@ class CombinedStreamingAnalysis:
                     settings['analysisType'] = '_GPU_NNA_' + code
                     settings['params'] = {}
                     original_nna.add(code)
+                    self._nna_models.append(model)
                     fields[code] = ('NNA',)
                     callback = self._nna_callback(model, configuration[symbol][code], symbol=symbol, code=code)
                 else:
@@ -160,7 +174,10 @@ class CombinedStreamingAnalysis:
             retained += sum(engine._keep[code] * len(fields[code]) for code in fields)
             if retained * (8 if precision == 64 else 4) * 3 > max_bytes // 2:
                 raise MemoryError('Combined CUDA retained histories exceed their memory budget')
+            self._retained_bytes += retained * (8 if precision == 64 else 4) * 3
             selected[symbol] = tuple(ordinary)
+        if self._retained_bytes > max_bytes // 2:
+            raise MemoryError('Combined CUDA grouped retained histories exceed their memory budget')
         # PreparedAnalysis requires a common width, including dependency-only columns.
         width = max(map(len, selected.values()))
         for symbol, features in selected.items():
@@ -178,7 +195,11 @@ class CombinedStreamingAnalysis:
             if cached is not None:
                 return cached
             output = callback(**kwargs)
-            cache(symbol,code,timestamp,output)
+            pending = [value for value in output.values() if isinstance(value, _PendingNNAScore)]
+            if pending:
+                pending[0].callbacks.append((cache, symbol, code, timestamp, output))
+            else:
+                cache(symbol,code,timestamp,output)
             return output
         return generate
 
@@ -188,14 +209,18 @@ class CombinedStreamingAnalysis:
             if not isinstance(result, dict) or set(result) != set(fields):
                 raise ValueError('GPU combined callback must return its declared fields')
             tensors = []
+            pending = {}
             for field, value in result.items():
                 if value is None:
                     continue
+                elif isinstance(value, _PendingNNAScore) and self._pending_nna is not None:
+                    pending[field] = value
                 elif not isinstance(value, torch.Tensor) or not value.is_cuda or value.numel() != 1 or value.dtype != self.dtype:
                     raise ValueError('GPU combined output must be a scalar CUDA tensor in the selected precision')
                 else:
                     tensors.append((field, value.reshape(())))
             checked = dict.fromkeys(result)
+            checked.update(pending)
             if len(tensors) == 1:
                 missing = [bool(torch.isnan(tensors[0][1]))]
             elif tensors:
@@ -263,6 +288,19 @@ class CombinedStreamingAnalysis:
             cached = self.prediction_cache(symbol,code,timestamp) if self.prediction_cache is not None else None
             if cached is None:
                 windows = torch.stack(columns, dim=-1).unsqueeze(0)
+                if self._pending_nna is not None:
+                    # The scheduler's original immutable histories identify the
+                    # input revision, before its safe callback deep copies.
+                    histories = self.engines[symbol]._nodes[code]['seen']
+                    key = (symbol, id(model), timestamp, tuple(map(id, histories)))
+                    record = self._pending_nna.get(key)
+                    if record is None:
+                        record = dict(model=model, windows=windows, histories=histories,
+                                      scores={}, cache_targets=[], predictions=None)
+                        self._pending_nna[key] = record
+                    record['cache_targets'].append((symbol, code, timestamp))
+                    slot = record['scores'].setdefault((alpha, beta), _PendingNNAScore())
+                    return {'NNA': slot}
                 predictions, valid = infer_windows(model, windows)
                 if self.prediction_cache is not None:
                     self.prediction_cache(symbol,code,timestamp,(predictions,valid))
@@ -273,6 +311,64 @@ class CombinedStreamingAnalysis:
                               ctypes.c_double(alpha), ctypes.c_int(beta)))
             return {'NNA': output[0]}
         return generate
+
+    def _flush_nna(self, should_stop, reserved):
+        """Resolve a bounded set of scheduler-approved independent windows."""
+        from .nna_batch import infer_window_jobs
+        jobs = []
+        for record in self._pending_nna.values():
+            model = record['model']
+
+            def gather(start, stop, record=record):
+                return record['windows'][start:stop]
+
+            def consume(start, stop, predictions, valid, zero, record=record):
+                record['predictions'] = predictions, valid
+
+            jobs.append(dict(model=model, count=1, device=self.device, dtype=self.dtype,
+                capacity=inference_batch_capacity(model, model.getNKlines(), len(model.getInputs()),
+                    max_bytes=self.max_bytes, device=self.device, reserved_bytes=reserved),
+                gather=gather, consume=consume))
+        infer_window_jobs(jobs, should_stop=should_stop, infer=infer_windows)
+        scores = {}
+        for record in self._pending_nna.values():
+            predictions, valid = record['predictions']
+            if self.prediction_cache is not None:
+                for symbol, code, timestamp in record['cache_targets']:
+                    self.prediction_cache(symbol, code, timestamp, (predictions, valid))
+            for settings, slot in record['scores'].items():
+                scores.setdefault(settings, []).append((slot, predictions, valid))
+        slots, values = [], []
+        for (alpha, beta), records in scores.items():
+            predictions = torch.cat([item[1] for item in records])
+            valid = torch.cat([item[2] for item in records])
+            output = torch.empty(len(records), dtype=self.dtype, device=self.device)
+            self._score((len(records)+127)//128, 128, (predictions, valid, output,
+                ctypes.c_int(len(records)), ctypes.c_int(0), ctypes.c_double(alpha), ctypes.c_int(beta)))
+            for index, (slot, _, _) in enumerate(records):
+                slots.append(slot)
+                values.append(output[index])
+        missing = torch.isnan(torch.stack(values)).cpu().tolist() if values else ()
+        for slot, value, invalid in zip(slots, values, missing):
+            slot.value = None if invalid else value
+            for cache, symbol, code, timestamp, result in slot.callbacks:
+                cache(symbol, code, timestamp, {field: item.value if isinstance(item, _PendingNNAScore) else item
+                    for field, item in result.items()})
+            slot.callbacks.clear()
+        # NNA has no downstream combined consumers. Resolve its retained slots
+        # only after inference, so no pending Python object crosses a chunk.
+        self._resolve_retained_nna()
+
+    def _resolve_retained_nna(self):
+        for engine in self.engines.values():
+            for field, value in engine._linearized.items():
+                if isinstance(value, _PendingNNAScore):
+                    engine._linearized[field] = value.value
+            for history in engine.results.values():
+                for result in history.values():
+                    for field, value in result.items():
+                        if isinstance(value, _PendingNNAScore):
+                            result[field] = value.value
 
     def prepare(self, raw_by_symbol, *, should_stop=None):
         if not self._prepare_lock.acquire(blocking=False):
@@ -308,7 +404,7 @@ class CombinedStreamingAnalysis:
         check_stop()
         step = constants.KLINE_INTERVAL_SECs[constants.KLINTERVAL]
         prepared_rows = self._prepare_rows(prepared)
-        outputs = []
+        outputs = [[] for _ in prepared.symbols]
         caller = torch.cuda.current_stream(self.device)
         if self.parallelism>1 and not self._streams:
             self._streams = tuple(torch.cuda.Stream(device=prepared.prices.device) for _ in range(2))
@@ -321,18 +417,59 @@ class CombinedStreamingAnalysis:
                 stream.wait_stream(caller)
                 prepared.features.record_stream(stream)
                 prepared.prices.record_stream(stream)
-            for symbol_index,symbol in enumerate(prepared.symbols):
-                stream = streams[symbol_index%len(streams)] if streams else None
-                with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                    outputs.append(self._prepare_symbol(prepared,prepared_rows,symbol_index,symbol,step,check_stop))
-            for stream in streams:
-                caller.wait_stream(stream)
-            for output in outputs:
-                output.record_stream(caller)
-            result = PreparedAnalysis(prepared.symbols,prepared.timestamps,prepared.prices,torch.stack(outputs))
+            reserved = self._retained_bytes + sum(value.numel()*value.element_size() for value in (prepared.prices, prepared.features))
+            reserved += len(prepared.symbols)*len(prepared.timestamps)*max(map(len,self.features.values()))*(8 if self.precision==64 else 4)
+            rows = len(prepared.timestamps)
+            if self._nna_models:
+                capacity = min(inference_batch_capacity(model,model.getNKlines(),len(model.getInputs()),
+                    max_bytes=self.max_bytes,device=self.device,reserved_bytes=reserved) for model in self._nna_models)
+                # A dirty node may run at a pending deadline and at this row's
+                # update. Bound both snapshots for every configured NNA node.
+                rows = max(1, min(rows, capacity // max(1, 2*len(self._nna_models))))
+            for start in range(0,len(prepared.timestamps),rows):
+                stop = min(len(prepared.timestamps),start+rows)
+                self._pending_nna = {} if self._nna_models else None
+                columns = []
+                for stream in streams:
+                    stream.wait_stream(caller)
+                for symbol_index,symbol in enumerate(prepared.symbols):
+                    stream = streams[symbol_index%len(streams)] if streams else None
+                    with torch.cuda.stream(stream) if stream is not None else nullcontext():
+                        columns.append(self._prepare_symbol(prepared,prepared_rows,symbol_index,symbol,step,
+                            check_stop,start=start,stop=stop))
+                for stream in streams:
+                    caller.wait_stream(stream)
+                if self._pending_nna is not None:
+                    pending_bytes = sum(record['windows'].numel()*record['windows'].element_size()
+                        for record in self._pending_nna.values())
+                    if reserved+pending_bytes > self.max_bytes // 2:
+                        raise MemoryError('Combined NNA pending snapshots exceed their grouped memory budget')
+                    for record in self._pending_nna.values():
+                        record['windows'].record_stream(caller)
+                    self._flush_nna(should_stop,reserved+pending_bytes)
+                for symbol_index, selected in enumerate(columns):
+                    resolved = []
+                    for column in selected:
+                        if isinstance(column,list):
+                            values = [value.value if isinstance(value,_PendingNNAScore) else value for value in column]
+                            for value in values:
+                                if value is not None:
+                                    value.record_stream(caller)
+                            resolved.append(torch.stack([torch.full((),float('nan'),dtype=self.dtype,device=self.device)
+                                if value is None else value for value in values]))
+                        else:
+                            column.record_stream(caller)
+                            resolved.append(column)
+                    outputs[symbol_index].append(torch.stack(resolved,dim=-1) if resolved else
+                        torch.empty((stop-start,0),dtype=self.dtype,device=self.device))
+                self._pending_nna = None
+            result = PreparedAnalysis(prepared.symbols,prepared.timestamps,prepared.prices,
+                torch.stack([torch.cat(chunks) for chunks in outputs]))
             result.depth = self.inputs.depth
             return result
         except BaseException as error:
+            self._resolve_retained_nna()
+            self._pending_nna = None
             for stream in streams:
                 try:
                     stream.synchronize()
@@ -341,12 +478,14 @@ class CombinedStreamingAnalysis:
                         error.add_note('Combined symbol stream cleanup failed: '+str(cleanup_error))
             raise
 
-    def _prepare_symbol(self,prepared,prepared_rows,symbol_index,symbol,step,check_stop):
+    def _prepare_symbol(self,prepared,prepared_rows,symbol_index,symbol,step,check_stop,*,start=0,stop=None):
         from common import auxiliaries, constants
         # Preserve the original chronological scheduler within each symbol.
         engine, histories = self.engines[symbol], self.series[symbol]
         combined = {index:[] for index,feature in enumerate(self.features[symbol]) if feature.source == 'combined'}
-        for row,timestamp in enumerate(prepared.timestamps):
+        stop = len(prepared.timestamps) if stop is None else stop
+        for row in range(start,stop):
+            timestamp = prepared.timestamps[row]
             check_stop()
             engine.advanceBefore(timestamp+step,returnSnapshot=False)
             if engine.errors:
@@ -383,11 +522,11 @@ class CombinedStreamingAnalysis:
         ordinary_index,columns = 0,[]
         for index,feature in enumerate(self.features[symbol]):
             if feature.source == 'combined':
-                columns.append(torch.stack(combined[index]))
+                columns.append(combined[index])
             else:
-                columns.append(prepared.features[symbol_index,:,ordinary_index])
+                columns.append(prepared.features[symbol_index,start:stop,ordinary_index])
                 ordinary_index += 1
-        return torch.stack(columns,dim=-1) if columns else torch.empty((len(prepared.timestamps),0),dtype=self.dtype,device=self.device)
+        return columns
 
     def clear(self):
         self.inputs.clear()
