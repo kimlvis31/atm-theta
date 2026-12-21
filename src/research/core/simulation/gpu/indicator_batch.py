@@ -9,7 +9,10 @@ from .runtime import compile_kernel
 from .streaming_work import record_tensors, stage_values
 
 
-BATCH_CODES = frozenset(('SMA', 'EMA', 'WMA', 'VOL', 'BOL'))
+_LEGACY_CODES = frozenset(('SMA', 'EMA', 'WMA', 'VOL', 'BOL'))
+BATCH_CODES = _LEGACY_CODES | frozenset(('MFI', 'NES', 'WOI', 'DMIxADX', 'MMACD',
+    'MST', 'STS', 'PSAR', 'SWING', 'TPD'))
+_TABLES = ('kline', 'depth', 'aggTrade', 'metric')
 
 
 def build_batch_source(code, path, *, parallel=False):
@@ -49,7 +52,45 @@ def build_batch_source(code, path, *, parallel=False):
 def _batch_source(code, precision, parallel):
     plugin = get_plugin(code)
     source = 'typedef ' + ('double' if precision == 64 else 'float') + ' real;\n'
-    return source + plugin.build_batch_source(parallel=parallel)
+    builder = getattr(plugin, 'build_batch_source', None)
+    if builder is not None:
+        return source + builder(parallel=parallel)
+    from .indicator_batch_sources import build_batch_source
+    return source + build_batch_source(code, parallel=parallel)
+
+
+def _scratch_rows(plugin, packed):
+    metadata = plugin.PARALLEL
+    if not metadata:
+        return 0
+    scratch = metadata.get('scratch', 0)
+    if callable(scratch):
+        return scratch(packed)
+    return scratch if isinstance(scratch, int) else int(packed[int(scratch)])
+
+
+def _resident_bytes(jobs):
+    storages = {}
+    for job in jobs:
+        values = (*job.get('inputs', {'kline': job['input']}).values(),
+            job['output'], job['state'], job['parameters'])
+        for value in values:
+            storage = value.untyped_storage()
+            storages[(value.device, storage.data_ptr())] = storage.nbytes()
+    return sum(storages.values())
+
+
+def _metadata_bytes(code, job):
+    total, count = job['input'].shape[0], job['input'].shape[0] - job['start']
+    schedules = set(get_plugin(code).PARALLEL['launches'])
+    tiles = 0
+    for launch in schedules - {'serial'}:
+        if launch in ('ten', 'four'):
+            tiles += 10 if launch == 'ten' else 4
+        else:
+            bars = total if launch == 'allbars' else count * (4 if launch == 'fields' else 1)
+            tiles += (bars + 127) // 128
+    return (9 if code in _LEGACY_CODES else 15) * 8 + tiles * 16
 
 
 @lru_cache(maxsize=16)
@@ -71,20 +112,37 @@ def launch_batch_kernel(code, precision, device, jobs):
         raise ValueError('Unsupported batch indicator or arithmetic precision')
     parallel, serial = [], []
     plugin = get_plugin(code)
+    # Outputs and inputs for this group coexist. Only bounded partitions own
+    # scratch at a time; never multiply a per-job allowance by the job count.
+    budget = min(job['max_bytes'] for job in jobs)
+    resident = max(_resident_bytes(jobs), max(job.get('resident_bytes', 0) for job in jobs))
+    free, _ = torch.cuda.mem_get_info(device)
+    reusable = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    available = max(0, min(budget - resident, free + reusable))
+    used = 0
     for job in jobs:
         total = job['input'].shape[0]
         count = total - job['start']
-        workspace = plugin.PARALLEL['scratch'] * total * job['input'].element_size()
-        size = (job['input'].numel() + job['output'].numel()) * job['input'].element_size()
-        if count >= 128 and size * 2 + workspace <= job['max_bytes']:
-            job['scratch'] = job['output'].new_empty((plugin.PARALLEL['scratch'], total))
+        rows = _scratch_rows(plugin, job.get('packed', ()))
+        workspace = rows * total * job['input'].element_size()
+        working = workspace + _metadata_bytes(code, job) if plugin.PARALLEL else 0
+        if plugin.PARALLEL and count >= 128 and working <= available:
+            if parallel and used + working > available:
+                _launch_parallel(code, precision, device, parallel)
+                for previous in parallel:
+                    previous.pop('scratch', None)
+                parallel, used = [], 0
+            job['scratch'] = job['output'].new_empty((rows, total))
             parallel.append(job)
+            used += working
         else:
             serial.append(job)
     if serial:
         _launch_serial(code, precision, device, serial)
     if parallel:
         _launch_parallel(code, precision, device, parallel)
+        for job in parallel:
+            job.pop('scratch', None)
 
 
 def _descriptors(jobs, device):
@@ -95,9 +153,15 @@ def _descriptors(jobs, device):
         # The runtime sees only descriptors, not the tensors addressed by them.
         # Register their storage explicitly with this asynchronous launch stream.
         record_tensors(job, stream)
-        metadata.append((value.data_ptr(), job['output'].data_ptr(), job['state'].data_ptr(),
-            job['parameters'].data_ptr(), value.shape[0], value.shape[1], job['start'], job['offset'],
-            job['scratch'].data_ptr() if 'scratch' in job else 0))
+        inputs = job.get('inputs', {'kline': value})
+        kline = inputs.get('kline')
+        row = (kline.data_ptr() if kline is not None else 0, job['output'].data_ptr(), job['state'].data_ptr(),
+            job['parameters'].data_ptr(), value.shape[0], kline.shape[1] if kline is not None else 0,
+            job['start'], job['offset'], job['scratch'].data_ptr() if 'scratch' in job else 0)
+        if job['code'] not in _LEGACY_CODES:
+            row += tuple(inputs[name].data_ptr() if name in inputs else 0 for name in _TABLES[1:])
+            row += tuple(inputs[name].shape[1] if name in inputs else 0 for name in _TABLES[1:])
+        metadata.append(row)
     return stage_values(metadata, dtype=torch.int64, device=device)
 
 
@@ -124,24 +188,35 @@ def _launch_serial(code, precision, device, jobs):
 def _launch_parallel(code, precision, device, jobs):
     source = _batch_source(code, precision, True)
     descriptors = _descriptors(jobs, device)
-    tiles = []
-    for index, job in enumerate(jobs):
-        count = (job['input'].shape[0] - job['start']) * (4 if code == 'VOL' else 1)
-        tiles.extend((index, start) for start in range(0, count, 128))
-    mapping = stage_values(tiles, dtype=torch.int64, device=device)
     recurrence_grid, recurrence_block = _recurrence_shape(code, device, len(jobs))
+    mappings = {}
     for name, launch in zip(get_plugin(code).PARALLEL['stages'], get_plugin(code).PARALLEL['launches']):
         kernel = compile_kernel(source, 'indicator_batch_' + name, device=device)
         if launch in ('serial',):
             grid, block, count = recurrence_grid, recurrence_block, len(jobs)
+            mapping = descriptors
         else:
-            grid, block, count = len(tiles), 128, len(tiles)
+            if launch not in mappings:
+                tiles = []
+                for index, job in enumerate(jobs):
+                    total = job['input'].shape[0]
+                    if launch in ('ten', 'four'):
+                        positions = range(10 if launch == 'ten' else 4)
+                    else:
+                        count = total if launch == 'allbars' else total - job['start']
+                        positions = range(0, count * (4 if launch == 'fields' else 1), 128)
+                    tiles.extend((index, position) for position in positions)
+                mappings[launch] = (stage_values(tiles, dtype=torch.int64, device=device), len(tiles))
+            mapping, count = mappings[launch]
+            grid, block = count, 32 if launch in ('ten', 'four') else 128
         kernel(grid=grid, block=block, args=(descriptors, mapping, ctypes.c_int(count)))
 
 
 def _launch_groups(jobs):
     groups = {}
+    resident = _resident_bytes(jobs)
     for job in jobs:
+        job['resident_bytes'] = resident
         groups.setdefault((job['code'], job['precision'], job['device']), []).append(job)
     for (code, precision, device), group in groups.items():
         launch_batch_kernel(code, precision, device, group)
@@ -159,30 +234,46 @@ def _input_key(tables):
         tuple(value.stride()), value.dtype, value.device) for name, value in tables.items()))
 
 
-def _continuation_job(engine, tables, commit):
+def _validate_tables(code, tables, required, device):
     from .analysis import _TABLE_COLUMNS
-    count = next(iter(tables.values())).shape[0]
-    if count < 1:
-        raise ValueError('Indicator continuation requires at least one row')
+    lengths = set()
+    for name in required:
+        if name not in tables:
+            raise ValueError(code + ' requires the ' + name + ' table')
+        value = tables[name]
+        if (value.device != device or value.ndim != 2 or
+            value.shape[1] < _TABLE_COLUMNS[name] or not value.is_floating_point()):
+            raise ValueError('Batch indicators require aligned CUDA ' + name + ' tables')
+        if value.numel() > 2147483647:
+            raise ValueError(name + ' exceeds the CUDA index limit')
+        lengths.add(value.shape[0])
+    if len(lengths) != 1 or next(iter(lengths)) < 1:
+        raise ValueError('Batch indicator tables require the same positive row count')
+    if code == 'TPD' and bool((tables['kline'][:, 5] == 0).any()):
+        raise ValueError('TPD cannot divide by a zero closing price')
+    return next(iter(lengths))
+
+
+def _continuation_job(engine, tables, commit):
+    count = _validate_tables(engine.analysis, tables, engine.required, engine.state.device)
     retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
     total = retained + count
-    size = total * (sum(_TABLE_COLUMNS[name] for name in engine.required) + len(engine.names)) * engine.dtype.itemsize
+    width = sum(tables[name].shape[1] for name in engine.required)
+    size = total * (width + len(engine.names)) * engine.dtype.itemsize
     if (size * 2 > engine.max_bytes or total * max(len(engine.names), 14) > 2147483647 or
         engine.processed + count > 2147483647):
         raise MemoryError('Streaming indicator chunk exceeds its memory budget or CUDA index limit')
-    current = tables['kline']
     device = engine.state.device
-    if current.device != device or current.ndim != 2 or current.shape[1] < 11:
-        raise ValueError('Batch continuation requires aligned CUDA kline tables')
-    value = (torch.cat((engine.tail['kline'], current.to(dtype=engine.dtype)), dim=0) if retained
-        else current.to(dtype=engine.dtype).contiguous())
+    inputs = {name: (torch.cat((engine.tail[name], tables[name].to(dtype=engine.dtype)), dim=0) if retained
+        else tables[name].to(dtype=engine.dtype).contiguous()) for name in engine.required}
+    value = next(iter(inputs.values()))
     output = torch.empty((len(engine.names), total), dtype=engine.dtype, device=device)
     if retained:
         output[:, :retained] = engine.output_tail
     return dict(code=engine.analysis, precision=engine.precision, device=device,
-        input=value, output=output, state=engine.state if commit else engine.state.clone(),
+        input=value, inputs=inputs, output=output, state=engine.state if commit else engine.state.clone(),
         parameters=engine.parameters, start=retained, offset=engine.processed-retained,
-        engine=engine, commit=commit, count=count, max_bytes=engine.max_bytes)
+        packed=engine.packed_parameters, engine=engine, commit=commit, count=count, max_bytes=engine.max_bytes)
 
 
 def advance_many(requests):
@@ -232,7 +323,7 @@ def advance_many(requests):
             result = {name: output[index, retained:] for index, name in enumerate(engine.names)}
             if job['commit']:
                 keep = min(engine.lookback, output.shape[1])
-                engine.tail = {'kline': job['input'][-keep:].clone()}
+                engine.tail = {name: value[-keep:].clone() for name, value in job['inputs'].items()}
                 engine.output_tail = output[:, -keep:].clone()
                 engine.processed += job['count']
             for index in job['indices']:
@@ -243,7 +334,7 @@ def advance_many(requests):
 
 def get_many(requests):
     """Return ordered cache results, batching supported full-history misses."""
-    from .analysis import _PACKAGES
+    from .analysis import _PACKAGES, _REQUIRED
     from .precision import effective_analysis_precision
     results, jobs, pending, accesses = [None] * len(requests), [], {}, []
     for index, (cache, interval, code, parameters) in enumerate(requests):
@@ -268,17 +359,17 @@ def get_many(requests):
         if shared_key in pending:
             continue
         tables = cache.market[interval]
-        if 'kline' not in tables:
-            raise ValueError(code + ' requires the kline table')
-        value, fields = tables['kline'], _PACKAGES[code][1]
-        bars = value.shape[0]
+        required = _REQUIRED.get(code, ('kline',))
+        bars = _validate_tables(code, tables, required, cache.device)
+        inputs = {name: tables[name] for name in required}
+        value, fields = next(iter(inputs.values())), _PACKAGES[code][1]
         size = len(fields) * bars * cache.dtype.itemsize
         if len(fields) * bars > 2147483647:
             raise ValueError('Analysis history exceeds the CUDA index limit')
         if size > cache.max_bytes:
             raise ValueError(f'{code} history requires {size} bytes, exceeding max_bytes={cache.max_bytes}')
         output = torch.empty((len(fields), bars), dtype=cache.dtype, device=cache.device)
-        job = dict(code=code, precision=precision, device=cache.device, input=value,
+        job = dict(code=code, precision=precision, device=cache.device, input=value, inputs=inputs, packed=packed,
             output=output, parameters=stage_values(packed, dtype=cache.dtype, device=cache.device),
             state=torch.empty(get_plugin(code).STATE_SIZE, dtype=torch.float64, device=cache.device),
             start=0, offset=0, size=size, fields=fields, max_bytes=cache.max_bytes)
@@ -318,12 +409,12 @@ def preview_many(requests):
         if key in seen:
             results.append(seen[key])
             continue
-        count = next(iter(tables.values())).shape[0]
-        if count < 1:
-            raise ValueError('Indicator preview requires at least one row')
+        count = _validate_tables(engine.analysis, tables, engine.required, engine.state.device)
         retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
         total = retained + 1
         width, fields = sum(tables[name].shape[1] for name in engine.required), len(engine.names)
+        if engine.processed + 1 > 2147483647:
+            raise MemoryError('Forming indicator preview exceeds the CUDA index limit')
         per_row = total * (width + fields) * engine.dtype.itemsize + engine.state.numel() * 8
         available = engine.max_bytes - count * fields * engine.dtype.itemsize
         capacity = min(256, available // max(1, per_row * 3), 2147483647 // max(1, total * max(width, fields)))
@@ -334,6 +425,23 @@ def preview_many(requests):
         seen[key] = result
         results.append(result)
         work.append((engine, tables, capacity, output))
+    if work:
+        # All destinations survive until return. Divide the remaining common
+        # budget across independent preview windows instead of giving every
+        # engine the entire allowance simultaneously.
+        budget = min(engine.max_bytes for engine, _, _, _ in work)
+        outputs = sum(output.numel() * output.element_size() for _, _, _, output in work)
+        allowance = max(0, budget - outputs) // len(work)
+        bounded = []
+        for engine, tables, capacity, output in work:
+            total = (0 if engine.output_tail is None else engine.output_tail.shape[1]) + 1
+            width = sum(tables[name].shape[1] for name in engine.required)
+            per_row = total * (width + len(engine.names)) * engine.dtype.itemsize + engine.state.numel() * 8
+            capacity = min(capacity, allowance // max(1, per_row * 3))
+            if capacity < 1:
+                raise MemoryError('Grouped forming indicator previews exceed their shared memory budget')
+            bounded.append((engine, tables, capacity, output))
+        work = bounded
     # Allocate a bounded rectangular block only within one engine's retained
     # window. Different engines/lengths remain separate ragged allocations.
     # Bulk copies avoid one CUDA allocation/copy for every preview row.
@@ -347,19 +455,22 @@ def preview_many(requests):
                 continue
             retained = 0 if engine.output_tail is None else engine.output_tail.shape[1]
             total, rows, fields = retained + 1, stop - start, len(engine.names)
-            current = tables['kline'][start:stop].to(dtype=engine.dtype)
-            if current.device != engine.state.device or current.ndim != 2 or current.shape[1] < 11:
-                raise ValueError('Batch preview requires aligned CUDA kline tables')
-            inputs = current.new_empty((rows, total, current.shape[1]))
+            inputs = {}
+            for name in engine.required:
+                current = tables[name][start:stop].to(dtype=engine.dtype)
+                inputs[name] = current.new_empty((rows, total, current.shape[1]))
+                if retained:
+                    inputs[name][:, :retained] = engine.tail[name]
+                inputs[name][:, retained] = current
             values = output.new_empty((rows, fields, total))
             if retained:
-                inputs[:, :retained] = engine.tail['kline']
                 values[:, :, :retained] = engine.output_tail
-            inputs[:, retained] = current
             states = engine.state.repeat(rows, 1)
             for row in range(rows):
+                row_inputs = {name: value[row] for name, value in inputs.items()}
                 jobs.append(dict(code=engine.analysis, precision=engine.precision, device=engine.state.device,
-                    input=inputs[row], output=values[row], state=states[row], parameters=engine.parameters,
+                    input=next(iter(row_inputs.values())), inputs=row_inputs, packed=engine.packed_parameters,
+                    output=values[row], state=states[row], parameters=engine.parameters,
                     start=retained, offset=engine.processed-retained, max_bytes=engine.max_bytes))
             destinations.append((output, start, stop, values, retained))
             positions[item_index] = stop

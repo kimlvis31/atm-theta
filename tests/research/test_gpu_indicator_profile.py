@@ -137,8 +137,16 @@ class IndicatorCoverage(unittest.TestCase):
                     self.assertEqual(result.features.dtype,torch.float64 if precision==64 else torch.float32)
                     valid = torch.isfinite(result.features[0]).any(dim=0).tolist()
                     self.assertFalse([name for name,ok in zip(cases,valid) if not ok and name!='IVP'])
-                    self.assertTrue(any(isinstance(item, StreamingIVP) and item.processed==96
-                        for item in engine.states['TEST']['engines'].values()))
+                    # NNA and strategy fields share one ordinary producer.
+                    self.assertEqual(set(engine.states), {'TEST'})
+                    self.assertEqual(engine.states['TEST']['engines'], {})
+                    shared = engine.nna.inputs.states['TEST']['engines']
+                    self.assertEqual(len(shared), len(cases) - 1)
+                    self.assertEqual({key[2] for key in shared}, set(cases) - {'NNA'})
+                    profiles = [item for item in shared.values() if isinstance(item, StreamingIVP)]
+                    self.assertEqual(len(profiles), 1)
+                    self.assertEqual(profiles[0].processed, 96)
+                    self.assertTrue(all(item.processed == 96 for item in shared.values()))
                     print('MODULE_COVERAGE',precision,len(cases),','.join(cases),flush=True)
                 finally:
                     engine.clear()

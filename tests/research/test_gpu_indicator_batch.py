@@ -62,6 +62,78 @@ def _launches():
 
 
 class IndicatorBatchPerformanceTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_PROFILE_GROUP') in ('ordinary','ivp','nna'),
+                         'Select an isolated indicator group for timing')
+    def test_group_coverage_and_cost(self):
+        """Measure production paths, counting driver launches outside timed iterations."""
+        from test_gpu_analysis import marketRows, PRECISIONS
+        from test_gpu_indicator_profile import ProfileModel, settings
+        import psutil
+        group = os.environ['ATM_PROFILE_GROUP']
+        config = settings()
+        codes = dict(ordinary=tuple(c for c in config if c not in ('IVP','NNA')),
+                     ivp=('IVP',),nna=('NNA',))[group]
+        models = {'profile':ProfileModel()} if group=='nna' else None
+        specs = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,
+                      tuple(config[code].items()),closed=code!='NNA')
+                      for code in codes for field in (('NNA',) if code=='NNA' else get_plugin(code).FIELDS))
+        bars = 240
+        raw = {}
+        for index in range(10):
+            data = marketRows(bars)
+            for tick, row in data['kline'].items():
+                for col in range(2,6):
+                    row[col] += index * (1 if tick<7800 else 1.5)
+                data['metric'][tick][2] += index * (tick//60%7)
+            raw['TEST'+str(index)] = data
+        digits = dict.fromkeys(raw,PRECISIONS)
+        def full():
+            return build_analysis(raw,digits,specs,precision=64,models=models).features
+        def stream():
+            engine = StreamingAnalysis(digits,dict.fromkeys(raw,specs),precision=64,models=models)
+            try:
+                return engine.prepare(raw).features
+            finally:
+                engine.clear()
+        conditions = dict(group=group,symbols=list(raw),bars=bars,specs=repr(specs),precision=64,
+            fixture=hashlib.sha256(repr(raw).encode()).hexdigest(),gpu=torch.cuda.get_device_name(),
+            torch=str(torch.__version__),warmup=1,repeats=5)
+        recording = os.environ.get('ATM_RECORD_INDICATOR_BASELINE')=='confirm'
+        reference = ROOT/(group+'_reference.npz')
+        if recording:
+            self.assertFalse(reference.exists(),'Do not overwrite the original measurements')
+        outputs, report = {}, {}
+        for path,run in (('full',full),('stream',stream)):
+            with _launches() as calls:
+                observed = run()
+            outputs[path] = observed.cpu().numpy()
+            self.assertTrue(np.isfinite(outputs[path]).any())
+            del observed
+            times = []
+            torch.cuda.synchronize()
+            torch.cuda.reset_peak_memory_stats()
+            for _ in range(conditions['repeats']):
+                start = time.perf_counter()
+                values = run()
+                torch.cuda.synchronize()
+                times.append((time.perf_counter()-start)*1000)
+                del values
+            median = statistics.median(times)
+            report[path] = dict(milliseconds=times,median_ms=median,kips=bars*len(raw)/median,
+                calls=dict(calls),launches=sum(calls.values()),peak_mib=torch.cuda.max_memory_allocated()/2**20,
+                rss_mib=psutil.Process().memory_info().rss/2**20)
+            if not recording:
+                with np.load(reference,allow_pickle=False) as saved:
+                    self.assertEqual(json.loads(str(saved['conditions'])),conditions)
+                    np.testing.assert_array_equal(outputs[path],saved[path])
+            print('GROUP_COST',group,path,json.dumps(report[path]),flush=True)
+        if recording:
+            ROOT.mkdir(exist_ok=True)
+            with reference.open('xb') as handle:
+                np.savez(handle,conditions=json.dumps(conditions),**outputs)
+        with (ROOT/(group+'_'+str(time.time_ns())+'.json')).open('x',encoding='utf-8') as handle:
+            json.dump(dict(conditions=conditions,recording=recording,report=report),handle,indent=2)
+
     def test_distinct_sma_jobs_for_strategy_and_model(self):
         from test_gpu_analysis import marketRows, PRECISIONS
         from research.core.simulation.gpu.indicator_batch import launch_batch_kernel
@@ -118,28 +190,34 @@ class IndicatorBatchPerformanceTests(unittest.TestCase):
 
     def test_ragged_jobs_previews_and_state(self):
         from test_gpu_analysis import marketRows, cudaTables, PRECISIONS
+        from test_gpu_indicator_profile import settings
         from research.core.simulation.gpu.streaming import IndicatorContinuation
         from research.core.simulation.gpu.indicator_batch import advance_many, preview_many
         def equal(actual, expected):
             torch.testing.assert_close(actual,expected,rtol=0,atol=0,equal_nan=True)
         for bits in (32,64):
             jobs = []
-            for index,code in enumerate(CODES):
-                for count,period in ((1,3),(127,5),(128,7),(185,16)):
-                    params = dict(nSamples=period)
+            for index,(code,defaults) in enumerate(settings().items()):
+                if code in ('IVP','NNA'):
+                    continue
+                for count,period in ((1,3),(127,5),(128,7),(129,9),(185,16)):
+                    params = dict(defaults)
+                    if 'nSamples' in params:
+                        params['nSamples'] = period
                     if code in ('BOL','VOL'):
                         params['MAType'] = ('SMA','WMA','EMA')[period%3]
                     if code == 'BOL':
                         params['bandWidth'] = 2.
-                    digits = dict(PRECISIONS,price=2+index)
-                    data = cudaTables(marketRows(count+20,missing=True),bits)['kline']
+                    digits = dict(PRECISIONS,price=2+index%5)
+                    data = cudaTables(marketRows(count+20,missing=True),bits)
                     single, batch = [IndicatorContinuation(code,params,digits,precision=bits,device='cuda',
                         max_bytes=32*1024**2) for _ in range(2)]
                     jobs.append((single,batch,data,count))
             for step in ('seed','preview','preview','commit'):
                 requests, expected = [], []
                 for single,batch,data,count in jobs:
-                    tables = dict(kline=data[:count] if step=='seed' else data[count:])
+                    tables = {key:value[:count] if step=='seed' else value[count:]
+                              for key,value in data.items() if key in single.required}
                     if step == 'preview':
                         requests.append((batch,tables))
                         expected.append(single.preview(tables))

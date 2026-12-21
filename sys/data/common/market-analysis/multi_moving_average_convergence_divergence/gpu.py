@@ -2,6 +2,11 @@
 
 CODE = 'MMACD'
 
+def build_batch_source(*, parallel=False):
+    from research.core.simulation.gpu.indicator_batch_sources import build_batch_source
+    return build_batch_source(CODE, parallel=parallel)
+
+
 def _fp16_source(source, *, kind):
     from research.core.simulation.gpu.analysis_fp16_sources import fp16_source
     return fp16_source(source,kind=kind)

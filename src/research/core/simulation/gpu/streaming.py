@@ -123,6 +123,7 @@ class IndicatorContinuation:
         validator = object.__new__(AnalysisCache)
         validator.precisions = precisions
         _, packed = validator._parameters(analysis, parameters)
+        self.packed_parameters = packed
         limits = torch.finfo(self.dtype)
         if any(abs(value) > limits.max or (value != 0 and abs(value) <= limits.tiny * limits.eps / 2) for value in packed):
             raise ValueError('Streaming indicator parameters exceed the selected precision')

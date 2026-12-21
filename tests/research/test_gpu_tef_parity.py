@@ -726,6 +726,7 @@ class IndicatorLinearizationContractTests(unittest.TestCase):
 class IndicatorLinearizationCUDAPathsTests(unittest.TestCase):
     def test_raw_and_linearized_psar_share_recurrence_but_keep_distinct_held_and_optimizer_values(self):
         from dataclasses import replace
+        from unittest import mock
         from research.core.optimization.market_analysis import MarketAnalysisBuilder
         from research.core.simulation.gpu.pipeline import prepare_market
         from research.core.simulation.gpu.strategy_registry import FeatureSpec
@@ -772,10 +773,28 @@ class IndicatorLinearizationCUDAPathsTests(unittest.TestCase):
                             self.assertTrue(bool((torch.isfinite(source) & torch.isnan(masked)).any()))
                         optimized = builder.build_features(requested)
                         torch.testing.assert_close(optimized, expected, rtol=0, atol=0, equal_nan=True)
-                        self.assertEqual(builder.misses, 6)
+                        # Two forming keys are populated by grouped prefetch;
+                        # the other four keys are populated by ordinary misses.
+                        keys = {builder._key('TEST', feature) for feature in features}
+                        self.assertEqual(len(keys), 6)
+                        self.assertEqual(set(builder.entries), keys)
+                        self.assertEqual((builder.misses, builder.hits), (4, 2))
+                        for column, feature in enumerate(features):
+                            key = builder._key('TEST', feature)
+                            fields = builder.entry_fields[key]
+                            torch.testing.assert_close(builder.entries[key][:, fields.index(feature.field)],
+                                expected[0, :, column], rtol=0, atol=0, equal_nan=True)
+                        cached = {key: value.data_ptr() for key, value in builder.entries.items()}
                         misses, hits = builder.misses, builder.hits
-                        again = builder.build_features(requested)
+                        with mock.patch.object(context, 'build_features',
+                                side_effect=AssertionError('Cached PSAR history was recomputed')), \
+                             mock.patch('research.core.optimization.market_analysis.PreparedStreamingAnalysis.prepare',
+                                side_effect=AssertionError('Cached PSAR recurrence was recomputed')), \
+                             mock.patch('research.core.simulation.gpu.indicator_batch.launch_batch_kernel',
+                                side_effect=AssertionError('Cached PSAR batch was recomputed')):
+                            again = builder.build_features(requested)
                         torch.testing.assert_close(again, expected, rtol=0, atol=0, equal_nan=True)
+                        self.assertEqual({key: value.data_ptr() for key, value in builder.entries.items()}, cached)
                         self.assertEqual(builder.misses, misses)
                         self.assertEqual(builder.hits - hits, 6)
                     finally:
