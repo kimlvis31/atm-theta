@@ -11,7 +11,7 @@ methods with fixed offline 50-symbol inputs; raw scan/full-format samples print.
 ATM_BINANCE_TIMEOUT_SPEED=1 compares unchanged 00da98e and candidate Binance timeout paths.
 ATM_CONNECTION_DIAGNOSTIC_SPEED=1 compares unchanged HEAD and candidate connection
 checks and initialized available/unavailable/recovery paths with offline inputs.
-ATM_FIRST_OPEN_1122_SPEED=1 compares unchanged c70ec9f and candidate first-open
+ATM_FIRST_OPEN_1122_SPEED=1 compares unchanged 52ddc02 and candidate first-open
 search and full queue paths with offline normal and structured -1122 responses.
 """
 import json
@@ -2255,7 +2255,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
             self.assertIsNone(api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT'))
             self.assertTrue(api._BinanceAPIManager__binance_fetchBlock)
 
-    def test_existing_block_and_next_minute_retry_other_symbol_and_metric(self):
+    def test_existing_block_and_hour_retry_other_symbol_and_metric(self):
         from live.core.exchange import binance_api
         api, calls, _ = self.api(binance_api, '1M', self.error())
         api._BinanceAPIManager__binance_fetchBlock = True
@@ -2270,18 +2270,59 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
                     self.process(api)
                     request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']
                     self.assertEqual(request['_status'], 'pending')
-                    self.assertEqual(request['_waitUntil'], START+60)
+                    self.assertEqual(request['_waitUntil'], START+3607)
                     self.assertEqual([row['functionResult']['symbol'] for row in messages], ['THETAUSDT'])
                     self.assertEqual(self.metric(api)['status'], 'complete')
                     before = len(calls)
-                    clock[0] = START+59
+                    clock[0] = START+3606
                     self.process(api)
                     self.assertEqual(len(calls), before)
-                    clock[0] = START+60
+                    clock[0] = START+3607
                     self.process(api)
                     self.assertGreater(len(calls), before)
-                    self.assertEqual(request['_waitUntil'], START+120)
+                    self.assertEqual(request['_waitUntil'], START+7207)
                     self.assertFalse(api._BinanceAPIManager__binance_fetchBlock)
+                    before = len(calls)
+                    clock[0] = START+7206
+                    self.process(api)
+                    self.assertEqual(len(calls), before)
+
+    def test_other_failures_keep_next_minute_retry(self):
+        from live.core.exchange import binance_api
+        for error in (self.error(-1121), self.error('-1122'), TimeoutError('offline')):
+            for stage in ('1M', '1d', '1h', '1m'):
+                with self.subTest(stage=stage, error=repr(error)):
+                    api, _, _ = self.queued(binance_api, stage, error)
+                    with patch.object(binance_api.time, 'time_ns', return_value=(START+7)*10**9):
+                        self.process(api)
+                    request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']
+                    self.assertEqual(request['_waitUntil'], START+60)
+
+    def test_real_rate_limiter_zero_positive_and_limit(self):
+        from live.core.exchange import binance_api
+        api, _, _ = self.api(binance_api)
+        del api._BinanceAPIManager__checkAPIRateLimit
+        api.config_BinanceAPI = {'rateLimitIPSharingNumber': 1}
+        api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = []
+        api._BinanceAPIManager__binance_createdOrders = {}
+        rate = dict(interval_sec=60, limit=100, tracker_usedLimit=10)
+        api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {'REQUEST_WEIGHT': [rate]}
+        logger = Mock()
+        api._BinanceAPIManager__logger = logger
+        check = api._BinanceAPIManager__checkAPIRateLimit
+        self.assertTrue(check('REQUEST_WEIGHT', 0))
+        self.assertEqual(rate['tracker_usedLimit'], 10)
+        logger.assert_not_called()
+        self.assertTrue(check('REQUEST_WEIGHT', 2))
+        self.assertEqual(rate['tracker_usedLimit'], 12)
+        self.assertEqual(logger.call_count, 1)
+        self.assertIn('12/100', logger.call_args.kwargs['message'])
+        logger.reset_mock()
+        self.assertFalse(check('REQUEST_WEIGHT', 88))
+        self.assertEqual(rate['tracker_usedLimit'], 12)
+        rate['tracker_usedLimit'] = 100
+        self.assertFalse(check('REQUEST_WEIGHT', 0))
+        logger.assert_not_called()
 
     def test_1122_diagnostic_metadata_and_unknown_response_fields(self):
         from live.core.exchange import binance_api
@@ -2324,7 +2365,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
         from live.core.exchange import binance_api
         source = Path(binance_api.__file__).resolve()
         root = Path(subprocess.check_output(['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
-        original = subprocess.check_output(['git', '-C', str(root), 'show', 'c70ec9f:'+source.relative_to(root).as_posix()])
+        original = subprocess.check_output(['git', '-C', str(root), 'show', '52ddc02:'+source.relative_to(root).as_posix()])
         candidate = source.read_bytes()
         variants = {}
         for name, data in (('original', original), ('candidate', candidate)):
@@ -2336,7 +2377,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_1122_SPEED') == '1',
                          'Explicit offline historical first-open -1122 comparison required')
-    def test_original_global_block_and_candidate_other_symbol_progress(self):
+    def test_baseline_and_candidate_other_symbol_progress(self):
         _, _, variants = self.variants()
         for name, module in variants.items():
             with self.subTest(variant=name):
@@ -2344,13 +2385,13 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
                 with patch.object(module.time, 'time_ns', return_value=(START+7)*10**9):
                     self.process(api)
                     task = self.metric(api)
-                blocked = name == 'original'
+                blocked = False
                 self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, blocked)
-                self.assertEqual(task['status'], 'pending' if blocked else 'complete')
+                self.assertEqual(task['status'], 'complete')
                 symbols = [row['functionResult']['symbol'] for row in messages
                            if 'firstOpenTS' in row['functionResult']]
-                self.assertEqual(symbols, [] if blocked else ['THETAUSDT'])
-                self.assertEqual(len(calls), 1 if blocked else 5)
+                self.assertEqual(symbols, ['THETAUSDT'])
+                self.assertEqual(len(calls), 5)
 
     @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_1122_SPEED') == '1',
                          'Explicit offline first-open -1122 benchmark required')
@@ -2383,7 +2424,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
                         else:
                             result = api._BinanceAPIManager__searchKlineFirstOpenTS('ONTUSDT')
                         elapsed = time.perf_counter_ns()-started
-                    blocked = failed and name == 'original'
+                    blocked = False
                     self.assertEqual(api._BinanceAPIManager__binance_fetchBlock, blocked)
                     if scope.startswith('full_queue'):
                         self.assertEqual(result, 'pending' if failed else 'complete')
@@ -2394,7 +2435,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
                         self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchQueue)
                         if failed:
                             request = api._BinanceAPIManager__binance_firstOpenTSSearchRequests['ONTUSDT']['kline']
-                            self.assertEqual(request['_waitUntil'], START+60)
+                            self.assertEqual(request['_waitUntil'], START+60 if name == 'original' else START+3607)
                             self.assertFalse(messages)
                     else:
                         self.assertEqual(result, None if failed else int(datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()))
@@ -2409,12 +2450,67 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
             for name in variants:
                 values = [row['elapsed_ns'] for row in records if row['scope'] == scope and row['variant'] == name]
                 summary.append(dict(scope=scope, variant=name, n=len(values), mean_ns=statistics.mean(values), p50_ns=statistics.median(values)))
-        print(json.dumps(dict(event='first_open_1122_benchmark', baseline_revision='c70ec9f',
+        print(json.dumps(dict(event='first_open_1122_benchmark', baseline_revision='52ddc02',
             original_sha256=hashlib.sha256(original).hexdigest(), candidate_sha256=hashlib.sha256(candidate).hexdigest(),
             summary=summary, samples=records, outcomes=outcomes, warmups_per_variant_scope=5,
             external_requests=0, database_access=False,
-            limitation='Complete unchanged sources; 100 alternating measured pairs after five warmup pairs per scope. Identical offline input and per-pair request/response/result equality asserted. Instance initialization and request registration excluded. Search scope executes actual search. Normal full queue includes two kline requests and another-symbol pending Metric handler through FARR enqueue; error full queue contains only one failing kline request, queue update, processing and next-minute scheduling in both variants. Fixed clock. Global-block impact on other pending work is checked separately as regression, outside timings.')),
+            limitation='Complete unchanged sources; 100 alternating measured pairs after five warmup pairs per scope. Identical offline input and per-pair request/response/result equality asserted. Instance initialization and request registration excluded. Search scope executes actual search. Normal full queue includes two kline requests and another-symbol pending Metric handler through FARR enqueue; error full queue contains only one failing kline request, queue update, processing and variant-specific retry scheduling (next minute versus failure time plus one hour). Each sample uses a fresh request, so retry delays do not remove timed work. Fixed clock. Other pending work progress is checked separately as regression, outside timings.')),
             flush=True)
+
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_1122_SPEED') == '1',
+                         'Explicit offline limiter comparison required')
+    def test_zero_weight_limiter_and_metric_spacing_speed(self):
+        from collections import deque
+        import statistics
+        _, _, variants = self.variants()
+        records = []
+        for scope in ('limiter_zero', 'metric_dm_pair_spacing'):
+            for iteration in range(105):
+                for name in (('original', 'candidate') if iteration % 2 == 0 else ('candidate', 'original')):
+                    module = variants[name]
+                    api, calls, messages = self.api(module)
+                    del api._BinanceAPIManager__checkAPIRateLimit
+                    api.config_BinanceAPI = {'rateLimitIPSharingNumber': 1}
+                    api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = []
+                    api._BinanceAPIManager__binance_createdOrders = {}
+                    rate = dict(interval_sec=60, limit=2400, tracker_usedLimit=100)
+                    api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {'REQUEST_WEIGHT': [rate]}
+                    logs = []
+                    api._BinanceAPIManager__logger = lambda **kwargs: logs.append(kwargs)
+                    api._BinanceAPIManager__metricRESTThrottle = dict(
+                        requests=deque(), dmRequests=deque(), lastDM=100., blocked=None)
+                    task = dict(status='pending', fetchTarget=(START, START+59))
+                    with patch.object(module.time, 'monotonic', return_value=100.5):
+                        started = time.perf_counter_ns()
+                        if scope == 'limiter_zero':
+                            result = api._BinanceAPIManager__checkAPIRateLimit(
+                                'REQUEST_WEIGHT', 0, extraOnly=True, apply=True)
+                        else:
+                            result = api._BinanceAPIManager__handleFetchTask_REST_metric(
+                                'THETAUSDT', 'dm', task, True, 9)
+                        elapsed = time.perf_counter_ns()-started
+                    self.assertEqual(rate['tracker_usedLimit'], 100)
+                    self.assertFalse(api._BinanceAPIManager__binance_fetchBlock)
+                    self.assertFalse(calls)
+                    self.assertFalse(messages)
+                    self.assertEqual(len(logs), 1 if name == 'original' else 0)
+                    if scope == 'limiter_zero':
+                        self.assertIs(result, True)
+                    else:
+                        self.assertIsNone(result)
+                        self.assertEqual(task, dict(status='pending', fetchTarget=(START, START+59)))
+                        self.assertEqual(api._BinanceAPIManager__metricRESTThrottle['blocked'], 'dm_pair_spacing')
+                    if iteration >= 5:
+                        records.append(dict(scope=scope, variant=name, elapsed_ns=elapsed))
+        summary = []
+        for scope in ('limiter_zero', 'metric_dm_pair_spacing'):
+            for name in variants:
+                values = [r['elapsed_ns'] for r in records if r['scope'] == scope and r['variant'] == name]
+                summary.append(dict(scope=scope, variant=name, samples=len(values), mean_ns=statistics.mean(values)))
+        print(json.dumps(dict(event='zero_weight_limiter_benchmark', baseline_revision='52ddc02',
+            samples=records, summary=summary, external_requests=0,
+            limitation='Fresh identical offline instances; five warmups and 100 alternating measured pairs. Actual limiter and full pending Metric handler, fixed monotonic time; logs use an in-memory sink. Setup excluded.')), flush=True)
 
 
 class OfflineRetryWindow(unittest.TestCase):

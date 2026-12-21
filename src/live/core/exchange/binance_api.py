@@ -837,12 +837,14 @@ class BinanceAPIManager:
 
         #[3]: Result Handling
         if testPass and apply:
-            comment = ""
+            logUpdated = printUpdated and weight != 0
+            comment = "" if logUpdated else None
             for rateLimit in self.__binance_MarketExchangeInfo_RateLimits[limitType]:
                 rateLimit['tracker_usedLimit'] += weight
-                limit_maxEffective_withExtra = int(rateLimit['limit']/self.config_BinanceAPI['rateLimitIPSharingNumber'])
-                comment += f"\n * [{limitType}-{rateLimit['interval_sec']}]: {rateLimit['tracker_usedLimit']}/{limit_maxEffective_withExtra}"
-            if printUpdated: self.__logger(message = f"API Used RateLimit Updated{comment}", logType = 'Update', color = 'light_yellow')
+                if logUpdated:
+                    limit_maxEffective_withExtra = int(rateLimit['limit']/self.config_BinanceAPI['rateLimitIPSharingNumber'])
+                    comment += f"\n * [{limitType}-{rateLimit['interval_sec']}]: {rateLimit['tracker_usedLimit']}/{limit_maxEffective_withExtra}"
+            if logUpdated: self.__logger(message = f"API Used RateLimit Updated{comment}", logType = 'Update', color = 'light_yellow')
 
         #[4]: Result Return
         return testPass
@@ -1391,7 +1393,7 @@ class BinanceAPIManager:
                     if target == 'kline':
                         firstMinute_s = func_sklfot(symbol = symbol)
                         if firstMinute_s is None: 
-                            request['_waitUntil'] = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = t_current_s, nTicks = 1)
+                            request['_waitUntil'] = max(request['_waitUntil'], func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1m, timestamp = t_current_s, nTicks = 1))
                             symbols_processed.append((symbol, target, False))
                             continue
                     else:
@@ -1491,6 +1493,10 @@ class BinanceAPIManager:
                 and type(getattr(error, 'code', None)) is int and error.code == -1122):
             self.__binance_fetchBlock = True
             return
+
+        request = getattr(self, '_BinanceAPIManager__binance_firstOpenTSSearchRequests', {}).get(symbol, {}).get('kline')
+        if request is not None and request['_status'] == 'pending':
+            request['_waitUntil'] = max(request['_waitUntil'], time.time_ns()/1e9+3600)
 
         statusCode        = getattr(error, 'status_code', None)
         responseHeaders   = getattr(getattr(error, 'response', None), 'headers', None)
