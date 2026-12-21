@@ -62,6 +62,76 @@ def _launches():
 
 
 class IndicatorBatchPerformanceTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_PROFILE_MARKET_WEEK')=='confirm',
+                         'Use the frozen public market archive on the GPU test server')
+    def test_market_week_indicators_and_causal_partitions(self):
+        from gpu_regression_market import TARGETS
+        from test_gpu_indicator_profile import ProfileModel, settings
+        import psutil
+        day, week = 1440, 10080
+        with Market(DEFAULT_ARCHIVE) as market:
+            digits = {s:market.markets[s] for s in list(market.markets)[:3]}
+            raw = {s:{t:market.rows(s,t,market.start,market.start+week*60) for t in TARGETS}
+                   for s in digits}
+            record = dict(start=market.start,bars=week+1,archive=market.archive_id,
+                          symbols=list(digits),device=torch.cuda.get_device_name(),precision=64)
+        config = settings()
+        config['IVP'].update(nSamples=30,gammaFactor=.05,distance=5,prominence=.1,height=.5)
+        models = {'profile':ProfileModel()}
+        specs = tuple(FeatureSpec(code+'_'+field,0,'indicator',field,code,tuple(params.items()),
+                                  closed=code!='NNA') for code,params in config.items()
+                      for field in (('NNA',) if code=='NNA' else get_plugin(code).FIELDS))
+        record.update(features=repr(specs),model_seed=419,modules=list(config))
+        def measure(chunk, change=None, length=week+1, include_ivp=True):
+            columns = specs if include_ivp else tuple(f for f in specs if f.analysis!='IVP')
+            engine = StreamingAnalysis(digits,dict.fromkeys(raw,columns),precision=64,models=models)
+            outputs, elapsed, peak, rss = [], 0., 0, 0
+            try:
+                for offset in range(0,length,chunk):
+                    lo = record['start']+offset*60
+                    hi = record['start']+min(offset+chunk,length)*60
+                    block = {s:{t:{k:v for k,v in data.items() if lo<=k<hi}
+                                for t,data in tables.items()} for s,tables in raw.items()}
+                    if change is not None and lo<=change<hi:
+                        for target,table in block[next(iter(raw))].items():
+                            if change in table:
+                                row = list(table[change])
+                                for col in (range(2,6) if target=='kline' else (2,)):
+                                    if row[col] is not None:
+                                        row[col] *= 1.2
+                                table[change] = row
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                    start = time.perf_counter()
+                    result = engine.prepare(block).features
+                    torch.cuda.synchronize()
+                    elapsed += time.perf_counter()-start
+                    peak = max(peak,torch.cuda.max_memory_allocated())
+                    outputs.append(result.cpu())
+                    del result
+                    rss = max(rss,psutil.Process().memory_info().rss)
+            finally:
+                engine.clear()
+            return torch.cat(outputs,dim=1),dict(seconds=elapsed,kips=len(raw)*length/elapsed/1000,
+                                                  peak_mib=peak/2**20,sampled_rss_mib=rss/2**20)
+        measure(128,length=128)
+        _,record['without_ivp'] = measure(week,include_ivp=False)
+        reference,record['weekly'] = measure(week)
+        daily,record['daily'] = measure(day)
+        self.assertEqual(reference.shape,(len(raw),week+1,len(specs)))
+        def equal(a,b):
+            torch.testing.assert_close(a,b,atol=0,rtol=0,equal_nan=True)
+        equal(reference,daily)
+        for boundary,original in ((day,daily),(week,reference)):
+            changed,_ = measure(boundary,record['start']+boundary*60,length=boundary+1)
+            equal(changed[:,:boundary],original[:,:boundary])
+            equal(changed[1:,boundary],original[1:,boundary])
+            self.assertTrue(bool((changed[0,boundary]-original[0,boundary]).abs().gt(0).any()))
+        path = ROOT/('week_'+str(time.time_ns())+'.json')
+        with path.open('x',encoding='utf-8') as target:
+            json.dump(record,target,allow_nan=False)
+        print('WEEK',path.name,record['without_ivp'],record['weekly'],record['daily'])
+
     @unittest.skipUnless(os.environ.get('ATM_PROFILE_GROUP') in ('ordinary','ivp','nna'),
                          'Select an isolated indicator group for timing')
     def test_group_coverage_and_cost(self):

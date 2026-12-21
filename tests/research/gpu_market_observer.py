@@ -31,6 +31,7 @@ of the monitoring callbacks; it is not an uninstrumented performance result.
 from collections import defaultdict
 import json
 import hashlib
+import inspect
 import os
 from pathlib import Path
 import sys
@@ -148,8 +149,8 @@ class FullMarketObserver:
         if slot is None:
             raise RuntimeError('No free sys.monitoring tool id for diagnostic observation')
         self._thread = threading.get_ident()
-        self._active, self._gpu_code = simulation, GPUSimulator.evaluate.__code__
-        self._cpu_code = Simulation._Simulation__generateAnalysis.__code__
+        self._active, self._gpu_code = simulation, inspect.unwrap(GPUSimulator.evaluate).__code__
+        self._cpu_code = inspect.unwrap(Simulation._Simulation__generateAnalysis).__code__
         monitor.use_tool_id(slot, 'Full-market GPU CPU observation')
         self._slot = slot
         try:

@@ -1,6 +1,17 @@
 """Opt-in Research replay. Run with tests/run_tests.py test_gpu_regression.
 
 Use ATM_GPU_REGRESSION_RESUME=<run directory name> only after interruption.
+ATM_GPU_BUFFER_COUNT=1|2 selects the production buffer mode (default 1).
+ATM_GPU_REGRESSION_PHASES=gpu1,gpu7,search7,search1 selects individual phases.
+ATM_GPU_BUFFER_TIMING_CALIBRATION=confirm enables the separate short timing case.
+ATM_GPU_KERNEL_PROFILE=confirm additionally enables its in-memory CUPTI trace.
+ATM_GPU_BUFFER_TIMINGS=confirm adds only asynchronous wait events to workers;
+leave unset for the unchanged primary wall-time/memory measurements.
+ATM_GPU_REAL_TRANSITION_CALIBRATION=confirm samples one real two-buffer
+transition each for gpu1/search1, in separate calibration processes.
+ATM_GPU_REAL_TRANSITION_PHASES=gpu1,search1 selects those samples.
+ATM_GPU_REAL_CUPTI_CPU_SCOPES=confirm optionally adds CPU scope correlation;
+CUDA-only activity is the default and raw traces never leave memory.
 All files under result_gpu_regression are local measurements and are retained.
 """
 from datetime import datetime, timezone
@@ -53,6 +64,21 @@ def _now():
     return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
 
 
+def _buffer_count():
+    value = os.environ.get('ATM_GPU_BUFFER_COUNT', '1')
+    if value not in ('1', '2'):
+        raise ValueError('ATM_GPU_BUFFER_COUNT must be 1 or 2')
+    return int(value)
+
+
+def _phases():
+    selected = os.environ.get('ATM_GPU_REGRESSION_PHASES')
+    phases = PHASES if selected is None else tuple(selected.split(','))
+    if not phases or len(set(phases)) != len(phases) or any(p not in PHASES for p in phases):
+        raise ValueError('ATM_GPU_REGRESSION_PHASES must select distinct known phases')
+    return phases
+
+
 def _directory(name):
     if not re.fullmatch(r'[0-9]{8}T[0-9]{12}Z', name):
         raise ValueError('Invalid run identifier')
@@ -65,7 +91,8 @@ def _worker(test, phase, output):
             from test_optimizer_scale import run_regression_search
             reference = ROOT/'search'
             reference.mkdir(exist_ok=True)
-            return run_regression_search(test, market, output, reference, int(phase[-1]))
+            return run_regression_search(test, market, output, reference, int(phase[-1]),
+                                         buffer_count=_buffer_count())
         from gpu_regression_simulation import run_regression_simulation
         refs = ROOT/'references'
         refs.mkdir(exist_ok=True)
@@ -75,11 +102,10 @@ def _worker(test, phase, output):
         if bundles:
             reference = bundles[0].parent
         else:
-            test.assertEqual(phase, 'cpu', 'Missing CPU baseline')
-            reference = refs/_now()
-            reference.mkdir()
+            raise FileNotFoundError('Missing preserved CPU baseline; regression never regenerates it')
         mode, days = ('CPU', 30) if phase == 'cpu' else ('GPU64', int(phase[-1]))
-        return run_regression_simulation(test, market, output, reference, mode, days)
+        return run_regression_simulation(test, market, output, reference, mode, days,
+                                         buffer_count=_buffer_count())
 
 
 def _inventory():
@@ -102,7 +128,8 @@ def _inventory():
             python=sys.version, packages={p:importlib.metadata.version(p) for p in ('torch','numpy','psutil','safetensors')},
             model=_digest(MODEL), market=market.archive_id, symbols=list(market.markets),
             start=market.start, history=market.history_start, bars=market.bars, search_bars=10080,
-            candidates=52000, repeats=1, warmup_runs=0, phases=list(PHASES))
+            candidates=52000, repeats=1, warmup_runs=0, phases=list(_phases()),
+            buffer_count=_buffer_count(),buffer_wait_timings=os.environ.get('ATM_GPU_BUFFER_TIMINGS')=='confirm')
 
 
 def _execute(args, log, env):
@@ -158,7 +185,7 @@ def _report(run, results, failures):
     columns = ('seconds','kips','peak_rss_mib','peak_private_mib','peak_vram_mib')
     print('phase | seconds | KIPS | RSS MiB | private MiB | VRAM MiB | records/fills | balance')
     summary = dict(failed_phases=list(failures))
-    for phase in PHASES[1:]:
+    for phase in (p for p in PHASES[1:] if p in results):
         row = results[phase]
         trades = row['trades']
         values = {key:row[key] for key in columns}
@@ -166,6 +193,7 @@ def _report(run, results, failures):
         values['balance'] = row['balance'] if phase.startswith('search') else row['ending_balance']
         print(phase, *(f'{v:.4f}' for v in values.values()), sep=' | ', flush=True)
         summary[phase] = dict(values=values, reference_reused=row.get('reference_reused'),
+            buffer_diagnostics=row.get('buffer_diagnostics'),
             inference_calls=row.get('inference_calls',sum(count for name,count in row.get('calls',{}).items()
                 if name.startswith('nna.forward.'))))
         if phase.startswith('search'):
@@ -180,16 +208,18 @@ def _report(run, results, failures):
                     mismatch_percent=100*report['exact_mismatches']/report['checked_cells'],
                     outside_tolerance=report['outside_tolerance'], saved_result_exact=row['result_comparison']['exact'])
     for a,b in (('gpu1','cpu'),('gpu7','cpu'),('gpu1','gpu7'),('search1','search7')):
+        if a not in summary or b not in summary:
+            continue
         summary[a+'_vs_'+b] = {key:_delta(value,summary[b]['values'][key])
             for key,value in summary[a]['values'].items()}
     baseline = ROOT/'baseline.json'
     if baseline.exists():
         original = _read(baseline)
         for phase in PHASES[2:]:
+            if phase not in summary or phase not in original:
+                continue
             summary[phase]['vs_first_run'] = {key:_delta(value,original[phase]['values'][key])
                 for key,value in summary[phase]['values'].items()}
-    else:
-        _write(baseline,dict(summary,run_id=run.name))
     _write(run/(_now()+'_comparison_failed.json' if failures else 'summary.json'),summary)
 
 
@@ -209,7 +239,8 @@ def _run(test):
             _write(run/'conditions.json',conditions)
         env = dict(os.environ, ATM_GPU_REGRESSION_RUN=run.name, PYTHONHASHSEED='0')
         results, failures = {}, {}
-        for phase in PHASES:
+        phases = _phases()
+        for phase in phases:
             folder = run/phase
             folder.mkdir(exist_ok=True)
             started = time.perf_counter()
@@ -241,16 +272,116 @@ def _run(test):
                         if ('result_comparison' in record and record.get('analysis',{}).get('checked_cells')
                                 == conditions['bars']*len(conditions['symbols'])*74):
                             results[phase] = record
-                if phase == 'search7':
-                    break
+                if phase.startswith('search'):
+                    latest = max((p for p in folder.iterdir() if p.is_dir()), default=None)
+                    if latest is not None:
+                        path = latest/('search_'+phase[-1]+'d.json')
+                        if path.exists():
+                            results[phase] = _read(path)
         test.assertEqual(conditions,_inventory(),'Inputs or sources changed during replay')
-        if set(results) == set(PHASES):
+        if set(results) == set(phases):
             _report(run,results,failures)
         test.assertFalse(failures, 'Incomplete comparison: '+', '.join(failures))
 
 
 class GPURegressionTests(unittest.TestCase):
+    def _buffer_timing_calibration(self):
+        from gpu_regression_simulation import BufferTimingCalibration
+        cases = (
+            'test_simulation_paths.GPUSimulationBufferTests.test_mixed_symbols_two_buffers_match_single_with_one_minute_residual',
+            'test_parameter_optimizer.CudaParameterOptimizerTests.test_streamed_objective_bounds_before_iteration_and_keeps_group_winner_metrics',
+        )
+        output = ROOT/'calibrations'/(_now()+'.json')
+        output.parent.mkdir(parents=True,exist_ok=True)
+        records = []
+        for case in cases:
+            result = unittest.TestResult()
+            calibration = BufferTimingCalibration(profile=os.environ.get('ATM_GPU_KERNEL_PROFILE')=='confirm')
+            context_error = None
+            try:
+                with calibration:
+                    unittest.defaultTestLoader.loadTestsFromName(case).run(result)
+            except Exception as error:
+                context_error = type(error).__name__+': '+str(error)
+            finally:
+                records.append(dict(case=case,tests_run=result.testsRun,
+                    failures=[dict(test=str(test),trace=trace) for test,trace in result.failures],
+                    errors=[dict(test=str(test),trace=trace) for test,trace in result.errors],
+                    skipped=[dict(test=str(test),reason=reason) for test,reason in result.skipped],
+                    context_error=context_error,timing=getattr(calibration,'report',None)))
+            if context_error:
+                break
+        _write(output,dict(calibration_only=True,primary_measurement_comparable=False,cases=records))
+        print('BUFFER_TIMING_CALIBRATION',output,flush=True)
+        for record in records:
+            print(json.dumps(record,allow_nan=False),flush=True)
+            self.assertEqual(record['tests_run'],1)
+            self.assertFalse(record['failures'] or record['errors'] or record['skipped'] or record['context_error'],record)
+
+    def _real_transition_kernel_calibration(self):
+        from gpu_regression_simulation import (RealTransitionKernelCalibration,
+            RealTransitionSampleComplete,RealTransitionUnavailable)
+        from unittest import mock
+        phase = os.environ.get('ATM_GPU_REAL_TRANSITION_WORKER')
+        if phase is None:
+            phases = tuple(os.environ.get('ATM_GPU_REAL_TRANSITION_PHASES','gpu1,search1').split(','))
+            self.assertTrue(phases)
+            self.assertEqual(len(set(phases)),len(phases))
+            self.assertTrue(all(item in ('gpu1','search1') for item in phases))
+            run = ROOT/'calibrations'/_now()
+            run.mkdir(parents=True)
+            records = {}
+            for item in phases:
+                output = run/item
+                output.mkdir()
+                error = None
+                try:
+                    _execute(['test_gpu_regression'],output/'worker.log',dict(os.environ,
+                        ATM_GPU_REAL_TRANSITION_WORKER=item,ATM_GPU_REAL_TRANSITION_RUN=run.name))
+                except Exception as failure:
+                    error = str(failure)
+                path = output/'transition.json'
+                records[item] = dict(worker_error=error,sample=_read(path) if path.exists() else None)
+            _write(run/'summary.json',dict(calibration_only=True,performance_claim=False,samples=records))
+            print('REAL_TRANSITION_CALIBRATION',run/'summary.json',flush=True)
+            self.assertFalse(any(record['worker_error'] for record in records.values()),records)
+            return
+        self.assertIn(phase,('gpu1','search1'))
+        run_name = os.environ['ATM_GPU_REAL_TRANSITION_RUN']
+        _directory(run_name)  # Validate the identifier without using primary run directories.
+        output = ROOT/'calibrations'/run_name/phase
+        self.assertTrue(output.is_dir())
+        calibration = RealTransitionKernelCalibration(phase,
+            cpu_scopes=os.environ.get('ATM_GPU_REAL_CUPTI_CPU_SCOPES')=='confirm')
+        error = None
+        stopped = False
+        try:
+            with mock.patch.dict(os.environ,{'ATM_GPU_BUFFER_COUNT':'2'}),calibration:
+                _worker(self,phase,output)
+        except RealTransitionSampleComplete:
+            stopped = True
+        except RealTransitionUnavailable as failure:
+            error = 'Unavailable: '+str(failure)
+        except Exception as failure:
+            error = type(failure).__name__+': '+str(failure)
+        sample = dict(calibration_only=True,performance_claim=False,phase=phase,
+            intentionally_stopped=stopped,error=error,
+            observation=getattr(calibration,'report',None),
+            warning='Partial calibration artifacts are deliberately incomplete and are never published as benchmark results')
+        _write(output/'transition.json',sample)
+        print(json.dumps(sample,allow_nan=False),flush=True)
+        self.assertIsNone(error,sample)
+        self.assertTrue(stopped and calibration.completed,sample)
+        self.assertTrue(sample['observation']['kernel_overlap']['available'],sample)
+
     def test_regression(self):
+        short = os.environ.get('ATM_GPU_BUFFER_TIMING_CALIBRATION')=='confirm'
+        real = os.environ.get('ATM_GPU_REAL_TRANSITION_CALIBRATION')=='confirm'
+        self.assertFalse(short and real,'Select exactly one calibration mode')
+        if short:
+            return self._buffer_timing_calibration()
+        if real:
+            return self._real_transition_kernel_calibration()
         phase = os.environ.get('ATM_GPU_REGRESSION_WORKER')
         if not phase:
             return _run(self)
@@ -259,5 +390,15 @@ class GPURegressionTests(unittest.TestCase):
         output = run/phase/_now()
         output.mkdir(parents=True)
         print('OUTPUT', output, flush=True)
-        result = _worker(self, phase, output)
+        if phase!='cpu' and os.environ.get('ATM_GPU_BUFFER_TIMINGS')=='confirm':
+            from gpu_regression_simulation import BufferTimingCalibration
+            timing = BufferTimingCalibration(calibration=False)
+            try:
+                with timing:
+                    result = _worker(self, phase, output)
+            finally:
+                _write(output/'buffer_timings.json',getattr(timing,'report',dict(error='Timing setup failed')))
+            result['buffer_timings'] = str(output/'buffer_timings.json')
+        else:
+            result = _worker(self, phase, output)
         _publish(output, result)

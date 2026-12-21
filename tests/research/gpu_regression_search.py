@@ -4,6 +4,7 @@ The runner supplies the read-only public market and permanent output paths.
 No model training, synthetic predictions, temporary projects or live orders.
 """
 import dataclasses
+from functools import wraps
 import hashlib
 import json
 import platform
@@ -23,8 +24,9 @@ def _digest(path):
 
 
 def _json(path, values):
+    from gpu_regression_simulation import _json_value
     with path.open('x', encoding='utf-8') as output:
-        json.dump(values, output, indent=2, sort_keys=True, allow_nan=False)
+        json.dump(_json_value(values), output, indent=2, sort_keys=True, allow_nan=False)
 
 
 class _Memory:
@@ -102,7 +104,7 @@ def _workload(model_code):
     return binding, features, columns, specs, rows
 
 
-def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
+def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *, buffer_count=1):
     import numpy as np
     import torch
     from gpu_full_market_config import MODEL_CODE
@@ -112,10 +114,13 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
     from research.core.optimization.market_analysis import MarketAnalysisBuilder
     from research.core.optimization.parameter_optimizer import ParameterSpace, SimulationObjective, ScoreConfig
     from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig, STAT_FIELDS
-    from research.core.simulation.gpu.pipeline import prepare_market
+    from research.core.cli.gpu_market_mixed import iter_score_group_chunks, dependency_group_key
+    from gpu_regression_simulation import _Measurements
     from research.core.simulation.gpu.strategies import target_strategy
 
     test.assertIn(chunk_days, (1, 7))
+    if type(buffer_count) is not int or buffer_count not in (1,2):
+        raise ValueError('buffer_count must be 1 or 2')
     test.assertTrue(torch.cuda.is_available(), 'CUDA required; no CPU fallback')
     test.assertIsInstance(output_dir, Path)
     test.assertIsInstance(reference_dir, Path)
@@ -134,20 +139,19 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
     model_dir = reference_dir/'models'
     model_dir.mkdir(exist_ok=True)
     model_path = model_dir/(MODEL_CODE+'.safetensors')
+    for name in ('search_candidates.npy','search_conditions.json','search_market.json',
+                 'search_baseline.npz','search_baseline.json'):
+        if not (reference_dir/name).is_file():
+            raise FileNotFoundError('Preserved search fixture required; never regenerate '+name)
+    if not model_path.is_file():
+        raise FileNotFoundError('Preserved search model is required: '+str(model_path))
     original_model = project/'sys/data/common/neural-networks'/(MODEL_CODE+'.safetensors')
-    if not model_path.exists():
-        # Preserve the existing fixture byte-for-byte, never train or generate a substitute.
-        with original_model.open('rb') as source, model_path.open('xb') as destination:
-            destination.write(source.read())
     if original_model.exists() and _digest(original_model) != _digest(model_path):
         raise ValueError('Original NNA fixture differs from the permanent search model')
     model_hash = _digest(model_path)
     binding, features, columns, specs, generated = _workload(MODEL_CODE)
     test.assertEqual(len(columns), 17)
     candidate_path = reference_dir/'search_candidates.npy'
-    if not candidate_path.exists():
-        with candidate_path.open('xb') as output:
-            np.save(output, generated, allow_pickle=False)
     candidates_host = np.load(candidate_path, allow_pickle=False)
     np.testing.assert_array_equal(candidates_host, generated)
     test.assertEqual(len(np.unique(candidates_host, axis=0)), count)
@@ -166,11 +170,12 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
         market_targets=['kline', 'depth', 'metric', 'aggTrade'])
     # JSON round-trip makes interval keys comparable after loading the saved manifest.
     conditions = json.loads(json.dumps(conditions, allow_nan=False))
-    if conditions_path.exists():
-        test.assertEqual(json.loads(conditions_path.read_text(encoding='utf-8')), conditions,
-                         'Saved search settings/candidates/model differ; preserve both runs separately')
-    else:
-        _json(conditions_path, conditions)
+    test.assertEqual(json.loads(conditions_path.read_text(encoding='utf-8')), conditions,
+                     'Saved search settings/candidates/model differ; preserve both runs separately')
+    baseline_path = reference_dir/'search_baseline.npz'
+    baseline_metadata = json.loads((reference_dir/'search_baseline.json').read_text(encoding='utf-8'))
+    test.assertEqual(_digest(baseline_path), baseline_metadata['sha256'], 'Saved baseline file is damaged')
+    test.assertEqual(_digest(conditions_path), baseline_metadata['conditions_sha256'])
     try:
         revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=project, text=True).strip()
         changes = subprocess.check_output(['git', 'diff', '--binary', 'HEAD'], cwd=project)
@@ -179,14 +184,16 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
     version = dict(commit=revision, working_diff_sha256=hashlib.sha256(changes).hexdigest(),
         python=platform.python_version(), numpy=np.__version__, torch=torch.__version__, cuda=torch.version.cuda,
         device=torch.cuda.get_device_name(), capability=list(torch.cuda.get_device_capability()))
-    _json(output_dir/(prefix+'_started.json'), dict(conditions=conditions, version=version, chunk_days=chunk_days))
+    _json(output_dir/(prefix+'_started.json'), dict(conditions=conditions, version=version,
+                                                  chunk_days=chunk_days, buffer_count=buffer_count))
     memory = _Memory()
     memory.thread.start()
     torch.cuda.synchronize()
     initial_vram = torch.cuda.memory_allocated()
     torch.cuda.reset_peak_memory_stats()
     tick = time.perf_counter()
-    builder = context = objective = inference_patch = None
+    builder = context = objective = inference_patch = measurements = None
+    result = None
     phases = dict(load_seconds=0., prepare_seconds=0., analysis_seconds=0., adapter_seconds=0., simulation_seconds=0.)
     forward_calls = []
     final_stats, plans = [], []
@@ -210,15 +217,13 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
         market_reference = reference_dir/'search_market.json'
         market_manifest = dict(sha256=market_hash, symbols=list(symbols), start=start, bars=bars,
                                precisions={s: {k: market.markets[s][k] for k in ('price','quantity','quote')} for s in symbols})
-        if market_reference.exists():
-            test.assertEqual(json.loads(market_reference.read_text(encoding='utf-8')), market_manifest,
-                             'Public market input differs from the permanent search baseline')
-        else:
-            _json(market_reference, market_manifest)
+        test.assertEqual(json.loads(market_reference.read_text(encoding='utf-8')), market_manifest,
+                         'Public market input differs from the permanent search baseline')
         metadata = _decodeInferenceData(model_path.read_bytes(), MODEL_CODE)
         model = create_research_inference_model(metadata, device='cuda', precision=32)
         from unittest import mock
         forward = type(model).forward
+        @wraps(forward)
         def counted(instance, *args, **kwargs):
             if instance is model:
                 inputs = args[0] if args else kwargs['inputData']
@@ -232,50 +237,83 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
         test.assertTrue(MarketAnalysisBuilder.model_cache_safe(model))
         free_bytes = int(torch.cuda.mem_get_info()[0])
         prep_tick = time.perf_counter()
-        context = prepare_market(raw, market_manifest['precisions'], features, precision=32, engine_precision=32,
-            models={MODEL_CODE: model}, analysis_parameters={s: binding.resolve({}) for s in symbols}, max_bytes=free_bytes)
-        builder = MarketAnalysisBuilder(context, raw)
+        finite_cells = torch.zeros(len(features), device='cuda', dtype=torch.int64)
+        class BoundMarket:
+            # The existing score policy uses adjacent rows. Retain exactly one
+            # raw feature row for its delta, independently of trading overlap.
+            shape, device = (len(symbols),bars,4), torch.device('cuda')
+            workspace_bytes = free_bytes//2
+            def __init__(self):
+                self.symbols = symbols
+            def _resolve(self,parameters):
+                return ({s:binding.resolve(parameters[s]) for s in symbols},
+                        {s:binding.bind(parameters[s]) for s in symbols}, {})
+            def group_key(self,parameters):
+                return dependency_group_key(self._resolve(parameters),models={MODEL_CODE:model})
+            def iter_chunks(self, parameters, *, chunk_bars, should_stop=None):
+                iterator = self.iter_group_chunks((parameters,),chunk_bars=chunk_bars,should_stop=should_stop)
+                try:
+                    for prepared in iterator:
+                        yield prepared[0]
+                finally:
+                    iterator.close()
+            def iter_group_chunks(self,parameter_groups, *, chunk_bars,should_stop=None):
+                iterator = iter_score_group_chunks(raw,market_manifest['precisions'],
+                    tuple(self._resolve(parameters) for parameters in parameter_groups),
+                    models={MODEL_CODE:model},registry=None, precision=32,engine_precision=32,
+                    device=self.device,max_bytes=free_bytes,chunk_bars=chunk_bars,should_stop=should_stop)
+                previous = [None]*len(parameter_groups)
+                try:
+                    while True:
+                        stage = time.perf_counter()
+                        try:
+                            prepared_group = next(iterator)
+                        except StopIteration:
+                            break
+                        phases['analysis_seconds'] += time.perf_counter()-stage
+                        for index,prepared in enumerate(prepared_group):
+                            values = prepared.features
+                            finite_cells.add_(torch.isfinite(values).sum(dim=(0,1)))
+                            stage = time.perf_counter()
+                            joined = values if previous[index] is None else torch.cat((previous[index],values),dim=1)
+                            output = _commodity_policy(joined)
+                            prepared.features = output if previous[index] is None else output[:,1:].contiguous()
+                            previous[index] = values[:,-1:].clone()
+                            phases['adapter_seconds'] += time.perf_counter()-stage
+                            del values,joined,output
+                        yield prepared_group
+                        prepared_group = prepared = None
+                finally:
+                    iterator.close()
+        builder = BoundMarket()
         torch.cuda.synchronize()
         phases['prepare_seconds'] = time.perf_counter()-prep_tick
         candidates = torch.tensor(candidates_host, device='cuda', dtype=torch.float64)
-        timestamps = torch.tensor(context.timestamps, device='cuda', dtype=torch.int64)
-        def analysis(parameters, *, should_stop=None):
-            torch.cuda.synchronize()
-            stage = time.perf_counter()
-            context.analysis_parameters = {s: binding.resolve(parameters[s]) for s in symbols}
-            values = builder.build_features({s: binding.bind(parameters[s]) for s in symbols}, should_stop=should_stop)
-            torch.cuda.synchronize()
-            phases['analysis_seconds'] += time.perf_counter()-stage
-            finite = torch.isfinite(values).sum(dim=(0,1)).cpu().tolist()
-            test.assertTrue(all(sum(finite[i] for i in positions)>0 for positions in columns.values()), finite)
-            stage = time.perf_counter()
-            output = _commodity_policy(values)
-            torch.cuda.synchronize()
-            phases['adapter_seconds'] += time.perf_counter()-stage
-            return output
-        analysis.workspace_bytes = builder.workspace_limit
         class ObservedSimulator:
             def evaluate(self, *args, **kwargs):
-                torch.cuda.synchronize()
                 stage = time.perf_counter()
                 result = GPUSimulator().evaluate(*args, **kwargs)
-                torch.cuda.synchronize()
                 phases['simulation_seconds'] += time.perf_counter()-stage
                 if not kwargs.get('return_continuation', False):
-                    final_stats.append(result.stats.detach().cpu().numpy().copy())
+                    final_stats.append((args[2].detach().cpu().numpy().copy(),
+                                        result.stats.detach().cpu().numpy().copy()))
                 return result
         configs = [SymbolConfig(isolated=True, leverage=1, allocation_ratio=1/len(symbols),
             price_precision=market.markets[s]['price'], quantity_precision=market.markets[s]['quantity'],
             quote_precision=market.markets[s]['quote']) for s in symbols]
-        objective = SimulationObjective(space, context.prices, configs, strategy_parameters=('scale',),
-            analysis_builder=analysis, strategy=target_strategy(), scoring=ScoreConfig(),
+        objective = SimulationObjective(space, None, configs, strategy_parameters=('scale',),
+            market_stream=builder, strategy=target_strategy(), scoring=ScoreConfig(),
             initial_balance=100000., memory_limit_bytes=free_bytes, plan_callback=lambda plan: plans.append(dataclasses.asdict(plan)),
-            record_metrics=True, timestamps=timestamps, engine_precision=32, analysis_precision=32,
-            strategy_parameter_precision=32, inference_precision=32, simulator=ObservedSimulator(), chunk_bars=chunk_days*1440)
-        scores = objective(candidates).detach().cpu().numpy().copy()
+            record_metrics=True, engine_precision=32, analysis_precision=32,
+            strategy_parameter_precision=32, inference_precision=32, simulator=ObservedSimulator(),
+            chunk_bars=chunk_days*1440, buffer_count=buffer_count)
+        with _Measurements() as measurements:
+            scores = objective(candidates).detach().cpu().numpy().copy()
         torch.cuda.synchronize()
         test.assertGreater(len(forward_calls), 0, 'NNA must execute the saved model, not synthetic scores')
         test.assertTrue(np.isfinite(scores).all())
+        feature_finite = finite_cells.cpu().tolist()
+        test.assertTrue(all(sum(feature_finite[i] for i in positions)>0 for positions in columns.values()),feature_finite)
         analysis_indices = [i for i, spec in enumerate(space.specs) if spec.kind == 'analysis']
         indices = {}
         for index, row in enumerate(candidates_host[:, analysis_indices]):
@@ -283,9 +321,17 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
         test.assertEqual(len(indices), groups)
         test.assertEqual(len(final_stats), groups)
         stats = np.empty((count, len(STAT_FIELDS)), dtype=np.float64)
-        for selection, values in zip(indices.values(), final_stats):
+        remaining = list(indices.values())
+        scale_index = next(i for i,spec in enumerate(specs) if spec.name=='scale')
+        for strategy_batch, values in final_stats:
+            matches = [selection for selection in remaining if np.array_equal(
+                candidates_host[selection,scale_index].astype(strategy_batch.dtype),strategy_batch[:,0])]
+            test.assertEqual(len(matches),1,'Final group stats must map uniquely to original candidate rows')
+            selection = matches[0]
+            remaining.remove(selection)
             test.assertEqual(len(selection), len(values))
             stats[selection] = values
+        test.assertFalse(remaining)
         order = np.argsort(-scores, kind='stable')
         ranks = np.empty(count, dtype=np.int64)
         ranks[order] = np.arange(count)
@@ -303,27 +349,25 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
             test.assertEqual(_digest(conditions_path), baseline_metadata['conditions_sha256'])
             reference_inference_calls = baseline_metadata['inference_calls']
             with np.load(baseline_path, allow_pickle=False) as reference:
-                for name, actual in (('scores', scores), ('order', order), ('ranks', ranks), ('trades', trades), ('balances', balances)):
+                for name, actual in (('scores', scores), ('order', order), ('ranks', ranks), ('trades', trades), ('balances', balances), ('stats', stats)):
                     expected = reference[name]
-                    mismatch = np.flatnonzero(actual != expected)
+                    test.assertEqual(actual.shape,expected.shape,'Saved search '+name+' shape changed')
+                    equal = (actual==expected) | (np.isnan(actual) & np.isnan(expected))
+                    mismatch = np.flatnonzero(~equal.ravel())
                     first = int(mismatch[0]) if len(mismatch) else None
-                    nonzero = expected != 0
+                    actual,expected = actual.ravel(),expected.ravel()
+                    finite = np.isfinite(actual) & np.isfinite(expected)
+                    nonzero = finite & (expected != 0)
                     relative = np.abs((actual[nonzero]-expected[nonzero])/expected[nonzero])*100
                     comparisons[name] = dict(changed=int(len(mismatch)), first_index=int(mismatch[0]) if len(mismatch) else None,
                         first_reference=float(expected[first]) if first is not None else None,
                         first_actual=float(actual[first]) if first is not None else None,
-                        max_absolute_delta=float(np.max(np.abs(actual-expected))),
+                        max_absolute_delta=float(np.max(np.abs(actual[finite]-expected[finite]))) if finite.any() else None,
                         max_relative_error_percent=float(relative.max()) if len(relative) else None,
                         zero_reference_changed=int(np.count_nonzero((expected==0) & (actual!=expected))))
             comparison_reused = True
         else:
-            with baseline_path.open('xb') as output:
-                np.savez(output, scores=scores, order=order, ranks=ranks, trades=trades, balances=balances, stats=stats)
-            _json(reference_dir/'search_baseline.json', dict(chunk_days=chunk_days, version=version,
-                output=str(output_dir/(prefix+'.npz')), conditions_sha256=_digest(conditions_path),
-                sha256=_digest(baseline_path), inference_calls=len(forward_calls)))
-            comparison_reused = False
-            reference_inference_calls = len(forward_calls)
+            raise FileNotFoundError('Preserved search baseline disappeared during execution')
         memory.sample()
         peak_allocated, peak_reserved = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
         elapsed = time.perf_counter()-tick
@@ -335,11 +379,12 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
             peak_vram_reserved_mib=peak_reserved/2**20, initial_vram_mib=initial_vram/2**20,
             peak_vram_delta_mib=(peak_allocated-initial_vram)/2**20, candidates=count, groups=groups,
             symbols=list(symbols), bars=bars, chunk_days=chunk_days, chunk_bars_actual=objective.chunkBars,
-            analysis_storage='existing full-history MarketAnalysisBuilder; only trading is chunked', buffer_count=1,
+            analysis_storage='production StreamingMarketAnalysis; per-group recurrence and one policy bridge row',
+            buffer_count=buffer_count, buffer_diagnostics=objective.last_stream_diagnostics,
             model_sha256=model_hash, candidate_sha256=_digest(candidate_path), market_sha256=market_hash,
             inference_calls=len(forward_calls), inference_rows=sum(forward_calls),
             reference_inference_calls=reference_inference_calls, inference_call_delta=len(forward_calls)-reference_inference_calls,
-            inference_cache_hits=builder.inference_hits, inference_cache_misses=builder.inference_misses,
+            inference_cache_hits=None, inference_cache_misses=None,
             trades=int(trades[order[0]]), balance=float(balances[order[0]]), best_score=float(scores[order[0]]),
             best_index=int(order[0]), no_trade_candidate_fraction=float(np.mean(trades==0)),
             trade_count_distribution=dict(min=int(trades.min()), median=float(np.median(trades)), max=int(trades.max())),
@@ -347,22 +392,40 @@ def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
             metrics=str(output_dir/(prefix+'.npz')), conditions=str(conditions_path), version=version,
             phases=phases, plans=plans, reference_reused=comparison_reused, comparisons=comparisons,
             timing_scope='public rows load through raw result persistence; model/candidate fixture validation before timer',
-            limitations=['Analysis retains the full seven-day history for both chunk lengths.',
-                         'No double-buffer overlap is implemented in this baseline.',
+            limitations=['Production score-group provider shares inference only when declared dependencies match; no cross-session inference cache is retained.',
+                         'Buffer diagnostics count submissions; optional event waits are in buffer_timings.json and busy-kernel intersection is restricted to the separate short CUPTI calibration.',
+                         'Stage times are overlapping host-call spans, including possible blocking; they are not additive GPU execution times.',
                          'First-call compilation is included; no warmup or optimizer refinement run.',
                          'Memory sampling interval 50 ms; Private uses USS where platform private bytes are unavailable.'])
+        observed = measurements.result()
+        observed.pop('initial_rss_mib',None)
+        observed.pop('initial_private_mib',None)
+        observed['peak_rss_mib'] = max(observed['peak_rss_mib'],memory.rss/2**20)
+        observed['peak_private_mib'] = max(observed['peak_private_mib'] or 0,memory.private/2**20)
+        result.update(observed, status='complete' if all(value['changed']==0 for value in comparisons.values()) else 'failed',
+            module_measurements={code:dict(requests=measurements.module_requests[code],
+                independent_jobs_per_launch=dict(measurements.module_kernel_jobs[code]),
+                independent_jobs_per_scheduler_call=dict(measurements.grouped_launches[code]),
+                kernel_calls=measurements.module_kernels[code] if code!='NNA' else None,
+                observed_finite_cells=sum(feature_finite[i] for i in positions)) for code,positions in columns.items()})
         _json(output_dir/(prefix+'.json'), result)
         test.assertTrue(all(value['changed']==0 for value in comparisons.values()), comparisons)
         return result
     except BaseException as error:
-        _json(output_dir/(prefix+'_failed.json'), dict(error_type=type(error).__name__, error=str(error),
-            seconds=time.perf_counter()-tick, inference_calls=len(forward_calls), version=version))
+        failure = dict(status='failed',error_type=type(error).__name__, error=str(error),
+            seconds=time.perf_counter()-tick, inference_calls=len(forward_calls), version=version,
+            phases=phases, plans=plans, buffer_count=buffer_count,
+            buffer_diagnostics=getattr(objective,'last_stream_diagnostics',None),
+            peak_rss_mib=memory.rss/2**20, peak_private_mib=memory.private/2**20,
+            peak_vram_mib=torch.cuda.max_memory_allocated()/2**20,
+            peak_vram_reserved_mib=torch.cuda.max_memory_reserved()/2**20)
+        if measurements is not None:
+            failure.update(measurements.result())
+        _json(output_dir/(prefix+'_failed.json'), failure)
         raise
     finally:
         if inference_patch is not None:
             inference_patch.stop()
         memory.finish()
-        if builder is not None:
-            builder.clear()
         if context is not None:
             context.clear()

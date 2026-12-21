@@ -42,10 +42,10 @@ def _commodity_policy(values):
     return torch.stack((direction, .1 + .4*signal.abs()), dim=2).contiguous()
 
 
-def run_regression_search(test, market, output_dir, reference_dir, chunk_days):
+def run_regression_search(test, market, output_dir, reference_dir, chunk_days, *, buffer_count=1):
     """Permanent fixed-input baseline; invoked only by the opt-in regression runner."""
     from gpu_regression_search import run_regression_search as run
-    return run(test, market, output_dir, reference_dir, chunk_days)
+    return run(test, market, output_dir, reference_dir, chunk_days, buffer_count=buffer_count)
 
 
 _ARCHIVE = Path(__file__).resolve().parent / 'result_benchmark_public_7d' / 'market.zip'
