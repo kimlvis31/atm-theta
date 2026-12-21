@@ -320,6 +320,100 @@ class MetricHTTPCheckpoint(unittest.TestCase):
             endTime=(START + 299) * 1000, limit=500)
 
 
+class MetricVisionLogSpeed(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_METRIC_VISION_LOG_SPEED') == '1',
+                         'Explicit offline Metric Vision log benchmark required')
+    def test_metric_vision_log_original_and_candidate_speed(self):
+        import statistics
+        import subprocess
+        import types
+        from pathlib import Path
+        from live.core.exchange import binance_api
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'))
+        source = Path(binance_api.__file__).resolve()
+        root = Path(subprocess.check_output(
+            ['git', '-C', str(source.parent), 'rev-parse', '--show-toplevel'], text=True).strip())
+        original = subprocess.check_output([
+            'git', '-C', str(root), 'show', 'e0cf2b8:'+source.relative_to(root).as_posix()])
+        variants = {}
+        for name, data in (('original', original), ('candidate', source.read_bytes())):
+            module = types.ModuleType('_metric_vision_log_'+name)
+            module.__file__ = str(source)
+            exec(compile(data, str(source)+'@'+name, 'exec'), module.__dict__)
+            variants[name] = module
+        start = int(datetime(2026, 12, 14, tzinfo=timezone.utc).timestamp())
+        requested = start+287*300
+        from contextlib import redirect_stdout
+        payloads = {}
+        for case in ('missing', 'complete'):
+            rows = []
+            for index in range(288):
+                stamp = datetime.fromtimestamp(start+index*300, timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+                ratio = '' if case == 'missing' and 10 <= index < 287 else '1'
+                rows.append(f'{stamp},ONTUSDT,2,10,0,0,{ratio},0')
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zipped:
+                zipped.writestr('metrics.csv', '\n'.join(rows))
+            payloads[case] = archive.getvalue()
+        records = []
+        for case, payload in payloads.items():
+            for scope in ('format', 'vision_to_dispatch'):
+                for iteration in range(16):
+                    outcomes = {}
+                    for name in (('original', 'candidate') if iteration % 2 == 0 else ('candidate', 'original')):
+                        module = variants[name]
+                        api = module.BinanceAPIManager.__new__(module.BinanceAPIManager)
+                        api.config_BinanceAPI = {'print_Warning': True}
+                        api._BinanceAPIManager__binance_visionExecutor = None
+                        api._BinanceAPIManager__binance_fetchRequests_dmCausePause = False
+                        api._BinanceAPIManager__fetchDispatches = {}
+                        api._BinanceAPIManager__fetchDispatchRows = 0
+                        api._BinanceAPIManager__fetchDispatchID = 0
+                        logs, delivered = [], []
+                        real_logger = api._BinanceAPIManager__logger
+                        def logger(**kwargs):
+                            logs.append(kwargs['logType'])
+                            real_logger(**kwargs)
+                        api._BinanceAPIManager__logger = logger
+                        class IPC:
+                            def sendFARR(self, **kwargs):
+                                delivered.append(kwargs)
+                        api.ipcA = IPC()
+                        if scope == 'format':
+                            def dispatch(task, *args):
+                                delivered.append(task['data'])
+                                return False
+                            api._BinanceAPIManager__dispatchHistoryData = dispatch
+                        task = dict(status='fetched', dummyFill=False, data=payload,
+                                    fetchTarget=(None, [(requested, requested+299)]))
+                        output = io.StringIO()
+                        with patch.object(module.time, 'time', return_value=start+86400), redirect_stdout(output):
+                            started = time.perf_counter_ns()
+                            api._BinanceAPIManager__handleFetchTask_VISION_metric('ONTUSDT', 'dm', task, True, 7)
+                            elapsed = time.perf_counter_ns()-started
+                        self.assertEqual(len(delivered), 1)
+                        outcomes[name] = delivered[0]
+                        warnings = logs.count('Warning')
+                        self.assertEqual(warnings, (277 if name == 'original' else 1) if case == 'missing' else 0)
+                        self.assertEqual(output.getvalue().count('[BINANCEAPI-'), len(logs))
+                        if iteration:
+                            records.append(dict(case=case, scope=scope, variant=name,
+                                                elapsed_ns=elapsed, warnings=warnings))
+                    self.assertEqual(outcomes['original'], outcomes['candidate'])
+        summary = []
+        for case in payloads:
+            for scope in ('format', 'vision_to_dispatch'):
+                for name in variants:
+                    samples = [r for r in records if r['case'] == case and r['scope'] == scope and r['variant'] == name]
+                    summary.append(dict(case=case, scope=scope, variant=name,
+                                        p50_ns=statistics.median(r['elapsed_ns'] for r in samples),
+                                        mean_ns=statistics.mean(r['elapsed_ns'] for r in samples),
+                                        warnings=[r['warnings'] for r in samples]))
+        print(json.dumps(dict(event='metric_vision_log_benchmark', baseline_revision='e0cf2b8',
+                              rows=288, warmups=1, samples_per_variant_scope_case=15,
+                              samples=records, summary=summary, external_requests=0)), flush=True)
+
+
 class MetricRetryAfterAndEvidence(MetricHTTPCheckpoint):
     def test_retry_after_survives_short_and_minute_windows(self):
         now = [START+58.0]
@@ -458,9 +552,54 @@ class MetricRetryAfterAndEvidence(MetricHTTPCheckpoint):
         self.assertEqual(len(updates), 1)
         self.assertIn('Count: 2 (before=1, between=0, after=1)', updates[0])
         self.assertEqual(len(warnings), 2)
-        self.assertTrue(any(str(START+600) in message for message in warnings))
+        self.assertTrue(any('Missing Fields: open_interest' in message and f'Earliest Epoch: {START+600}' in message for message in warnings))
         self.assertTrue(any(str(START+3000) in message for message in warnings))
         self.assertEqual(task['data'][0][0][2:5], (2., 10., 1.))
+        dispatch.assert_called_once()
+
+    def test_vision_missing_extras_group_by_utc_date_and_fields(self):
+        midnight = int(datetime(2026, 12, 15, tzinfo=timezone.utc).timestamp())
+        requested = midnight+300
+        rows = [
+            (midnight-600, '', '10', '1'),
+            (midnight-300, '', '10', '1'),
+            (midnight, '', '10', '1'),
+            (midnight+600, '2', '', ''),
+            (midnight+900, '2', '', ''),
+            (requested, '3', '', '4'),
+            (midnight+1200, '2', '10', '1'),
+            (midnight+1800, '2', '', '1'),
+        ]
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, 'w') as zipped:
+            zipped.writestr('metrics.csv', '\n'.join(
+                f"{datetime.fromtimestamp(ts, timezone.utc):%Y-%m-%d %H:%M:%S},ONTUSDT,{oi},{value},0,0,{ratio},0"
+                for ts, oi, value, ratio in rows))
+        task = dict(status='fetched', dummyFill=False,
+                    fetchTarget=(None, [(requested, requested+59)]), data=archive.getvalue())
+        self.api._BinanceAPIManager__handleFetchTask_VISION_DBVF = Mock(return_value=True)
+        dispatch = Mock(return_value=False)
+        self.api._BinanceAPIManager__dispatchHistoryData = dispatch
+        with patch('live.core.exchange.binance_api.time.time', return_value=midnight+1500):
+            self.api._BinanceAPIManager__handleFetchTask_VISION_metric('ONTUSDT', 'dm', task, True, 7)
+        warnings = [c.kwargs['message'] for c in self.logger.call_args_list if c.kwargs['logType'] == 'Warning']
+        summaries = [m for m in warnings if m.startswith('Historical Metric Extras With Missing Fields')]
+        self.assertEqual(len(summaries), 3)
+        expected = [
+            ('2026-12-14', 'open_interest', 2, midnight-600, midnight-300),
+            ('2026-12-15', 'open_interest', 1, midnight, midnight),
+            ('2026-12-15', 'open_interest_value,long_short_ratio', 2, midnight+600, midnight+900),
+        ]
+        for day, fields, count, first, last in expected:
+            self.assertTrue(any(all(part in msg for part in (
+                'Symbol: ONTUSDT', 'Cause: dm', f'UTC Date: {day}', f'Missing Fields: {fields}',
+                f'Count: {count}', f'Earliest Epoch: {first}', f'Latest Epoch: {last}')) for msg in summaries))
+        self.assertEqual(len(warnings), 4)
+        self.assertTrue(any('Unexpected Metric Detected' in m and str(midnight+1800) in m for m in warnings))
+        diagnostics = [c.kwargs['message'] for c in self.logger.call_args_list if c.kwargs['logType'] == 'Diagnostic']
+        self.assertEqual(len(diagnostics), 1)
+        self.assertIn(str(midnight+1200), diagnostics[0])
+        self.assertEqual(task['data'][0][0][2:5], (3., None, 4.))
         dispatch.assert_called_once()
 
     def test_requested_bucket_and_misaligned_timestamp_are_not_summarized(self):

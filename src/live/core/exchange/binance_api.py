@@ -3176,7 +3176,7 @@ class BinanceAPIManager:
                 return
         self.__binance_fetchRetryAfter = max(getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0), now, deadline)
 
-    def __summarizeHistoricalMetricExtras(self, symbol, cause, timestamps, requestedRanges):
+    def __summarizeHistoricalMetricExtras(self, symbol, cause, timestamps, requestedRanges, missingFields = None):
         func_gnitt = auxiliaries.getNextIntervalTickTimestamp
         ranges = [(func_gnitt(intervalID = KLINTERVAL_METRICS, timestamp = beg, mrktReg = None, nTicks = 0), end)
                   for beg, end in requestedRanges]
@@ -3189,7 +3189,25 @@ class BinanceAPIManager:
                   if type(timestamp) is int and 0 <= timestamp <= now
                   and timestamp % KLINTERVAL_METRICS_S == 0
                   and not any(beg <= timestamp <= end for beg, end in ranges)}
-        if extras:
+        if extras and missingFields is not None:
+            groups = {}
+            for timestamp in extras:
+                key = (timestamp // 86400, missingFields[timestamp])
+                summary = groups.get(key)
+                if summary is None:
+                    groups[key] = [1, timestamp, timestamp]
+                else:
+                    summary[0] += 1
+                    summary[1] = min(summary[1], timestamp)
+                    summary[2] = max(summary[2], timestamp)
+            for (utcDay, fields), (count, earliest, latest) in sorted(groups.items()):
+                utcDate = datetime.fromtimestamp(utcDay*86400, timezone.utc).strftime('%Y-%m-%d')
+                self.__logger(message = (f"Historical Metric Extras With Missing Fields Outside Requested Ranges Were Disposed. "
+                                         f"Symbol: {symbol}, Cause: {cause}, UTC Date: {utcDate}, "
+                                         f"Missing Fields: {','.join(fields)}, Count: {count}, "
+                                         f"Earliest Epoch: {earliest}, Latest Epoch: {latest}"),
+                              logType = 'Warning', color = 'light_magenta')
+        elif extras:
             before = sum(timestamp < range_beg for timestamp in extras)
             after = sum(timestamp > range_end for timestamp in extras)
             self.__logger(message = (f"Historical Metric Extras Outside Requested Ranges Were Disposed.\n"
@@ -4372,6 +4390,11 @@ class BinanceAPIManager:
             if tss_ue:
                 normalExtras = {timestamp for timestamp in tss_ue if all(value is not None for value in fetchedMetrics_dict[timestamp])}
                 tss_ue -= self.__summarizeHistoricalMetricExtras(symbol, cause, normalExtras, fetchedRanges)
+                if tss_ue:
+                    metricFieldNames = ('open_interest', 'open_interest_value', 'long_short_ratio')
+                    missingFields = {timestamp: tuple(field for field, value in zip(metricFieldNames, fetchedMetrics_dict[timestamp]) if value is None)
+                                     for timestamp in tss_ue if any(value is None for value in fetchedMetrics_dict[timestamp])}
+                    tss_ue -= self.__summarizeHistoricalMetricExtras(symbol, cause, missingFields, fetchedRanges, missingFields = missingFields)
             for ts_ue in tss_ue:
                 metric_ue = fetchedMetrics_dict[ts_ue]
                 self.__logger(message = (f"Unexpected Metric Detected. It Will Be Disposed, But An User Attention Is Advised\n"
