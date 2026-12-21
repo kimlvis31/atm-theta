@@ -197,6 +197,60 @@ def score_group_key(resolved):
     return freeze((settings, declaration, combined))
 
 
+def dependency_group_key(resolved, *, models):
+    """Share raw-only NNA inputs while retaining each ordinary calculation.
+
+    Combined graphs, legacy models and analysis/aggregate model dependencies
+    retain the stricter score-only family. Ordinary feature columns still carry
+    their complete original parameters into the merged chronological session.
+    """
+    from copy import deepcopy
+    from dataclasses import replace
+    from ..optimization.market_analysis import MarketAnalysisBuilder, freeze
+    strict = ('score', score_group_key(resolved))
+    settings, features, combined = resolved
+    if any(combined.values()):
+        return strict
+    identities = {}
+    for selected in features.values():
+        for feature in selected:
+            if feature.source != 'indicator' or feature.analysis != 'NNA':
+                continue
+            code = dict(feature.parameters).get('nnCode')
+            model = models.get(code)
+            if model is None or not MarketAnalysisBuilder.model_cache_safe(model):
+                return strict
+            inputs = model.getInputs()
+            if not inputs or any(spec['source'] != 'raw' for spec in inputs):
+                return strict
+            weights = getattr(model, '_InferenceModel__model', None)
+            tensors = () if weights is None else tuple(weights.state_dict(keep_vars=True).items())
+            if any(value.is_inference() for _, value in tensors):
+                return strict
+            snapshot = tuple((name, id(value), value._version, str(value.device), str(value.dtype), tuple(value.shape))
+                             for name, value in tensors)
+            identities[code] = (id(model), snapshot, freeze(inputs), model.getNKlines(), str(model.getDevice()),
+                freeze(getattr(model, 'optimization_cache_version', None)),
+                tuple(vars(model).get(name) for name in ('inference_precision', 'inference_dtype',
+                    '_input_compute_dtype', '_research_input_size')))
+    if not identities:
+        return strict
+    settings = deepcopy(settings)
+    for intervals in settings.values():
+        for entries in intervals.values():
+            for code in entries:
+                if code.split('_')[0] != 'NNA':
+                    # Preserve configuration identities; numerical ordinary
+                    # settings are represented independently by every group's
+                    # bound FeatureSpec during preparation.
+                    entries[code] = {}
+    selected = {symbol: tuple(replace(feature, parameters=tuple((name, value)
+        for name, value in feature.parameters if name in ('analysisCode', 'lineIndex')))
+        if feature.source == 'indicator' and feature.analysis != 'NNA' else feature
+        for feature in columns) for symbol, columns in features.items()}
+    return ('raw_nna', score_group_key((settings, selected, combined)), freeze(identities))
+
+
 def iter_score_group_chunks(raw, precisions, resolved_groups, *, models, registry,
                            precision, engine_precision, device, max_bytes,
                            include_depth=False, partial_limit_fills=False,
@@ -214,9 +268,9 @@ def iter_score_group_chunks(raw, precisions, resolved_groups, *, models, registr
     groups = tuple(resolved_groups)
     if not groups:
         raise ValueError('Score families require at least one analysis group')
-    key = score_group_key(groups[0])
-    if any(score_group_key(group) != key for group in groups[1:]):
-        raise ValueError('Score families may differ only in NNA alpha/beta')
+    key = dependency_group_key(groups[0], models=models)
+    if any(dependency_group_key(group, models=models) != key for group in groups[1:]):
+        raise ValueError('Analysis families must preserve NNA input dependencies')
     if len(groups) > 1:
         from ..optimization.market_analysis import MarketAnalysisBuilder
         if any(not MarketAnalysisBuilder.model_cache_safe(model) for model in models.values()):
@@ -423,7 +477,7 @@ class SelectedMarketBuilder:
                 str(model.getDevice()), model.getNKlines(), freeze(model.getInputs()),
                 tuple(vars(model).get(name) for name in ('inference_precision', 'inference_dtype',
                     '_input_compute_dtype', '_research_input_size'))))
-        return (score_group_key(resolved), tuple(versions), tuple(callbacks))
+        return (dependency_group_key(resolved, models=self.models), tuple(versions), tuple(callbacks))
 
     def _iter_group_chunks(self, parameter_groups, *, chunk_bars=43200, should_stop=None):
         if not self.lock.acquire(blocking=False):

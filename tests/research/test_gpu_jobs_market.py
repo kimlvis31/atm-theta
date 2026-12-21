@@ -1526,10 +1526,13 @@ class StreamingScoreFamilyTests(unittest.TestCase):
         precisions = {symbol: PRECISIONS for symbol in raw}
         groups = []
         for alpha, beta in ((.25, 2), (.75, 4)):
+            period = 3 if alpha == .25 else 5
             features = tuple(FeatureSpec('score' + str(index), 0, 'indicator', 'NNA', 'NNA',
                 (('nnCode', 'saved'), ('alpha', score), ('beta', beta)), closed=False)
                 for index, score in enumerate((alpha, .5)))
-            groups.append(({symbol: {} for symbol in raw}, {symbol: features for symbol in raw}, {}))
+            features += (FeatureSpec('ordinary', 0, 'indicator', 'SMA', 'SMA', (('nSamples', period),)),)
+            groups.append(({symbol: {0: {'SMA_0': {'nSamples': period}}} for symbol in raw},
+                           {symbol: features for symbol in raw}, {}))
         options = dict(models={'saved': model}, registry=None, precision=64, engine_precision=64,
                        device='cuda', max_bytes=128*1024*1024, chunk_bars=7)
         reference = []
@@ -1546,6 +1549,37 @@ class StreamingScoreFamilyTests(unittest.TestCase):
             torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
             self.assertTrue(all(chunk[index].features.is_contiguous() for chunk in grouped))
             self.assertTrue(all(chunk[index].symbols == tuple(raw) for chunk in grouped))
+
+    def test_raw_nna_family_keeps_nonraw_dependencies_and_analysis_references_separate(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from research.core.cli.gpu_market_mixed import dependency_group_key
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec
+        class Model:
+            optimization_cache_safe = True
+            source = 'raw'
+            def getDevice(self): return 'cuda'
+            def getNKlines(self): return 3
+            def getInputs(self):
+                return [dict(source=self.source, target='kline' if self.source == 'raw' else 'SMA_0',
+                    field='CLOSEPRICE' if self.source == 'raw' else 'SMA', intervalID=0, normalization='none')]
+        model = Model()
+        score = FeatureSpec('score', 0, 'indicator', 'NNA', 'NNA', (('nnCode', 'saved'),), closed=False)
+        ordinary = FeatureSpec('ordinary', 0, 'indicator', 'SMA', 'SMA', (('nSamples', 3),))
+        base = ({'TEST': {0: {'SMA_0': {'nSamples': 3}}}}, {'TEST': (score, ordinary)}, {})
+        changed = deepcopy(base)
+        changed[0]['TEST'][0]['SMA_0']['nSamples'] = 5
+        changed[1]['TEST'] = (score, replace(ordinary, parameters=(('nSamples', 5),)))
+        key = lambda resolved: dependency_group_key(resolved, models={'saved': model})
+        self.assertEqual(key(base), key(changed))
+        model.source = 'analysis'
+        self.assertNotEqual(key(base), key(changed))
+        model.source = 'raw'
+        changed[1]['TEST'] = (score, replace(ordinary, parameters=(('nSamples', 3), ('analysisCode', 'SMA_1'))))
+        self.assertNotEqual(key(base), key(changed))
+        changed = deepcopy(base)
+        changed[1]['TEST'] = (replace(score, interval=1), ordinary)
+        self.assertNotEqual(key(base), key(changed))
 
 
 class NNAHigherWindowVectorizationTests(unittest.TestCase):
