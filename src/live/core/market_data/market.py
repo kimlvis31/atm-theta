@@ -1581,6 +1581,9 @@ class Worker:
                     md[symbol][f'{target}s_dummyRanges'] = ranges
                     if ranges and md[symbol]['collecting'][1]:
                         self.__scheduleMarketRecovery(symbol, target)
+            for symbol, updates in dRanges_new_updated.items():
+                if 'metric' in updates:
+                    self.__confirmRecentMetricRecovery(symbol)
             #[5-1]: IPC
             #---[5-1-1]: Dummy Ranges
             for symbol, updates in dRanges_new_updated.items():
@@ -1901,6 +1904,7 @@ class Worker:
 
         #[6]: Ranges Update & Announcement
         for symbol in dRanges_db_updates['metric']:
+            self.__confirmRecentMetricRecovery(symbol)
             self.__confirmParallelMetricCommit(symbol)
         #---[6-1]: Local DB Range Update & Announcement
         for rType, rUpdates in [('available', aRanges_db_updates), ('dummy', dRanges_db_updates)]:
@@ -2170,6 +2174,7 @@ class Worker:
         recovery.pop('freshAfterTS', None)
         recovery.pop('freshDeadline', None)
         recovery.pop('parallelCommitProof', None)
+        recovery.pop('recentRetryProof', None)
         lane = recovery.get('lanes', {}).get('recent')
         if lane is not None:
             lane['attempts'] = min(lane['attempts']+1, 6)
@@ -2191,6 +2196,30 @@ class Worker:
         recovery.pop('parallelCommitProof', None)
         recovery.setdefault('freshAfterTS', proof['floor'])
         self.__scheduleFreshMetricRecovery(symbol, recovery)
+
+    def __confirmRecentMetricRecovery(self, symbol):
+        recovery = self.__fetchRequests.get('recovery', {}).get((symbol, 'metric'))
+        if recovery is None or getattr(self, '_Worker__shuttingDown', False):
+            return
+        proof = recovery.get('recentRetryProof')
+        if proof is None:
+            return
+        state = self.__marketData[symbol]
+        good = subtractRangesFromRanges(state['metrics_availableRanges'], state['metrics_dummyRanges'])
+        if subtractRangesFromRanges(proof, good):
+            return
+        recovery.pop('recentRetryProof', None)
+        remaining = subtractRangesFromRanges(recovery['ranges'], good)
+        lane = recovery.get('lanes', {}).get('recent')
+        if lane is None or not remaining or remaining[-1][1] < recovery['laneCutoff']:
+            return
+        # Only newly added gaps remain after the entire previous recent range commits.
+        deadline = min(lane['deadline'], time.time()+60)
+        lane.clear()
+        lane.update(attempts=0, deadline=deadline)
+        if recovery.get('mode') == 'recent':
+            recovery['attempts'] = 0
+        self.__queueMetricRecovery(symbol, recovery)
 
     def __scheduleAggTradeRestartRecovery(self, symbol, firstLiveOpenTS):
         state = self.__marketData[symbol]
@@ -2292,6 +2321,8 @@ class Worker:
                     elif request.get('recoveryMode') != 'historical':
                         for name in ('freshAfterTS', 'freshDeadline', 'parallelCommitProof'):
                             recovery.pop(name, None)
+                    if request.get('recoveryMode') == 'recent':
+                        recovery.pop('recentRetryProof', None)
             requested = request['fetchTargetRanges']
             pending = self.__fetchRequests['pending'][target]
             state = self.__marketData.get(symbol)
@@ -2397,6 +2428,7 @@ class Worker:
             params = {'symbol': symbol, 'target': 'metric', 'fetchTargetRanges': selected}
             if recent:
                 params['recentRecovery'] = True
+                recovery.pop('recentRetryProof', None)
             requestID = self.__ipcA.sendFAR(targetProcess='BINANCEAPI', functionID='fetchData',
                 functionParams=params, farrHandler=self.__farr_getDataFetchRequestResult)
             lane['attempts'] = min(lane['attempts']+1, 6)
@@ -2411,6 +2443,9 @@ class Worker:
                 request = {'symbol': symbol, 'type': 'REFETCH', 'fetchedRanges': [], 'fetchTargetRanges': selected,
                            'recoverySerial': recovery['serial'], 'queuedAt': now, 'recoveryMode': mode,
                            'parallelFill': parallelRanges is not None and not parallelHistory, 'parallelHistory': parallelHistory}
+                if recent:
+                    # Registration and subtraction replace ranges rather than mutating them.
+                    request['recentRetryRanges'] = recentRanges if parallelRanges is not None else laneRanges
                 if recent and request['parallelFill']:
                     request['proofFloorTS'] = ranges[-1][1]
                 requests['active']['metric'][requestID] = request
@@ -3438,11 +3473,16 @@ class Worker:
         if status in ('complete', 'terminate'):
             if target == 'metric' and 'recoverySerial' in request:
                 recovery = fReqs.get('recovery', {}).get((request['symbol'], target), {'serial': request['recoverySerial']})
-                if request.get('parallelFill', False) and 'proofFloorTS' in request:
+                parallelProof = request.get('parallelFill', False) and 'proofFloorTS' in request
+                if 'recentRetryRanges' in request or parallelProof:
                     fields = request.get('metricFields', {})
                     complete = (status == 'complete' and fields.get('rows', 0) > 0 and
                                 fields.get('complete') == fields['rows'] and
                                 not subtractRangesFromRanges(request['fetchTargetRanges'], request['fetchedRanges']))
+                    if complete and 'recentRetryRanges' in request:
+                        recovery['recentRetryProof'] = request['recentRetryRanges']
+                        self.__confirmRecentMetricRecovery(request['symbol'])
+                if parallelProof:
                     if complete:
                         recovery['parallelCommitProof'] = {'ranges': request['fetchTargetRanges'], 'floor': request['proofFloorTS']}
                         self.__confirmParallelMetricCommit(request['symbol'])

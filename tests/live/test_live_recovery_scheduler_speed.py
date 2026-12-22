@@ -20,6 +20,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess
 import time
@@ -776,7 +777,9 @@ class RecoverySchedulerSpeed(unittest.TestCase):
                              report['scope']+': candidate is at least 10% slower by mean or median; rollback required')
 
 
-METRIC_LANES_BASELINE = '1d63096'
+METRIC_LANES_BASELINE = os.environ.get('ATM_METRIC_LANES_BASELINE', '1d63096')
+if not re.fullmatch(r'[0-9a-fA-F]{7,40}', METRIC_LANES_BASELINE):
+    raise ValueError('ATM_METRIC_LANES_BASELINE must be a 7-40 character hexadecimal commit ID')
 METRIC_LANES_NOW = 1797228000
 METRIC_LANES_RECENT = METRIC_LANES_NOW-600
 METRIC_LANES_OLD = METRIC_LANES_RECENT-40*86400

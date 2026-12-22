@@ -983,6 +983,68 @@ class FreshMetricSuccessTests(unittest.TestCase):
     T = MetricRecentRecoveryTests.T
     setUp = MetricRecentRecoveryTests.setUp
 
+    def test_repaired_request_restarts_recent_retry_for_missing_minute_added_in_flight(self):
+        from unittest.mock import patch
+        for parallel in (False, True):
+            with self.subTest(parallel=parallel):
+                initial = [[self.T, self.T+479]]
+                added = [[self.T+480, self.T+539]]
+                market, worker, requests, state, calls, logs = MetricRecentRecoveryTests.fixture(
+                    self, initial, initial)
+                worker._Worker__updateFetchStatus = lambda **unused: None
+                if parallel:
+                    requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'FILL',
+                        'automatic': True, 'fetchedRanges': [],
+                        'fetchTargetRanges': [[self.T-100*86400, self.T-1]]}
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', initial, immediate=True)
+                recovery = requests['recovery'][('BTCUSDT', 'metric')]
+                recovery['lanes']['recent']['attempts'] = 4
+                self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], initial)
+                lane = recovery['lanes']['recent']
+                self.assertEqual((lane['attempts'], lane['deadline']), (5, self.T+1200))
+
+                # The next missing minute arrives while the fifth request is active.
+                state['metrics_availableRanges'] = [[self.T, self.T+539]]
+                state['metrics_dummyRanges'] = [[self.T, self.T+539]]
+                worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+                rows = [(stamp, stamp+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)
+                        for stamp in range(self.T, self.T+480, 60)]
+                worker._Worker__th_saveDataFetchResult({'params': {'requestID': 1, 'target': 'metric',
+                    'fetchedRange': initial[0], 'status': 'complete', 'data': rows}})
+                worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
+                self.assertEqual((lane['attempts'], lane['deadline']), (5, self.T+1200),
+                                 'Buffered rows must not reset retry state before the DB commit')
+
+                # Apply the committed DB ranges, then run the production confirmation hook.
+                state['_fetch_metrics_refetch']['data'].clear()
+                state['_fetch_metrics_refetch']['availableRanges'] = None
+                state['metrics_dummyRanges'] = added
+                with patch('live.core.market_data.market.time.time', return_value=self.T+610):
+                    worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
+                lane = recovery['lanes']['recent']
+                self.assertEqual((lane['attempts'], lane['deadline']), (0, self.T+670))
+                self.assertNotIn('nextTS', lane)
+                self.assertNotIn('cycleEndTS', lane)
+                with patch('live.core.market_data.market.time.time', return_value=self.T+669):
+                    self.assertFalse(worker._Worker__dispatchMarketRecoveries())
+                with patch('live.core.market_data.market.time.time', return_value=self.T+670):
+                    self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
+                self.assertIs(calls[-1]['functionParams']['recentRecovery'], True)
+                self.assertEqual((lane['attempts'], lane['deadline']), (1, self.T+730))
+                if parallel:
+                    self.assertIn(91, requests['active']['metric'])
+                self.assertTrue(any('modeAttempts=1' in message and f'nextRetry={self.T+730}' in message
+                                    for message in logs))
+
+    def test_completed_selection_keeps_backoff_when_dispatch_time_missing_ranges_remain(self):
+        worker, requests, state, calls, recovery, original = self.prepared()
+        worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
+        lane = recovery['lanes']['recent']
+        self.assertEqual((lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS')), original)
+        self.assertEqual(state['metrics_dummyRanges'], [[self.T-180, self.T-121]])
+
     def prepared(self, complete=True, committed=True, newRanges=None):
         market, worker, requests, state, calls, logs = MetricRecentRecoveryTests.fixture(
             self, [[self.T-180, self.T-1]], [[self.T-180, self.T-121], [self.T-60, self.T-1]])
