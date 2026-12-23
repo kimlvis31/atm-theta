@@ -1184,16 +1184,20 @@ class BinanceAPIManager:
             #[4-2]: List Request To S3 Server
             try:
                 response = self.__binance_visionSession.get(url    = url_s3API, 
-                                                            params = params)
+                                                            params = params,
+                                                            timeout = 10)
             except Exception as e:
                 self.__logger(message = (f"An Unexpected Error Occurred While Requesting Files List From S3 Server.\n"
                                          f" * Symbol:         {symbol}\n"
                                          f" * Data Type:      {dataType}\n"
+                                         f" * First Only:     {firstOnly}\n"
+                                         f" * Error Type:     {type(e).__name__}\n"
                                          f" * Error:          {e}\n"
                                          f" * Detailed Trace: {traceback.format_exc()}"
                                          ), 
                               logType = 'Error',
                               color   = 'light_red')
+                if firstOnly: return None
                 break
             
             #[4-3]: Status Check
@@ -1201,10 +1205,12 @@ class BinanceAPIManager:
                 self.__logger(message = (f"Files List Request To S3 Server Failed While Attempting To Update Binance Vision Availability. User Attention Advised\n"
                                          f" * Symbol:      {symbol}\n"
                                          f" * Data Type:   {dataType}\n"
+                                         f" * First Only:  {firstOnly}\n"
                                          f" * Status Code: {response.status_code}"
                                          ), 
                               logType = 'Warning',
                               color   = 'light_red')
+                if firstOnly: return None
                 break
                 
             #[4-4]: Convert HTML/XML to Tree Structure
@@ -1791,10 +1797,7 @@ class BinanceAPIManager:
         return False
 
     def __processFetchRequests(self):
-        #[1]: First Kline Open TS Search Queue Check (If not empty, do not fetch)
-        if self.__binance_firstOpenTSSearchQueue: 
-            return
-
+        # First-open discovery runs first, but its pending futures must not block fetching.
         #[2]: Target Selection (From the Priority 0 -> 2, First Detected Symbol)
         sd          = self.__binance_TWM_StreamingData
         frs_sbp     = self.__binance_fetchRequests_SymbolsByPriority
@@ -3126,7 +3129,6 @@ class BinanceAPIManager:
         blocked = self.__binance_fetchBlock
         deadline = getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0)
         reasons = []
-        if self.__binance_firstOpenTSSearchQueue: reasons.append('first_open_search')
         if self.__binance_fetchRequests_ByStreamPoll: reasons.append('stream_poll_priority')
         if pause: reasons.append('dm_pause')
         if blocked: reasons.append('fetch_block')
@@ -3147,6 +3149,7 @@ class BinanceAPIManager:
         if throttle is not None and throttle['blocked']: reasons.append(throttle['blocked'])
         self.__logger(message = (f"Recent Metric Recovery Queue Summary (30s) pending={recoveryCount} "
                                  f"current={self.__binance_fetchRequests_currentTarget} block_reasons={reasons} "
+                                 f"first_open_pending={len(self.__binance_firstOpenTSSearchQueue)} "
                                  f"retry_deadline={deadline} dispatch_pending={len(dispatches)} "
                                  f"metric_throttle={throttleSummary} "
                                  f"dispatch_rows={self.__fetchDispatchRows} oldest_ack_wait_s={round(oldest, 3)}\n"

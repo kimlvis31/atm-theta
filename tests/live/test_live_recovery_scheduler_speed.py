@@ -4,6 +4,9 @@ ATM_RECOVERY_SCHEDULER_SPEED=1 python tests/run_tests.py test_live_recovery_sche
 ATM_VISION_SWITCH_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_METRIC_LANES_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_RECOVERY_HOL_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed
+ATM_FIRST_OPEN_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed --case FirstOpenMetricRegression.test_first_open_does_not_starve_51_metric_polls_and_dm --case FirstOpenMetricRegression.test_first_open_timeout_retries_next_minute_and_empty_listing_next_hour
+ATM_FIRST_OPEN_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed --case FirstOpenMetricRegression.test_same_work_main_and_full_metric_path_speed
+ATM_FIRST_OPEN_BASELINE overrides the pinned pre-change commit SHA.
 Use ATM_RECOVERY_HOL_REGRESSION=before before applying the production correction.
 ATM_SCHEDULER_SAMPLES selects measured samples for either mode (default 10; 10-60).
 Complete source files execute unchanged in memory. Only executor and IPC edges
@@ -26,6 +29,7 @@ import subprocess
 import time
 import types
 import unittest
+from unittest.mock import patch
 import zipfile
 
 
@@ -783,6 +787,257 @@ if not re.fullmatch(r'[0-9a-fA-F]{7,40}', METRIC_LANES_BASELINE):
 METRIC_LANES_NOW = 1797228000
 METRIC_LANES_RECENT = METRIC_LANES_NOW-600
 METRIC_LANES_OLD = METRIC_LANES_RECENT-40*86400
+
+
+def first_open_variants():
+    root = Path(__file__).resolve().parents[2]
+    relative = 'src/live/core/exchange/binance_api.py'
+    baseline = os.environ.get('ATM_FIRST_OPEN_BASELINE', '7ff4c72298c075bde2511c7ed77957eb82ac9c0a')
+    if baseline != 'HEAD' and not re.fullmatch(r'[0-9a-fA-F]{7,40}', baseline):
+        raise ValueError('ATM_FIRST_OPEN_BASELINE must be HEAD or a hexadecimal commit ID')
+    commit = subprocess.check_output(['git', '-C', str(root), 'rev-parse', baseline], text=True).strip()
+    sources = dict(head=subprocess.check_output(['git', '-C', str(root), 'show', commit+':'+relative]),
+                   candidate=(root/relative).read_bytes())
+    variants = {}
+    for name, source in sources.items():
+        module = types.ModuleType('_first_open_'+name)
+        module.__file__ = str(root/relative)
+        exec(compile(source, str(root/relative)+'@'+name, 'exec'), module.__dict__)
+        variants[name] = module
+    return variants, dict(baseline_commit=commit,
+        sha256={name: hashlib.sha256(source).hexdigest() for name, source in sources.items()})
+
+
+class FirstOpenMetricClient:
+    """REST transport edge only; original scheduling, rate guards and formatting run."""
+    def __init__(self, symbols, bucket):
+        self.symbols, self.bucket, self.calls = set(symbols), bucket, []
+
+    def response(self, endpoint, kwargs):
+        expected = dict(symbol=kwargs['symbol'], period='5m', startTime=self.bucket*1000,
+                        endTime=(self.bucket+299)*1000, limit=500)
+        if kwargs != expected or kwargs['symbol'] not in self.symbols:
+            raise AssertionError('Unexpected offline Metric endpoint arguments')
+        self.calls.append((kwargs['symbol'], endpoint))
+        if endpoint == 'OI':
+            return [dict(timestamp=self.bucket*1000, sumOpenInterest='10', sumOpenInterestValue='1000')]
+        return [dict(timestamp=self.bucket*1000, longShortRatio='1.2')]
+
+    def futures_open_interest_hist(self, **kwargs):
+        return self.response('OI', kwargs)
+
+    def futures_global_longshort_ratio(self, **kwargs):
+        return self.response('LS', kwargs)
+
+
+def first_open_metric_fixture(module, bucket, blocked=False):
+    api = initialize(module.BinanceAPIManager)
+    symbols = ['ZILUSDT']+['OFFLINE%02dUSDT' % index for index in range(50)]
+    api.config_BinanceAPI = dict(rateLimitIPSharingNumber=1, print_Update=False,
+                                print_Warning=False, print_Error=False)
+    api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+        'REQUEST_WEIGHT': [dict(limit=2400, interval_sec=60, tracker_usedLimit=0)]}
+    api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = set()
+    api._BinanceAPIManager__binance_createdOrders = {}
+    client = FirstOpenMetricClient(symbols, bucket)
+    api._BinanceAPIManager__binance_client_default = client
+    api._BinanceAPIManager__binance_fetchTaskHandlers[('REST', 'metric')] = api._BinanceAPIManager__handleFetchTask_REST_metric
+    # The incident had 51 pending polls and one already completed DM discovery.
+    # Its unrelated depth discovery stays RUNNING throughout every trial.
+    for index, symbol in enumerate(symbols):
+        request = register(api, symbol, 'metric', 1000+index, cause='poll',
+                           fetch_ranges=[(bucket, bucket+59)])
+        request['_status'] = 'generateTasks'
+        request['_GBVFResult'] = []
+        state = api._BinanceAPIManager__binance_TWM_StreamingData[symbol]
+        state['updatedTypes'] = 0
+        state['metrics'].update(metrics={}, lastInterval=None, lastStream=None,
+                                pollingStandBy=None, pollingRetry=None)
+    dm = register(api, 'ZILUSDT', 'metric', 7, recovery=True,
+                  fetch_ranges=[(bucket, bucket+59)])
+    completed = Future()
+    completed.set_result([])
+    dm['_status'], dm['_GBVFFuture'] = 'GBVF_waiting', completed
+    api._BinanceAPIManager__binance_fetchRequests_currentTarget = ('ZILUSDT', 'metric', 'dm')
+    api._BinanceAPIManager__currentFetchRequest = dm
+    discovery = Future()
+    discovery.set_running_or_notify_cancel()
+    request = dict(_status='GBVF_waiting', _GBVFFuture=discovery, _waitUntil=0,
+                   requester='DATAMANAGER', requestID=8)
+    api._BinanceAPIManager__binance_firstOpenTSSearchRequests = {'ZILUSDT': {'depth': request}}
+    api._BinanceAPIManager__binance_firstOpenTSSearchQueue = {'ZILUSDT': {'depth'}} if blocked else {}
+    return api, client, discovery
+
+
+def first_open_metric_sample(test, module, bucket, blocked=False):
+    api, client, discovery = first_open_metric_fixture(module, bucket, blocked)
+    elapsed, calls, offset, first_progress = 0, 0, 0, None
+    first_turn = None
+    while calls < 128 and api._BinanceAPIManager__binance_fetchRequests:
+        started = time.perf_counter_ns()
+        api._BinanceAPIManager__processFetchRequests()
+        offset = acknowledge(api, offset)
+        duration = time.perf_counter_ns()-started
+        elapsed += duration
+        calls += 1
+        if first_turn is None:
+            first_turn = duration
+        if client.calls and first_progress is None:
+            first_progress = calls
+    streams = api._BinanceAPIManager__binance_TWM_StreamingData
+    poll_rows = sorted((symbol, tuple(sorted(state['metrics']['metrics'].items())))
+                       for symbol, state in streams.items() if state['metrics']['metrics'])
+    dm_rows = [row for item in api.ipcA.results for row in item['functionResult']['data']]
+    test.assertTrue(discovery.running())
+    test.assertFalse(discovery.cancelled())
+    test.assertFalse(api._BinanceAPIManager__binance_visionExecutor.submissions)
+    if first_progress is not None:
+        test.assertEqual(len(poll_rows), 51)
+        test.assertTrue(all(len(rows) == 1 and rows[0][1][2:5] == (10., 1000., 1.2)
+                            for _, rows in poll_rows))
+        test.assertEqual(len(dm_rows), 1)
+        test.assertEqual(dm_rows[0][0:5], (bucket, bucket+59, 10., 1000., 1.2))
+        test.assertEqual(len(client.calls), 104)
+        test.assertEqual(sum(endpoint == 'OI' for _, endpoint in client.calls), 52)
+        test.assertFalse(api._BinanceAPIManager__binance_fetchRequests)
+        test.assertEqual(len(api._BinanceAPIManager__metricRESTThrottle['requests']), 104)
+        test.assertEqual(len(api._BinanceAPIManager__metricRESTThrottle['dmRequests']), 2)
+        test.assertFalse(api._BinanceAPIManager__fetchDispatches)
+        test.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+        test.assertEqual(api._BinanceAPIManager__recentRecoveryPending, 0)
+    return dict(first_turn_ns=first_turn, full_path_ns=elapsed, scheduler_ticks=calls,
+                first_progress_tick=first_progress, endpoint_calls=len(client.calls),
+                poll_symbols=len(poll_rows), dm_rows=len(dm_rows),
+                stalled=bool(api._BinanceAPIManager__binance_fetchRequests)), (poll_rows, dm_rows)
+
+
+class FirstOpenMetricRegression(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_REGRESSION') == 'after',
+                         'Explicit offline first-open timeout/retry regression required')
+    def test_first_open_timeout_retries_next_minute_and_empty_listing_next_hour(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        variants, _ = first_open_variants()
+        module = variants['candidate']
+        fixed = int(time.time())//3600*3600+120
+        clock = types.SimpleNamespace(time_ns=lambda: fixed*1_000_000_000)
+        original_time = module.time
+        clock.__dict__.update({name: getattr(original_time, name)
+                               for name in ('time', 'monotonic', 'perf_counter', 'perf_counter_ns')})
+
+        class Session:
+            def __init__(self, responses):
+                self.responses, self.calls = iter(responses), []
+
+            def get(self, **kwargs):
+                self.calls.append(kwargs)
+                if kwargs.get('timeout') != 10:
+                    raise AssertionError('S3 listing must have the production ten-second timeout')
+                response = next(self.responses)
+                if isinstance(response, Exception):
+                    raise response
+                return response
+
+        empty = types.SimpleNamespace(status_code=200,
+            text='<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><IsTruncated>false</IsTruncated></ListBucketResult>')
+        for response, first_only, expected, wait in (
+                (TimeoutError('offline S3 timeout'), True, None, fixed+60),
+                (types.SimpleNamespace(status_code=429), True, None, fixed+60),
+                (empty, True, [], fixed//3600*3600+3600),
+                (TimeoutError('offline general listing timeout'), False, [], None)):
+            api = initialize(module.BinanceAPIManager)
+            api.config_BinanceAPI = dict(print_Error=False, print_Warning=False)
+            session = Session([response])
+            api._BinanceAPIManager__binance_visionSession = session
+            result = api._BinanceAPIManager__getBinanceVisionFiles(
+                'ZILUSDT', 'depth', fixed, fixed+59, firstOnly=first_only)
+            self.assertEqual(result, expected)
+            self.assertEqual(len(session.calls), 1, 'No immediate retry after failed HTTP listing')
+            if not first_only:
+                continue
+            future = Future()
+            future.set_result(result)
+            request = dict(_status='GBVF_waiting', _GBVFFuture=future,
+                           _waitUntil=0, requester='DATAMANAGER', requestID=8)
+            api._BinanceAPIManager__binance_firstOpenTSSearchRequests = {'ZILUSDT': {'depth': request}}
+            api._BinanceAPIManager__binance_firstOpenTSSearchQueue = {'ZILUSDT': {'depth'}}
+            api._BinanceAPIManager__binance_firstOpenTSSearchQueue_lastUpdated_ns = 0
+            api._BinanceAPIManager__binance_MarketExchangeInfo_Symbols = {'ZILUSDT': {'status': 'TRADING'}}
+            executor = OfflineExecutor(allow_discovery=True)
+            api._BinanceAPIManager__binance_visionExecutor = executor
+            # Only this correctness test advances the external wall-clock edge;
+            # the production deadline/update/submit logic is left intact.
+            with patch.object(module, 'time', clock):
+                api._BinanceAPIManager__processFirstOpenTSSearchRequests()
+                self.assertEqual(request['_status'], 'pending')
+                self.assertIsNone(request['_GBVFFuture'])
+                self.assertEqual(request['_waitUntil'], wait)
+                self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchQueue)
+                clock.time_ns = lambda: (wait-1)*1_000_000_000
+                api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+                self.assertFalse(api._BinanceAPIManager__binance_firstOpenTSSearchQueue)
+                clock.time_ns = lambda: (wait+10)*1_000_000_000
+                api._BinanceAPIManager__updateFirstOpenTSSearchQueues()
+                self.assertEqual(api._BinanceAPIManager__binance_firstOpenTSSearchQueue, {'ZILUSDT': {'depth'}})
+                api._BinanceAPIManager__processFirstOpenTSSearchRequests()
+                self.assertEqual(request['_status'], 'GBVF_waiting')
+                self.assertEqual(len(executor.submissions), 1)
+                self.assertTrue(executor.submissions[0][0]['firstOnly'])
+            clock.time_ns = lambda: fixed*1_000_000_000
+            self.assertFalse(api.ipcA.results, 'Failed/empty listing must not announce a false first-open timestamp')
+        print('ATM_FIRST_OPEN_TIMEOUT_JSON '+json.dumps(dict(timeout_seconds=10,
+            timeout_retry_seconds=60, http_429_retry_seconds=60, empty_retry='next UTC hour',
+            retry_submission_verified=True, general_failure_returns_empty=True,
+            limitations='In-memory HTTP failures and wall-clock edge; no actual ten-second sleep/network or live server'), sort_keys=True), flush=True)
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_REGRESSION') in ('before', 'after'),
+                         'Explicit offline first-open Metric regression required')
+    def test_first_open_does_not_starve_51_metric_polls_and_dm(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        variants, sources = first_open_variants()
+        bucket = int(time.time())//300*300-300
+        mode = os.environ['ATM_FIRST_OPEN_REGRESSION']
+        reports = {}
+        for name, module in variants.items():
+            observed, _ = first_open_metric_sample(self, module, bucket, blocked=True)
+            reports[name] = observed
+            stalled = name == 'head' or mode == 'before'
+            self.assertEqual(observed['stalled'], stalled)
+            self.assertEqual(observed['endpoint_calls'], 0 if stalled else 104)
+        print('ATM_FIRST_OPEN_REGRESSION_JSON '+json.dumps(dict(**sources, mode=mode,
+            variants=reports, limitations='Offline snapshot; 51 poll requests and one finished DM discovery; persistent depth discovery; no live DB persistence claim; stalled path excluded from speed ratios'), sort_keys=True), flush=True)
+
+    @unittest.skipUnless(os.environ.get('ATM_FIRST_OPEN_SPEED') == '1',
+                         'Explicit offline first-open scheduler A/B speed comparison required')
+    def test_same_work_main_and_full_metric_path_speed(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        count = scheduler_sample_count()
+        variants, sources = first_open_variants()
+        bucket = int(time.time())//300*300-300
+        samples = defaultdict(list)
+        expected = None
+        for iteration in range(count+1):
+            order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
+            for name in order:
+                observed, signature = first_open_metric_sample(self, variants[name], bucket)
+                self.assertFalse(observed['stalled'], 'Unequal/incomplete work cannot be used for a speed ratio')
+                if expected is None:
+                    expected = signature
+                self.assertEqual(signature, expected, 'Same input must produce identical Metric output')
+                if iteration:
+                    samples[name].append(observed)
+        reports = []
+        for scope in ('first_turn_ns', 'full_path_ns'):
+            summary = {}
+            for name, trials in samples.items():
+                raw = [trial[scope] for trial in trials]
+                summary[name] = dict(mean_ns=statistics.mean(raw), median_ns=statistics.median(raw), raw_ns=raw)
+            reports.append(dict(scope=scope, samples=summary,
+                candidate_mean_change_pct=(summary['candidate']['mean_ns']/summary['head']['mean_ns']-1)*100,
+                candidate_median_change_pct=(summary['candidate']['median_ns']/summary['head']['median_ns']-1)*100))
+        print('ATM_FIRST_OPEN_SPEED_JSON '+json.dumps(dict(**sources, paired_samples=count,
+            warmups_per_variant=1, gc_enabled=gc.isenabled(), reports=reports,
+            scope='Same 51 poll + one finished DM discovery without first-open queue; unchanged full source, real rate guards/REST formatter/poll stream/DM dispatch/ACK; only REST client and IPC are memory edges; real CPU nanoseconds; no clock replacement',
+            limitations='Fixture and validation excluded; sum of scheduler plus ACK time; no network/executor/DB latency; blocked baseline cannot be compared as equivalent speed'), sort_keys=True), flush=True)
 
 
 class MetricLanesGCDiagnostics:
