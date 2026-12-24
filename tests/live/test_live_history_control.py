@@ -445,9 +445,9 @@ class MetricRecentRecoveryTests(unittest.TestCase):
                     requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'FILL', 'automatic': True,
                         'fetchedRanges': [], 'fetchTargetRanges': occupied}
                 worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', initial, immediate=True)
-                now, revisited, newSelected = self.T+600, False, False
+                now, revisited, newSelected, oldSelections = self.T+600, False, False, 0
                 firstAdded = first+initialCount*120
-                for turn in range(4):
+                for turn in range(8):
                     with patch('live.core.market_data.market.time.time', return_value=now):
                         self.assertTrue(self.dispatch(worker))
                         requestID = next(key for key in requests['active']['metric'] if key != 91)
@@ -459,23 +459,29 @@ class MetricRecentRecoveryTests(unittest.TestCase):
                                             for begin, end in selected))
                         if turn and any(begin <= first <= end for begin, end in selected):
                             revisited = True
+                        if any(begin < firstAdded for begin, end in selected):
+                            oldSelections += 1
+                            if oldSelections == 3:
+                                self.assertTrue(revisited, 'New groups must preserve the older group rotation')
                         if any(begin <= firstAdded <= end for begin, end in selected):
                             newSelected = True
-                        if turn == 2:
-                            self.assertTrue(revisited, 'New gaps must not indefinitely postpone an older unresolved minute')
                         worker._Worker__th_saveDataFetchResult({'params': {'requestID': requestID,
                             'target': 'metric', 'fetchedRange': None, 'status': 'complete', 'data': []}})
                         newBegin = first+(initialCount+turn)*120
                         added = [[newBegin, newBegin+59]]
                         state['metrics_dummyRanges'] = state['metrics_dummyRanges']+added
                         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
-                        deadline = requests['recovery'][('BTCUSDT', 'metric')]['lanes']['recent']['deadline']
-                        self.assertGreater(deadline, now)
-                    with patch('live.core.market_data.market.time.time', return_value=deadline-1):
-                        count = len(calls)
-                        self.assertFalse(self.dispatch(worker))
-                        self.assertEqual(len(calls), count)
+                        deadline = requests['recovery'][('BTCUSDT', 'metric')]['deadline']
+                        self.assertGreaterEqual(deadline, now)
+                    if deadline > now:
+                        with patch('live.core.market_data.market.time.time', return_value=deadline-1):
+                            count = len(calls)
+                            self.assertFalse(self.dispatch(worker))
+                            self.assertEqual(len(calls), count)
                     now = deadline
+                    if revisited and newSelected:
+                        break
+                self.assertTrue(revisited, 'New groups must not indefinitely postpone an older unresolved minute')
                 self.assertTrue(newSelected, 'New gaps must enter a subsequent rotation')
 
     def test_recent_rotation_cursor_stays_unchanged_when_ipc_dispatch_fails(self):
@@ -486,7 +492,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         self.assertTrue(self.dispatch(worker))
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
-        lane = recovery['lanes']['recent']
+        lane = recovery['lanes']['recent']['groups'][0]
         cursor, ceiling = lane['nextTS'], lane['cycleEndTS']
         deadline = lane['deadline']
         requests['active']['metric'].clear()
@@ -601,6 +607,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
         recovery['lanes']['recent']['attempts'] = 6
+        recovery['lanes']['recent']['groups'][0]['attempts'] = 6
         requests['active']['metric'][91] = {'symbol': 'BTCUSDT', 'type': 'REFETCH',
             'fetchedRanges': [], 'fetchTargetRanges': [[self.T, self.T+59]]}
         self.assertFalse(self.dispatch(worker))
@@ -611,7 +618,7 @@ class MetricRecentRecoveryTests(unittest.TestCase):
             self.assertTrue(self.dispatch(worker))
         self.assertEqual(len(calls), 1)
 
-    def test_failed_recent_request_keeps_retry_backoff_after_fill_clears(self):
+    def test_failed_recent_request_keeps_its_backoff_while_new_range_waits_sixty_seconds(self):
         from unittest.mock import patch
         market, worker, requests, state, calls, logs = self.fixture(
             [[self.T, self.T+59]], [[self.T, self.T+59]])
@@ -621,7 +628,9 @@ class MetricRecentRecoveryTests(unittest.TestCase):
         worker._Worker__handleDataFetchFailure(1, 'test failure')
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
         self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], self.T+660)
+        failed = dict(recovery['lanes']['recent']['groups'][0])
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T+60, self.T+119]], immediate=True)
+        self.assertEqual(recovery['lanes']['recent']['groups'][0], failed)
         with patch('live.core.market_data.market.time.time', return_value=self.T+601):
             self.assertFalse(self.dispatch(worker))
         self.assertEqual(len(calls), 1)
@@ -999,15 +1008,18 @@ class FreshMetricSuccessTests(unittest.TestCase):
                 worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', initial, immediate=True)
                 recovery = requests['recovery'][('BTCUSDT', 'metric')]
                 recovery['lanes']['recent']['attempts'] = 4
+                recovery['lanes']['recent']['groups'][0]['attempts'] = 4
                 self.assertTrue(worker._Worker__dispatchMarketRecoveries())
                 self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], initial)
-                lane = recovery['lanes']['recent']
+                lane = recovery['lanes']['recent']['groups'][0]
                 self.assertEqual((lane['attempts'], lane['deadline']), (5, self.T+1200))
 
                 # The next missing minute arrives while the fifth request is active.
                 state['metrics_availableRanges'] = [[self.T, self.T+539]]
                 state['metrics_dummyRanges'] = [[self.T, self.T+539]]
                 worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+                new = recovery['lanes']['recent']['groups'][1]
+                self.assertEqual((new['attempts'], new['deadline']), (0, self.T+660))
                 rows = [(stamp, stamp+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED)
                         for stamp in range(self.T, self.T+480, 60)]
                 worker._Worker__th_saveDataFetchResult({'params': {'requestID': 1, 'target': 'metric',
@@ -1022,26 +1034,26 @@ class FreshMetricSuccessTests(unittest.TestCase):
                 state['metrics_dummyRanges'] = added
                 with patch('live.core.market_data.market.time.time', return_value=self.T+610):
                     worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
-                lane = recovery['lanes']['recent']
-                self.assertEqual((lane['attempts'], lane['deadline']), (0, self.T+670))
+                lane = recovery['lanes']['recent']['groups'][0]
+                self.assertEqual((lane['attempts'], lane['deadline']), (0, self.T+660))
                 self.assertNotIn('nextTS', lane)
                 self.assertNotIn('cycleEndTS', lane)
-                with patch('live.core.market_data.market.time.time', return_value=self.T+669):
+                with patch('live.core.market_data.market.time.time', return_value=self.T+659):
                     self.assertFalse(worker._Worker__dispatchMarketRecoveries())
-                with patch('live.core.market_data.market.time.time', return_value=self.T+670):
+                with patch('live.core.market_data.market.time.time', return_value=self.T+660):
                     self.assertTrue(worker._Worker__dispatchMarketRecoveries())
                 self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
                 self.assertIs(calls[-1]['functionParams']['recentRecovery'], True)
-                self.assertEqual((lane['attempts'], lane['deadline']), (1, self.T+730))
+                self.assertEqual((lane['attempts'], lane['deadline']), (1, self.T+720))
                 if parallel:
                     self.assertIn(91, requests['active']['metric'])
-                self.assertTrue(any('modeAttempts=1' in message and f'nextRetry={self.T+730}' in message
+                self.assertTrue(any('modeAttempts=1' in message and f'nextRetry={self.T+720}' in message
                                     for message in logs))
 
     def test_completed_selection_keeps_backoff_when_dispatch_time_missing_ranges_remain(self):
         worker, requests, state, calls, recovery, original = self.prepared()
         worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
-        lane = recovery['lanes']['recent']
+        lane = recovery['lanes']['recent']['groups'][0]
         self.assertEqual((lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS')), original)
         self.assertEqual(state['metrics_dummyRanges'], [[self.T-180, self.T-121]])
 
@@ -1054,8 +1066,9 @@ class FreshMetricSuccessTests(unittest.TestCase):
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', state['metrics_dummyRanges'], immediate=True)
         recovery = requests['recovery'][('BTCUSDT', 'metric')]
         recovery['lanes']['recent']['attempts'] = 4
+        recovery['lanes']['recent']['groups'][0]['attempts'] = 4
         self.assertTrue(worker._Worker__dispatchMarketRecoveries())
-        lane = recovery['lanes']['recent']
+        lane = recovery['lanes']['recent']['groups'][0]
         original = (lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS'))
         self.assertEqual(original[:2], (5, self.T+1200))
         row = (self.T-60, self.T-1, 1, 2, 3 if complete else None, True,
@@ -1067,7 +1080,7 @@ class FreshMetricSuccessTests(unittest.TestCase):
             state['_fetch_metrics_refetch']['availableRanges'] = None
             if complete:
                 state['metrics_dummyRanges'] = [[self.T-180, self.T-121]]
-            worker._Worker__confirmParallelMetricCommit('BTCUSDT')
+            worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
         worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric',
             [[self.T, self.T+59]] if newRanges is None else newRanges)
         return worker, requests, state, calls, recovery, original
@@ -1081,65 +1094,197 @@ class FreshMetricSuccessTests(unittest.TestCase):
             self.assertTrue(worker._Worker__dispatchMarketRecoveries())
         self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T, self.T+59]])
         self.assertIs(calls[-1]['functionParams']['recentRecovery'], True)
-        lane = recovery['lanes']['recent']
+        lane = recovery['lanes']['recent']['groups'][0]
         self.assertEqual((lane['attempts'], lane['deadline'], lane.get('nextTS'), lane.get('cycleEndTS')), original)
         self.assertIn(91, requests['active']['metric'])
-        self.assertNotIn('freshAfterTS', recovery, 'A new response must commit before granting another opportunity')
+        self.assertEqual(len(recovery['lanes']['recent']['groups']), 2)
         self.assertEqual(sum(entry[1] == recovery['serial'] for entry in requests['recoveryQueue']), 1)
 
-    def test_uncommitted_or_partial_response_keeps_the_original_wait(self):
+    def test_uncommitted_buffer_blocks_new_group_and_partial_commit_keeps_original_wait(self):
         from unittest.mock import patch
         for complete, committed in ((True, False), (False, True)):
             with self.subTest(complete=complete, committed=committed):
                 worker, requests, state, calls, recovery, original = self.prepared(complete, committed)
                 with patch('live.core.market_data.market.time.time', return_value=self.T+660):
-                    self.assertFalse(worker._Worker__dispatchMarketRecoveries())
-                self.assertEqual(len(calls), 1)
-                self.assertNotIn('freshAfterTS', recovery)
-                self.assertEqual(recovery['lanes']['recent']['deadline'], original[1])
+                    self.assertEqual(worker._Worker__dispatchMarketRecoveries(), committed)
+                self.assertEqual(len(calls), 2 if committed else 1)
+                if committed:
+                    self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T, self.T+59]])
+                self.assertEqual(recovery['lanes']['recent']['groups'][0]['deadline'], original[1])
 
-    def test_pause_preserves_opportunity_but_send_failure_rejoins_backoff(self):
+    def test_pause_preserves_new_group_and_send_failure_delays_only_that_group(self):
         from unittest.mock import patch
         worker, requests, state, calls, recovery, original = self.prepared()
         requests['pauseRequested'] = True
         with patch('live.core.market_data.market.time.time', return_value=self.T+660):
             self.assertFalse(worker._Worker__dispatchMarketRecoveries())
-        self.assertIn('freshAfterTS', recovery)
+        new = recovery['lanes']['recent']['groups'][1]
+        self.assertEqual((new['attempts'], new['deadline']), (0, self.T+660))
         requests['pauseRequested'] = False
         worker._Worker__ipcA.sendFAR = lambda **unused: None
         with patch('live.core.market_data.market.time.time', return_value=self.T+661):
             self.assertFalse(worker._Worker__dispatchMarketRecoveries())
-        self.assertNotIn('freshAfterTS', recovery)
-        self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], original[1])
+        self.assertEqual((new['attempts'], new['deadline']), (1, self.T+721))
+        self.assertEqual(recovery['lanes']['recent']['groups'][0]['deadline'], original[1])
         self.assertEqual(set(requests['active']['metric']), {91})
 
-    def test_old_or_fill_overlapping_ranges_do_not_gain_early_dispatch(self):
+    def test_duplicate_old_or_fill_overlapping_ranges_do_not_gain_early_dispatch(self):
         from unittest.mock import patch
         for old in (False, True):
             with self.subTest(old=old):
                 worker, requests, state, calls, recovery, original = self.prepared(
-                    newRanges=[[self.T-120, self.T-61]] if old else None)
+                    newRanges=[[self.T-180, self.T-121]] if old else None)
                 if not old:
                     requests['active']['metric'][91]['fetchTargetRanges'].append([self.T, self.T+59])
                 with patch('live.core.market_data.market.time.time', return_value=self.T+660):
                     self.assertFalse(worker._Worker__dispatchMarketRecoveries())
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(recovery['lanes']['recent']['deadline'], original[1])
-                self.assertNotIn('freshDeadline', recovery)
+                self.assertEqual(recovery['lanes']['recent']['groups'][0]['deadline'], original[1])
 
-    def test_new_request_failure_blocks_further_new_opportunities(self):
+    def test_new_request_failure_preserves_old_backoff_and_further_new_group(self):
+        from copy import deepcopy
         from unittest.mock import patch
         worker, requests, state, calls, recovery, original = self.prepared()
         with patch('live.core.market_data.market.time.time', return_value=self.T+660):
             self.assertTrue(worker._Worker__dispatchMarketRecoveries())
             worker._Worker__handleDataFetchFailure(2, 'test failure')
             worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', [[self.T+60, self.T+119]])
-        self.assertNotIn('freshAfterTS', recovery)
-        self.assertGreaterEqual(recovery['lanes']['recent']['deadline'], original[1])
+        old, failed, added = recovery['lanes']['recent']['groups']
+        self.assertEqual(old['deadline'], original[1])
+        self.assertEqual((failed['attempts'], failed['deadline']), (1, self.T+720))
+        self.assertEqual((added['attempts'], added['deadline']), (0, self.T+720))
         with patch('live.core.market_data.market.time.time', return_value=self.T+720):
-            self.assertFalse(worker._Worker__dispatchMarketRecoveries())
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(set(requests['active']['metric']), {91})
+            self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T, self.T+59]])
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(set(requests['active']['metric']), {3, 91})
+        self.assertEqual(old['deadline'], original[1])
+        beforeOld, beforeFailed = deepcopy(old), deepcopy(failed)
+        with patch('live.core.market_data.market.time.time', return_value=self.T+720):
+            worker._Worker__th_saveDataFetchResult({'params': {'requestID': 3, 'target': 'metric',
+                'fetchedRange': None, 'status': 'complete', 'data': []}})
+        with patch('live.core.market_data.market.time.time', return_value=self.T+721):
+            self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T+60, self.T+119]])
+        self.assertEqual((added['attempts'], added['deadline']), (1, self.T+781))
+        self.assertEqual(old, beforeOld)
+        self.assertEqual(failed, beforeFailed)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(set(requests['active']['metric']), {4, 91})
+
+
+class MetricGapRetryGroupTests(unittest.TestCase):
+    T = MetricRecentRecoveryTests.T
+    setUp = MetricRecentRecoveryTests.setUp
+    dispatch_at = MetricIndependentRetryTests.dispatch_at
+    complete_empty = MetricIndependentRetryTests.complete_empty
+
+    def prepared(self, completeLast=True):
+        from unittest.mock import patch
+        # Both permanent holes are still inside the same recent 28-day window.
+        old = [[self.T-23*86400, self.T-23*86400+59],
+               [self.T-4*86400, self.T-4*86400+59]]
+        market, worker, requests, state, calls, logs = MetricRecentRecoveryTests.fixture(self, old, old)
+        worker._Worker__updateFetchStatus = lambda **unused: None
+        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', old, immediate=True)
+        now = self.T+600
+        for turn in range(6):
+            with patch('live.core.market_data.market.time.time', return_value=now):
+                self.assertTrue(worker._Worker__dispatchMarketRecoveries())
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], old)
+                if turn < 5 or completeLast:
+                    self.complete_empty(worker, next(iter(requests['active']['metric'])))
+            recovery = requests['recovery'][('BTCUSDT', 'metric')]
+            group = recovery['lanes']['recent']['groups'][0]
+            if turn < 5:
+                now = group['deadline']
+        self.assertEqual((group['attempts'], group['deadline']), (6, now+600))
+        return market, worker, requests, state, calls, recovery, group, now
+
+    def test_new_gap_and_adjacent_extension_retry_independently_of_saturated_holes(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        for adjacent in (False, True):
+            with self.subTest(adjacent=adjacent):
+                market, worker, requests, state, calls, recovery, old, now = self.prepared()
+                before = deepcopy(old)
+                begin = old['ranges'][-1][1]+1 if adjacent else self.T
+                added = [[begin, begin+59]]
+                with patch('live.core.market_data.market.time.time', return_value=now+10):
+                    worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added, immediate=True)
+                new = recovery['lanes']['recent']['groups'][1]
+                self.assertEqual((new['ranges'], new['attempts'], new['deadline']), (added, 0, now+70))
+                self.assertEqual(old, before)
+                with patch('live.core.market_data.market.time.time', return_value=now+11):
+                    for unused in range(3):
+                        worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric',
+                            old['ranges']+added, immediate=True)
+                self.assertEqual(len(recovery['lanes']['recent']['groups']), 2)
+                self.assertEqual((new['attempts'], new['deadline']), (0, now+70))
+                self.assertFalse(self.dispatch_at(worker, now+69))
+                self.assertTrue(self.dispatch_at(worker, now+70))
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
+                self.assertEqual(old, before)
+                with patch('live.core.market_data.market.time.time', return_value=now+70):
+                    self.complete_empty(worker, next(iter(requests['active']['metric'])))
+                self.assertFalse(self.dispatch_at(worker, now+129))
+                self.assertTrue(self.dispatch_at(worker, now+130))
+                self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
+                self.assertEqual((new['attempts'], new['deadline']), (2, now+250))
+                self.assertEqual(old, before)
+
+    def test_gap_registered_during_active_old_request_waits_only_for_that_request(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        market, worker, requests, state, calls, recovery, old, now = self.prepared(completeLast=False)
+        before = deepcopy(old)
+        oldRequest = next(iter(requests['active']['metric']))
+        added = [[self.T, self.T+59]]
+        with patch('live.core.market_data.market.time.time', return_value=now+10):
+            worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+            worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added, immediate=True)
+        self.assertFalse(self.dispatch_at(worker, now+70))
+        self.assertEqual(len(calls), 6)
+        self.assertEqual(old, before)
+        with patch('live.core.market_data.market.time.time', return_value=now+75):
+            self.complete_empty(worker, oldRequest)
+        self.assertTrue(self.dispatch_at(worker, now+76))
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], added)
+        self.assertEqual(len(recovery['lanes']['recent']['groups']), 2)
+        self.assertEqual(old, before)
+
+    def test_partial_response_removes_only_committed_complete_minutes_from_new_group(self):
+        from copy import deepcopy
+        from unittest.mock import patch
+        market, worker, requests, state, calls, recovery, old, now = self.prepared()
+        before = deepcopy(old)
+        added = [[self.T, self.T+119]]
+        with patch('live.core.market_data.market.time.time', return_value=now+10):
+            worker._Worker__scheduleMarketRecovery('BTCUSDT', 'metric', added)
+        self.assertTrue(self.dispatch_at(worker, now+70))
+        new = recovery['lanes']['recent']['groups'][1]
+        requestID = next(iter(requests['active']['metric']))
+        rows = [(self.T, self.T+59, 1, 2, 3, True, market.FORMATTEDDATATYPE_FETCHED),
+                (self.T+60, self.T+119, 1, None, 3, True, market.FORMATTEDDATATYPE_INCOMPLETE)]
+        with patch('live.core.market_data.market.time.time', return_value=now+71):
+            worker._Worker__th_saveDataFetchResult({'params': {'requestID': requestID, 'target': 'metric',
+                'fetchedRange': added[0], 'status': 'complete', 'data': rows}})
+            worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
+        self.assertEqual(new['ranges'], added, 'Uncommitted complete rows must retain their retry group')
+        self.assertEqual(old, before)
+        state['_fetch_metrics_refetch']['data'].clear()
+        state['_fetch_metrics_refetch']['availableRanges'] = None
+        state['metrics_availableRanges'] = old['ranges']+added
+        state['metrics_dummyRanges'] = old['ranges']+[[self.T+60, self.T+119]]
+        with patch('live.core.market_data.market.time.time', return_value=now+72):
+            worker._Worker__confirmRecentMetricRecovery('BTCUSDT')
+        self.assertEqual(new['ranges'], [[self.T+60, self.T+119]])
+        self.assertEqual((new['attempts'], new['deadline']), (1, now+130))
+        self.assertEqual(old, before)
+        self.assertFalse(self.dispatch_at(worker, now+129))
+        self.assertTrue(self.dispatch_at(worker, now+130))
+        self.assertEqual(calls[-1]['functionParams']['fetchTargetRanges'], [[self.T+60, self.T+119]])
+        self.assertEqual(old, before)
 
 
 class MarketWorkerMemoryDiagnosticsTests(unittest.TestCase):
