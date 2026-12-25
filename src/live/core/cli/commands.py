@@ -111,13 +111,16 @@ class LiveCommands:
             'config list analysis|trade | config detail analysis|trade CODE\n'
             'config add analysis CODE --file NAME.json\n'
             'market list|status | market info SYMBOL | market collection [SYMBOL]\n'
+            'market inspect [--from ISO_MINUTE] [--to ISO_MINUTE] [--json] [--last]\n'
+            'market inspect [--hourly] [--resume-from ISO_MINUTE] (timestamps default to KST)\n'
             'account list | account status ID | account stream ID | account create-virtual ID\n'
             'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
             'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
             'First activation: use --register; existing account: omit --register. Generation does not activate.')
     completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
-                   'market': {name: None for name in ('list', 'status', 'info', 'collection')},
+                   'market': {**{name: None for name in ('list', 'status', 'info', 'collection')},
+                              'inspect': {name: None for name in ('--from', '--to', '--json', '--last', '--hourly', '--resume-from', '--help')}},
                    'account': {name: None for name in ('list', 'status', 'stream', 'create-virtual', 'generate-aaf', 'activate-aaf')},
                    'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
@@ -127,6 +130,7 @@ class LiveCommands:
         self.awaitingAcceptance = False
         self._launches = {}
         self._launchLock = threading.Lock()
+        self._inspectionLock = threading.Lock()
 
     async def readCommand(self, line, ask):
         try:
@@ -136,6 +140,9 @@ class LiveCommands:
                 self.console.notify('Input rejected: close all quotes and enter credentials only at private prompts. No request was sent.')
                 return True
             return False
+        if words[:2] == ['market', 'inspect']:
+            self._startInspection(words[2:])
+            return True
         if len(words) < 2 or not ((words[0] == 'analysis' and words[1] in ('add', 'remove', 'start')) or
                                    (words[0] == 'account' and words[1] in ('create-virtual', 'generate-aaf', 'activate-aaf')) or words[:3] == ['config', 'add', 'analysis']):
             return False
@@ -284,6 +291,9 @@ class LiveCommands:
             self.console.notify('AAF activation: manager rejected request (' + result['failType'] + '). No retry was sent.')
 
     def execute(self, command, args):
+        if command == 'market' and args[:1] == ['inspect']:
+            self._startInspection(args[1:])
+            return True
         if command == 'account' and args[:1] == ['stream']:
             if len(args) != 2:
                 raise ValueError('Use account stream ID.')
@@ -365,6 +375,35 @@ class LiveCommands:
         else:
             raise ValueError(self.help)
         return True
+
+    def _startInspection(self, arguments):
+        """Keep database scans off MAIN and the interactive input event loop."""
+        if not self._inspectionLock.acquire(blocking=False):
+            self.console.notify('Collection inspection is already running; wait for its report.')
+            return
+
+        def inspect():
+            try:
+                from live.core.inspection.command import runInspection
+                output, _ = runInspection(self.console.pathProject, arguments)
+                if not self.console._closed.is_set():
+                    self.console.notify(output)
+            except Exception as error:
+                if not self.console._closed.is_set():
+                    import json
+                    if '--json' in arguments:
+                        self.console.notify(json.dumps({'status': 'error', 'errorType': type(error).__name__}))
+                    else:
+                        detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+                        self.console.notify('Collection inspection failed: ' + detail)
+            finally:
+                self._inspectionLock.release()
+
+        try:
+            threading.Thread(target=inspect, name='live-collection-inspection', daemon=True).start()
+        except Exception:
+            self._inspectionLock.release()
+            self.console.notify('Collection inspection could not start; no checkpoint was changed.')
 
     def _liveStatus(self, section, args):
         if section == 'analysis' and len(args) == 2 and args[0] == 'restart':
