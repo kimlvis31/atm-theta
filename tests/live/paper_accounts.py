@@ -12,6 +12,7 @@ from pathlib import Path
 import random
 import secrets
 import sqlite3
+import stat
 import time
 
 
@@ -296,30 +297,108 @@ def _dpapi(data, decrypt = False):
         kernel.LocalFree(output.data)
 
 
+class _ProtectedFile:
+    """DPAPI on Windows; owner-only authenticated encrypted storage on Linux."""
+    def __init__(self, path):
+        self.path = Path(path)
+        self.key_path = None
+        if os.name == 'posix':
+            directory = self.path.parent.stat()
+            if directory.st_uid != os.getuid() or directory.st_mode & 0o022:
+                raise PaperSafetyError('Protected log directory must be owned and writable only by this user')
+            if self.path.exists() or self.path.is_symlink():
+                raise PaperSafetyError('Windows protected artifact exists; explicit migration review required')
+            self.path = self.path.with_suffix('.fernet')
+            self.key_path = self.path.with_suffix('.key')
+        elif os.name != 'nt':
+            raise PaperSafetyError('Unsupported protected storage platform')
+
+    def _open(self, path, flags):
+        descriptor = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise PaperSafetyError('Protected artifact must be a private regular file owned by this user')
+            return descriptor
+        except BaseException:
+            os.close(descriptor)
+            raise
+
+    def _cipher(self, create = False):
+        from cryptography.fernet import Fernet
+        try:
+            descriptor = self._open(self.key_path, os.O_RDONLY)
+        except FileNotFoundError:
+            if not create or self.path.exists() or self.path.is_symlink():
+                raise PaperSafetyError('Existing encrypted artifact requires its original private key') from None
+            key = Fernet.generate_key()
+            descriptor = self._open(self.key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            with os.fdopen(descriptor, 'wb') as stream:
+                stream.write(key)
+                stream.flush()
+                os.fsync(stream.fileno())
+            return Fernet(key)
+        with os.fdopen(descriptor, 'rb') as stream:
+            return Fernet(stream.read())
+
+    def read(self):
+        if self.key_path is None:
+            return _dpapi(self.path.read_bytes(), decrypt = True) if self.path.exists() else None
+        try:
+            descriptor = self._open(self.path, os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        with os.fdopen(descriptor, 'rb') as stream:
+            protected = stream.read()
+        return self._cipher().decrypt(protected)
+
+    def write(self, data):
+        if self.key_path is None:
+            protected = _dpapi(data)
+            stream = self.path.open('wb')
+        else:
+            protected = self._cipher(create = True).encrypt(data)
+            try:
+                descriptor = self._open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            except FileExistsError:
+                descriptor = self._open(self.path, os.O_WRONLY)
+            stream = os.fdopen(descriptor, 'wb')
+        with stream:
+            stream.write(protected)
+            stream.truncate()
+            stream.flush()
+            os.fsync(stream.fileno())
+        if self.key_path is not None:
+            descriptor = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+
 class _Vault:
     def __init__(self, log_dir, symbols):
         directory = Path(log_dir).resolve()
         if not directory.is_dir():
             raise PaperSafetyError('An existing authorized log directory is required')
-        self.path = directory / 'paper_accounts.dpapi'
         try:
-            self.state = json.loads(_dpapi(self.path.read_bytes(), decrypt = True)) if self.path.exists() else {
+            self.storage = _ProtectedFile(directory / 'paper_accounts.dpapi')
+            self.path = self.storage.path
+            protected = self.storage.read()
+            self.state = json.loads(protected) if protected is not None else {
                 'version': 1, 'symbols': list(symbols), 'seed': SEED, 'accounts': {}}
         except Exception:
-            raise PaperSafetyError('Paper password vault cannot be read by this Windows user') from None
+            raise PaperSafetyError('Paper password vault cannot be read by this user') from None
         if (self.state.get('version') != 1 or self.state.get('symbols') != list(symbols) or
             self.state.get('seed') != SEED or not isinstance(self.state.get('accounts'), dict) or
             any(key not in ACCOUNT_IDS for key in self.state['accounts'])):
             raise PaperSafetyError('Paper password vault belongs to a different test selection')
 
     def save(self):
-        # One durable, authorized artifact; no temporary files or plaintext secrets.
+        # Durable authorized encrypted storage; no temporary or plaintext files.
         try:
-            protected = _dpapi(json.dumps(self.state).encode('utf-8'))
-            with self.path.open('wb') as stream:
-                stream.write(protected)
-                stream.flush()
-                os.fsync(stream.fileno())
+            self.storage.write(json.dumps(self.state).encode('utf-8'))
         except Exception:
             raise PaperSafetyError('Paper password vault could not be durably saved') from None
 

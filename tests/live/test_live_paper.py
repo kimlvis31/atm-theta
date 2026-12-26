@@ -16,6 +16,13 @@ ATM_PAPER_CONFIRM_VIRTUAL_RESUME=confirm; the mixed observation flag is forbidde
 ATM_PAPER_MONITOR_MEASUREMENT=confirm adds guarded virtual04 observation to the
 same monitor client; mixed-read confirmation and ATM_MULTI_EXTRA_RKLB=confirm
 are required. Do not run the separate virtual04 monitor concurrently.
+
+Fresh Linux attachment requires ATM_PAPER_CONFIRM_ATTACH=confirm,
+ATM_MULTI_EXTRA_RKLB=confirm and the explicit PID/time pair. Only status, scale,
+preflight, analysis_attach and accounts accept this authorization. analysis_attach
+uses the fifty saved PAPER_A01..50 configurations plus SMA20 for RKLB, validates
+existing model files, and never generates weights. It requires empty paper
+analysis registrations; a partial failure requires manual inspection, not retry.
 """
 import copy
 import errno
@@ -35,6 +42,8 @@ LOG_DIR = ROOT / 'logs/live/core/collection50_20261214_2321'
 MODES = {'status', 'scale', 'model_prepare', 'analysis_configure',
          'analysis_status', 'accounts', 'resume_accounts', 'account_status', 'monitor', 'preflight',
          'history_inspect', 'history_switch', 'resume_virtual_only'}
+MODES.add('analysis_attach')
+ATTACH_MODES = {'status', 'scale', 'analysis_attach', 'accounts', 'preflight'}
 READ_ONLY_QUERIES = {'getAnalyzerStatus', 'getPaperTestStatus', 'getMeasurementPaperStatus'}
 OBSERVATION_MODES = {'monitor', 'account_status'}
 
@@ -72,7 +81,8 @@ def collection_matches(settings, symbols, mode, environment=None):
     original = set(symbols)
     flag = environment.get('ATM_MULTI_EXTRA_RKLB')
     if flag is not None and (flag != 'confirm' or mode not in
-            ('monitor', 'account_status', 'resume_virtual_only')):
+            ('monitor', 'account_status', 'resume_virtual_only') and not
+            (mode in ATTACH_MODES and environment.get('ATM_PAPER_CONFIRM_ATTACH') == 'confirm')):
         raise ValueError('Extra RKLB requires confirm in an authorized observation or resume mode')
     if len(symbols) != 50 or len(original) != 50:
         raise ValueError('Original fifty-symbol selection must remain unchanged')
@@ -81,6 +91,8 @@ def collection_matches(settings, symbols, mode, environment=None):
         if 'RKLBUSDT' in original:
             raise ValueError('RKLB must be outside the original selection')
         allowed.append(original | {'RKLBUSDT'})
+        if mode in ATTACH_MODES and environment.get('ATM_PAPER_CONFIRM_ATTACH') == 'confirm':
+            allowed = [original | {'RKLBUSDT'}]
     for key in ('collectingStream', 'collectingHistorical'):
         if {symbol for symbol, value in settings.items() if value.get(key, False)} not in allowed:
             return False
@@ -119,6 +131,20 @@ def manual_target(mode, environment = None):
     if not math.isfinite(created) or created <= 0:
         raise ValueError('Invalid manual target creation time')
     return {'main': int(pid), 'created': created, 'selection_count': 50}
+
+
+def attach_target(mode, environment=None):
+    environment = os.environ if environment is None else environment
+    if 'ATM_PAPER_CONFIRM_ATTACH' not in environment:
+        return None
+    if (environment.get('ATM_PAPER_CONFIRM_ATTACH') != 'confirm' or mode not in ATTACH_MODES
+            or environment.get('ATM_MULTI_EXTRA_RKLB') != 'confirm'
+            or 'ATM_PAPER_ALLOW_MIXED_READ_ONLY' in environment):
+        raise ValueError('Fresh paper attachment requires its explicit mode and confirmations')
+    target = manual_target('account_status', environment)
+    if target is None:
+        raise ValueError('Fresh paper attachment requires explicit PID and creation time')
+    return target
 
 
 def mixed_observation(mode, environment = None):
@@ -376,7 +402,8 @@ class LiveClient:
         self.operation = 'connect'
         self.stage = 'launch identity validation'
         self.log_size = log_bytes()
-        launch = virtual_resume_target() if self.resume_virtual_only else manual_target(mode)
+        attached = attach_target(mode)
+        launch = attached or (virtual_resume_target() if self.resume_virtual_only else manual_target(mode))
         launch_record = 'explicit_read_only_target'
         if launch is None:
             candidates = [path for path in LOG_DIR.glob('launch_*.json')
@@ -391,6 +418,8 @@ class LiveClient:
             raise ValueError('Manual observation requires the fixed 50-symbol selection')
         if self.resume_virtual_only:
             launch_record = 'explicit_virtual_resume_target'
+        elif attached is not None:
+            launch_record = 'explicit_fresh_paper_target'
         self.pid = int(launch['main'])
         self.created = float(launch['created'])
         if self.pid <= 0 or not math.isfinite(self.created) or self.created <= 0:
@@ -434,7 +463,12 @@ class LiveClient:
         if not process.is_running() or abs(process.create_time() - self.created) > 0.1:
             raise RuntimeError('Target process identity changed')
         command = process.cmdline()
-        if not command or Path(command[0]).stem.lower() not in ('python', 'pythonw'):
+        executable = Path(command[0]).stem.lower() if command else ''
+        version = executable.removeprefix('python')
+        if not command or not (executable in ('python', 'pythonw') or
+                (os.name == 'posix' and executable.startswith('python') and version
+                 and version.replace('.', '').isascii()
+                 and version.replace('.', '').isdecimal())):
             raise RuntimeError('Target is not Python MAIN')
         arguments = command[1:]
         while arguments and arguments[0] in {'-u', '-B', '-E', '-I', '-s', '-S', '-O', '-OO', '-q'}:
@@ -679,6 +713,57 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
                    for item in diagnostic.get('analysis', [])])
 
 
+def attach_analyses(client, symbols):
+    """Register only the transferred settings; never create or replace models."""
+    from common.market_analysis.configuration import decodeConfiguration
+    from common.neural_networks.model_store import loadInferenceData
+    from paper_models import _guard
+    if attach_target('analysis_attach') is None or client.mode != 'analysis_attach':
+        raise ValueError('Analysis attachment requires explicit fresh attachment authorization')
+    plan = [('PAPER_'+symbol, symbol, f'PAPER_A{index:02d}')
+            for index, symbol in enumerate(symbols, 1)]
+    plan.append(('MEASUREMENT_RKLB_ANALYSIS', 'RKLBUSDT', 'SMA20'))
+    configurations, models = {}, set()
+
+    def inspect(value):
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if (str(key).endswith('NeuralNetworkCode') or key == 'nnCode') and item is not None:
+                    if not isinstance(item, str) or not item:
+                        raise ValueError('Transferred neural model identity is invalid')
+                    models.add(item)
+                inspect(item)
+        elif isinstance(value, list):
+            for item in value:
+                inspect(item)
+
+    for _, _, name in plan:
+        path = ROOT / 'sys/data/live/core/tm/cac' / (name+'.cac')
+        raw = json.loads(path.read_text(encoding='utf-8'))
+        configurations[name] = decodeConfiguration(raw, allowExecutionMode=True)
+        inspect(configurations[name])
+    for name in sorted(models):
+        if loadInferenceData(ROOT, name) is None:
+            raise RuntimeError('A transferred neural model is missing; no generation attempted')
+    state = _guard(client, symbols)
+    if state.get('analysis') or state.get('analysisConfigurations'):
+        raise RuntimeError('Fresh attachment requires empty paper analysis registrations')
+    # All files and model snapshots are validated before the first IPC mutation.
+    for code, symbol, name in plan:
+        _guard(client, symbols)
+        result = client.call('addCurrencyAnalysisConfiguration',
+                             currencyAnalysisConfigurationCode=name,
+                             currencyAnalysisConfiguration=configurations[name])
+        if result.get('result') is not True:
+            raise RuntimeError('Transferred analysis configuration registration rejected; no retry')
+        result = client.call('addCurrencyAnalysis', currencySymbol=symbol,
+                             currencyAnalysisCode=code, currencyAnalysisConfigurationCode=name)
+        if result.get('result') is not True:
+            raise RuntimeError('Transferred analysis registration rejected; no retry')
+        emit('paper_analysis_attached', code=code, symbol=symbol, configurationCode=name,
+             modelsGenerated=False)
+
+
 def scale(client):
     status = analyzer_status(client)
     if status.get('busy') or status.get('placement', {}).get('busy'):
@@ -773,6 +858,67 @@ class CombinedMeasurementMonitorTests(unittest.TestCase):
 
 
 class LivePaperTests(unittest.TestCase):
+    def test_fresh_attachment_authorization_is_explicit_and_bounded(self):
+        environment = dict(ATM_PAPER_CONFIRM_ATTACH='confirm', ATM_MULTI_EXTRA_RKLB='confirm',
+                           ATM_PAPER_TARGET_PID='20', ATM_PAPER_TARGET_CREATED='100')
+        for mode in ATTACH_MODES:
+            self.assertEqual(attach_target(mode, environment),
+                             dict(main=20, created=100.0, selection_count=50))
+        for mode in ('monitor', 'account_status', 'resume_virtual_only', 'model_prepare', 'analysis_configure'):
+            with self.subTest(mode=mode), self.assertRaises(ValueError):
+                attach_target(mode, environment)
+        for changes in ({'ATM_PAPER_CONFIRM_ATTACH': ''}, {'ATM_MULTI_EXTRA_RKLB': ''},
+                        {'ATM_PAPER_TARGET_PID': '0'}, {'ATM_PAPER_TARGET_PID': '1.5'},
+                        {'ATM_PAPER_TARGET_CREATED': 'nan'},
+                        {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                attach_target('accounts', dict(environment, **changes))
+        for missing in ('ATM_PAPER_TARGET_PID', 'ATM_PAPER_TARGET_CREATED'):
+            incomplete = dict(environment)
+            incomplete.pop(missing)
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                attach_target('accounts', incomplete)
+        self.assertIsNone(attach_target('status', {}))
+
+    def test_fresh_attachment_requires_exact_fifty_plus_rklb_collection(self):
+        symbols = ['T%02dUSDT' % index for index in range(50)]
+        settings = {symbol: dict(collectingStream=True, collectingHistorical=True) for symbol in symbols}
+        environment = dict(ATM_PAPER_CONFIRM_ATTACH='confirm', ATM_MULTI_EXTRA_RKLB='confirm')
+        for mode in ATTACH_MODES:
+            self.assertFalse(collection_matches(settings, symbols, mode, environment))
+        settings['RKLBUSDT'] = dict(collectingStream=True, collectingHistorical=True)
+        for mode in ATTACH_MODES:
+            self.assertTrue(collection_matches(settings, symbols, mode, environment))
+        settings['RKLBUSDT']['collectingHistorical'] = False
+        self.assertFalse(collection_matches(settings, symbols, 'accounts', environment))
+        settings['RKLBUSDT']['collectingHistorical'] = True
+        settings['EXTRAUSDT'] = dict(collectingStream=True, collectingHistorical=True)
+        self.assertFalse(collection_matches(settings, symbols, 'accounts', environment))
+        observation = dict(ATM_MULTI_EXTRA_RKLB='confirm')
+        settings.pop('EXTRAUSDT')
+        self.assertTrue(collection_matches(settings, symbols, 'monitor', observation))
+        settings.pop('RKLBUSDT')
+        self.assertTrue(collection_matches(settings, symbols, 'monitor', observation))
+        with self.assertRaises(ValueError):
+            collection_matches(settings, symbols, 'accounts', observation)
+
+    def test_linux_main_requires_python_executable_prefix(self):
+        from types import SimpleNamespace
+        client = LiveClient.__new__(LiveClient)
+        client.created = 100.0
+        client.process = Mock()
+        client.process.is_running.return_value = True
+        client.process.create_time.return_value = 100.0
+        with patch.dict(LiveClient.validate.__globals__, os=SimpleNamespace(name='posix')):
+            for executable in ('123', '3.12', 'notpython3'):
+                client.process.cmdline.return_value = [executable]
+                with self.subTest(executable=executable), self.assertRaisesRegex(RuntimeError, '^Target is not Python MAIN$'):
+                    client.validate()
+            for executable in ('python', 'python3', 'python3.12'):
+                client.process.cmdline.return_value = [executable]
+                with self.subTest(executable=executable), self.assertRaisesRegex(RuntimeError, '^Target script unavailable$'):
+                    client.validate()
+
     def test_virtual_resume_explicit_target_and_request_limits(self):
         environment = dict(ATM_PAPER_CONFIRM_VIRTUAL_RESUME='confirm',
                            ATM_PAPER_TARGET_PID='20', ATM_PAPER_TARGET_CREATED='100')
@@ -1021,7 +1167,7 @@ class LivePaperTests(unittest.TestCase):
                 raise ValueError('Unknown ATM_PAPER_MODE')
             if mode == 'resume_virtual_only':
                 virtual_resume_target()
-            else:
+            elif attach_target(mode) is None:
                 manual_target(mode)
             allow_mixed_read_only = mixed_observation(mode)
             symbols = selection()
@@ -1036,6 +1182,8 @@ class LivePaperTests(unittest.TestCase):
                                 allow_mixed_read_only=allow_mixed_read_only)
             if mode == 'scale':
                 scale(client)
+            elif mode == 'analysis_attach':
+                attach_analyses(client, symbols)
             elif mode in ('model_prepare', 'analysis_configure', 'analysis_status'):
                 from paper_models import run_models
                 limit = int(os.environ.get('ATM_PAPER_LIMIT', '1'))

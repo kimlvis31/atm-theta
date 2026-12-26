@@ -20,7 +20,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import test_live_paper as paper
-from paper_accounts import _dpapi, PaperSafetyError
+from paper_accounts import _ProtectedFile, PaperSafetyError
 
 ROOT = Path(__file__).resolve().parents[2]
 ACCOUNT = 'ATM_PAPER_04'
@@ -72,9 +72,11 @@ class Receipt:
         directory = ROOT / 'logs/live/core'
         if not directory.is_dir():
             raise PaperSafetyError('Existing authorized log directory required')
-        self.path = directory / 'measurement_paper04.dpapi'
         try:
-            self.state = json.loads(_dpapi(self.path.read_bytes(), decrypt=True)) if self.path.exists() else {
+            self.storage = _ProtectedFile(directory / 'measurement_paper04.dpapi')
+            self.path = self.storage.path
+            protected = self.storage.read()
+            self.state = json.loads(protected) if protected is not None else {
                 'version': 1, 'id': ACCOUNT, 'steps': {}, 'password': secrets.token_urlsafe(32)}
         except Exception:
             raise PaperSafetyError('Protected receipt unavailable; manual review required') from None
@@ -82,11 +84,7 @@ class Receipt:
             raise PaperSafetyError('Receipt identity mismatch')
 
     def save(self):
-        protected = _dpapi(json.dumps(self.state).encode('utf-8'))
-        with self.path.open('wb') as stream:
-            stream.write(protected)
-            stream.flush()
-            os.fsync(stream.fileno())
+        self.storage.write(json.dumps(self.state).encode('utf-8'))
 
     def begin(self, name):
         if name in self.state['steps']:
