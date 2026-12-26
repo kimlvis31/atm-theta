@@ -16,6 +16,8 @@ ATM_PAPER_CONFIRM_VIRTUAL_RESUME=confirm; the mixed observation flag is forbidde
 ATM_PAPER_MONITOR_MEASUREMENT=confirm adds guarded virtual04 observation to the
 same monitor client; mixed-read confirmation and ATM_MULTI_EXTRA_RKLB=confirm
 are required. Do not run the separate virtual04 monitor concurrently.
+ATM_PAPER_INSPECTION=confirm additionally persists sanitized 30-second Linux
+samples in logs/live/core/paper_samples_YYYYMMDD.jsonl with singleton ownership.
 
 Fresh Linux attachment requires ATM_PAPER_CONFIRM_ATTACH=confirm,
 ATM_MULTI_EXTRA_RKLB=confirm and the explicit PID/time pair. Only status, scale,
@@ -34,7 +36,7 @@ from pathlib import Path
 import queue
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, mock_open, patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +63,7 @@ def measurement_observation(mode, environment=None):
     return True
 
 
-def measurement_monitor_sample(client, token=None):
+def measurement_monitor_sample(client, token=None, *, state_sink=None):
     from test_live_measurement_paper import guarded_status, emit_status
     state = client.call('getMeasurementPaperStatus')
     if not isinstance(state, dict) or state.get('result') is not True:
@@ -70,9 +72,13 @@ def measurement_monitor_sample(client, token=None):
         if token is not None:
             raise RuntimeError('Previously observed virtual04 disappeared')
         emit_status({'exists': False})
+        if state_sink is not None:
+            state_sink(state)
         return None
     guarded_status(state, token=token)
     emit_status(state)
+    if state_sink is not None:
+        state_sink(state)
     return state['runtimeToken']
 
 
@@ -308,7 +314,8 @@ def safe_error(error):
     while trace is not None and trace.tb_next is not None:
         trace = trace.tb_next
     reason = 'Raw error text omitted'
-    if trace is not None and Path(trace.tb_frame.f_code.co_filename).resolve() == Path(__file__).resolve():
+    safe_sources = {Path(__file__).resolve(), Path(__file__).resolve().with_name('paper_sampling.py')}
+    if trace is not None and Path(trace.tb_frame.f_code.co_filename).resolve() in safe_sources:
         message = str(error)
         if type(error) in (RuntimeError, ValueError) and message in trace.tb_frame.f_code.co_consts and len(message) <= 180:
             reason = message
@@ -711,6 +718,7 @@ def monitor_sample(client, symbols, analyzer, missing_samples=0, completed_sampl
                      'paperTimingSampleIntervalMinutes',
                      'latestOutputTimestamp', 'averageAnalysisGenerationTime_ns')}
                    for item in diagnostic.get('analysis', [])])
+    return diagnostic
 
 
 def attach_analyses(client, symbols):
@@ -855,6 +863,142 @@ class CombinedMeasurementMonitorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             # The shared guarded_status rejects any changed account identity.
             measurement_monitor_sample(client, 'OTHER_RUNTIME_TOKEN')
+
+
+class PaperInspectionTests(unittest.TestCase):
+    def environment(self):
+        return dict(ATM_PAPER='confirm', ATM_PAPER_INSPECTION='confirm',
+                    ATM_PAPER_MONITOR_MEASUREMENT='confirm',
+                    ATM_PAPER_ALLOW_MIXED_READ_ONLY='confirm', ATM_MULTI_EXTRA_RKLB='confirm')
+
+    def test_inspection_requires_linux_and_all_existing_read_only_guards(self):
+        from paper_sampling import inspection_enabled
+        with patch('paper_sampling.sys.platform', 'linux'):
+            self.assertFalse(inspection_enabled('monitor', {}))
+            self.assertTrue(inspection_enabled('monitor', self.environment()))
+            for key in self.environment():
+                environment = self.environment()
+                environment[key] = 'no'
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    inspection_enabled('monitor', environment)
+            for mode in ('account_status', 'accounts', 'resume_virtual_only'):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    inspection_enabled(mode, self.environment())
+            for extra in ({'ATM_MEASUREMENT_PAPER': 'confirm'}, {'ATM_PAPER_MONITOR_INTERVAL': '5'}):
+                with self.assertRaises(ValueError):
+                    inspection_enabled('monitor', dict(self.environment(), **extra))
+        with patch('paper_sampling.sys.platform', 'win32'), self.assertRaises(ValueError):
+            inspection_enabled('monitor', self.environment())
+
+    def sampler(self):
+        from paper_sampling import PaperSampler
+        sampler = PaperSampler.__new__(PaperSampler)
+        sampler.directory = ROOT / 'logs/live/core'
+        sampler.pid, sampler.created, sampler.symbols = 123, 100.0, {'XRPUSDT', 'RKLBUSDT'}
+        sampler.resources = Mock()
+        sampler.resources.sample.return_value = {'host': {'cpuPercent': None}}
+        sampler.budget = Mock(return_value=123)
+        return sampler
+
+    def test_daily_record_is_sanitized_and_durable_without_creating_test_files(self):
+        sampler = self.sampler()
+        account = {'id': 'ATM_PAPER_01', 'virtual': True, 'tradeStatus': True, 'status': 'ACTIVE',
+                   'assets': {'USDT': {'walletBalance': 12345}}, 'password': 'PRIVATE_PASSWORD',
+                   'positions': {'XRPUSDT': {'quantity': 1, 'tradeStatus': True,
+                       'pendingHandlers': 2, 'orderRequestPending': True, 'entryPrice': 98765}}}
+        diagnostic = {'accounts': {'items': [account]}, 'analysis': [{'code': 'PAPER_XRPUSDT',
+            'symbol': 'XRPUSDT', 'analyzer': 'ANALYZER3', 'status': 'ANALYZING',
+            'chronologicalStatus': 'current', 'lastReceived': 120,
+            'latestOutputTimestamp': 120, 'paperReceived_ns': 181000000000,
+            'paperEarlierReceived_ns': (121000000000, 61000000000),
+            'nna': [{'value': 1}, {'value': float('nan')}], 'nnaReady': False,
+            'missingGeneralIndicators': ['0_DMIxADX_0', 'PRIVATE_KEY'],
+            'strategyInputsReady': {'MMACDDEFAULT': False, 'PRIVATE_KEY': True},
+            'paperTiming': {'openTime': 120, 'generation_ms': float('nan'),
+                'dataTypes': {'K': {'apiToAnalyzer_ms': 3, 'password': 'PRIVATE_KEY'}},
+                'password': 'PRIVATE_KEY'}, 'apiKey': 'PRIVATE_KEY'}]}
+        measurement = {'exists': True, 'status': 'ACTIVE', 'runtimeToken': 'PRIVATE_TOKEN',
+            'assets': {'USDT': {'walletBalance': 54321}}, 'positions': {},
+            'measurement': {'armed': False, 'risk_halted': True,
+                'virtual_observations': {'requests': 7, 'fees': 123, 'realized_profit': 456}}}
+        with patch('pathlib.Path.open', mock_open()) as opened, \
+                patch('pathlib.Path.exists', return_value=False), \
+                patch('paper_sampling.time.time', return_value=1767225601), \
+                patch('paper_sampling.os.fsync') as synced:
+            sampler.record(Mock(), outcome='ok', reason='sample', missing=1, completed=2,
+                analyzer={'nAnalyzers': 10, 'nRunningAnalyzers': 9},
+                diagnostic=diagnostic, measurement=measurement)
+        encoded = opened.return_value.write.call_args.args[0]
+        report = json.loads(encoded)
+        self.assertEqual(report['epoch'], 1767225600)
+        self.assertEqual(report['observedEpochSeconds'], 1767225601)
+        self.assertEqual(report['accounts'][0]['nPendingHandlers'], 2)
+        self.assertEqual(report['accounts'][0]['pendingSymbols'], ['XRPUSDT'])
+        self.assertIsNone(report['accounts'][1]['nOpenPositions'])
+        self.assertEqual(report['analysis'][0]['paperEarlierReceived_ns'], [121000000000, 61000000000])
+        self.assertEqual(report['analysis'][0]['nnaValueReadyCount'], 1)
+        self.assertEqual(report['analysis'][0]['missingGeneralIndicators'], ['0_DMIxADX_0'])
+        self.assertIsNone(report['analysis'][0]['paperTiming']['generation_ms'])
+        self.assertEqual(report['measurement']['observations']['requests'], 7)
+        for forbidden in (b'PRIVATE', b'walletBalance', b'entryPrice', b'realized_profit', b'fees'):
+            self.assertNotIn(forbidden, encoded)
+        synced.assert_called_once()
+        opened.return_value.flush.assert_called_once()
+        self.assertEqual(account['assets']['USDT']['walletBalance'], 12345)
+
+    def test_budget_refuses_append_and_keeps_existing_data(self):
+        from paper_sampling import MAX_LOGS
+        sampler = self.sampler()
+        sampler.budget.return_value = MAX_LOGS
+        with patch('pathlib.Path.open', mock_open()) as opened, \
+                patch('pathlib.Path.exists', return_value=False), self.assertRaisesRegex(RuntimeError, 'budget'):
+            sampler.record(Mock(), outcome='skipped', reason='read_only_query_timeout', missing=1, completed=0)
+        opened.assert_not_called()
+        sampler.budget.return_value = 0
+        with patch('pathlib.Path.open', mock_open()) as opened, \
+                patch('pathlib.Path.exists', return_value=True), \
+                patch('pathlib.Path.stat', return_value=Mock(st_size=512*1024*1024)), \
+                self.assertRaisesRegex(RuntimeError, 'budget'):
+            sampler.record(Mock(), outcome='skipped', reason='read_only_query_timeout', missing=1, completed=0)
+        opened.assert_not_called()
+
+    def test_singleton_contention_closes_only_own_handle(self):
+        from paper_sampling import PaperSampler
+        fcntl = Mock(LOCK_EX=2, LOCK_NB=4)
+        fcntl.flock.side_effect = BlockingIOError()
+        with patch.dict('sys.modules', {'fcntl': fcntl}), \
+                patch('pathlib.Path.is_dir', return_value=True), \
+                patch('pathlib.Path.open', mock_open()) as opened, \
+                self.assertRaisesRegex(RuntimeError, 'singleton'):
+            PaperSampler(ROOT, 1, 100, ['XRPUSDT'], Mock())
+        fcntl.flock.assert_called_once()
+        opened.return_value.close.assert_called_once()
+
+    def test_process_cpu_delta_and_unavailable_gpu_are_explicit(self):
+        from paper_sampling import Resources
+        process = MagicMock()
+        process.pid = 1
+        process.create_time.return_value = 100.0
+        process.children.return_value = []
+        process.cpu_times.side_effect = [Mock(user=1.0, system=0.0), Mock(user=3.0, system=0.0)]
+        process.memory_info.return_value = Mock(rss=200)
+        process.memory_full_info.return_value = Mock(uss=100)
+        psutil = Mock()
+        psutil.Error = RuntimeError
+        psutil.virtual_memory.return_value = Mock(total=1000, used=500, percent=50)
+        psutil.cpu_percent.return_value = 33
+        psutil.sensors_temperatures.return_value = {}
+        client = Mock(process=process, psutil=psutil, pid=1, created=100.0)
+        resources = Resources()
+        with patch('paper_sampling.time.monotonic', side_effect=[10, 12]), \
+                patch('paper_sampling.subprocess.run', side_effect=FileNotFoundError):
+            first, second = resources.sample(client), resources.sample(client)
+        self.assertIsNone(first['host']['cpuPercent'])
+        self.assertIsNone(first['processes'][0]['cpuPercent'])
+        self.assertEqual(second['host']['cpuPercent'], 33)
+        self.assertEqual(second['processes'][0]['cpuPercent'], 100)
+        self.assertEqual(second['processes'][0]['privateBytes'], 100)
+        self.assertEqual(second['gpu'], {'status': 'unavailable', 'devices': []})
 
 
 class LivePaperTests(unittest.TestCase):
@@ -1156,6 +1300,7 @@ class LivePaperTests(unittest.TestCase):
         if os.environ.get('ATM_PAPER') != 'confirm':
             self.skipTest('ATM_PAPER=confirm required')
         client = None
+        sampler = None
         mode = os.environ.get('ATM_PAPER_MODE', 'status')
         started = time.monotonic()
         operation = 'input_validation'
@@ -1170,6 +1315,8 @@ class LivePaperTests(unittest.TestCase):
             elif attach_target(mode) is None:
                 manual_target(mode)
             allow_mixed_read_only = mixed_observation(mode)
+            from paper_sampling import inspection_enabled, PaperSampler
+            inspect = inspection_enabled(mode)
             symbols = selection()
             if mode == 'preflight':
                 from paper_accounts import run_accounts
@@ -1180,6 +1327,8 @@ class LivePaperTests(unittest.TestCase):
             stage = 'initial target/config validation and IPC setup'
             client = LiveClient(symbols, connect=mode != 'monitor', mode=mode,
                                 allow_mixed_read_only=allow_mixed_read_only)
+            if inspect:
+                sampler = PaperSampler(ROOT, client.pid, client.created, symbols, log_bytes)
             if mode == 'scale':
                 scale(client)
             elif mode == 'analysis_attach':
@@ -1248,17 +1397,25 @@ class LivePaperTests(unittest.TestCase):
                                  skip_reason='checked_loopback_gui_listener_contention',
                                  next_sample_delay_seconds=interval, mutation_retry=False,
                                  **safe_error(error))
+                            if sampler is not None:
+                                sampler.record(client, outcome='skipped', reason='checked_loopback_gui_listener_contention',
+                                               missing=missing_samples, completed=completed_samples)
+                                next_sample = time.monotonic() + interval - time.time() % interval
                             continue
                         if (client.pid, client.created) != identity:
                             raise RuntimeError('Monitor target launch identity changed')
                     operation = 'monitor_sample'
                     sample_started = time.monotonic()
+                    diagnostic, analyzer, measurement = None, None, None
                     try:
                         analyzer = analyzer_status(client)
-                        monitor_sample(client, symbols, analyzer, missing_samples, completed_samples,
-                                       allow_mixed_read_only=allow_mixed_read_only)
+                        diagnostic = monitor_sample(client, symbols, analyzer, missing_samples, completed_samples,
+                                                    allow_mixed_read_only=allow_mixed_read_only)
                         if client.observe_measurement:
-                            measurement_token = measurement_monitor_sample(client, measurement_token)
+                            evidence = []
+                            measurement_token = measurement_monitor_sample(client, measurement_token,
+                                state_sink=evidence.append if sampler is not None else None)
+                            measurement = evidence[0] if evidence else None
                     except ReadOnlyQueryTimeout as error:
                         if client.attempted_mutations != 0:
                             raise
@@ -1277,6 +1434,12 @@ class LivePaperTests(unittest.TestCase):
                              sample_elapsed_ms=(time.monotonic()-sample_started)*1000,
                              next_sample_delay_seconds=interval, mutation_retry=False,
                              **safe_error(error))
+                        if sampler is not None:
+                            sampler.record(client, outcome='skipped', reason='read_only_query_timeout',
+                                missing=missing_samples, completed=completed_samples,
+                                elapsed=(time.monotonic()-sample_started)*1000,
+                                analyzer=analyzer, diagnostic=diagnostic, measurement=measurement)
+                            next_sample = time.monotonic() + interval - time.time() % interval
                         continue
                     completed_samples += 1
                     emit('paper_monitor_sample_timing', sample_elapsed_ms=(time.monotonic()-sample_started)*1000,
@@ -1284,7 +1447,13 @@ class LivePaperTests(unittest.TestCase):
                     # Yield the live-gui listener between low-load samples so a
                     # separate explicit controller can inspect or stop paper trading.
                     client.close()
+                    if sampler is not None:
+                        sampler.record(client, outcome='ok', reason='sample', missing=missing_samples,
+                            completed=completed_samples, elapsed=(time.monotonic()-sample_started)*1000,
+                            analyzer=analyzer, diagnostic=diagnostic, measurement=measurement)
                     next_sample = time.monotonic() + interval
+                    if sampler is not None:
+                        next_sample -= time.time() % interval
             else:
                 analyzer_status(client)
             emit('paper_run_complete', mode=mode, pid=client.pid,
@@ -1292,6 +1461,13 @@ class LivePaperTests(unittest.TestCase):
                  missing_samples=missing_samples, completed_samples=completed_samples,
                  elapsed_seconds=time.monotonic()-started, shutdown=False)
         except Exception as error:
+            if sampler is not None and client is not None:
+                client.close()
+                try:
+                    sampler.record(client, outcome='failure', reason='monitor_failure',
+                                   missing=missing_samples, completed=completed_samples)
+                except Exception:
+                    emit('paper_inspection_write_error', reason='bounded_sample_unavailable', retry=False)
             if (mode == 'monitor' and client is not None and isinstance(error, client.psutil.NoSuchProcess) and
                     getattr(error, 'pid', None) == client.pid and not client.process.is_running()):
                 emit('paper_monitor_complete', pid=client.pid, reason='original_target_exited',
@@ -1307,3 +1483,5 @@ class LivePaperTests(unittest.TestCase):
         finally:
             if client is not None:
                 client.close()
+            if sampler is not None:
+                sampler.close()

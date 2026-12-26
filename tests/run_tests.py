@@ -28,6 +28,8 @@ TEST_MODULES = {
     'test_inspection_logs': Path('live/test_inspection_logs.py'),
     'test_inspection_market': Path('live/test_inspection_market.py'),
     'test_collection_inspection': Path('live/test_collection_inspection.py'),
+    'test_paper_inspection': Path('live/test_paper_inspection.py'),
+    'test_paper_decisions': Path('live/test_paper_decisions.py'),
     'test_analyzer_worker': Path('live/test_analyzer_worker.py'),
     'test_analyzer_control': Path('live/test_analyzer_control.py'),
     'test_analyzer_placement': Path('live/test_analyzer_placement.py'),

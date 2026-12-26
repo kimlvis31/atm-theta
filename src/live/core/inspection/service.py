@@ -10,6 +10,7 @@ from pathlib import Path
 
 from .logs import inspectLogs
 from .market import inspectMarket
+from .paper import inspectPaper
 from .runtime import inspectRuntime
 
 _ROW_BYTES = {'kline': 132, 'depth': 156, 'aggTrade': 105, 'metric': 81}
@@ -252,6 +253,14 @@ def _scan(root, start, end, state, mode):
               'checkpoint': {'previous': state['checkpoint'], 'current': state['checkpoint'], 'advanced': False},
               'logs': logs, 'market': market, 'runtime': runtime, 'rates': rates,
               'physical': physical, 'issues': issues, 'hourly': market.get('hourly', [])}
+    # Optional paper diagnostics cannot gate market completion or checkpoints.
+    try:
+        paper = json.loads(json.dumps(inspectPaper(root, start, end), allow_nan=False))
+        if type(paper) is not dict:
+            raise TypeError
+        report['paper'] = paper
+    except Exception as error:
+        report['paper'] = {'status': 'unavailable', 'errorType': type(error).__name__}
     return report, snapshot, complete
 
 
