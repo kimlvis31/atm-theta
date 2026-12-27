@@ -1,5 +1,6 @@
 """Bounded scalar-only checkpoints for the three virtual paper accounts."""
 from collections import OrderedDict
+import math
 import json
 import time
 from common.logs.logger import getLogger
@@ -28,6 +29,28 @@ _LIMIT = 4096
 _received = OrderedDict()
 _queued = OrderedDict()
 _rounds = {}
+_omissions = {}
+OMISSION_REASONS = ('missing_configuration', 'expired_missing_close', 'expired_price', 'expired_time',
+                    'missing_timing', 'missing_round', 'queued_after_round_start', 'invalid_chronology')
+OMISSION_FIELDS = ('deviation', 'delay_ms', 'queued_after_start_ms')
+_EVIDENCE_LIMIT = 8
+
+
+@_isolated
+def skip(account, symbol, opened, reason, **details):
+    if account not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') or reason not in OMISSION_REASONS:
+        return
+    state = _omissions.setdefault(account, {'counts': {}, 'evidence': [], 'omitted': 0})
+    state['counts'][reason] = state['counts'].get(reason, 0)+1
+    if len(state['evidence']) >= _EVIDENCE_LIMIT:
+        state['omitted'] += 1
+        return
+    row = {'symbol': symbol, 'openTime': opened, 'reason': reason}
+    for name in OMISSION_FIELDS:
+        value = details.get(name)
+        if type(value) in (int, float) and math.isfinite(value):
+            row[name] = value
+    state['evidence'].append(row)
 
 
 @_isolated
@@ -85,20 +108,23 @@ def take(account, symbol, analysis):
     row = _queued.pop((account, symbol, id(analysis)), None)
     state = _rounds.get(account)
     if row is None or state is None or row[:2] != (symbol, analysis['OPENTIME']):
+        skip(account, symbol, analysis['OPENTIME'], 'missing_round' if state is None else 'missing_timing')
         return None
-    return (row, state, time.perf_counter_ns())
+    return (row, state, time.perf_counter_ns(), account)
 
 
 @_isolated
 def decision(checkpoint, strategy_start, strategy_end):
     if checkpoint is None:
         return
-    row, state, popped = checkpoint
+    row, state, popped, account = checkpoint
     symbol, opened, received, sampled, queued = row
     deadline, started = state['deadline'], state['started']
     # The queue may have arrived after this timer round began. Such an event
     # has no valid sequential timer attribution and is deliberately unmeasured.
     if not received <= queued <= started <= state['snapshot'] <= state['update'] <= state['handling'] <= popped <= strategy_start <= strategy_end:
+        reason = 'queued_after_round_start' if queued > started else 'invalid_chronology'
+        skip(account, symbol, opened, reason, queued_after_start_ms=max(0, queued-started)/1e6)
         return
     before_due = max(0, min(deadline, started) - queued)
     after_due = started - queued - before_due
@@ -112,10 +138,15 @@ def decision(checkpoint, strategy_start, strategy_end):
 @_isolated
 def end(account):
     state = _rounds.pop(account, None)
-    if state is None or not state['rows']:
+    if state is None:
+        return None
+    omissions = _omissions.pop(account, None)
+    if not state['rows'] and omissions is None:
         return None
     payload = {'version': 1, 'unit': 'ns', 'priorAccount_ns': state['previous'],
                'priorAccountsOther_ns': state['snapshot']-state['started']-
                                         sum(elapsed for _, elapsed in state['previous']),
                'rows': state['rows']}
+    if omissions is not None:
+        payload['omissions'] = omissions
     return 'PaperDecisionTiming account=' + account + ' data=' + json.dumps(payload, separators=(',', ':'))

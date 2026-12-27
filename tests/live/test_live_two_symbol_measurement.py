@@ -7,6 +7,13 @@ Run only with tests/run_tests.py test_live_two_symbol_measurement.
 """
 from copy import deepcopy
 import json
+import os
+import platform
+import statistics
+import subprocess
+import time
+import types
+import unittest
 from pathlib import Path
 from collections import deque
 from unittest.mock import Mock, patch
@@ -219,6 +226,28 @@ class ProductionMeasurementStrategyTests(master.OfflineTests):
 
 
 class MeasurementControlTests(master.OfflineTests):
+    def test_entry_reservation_release_requires_confirmed_idle_current_slot(self):
+        guard = MeasurementControl()
+        current = positions()
+        guard.observe(0, 50.0, current, completed=0)
+        self.assertTrue(guard.resume(0, current))
+        guard.slot = 7
+        key = (guard.session, 7)
+        state = dict(entryKey=key, clearKey=('clear',), cancelKey=('cancel',))
+        current[SYMBOLS[1]]['_tradeHandlers'] = deque([{'strategyID': TYPE}])
+        guard.release_entry_reservation(state, guard.snapshot(0, 0, SYMBOLS[1], current, True))
+        self.assertEqual(state['entryKey'], key)
+        current[SYMBOLS[1]]['_tradeHandlers'].clear()
+        guard.uncertain = True
+        guard.release_entry_reservation(state, guard.snapshot(0, 0, SYMBOLS[1], current, True))
+        self.assertEqual(state['entryKey'], key)
+        guard.uncertain = False
+        guard.release_entry_reservation(state, guard.snapshot(0, 0, SYMBOLS[1], current, True))
+        self.assertNotIn('entryKey', state)
+        self.assertEqual(guard.slot, 7)
+        self.assertEqual(state['clearKey'], ('clear',))
+        self.assertEqual(state['cancelKey'], ('cancel',))
+
     def guard(self, balance=50.0):
         guard, current = MeasurementControl(), positions()
         guard.observe(0, balance, current, completed=0)
@@ -303,12 +332,12 @@ class MeasurementControlTests(master.OfflineTests):
 
 
 class RealAccountMeasurementTests(master.OfflineTests):
-    def fixture(self):
+    def fixture(self, account_class=None):
         # Import classes only; no constructor, service owner, file writer or DB.
         from live.core.trading.accounts import account as production
         import test_strategy_execution as execution
         helper = execution.StrategyExecutionTests()
-        helper.Account = production.Account
+        helper.Account = production.Account if account_class is None else account_class
         account, template = helper.fixture()
         current = positions()
         for symbol, position in current.items():
@@ -331,6 +360,63 @@ class RealAccountMeasurementTests(master.OfflineTests):
         account._Account__accountStorage = Mock()
         account._Account__allocateBalance.return_value = 10.0
         return account, production
+
+    def test_expired_catchup_does_not_reserve_current_entry_slot(self):
+        account, production = self.fixture()
+        symbol = SYMBOLS[0]
+        current = account._Account__positions
+        guard = account._Account__measurementControl()
+        now = 1800000000
+        guard.observe(now, 50.0, current, completed=now)
+        self.assertTrue(guard.resume(now, current))
+        with patch.object(production.time, 'time', return_value=now):
+            timestamp = production.auxiliaries.getNextIntervalTickTimestamp(
+                intervalID=production.KLINTERVAL, timestamp=now, nTicks=0)
+            account._Account__handleAnalysisResult(symbol,
+                {'OPENTIME': timestamp-86400, 'KLINE_CLOSEPRICE': 1.0})
+            self.assertFalse(current[symbol]['_tradeHandlers'])
+            self.assertEqual(guard.slot, 0)
+            state = current[symbol]['tradeControlTracker'].get('strategyState', {}).get(TYPE, {})
+            self.assertNotIn('entryKey', state)
+            account._Account__handleAnalysisResult(symbol,
+                {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 1.0})
+            # Repeated evaluation before OCR retains exactly one pending entry.
+            account._Account__handleAnalysisResult(symbol,
+                {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 1.0})
+            self.assertEqual(len(current[symbol]['_tradeHandlers']), 1)
+            self.assertEqual(guard.slot, 0)
+            account._Account__processTradeHandlers()
+            self.assertEqual(guard.slot, 1)
+            self.assertEqual(len(account._Account__ipcA.matching('createOrder')), 1)
+
+    def test_discarded_entry_reservation_retries_same_slot_without_duplicate_request(self):
+        account, production = self.fixture()
+        symbol = SYMBOLS[0]
+        current = account._Account__positions
+        guard = account._Account__measurementControl()
+        now = 1800000000
+        guard.observe(now, 50.0, current, completed=now)
+        self.assertTrue(guard.resume(now, current))
+        with patch.object(production.time, 'time', return_value=now):
+            timestamp = production.auxiliaries.getNextIntervalTickTimestamp(
+                intervalID=production.KLINTERVAL, timestamp=now, nTicks=0)
+            analysis = {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 1.0}
+            account._Account__handleAnalysisResult(symbol, analysis)
+            current[symbol]['_tradeHandlers'][0]['expiration'] = now-1
+            account._Account__processTradeHandlers()
+            self.assertFalse(current[symbol]['_tradeHandlers'])
+            self.assertEqual(guard.slot, 0)
+            self.assertEqual(account._Account__ipcA.matching('createOrder'), [])
+            account._Account__handleAnalysisResult(symbol, analysis)
+            self.assertEqual(len(current[symbol]['_tradeHandlers']), 1)
+            account._Account__processTradeHandlers()
+            self.assertEqual(guard.slot, 1)
+            # The pending OCR and uncertain observations must retain protection.
+            account._Account__handleAnalysisResult(symbol, analysis)
+            guard.lock('synthetic_uncertain_response')
+            account._Account__handleAnalysisResult(symbol, analysis)
+            self.assertFalse(current[symbol]['_tradeHandlers'])
+            self.assertEqual(len(account._Account__ipcA.matching('createOrder')), 1)
 
     def test_actual_account_analysis_to_memory_ipc_and_post_only_rklb(self):
         account, production = self.fixture()
@@ -406,6 +492,74 @@ class RealAccountMeasurementTests(master.OfflineTests):
         self.assertTrue(guard.status()['risk_halted'])
         self.assertEqual(list(current[SYMBOLS[0]]['_tradeHandlers']), [foreign])
         self.assertEqual([h['type'] for h in current[SYMBOLS[1]]['_tradeHandlers']], ['CANCEL'])
+
+
+@unittest.skipUnless(os.environ.get('ATM_MEASUREMENT_BENCHMARK') == '1',
+                     'Opt in with ATM_MEASUREMENT_BENCHMARK=1')
+class MeasurementPairedTimingTests(master.OfflineTests):
+    fixture = RealAccountMeasurementTests.fixture
+    def test_paired_measurement_timing(self):
+        from live.core.trading.accounts import account as production
+        from common.trade_strat import strategy_loader
+        root = Path(__file__).resolve().parents[2]
+        baseline = {}
+        paths = {
+            'account': 'src/live/core/trading/accounts/account.py',
+            'guard': 'src/live/core/trading/accounts/measurement_control.py',
+            'strategy': 'sys/data/common/trading_strategies/two_symbol_measurement/strategy.py'}
+        for name, path in paths.items():
+            source = subprocess.check_output(
+                ['git', '--no-replace-objects', 'show', '3ee65f0:' + path], cwd=root)
+            module = types.ModuleType('measurement_baseline_' + name)
+            exec(compile(source, '<git-3ee65f0-' + name + '>', 'exec'), module.__dict__)
+            baseline[name] = module
+        implementations = {
+            'before': (baseline['account'].Account, baseline['guard'].MeasurementControl,
+                       baseline['strategy'].Strategy()),
+            'after': (production.Account, MeasurementControl, getStrategy(TYPE))}
+        samples = {name: {label: [] for label in implementations}
+                   for name in ('handler', 'account_to_ocr')}
+        now = 1800000000
+        pairs = 31
+        for pair in range(pairs+3):
+            for label in (('before', 'after') if pair % 2 == 0 else ('after', 'before')):
+                account_class, guard_class, strategy = implementations[label]
+                context = createTradingContext(SYMBOLS[0], now, {},
+                    {'USDT': {'walletBalance': 50.0, 'marginBalance': 50.0,
+                              'availableBalance': 50.0}}, positions())
+                tracker = {'slExited': None, 'strategyState': {
+                    TYPE: {'_measurement_control': control(now)}}}
+                started = time.perf_counter_ns()
+                handlers = evaluateStrategy(context, configuration(SYMBOLS[0]), tracker,
+                                            _strategy=strategy)
+                handler_ns = time.perf_counter_ns()-started
+                self.assertEqual(len(handlers), 1)
+                account, _ = self.fixture(account_class)
+                guard = guard_class()
+                account._Account__measurementGuard = guard
+                guard.observe(now, 50.0, account._Account__positions, completed=now)
+                self.assertTrue(guard.resume(now, account._Account__positions))
+                timestamp = production.auxiliaries.getNextIntervalTickTimestamp(
+                    intervalID=production.KLINTERVAL, timestamp=now, nTicks=0)
+                with patch.object(production.time, 'time', return_value=now), \
+                        patch.object(strategy_loader, 'getStrategy', return_value=strategy):
+                    started = time.perf_counter_ns()
+                    account._Account__handleAnalysisResult(SYMBOLS[0],
+                        {'OPENTIME': timestamp, 'KLINE_CLOSEPRICE': 1.0})
+                    account._Account__processTradeHandlers()
+                    account_ns = time.perf_counter_ns()-started
+                self.assertEqual(len(account._Account__ipcA.matching('createOrder')), 1)
+                self.assertEqual(guard.slot, 1)
+                if pair >= 3:
+                    samples['handler'][label].append(handler_ns/1000)
+                    samples['account_to_ocr'][label].append(account_ns/1000)
+        print(json.dumps({'benchmark': 'offline_measurement_paired', 'baseline': '3ee65f0',
+            'python': platform.python_version(), 'platform': platform.platform(),
+            'processor': platform.processor(), 'pairs': pairs, 'warmup_pairs': 3,
+            'unit': 'microseconds', 'synthetic_ipc': True,
+            'results': {name: {label: {'median': statistics.median(values),
+                'min': min(values), 'max': max(values)} for label, values in labels.items()}
+                for name, labels in samples.items()}}, sort_keys=True), flush=True)
 
 
 class MeasurementAnalysisTemplateTests(master.OfflineTests):

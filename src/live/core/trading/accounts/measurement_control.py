@@ -139,6 +139,14 @@ class MeasurementControl:
         self.owned.add(symbol)
         self.slot += 1
 
+    def release_entry_reservation(self, state, control):
+        # Evaluation reserves a key before an OCR exists. Only a fresh,
+        # account-wide idle observation proves that reservation never reached
+        # an outstanding handler/request. Actual OCR creation advances slot.
+        if (control['new_entry_allowed'] and
+                state.get('entryKey') == (self.session, self.slot)):
+            state.pop('entryKey')
+
     def resume(self, now, positions):
         if (self.received is None or not 0 <= now-self.received <= 10 or
                 self.balance is None or self.balance < 40 or

@@ -35,6 +35,9 @@ _MAX_LINE = 1024 * 1024
 _MAX_INCIDENTS = 200
 _FILL_LIMIT = 250000
 _FILL_PAGE = 64
+_OMISSION_REASONS = frozenset(('missing_configuration', 'expired_missing_close', 'expired_price', 'expired_time',
+                              'missing_timing', 'missing_round', 'queued_after_round_start', 'invalid_chronology'))
+_OMISSION_FIELDS = ('deviation', 'delay_ms', 'queued_after_start_ms')
 _OLD_OVERLAP = 300
 _BOUND_BYTES = 64 * 1024
 
@@ -171,7 +174,9 @@ def _parse(record, pending, stamp=None, key=None):
                 payload['version'] != 1 or payload.get('unit') != 'ns' or
                 not isinstance(payload.get('rows'), list)):
             raise ValueError('unsupported timing payload')
-        events = [{'time': stamp, 'account': account, 'kind': 'record'}]
+        # A diagnostics-only round must not increase the historical timing count.
+        events = ([{'time': stamp, 'account': account, 'kind': 'record'}]
+                  if payload['rows'] or 'omissions' not in payload else [])
         for row in payload['rows']:
             if (not isinstance(row, list) or len(row) != 13 or not isinstance(row[0], str) or
                     not _SYMBOL.fullmatch(row[0]) or not _number(row[1]) or type(row[2]) is not bool or
@@ -181,6 +186,33 @@ def _parse(record, pending, stamp=None, key=None):
                 continue
             # Only fixed-position, scalar allowlisted evidence enters the cache.
             events.append({'time': stamp, 'account': account, 'kind': 'decision', 'row': tuple(row)})
+        omissions = payload.get('omissions')
+        if omissions is not None:
+            if (account == _ACCOUNTS[3] or not isinstance(omissions, dict) or
+                    not isinstance(omissions.get('counts'), dict) or
+                    not isinstance(omissions.get('evidence'), list) or len(omissions['evidence']) > 8 or
+                    type(omissions.get('omitted')) is not int or omissions['omitted'] < 0):
+                raise ValueError('invalid omission payload')
+            counters = omissions['counts']
+            if any(reason not in _OMISSION_REASONS or type(value) is not int or value <= 0
+                   for reason, value in counters.items()):
+                raise ValueError('invalid omission counter')
+            evidence = []
+            for item in omissions['evidence']:
+                if (not isinstance(item, dict) or not isinstance(item.get('symbol'), str) or
+                        not _SYMBOL.fullmatch(item['symbol']) or not _number(item.get('openTime')) or
+                        item.get('reason') not in counters):
+                    raise ValueError('invalid omission evidence')
+                clean = {name: item[name] for name in ('symbol', 'openTime', 'reason')}
+                for name in _OMISSION_FIELDS:
+                    if name in item:
+                        value = item[name]
+                        if type(value) not in (int, float) or not math.isfinite(value):
+                            raise ValueError('invalid omission value')
+                        clean[name] = value
+                evidence.append(clean)
+            events.append({'time': stamp, 'account': account, 'kind': 'omissions',
+                           'counts': counters, 'evidence': evidence, 'omitted': omissions['omitted']})
         return events
     identity = _IDENTITY.search(text)
     account = identity[1] if identity else None
@@ -623,13 +655,22 @@ def inspectDecisions(root, start, end):
             'invalid_rows': measured['invalid_rows'],
             'unmeasured_decisions': None,
             'unavailable_reason': None if measured['count'] else ('account_not_instrumented' if account == _ACCOUNTS[3] else 'no_valid_timing_rows'),
-            'timings': timings}
+            'timings': timings, 'diagnostic_counts': {}, 'diagnostic_evidence': [],
+            'diagnostic_evidence_omitted': 0}
     for event in events:
         if event.get('excluded'):
             continue
         stamp = event['time']
         coverage['observed_start'] = stamp if coverage['observed_start'] is None else min(coverage['observed_start'], stamp)
         coverage['observed_end'] = stamp if coverage['observed_end'] is None else max(coverage['observed_end'], stamp)
+        if event['kind'] == 'omissions':
+            target = accounts[event['account']]
+            for reason, value in event['counts'].items():
+                target['diagnostic_counts'][reason] = target['diagnostic_counts'].get(reason, 0)+value
+            available = max(0, _MAX_INCIDENTS-len(target['diagnostic_evidence']))
+            target['diagnostic_evidence'].extend(dict(item, time=stamp) for item in event['evidence'][:available])
+            target['diagnostic_evidence_omitted'] += event['omitted']+max(0, len(event['evidence'])-available)
+            continue
         if event['kind'] in ('incident', 'validation_rejection'):
             counts[event['category']] += 1
             if event['kind'] == 'validation_rejection':

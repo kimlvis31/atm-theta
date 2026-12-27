@@ -96,6 +96,28 @@ class PaperDecisionTests(unittest.TestCase):
     def inspect(self, start=0, end=60):
         return decisions.inspectDecisions(Path('repo'), START+start, START+end)
 
+    def testBoundedOmissionsPreserveTimingCounts(self):
+        payload = dict(version=1, unit='ns', rows=[row()], omissions=dict(
+            counts={'expired_price': 2, 'queued_after_round_start': 1}, omitted=1,
+            evidence=[dict(symbol='ZILUSDT', openTime=START-60, reason='expired_price',
+                           deviation=.006, delay_ms=927.83, private='discard'),
+                      dict(symbol='BTCUSDT', openTime=START-60, reason='queued_after_round_start',
+                           queued_after_start_ms=2)]))
+        self.fs.put('2026-11-29.log', record(1, 'PaperDecisionTiming account=ATM_PAPER_01 data='+json.dumps(payload)))
+        result = self.inspect()['accounts']['ATM_PAPER_01']
+        self.assertEqual(result['measured_decisions'], 1)
+        self.assertEqual(result['timing_records'], 1)
+        self.assertEqual(result['diagnostic_counts'], payload['omissions']['counts'])
+        self.assertEqual(result['diagnostic_evidence_omitted'], 1)
+        self.assertNotIn('private', result['diagnostic_evidence'][0])
+        payload['rows'] = []
+        self.fs.put('2026-11-29.log', record(1, 'PaperDecisionTiming account=ATM_PAPER_01 data='+json.dumps(payload)))
+        decisions._CACHE.clear()
+        result = self.inspect()['accounts']['ATM_PAPER_01']
+        self.assertEqual(result['measured_decisions'], 0)
+        self.assertEqual(result['timing_records'], 0)
+        self.assertEqual(result['diagnostic_counts']['expired_price'], 2)
+
     def testWindowPhasesStatisticsAndUnknownFourthAccount(self):
         self.fs.put('2026-11-29.log', timing(-1)+timing(0, rows=[row(), row('XRPUSDT', 2, True)])+
                     timing(30, 'ATM_PAPER_02')+timing(60))

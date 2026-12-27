@@ -97,6 +97,75 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
+    def testZilThreeAccountPriceExpiryAndInBandTiming(self):
+        import json
+        from live.core import paper_timing
+
+        opened, symbol = 1798334580, 'ZILUSDT'
+        with mock.patch.dict(paper_timing._received, clear=True), \
+             mock.patch.dict(paper_timing._queued, clear=True), \
+             mock.patch.dict(paper_timing._rounds, clear=True), \
+             mock.patch.dict(paper_timing._omissions, clear=True), \
+             mock.patch.object(account.time, 'time', return_value=opened+60.95104):
+            for price, expired in ((.0009937, True), (.0010003, False)):
+                for index in range(1, 4):
+                    evaluate, args, _, _, output = decision(account, opened, paper_diagnostic=True)
+                    worker, analysis = evaluate.__self__, args[1]
+                    local_id = 'ATM_PAPER_0'+str(index)
+                    worker._Account__localID = local_id
+                    worker._Account__tmConfig = {'print_Warning': True}
+                    worker._Account__positions[symbol] = worker._Account__positions.pop(SYMBOL)
+                    worker._Account__positions[symbol]['currentPrice'] = price
+                    analysis['KLINE_CLOSEPRICE'] = .0010003
+                    with mock.patch.object(paper_timing.time, 'perf_counter_ns',
+                                           side_effect=[930000000, 960000000, 970000000,
+                                                        980000000, 990000000, 1000000000]):
+                        paper_timing.receive(analysis, symbol, 927830000, False)
+                        paper_timing.enqueue(local_id, symbol, analysis)
+                        paper_timing.begin(local_id, 950000000, 951040000, 955000000, [])
+                        paper_timing.update(local_id)
+                        paper_timing.handling(local_id)
+                        worker._Account__paperDecisionTiming = paper_timing.take(local_id, symbol, analysis)
+                        evaluate(symbol, analysis)
+                    payload = json.loads(paper_timing.end(local_id).split(' data=', 1)[1])
+                    self.assertFalse(output.errors)
+                    self.assertEqual(len(payload['rows']), 0 if expired else 1)
+                    if expired:
+                        self.assertEqual(payload['omissions']['counts'], {'expired_price': 1})
+                        evidence = payload['omissions']['evidence'][0]
+                        self.assertEqual((evidence['symbol'], evidence['openTime']), (symbol, opened))
+                        self.assertAlmostEqual(evidence['deviation'], abs(price/.0010003-1))
+                        self.assertAlmostEqual(evidence['delay_ms'], 951.04, places=2)
+                    else:
+                        self.assertNotIn('omissions', payload)
+
+    def testMissingTimingAndQueuedAfterRoundAreBounded(self):
+        import json
+        from live.core import paper_timing
+
+        local_id, analysis = 'ATM_PAPER_01', {'OPENTIME': 120}
+        with mock.patch.dict(paper_timing._received, clear=True), \
+             mock.patch.dict(paper_timing._queued, clear=True), \
+             mock.patch.dict(paper_timing._rounds, clear=True), \
+             mock.patch.dict(paper_timing._omissions, clear=True):
+            paper_timing.begin(local_id, 20, 20, 40, [])
+            self.assertIsNone(paper_timing.take(local_id, SYMBOL, analysis))
+            with mock.patch.object(paper_timing.time, 'perf_counter_ns', side_effect=[30, 50, 60, 70]):
+                paper_timing.receive(analysis, SYMBOL, 25, False)
+                paper_timing.enqueue(local_id, SYMBOL, analysis)
+                paper_timing.update(local_id)
+                paper_timing.handling(local_id)
+                checkpoint = paper_timing.take(local_id, SYMBOL, analysis)
+                paper_timing.decision(checkpoint, 80, 90)
+            for _ in range(20):
+                paper_timing.skip(local_id, SYMBOL, 120, 'expired_time', delay_ms=61000)
+            payload = json.loads(paper_timing.end(local_id).split(' data=', 1)[1])
+            self.assertEqual(payload['rows'], [])
+            self.assertEqual(payload['omissions']['counts'],
+                             {'missing_timing': 1, 'queued_after_round_start': 1, 'expired_time': 20})
+            self.assertEqual(len(payload['omissions']['evidence']), 8)
+            self.assertEqual(payload['omissions']['omitted'], 14)
+
     def testPaperCheckpointTimerAttributionAndActualAccountExclusion(self):
         import json
         from live.core import paper_timing
@@ -148,8 +217,13 @@ class StrategyIntegrationTests(unittest.TestCase):
         from common.trade_strat import strategy_loader
         from live.core import paper_timing
 
-        revision, pairs, count, active, batch = 'e49a88d', 40, 963, 50, 25
+        # Optional diagnostics-on comparison uses each revision's own timing module.
+        # The historical default comparison remains unchanged.
+        compare_diagnostics = os.environ.get('ATM_TM_CHECKPOINT_BASELINE') == '3ee65f0'
+        revision, pairs, count, active, batch = ('3ee65f0' if compare_diagnostics else 'e49a88d'), 40, 963, 50, 25
         sources = ((revision, original(account, revision)), ('current', account))
+        if compare_diagnostics:
+            sources[0][1].paper_timing = original(paper_timing, revision)
         strategy_loader.getStrategy('example_momentum')
         wall_time = time.time()
         timestamp = account.auxiliaries.getNextIntervalTickTimestamp(
@@ -210,8 +284,8 @@ class StrategyIntegrationTests(unittest.TestCase):
                                  crossWalletBalance=1000, availableBalance=1000)
                 for symbol in symbols[:batch]:
                     row = deepcopy(analysis)
-                    if module is account:
-                        paper_timing.receive(row, symbol, time.perf_counter_ns(), False)
+                    if module is account or compare_diagnostics:
+                        module.paper_timing.receive(row, symbol, time.perf_counter_ns(), False)
                     worker.onAnalysisGeneration('PAPER_TEST', symbol, row)
                 # Constructors are deliberately real but their setup outputs are
                 # not part of the measured/update output comparison.
@@ -251,20 +325,20 @@ class StrategyIntegrationTests(unittest.TestCase):
                         for worker, _ in workers:
                             local_id = worker._Account__localID
                             snapshot = time.perf_counter_ns()
-                            if module is account:
-                                paper_timing.begin(local_id, started, started, snapshot, previous)
+                            if module is account or compare_diagnostics:
+                                module.paper_timing.begin(local_id, started, started, snapshot, previous)
                                 if mode == 'analysis':
-                                    paper_timing.update(local_id)
-                                    paper_timing.handling(local_id)
+                                    module.paper_timing.update(local_id)
+                                    module.paper_timing.handling(local_id)
                             if mode == 'analysis':
                                 worker._Account__handleAnalysisResults()
                             else:
                                 worker.update(assets=asset_input, positions=position_input)
-                            if module is account:
-                                messages.append(paper_timing.end(local_id))
+                            if module is account or compare_diagnostics:
+                                messages.append(module.paper_timing.end(local_id))
                             previous.append((local_id, time.perf_counter_ns()-snapshot))
                         samples[label].append((time.perf_counter_ns()-started)/1e6)
-                        if module is account:
+                        if module is account or compare_diagnostics:
                             for index, message in enumerate(messages):
                                 self.assertIsNotNone(message)
                                 self.assertTrue(message.startswith('PaperDecisionTiming account=ATM_PAPER_0' +
@@ -323,6 +397,8 @@ class StrategyIntegrationTests(unittest.TestCase):
             manager = Accounts.__new__(Accounts)
             manager._Accounts__accounts = {w._Account__localID: w for w, _ in workers}
             manager._Accounts__activating = {}
+            manager._Accounts__aafActivating = {}
+            manager._Accounts__accountControlRequests = {}
             manager._Accounts__ipcA = mock.Mock()
             manager._Accounts__tmConfig = dict(print_Warning=True)
             manager._Accounts__logger = mock.Mock()

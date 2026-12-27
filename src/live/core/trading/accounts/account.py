@@ -1584,6 +1584,8 @@ class Account:
 
         #[2]: Trade Configuraion Check
         if tc is None: 
+            if self.__paperTimingEnabled():
+                paper_timing.skip(lID, symbol, la['OPENTIME'], 'missing_configuration')
             return
 
         #[3]: Analysis Result Expiration Check (Whether this was historical / current)
@@ -1595,12 +1597,28 @@ class Account:
         tsInterval_this = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  0)
         tsInterval_next = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  1)
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
+        if ar_expired and self.__paperTimingEnabled():
+            details = {'delay_ms': (t_current_s-la_openTime-KLINTERVAL_S)*1000}
+            if la_cp is None:
+                paper_timing.skip(lID, symbol, la_openTime, 'expired_missing_close', **details)
+            elif priceExpired:
+                paper_timing.skip(lID, symbol, la_openTime, 'expired_price',
+                                  deviation=abs(position['currentPrice']/la_cp-1), **details)
+            if la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next):
+                paper_timing.skip(lID, symbol, la_openTime, 'expired_time', **details)
 
         if tc.get('strategyType') == 'two_symbol_measurement':
+            # Historical catch-up cannot create an executable handler and must
+            # not reserve the current measurement slot.
+            if ar_expired:
+                return
             states = tcTracker.setdefault('strategyState', {})
             measurementState = states.setdefault('two_symbol_measurement', {})
-            measurementState['_measurement_control'] = self.__measurementControl().snapshot(
+            measurementGuard = self.__measurementControl()
+            measurementSnapshot = measurementGuard.snapshot(
                 time.time(), la_openTime, symbol, self.__positions, self.__measurementConfigured())
+            measurementGuard.release_entry_reservation(measurementState, measurementSnapshot)
+            measurementState['_measurement_control'] = measurementSnapshot
 
         #[4]: Strategy Evaluation
         checkpoint = getattr(self, '_Account__paperDecisionTiming', None) if not ar_expired else None
