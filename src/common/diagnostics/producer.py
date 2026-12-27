@@ -34,7 +34,7 @@ def _tags(tags):
 
 
 def _eventKey(name, trace, tags):
-    identity = tuple((key, tags[key]) for key in ('symbol', 'worker', 'component', 'stage', 'category')
+    identity = tuple((key, tags[key]) for key in ('symbol', 'worker', 'component', 'stage', 'category', 'device', 'backend')
                      if key in tags)
     return name, trace, identity
 

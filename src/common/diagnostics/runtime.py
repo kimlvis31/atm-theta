@@ -31,6 +31,8 @@ class Controller:
         self.closed = False
         self.complete = channel is None
         self.failure = None
+        self._lastPoll = 0
+        self._reported = None
 
     @property
     def status(self):
@@ -42,15 +44,33 @@ class Controller:
                 'storageDropped': channel.storageDropped.value if channel else 0,
                 'unsavedProducers': sum(channel.unsaved) if channel else 0,
                 'attachFailures': channel.attachFailures.value if channel else 0,
+                'activeProducers': sum(channel.inUse) if channel else 0,
                 'shutdownAcknowledged': bool(channel and channel.shutdownAck.is_set()),
                 'closed': self.closed, 'complete': self.complete, 'failure': self.failure}
+
+    def poll(self, notify = None):
+        if self.channel is None or self.closed or time.monotonic() - self._lastPoll < 1:
+            return
+        self._lastPoll = time.monotonic()
+        if self.process is not None and not self.process.is_alive():
+            self.channel.state.value = -1
+            self.failure = self.failure or 'collector_exited'
+        warning = self.failure
+        if self.channel.state.value < 0:
+            warning = warning or 'collector_unavailable'
+        elif self.channel.storageDropped.value:
+            warning = 'storage_records_dropped'
+        if warning and warning != self._reported:
+            self._reported = warning
+            if notify is not None:
+                notify(f'Diagnostics unavailable or incomplete: {warning}; business processing continues.')
 
     def close(self):
         if self.closed:
             return self.complete
         self.closed = True
         if self.channel is None:
-            return True
+            return self.complete
         from .producer import detach
         producerSaved = detach()
         timeout = self.channel.settings['shutdownTimeout_s']
@@ -71,6 +91,7 @@ class Controller:
                                  and self.process and not self.process.is_alive()
                                  and self.process.exitcode == 0
                                  and not any(self.channel.unsaved)
+                                 and not any(self.channel.inUse)
                                  and not self.channel.attachFailures.value
                                  and not self.channel.storageDropped.value)
             if not self.complete and self.failure is None:
@@ -103,15 +124,15 @@ def start(root, mode, settings = None):
     settings = normalize(settings)
     if not settings['enabled']:
         return Controller()
-    context = multiprocessing.get_context('spawn')
-    channel = Channel(context.Queue(maxsize = settings['queueSize']), settings,
-                      context.Value('i', 0, lock = False), context.Value('i', 0),
-                      context.Value('Q', 0),
-                      context.Array('b', 256, lock = False),
-                      context.Array('Q', 256, lock = False),
-                      context.Array('Q', 256, lock = False),
-                      context.Array('Q', 256, lock = False),
-                      context.Value('Q', 0, lock = False), context.Event())
+    try:
+        context = multiprocessing.get_context('spawn')
+        channel = _createChannel(context, settings)
+    except Exception as error:
+        controller = Controller()
+        controller.complete = False
+        controller.failure = 'ipc_allocation_' + type(error).__name__
+        _notify('start_failed', type(error).__name__)
+        return controller
     run = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + f'{time.time_ns() & ((1 << 48) - 1):012x}'
     process = context.Process(target = _collect, args = (str(Path(root).resolve()), mode, run, channel),
                               name = 'DIAGNOSTICS', daemon = True)
@@ -126,6 +147,17 @@ def start(root, mode, settings = None):
         # No exception message: operating system errors can contain private paths.
         _notify('start_failed', type(error).__name__)
     return controller
+
+
+def _createChannel(context, settings):
+    return Channel(context.Queue(maxsize = settings['queueSize']), settings,
+                      context.Value('i', 0, lock = False), context.Value('i', 0),
+                      context.Value('Q', 0),
+                      context.Array('b', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Value('Q', 0, lock = False), context.Event())
 
 
 def _notify(kind, error):

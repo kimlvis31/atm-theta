@@ -19,6 +19,7 @@ from common.runtime.core_startup import waitForManager, cleanupProcesses
 from common.runtime.loader import loadTradeManager
 from common.logs.logger import configureProducer, closeProducer, getLogger
 from common.logs.writer import CoreLogRuntime
+from common import diagnostics
 from common.cli.console import CoreConsole
 from live.core.market_analysis.analyzer_pool import AnalyzerPool, AnalyzerMailbox, MAX_ANALYZERS
 from live.core.exchange import binance_api
@@ -45,12 +46,13 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #PROCESSES ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
-def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, logQueue = None, logDropped = None, logLevel = 'INFO'):
+def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, logQueue = None, logDropped = None, logLevel = 'INFO', diagnosticsChannel = None):
     if logQueue is not None:
         configureProducer(logQueue, processType, logDropped, logLevel)
     ipcA = None
     analyzerPool = None
     try:
+        diagnostics.attach(diagnosticsChannel, processType)
         ipcA = CoreIPC(ipc.IPCAssistant(processType, ipc_Queues, programID = _PROGRAM_ID, socketConfig = socketConfig, remoteReady = False))
         #Wait until manager initialization command is given by MAIN
         while (ipcA.getPRD('MAIN', '_INITIALIZEMANAGER') != True): time.sleep(0.001)
@@ -92,6 +94,8 @@ def managerProcess(processType, ipc_Queues, socketConfig, analyzerProcesses, log
                     getLogger(__name__).error('Manager IPC shutdown is incomplete')
                 ipcA.processFARRs()
         finally:
+            if not diagnostics.detach():
+                getLogger(__name__).error('Final diagnostic aggregate was not confirmed saved')
             if logQueue is not None:
                 closeProducer()
 #PROCESSES END --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -121,6 +125,7 @@ def far_terminateProgram(*functionParams):
 #'__main__' Function
 if __name__ == "__main__":
     logRuntime = None
+    diagnosticsRuntime = None
     console = None
     ipcA = None
     ipc_Queues = {}
@@ -152,6 +157,7 @@ if __name__ == "__main__":
             exit()
         logRuntime = CoreLogRuntime(path_PROJECT, _PROGRAM_ID, programConfig.get('Logging'))
         logRuntime.start()
+        diagnosticsRuntime = diagnostics.start(path_PROJECT, 'live', programConfig.get('diagnostics'))
 
         #Multiprocessing uses the spawn context selected before log startup.
 
@@ -230,6 +236,8 @@ if __name__ == "__main__":
             managerParams = {'socketConfig': programConfig['IPC'], 'analyzerProcesses': _PROCESSES_ANALYZERS,
                              'logQueue': logRuntime.queue, 'logDropped': logRuntime.dropped,
                              'logLevel': programConfig.get('Logging', {}).get('level', 'INFO')}
+            if diagnosticsRuntime.channel is not None:
+                managerParams['diagnosticsChannel'] = diagnosticsRuntime.channel
             for processName in _PROCESSES_SUBS:
                 process = multiprocessing.Process(target = managerProcess, args = (processName, ipc_Queues), kwargs = managerParams, name = processName)
                 process.start()
@@ -267,7 +275,11 @@ if __name__ == "__main__":
         except Exception as e:
             print(termcolor.colored(" * Unable to start IPC socket listener\n *", 'red'), termcolor.colored(e, 'red'))
             raise
-        console = CoreConsole(path_PROJECT, _PROGRAM_ID, programConfig, ipcA, processes, far_terminateProgram)
+        consoleProcesses = dict(processes)
+        if diagnosticsRuntime.process is not None:
+            consoleProcesses['DIAGNOSTICS'] = diagnosticsRuntime.process
+        console = CoreConsole(path_PROJECT, _PROGRAM_ID, programConfig, ipcA, consoleProcesses, far_terminateProgram)
+        console.diagnosticsRuntime = diagnosticsRuntime
         console.start()
         coreStarted = True
         while (continueLoop == True):
@@ -275,6 +287,7 @@ if __name__ == "__main__":
             ipcA.processFARRs()
             console.process()
             logRuntime.processDiagnostics(console.notify)
+            diagnosticsRuntime.poll(console.notify)
             time.sleep(0.001)
     except KeyboardInterrupt:
         if logRuntime is not None:
@@ -338,8 +351,6 @@ if __name__ == "__main__":
                 for ipcQueue in ipc_Queues.values():
                     ipcQueue.cancel_join_thread()
                     ipcQueue.close()
-            if processLoopsStarted and resourcesStopped:
-                print(termcolor.colored("<Program Terminated!>", 'cyan'))
         except Exception as error:
             resourcesStopped = False
             getLogger(__name__).exception('Core resource cleanup failed')
@@ -347,6 +358,10 @@ if __name__ == "__main__":
                 logRuntime.consoleMessage(f'Core cleanup failed: {type(error).__name__}: {error}')
         finally:
             try:
+                if diagnosticsRuntime is not None and not diagnosticsRuntime.close():
+                    resourcesStopped = False
+                    if logRuntime is not None:
+                        logRuntime.consoleMessage(f'Diagnostics shutdown incomplete: {diagnosticsRuntime.status}')
                 if logRuntime is not None:
                     writerStopped = False
                     try:
@@ -364,4 +379,7 @@ if __name__ == "__main__":
                 if programIDMemory is not None and resourcesStopped:
                     programIDMemory.close()
                     programIDMemory.unlink()
+                if processLoopsStarted:
+                    message = '<Program Terminated!>' if resourcesStopped else '<Program shutdown incomplete; final diagnostics or resources unconfirmed>'
+                    print(termcolor.colored(message, 'cyan' if resourcesStopped else 'light_red'))
 #MAIN END -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------

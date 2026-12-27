@@ -384,6 +384,8 @@ class InferenceService:
         self._failures = 0
         self._failure_recorded = False
         self._last_error = None
+        from common import diagnostics
+        self._diagnosticsChannel = diagnostics.channel()
 
     def _launch(self):
         if self._process is not None:
@@ -396,11 +398,12 @@ class InferenceService:
         self._ready = self._context.RawValue('b', False)
         self._startup_deadline = time.monotonic() + _TIMEOUT
         self._failure_recorded = False
+        diagnosticParams = {'diagnosticsChannel': self._diagnosticsChannel} if self._diagnosticsChannel is not None else {}
         self._process = self._context.Process(target = _serve,
             args = (self.path_project, self.period_ms, self.adaptive, self._port, self._authkey,
                     self._generation.value, self._active, self._stats, self._history, self._ready, os.getpid(),
                     self.batch_mode, self.batch_settings, self._queue_history),
-            name = 'NNA-Inference-Service', daemon = True)
+            kwargs = diagnosticParams, name = 'NNA-Inference-Service', daemon = True)
         try:
             self._process.start()
         except Exception:
@@ -503,7 +506,8 @@ class InferenceService:
             self._active.value = False
             self._port.value = 0
             if self._process is not None:
-                self._process.join(timeout = 3)
+                diagnosticGrace = self._diagnosticsChannel.settings['shutdownTimeout_s'] if self._diagnosticsChannel is not None else 0
+                self._process.join(timeout = 3 + diagnosticGrace)
                 if self._process.is_alive():
                     self._process.terminate()
                     self._process.join(timeout = 2)
@@ -768,7 +772,19 @@ class _ModelProxy:
 
 
 def _serve(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid,
+           batch_mode = None, batch_settings = None, queue_history = None, diagnosticsChannel = None):
+    from common import diagnostics
+    diagnostics.attach(diagnosticsChannel, 'NNA_INFERENCE')
+    try:
+        return _serveBody(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history,
+                          ready, parentPid, batch_mode, batch_settings, queue_history)
+    finally:
+        diagnostics.detach()
+
+
+def _serveBody(path_project, period_ms, adaptive, port, authkey, generation, active, stats, history, ready, parentPid,
            batch_mode = None, batch_settings = None, queue_history = None):
+    from common import diagnostics
     import torch
     from common.neural_networks.inference import _resolveDevice, createInferenceModel
     from common.neural_networks.model_store import loadInferenceData
@@ -800,6 +816,8 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                 while not stop.is_set():
                     if connection.poll(timeout = 0.2):
                         request = connection.recv()
+                        if diagnostics.enabled():
+                            request['_diagnosticsReceived'] = time.monotonic()
                         request['_channel'] = channel
                         requests.put(request, timeout = 1)
                         request = None
@@ -907,6 +925,10 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
             groups = {}
             for request, owner, model in pending:
                 try:
+                    if request.get('_diagnosticsReceived') is not None:
+                        diagnostics.observe('inference.queue_wait_ms',
+                                            (time.monotonic() - request['_diagnosticsReceived']) * 1000,
+                                            device = device)
                     if not owner['active']:
                         raise InferenceServiceError('Inference owner was released')
                     if time.monotonic() >= request['deadline']:
@@ -960,6 +982,10 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                     started = time.perf_counter()
                     output = group[0][2]['model'].forward(inputs).detach().to(device = 'cpu').contiguous()
                     elapsed = time.perf_counter() - started
+                    diagnostics.observe('inference.compute_ms', elapsed * 1000, device = device)
+                    diagnostics.observe('inference.batch_size', int(inputs.shape[0]), device = device)
+                    diagnostics.observe('inference.samples', int(inputs.shape[0]), device = device)
+                    diagnostics.recover('inference.compute_failure', device = device)
                     if queueMode:
                         channel.record_success(group[0][1]['modelKey'], int(inputs.shape[0]))
                     with statsLock:
@@ -992,6 +1018,7 @@ def _serve(path_project, period_ms, adaptive, port, authkey, generation, active,
                                     vram_reserved_bytes = torch.cuda.memory_reserved())
                     updateStats(rss_bytes = _rssBytes())
                 except Exception as error:
+                    diagnostics.incident('inference.compute_failure', device = device, reason = type(error).__name__)
                     with statsLock:
                         stats[10] += len(group)
                     for request, owner, model in group:

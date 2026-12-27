@@ -135,7 +135,8 @@ class AnalyzerMailbox:
 
 
 def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generation,
-                    logQueue = None, logDropped = None, logLevel = 'INFO', inferenceEndpoint = None):
+                    logQueue = None, logDropped = None, logLevel = 'INFO', inferenceEndpoint = None,
+                    diagnosticsChannel = None):
     """Real spawn entrypoint; deliberately independent of live.core.main."""
     if logQueue is not None:
         configureProducer(logQueue, processName, logDropped, logLevel)
@@ -151,6 +152,8 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
         mailbox.cancel_join_thread()
     ipcA = None
     try:
+        from common import diagnostics
+        diagnostics.attach(diagnosticsChannel, processName)
         prepareCPUInference()
         from common.comm import ipc
         from common.comm.core_messaging import CoreIPC
@@ -185,6 +188,8 @@ def analyzerProcess(processName, ipcQueues, socketConfig, ready, stop, generatio
                     getLogger(__name__).error('Analyzer IPC shutdown is incomplete')
                 ipcA.processFARRs()
         finally:
+            if not diagnostics.detach():
+                getLogger(__name__).error('Final Analyzer diagnostic aggregate was not confirmed saved')
             if logQueue is not None:
                 closeProducer()
 
@@ -204,6 +209,8 @@ class AnalyzerPool:
         self.ipcA = None
         self.purges = {}
         self.logParams = {} if logQueue is None else {'logQueue': logQueue, 'logDropped': logDropped, 'logLevel': logLevel}
+        from common import diagnostics
+        self.diagnosticsChannel = diagnostics.channel()
         self.inferenceService = None
         if path_project is not None:
             from common.neural_networks.inference_service import InferenceService
@@ -276,6 +283,9 @@ class AnalyzerPool:
             generation = mailbox.activate()
             ready, stop = self.context.Event(), self.context.Event()
             parameters = self.logParams.copy()
+            # Test/custom process targets retain their established signature.
+            if self.processTarget is analyzerProcess and self.diagnosticsChannel is not None:
+                parameters['diagnosticsChannel'] = self.diagnosticsChannel
             if self.inferenceService is not None:
                 parameters['inferenceEndpoint'] = self.inferenceService.endpoint(int(name[8:]))
             process = self.context.Process(target = self.processTarget,
@@ -455,7 +465,8 @@ class AnalyzerPool:
                 for requestID in state['requests'].values():
                     self.ipcA.cancelFAR(requestID)
         self._stop(list(self.children))
-        deadline = time.monotonic() + self.stopTimeout_s
+        diagnosticGrace = self.diagnosticsChannel.settings['shutdownTimeout_s'] if self.diagnosticsChannel is not None else 0
+        deadline = time.monotonic() + self.stopTimeout_s + diagnosticGrace
         for child in self.children.values():
             child['process'].join(max(0, deadline - time.monotonic()))
         for child in self.children.values():

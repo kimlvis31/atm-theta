@@ -30,7 +30,7 @@ def finishSharedSave(state, accepted, release):
 
 class CoreShutdownTests(unittest.TestCase):
     def runCore(self, role, remoteFailure = False, duplicate = False, ipcStops = (True,), writerStops = True,
-                nSimulators = 1):
+                nSimulators = 1, diagnosticsStops = True):
         events, messages, children = [], [], []
         source = Path(__file__).resolve().parents[2] / 'src' / role / 'core' / 'main.py'
         tree = ast.parse(source.read_text(encoding = 'utf-8'))
@@ -88,6 +88,13 @@ class CoreShutdownTests(unittest.TestCase):
         runtime.start.side_effect = lambda: events.append('writer.start')
         runtime.shutdown.side_effect = lambda: events.append('writer.stop') or writerStops
         runtime.consoleMessage.side_effect = messages.append
+        diagnosticRuntime = mock.Mock(channel = None, process = None)
+        diagnosticRuntime.close.side_effect = lambda: events.append('diagnostics.stop') or diagnosticsStops
+        diagnosticRuntime.status = {'complete': diagnosticsStops}
+
+        def startDiagnostics(*args):
+            events.append('diagnostics.start')
+            return diagnosticRuntime
 
         def makeRuntime(*args):
             events.append('writer.construct')
@@ -105,6 +112,7 @@ class CoreShutdownTests(unittest.TestCase):
                      'loadProgramConfig': lambda *args: {'nAnalyzers': 1, 'nSimulators': nSimulators, 'SACMaxAttempts': 1,
                                                           'SACInterval_s': 0, 'IPC': {}},
                      'CoreLogRuntime': makeRuntime, 'CoreIPC': lambda value: value,
+                     'diagnostics': SimpleNamespace(start = startDiagnostics),
                      'CoreConsole': lambda *args: console, 'getLogger': lambda *args: mock.Mock(),
                      'ipc': SimpleNamespace(IPCAssistant = lambda *args, **kwargs: assistant),
                      'multiprocessing': SimpleNamespace(set_start_method = lambda *args: None,
@@ -161,8 +169,21 @@ class CoreShutdownTests(unittest.TestCase):
             with self.subTest(role = role):
                 events, *_ = self.runCore(role)
                 self.assertLess(events.index('input.stop'), events.index('writer.stop'))
+                joins = [index for index, event in enumerate(events) if isinstance(event, tuple) and event[0] == 'join']
+                self.assertTrue(joins)
+                self.assertLess(max(joins), events.index('diagnostics.stop'))
+                self.assertLess(events.index('diagnostics.stop'), events.index('writer.stop'))
                 self.assertLess(events.index('writer.stop'), events.index('viewer.close'))
                 self.assertLess(events.index('writer.stop'), events.index('singleton.close'))
+
+    def testIncompleteDiagnosticsNeverPrintsNormalTermination(self):
+        for role in ('live', 'research'):
+            with self.subTest(role = role):
+                events, messages, _, marker, _ = self.runCore(role, diagnosticsStops = False)
+                self.assertNotIn('<Program Terminated!>', messages)
+                self.assertTrue(any('Diagnostics shutdown incomplete' in message for message in messages))
+                self.assertLess(events.index('diagnostics.stop'), events.index('writer.stop'))
+                marker.close.assert_not_called()
 
     def testIncompleteIPCOrWriterRetainsSingleton(self):
         events, messages, assistant, marker, _ = self.runCore('live', ipcStops = (False, False))
