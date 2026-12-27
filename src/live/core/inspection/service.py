@@ -225,8 +225,16 @@ def _scan(root, start, end, state, mode):
         except Exception as error:
             components[name] = {'status': 'error', 'complete': False}
             issues.append(_issue(name, 'read_failed', errorType=type(error).__name__))
+    runtimeSnapshot = None
     try:
-        runtime = inspectRuntime(root)
+        from common.diagnostics.cli import inspectCompact, runtimeSnapshot
+        diagnostics = inspectCompact(root, 'live', start, end)
+    except Exception as error:
+        diagnostics = {'status': 'unavailable', 'errorType': type(error).__name__}
+    try:
+        runtime = runtimeSnapshot(diagnostics) if runtimeSnapshot is not None else None
+        if runtime is None:
+            runtime = inspectRuntime(root)
     except Exception as error:
         runtime = {'kind': 'runtime_snapshot', 'status': 'unavailable'}
         issues.append(_issue('runtime', 'snapshot_unavailable', errorType=type(error).__name__))
@@ -253,6 +261,8 @@ def _scan(root, start, end, state, mode):
               'checkpoint': {'previous': state['checkpoint'], 'current': state['checkpoint'], 'advanced': False},
               'logs': logs, 'market': market, 'runtime': runtime, 'rates': rates,
               'physical': physical, 'issues': issues, 'hourly': market.get('hourly', [])}
+    # Diagnostic availability cannot change existing collection completeness or checkpoints.
+    report['diagnostics'] = diagnostics
     # Optional paper diagnostics cannot gate market completion or checkpoints.
     try:
         paper = json.loads(json.dumps(inspectPaper(root, start, end), allow_nan=False))

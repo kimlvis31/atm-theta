@@ -6,7 +6,7 @@ the caller. Names ending in ``_ms`` or ``_s`` identify latency measurements.
 """
 import hashlib
 
-from .producer import attach, channel, detach, enabled, incident, observe, option, recover
+from .producer import attach, channel, detach, enabled, incident, observe, observe_many, option, recover
 from .runtime import start
 from .inspection import inspect
 from .settings import defaultSettings
@@ -21,5 +21,5 @@ def trace_id(symbol, openTime, analysis = None):
                            digest_size = 12).hexdigest()
 
 
-__all__ = ['observe', 'incident', 'recover', 'enabled', 'trace_id', 'start',
+__all__ = ['observe', 'observe_many', 'incident', 'recover', 'enabled', 'trace_id', 'start',
            'attach', 'channel', 'detach', 'option', 'inspect', 'defaultSettings']

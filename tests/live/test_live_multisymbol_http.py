@@ -451,7 +451,8 @@ class MetricRetryAfterAndEvidence(MetricHTTPCheckpoint):
             apply({'Retry-After': '240'}, 418)
             self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+240)
             apply({'Retry-After': '9999'}, 400)
-            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+240)
+            # The server's explicit hold applies to every REST response status.
+            self.assertEqual(self.api._BinanceAPIManager__binance_fetchRetryAfter, START+9999)
 
     def test_invalid_retry_after_preserves_original_reset(self):
         self.api._BinanceAPIManager__binance_fetchBlock = True
@@ -2307,8 +2308,17 @@ class APIConnectionTransitionCheckpoint(unittest.TestCase):
                     conn = api._BinanceAPIManager__binance_TWM_Connections[1]
                     conn[{'not_ready': 'status', 'missing_market': 'connectionName_market',
                           'missing_public': 'connectionName_public'}[case]] = None
+                client.get_system_status.reset_mock()
                 client.get_system_status.side_effect = module.requests.exceptions.ReadTimeout('offline')
                 self.invoke(api)
+                if case == 'retry_after':
+                    # No request was sent: a hypothetical mock error is not a failed read.
+                    client.get_system_status.assert_not_called()
+                    self.assertTrue(api._BinanceAPIManager__connection_serverAvailable)
+                    self.assertIs(api._BinanceAPIManager__binance_client_default, client)
+                    self.assertTrue(api._BinanceAPIManager__binance_TWM_StreamingData)
+                    manager.stop_socket.assert_not_called()
+                    continue
                 self.assertFalse(api._BinanceAPIManager__connection_serverAvailable)
                 self.assertIsNone(api._BinanceAPIManager__binance_client_default)
                 self.assertFalse(api._BinanceAPIManager__binance_TWM_StreamingData)
@@ -2635,14 +2645,15 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
         api._BinanceAPIManager__handleFetchTask_REST_metric('THETAUSDT', 'dm', task, True, 9)
         return task
 
-    def test_all_four_stages_only_structured_nonlimit_1122_is_local(self):
+    def test_all_four_stages_only_structured_nonlimit_invalid_symbol_is_local(self):
         from live.core.exchange import binance_api
         cases = [(-1122, 400, {}, True, False), (-1122, 404, {}, True, False),
                  (-1122, 418, {}, True, True), (-1122, 429, {}, True, True),
                  (-1122, 503, {}, True, True), (-1122, 200, {}, True, True),
                  (-1122, 400, {'Retry-After': '0'}, True, True),
                  (-1122, 400, {'retry-after': ''}, True, True),
-                 (-1121, 400, {}, True, True), ('-1122', 400, {}, True, True),
+                 (-1121, 400, {}, True, False), (-1121, 404, {}, True, False),
+                 (-1121, 429, {}, True, True), ('-1122', 400, {}, True, True),
                  (-1122, 400, {}, False, True)]
         for stage in ('1M', '1d', '1h', '1m'):
             for code, status, headers, api_error, blocked in cases:
@@ -2690,7 +2701,7 @@ class FirstOpen1122Checkpoint(unittest.TestCase):
 
     def test_other_failures_keep_next_minute_retry(self):
         from live.core.exchange import binance_api
-        for error in (self.error(-1121), self.error('-1122'), TimeoutError('offline')):
+        for error in (self.error('-1121'), self.error('-1122'), TimeoutError('offline')):
             for stage in ('1M', '1d', '1h', '1m'):
                 with self.subTest(stage=stage, error=repr(error)):
                     api, _, _ = self.queued(binance_api, stage, error)

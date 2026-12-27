@@ -42,6 +42,7 @@ def _controller(ack = True, finish = True):
                               storageDropped = SimpleNamespace(value = 0),
                               attachFailures = SimpleNamespace(value = 0),
                               unsaved = [0] * 256, inUse = [0] * 256,
+                              finalFailures = [0] * 256,
                               shutdownAck = threading.Event())
     if ack:
         channel.shutdownAck.set()
@@ -100,6 +101,16 @@ class DiagnosticsShutdownTests(unittest.TestCase):
         with mock.patch('common.diagnostics.producer.detach', return_value = True):
             self.assertFalse(controller.close())
         self.assertEqual(controller.status['activeProducers'], 1)
+
+    def testFinalAckFailureReasonIsVisibleDuringBusinessProcessing(self):
+        controller = _controller()
+        controller.channel.unsaved[3] = 1
+        controller.channel.finalFailures[3] = 3
+        messages = []
+        controller.poll(messages.append)
+        self.assertEqual(controller.status['finalFailures'], {'3': 'storage_ack_missing'})
+        self.assertEqual(controller.status['unsavedProducers'], 1)
+        self.assertTrue(any('producer_final_records_unconfirmed' in message for message in messages))
 
     def testStorageLossAndAttachFailureRemainVisible(self):
         for field in ('storageDropped', 'attachFailures'):

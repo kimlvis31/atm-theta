@@ -82,6 +82,8 @@ _TORCHDTYPE = neural_networks._TORCHDTYPE
 KLINTERVAL = constants.KLINTERVAL
 
 class ResearchJobs:
+    from common import diagnostics as __diagnostics
+    from research.core.simulation.job_diagnostics import JobDiagnostics as __JobDiagnostics
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA):
         print(termcolor.colored("   Initializing", 'green'), termcolor.colored("RESEARCHJOBS", 'light_blue'), termcolor.colored("--------------------------------------------------------------------------------------------------------------", 'green'))
@@ -172,6 +174,10 @@ class ResearchJobs:
             self.__modelWorker.terminate()
 
     def __onJobError(self, error):
+        current = getattr(self, '_ResearchJobs__neuralNetwork_currentProcessInternalData', None)
+        observation = current.get('_diagnosticJob') if current is not None else None
+        if observation is not None:
+            observation.finish('failed', error)
         self.lastError = {'error': str(error), 'traceback': traceback.format_exc()}
         code = self.__neuralNetwork_currentProcessCode
         process = self.__neuralNetwork_processes.get(code)
@@ -190,6 +196,10 @@ class ResearchJobs:
         self.__processLoopContinue = False
         if self.__thread.is_alive():
             self.__thread.join()
+        current = getattr(self, '_ResearchJobs__neuralNetwork_currentProcessInternalData', None)
+        observation = current.get('_diagnosticJob') if current is not None else None
+        if observation is not None:
+            observation.finish('cancelled')
     #Manager Process Functions END ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
 
@@ -275,6 +285,12 @@ class ResearchJobs:
                                                                        'dataSet_numberOfBatches': None,
                                                                        'dataSet_batchIndex':      None,
                                                                        'result': {'loss_sum': 0, 'loss_n': 0}}
+                if self.__diagnostics.enabled():
+                    self.__neuralNetwork_currentProcessInternalData['_diagnosticJob'] = self.__JobDiagnostics(
+                        'training' if _process['processType'] == 'TRAINING' else 'training_evaluation',
+                        getattr(_neuralNetwork.get('instance'), 'device',
+                                getattr(_neuralNetwork.get('instance'), '_neuralNetwork_MLP__device',
+                                        _process.get('trainingDevice', 'unknown'))))
                 #Status Update & Announcement
                 #---Neural Network
                 if   (_process['processType'] == 'TRAINING'):        _neuralNetwork['status'] = 'TRAINING'
@@ -315,6 +331,9 @@ class ResearchJobs:
             _neuralNetwork = self.__neuralNetworks[_process['neuralNetworkCode']]
             #[1]: Klines Received
             if (_cpi['status'] == _PROCESS_STATUS_KLINESRECEIVED):
+                observation = _cpi.get('_diagnosticJob')
+                if observation is not None:
+                    observation.transition('preprocess')
                 #[1-1]: Identify Klines structure and first processing index
                 _klines = _cpi['klines']
                 _cpi['klines_timestamps'] = list(_klines['raw'].keys()); _cpi['klines_timestamps'].sort()
@@ -555,6 +574,10 @@ class ResearchJobs:
                     else:                                             _actionType = _PROCESS_ACTIONTYPE_TRAINING
                 elif (_cpi['type'] == _PROCESS_TYPE_PERFORMANCETEST): _actionType = _PROCESS_ACTIONTYPE_PERFORMANCETEST
                 #[3-2]: Process Loop
+                diagnosticBatchStart = _cpi['dataSet_batchIndex']
+                observation = _cpi.get('_diagnosticJob')
+                if observation is not None:
+                    observation.transition('training' if _actionType == _PROCESS_ACTIONTYPE_TRAINING else 'evaluation')
                 _t_beg_ns = time.perf_counter_ns()
                 while ((time.perf_counter_ns()-_t_beg_ns <= _PROCESS_TIMEOUT_NS) and (_cpi['dataSet_batchIndex'] < _cpi['dataSet_numberOfBatches'])):
                     if (_actionType == _PROCESS_ACTIONTYPE_TRAINING):
@@ -564,6 +587,9 @@ class ResearchJobs:
                         _cpi['result']['loss_sum'] += _loss
                         _cpi['result']['loss_n']   += 1
                     _cpi['dataSet_batchIndex'] += 1
+                if observation is not None:
+                    observation.interval('training_batches' if _actionType == _PROCESS_ACTIONTYPE_TRAINING else 'evaluation_batches',
+                                         time.perf_counter_ns()-_t_beg_ns, _cpi['dataSet_batchIndex']-diagnosticBatchStart)
                 #[3-3]: Completion update
                 if (True):
                     #New Completion
@@ -606,6 +632,8 @@ class ResearchJobs:
                                 _cpi['dataSet_batchIndex'] = 0
                                 _neuralNetwork['instance'].resetIterator()
                                 _cpi['training_epochIndex'] += 1
+                                if observation is not None:
+                                    self.__diagnostics.observe('research_epoch_finished', type='training', device=observation.device)
                                 if (_cpi['training_epochIndex'] == _process['nEpochs']): 
                                     _cpi['training_complete'] = True
                                     _cpi['dataSet_numberOfBatches'] = _neuralNetwork['instance'].updateBatchSize(batch_size = 1, shuffle = False)
@@ -615,6 +643,8 @@ class ResearchJobs:
                         if (_cpi['dataSet_batchIndex'] == _cpi['dataSet_numberOfBatches']): _finalize = True
                 #[3-5]: If processing has completely ended, finalized it by saving the log, setting the neural network status, and initializing the processing target
                 if (_finalize == True):
+                    if observation is not None:
+                        observation.transition('save')
                     #[1]: Unload Input Data Set
                     _neuralNetwork['instance'].unloadDataSet()
                     #[2]: Save log & updated connections data
@@ -673,6 +703,8 @@ class ResearchJobs:
                     self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'STATUS',     'updatedContent': _process['neuralNetworkCode']}, farrHandler = None)
                     self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onNeuralNetworkUpdate', functionParams = {'updateType': 'COMPLETION', 'updatedContent': _process['neuralNetworkCode']}, farrHandler = None)
                     #---Process
+                    if observation is not None:
+                        observation.finish()
                     del self.__neuralNetwork_processes[self.__neuralNetwork_currentProcessCode]
                     self.ipcA.sendPRDREMOVE(targetProcess = 'GUI', prdAddress = ('PROCESSES', self.__neuralNetwork_currentProcessCode))
                     self.ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onProcessUpdate', functionParams = {'updateType': 'REMOVED', 'updatedContent': self.__neuralNetwork_currentProcessCode}, farrHandler = None)
@@ -1028,6 +1060,10 @@ class ResearchJobs:
                 #Remove the process data
                 del self.__neuralNetwork_processes[processCode]
                 if (processCode == self.__neuralNetwork_currentProcessCode):
+                    current = self.__neuralNetwork_currentProcessInternalData
+                    observation = current.get('_diagnosticJob') if current is not None else None
+                    if observation is not None:
+                        observation.finish('cancelled')
                     self.__neuralNetwork_currentProcessCode         = None
                     self.__neuralNetwork_currentProcessInternalData = None
                     _neuralNetwork['instance'].unloadDataSet()

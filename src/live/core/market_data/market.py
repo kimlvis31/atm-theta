@@ -435,8 +435,11 @@ class Worker:
         while nAttempts < nAttempts_max:
             try:
                 pgPool = ThreadedConnectionPool(minconn = minConn, maxconn = maxConn, **self.__pg_config)
+                reader._diagnostic('market_db_connections', stage = 'write_pool')
+                reader._incident('market_db_failure', recovered = True, stage = 'connection')
                 return pgPool
             except Exception as e:
+                reader._storageError(e, 'connection')
                 print(termcolor.colored((f"    * PostgreSQL Connection Attempt Failed [Attmpt: {nAttempts+1} / {nAttempts_max}].\n"
                                         f"      * Error:          {e}\n"
                                         f"      * Detailed Trace: {traceback.format_exc()}"
@@ -583,6 +586,7 @@ class Worker:
     def __updateFetchFlowControl_locked(self, allowResume = True):
         fReqs = self.__fetchRequests
         nRows = fReqs['queuedRows']+fReqs['bufferedRows']
+        reader._diagnostic('market_db_queue_rows', nRows, stage = 'fetch')
         pause = self.__shuttingDown or _FETCHPAUSETHRESHOLD <= nRows
         if fReqs['pauseRequested'] and _FETCHPAUSETHRESHOLD//2 < nRows:
             pause = True
@@ -694,6 +698,10 @@ class Worker:
 
     #Periodic Processes -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __recordShutdownStorage(self, kind, event, error = None):
+        if error is not None:
+            reader._storageError(error, kind)
+        elif event == 'committed':
+            reader._incident('market_db_failure', recovered = True, stage = kind)
         if not getattr(self, '_Worker__shuttingDown', False):
             return
         try:
@@ -838,7 +846,9 @@ class Worker:
                     merged = [a if a is not None else b for a, b in zip(previous, row)]
                     merged[-1] = row[-1]
                     unique[key] = tuple(merged)
+        reader._diagnostic('market_db_duplicate_rows', len(rows)-len(unique), stage = target)
         if conflicts:
+            reader._diagnostic('market_db_conflicting_rows', conflicts, stage = target)
             self.__logger(message=f"Preserved Existing {target} Values For {conflicts} Conflicting Duplicate Rows In Save Batch",
                           logType='Warning', color='light_yellow')
         return list(unique.values())
@@ -972,6 +982,42 @@ class Worker:
                        template=diagnostic_template, page_size=1000)
         return pgCursor.fetchone()[0]
 
+    def __beginStorageDiagnostics(self):
+        try:
+            self.__diagnosticDMLRows = {} if reader.diagnostics.enabled() else None
+        except Exception:
+            self.__diagnosticDMLRows = None
+
+    def __recordStorageDML(self, target, count):
+        try:
+            counters = getattr(self, '_Worker__diagnosticDMLRows', None)
+            if counters is not None:
+                previous = counters.get(target, 0)
+                counters[target] = (previous+count if previous is not None and type(count) is int and count >= 0 else None)
+        except Exception:
+            pass
+
+    def __reportStorageCommit(self, stage, data, started):
+        try:
+            if not reader.diagnostics.enabled():
+                return
+            elapsed = max(0, time.perf_counter()-started)
+            rows = sum(len(batch) for batch in data.values())
+            reader._storageCommitted(stage, rows, elapsed)
+            counters = getattr(self, '_Worker__diagnosticDMLRows', None)
+            if counters is not None:
+                for target, affected in counters.items():
+                    if affected is None:
+                        reader._diagnostic('market_db_dml_count_unavailable', stage = target)
+                        continue
+                    # SQL affected-row actions include inserts and updates, never disk bytes.
+                    reader._diagnostic('market_db_dml_rows_affected', affected, stage = stage, type = target)
+                    if elapsed > 0:
+                        reader._diagnostic('market_db_dml_rows_per_s', affected/elapsed, stage = stage, type = target)
+                        reader._diagnostic('market_db_dml_krows_per_s', affected/elapsed/1000, stage = stage, type = target)
+        except Exception:
+            pass
+
     def __writeStorageRows(self, pgCursor, target, rows, insertStatus = None):
         if insertStatus is not None:
             insertStatus['fresh'] = True
@@ -983,9 +1029,11 @@ class Worker:
                 execute_values(cur=pgCursor, sql=PGQUERY_FETCHSAVE_DATA[target], argslist=rows,
                                template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
             except psycopg2.errors.UniqueViolation:
+                reader._diagnostic('market_db_duplicate_batches', stage = target)
                 pgCursor.execute('ROLLBACK TO SAVEPOINT market_data_insert')
                 pgCursor.execute('RELEASE SAVEPOINT market_data_insert')
             else:
+                self.__recordStorageDML(target, len(rows))
                 pgCursor.execute('RELEASE SAVEPOINT market_data_insert')
                 return rows
         if 1 < len(rows):
@@ -995,6 +1043,7 @@ class Worker:
             page = rows[offset:offset+1000]
             execute_values(cur=pgCursor, sql=insert, argslist=page,
                            template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
+            self.__recordStorageDML(target, pgCursor.rowcount)
             if pgCursor.rowcount == len(page):
                 continue
             if insertStatus is not None:
@@ -1002,10 +1051,12 @@ class Worker:
             insert, repair, diagnostic, diagnostic_template = self.__storageConflictQueries(target)
             conflicts = self.__storageDiagnosticCount(pgCursor, target, diagnostic, diagnostic_template, page)
             if conflicts:
+                reader._diagnostic('market_db_conflicting_rows', conflicts, stage = target)
                 self.__logger(message=f"Preserved Existing {target} Values For {conflicts} Conflicting Stored Rows",
                               logType='Warning', color='light_yellow')
             execute_values(cur=pgCursor, sql=repair, argslist=page,
                            template=PGTEMPLATE_FETCHSAVE_DATA[target], page_size=1000)
+            self.__recordStorageDML(target, pgCursor.rowcount)
         return rows
 
     def __decompressStorageChunks(self, pgCursor, data, checkRecent = False):
@@ -1053,6 +1104,7 @@ class Worker:
         if chunks:
             pgCursor.execute('SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0')
             pgCursor.execute('SELECT decompress_chunk(c_name::regclass, if_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
+            reader._diagnostic('market_db_decompressed_chunks', len(chunks), stage = 'decompress')
             self.__logger(message=f"Decompressed {len(chunks)} HyperTable Chunks Prior To Update", logType='Update', color='light_cyan')
         return chunks
 
@@ -1201,6 +1253,7 @@ class Worker:
     def __recompressStorageChunks(self, pgCursor, chunks, chunkDetails = None):
         if not chunks:
             return
+        compressionStarted = time.perf_counter()
         pgCursor.execute('SAVEPOINT market_data_recompression')
         try:
             schema = getattr(self, '_Worker__compressionGateSchema', None)
@@ -1222,13 +1275,17 @@ class Worker:
                     return
                 pgCursor.execute('SELECT compress_chunk(c_name::regclass, if_not_compressed => true) FROM unnest(%s::text[]) AS c_name', (chunks,))
                 nCompressed = len(pgCursor.fetchall())
+            reader._diagnostic('market_db_compressed_chunks', nCompressed, stage = 'recompress')
+            reader._incident('market_db_failure', recovered = True, stage = 'recompress')
             if nCompressed:
                 self.__logger(message=f"Successfully Recompressed {nCompressed} HyperTable Chunks", logType='Update', color='light_cyan')
         except Exception as error:
+            reader._storageError(error, 'recompress')
             pgCursor.execute('ROLLBACK TO SAVEPOINT market_data_recompression')
             self.__logger(message=f"HyperTable Recompression Failed; Saved Data Will Remain Available For Periodic Compression. Error: {error}",
                           logType='Warning', color='light_red')
         finally:
+            reader._diagnostic('market_db_compression_ms', (time.perf_counter()-compressionStarted)*1000, stage = 'recompress')
             pgCursor.execute('RELEASE SAVEPOINT market_data_recompression')
 
     def __subtractMetricRanges(self, previous, recovered):
@@ -1482,6 +1539,8 @@ class Worker:
             return
         self.__periodicProcess_lastStreamDataSaved_s = t_current_s
         if stream_slices:
+            storageStarted = time.perf_counter()
+            self.__beginStorageDiagnostics()
             self.__recordShutdownStorage('stream', 'sqlAttempt')
             #[4-2-1]: Expeceted Behavior
             try:
@@ -1524,6 +1583,8 @@ class Worker:
                 pgConn.commit()
                 dbUpdated = True
                 self.__recordShutdownStorage('stream', 'committed')
+                self.__reportStorageCommit('stream', sqlParams_data_total, storageStarted)
+                reader._diagnostic('market_db_save_ms', (time.perf_counter()-storageStarted)*1000, stage = 'stream')
                 self.__streamStorageRetry = False
             #[4-2-2]: Index Corruption Handling (Auto REINDEX)
             except psycopg2.errors.IndexCorrupted as e:
@@ -1797,6 +1858,8 @@ class Worker:
         #---[5-1]: Expected Behavior
         try:
             #[5-1-1]: Decompression (If Needed)
+            storageStarted = time.perf_counter()
+            self.__beginStorageDiagnostics()
             self.__recordShutdownStorage('fetch', 'sqlAttempt')
             decompressed_chunks = self.__decompressStorageChunks(pgCursor, pgParams_data, getattr(self, '_Worker__fetchedStorageRetry', False))
 
@@ -1820,6 +1883,8 @@ class Worker:
             pgConn.commit()
             dbUpdated = True
             self.__recordShutdownStorage('fetch', 'committed')
+            self.__reportStorageCommit('fetch', pgParams_data, storageStarted)
+            reader._diagnostic('market_db_save_ms', (time.perf_counter()-storageStarted)*1000, stage = 'fetch')
             self.__fetchedStorageRetry = False
         #---[5-2]: Index Corruption Handling (Auto REINDEX)
         except psycopg2.errors.IndexCorrupted as e:
@@ -1932,6 +1997,10 @@ class Worker:
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 dLen   = len(data_collected[target])
                 fSpeed = dLen*60/tElapsed_ns*1e9 if 0 < dLen else None
+                if fSpeed is not None:
+                    # These are processed input rows, not net valid-history seconds or disk bytes.
+                    reader._diagnostic('market_fetch_processed_rows_per_s', fSpeed/60, stage = target)
+                    reader._diagnostic('market_fetch_processed_krows_per_s', fSpeed/60000, stage = target)
                 fSpeeds[target] = fSpeed
             self.__updateFetchStatus(fetchSpeeds = fSpeeds)
         fReqs['lastProcessTime_ns'] = t_current_ns
@@ -3547,6 +3616,7 @@ class Worker:
         func_sendFARR = self.__ipcA.sendFARR
 
         #[2]: Compression
+        compressionStarted = time.perf_counter()
         compressed        = True
         nCompressed_total = 0
         try:
@@ -3566,6 +3636,7 @@ class Worker:
                             logType = 'Update', 
                             color   = 'light_green')
         except Exception as e:
+            reader._storageError(e, 'compress')
             compressed = False
             func_logger(message = (f"An Unexpected Error Occurred While Attempting To Compress Market DB.\n"
                                    f" * Error:          {e}\n"
@@ -3573,6 +3644,10 @@ class Worker:
                         logType = 'Error', 
                         color   = 'light_red')
         finally:
+            reader._diagnostic('market_db_compression_ms', (time.perf_counter()-compressionStarted)*1000, stage = 'compress')
+            reader._diagnostic('market_db_compressed_chunks', nCompressed_total, stage = 'compress')
+            if compressed:
+                reader._incident('market_db_failure', recovered = True, stage = 'compress')
             pgConn.rollback()
             pgConn.autocommit = False
             func_logger(message = "Market DB Compression Completed!", 
@@ -4540,9 +4615,12 @@ class Worker:
                                 WHERE wait_event_type = 'IO');
                              """)
             io_waiting = pgCursor.fetchone()[0]
+            reader._diagnostic('market_db_io_waiting', int(bool(io_waiting)), stage = 'write')
+            reader._incident('market_db_failure', recovered = True, stage = 'connection')
             pgConn.rollback()
             return 0 < io_waiting and not getattr(self, '_Worker__finalStorageDrain', False)
         except Exception as e:
+            reader._storageError(e, 'connection')
             self.__dbBusyCheckError = True
             self.__logger(message = (f"An Unexpected Error Occurred While Attempting To Check DB IO Pending Activity. Possible Server Disconnection Or DB Corruption Suspected. User Attention Advised.\n"
                                      f" * Error:          {e}\n"

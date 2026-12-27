@@ -11,6 +11,12 @@ import time
 _RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
 _RECORD = re.compile(r'^\d{8}T\d{2}\.(records|hourly|daily)\.\d+\.jsonl$')
 _MAX_INSPECT = 2000
+_MAX_SERIES = 16384
+_TOTAL_UNITS = {'market_stream_publish_attempt': 'attempts',
+                'market_provisional_close_prepared': 'preparations',
+                'market_verified_zero_publish_attempt': 'attempts',
+                'market_duplicate': 'events', 'analysis_rows_generated': 'rows',
+                'analysis_dispatch_attempts': 'attempts'}
 
 
 def _utc(value):
@@ -43,6 +49,47 @@ def _metricKey(process, metric):
     return json.dumps([process, metric.get('name'), metric.get('tags', {})], sort_keys = True, separators = (',', ':'))
 
 
+def _resourcePeaks(target, packet):
+    target['samples'] = target.get('samples', 0) + 1
+    target['semantics'] = 'observed sample peaks; unobserved transient peaks and causes are unknown'
+    system = target.setdefault('system', {})
+    for name in ('cpuPercent', 'ramUsedBytes'):
+        value = packet.get('system', {}).get(name)
+        if type(value) in (int, float):
+            system[name] = max(system.get(name, value), value)
+    value = packet.get('system', {}).get('ramAvailableBytes')
+    if type(value) in (int, float):
+        system['ramAvailableBytesMin'] = min(system.get('ramAvailableBytesMin', value), value)
+    for group, rows, identity, fields, capacity in (
+        ('processes', packet.get('processes', []), 'process', ('cpuPercent', 'rssBytes', 'privateBytes', 'threads'), 256),
+        ('gpus', packet.get('gpus', []), 'index', ('utilizationPercent', 'vramUsedMiB', 'temperatureC', 'powerW'), 32)):
+        aggregates = target.setdefault(group, {})
+        for row in rows:
+            key = str(row.get(identity, 'unknown'))
+            if key not in aggregates and len(aggregates) >= capacity:
+                continue
+            aggregate = aggregates.setdefault(key, {})
+            for field in fields:
+                value = row.get(field)
+                if type(value) in (int, float):
+                    aggregate[field] = max(aggregate.get(field, value), value)
+
+
+def _mergeResourcePeaks(target, source):
+    target['samples'] = target.get('samples', 0) + source.get('samples', 0)
+    target['semantics'] = source.get('semantics')
+    for group in ('system', 'processes', 'gpus'):
+        destination = target.setdefault(group, {})
+        for key, value in source.get(group, {}).items():
+            if isinstance(value, dict):
+                row = destination.setdefault(key, {})
+                for field, number in value.items():
+                    row[field] = max(row.get(field, number), number)
+            elif type(value) in (int, float):
+                operation = min if key.endswith('Min') else max
+                destination[key] = operation(destination.get(key, value), value)
+
+
 class Storage:
     def __init__(self, root, mode, run, settings):
         self.root, self.mode, self.run, self.settings = Path(root), mode, run, settings
@@ -59,6 +106,7 @@ class Storage:
         self.dropped = 0
         self.warnings = set()
         self.finished = False
+        self.producerStatus = None
         self._metadata()
         self._maintain()
 
@@ -67,6 +115,7 @@ class Storage:
                     'end': ended, 'status': 'failed' if self.finished and ended is None else
                     ('complete' if ended is not None else 'running'),
                     'storageDropped': self.dropped, 'warnings': sorted(self.warnings),
+                    'producerShutdown': self.producerStatus,
                     'unresolvedCount': len(self.active),
                     'protectedFiles': sorted({value['file'] for value in self.active.values() if value.get('file')})}
         with (self.directory / 'metadata.json').open('w', encoding = 'utf-8') as stream:
@@ -98,6 +147,8 @@ class Storage:
                 try:
                     metadata = _load(directory / 'metadata.json')
                 except (OSError, ValueError):
+                    continue
+                if metadata.get('schema') != 1 or metadata.get('run') != directory.name or metadata.get('mode') != mode:
                     continue
                 # Active writers, unresolved evidence, and unknown files are protected.
                 if directory != self.directory and metadata.get('status') == 'running':
@@ -204,16 +255,27 @@ class Storage:
             for metric in packet.get('metrics', []):
                 key = _metricKey(packet.get('process'), metric)
                 if key not in old['metrics']:
-                    if len(old['metrics']) >= 1024:
+                    if len(old['metrics']) >= _MAX_SERIES:
                         self.warnings.add('rollup_series_capacity_exceeded')
                         continue
                     old['metrics'][key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
                                            'process': packet.get('process')}
                 _merge(old['metrics'][key], metric)
 
+    def _rollupResource(self, packet):
+        for kind, width in (('hourly', 3600), ('daily', 86400)):
+            bucket = int(packet['utc'] // width) * width
+            old = self.buckets.get(kind)
+            if old is None or old['utc'] != bucket:
+                if old is not None:
+                    self._append(self._rollupPacket(kind, old), kind)
+                old = self.buckets[kind] = {'utc': bucket, 'metrics': {}, 'dropped': 0, 'elapsed_s': 0}
+            _resourcePeaks(old.setdefault('resources', {}), packet)
+
     def _rollupPacket(self, kind, bucket):
         return {'kind': kind, 'utc': bucket['utc'], 'elapsed_s': bucket['elapsed_s'],
-                'dropped': bucket['dropped'], 'metrics': list(bucket['metrics'].values())}
+                'dropped': bucket['dropped'], 'metrics': list(bucket['metrics'].values()),
+                'resources': bucket.get('resources', {})}
 
     def write(self, packet):
         try:
@@ -222,7 +284,14 @@ class Storage:
                 return self._event(packet)
             if packet.get('kind') == 'summary':
                 self._rollup(packet)
+                eventSaved = True
+                for event in packet.get('events', [])[:256]:
+                    eventSaved = self._event({**packet, **event, 'kind': 'incident', 'metrics': [], 'events': []}) and eventSaved
+            elif packet.get('kind') == 'resource':
+                self._rollupResource(packet)
             saved = self._append(packet, sync = bool(packet.get('final'))) is not None
+            if packet.get('kind') == 'summary':
+                saved = saved and eventSaved
             if packet.get('final'):
                 self._metadata()
             return saved
@@ -231,12 +300,20 @@ class Storage:
             self.warnings.add('storage_write_failed')
             return False
 
-    def finish(self, failed = False):
+    def finish(self, failed = False, producerStatus = None):
         if self.finished:
             return
         self.finished = True
-        for kind, bucket in self.buckets.items():
-            self._append(self._rollupPacket(kind, bucket), kind, sync = True)
+        self.producerStatus = producerStatus
+        if producerStatus is not None and not producerStatus.get('confirmed'):
+            self.warnings.add('producer_final_records_unconfirmed')
+        try:
+            for kind, bucket in self.buckets.items():
+                self._append(self._rollupPacket(kind, bucket), kind, sync = True)
+        except (OSError, ValueError, TypeError):
+            self.dropped += 1
+            self.warnings.add('final_storage_write_failed')
+            failed = True
         self._metadata(ended = None if failed else time.time())
 
 
@@ -246,13 +323,13 @@ def _records(directory, start, end, errors):
             continue
         try:
             stamp = datetime.datetime.strptime(path.name[:11], '%Y%m%dT%H').replace(tzinfo = datetime.timezone.utc).timestamp()
-            if stamp > end or stamp + 3600 <= start:
+            if stamp >= end or stamp + 3600 <= start:
                 continue
             with path.open('r', encoding = 'utf-8') as stream:
                 for line in stream:
                     try:
                         packet = json.loads(line)
-                        if start <= packet.get('utc', -1) <= end:
+                        if start <= packet.get('utc', -1) < end:
                             yield packet
                     except (ValueError, TypeError):
                         errors.add('record_incomplete_or_invalid')
@@ -264,7 +341,8 @@ def _bottlenecks(metrics):
     result = []
     for metric in metrics:
         name = metric['name'].lower()
-        if not name.endswith(('_ms', '_s')):
+        if (metric.get('valueSemantics') == 'interval_total' or
+                name.endswith(('_per_s', '_per_second')) or not name.endswith(('_ms', '_s'))):
             continue
         classification = 'unconfirmed'
         for category, words in (('database', ('db.', 'database', 'storage', 'save')),
@@ -282,15 +360,58 @@ def _bottlenecks(metrics):
                   reverse = True)[:20]
 
 
+def _unit(name):
+    if name in _TOTAL_UNITS:
+        return _TOTAL_UNITS[name]
+    if name.endswith(('_per_s', '_per_second')):
+        if 'krows' in name:
+            return 'krows/s'
+        if 'bytes' in name:
+            return 'bytes/s'
+        if '_mb_' in name.lower():
+            return 'MB/s'
+        if 'rows' in name or 'records' in name:
+            return 'rows/s'
+        if 'units' in name:
+            return 'units/s'
+        return 'count/s'
+    return 'ms' if name.endswith('_ms') else ('s' if name.endswith('_s') else 'value')
+
+
+def _describeMetric(metric):
+    """Distinguish observation frequency from the rate of accumulated values."""
+    elapsed = metric.get('elapsed_s', 0)
+    metric['unit'] = _unit(metric['name'])
+    metric['denominator_s'] = elapsed
+    metric['denominatorBasis'] = 'sum_of_producer_windows_containing_this_series'
+    metric['observationCount'] = metric['count']
+    metric['observationRate_per_s'] = metric['count'] / elapsed if elapsed > 0 else None
+    # Preserve the existing field as observation frequency; it is not event throughput.
+    metric['throughput_s'] = metric['observationRate_per_s']
+    metric['throughputBasis'] = 'observation_count_per_denominator_s'
+    total = metric['name'] in _TOTAL_UNITS or metric.get('tags', {}).get('stage') == 'minute_total'
+    metric['valueSemantics'] = 'interval_total' if total else 'observation'
+    if total:
+        metric['total'] = metric['sum']
+        metric['total_per_s'] = metric['sum'] / elapsed if elapsed > 0 else None
+        metric['totalRateUnit'] = metric['unit'] + '/s'
+        metric['totalRateBasis'] = 'sum_of_values_per_denominator_s'
+
+
 def readInspection(root, mode, start, end):
     now = time.time()
     start = now - 3600 if start is None else float(start)
     end = now if end is None else float(end)
     if not math.isfinite(start) or not math.isfinite(end) or start > end:
         raise ValueError('diagnostics window requires finite UTC start <= end')
-    result = {'status': 'unavailable', 'window': {'start': start, 'end': end, 'timezone': 'UTC'},
+    result = {'status': 'unavailable', 'window': {'start': start, 'end': end, 'timezone': 'UTC', 'endExclusive': True},
               'runs': [], 'metrics': [], 'incidents': [], 'resources': [], 'coverage': [],
               'bottlenecks': [], 'comparison': {'status': 'unavailable'}, 'health': {}, 'errors': []}
+    if start == end:
+        result['health'] = {'recordsRead': 0, 'producerDropped': 0, 'storageDropped': 0,
+                            'unresolvedIncidents': 0, 'producerFinalization': []}
+        result['coverage'].append({'status': 'unavailable', 'reason': 'empty_window'})
+        return result
     base = root / 'logs' / mode / 'diagnostics'
     if not base.exists():
         result['coverage'].append({'status': 'unavailable', 'reason': 'no_diagnostics_records'})
@@ -307,6 +428,7 @@ def readInspection(root, mode, start, end):
     previous = None
     primary = None
     currentMetrics = {}
+    resourcePeaks, baselineResources = {}, {}
     for index, directory in enumerate(directories):
         if index >= 256:
             errors.add('inspection_run_scan_limit_reached')
@@ -317,6 +439,12 @@ def readInspection(root, mode, start, end):
             if runStart > end + 1:
                 continue
             metadata = _load(directory / 'metadata.json')
+            if metadata.get('schema') != 1 or metadata.get('run') != directory.name or metadata.get('mode') != mode:
+                errors.add('unrecognized_run_metadata')
+                continue
+            metadata = {key: metadata[key] for key in ('schema', 'run', 'mode', 'start', 'end', 'status',
+                                                       'storageDropped', 'warnings', 'unresolvedCount',
+                                                       'producerShutdown') if key in metadata}
             if primary is not None and previous is None:
                 previous = directory
             if metadata.get('end') is not None and metadata['end'] < start:
@@ -327,6 +455,8 @@ def readInspection(root, mode, start, end):
             errors.add('run_metadata_unreadable')
             continue
         result['runs'].append(metadata)
+        if isinstance(metadata.get('producerShutdown'), dict) and not metadata['producerShutdown'].get('confirmed'):
+            errors.add('producer_final_records_unconfirmed')
         if primary is None:
             primary = directory
         if len(result['runs']) > 128:
@@ -339,13 +469,13 @@ def readInspection(root, mode, start, end):
                 dropped += packet.get('dropped', 0)
                 for metric in packet.get('metrics', []):
                     key = _metricKey(packet.get('process'), metric)
-                    if directory == primary and (key in currentMetrics or len(currentMetrics) < 1024):
+                    if directory == primary and (key in currentMetrics or len(currentMetrics) < _MAX_SERIES):
                         if key not in currentMetrics:
                             currentMetrics[key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
                                                    'process': packet.get('process')}
                         _merge(currentMetrics[key], metric)
                     if key not in metrics:
-                        if len(metrics) >= 1024:
+                        if len(metrics) >= _MAX_SERIES:
                             errors.add('inspection_series_limit_reached')
                             continue
                         metrics[key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
@@ -353,26 +483,35 @@ def readInspection(root, mode, start, end):
                     _merge(metrics[key], metric)
                     metrics[key]['elapsed_s'] += packet.get('elapsed_s', 0)
             elif kind in ('incident', 'recovery'):
-                if len(result['incidents']) < _MAX_INSPECT:
-                    result['incidents'].append(packet)
-                else:
+                result['incidents'].append(packet)
+                if len(result['incidents']) > _MAX_INSPECT:
+                    result['incidents'].sort(key = lambda item: item.get('utc', 0))
+                    result['incidents'].pop(0)
                     errors.add('incident_output_truncated')
             elif kind == 'resource':
-                if len(result['resources']) >= _MAX_INSPECT:
+                if directory == primary:
+                    _resourcePeaks(resourcePeaks, packet)
+                result['resources'].append(packet)
+                if len(result['resources']) > _MAX_INSPECT:
+                    result['resources'].sort(key = lambda item: item.get('utc', 0))
                     result['resources'].pop(0)
                     errors.add('resource_output_truncated')
-                result['resources'].append(packet)
                 for gap in packet.get('coverage', []):
                     if gap not in result['coverage'] and len(result['coverage']) < 256:
                         result['coverage'].append(gap)
     for metric in metrics.values():
-        metric['throughput_s'] = metric['count'] / max(.000001, metric.pop('elapsed_s'))
-        metric['unit'] = 'ms' if metric['name'].endswith('_ms') else ('s' if metric['name'].endswith('_s') else 'value')
+        _describeMetric(metric)
     result['metrics'] = list(metrics.values())
+    result['resources'].sort(key = lambda item: item.get('utc', 0))
+    result['incidents'].sort(key = lambda item: item.get('utc', 0))
     result['bottlenecks'] = _bottlenecks(result['metrics'])
     result['health'] = {'recordsRead': scanned, 'producerDropped': dropped,
+                        'producerDropSemantics': 'lost_observations_or_incidents_plus_failed_envelopes',
                         'storageDropped': sum(item.get('storageDropped', 0) for item in result['runs']),
                         'unresolvedIncidents': sum(item.get('unresolvedCount', 0) for item in result['runs'])}
+    result['health']['producerFinalization'] = [{'run': item['run'], **item['producerShutdown']}
+                                               for item in result['runs'] if isinstance(item.get('producerShutdown'), dict)]
+    result['resourcePeaks'] = resourcePeaks
     if dropped:
         result['coverage'].append({'status': 'partial', 'reason': 'producer_records_dropped', 'count': dropped})
     if previous is not None:
@@ -385,9 +524,10 @@ def readInspection(root, mode, start, end):
                 with path.open('r', encoding = 'utf-8') as stream:
                     for line in stream:
                         packet = json.loads(line)
-                        for metric in packet.get('metrics', [])[:1024]:
+                        _mergeResourcePeaks(baselineResources, packet.get('resources', {}))
+                        for metric in packet.get('metrics', [])[:_MAX_SERIES]:
                             key = _metricKey(metric.get('process'), metric)
-                            if key not in baseline and len(baseline) < 1024:
+                            if key not in baseline and len(baseline) < _MAX_SERIES:
                                 baseline[key] = {'name': metric['name']}
                             if key in baseline:
                                 _merge(baseline[key], metric)
@@ -401,11 +541,24 @@ def readInspection(root, mode, start, end):
             if comparisons:
                 result['comparison'] = {'status': 'available', 'run': previous.name,
                                         'currentRun': primary.name if primary else None, 'metrics': comparisons,
+                                        'previousScope': 'latest_two_daily_rollup_files',
+                                        'currentScope': 'requested_window_in_latest_run',
                                         'conditionsMatched': False,
                                         'note': 'observational comparison; workload equivalence not established'}
+            if baselineResources.get('samples') and resourcePeaks.get('samples'):
+                result['comparison'].update({'status': 'available', 'run': previous.name,
+                                             'currentRun': primary.name if primary else None,
+                                             'previousScope': 'latest_two_daily_rollup_files',
+                                             'currentScope': 'requested_window_in_latest_run',
+                                             'conditionsMatched': False,
+                                             'resources': {'previous': baselineResources, 'current': resourcePeaks}})
         except (OSError, ValueError, TypeError):
             errors.add('baseline_unavailable')
     result['errors'] = sorted(errors)
+    if result['comparison']['status'] == 'unavailable':
+        result['comparison']['reason'] = 'no_previous_run_or_comparable_recorded_baseline'
+    if not resourcePeaks:
+        result['coverage'].append({'status': 'unavailable', 'reason': 'no_resource_samples_in_requested_window'})
     if scanned:
         result['status'] = 'partial' if errors or dropped or result['health']['storageDropped'] else 'available'
     else:

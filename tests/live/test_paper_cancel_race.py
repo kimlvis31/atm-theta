@@ -300,7 +300,15 @@ class PaperCancelRaceTests(unittest.TestCase):
                 # A partially filled order must remain cancellable. Use the same
                 # real cancellation route rather than fabricating its result.
                 if not state.virtual._VirtualAccount__requests['order_cancellation']:
-                    state.account._Account__orderCreationRequest_cancel(SYMBOL)
+                    # The first update has no newer snapshot evidence. Read the
+                    # existing in-process virtual position on the next update,
+                    # just as Account.update does, before retrying cancellation.
+                    self.assertFalse(state.account._Account__orderCreationRequest_cancel(SYMBOL))
+                    started = time.time()
+                    snapshot_quantity = state.virtual._VirtualAccount__positions[SYMBOL]['quantity']
+                    state.account._Account__orderSnapshot = dict(started=started, completed=time.time(),
+                                                                 quantities={SYMBOL: snapshot_quantity})
+                    self.assertTrue(state.account._Account__orderCreationRequest_cancel(SYMBOL))
                 for response in state.virtual._VirtualAccount__handle_requests_order_cancellation():
                     deliver(state, response)
                 check(state, 10.0)

@@ -12,6 +12,7 @@ import threading
 import time
 
 import requests
+from common import diagnostics as diagnostics
 
 from live.core.trading.accounts.account_shadow import AccountShadow
 from live.core.exchange.measurement_fills import MeasurementFills
@@ -29,6 +30,22 @@ _SAFE_REASON_KEYS = frozenset(field+':'+reason for field in _SAFE_FIELDS
                                   ('state:initial-seed', 'state:stream-invalidated'))
 _SAFE_COVERAGE_KEYS = frozenset(group+'.'+field for group in ('asset', 'position')
                                 for field in _SAFE_FIELDS)
+
+
+def _observe(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _incident(name, recovered = False, **tags):
+    try:
+        if diagnostics.enabled():
+            (diagnostics.recover if recovered else diagnostics.incident)(name, **tags)
+    except Exception:
+        pass
 
 
 class AccountShadowStream:
@@ -50,13 +67,14 @@ class AccountShadowStream:
 
     def __init__(self, apiKey, *, queueSize=128, connect=None, session=None,
                  shadow=None, clock=time.monotonic, wallClock=time.time,
-                 accountID='account-unknown', logger=None):
+                 accountID='account-unknown', logger=None, restRequest=None):
         if queueSize < 1:
             raise ValueError('queueSize must be positive')
         self._apiKey = apiKey
         self._capacity = queueSize
         self._connect = connect
         self._session = session
+        self._restRequest = restRequest
         self._shadow = shadow if shadow is not None else AccountShadow()
         self._clock = clock
         self._wallClock = wallClock
@@ -289,6 +307,8 @@ class AccountShadowStream:
                           'stream_interrupted', 'malformed_event', 'observer_failed',
                           'snapshot_rejected', 'event_state_invalidated'):
             reason = 'observer_failed'
+        _observe('account_stream_gaps', reason = reason)
+        _incident('account_stream_baseline', stage = 'shadow')
         self._generation += 1
         self._walletReflection.gap()
         self._measurementFills.gap()
@@ -397,10 +417,25 @@ class AccountShadowStream:
                         self._total['comparisons'] += 1
                         for key in ('compared', 'mismatches', 'missing', 'notVerified', 'inFlight'):
                             self._total[key] += safe.get(key, 0)
-                        if self._awaitingBaseline:
+                        baselineRecovered = self._awaitingBaseline
+                        if baselineRecovered:
                             self._total['freshBaselines'] += 1
                         self._awaitingBaseline = False
                         self._lastComparison = self._clock()
+                        _observe('account_stream_comparisons', stage = 'shadow')
+                        for field in ('compared', 'mismatches', 'missing', 'notVerified', 'inFlight'):
+                            count = safe.get(field, 0)
+                            if isinstance(count, int) and count >= 0:
+                                _observe('account_stream_comparison_rows', count, stage = field)
+                        if safe.get('mismatches', 0):
+                            if not getattr(self, '_diagnosticMismatch', False):
+                                _incident('account_stream_mismatch', stage = 'shadow')
+                            self._diagnosticMismatch = True
+                        elif safe.get('compared', 0) and not safe.get('notVerified', 0) and getattr(self, '_diagnosticMismatch', False):
+                            _incident('account_stream_mismatch', recovered = True, stage = 'shadow')
+                            self._diagnosticMismatch = False
+                        if baselineRecovered:
+                            _incident('account_stream_baseline', recovered = True, stage = 'shadow')
                         status = ('baseline_ready' if safe.get('seeded') else
                                   'observing' if self._lastRelevantEvent is not None else 'idle_unverified')
                         self._report = {'status': status, 'comparison': safe}
@@ -422,8 +457,13 @@ class AccountShadowStream:
             return None
         started = self._clock()
         try:
-            response = self._session.request('POST' if listenKey is None else 'PUT', self.REST_URL,
-                headers={'X-MBX-APIKEY': self._apiKey}, timeout=(3, 5), allow_redirects=False)
+            if self._restRequest is None:
+                response = self._session.request('POST' if listenKey is None else 'PUT', self.REST_URL,
+                    headers={'X-MBX-APIKEY': self._apiKey}, timeout=(3, 5), allow_redirects=False)
+            else:
+                response = self._restRequest(self._session.request,
+                    method='POST' if listenKey is None else 'PUT', url=self.REST_URL,
+                    headers={'X-MBX-APIKEY': self._apiKey}, timeout=(3, 5), allow_redirects=False)
             if 300 <= response.status_code < 400:
                 raise RuntimeError('key_redirect_rejected')
             if response.status_code in (418, 429):

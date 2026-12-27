@@ -16,6 +16,7 @@ class SafetensorsTrainer:
 
     Feature histories use the same input builder as common inference.
     """
+    from research.core.simulation.job_diagnostics import job_stage as __jobStage
     def __init__(self, path_project, neuralNetworkCode, outputNeuralNetworkCode, device = 'auto', trainingPrecision = 32):
         trainingPrecision = training_input.resolve_training_precision(trainingPrecision)
         self.device = _resolveDevice(device)
@@ -70,6 +71,7 @@ class SafetensorsTrainer:
             return None
         return sample.flatten().numpy()
 
+    @__jobStage('training_features', device_attr='device')
     def configureFeatures(self, klines, analysisConfig = None, precisions = None, marketData = None):
         if self.metadata['formatVersion'] == 2:
             from research.core.training.feature_data import TrainingFeatureData
@@ -91,6 +93,7 @@ class SafetensorsTrainer:
                        'BCE': torch.nn.BCELoss}[description['type']]
         self._loss = constructor(**description['params'])
 
+    @__jobStage('training_dataset', device_attr='device')
     def loadDataSet(self, dataSet, batch_size, shuffle = False):
         data = torch.as_tensor(dataSet, dtype = torch.float32, device = 'cpu').detach().clone()
         if data.ndim != 2 or data.shape[1] != 1 + self.getNKlines() * self.inputSize or data.shape[0] < 1:
@@ -169,6 +172,7 @@ class SafetensorsTrainer:
             raise ValueError('Evaluation loss is not finite; checkpoint was not saved')
         return float(loss.item())
 
+    @__jobStage('training_save', device_attr='device')
     def save(self, trainingLog):
         metadata = deepcopy(self.metadata)
         metadata['trainingPrecision'] = self.trainingPrecision

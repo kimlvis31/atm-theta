@@ -8,7 +8,7 @@ _RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
 
 
 def inspect(root, mode, start = None, end = None):
-    """Return UTC epoch-second windows; empty data is explicitly unavailable.
+    """Return UTC epoch-second [start,end) windows; empty data is unavailable.
 
     Keys: status, window, runs, metrics, incidents, resources, coverage,
     bottlenecks, comparison, health, errors. No file is created or modified.

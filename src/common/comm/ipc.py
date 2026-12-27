@@ -8,6 +8,30 @@ import uuid
 import math
 from collections import deque
 from datetime import datetime, timezone, tzinfo
+from common import diagnostics as diagnostics
+
+
+def _diagnosticsEnabled():
+    try:
+        return diagnostics.enabled()
+    except Exception:
+        return False
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _incident(name, recovered = False, **tags):
+    try:
+        if diagnostics.enabled():
+            (diagnostics.recover if recovered else diagnostics.incident)(name, **tags)
+    except Exception:
+        pass
 
 _MESSAGETYPE_PRDEDIT     = 0
 _MESSAGETYPE_PRDREMOVE   = 1
@@ -174,12 +198,19 @@ class IPCAssistant:
                     break
                 with self.__requestLock:
                     self.__receivedMessages += 1
+                if _diagnosticsEnabled():
+                    now = time.monotonic()
+                    if now >= getattr(self, '_IPCAssistant__diagnosticQueueAt', 0):
+                        self.__diagnosticQueueAt = now+1
+                        _diagnostic('ipc_pending_mt_requests', len(self.__FARs_MT), stage = 'receive')
+                        _diagnostic('ipc_pending_responses', len(self.__FARRHandlers), stage = 'receive')
                 mis[messageType](processFrom, messageContent)
             #[2-2]: On Queue Empty - Simply Ignore (When Queue Timeout Occurs While Being Empty)
             except queue.Empty:
                 continue
             #[2-3]: Unexpected Exception (Exception During Loop Discontinuation Can Be Ignored)
-            except Exception as e: 
+            except Exception as e:
+                _diagnostic('ipc_errors', stage = 'receive', reason = type(e).__name__)
                 if self.__continueLoop:
                     logger(message = (f"An Unexpected Error Occurred While Attempting To Receive Message From The Queue\n"
                                       f" * Error:          {e}\n"
@@ -201,6 +232,7 @@ class IPCAssistant:
     def __messageInterpreter_REMOTE(self, processName, content):
         messageType, message, deadline = content
         if not self.__remoteReady or time.monotonic() >= deadline:
+            _diagnostic('ipc_expired', stage = 'remote_receive')
             return
         if messageType == _MESSAGETYPE_FAR:
             self.__messageInterpreter_FAR(processName, message, deadline)
@@ -272,6 +304,7 @@ class IPCAssistant:
         requester = processName
         functionID, functionParams, requestID = content
         if deadline is not None and time.monotonic() >= deadline:
+            _diagnostic('ipc_expired', stage = 'far_receive')
             return
         if functionID == 'getLocalIPCStatus':
             allowed = requester == 'MAIN' and type(functionParams) is dict and not functionParams
@@ -297,7 +330,17 @@ class IPCAssistant:
         if hFunc is None: return
         #---[3-1]: Handle On Main Thread - Add To Queue
         if eThread == _THREADTYPE_MT: 
-            self.__FARs_MT.append((processName, functionID, functionParams, requestID, deadline))
+            invocation = (processName, functionID, functionParams, requestID, deadline)
+            if _diagnosticsEnabled():
+                now = time.monotonic()
+                if now >= getattr(self, '_IPCAssistant__diagnosticFARAt', 0):
+                    self.__diagnosticFARAt = now+1
+                    samples = getattr(self, '_IPCAssistant__diagnosticFARQueued', None)
+                    if samples is None:
+                        samples = self.__diagnosticFARQueued = {}
+                    if len(samples) < 256:
+                        samples[id(invocation)] = now
+            self.__FARs_MT.append(invocation)
 
         #---[3-2]: Handle On Assistant Thread - Handle Now
         elif eThread == _THREADTYPE_AT:
@@ -370,6 +413,8 @@ class IPCAssistant:
         now = time.monotonic()
         with self.__requestLock:
             expired = [(rid, target) for rid, (target, deadline) in self.__remoteRequests.items() if deadline <= now]
+        if expired:
+            _diagnostic('ipc_response_timeouts', len(expired), stage = 'far')
         for rid, target in expired:
             self.__messageInterpreter_FARR(target, (_FAR_TIMEOUT, rid, True), expiryOnly = True, deferAT = True)
 
@@ -405,7 +450,13 @@ class IPCAssistant:
             #[2-1]: Expected Processing
             try:
                 #[2-1-1]: Queue Pop
-                requester, functionID, functionParams, requestID, deadline = fars_MT.popleft()
+                invocation = fars_MT.popleft()
+                requester, functionID, functionParams, requestID, deadline = invocation
+                samples = getattr(self, '_IPCAssistant__diagnosticFARQueued', None)
+                if samples:
+                    queued = samples.pop(id(invocation), None)
+                    if queued is not None:
+                        _diagnostic('ipc_mt_queue_wait_ms', max(0, time.monotonic()-queued)*1000, stage = 'far')
                 if deadline is not None and (not self.__continueLoop or time.monotonic() >= deadline):
                     continue
 
@@ -557,6 +608,8 @@ class IPCAssistant:
         if not self.__continueLoop or not self.__remoteReady or time.monotonic() >= deadline:
             raise TimeoutError('IPC delivery expired')
         self.__queues[target].put_nowait((f'{peer}/{sender}', _MESSAGETYPE_REMOTE, (messageType, message, deadline)))
+        _diagnostic('ipc_received_bytes', len(payload), stage = 'remote')
+        _incident('ipc_delivery_failure', recovered = True, stage = 'remote')
 
     def __snapshotPayload(self, sender, target, revision, snapshot, deadline):
         message = (self.__prdGeneration, revision, snapshot)
@@ -615,6 +668,8 @@ class IPCAssistant:
             self.__deliveryFailed(sender, target, requestID, error)
 
     def __deliveryFailed(self, sender, target, requestID, error):
+        _diagnostic('ipc_errors', stage = 'delivery', reason = type(error).__name__)
+        _incident('ipc_delivery_failure', stage = 'remote')
         from common.comm.ipc_socket import DeliveryUnknown
         result = _FAR_DELIVERYUNKNOWN if isinstance(error, DeliveryUnknown) else _FAR_DELIVERYFAILED
         self.__logger(f'IPC delivery to {target} could not be confirmed: {error}', 'light_red')
@@ -639,6 +694,7 @@ class IPCAssistant:
             if deadline is None:
                 deadline = time.monotonic() + self.__settings.requestTimeout_s
             payload = pickle.dumps((self.processName, process, msgType, msg, deadline), protocol = pickle.HIGHEST_PROTOCOL)
+            _diagnostic('ipc_remote_serialized_bytes', len(payload), stage = 'remote')
             if len(payload) > self.__settings.maxMessageBytes:
                 raise ValueError('IPC payload exceeds maxMessageBytes')
             requestID = msg[2] if msgType == _MESSAGETYPE_FAR else None
@@ -652,7 +708,8 @@ class IPCAssistant:
             with self.__requestLock:
                 self.__sentMessages += 1
             return True
-        except Exception as e: 
+        except Exception as e:
+            _diagnostic('ipc_errors', stage = 'send', reason = type(e).__name__)
             if msgType == _MESSAGETYPE_FAR and isinstance(msg, (tuple, list)) and len(msg) == 3:
                 detail, trace = _farError(e, msg[0], msg[1])
             else:

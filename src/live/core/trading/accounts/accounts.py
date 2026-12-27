@@ -2,6 +2,7 @@
 from common.comm import ipc
 import constants
 from live.core import paper_timing
+from common import diagnostics
 from live.core.trading.accounts.account import Account
 from live.core.cli.aaf import decryptAAF, safeActivationError
 
@@ -1111,10 +1112,11 @@ class Accounts:
 
                 #[3-2-3]: Account Data Update
                 timingSnapshot_ns = time.perf_counter_ns()
-                timingEnabled = (lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
+                timingEnabled = (diagnostics.enabled() or lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
                                  self.__tmConfig.get('print_Warning', False))
                 if timingEnabled:
-                    paper_timing.begin(lID, timingDeadline_ns, t_current_ns, timingSnapshot_ns, timingPrevious)
+                    paper_timing.begin(lID, timingDeadline_ns, t_current_ns, timingSnapshot_ns, timingPrevious,
+                                       legacy=lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and self.__tmConfig.get('print_Warning', False))
                 try:
                     account.update(assets    = account_vs.getAssets(),
                                    positions = account_vs.getPositions())

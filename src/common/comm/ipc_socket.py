@@ -11,6 +11,23 @@ import struct
 import threading
 import time
 from contextlib import contextmanager
+from common import diagnostics as diagnostics
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _incident(name, recovered = False, **tags):
+    try:
+        if diagnostics.enabled():
+            (diagnostics.recover if recovered else diagnostics.incident)(name, **tags)
+    except Exception:
+        pass
 
 
 _PROTOCOL = b'ATM-IPC\x01'
@@ -186,7 +203,13 @@ class SocketBridge:
                         self.log(f'IPC PRD resynchronization to {peer} deferred: {error}')
                 nextResync = time.monotonic() + self.settings.prdResyncInterval_s
             try:
-                payload, deadline, failureInfo = outbox.get(timeout = 0.25)
+                invocation = outbox.get(timeout = 0.25)
+                payload, deadline, failureInfo = invocation
+                with self.lock:
+                    samples = getattr(self, '_diagnosticQueued', None)
+                    queued = samples.pop(id(invocation), None) if samples else None
+                if queued is not None:
+                    _diagnostic('ipc_socket_queue_wait_ms', max(0, time.monotonic()-queued)*1000, stage = 'send')
             except queue.Empty:
                 continue
             try:
@@ -203,9 +226,13 @@ class SocketBridge:
             self._record(peer, 'failed', started)
             raise
         self._record(peer, 'sent', started)
+        _diagnostic('ipc_socket_sent_bytes', len(payload), stage = 'send')
 
     def _record(self, peer, outcome, started):
         now = time.monotonic()
+        _diagnostic('ipc_socket_latency_ms', max(0, now-started)*1000, stage = outcome)
+        _diagnostic('ipc_socket_messages', stage = outcome)
+        _incident('ipc_socket_delivery_failure', recovered = outcome != 'failed', stage = 'transport')
         with self.lock:
             stats = self.statistics[peer]
             stats['failures' if outcome == 'failed' else outcome] += 1
@@ -224,6 +251,7 @@ class SocketBridge:
                         raise
                     with self.lock:
                         self.statistics[peer]['retries'] += 1
+                    _diagnostic('ipc_socket_reconnect_attempts', stage = 'connect')
                     wait = min(cfg.reconnectInterval_s, _timeLeft(connectDeadline))
                     self.stopped.wait(wait)
                     continue
@@ -304,10 +332,14 @@ class SocketBridge:
                         raise ConnectionError('IPC remote endpoint is not ready')
                 else:
                     self.receive(peer, payload)
+                    _diagnostic('ipc_socket_received_bytes', len(payload), stage = 'receive')
+                    _incident('ipc_socket_receive_failure', recovered = True, stage = 'transport')
                     self._record(peer, 'received', started)
                 _write(sock, _tag(cfg.authKey, b'accepted', context), deadline)
         except Exception as error:
             if not self.stopped.is_set():
+                _diagnostic('ipc_socket_errors', stage = 'receive', reason = type(error).__name__)
+                _incident('ipc_socket_receive_failure', stage = 'transport')
                 self.log(f'IPC connection rejected: {error}')
         finally:
             with self.lock:
@@ -393,7 +425,28 @@ class SocketBridge:
         with self.lock:
             if self.stopped.is_set():
                 raise ConnectionError('IPC bridge closed')
-            self.outboxes[peer].put_nowait((payload, deadline, failureInfo))
+            invocation = (payload, deadline, failureInfo)
+            sampled = False
+            try:
+                if diagnostics.enabled():
+                    now = time.monotonic()
+                    if now >= getattr(self, '_diagnosticQueueAt', 0):
+                        self._diagnosticQueueAt = now+1
+                        samples = getattr(self, '_diagnosticQueued', None)
+                        if samples is None:
+                            samples = self._diagnosticQueued = {}
+                        if len(samples) < _QUEUE_LIMIT:
+                            samples[id(invocation)] = now
+                            sampled = True
+            except Exception:
+                pass
+            try:
+                self.outboxes[peer].put_nowait(invocation)
+            except Exception as error:
+                if sampled:
+                    self._diagnosticQueued.pop(id(invocation), None)
+                _diagnostic('ipc_socket_errors', stage = 'queue', reason = type(error).__name__)
+                raise
 
     def close(self, timeout_s = 2.0):
         deadline = time.monotonic() + max(0.0, timeout_s)

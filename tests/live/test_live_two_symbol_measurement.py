@@ -499,6 +499,7 @@ class RealAccountMeasurementTests(master.OfflineTests):
 class MeasurementPairedTimingTests(master.OfflineTests):
     fixture = RealAccountMeasurementTests.fixture
     def test_paired_measurement_timing(self):
+        revision = '2684c92' if os.environ.get('ATM_DIAGNOSTICS_PERF') in ('OFF', 'ON') else '3ee65f0'
         from live.core.trading.accounts import account as production
         from common.trade_strat import strategy_loader
         root = Path(__file__).resolve().parents[2]
@@ -509,9 +510,9 @@ class MeasurementPairedTimingTests(master.OfflineTests):
             'strategy': 'sys/data/common/trading_strategies/two_symbol_measurement/strategy.py'}
         for name, path in paths.items():
             source = subprocess.check_output(
-                ['git', '--no-replace-objects', 'show', '3ee65f0:' + path], cwd=root)
+                ['git', '--no-replace-objects', 'show', revision + ':' + path], cwd=root)
             module = types.ModuleType('measurement_baseline_' + name)
-            exec(compile(source, '<git-3ee65f0-' + name + '>', 'exec'), module.__dict__)
+            exec(compile(source, '<git-' + revision + '-' + name + '>', 'exec'), module.__dict__)
             baseline[name] = module
         implementations = {
             'before': (baseline['account'].Account, baseline['guard'].MeasurementControl,
@@ -553,7 +554,7 @@ class MeasurementPairedTimingTests(master.OfflineTests):
                 if pair >= 3:
                     samples['handler'][label].append(handler_ns/1000)
                     samples['account_to_ocr'][label].append(account_ns/1000)
-        print(json.dumps({'benchmark': 'offline_measurement_paired', 'baseline': '3ee65f0',
+        print(json.dumps({'benchmark': 'offline_measurement_paired', 'baseline': revision,
             'python': platform.python_version(), 'platform': platform.platform(),
             'processor': platform.processor(), 'pairs': pairs, 'warmup_pairs': 3,
             'unit': 'microseconds', 'synthetic_ipc': True,

@@ -51,7 +51,11 @@ def production_class(path, name, **extra):
                         if target.id == '_ACCOUNT_CONTROL_TIMEOUT_NS':
                             namespace[target.id] = eval(compile(ast.Expression(node.value), path, 'eval'), {'int': int})
     namespace.update(extra)
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), str(ROOT / path), 'exec'), namespace)
+    helpers = []
+    if name == 'BinanceAPIManager':
+        from test_live_order_reconciliation import exchange_support
+        helpers = exchange_support(tree, namespace)
+    exec(compile(ast.Module(body=helpers+[definition], type_ignores=[]), str(ROOT / path), 'exec'), namespace)
     return namespace[name]
 
 

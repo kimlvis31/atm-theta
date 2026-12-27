@@ -1,5 +1,6 @@
 #ATM Modules
 from common.comm import ipc
+from common import diagnostics as diagnostics
 import auxiliaries
 import constants
 
@@ -27,9 +28,11 @@ from urllib3.util.retry import Retry
 from datetime import datetime, timezone, tzinfo, timedelta
 from email.utils import parsedate_to_datetime
 from collections import deque
+from collections.abc import Mapping
 from functools import lru_cache
 from itertools import chain
 from concurrent.futures import ThreadPoolExecutor
+from threading import RLock
 
 #External Constants
 FORMATTEDDATATYPE_FETCHED    = constants.FORMATTEDDATATYPE_FETCHED
@@ -101,6 +104,7 @@ _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 #Internal Constants
 _METRIC_VALUE_LIMIT = float('inf')
+_REST_COOLDOWN_LOCK = RLock()
 _CONNECTIONSCHECKINTERVAL_NS = 1e9
 _CONNECTIONSTATUS_BINANCE_DISCONNECTED = -1
 _CONNECTIONSTATUS_BINANCE_CONNECTED    = 0
@@ -174,12 +178,188 @@ SUBSCRIPTIONMODE_BIDSANDASKS = 0b01
 SUBSCRIPTIONMODE_AGGTRADES   = 0b10
 
 
+class _RESTCooldownError(RuntimeError):
+    """A request was deferred locally; no request reached the exchange."""
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _diagnosticsEnabled():
+    try:
+        return diagnostics.enabled()
+    except Exception:
+        return False
+
+
+def _incident(name, recovered = False, **tags):
+    try:
+        if diagnostics.enabled():
+            (diagnostics.recover if recovered else diagnostics.incident)(name, **tags)
+    except Exception:
+        pass
+
+
+def _sampledStreamParams(params, subscription, symbol, opened, phase, stage, closed = True, recordDiagnostics = None):
+    # Preserve the existing one-in-five-minute timing sample and payload shape.
+    if not closed or opened % 300 != phase*60:
+        return params
+    try:
+        enabled = _diagnosticsEnabled() if recordDiagnostics is None else recordDiagnostics
+        if not (subscription.get('paperTiming', False)
+                or enabled and subscription['subscriber'].startswith('ANALYZER')):
+            return params
+        # Receipt-side timing owns the trace. Preparing parameters is not delivery evidence.
+        return dict(params, apiSent_ns = time.perf_counter_ns())
+    except Exception:
+        return params
+
+
 
 class BinanceAPIManager:
     __interruptedDMFetchRequest       = None
     __dmPreemptionPreservedFutures    = 0
     __dmPreemptionSameDMResumes       = 0
     __dmPreemptionOtherDMFallbacks    = 0
+    __diagnosticStreamMode           = False
+    __diagnosticStreamCounts         = None
+
+    def __streamDiagnosticCount(self, name, stage, amount = 1):
+        if not self.__diagnosticStreamMode:
+            return
+        counts = self.__diagnosticStreamCounts
+        if counts is None:
+            counts = self.__diagnosticStreamCounts = {}
+        key = (name, stage)
+        counts[key] = counts.get(key, 0)+amount
+
+    def __flushStreamDiagnostics(self, now_ns = None):
+        counts = getattr(self, '_BinanceAPIManager__diagnosticStreamCounts', None)
+        if counts:
+            self.__diagnosticStreamCounts = {}
+            try:
+                if diagnostics.enabled():
+                    grouped = {}
+                    for (name, stage), value in counts.items():
+                        grouped.setdefault(stage, []).append((name, value))
+                    for stage, entries in grouped.items():
+                        diagnostics.observe_many(tuple(name for name, _ in entries),
+                                                 tuple(value for _, value in entries), stage = stage)
+            except Exception:
+                pass
+        if now_ns is not None:
+            self.__diagnosticStreamFlush_ns = now_ns+60000000000
+
+    def __marketRESTBlocked(self, symbol = None):
+        now = time.time()
+        if now < getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0):
+            return True
+        cooldowns = getattr(self, '_BinanceAPIManager__invalidSymbolCooldowns', None)
+        if symbol is None or not cooldowns or symbol not in cooldowns:
+            return False
+        with _REST_COOLDOWN_LOCK:
+            if time.time_ns()/1e9 < cooldowns.get(symbol, 0):
+                return True
+            cooldowns.pop(symbol, None)
+        _diagnostic('market_symbol_cooldown_expired', symbol = symbol)
+        return False
+
+    def __applyRESTError(self, error, symbol = None, blockMarket = True):
+        response = getattr(error, 'response', None)
+        headers = getattr(response, 'headers', None)
+        headersKnown = (isinstance(headers, (dict, requests.structures.CaseInsensitiveDict))
+                        and all(isinstance(header, str) for header in headers))
+        status = getattr(error, 'status_code', getattr(response, 'status_code', None))
+        self.__applyMetricRetryAfter(headers if headersKnown else {}, status)
+        code = getattr(error, 'code', None)
+        invalid = (symbol is not None and isinstance(error, binance.exceptions.BinanceAPIException)
+                   and type(code) is int and code in (-1121, -1122))
+        if invalid:
+            with _REST_COOLDOWN_LOCK:
+                cooldowns = getattr(self, '_BinanceAPIManager__invalidSymbolCooldowns', None)
+                if cooldowns is None:
+                    cooldowns = self.__invalidSymbolCooldowns = {}
+                cooldowns[symbol] = max(cooldowns.get(symbol, 0), time.time_ns()/1e9+3600)
+                pending = getattr(self, '_BinanceAPIManager__invalidSymbolDiagnosticPending', None)
+                if pending is None:
+                    pending = self.__invalidSymbolDiagnosticPending = set()
+                pending.add(symbol)
+            for request in getattr(self, '_BinanceAPIManager__binance_firstOpenTSSearchRequests', {}).get(symbol, {}).values():
+                if request is not None and request.get('_status') == 'pending':
+                    request['_waitUntil'] = max(request.get('_waitUntil', 0), cooldowns[symbol])
+            _incident('market_invalid_symbol', symbol = symbol, code = code)
+        localOnly = (invalid and type(status) is int and 400 <= status < 500
+                     and status not in (418, 429) and headersKnown
+                     and not any(header.lower() == 'retry-after' for header in headers))
+        if not localOnly and (blockMarket or status in (418, 429) or self.__marketRESTBlocked()):
+            self.__binance_fetchBlock = True
+        return localOnly
+
+    def __callREST(self, function, *, _stage, _market = False, **params):
+        symbol = params.get('symbol')
+        if self.__marketRESTBlocked(symbol if _market else None):
+            _diagnostic('api_cooldown_deferred', stage = _stage)
+            raise _RESTCooldownError('REST request deferred by server or symbol cooldown')
+        started = time.perf_counter()
+        _diagnostic('api_rest_operation_attempts', stage = _stage)
+        try:
+            result = function(**params)
+        except Exception as error:
+            self.__applyRESTError(error, symbol if _market else None, blockMarket = _market)
+            code = getattr(error, 'code', None)
+            _diagnostic('api_errors', stage = _stage, code = code if type(code) is int else type(error).__name__)
+            with _REST_COOLDOWN_LOCK:
+                failures = getattr(self, '_BinanceAPIManager__restDiagnosticFailures', None)
+                if failures is None:
+                    failures = self.__restDiagnosticFailures = set()
+                failures.add(_stage)
+            _incident('api_request_failure', stage = _stage)
+            raise
+        else:
+            response = (result if isinstance(getattr(result, 'headers', None), Mapping)
+                        and type(getattr(result, 'status_code', None)) is int
+                        else getattr(getattr(function, '__self__', None), 'response', None))
+            headers = getattr(response, 'headers', None)
+            status = getattr(response, 'status_code', None)
+            failedResponse = type(status) is int and status >= 400
+            if failedResponse:
+                _diagnostic('api_errors', stage = _stage, code = status)
+                with _REST_COOLDOWN_LOCK:
+                    failures = getattr(self, '_BinanceAPIManager__restDiagnosticFailures', None)
+                    if failures is None:
+                        failures = self.__restDiagnosticFailures = set()
+                    failures.add(_stage)
+                _incident('api_request_failure', stage = _stage)
+            else:
+                failures = getattr(self, '_BinanceAPIManager__restDiagnosticFailures', None)
+                if failures is not None and _stage in failures:
+                    with _REST_COOLDOWN_LOCK:
+                        failures.discard(_stage)
+                    _incident('api_request_failure', recovered = True, stage = _stage)
+            if _market and not failedResponse and symbol is not None:
+                pending = getattr(self, '_BinanceAPIManager__invalidSymbolDiagnosticPending', None)
+                if pending is not None and symbol in pending:
+                    with _REST_COOLDOWN_LOCK:
+                        pending.discard(symbol)
+                    _incident('market_invalid_symbol', recovered = True, symbol = symbol)
+            if isinstance(headers, Mapping):
+                self.__applyMetricRetryAfter(headers, getattr(response, 'status_code', None))
+                for header, metric in (('X-MBX-USED-WEIGHT-1M', 'api_server_weight'),
+                                       ('X-MBX-ORDER-COUNT-1M', 'api_server_orders')):
+                    try:
+                        value = float(headers.get(header))
+                        if math.isfinite(value) and value >= 0:
+                            _diagnostic(metric, value, stage = _stage)
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+            return result
+        finally:
+            _diagnostic('api_latency_ms', (time.perf_counter()-started)*1000, stage = _stage)
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, ipcA):
         print(termcolor.colored("   Initializing", 'green'), termcolor.colored("BINANCEAPI Manager", 'light_blue'), termcolor.colored("----------------------------------------------------------------------------------------------------------------", 'green'))
@@ -351,6 +531,7 @@ class BinanceAPIManager:
             #Loop Sleep
             if self.__loopSleepDeterminer(): time.sleep(0.001)
 
+        self.__flushStreamDiagnostics()
         #Terminate TWM if it is alive
         try: 
             if self.__binance_TWM.is_alive(): self.__binance_TWM.stop()
@@ -370,6 +551,7 @@ class BinanceAPIManager:
 
     def terminate(self, requester):
         self.__processLoopContinue = False
+        self.__flushStreamDiagnostics()
         for localID in tuple(self.__accountShadowStreams):
             self.enableAccountShadow(localID, enabled=False)
         if self.__connection_binanceReadTimeoutDeferred:
@@ -547,14 +729,17 @@ class BinanceAPIManager:
     
     def __checkBinanceConnection(self):
         self.__connection_binance_exception = None
+        if self.__marketRESTBlocked():
+            # A server-directed pause is not evidence of a disconnected stream.
+            return getattr(self, '_BinanceAPIManager__connection_binance', _CONNECTIONSTATUS_BINANCE_DISCONNECTED)
         try:
             if self.__binance_client_default is None:
-                client = binance.Client()
-                status = client.get_system_status()['status']
+                client = self.__callREST(binance.Client, _stage = 'client_setup')
+                status = self.__callREST(client.get_system_status, _stage = 'get_system_status', )['status']
                 self.__binance_client_default = client
                 return status
             else: 
-                return self.__binance_client_default.get_system_status()['status']
+                return self.__callREST(self.__binance_client_default.get_system_status, _stage = 'get_system_status', )['status']
         except BaseException as e:
             self.__connection_binance_exception = type(e).__name__
             return _CONNECTIONSTATUS_BINANCE_DISCONNECTED
@@ -617,12 +802,17 @@ class BinanceAPIManager:
         exchangeInfo_futures = None
         nAttempts = 0
         while (nAttempts < _BINANCE_EXCHANGEINFOREADMAXATTEMPT):
+            if self.__marketRESTBlocked():
+                return False
             self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_REQUESTWEIGHT, weight = 1, apply = True)
             try:    
-                exchangeInfo_futures = self.__binance_client_default.futures_exchange_info()
+                exchangeInfo_futures = self.__callREST(self.__binance_client_default.futures_exchange_info, _stage = 'futures_exchange_info', )
                 break
-            except: 
+            except Exception:
+                if self.__marketRESTBlocked():
+                    return False
                 nAttempts += 1
+                _diagnostic('api_retries', stage = 'exchange_info')
                 time.sleep(_BINANCE_EXCHANGEINFOREADATTEMPTINTERVAL_S)
         if exchangeInfo_futures is None: 
             return False
@@ -820,6 +1010,9 @@ class BinanceAPIManager:
     
     def __checkAPIRateLimit(self, limitType, weight, extraOnly = False, apply = True, printUpdated = True):
         #[1]: Rate Limits Check
+        if self.__marketRESTBlocked():
+            _diagnostic('api_cooldown_deferred', stage = 'rate_limit')
+            return False
         if self.__binance_MarketExchangeInfo_RateLimits is None:
             return None
 
@@ -847,6 +1040,9 @@ class BinanceAPIManager:
             if logUpdated: self.__logger(message = f"API Used RateLimit Updated{comment}", logType = 'Update', color = 'light_yellow')
 
         #[4]: Result Return
+        _diagnostic('api_request_weight', weight if testPass and apply else 0, stage = limitType)
+        if not testPass:
+            _diagnostic('api_rate_limit_deferred', stage = limitType)
         return testPass
 
 
@@ -989,6 +1185,8 @@ class BinanceAPIManager:
         #---[4-2]: Connection Attempt
         while nTries < _BINANCE_WEBSOCKETSTREAMCONNECTIONTRIES_MAX:
             nTries += 1
+            if nTries > 1:
+                _diagnostic('stream_reconnect_attempts', stage = 'market')
             try:
                 connName_market = self.__binance_TWM.start_futures_multiplex_socket(callback        = self.__TWM_getStreamReceiverFunction(connection = connection),
                                                                                     streams         = streams_market,
@@ -1011,6 +1209,7 @@ class BinanceAPIManager:
 
         #---[4-3]: Connection Failure Handling
         if connName_market is None or connName_public is None:
+            _incident('stream_manager_failure', stage = 'market')
             sQueue.update(symbols)
             return
         
@@ -1040,6 +1239,8 @@ class BinanceAPIManager:
             
         #---[5-3]: Connection Status Update
         connection['status'] = TWMSTATUS_READY
+        _diagnostic('stream_manager_socket_registrations', stage = 'market')
+        _incident('stream_manager_failure', recovered = True, stage = 'market')
 
         #---[5-4]: Message
         self.__logger(message = (f"WebSocket Connection Generated.\n"
@@ -1136,6 +1337,8 @@ class BinanceAPIManager:
 
     #---Binance Vision
     def __getBinanceVisionFiles(self, symbol, dataType, range_beg, range_end, firstOnly = False):
+        if self.__marketRESTBlocked(symbol):
+            return None
         #[1]: Addresses
         url_s3API  = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision/"
         #---[1-1]: Klines
@@ -1183,7 +1386,7 @@ class BinanceAPIManager:
                       
             #[4-2]: List Request To S3 Server
             try:
-                response = self.__binance_visionSession.get(url    = url_s3API, 
+                response = self.__callREST(self.__binance_visionSession.get, _stage = 'vision_list', url    = url_s3API,
                                                             params = params,
                                                             timeout = 10)
             except Exception as e:
@@ -1268,6 +1471,8 @@ class BinanceAPIManager:
         return allFiles_mainWithCheckSum
 
     def __downloadBinanceVisionFile(self, file):
+        if self.__marketRESTBlocked():
+            return None
         #[1]: Instances
         bv     = self.__binance_visionSession
         logger = self.__logger
@@ -1280,7 +1485,7 @@ class BinanceAPIManager:
         #[3]: Files Download
         try:
             #[3-1]: Download .CHECKSUM File
-            response_checkSum = bv.get(url = url_checksum, timeout = 10)
+            response_checkSum = self.__callREST(bv.get, _stage = 'vision_checksum', url = url_checksum, timeout = 10)
             if response_checkSum.status_code != 200:
                 logger(message = (f"A CHECKSUM File Download From Binance Vision Failed.\n"
                                   f" * File:        {url_zip}\n"
@@ -1291,7 +1496,7 @@ class BinanceAPIManager:
                 return None
 
             #[3-2]: Download .zip File
-            response_zip = bv.get(url=url_zip, timeout=30)
+            response_zip = self.__callREST(bv.get, _stage = 'vision_download', url = url_zip, timeout = 30)
             if response_zip.status_code != 200:
                 logger(message = (f"A ZIP File Download From Binance Vision Failed.\n"
                                   f" * File:        {url_zip}\n"
@@ -1304,6 +1509,7 @@ class BinanceAPIManager:
             #[3-3]: Extract Data
             hash_expected = response_checkSum.text.strip().split()[0]
             file_zipBytes = response_zip.content
+            _diagnostic('market_archive_bytes', len(file_zipBytes), stage = 'download')
 
         except Exception as e:
             logger(message = (f"An Unexpeceted Error Occurred While Attempting To Download A File From Binance Vision.\n"
@@ -1389,6 +1595,8 @@ class BinanceAPIManager:
         t_current_s       = int(time.time_ns()/1e9)
         symbols_processed = []
         for symbol in sQueues:
+            if self.__marketRESTBlocked(symbol):
+                continue
             for target in ('kline', 'depth', 'aggTrade', 'metric'):
                 #[2-2]: Queue Check
                 if target not in sQueues[symbol]: continue
@@ -1495,41 +1703,29 @@ class BinanceAPIManager:
         self.__handleProcessedFirstOpenTSRequestsAndQueues(symbols_processed = symbols_processed)
 
     def __applyFirstOpenTSErrorFetchBlock(self, symbol, error):
-        if not (isinstance(error, binance.exceptions.BinanceAPIException)
-                and type(getattr(error, 'code', None)) is int and error.code == -1122):
-            self.__binance_fetchBlock = True
-            return
-
-        request = getattr(self, '_BinanceAPIManager__binance_firstOpenTSSearchRequests', {}).get(symbol, {}).get('kline')
-        if request is not None and request['_status'] == 'pending':
-            request['_waitUntil'] = max(request['_waitUntil'], time.time_ns()/1e9+3600)
-
-        statusCode        = getattr(error, 'status_code', None)
-        responseHeaders   = getattr(getattr(error, 'response', None), 'headers', None)
-        retryAfterPresent = None
-        if (isinstance(responseHeaders, (dict, requests.structures.CaseInsensitiveDict))
-                and all(isinstance(header, str) for header in responseHeaders)):
-            retryAfterPresent = any(header.lower() == 'retry-after' for header in responseHeaders)
-        skipGlobalBlock = (type(statusCode) is int and 400 <= statusCode < 500
-                           and statusCode not in (418, 429) and retryAfterPresent is False)
-        if not skipGlobalBlock:
-            self.__binance_fetchBlock = True
-        self.__logger(message = (f"First Open TS Invalid Symbol Status Error Classification\n"
-                                 f" * Symbol:                    {symbol}\n"
-                                 f" * HTTP Status:               {statusCode if type(statusCode) is int else 'unknown'}\n"
-                                 f" * Retry-After Present:       {retryAfterPresent if retryAfterPresent is not None else 'unknown'}\n"
-                                 f" * Global Fetch Block Skipped: {skipGlobalBlock}"),
-                      logType = 'Diagnostic',
-                      color   = 'light_yellow')
+        skipGlobalBlock = self.__applyRESTError(error, symbol)
+        if (isinstance(error, binance.exceptions.BinanceAPIException)
+                and type(getattr(error, 'code', None)) is int and error.code in (-1121, -1122)):
+            status = getattr(error, 'status_code', None)
+            headers = getattr(getattr(error, 'response', None), 'headers', None)
+            known = (isinstance(headers, (dict, requests.structures.CaseInsensitiveDict))
+                     and all(isinstance(header, str) for header in headers))
+            retryPresent = any(header.lower() == 'retry-after' for header in headers) if known else 'unknown'
+            self.__logger(message = (f"First Open TS Invalid Symbol Status Error Classification\n"
+                                     f" * Symbol:                    {symbol}\n"
+                                     f" * HTTP Status:               {status if type(status) is int else 'unknown'}\n"
+                                     f" * Retry-After Present:       {retryPresent}\n"
+                                     f" * Global Fetch Block Skipped: {skipGlobalBlock}"),
+                          logType = 'Diagnostic', color = 'light_yellow')
 
     def __searchKlineFirstOpenTS(self, symbol):
         #[1]: Fetch Block Check
-        if self.__binance_fetchBlock: return None
+        if self.__binance_fetchBlock or self.__marketRESTBlocked(symbol): return None
 
         #[2]: Instances
         func_logger     = self.__logger
         func_checkAPIRL = self.__checkAPIRateLimit
-        func_fhk        = self.__binance_client_default.futures_historical_klines
+        func_fhk        = lambda **params: self.__callREST(self.__binance_client_default.futures_historical_klines, _stage = 'first_open', _market = True, **params)
         func_gnitt      = auxiliaries.getNextIntervalTickTimestamp
         
         #[3]: Search Process
@@ -1704,6 +1900,12 @@ class BinanceAPIManager:
             return
 
         #[3]: Fetch Request Tracker Setup (If needed)
+        if _diagnosticsEnabled() and cause == 'stream':
+            state = getattr(self, '_BinanceAPIManager__binance_TWM_StreamingData', {}).get(symbol, {}).get(f'{target}s', {})
+            reason = 'initial_sync' if state.get('lastStream') is None else 'gap'
+            _diagnostic('market_recovery_requests', symbol = symbol, stage = target, reason = reason)
+            if reason == 'gap':
+                _incident('market_stream_fetch_pending', symbol = symbol, stage = target)
         frs = self.__binance_fetchRequests
         if symbol not in frs: frs[symbol] = dict()
         frs_symbol = frs[symbol]
@@ -1778,6 +1980,8 @@ class BinanceAPIManager:
         return not tasks or all(task['status'] == 'complete' for task in tasks)
 
     def __hasReadyFetchRequest(self, symbol, streamPollOnly = False):
+        if self.__marketRESTBlocked(symbol):
+            return False
         if (not self.__binance_fetchBlock
                 and (getattr(self, '_BinanceAPIManager__metricRESTThrottle', None) is None
                      or self.__getMetricRESTReadyAt('dm') <= time.monotonic())):
@@ -2297,6 +2501,8 @@ class BinanceAPIManager:
                 if cause in ('stream', 'poll'):
                     if not frs_symbol[rID]:
                         self.__binance_TWM_StreamingData[symbol][f'{target}s']['waitingFetch'] = False
+                        _incident('market_stream_fetch_pending', recovered = True, symbol = symbol, stage = target)
+                        _diagnostic('market_recovery_request_completed', symbol = symbol, stage = target)
                 #[7-2-3]: Empty RID Clearing
                 if not frs_symbol[rID]: del frs_symbol[rID]
                 #[7-2-4]: Current Target Update
@@ -2780,7 +2986,7 @@ class BinanceAPIManager:
         #[2]: pending -> Fetch Klines From REST
         if fetchTask['status'] == 'pending':
             #[2-1]: Fetch Block Check
-            if self.__binance_fetchBlock:
+            if self.__binance_fetchBlock or self.__marketRESTBlocked(symbol):
                 return
             
             #[2-2]: Effective Fetch Target Range
@@ -2808,7 +3014,7 @@ class BinanceAPIManager:
         
             #[2-4]: Fetch Attempt & Save Data
             try:
-                fetchedKlines = self.__binance_client_default.futures_historical_klines(symbol        = symbol, 
+                fetchedKlines = self.__callREST(self.__binance_client_default.futures_historical_klines, _stage = 'futures_historical_klines', _market = True, symbol        = symbol,
                                                                                         interval      = KLINTERVAL_CLIENT, 
                                                                                         start_str     = ftr_eff[0]*1000, 
                                                                                         end_str       = ftr_eff[1]*1000, 
@@ -2816,7 +3022,7 @@ class BinanceAPIManager:
                                                                                         verifyFirstTS = False)
                 fetchTask['data'] = (ftr_eff, fetchedKlines)
             except Exception as e:
-                self.__binance_fetchBlock = True
+                self.__applyRESTError(e, symbol)
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch Klines.\n"
                                         f" * Symbol:         {symbol}\n"
                                         f" * Cause:          {cause}\n"
@@ -3156,19 +3362,23 @@ class BinanceAPIManager:
                                  + '\n'.join(lines)), logType = 'Diagnostic', color = 'light_yellow')
 
     def __applyMetricRetryAfter(self, responseHeaders, statusCode):
-        if statusCode not in (418, 429, 503):
+        if not hasattr(responseHeaders, 'items'):
             return
-        retryAfter = responseHeaders.get('Retry-After')
-        if retryAfter is None:
-            return
+        retryAfter = next((value for key, value in responseHeaders.items()
+                           if isinstance(key, str) and key.lower() == 'retry-after'), None)
         now = time.time()
+        minimum = {418: 900, 429: 120}.get(statusCode)
+        if retryAfter is None:
+            if minimum is None:
+                return
+            retryAfter = minimum
         try:
             delay = float(retryAfter)
             if not 0 <= delay < _METRIC_VALUE_LIMIT:
-                return
+                raise ValueError('invalid_retry_after')
             deadline = now+delay
             if not deadline < _METRIC_VALUE_LIMIT:
-                return
+                raise ValueError('invalid_retry_after')
         except (TypeError, ValueError, OverflowError):
             try:
                 retryDate = parsedate_to_datetime(retryAfter)
@@ -3176,8 +3386,12 @@ class BinanceAPIManager:
                     retryDate = retryDate.replace(tzinfo = timezone.utc)
                 deadline = retryDate.timestamp()
             except (TypeError, ValueError, OverflowError, AttributeError):
-                return
-        self.__binance_fetchRetryAfter = max(getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0), now, deadline)
+                if minimum is None:
+                    return
+                deadline = now+minimum
+        with _REST_COOLDOWN_LOCK:
+            self.__binance_fetchRetryAfter = max(getattr(self, '_BinanceAPIManager__binance_fetchRetryAfter', 0), now, deadline)
+        _diagnostic('api_cooldown_ms', max(0, self.__binance_fetchRetryAfter-now)*1000, stage = 'rest')
 
     def __summarizeHistoricalMetricExtras(self, symbol, cause, timestamps, requestedRanges, missingFields = None):
         func_gnitt = auxiliaries.getNextIntervalTickTimestamp
@@ -3228,7 +3442,7 @@ class BinanceAPIManager:
         #[2]: pending -> Fetch Depth Snapshot From REST
         if task_status == 'pending':
             #[2-1]: Fetch Block Check
-            if self.__binance_fetchBlock:
+            if self.__binance_fetchBlock or self.__marketRESTBlocked(symbol):
                 return
             
             #[2-2]: API Rate Limit Check
@@ -3237,10 +3451,10 @@ class BinanceAPIManager:
         
             #[2-3]: Fetch Attempt & Save Data
             try: 
-                ob_fetched = self.__binance_client_default.futures_order_book(symbol = symbol, limit = 1000)
+                ob_fetched = self.__callREST(self.__binance_client_default.futures_order_book, _stage = 'futures_order_book', _market = True, symbol = symbol, limit = 1000)
                 fetchTask['data'] = ob_fetched
             except Exception as e:
-                self.__binance_fetchBlock = True
+                self.__applyRESTError(e, symbol)
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch Depth Snapshot.\n"
                                         f" * Symbol:         {symbol}\n"
                                         f" * Cause:          {cause}\n"
@@ -3400,7 +3614,7 @@ class BinanceAPIManager:
                 original_type, original_range = fetchTask['fetchTarget']
                 fetchTask['fetchTargetOriginal'] = (original_type, list(original_range))
             #[2-1]: Fetch Block Check
-            if self.__binance_fetchBlock:
+            if self.__binance_fetchBlock or self.__marketRESTBlocked(symbol):
                 return
             
             #[2-2]: API Rate Limit Check
@@ -3416,7 +3630,7 @@ class BinanceAPIManager:
                     #[2-3-1-1]: Fetch & Data Save
                     ts_beg_ms = ft_range[0]*1000
                     ts_end_ms = func_gnitt(intervalID = auxiliaries.KLINE_INTERVAL_ID_1h, timestamp = ts_beg_ms, mrktReg = None, nTicks = 1)*1000-1
-                    ats_fetched = self.__binance_client_default.futures_aggregate_trades(symbol    = symbol,
+                    ats_fetched = self.__callREST(self.__binance_client_default.futures_aggregate_trades, _stage = 'futures_aggregate_trades', _market = True, symbol    = symbol,
                                                                                          startTime = ts_beg_ms,
                                                                                          endTime   = ts_end_ms,
                                                                                          limit     = 1000)
@@ -3441,7 +3655,7 @@ class BinanceAPIManager:
                 elif ft_type == 'aggTID':
                     #[2-3-3-1]: Fetch & Data Save
                     nExpected = ft_range[1]-ft_range[0]+1
-                    ats_fetched = self.__binance_client_default.futures_aggregate_trades(symbol = symbol, 
+                    ats_fetched = self.__callREST(self.__binance_client_default.futures_aggregate_trades, _stage = 'futures_aggregate_trades', _market = True, symbol = symbol,
                                                                                          fromId = ft_range[0],
                                                                                          limit  = min(nExpected, 1000))
                     fetchTask['data'].extend(ats_fetched[:nExpected])
@@ -3456,7 +3670,7 @@ class BinanceAPIManager:
                     fetchTask['status'] = 'fetched'
 
             except Exception as e:
-                self.__binance_fetchBlock = True
+                self.__applyRESTError(e, symbol)
                 self.__logger(message = (f"An Unexpected Error Ocurred While Attempting To Fetch AggTrades.\n"
                                         f" * Symbol:         {symbol}\n"
                                         f" * Cause:          {cause}\n"
@@ -3495,6 +3709,7 @@ class BinanceAPIManager:
                 fetchTask['status'], fetchTask['data'] = 'pending', []
                 attempts = min(fetchTask.get('retryAttempts', 0)+1, 5)
                 fetchTask['retryAttempts'], fetchTask['retryAfter'] = attempts, time.time()+min(5*2**(attempts-1), 60)
+                _diagnostic('api_retries', stage = 'aggTrade', reason = 'invalid_trade_range')
                 self.__logger(message = f"Invalid AggTrade Fields Or ID Range. Fetch Will Be Retried. Symbol: {symbol}", logType = 'Warning', color = 'light_magenta')
                 return
 
@@ -3549,7 +3764,7 @@ class BinanceAPIManager:
         #[2]: pending -> Fetch Metric Data From REST
         if fetchTask['status'] == 'pending':
             #[2-1]: Fetch Block Check
-            if self.__binance_fetchBlock or self.__getMetricRESTReadyAt(cause) > time.monotonic():
+            if self.__binance_fetchBlock or self.__marketRESTBlocked(symbol) or self.__getMetricRESTReadyAt(cause) > time.monotonic():
                 return
 
             #[2-2]: Effective Fetch Target Range (REST Limit: 500 Intervals Per Call)
@@ -3583,7 +3798,7 @@ class BinanceAPIManager:
                 pairStarted = False
                 if oi_fetched is None:
                     pairStarted = True
-                    oi_fetched = self.__binance_client_default.futures_open_interest_hist(symbol    = symbol,
+                    oi_fetched = self.__callREST(self.__binance_client_default.futures_open_interest_hist, _stage = 'futures_open_interest_hist', _market = True, symbol    = symbol,
                                                                                           period    = KLINTERVAL_METRICS_CLIENT,
                                                                                           startTime = ftr_eff[0]*1000,
                                                                                           endTime   = ftr_eff[1]*1000,
@@ -3593,7 +3808,7 @@ class BinanceAPIManager:
                         fetchTask['metricOIReceivedAt'] = time.time()
                 if pairStarted and not self.__allowMetricRESTRequest(cause, pairStarted = True):
                     return
-                ls_fetched = self.__binance_client_default.futures_global_longshort_ratio(symbol    = symbol,
+                ls_fetched = self.__callREST(self.__binance_client_default.futures_global_longshort_ratio, _stage = 'futures_global_longshort_ratio', _market = True, symbol    = symbol,
                                                                                           period    = KLINTERVAL_METRICS_CLIENT,
                                                                                           startTime = ftr_eff[0]*1000,
                                                                                           endTime   = ftr_eff[1]*1000,
@@ -3603,7 +3818,7 @@ class BinanceAPIManager:
                 fetchTask['data'] = (ftr_processed, ftr_eff, oi_fetched, ls_fetched)
                 fetchTask.pop('metricOI', None)
             except Exception as e:
-                self.__binance_fetchBlock = True
+                self.__applyRESTError(e, symbol)
                 failedEndpoint = 'openInterestHist' if fetchTask.get('metricOI') is None else 'globalLongShortAccountRatio'
                 errorResponse  = getattr(e, 'response', None)
                 responseHeaders = getattr(errorResponse, 'headers', None) if errorResponse is not None else None
@@ -3697,6 +3912,8 @@ class BinanceAPIManager:
                     ls_5m_raw = ls_5m_dict.get(emt_5m) or {}
                     values = (oi_5m_raw.get('sumOpenInterest'), oi_5m_raw.get('sumOpenInterestValue'), ls_5m_raw.get('longShortRatio'))
                     complete = values[0] is not None and values[1] is not None and values[2] is not None
+                    if not complete:
+                        _diagnostic('market_data_missing', symbol = symbol, stage = 'metric', reason = 'partial' if any(value is not None for value in values) else 'unpublished')
                     source = FORMATTEDDATATYPE_FETCHED if complete else FORMATTEDDATATYPE_INCOMPLETE
                     if recordEvidence:
                         pollingRetry = getattr(self, '_BinanceAPIManager__binance_TWM_StreamingData', {}).get(symbol, {}).get('metrics', {}).get('pollingRetry')
@@ -4588,7 +4805,8 @@ class BinanceAPIManager:
             apiKey = getattr(account['accountInstance'], 'API_KEY', None)
             if not isinstance(apiKey, str) or not apiKey:
                 raise ValueError('observer_key_unavailable')
-            stream = AccountShadowStream(apiKey, accountID=safeID, logger=self.__accountShadowLog)
+            stream = AccountShadowStream(apiKey, accountID=safeID, logger=self.__accountShadowLog,
+                restRequest=lambda function, **params: self.__callREST(function, _stage = 'account_listen_key', **params))
             streams[localID] = stream
             stream.start()
             reports.pop(localID, None)
@@ -4675,7 +4893,7 @@ class BinanceAPIManager:
                 requestStart_ms = int(time.time() * 1000)
             measurementStartedAt = time.time()
             try:                   
-                accountData = account['accountInstance'].futures_account()
+                accountData = self.__callREST(account['accountInstance'].futures_account, _stage = 'futures_account', )
                 if shadow:
                     received_ms = int(time.time() * 1000)
                 errorMsg = None
@@ -4741,7 +4959,7 @@ class BinanceAPIManager:
             apiError_orderDoesNotExist = False
             #---[2-4-1]: Order Status Read Attempt
             try: 
-                order_fromServer = self.__binance_client_users[createdOrder['localID']]['accountInstance'].futures_get_order(symbol            = createdOrder['positionSymbol'], 
+                order_fromServer = self.__callREST(self.__binance_client_users[createdOrder['localID']]['accountInstance'].futures_get_order, _stage = 'futures_get_order', symbol            = createdOrder['positionSymbol'],
                                                                                                                              origClientOrderId = coID)
             except binance.exceptions.BinanceAPIException as e:
                 if e.code == -2013: 
@@ -4913,7 +5131,7 @@ class BinanceAPIManager:
             return (False, 'APIRATELIMITREACHED')
         #---[1-2]: Fetch
         try:
-            openOrders = client.futures_get_open_orders()
+            openOrders = self.__callREST(client.futures_get_open_orders, _stage = 'futures_get_open_orders', )
         except Exception:
             return (False, 'OPENORDERSFETCHFAILED')
         #---[1-3]: Validate Before Cancelling Any Orders
@@ -4943,7 +5161,7 @@ class BinanceAPIManager:
 
             #[2-3]: Cancellation
             try:
-                orderResponse = client.futures_cancel_order(symbol            = oo['symbol'],
+                orderResponse = self.__callREST(client.futures_cancel_order, _stage = 'futures_cancel_order', symbol            = oo['symbol'],
                                                             origClientOrderId = coID)
             except binance.exceptions.BinanceAPIException as e:
                 tracker = self.__binance_createdOrders.get((localID, coID))
@@ -4990,7 +5208,7 @@ class BinanceAPIManager:
         if not self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_REQUESTWEIGHT, weight = 5, extraOnly = False, apply = True):
             return None
         try:
-            trades = client.futures_account_trades(symbol = positionSymbol)
+            trades = self.__callREST(client.futures_account_trades, _stage = 'futures_account_trades', symbol = positionSymbol)
         except Exception as e:
             self.__logger(message = f"Order trades fetch failed for {positionSymbol} (Order ID: {orderID}).\n * {e}", 
                           logType = 'Warning', 
@@ -5293,8 +5511,8 @@ class BinanceAPIManager:
                             True, FORMATTEDDATATYPE_DUMMY)
                 params = {'symbol': symbol, 'aggTrade': interval,
                           'paperEarlyClose': True, 'confirmedNoTrade': True}
-                if sub.get('paperTiming', False) and opened % 300 == timingPhase*60:
-                    params['apiSent_ns'] = time.perf_counter_ns()
+                if opened % 300 == timingPhase*60:
+                    params = _sampledStreamParams(params, sub, symbol, opened, timingPhase, 'aggTrade')
                 try:
                     self.ipcA.sendFAR(targetProcess = sub['subscriber'], functionID = sub['fID_aggTrade'],
                                       functionParams = params, farrHandler = None)
@@ -5302,6 +5520,8 @@ class BinanceAPIManager:
                     self.__logger(message = f"Paper Confirmed No-Trade Close Failed. symbol={symbol} openTS={opened} error={e}",
                                   logType = 'Error', color = 'light_red')
                     break
+                self.__streamDiagnosticCount('market_verified_zero_publish_attempt', 'aggTrade')
+                self.__streamDiagnosticCount('market_stream_publish_attempt', 'aggTrade')
                 resolved.add(opened)
                 sub['lastEarlyAggTradeCloseTS'] = opened
                 if sub.get('paperTiming', False):
@@ -5332,6 +5552,7 @@ class BinanceAPIManager:
         t_current_s = int(t_current)
         func_gnitt  = auxiliaries.getNextIntervalTickTimestamp
         interval_1min_current = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, mrktReg = None, nTicks = 0)
+        provisionalPrepared = 0
 
         #[2]: Minute Closures Are Local Work; Pending REST Requests Must Not Stall Them.
         for symbol, sd_symbol in self.__binance_TWM_StreamingData.items():
@@ -5364,6 +5585,7 @@ class BinanceAPIManager:
                         trade_interval[ATINDEX_NOTIONALBUY], trade_interval[ATINDEX_NOTIONALSELL]) == totals:
                     snapshot = list(trade_interval)
                     snapshot[ATINDEX_CLOSED] = True
+                    provisionalPrepared += 1
                     trades['paperClose'] = tuple(snapshot)
                     trades['paperClosedTimestamp'] = snapshot[ATINDEX_OPENTIME]
                     trades['paperCloseSnapshot'] = tuple(snapshot)
@@ -5416,18 +5638,37 @@ class BinanceAPIManager:
                 sd_metrics['waitingFetch'] = True
                 sd_metrics['pollingStandBy'] = None
 
+        if provisionalPrepared:
+            self.__streamDiagnosticCount('market_provisional_close_prepared', 'aggTrade', provisionalPrepared)
+
     def __processTWMStreamMessages(self):
         #[1]: Instances
         conns        = self.__binance_TWM_Connections
         func_im      = self.__processTWMStreamMessages_InterpretMessage
         sds          = self.__binance_TWM_StreamingData
         ipca_sendFAR = self.ipcA.sendFAR
+        recordDiagnostics = _diagnosticsEnabled()
+        self.__diagnosticStreamMode = recordDiagnostics
+        publishedByType = {} if recordDiagnostics else None
 
         #[1]: Messages Interpretation
         count_limit = 1000
         for conn in conns.values():
             count           = 0
             conn_buffer     = conn['buffer']
+            if recordDiagnostics and conn_buffer:
+                countdown = conn.get('_diagnosticDrainCountdown', 0)
+                if countdown <= 0:
+                    conn['_diagnosticDrainCountdown'] = 15
+                    _diagnostic('stream_queue_depth', len(conn_buffer), stage = 'market')
+                    data = conn_buffer[0].get('data')
+                    if isinstance(data, dict):
+                        stage = {'continuous_kline': 'kline', 'depthUpdate': 'depth', 'aggTrade': 'aggTrade'}.get(data.get('e'))
+                        stamp = data.get('E')
+                        if stage is not None and type(stamp) in (int, float) and math.isfinite(stamp):
+                            _diagnostic('stream_receive_lag_ms', max(0, time.time()*1000-stamp), stage = stage)
+                else:
+                    conn['_diagnosticDrainCountdown'] = countdown-1
             conn_buffer_pop = conn_buffer.popleft
             while count < count_limit and conn_buffer:
                 streamMessage = conn_buffer_pop()
@@ -5436,6 +5677,12 @@ class BinanceAPIManager:
 
         #[2]: Announcements
         t_current_ns = time.perf_counter_ns()
+        if recordDiagnostics:
+            deadline = getattr(self, '_BinanceAPIManager__diagnosticStreamFlush_ns', None)
+            if deadline is None:
+                self.__diagnosticStreamFlush_ns = t_current_ns+60000000000
+            elif t_current_ns >= deadline:
+                self.__flushStreamDiagnostics(t_current_ns)
         for symbol in sds:
             sd = sds[symbol]
             #[2-1]: Updates & Last Announced Check
@@ -5451,19 +5698,25 @@ class BinanceAPIManager:
                 if not (uTypes & _BINANCE_TWM_STREAMDATATYPE_FLAGS[meta['flag']]):
                     continue
                 sd_container = sd[meta['container']][meta['container']]
+                publishAttempts = 0
                 for ts in sorted(sd_container):
                     item        = sd_container[ts]
                     far_fParams = {'symbol':         symbol, 
                                    meta['paramKey']: item}
+                    sampledClose = item[meta['closedIdx']] and ts % 300 == timingPhase*60
                     for sub in sd['subscriptions']:
                         fID = sub[meta['fID']]
                         if fID is None:                                       continue
                         if sub['closedOnly'] and not item[meta['closedIdx']]: continue
-                        ipca_sendFAR(targetProcess  = sub['subscriber'], 
-                                     functionID     = fID, 
-                                     functionParams = (dict(far_fParams, apiSent_ns = time.perf_counter_ns())
-                                                       if sub.get('paperTiming', False) and item[meta['closedIdx']] and ts % 300 == timingPhase*60 else far_fParams),
+                        params = far_fParams
+                        if sampledClose and (sub.get('paperTiming', False) or recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
+                            params = _sampledStreamParams(far_fParams, sub, symbol, ts, timingPhase, dataType, recordDiagnostics = recordDiagnostics)
+                        ipca_sendFAR(targetProcess  = sub['subscriber'],
+                                     functionID     = fID,
+                                     functionParams = params,
                                      farrHandler    = None)
+                        if recordDiagnostics:
+                            publishAttempts += 1
                         if dataType == 'aggTrade':
                             self.__recordPaperAggTradeClose(sd, sub, item)
                 if dataType == 'aggTrade':
@@ -5477,19 +5730,26 @@ class BinanceAPIManager:
                             if fID is None:
                                 continue
                             params = {'symbol': symbol, 'aggTrade': early, 'paperEarlyClose': True}
-                            if sub.get('paperTiming', False) and early[0] % 300 == timingPhase*60:
-                                params['apiSent_ns'] = time.perf_counter_ns()
+                            if early[0] % 300 == timingPhase*60 and (sub.get('paperTiming', False) or recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
+                                params = _sampledStreamParams(params, sub, symbol, early[0], timingPhase, 'aggTrade', recordDiagnostics = recordDiagnostics)
                             ipca_sendFAR(targetProcess = sub['subscriber'], functionID = fID,
                                          functionParams = params, farrHandler = None)
+                            if recordDiagnostics:
+                                publishAttempts += 1
                             sub['lastEarlyAggTradeCloseTS'] = early[0]
                             self.__recordPaperAggTradeClose(sd, sub, early)
                     self.__announcePaperNoTrade(symbol, sd, timingPhase)
+                if recordDiagnostics and publishAttempts:
+                    publishedByType[dataType] = publishedByType.get(dataType, 0)+publishAttempts
                 sd_container.clear()
                 
 
             #[2-7]: Announcement Control
             sd['updatedTypes']     = 0b0000
             sd['lastAnnounced_ns'] = t_current_ns
+        if publishedByType:
+            for dataType, amount in publishedByType.items():
+                self.__streamDiagnosticCount('market_stream_publish_attempt', dataType, amount)
     
     def __processTWMStreamMessages_InterpretMessage(self, connection, streamMessage):
         #[1]: Message Contents
@@ -5532,6 +5792,8 @@ class BinanceAPIManager:
 
         #[3]: Unexpected stream content. Stream may return 'Queue overflow. Message not filled' error, not anymore sending any stream data. In this case, restart all of the existing connections
         if sm_e == 'error':
+            _incident('stream_manager_failure', stage = 'market')
+            _diagnostic('stream_manager_restart_triggers', stage = 'market', reason = 'stream_error')
             #[3-1]: Overflow Occurred
             if streamMessage['m'] == f'Message queue size {self.__binance_TWM._max_queue_size} exceeded maximum {self.__binance_TWM._max_queue_size}':
                 self.__binance_TWM_Restart = 'OVERFLOW'
@@ -5603,12 +5865,17 @@ class BinanceAPIManager:
                 eventTime_prev, kl_openTS_prev, kl_closed_prev = sd_ls
 
                 #[1-2-1]: Event Time Check
-                if sData_eventTime <= eventTime_prev: 
+                if sData_eventTime <= eventTime_prev:
+                    if sData_eventTime == eventTime_prev:
+                        self.__streamDiagnosticCount('market_duplicate', 'kline')
+                    else:
+                        _diagnostic('market_reordered', symbol = sData_symbol, stage = 'kline')
                     return (sData_symbol, 'kline', False)
                 
                 #[1-2-2]: Kline Open TS Check
                 #---[1-2-2-1]: OpenTS_new < OpenTS_prev -> Ignore
-                if kl_openTS < kl_openTS_prev: 
+                if kl_openTS < kl_openTS_prev:
+                    _diagnostic('market_reordered', symbol = sData_symbol, stage = 'kline')
                     return (sData_symbol, 'kline', False)
                 
                 #---[1-2-2-2]: OpenTS_prev == OpenTS_new -> Check Closed
@@ -5842,6 +6109,10 @@ class BinanceAPIManager:
                 sData_finalUID_prev = sd_ls
                 #[1-2-2-1]: The Final Expeceted UID Of The Previous Stream Is Before The Final UID Of The Last Stream. Ignore.
                 if sData_finalUID_lastStream < sData_finalUID_prev:
+                    if sData_finalUID == sData_finalUID_prev:
+                        self.__streamDiagnosticCount('market_duplicate', 'depth')
+                    else:
+                        _diagnostic('market_reordered', symbol = sData_symbol, stage = 'depth')
                     return (sData_symbol, 'depth', False)
                 
                 #[1-2-2-2]: The Final Expeceted UID Of The Previous Stream Is After The Final UID Of The Last Stream. Fetch.
@@ -6137,6 +6408,10 @@ class BinanceAPIManager:
                 sData_aggTID_prev = sd_ls
                 #[1-2-2-1]: The Aggregate TID Of This Stream Is Before The Expeceted. Ignore.
                 if sData_aggTID < sData_aggTID_prev+1:
+                    if sData_aggTID == sData_aggTID_prev:
+                        self.__streamDiagnosticCount('market_duplicate', 'aggTrade')
+                    else:
+                        _diagnostic('market_reordered', symbol = sData_symbol, stage = 'aggTrade')
                     return (sData_symbol, 'aggTrade', False)
                 
                 #[1-2-2-2]: The Aggregate TID Of This Stream Is After The Expeceted. Fetch.
@@ -6279,6 +6554,7 @@ class BinanceAPIManager:
                                                      f"symbol={sData_symbol} timestamp={db_intervalTS} aggTID={db_aggTID} "
                                                      f"previous_counts={previous[4:6]} current_counts={tuple(lastInterval[4:6])}"),
                                           logType = 'Warning', color = 'light_magenta')
+                            _diagnostic('market_provisional_correction', symbol = sData_symbol, stage = 'aggTrade')
                             sd_aggTrades['paperCloseSnapshot'] = tuple(lastInterval)
                     sd_aggTrades_aggTrades[db_intervalTS] = tuple(lastInterval)
                     
@@ -6796,7 +7072,7 @@ class BinanceAPIManager:
         # exception messages, response bodies, request URLs, headers or keys.
         code = getattr(error, 'code', None)
         status = getattr(error, 'status_code', None)
-        if status in (418, 429) or code == -1003:
+        if isinstance(error, _RESTCooldownError) or status in (418, 429) or code == -1003:
             reason = 'RATE_LIMITED'
         elif code == -1021:
             reason = 'TIMESTAMP_REJECTED'
@@ -6836,11 +7112,11 @@ class BinanceAPIManager:
         newAccount = None
         stage = 'CLIENT_SETUP'
         try:
-            newAccount = binance.Client(api_key=apiKey, api_secret=secretKey)
+            newAccount = self.__callREST(binance.Client, _stage = 'client_setup', api_key=apiKey, api_secret=secretKey)
             stage = 'GET_ACCOUNT'
-            newAccount_uid = newAccount.get_account()['uid']
+            newAccount_uid = self.__callREST(newAccount.get_account, _stage = 'get_account')['uid']
             stage = 'GET_API_PERMISSIONS'
-            newAccount_enableFutures = newAccount.get_account_api_permissions()['enableFutures']
+            newAccount_enableFutures = self.__callREST(newAccount.get_account_api_permissions, _stage = 'get_api_permissions')['enableFutures']
         except Exception as error:
             self.__closeAccountClient(newAccount)
             return self.__activationError(error, stage)
@@ -6943,7 +7219,7 @@ class BinanceAPIManager:
 
         #[6]: Update Attempt
         try:
-            apiResult = self.__binance_client_users[localID]['accountInstance'].futures_change_margin_type(symbol = positionSymbol, marginType = newMarginType)
+            apiResult = self.__callREST(self.__binance_client_users[localID]['accountInstance'].futures_change_margin_type, _stage = 'futures_change_margin_type', symbol = positionSymbol, marginType = newMarginType)
         except Exception as e: 
             return {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'MARGINTYPEUPDATE', 'result': False, 'failType': 'APIERROR', 'errorMessage': str(e)}
 
@@ -6969,7 +7245,7 @@ class BinanceAPIManager:
         
         #[5]: Update Attempt
         try:
-            apiResult = self.__binance_client_users[localID]['accountInstance'].futures_change_leverage(symbol = positionSymbol, leverage = newLeverage)
+            apiResult = self.__callREST(self.__binance_client_users[localID]['accountInstance'].futures_change_leverage, _stage = 'futures_change_leverage', symbol = positionSymbol, leverage = newLeverage)
         except Exception as e: 
             return {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'LEVERAGEUPDATE', 'result': False, 'failType': 'APIERROR', 'errorMessage': str(e)}
 
@@ -7039,7 +7315,7 @@ class BinanceAPIManager:
         # Optional observer metadata is never forwarded to the exchange. A
         # failed observer cannot alter order dispatch, response or timeouts.
         measurementObserver = None
-        if measurementStrategyID == 'two_symbol_measurement':
+        if measurementStrategyID == 'two_symbol_measurement' or _diagnosticsEnabled():
             try:
                 measurementObserver = getattr(self, '_BinanceAPIManager__accountShadowStreams', {}).get(localID)
                 if measurementObserver is not None:
@@ -7050,7 +7326,10 @@ class BinanceAPIManager:
             except Exception:
                 measurementObserver = None
         try:                   
-            response_createOrder = client.futures_create_order(**orderParams)
+            response_createOrder = self.__callREST(client.futures_create_order, _stage = 'futures_create_order', **orderParams)
+        except _RESTCooldownError as e:
+            errorMsg = str(e)
+            isAmbiguous = False
         except binance.exceptions.BinanceAPIException as e:
             errorMsg    = str(e)
             isAmbiguous = (e.code in (-1000, -1001, -1006, -1007, -1008))
@@ -7103,7 +7382,7 @@ class BinanceAPIManager:
         if orderResult is not None and orderResult['averagePrice'] is None and 0 < orderResult['executedQuantity']:
             if self.__checkAPIRateLimit(limitType = _BINANCE_RATELIMITTYPE_REQUESTWEIGHT, weight = 1, extraOnly = False, apply = True):
                 try:
-                    order_fromServer = client.futures_get_order(symbol            = positionSymbol,
+                    order_fromServer = self.__callREST(client.futures_get_order, _stage = 'futures_get_order', symbol            = positionSymbol,
                                                                 origClientOrderId = coID)
                     if (order_fromServer['clientOrderId'] == coID
                             and order_fromServer.get('symbol', positionSymbol) == positionSymbol
@@ -7242,7 +7521,7 @@ class BinanceAPIManager:
         matches       = (tracker is not None and tracker['localID'] == localID
                          and tracker['positionSymbol'] == positionSymbol)
         try:
-            orderResponse = client.futures_cancel_order(symbol            = positionSymbol,
+            orderResponse = self.__callREST(client.futures_cancel_order, _stage = 'futures_cancel_order', symbol            = positionSymbol,
                                                         origClientOrderId = clientOrderID)
         except binance.exceptions.BinanceAPIException as e:
             #[6-1]: Order Not Found In The Orderbook - Fetch Its Final State
@@ -7252,7 +7531,7 @@ class BinanceAPIManager:
                     errorMsg = f"Order Final State Fetch Blocked By API Rate Limit After Cancellation Failure ({e})"
                 else:
                     try:
-                        orderResponse = client.futures_get_order(symbol            = positionSymbol,
+                        orderResponse = self.__callREST(client.futures_get_order, _stage = 'futures_get_order', symbol            = positionSymbol,
                                                                  origClientOrderId = clientOrderID)
                         #Order Still Alive Despite Cancellation Rejection - Treat As Cancellation Failure (Account Will Retry)
                         if orderResponse['status'] in ('NEW', 'PARTIALLY_FILLED'):
@@ -7423,8 +7702,9 @@ class BinanceAPIManager:
                 continue
             far_fParams = {'symbol':         currencySymbol, 
                            meta['paramKey']: tuple(li)}
-            if paperTiming and li[meta['closedIdx']] and li[0] % 300 == (sum(currencySymbol.encode('utf-8')) % 5)*60:
-                far_fParams['apiSent_ns'] = time.perf_counter_ns()
+            phase = sum(currencySymbol.encode('utf-8')) % 5
+            if li[meta['closedIdx']] and li[0] % 300 == phase*60:
+                far_fParams = _sampledStreamParams(far_fParams, subscription, currencySymbol, li[0], phase, dataType)
             ipca_sendFAR(targetProcess  = requester, 
                          functionID     = subscription[meta['fID']], 
                          functionParams = far_fParams, 

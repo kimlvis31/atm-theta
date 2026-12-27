@@ -29,6 +29,8 @@ if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1':
     REVISION = '7437becce643b18b4dd9358769f3ed233ce7fe12'
 if os.environ.get('ATM_NO_TRADE_HANDOVER_BASELINE') == '1':
     REVISION = '3ee65f0'
+if os.environ.get('ATM_DIAGNOSTICS_PERF') in ('OFF', 'ON'):
+    REVISION = '2684c92'
 PAIRS = 31
 SYMBOLS = 50
 

@@ -1,9 +1,48 @@
 #ATM Modules
 from common import auxiliaries, constants
 from common import program_config
+from common import diagnostics as diagnostics
 
 #Python Modules
 from pathlib import Path
+import time
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _incident(name, recovered = False, **tags):
+    try:
+        if diagnostics.enabled():
+            (diagnostics.recover if recovered else diagnostics.incident)(name, **tags)
+    except Exception:
+        pass
+
+
+def _storageError(error, stage):
+    # Exception messages may contain SQL or credentials; retain only a fixed class.
+    try:
+        reason = 'eof' if 'eof' in str(error).lower() else type(error).__name__
+        _diagnostic('market_db_errors', stage = stage, reason = reason)
+        _incident('market_db_failure', stage = stage)
+    except Exception:
+        pass
+
+
+def _storageCommitted(stage, rows, elapsed):
+    try:
+        if diagnostics.enabled():
+            _diagnostic('market_db_committed_input_rows', rows, stage = stage)
+            if elapsed > 0:
+                _diagnostic('market_db_committed_input_rows_per_s', rows/elapsed, stage = stage)
+                _diagnostic('market_db_committed_input_krows_per_s', rows/elapsed/1000, stage = stage)
+    except Exception:
+        pass
 
 
 PGQUERY_READFROMDB = {
@@ -30,21 +69,25 @@ def formatMarketRows(rows, target, fetchRange):
     prefixLength, dummyBaseLen = {'kline': (11, 9), 'depth': (14, 12), 'aggTrade': (8, 6), 'metric': (5, 3)}[target]
     openIndex   = constants.COMMONDATAINDEXES['openTime'][target]
     fetchedData = {row[openIndex]: tuple(row[:prefixLength]) + (True, row[prefixLength]) for row in rows}
+    _diagnostic('market_data_duplicates', len(rows)-len(fetchedData), stage = target)
     timestamps  = auxiliaries.getTimestampList_byRange(intervalID        = constants.KLINTERVAL,
                                                        mrktReg           = None,
                                                        timestamp_beg     = fetchRange[0],
                                                        timestamp_end     = fetchRange[1],
                                                        lastTickInclusive = True)
     result = []
+    missing = 0
     for timestamp in timestamps:
         if timestamp in fetchedData:
             result.append(fetchedData[timestamp])
         else:
+            missing += 1
             closeTime = auxiliaries.getNextIntervalTickTimestamp(intervalID = constants.KLINTERVAL,
                                                                  timestamp  = timestamp,
                                                                  mrktReg    = None,
                                                                  nTicks     = 1) - 1
             result.append(tuple([timestamp, closeTime] + [None] * dummyBaseLen + [True, constants.FORMATTEDDATATYPE_DUMMY]))
+    _diagnostic('market_data_missing', missing, stage = target, reason = 'database_read')
     return result
 
 
@@ -71,13 +114,22 @@ def fetchMarketData(pgPool, marketData, symbol, target, fetchRange, rowFormatter
     #[2]: Each caller borrows and returns its own process-local connection.
     pgConn   = None
     pgCursor = None
+    started = time.perf_counter()
     try:
         pgConn   = pgPool.getconn()
+        _diagnostic('market_db_connection_wait_ms', (time.perf_counter()-started)*1000, stage = 'read')
         pgCursor = pgConn.cursor()
         pgCursor.execute(PGQUERY_READFROMDB[target], (symbol, fetchRange[0], fetchRange[1]))
-        data = (formatMarketRows if rowFormatter is None else rowFormatter)(pgCursor.fetchall(), target, fetchRange)
+        rows = pgCursor.fetchall()
+        _diagnostic('market_db_rows_read', len(rows), stage = target)
+        data = (formatMarketRows if rowFormatter is None else rowFormatter)(rows, target, fetchRange)
+        _incident('market_db_failure', recovered = True, stage = 'read')
         return {'result': 'SDF', 'data': data, 'fetchRange': fetchRange}
+    except Exception as error:
+        _storageError(error, 'read')
+        raise
     finally:
+        _diagnostic('market_db_read_ms', (time.perf_counter()-started)*1000, stage = target)
         if pgCursor is not None:
             pgCursor.close()
         if pgConn is not None:

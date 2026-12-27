@@ -231,6 +231,7 @@ class Analyzer:
         return self.__analysisResponse(True, generationID, 'Currency analysis created', currencyAnalysisCode)
 
     def __analysisResponse(self, result, generationID, message, currencyAnalysisCode = None):
+        currency_analysis._diagnostic('analysis_control_responses', reason = 'success' if result else 'failed')
         ca = self.__currencyAnalysis.get(currencyAnalysisCode) if isinstance(currencyAnalysisCode, str) else None
         return {'result': result, 'generationID': generationID, 'message': message,
                 'exists': ca is not None, 'currentGenerationID': None if ca is None else ca.getGenerationID(),
@@ -246,6 +247,7 @@ class Analyzer:
                 'exists': ca is not None, 'message': 'Currency analysis generation read'}
 
     def __activateCurrencyAnalysis(self, currencyAnalysisCode, ca):
+        currency_analysis._diagnostic('analysis_activations', stage = 'analyzer')
         self.__currencyAnalysis[currencyAnalysisCode] = ca
         self.__analysisGenerations[currencyAnalysisCode] = ca.getGenerationID()
         currencySymbol = ca.getCurrencySymbol()
@@ -505,6 +507,7 @@ class Analyzer:
         return self.__analysisMoveResponse(moveID, 'recover', True)
 
     def __analysisMoveResponse(self, moveID, phase, result, message = ''):
+        currency_analysis._diagnostic('analysis_moves', stage = phase, reason = 'success' if result else 'failed')
         record = self.__analysisMoves.get(moveID)
         generations = {}
         if record is not None:
@@ -569,6 +572,7 @@ class Analyzer:
             self.ipcA.sendFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalyzerSummaryUpdate', functionParams = {'updatedSummary': 'currentlyPreparingCurrencyAnalysis'}, farrHandler = None)
         while currencyAnalysisCode in self.__currencyAnalysis_prepQueue:
             self.__currencyAnalysis_prepQueue.remove(currencyAnalysisCode)
+        currency_analysis._diagnostic('analysis_restarts', stage = 'analyzer')
         return self.__analysisResponse(True, generationID, 'Currency analysis restarted', currencyAnalysisCode)
 
     def __far_removeCurrencyAnalysis(self, requester, requestID = None, currencyAnalysisCode = None, generationID = None):
@@ -648,7 +652,7 @@ class Analyzer:
         received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
-            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+            if apiSent_ns is not None and (caCode.startswith('PAPER_') or currency_analysis._diagnosticsEnabled()):
                 cas[caCode].onDataStreamReceival(target = 'kline', stream = kline,
                                                 apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
             else:
@@ -670,7 +674,7 @@ class Analyzer:
         received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
-            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+            if apiSent_ns is not None and (caCode.startswith('PAPER_') or currency_analysis._diagnosticsEnabled()):
                 cas[caCode].onDataStreamReceival(target = 'depth', stream = depth,
                                                 apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
             else:
@@ -699,7 +703,7 @@ class Analyzer:
                                                 apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns,
                                                 paperEarlyClose = True, confirmedNoTrade = confirmedNoTrade)
                 continue
-            if apiSent_ns is not None and caCode.startswith('PAPER_'):
+            if apiSent_ns is not None and (caCode.startswith('PAPER_') or currency_analysis._diagnosticsEnabled()):
                 cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
                                                 apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
             else:
@@ -721,7 +725,7 @@ class Analyzer:
             received_ns = time.perf_counter_ns() if apiSent_ns is not None else None
             #[4]: Data Rerouting
             for caCode in mds[symbol]:
-                if apiSent_ns is not None and caCode.startswith('PAPER_'):
+                if apiSent_ns is not None and (caCode.startswith('PAPER_') or currency_analysis._diagnosticsEnabled()):
                     cas[caCode].onDataStreamReceival(target = 'metric', stream = metric,
                                                     apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns)
                 else:

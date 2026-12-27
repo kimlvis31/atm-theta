@@ -4,6 +4,7 @@ All filesystem fixtures use the user-approved test-only temporary directory
 under tests/common; no project configuration, account, or network is touched.
 """
 from contextlib import nullcontext
+from collections import deque
 import io
 import json
 import multiprocessing
@@ -21,6 +22,9 @@ from common.diagnostics import producer, runtime, sampler, storage
 from common.diagnostics.settings import defaultSettings, normalize
 
 
+_REAL_THREAD = threading.Thread
+
+
 def _childObserve(channel):
     from common import diagnostics
     diagnostics.attach(channel, 'SPAWN_TEST')
@@ -34,9 +38,10 @@ def _childObserve(channel):
 class _Value:
     def __init__(self, value = 0):
         self.value = value
+        self.lock = threading.Lock()
 
     def get_lock(self):
-        return nullcontext()
+        return self.lock
 
 
 class _MemoryQueue:
@@ -65,7 +70,7 @@ def _channel(settings = None):
     value = SimpleNamespace(settings = normalize(settings), queue = _MemoryQueue(),
                             slots = _Value(), attachFailures = _Value(), state = _Value(1),
                             inUse = [0] * 256, received = [0] * 256,
-                            saved = [0] * 256, unsaved = [0] * 256)
+                            saved = [0] * 256, unsaved = [0] * 256, finalFailures = [0] * 256)
     value.queue.channel = value
     return value
 
@@ -178,7 +183,7 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(record['metrics'][0]['count'], 1)
         self.assertEqual(record['metrics'][0]['tags'], {'symbol': 'BTCUSDT', 'code': -1121})
         self.assertNotIn('secret', json.dumps(record))
-        self.assertIsNone(producer._producer.recent[-1]['trace'])
+        self.assertIsNone(producer._producer.recent[-1][2])
 
     def testRepeatedIncidentsAreCoalescedAndRecoveryIncludesCount(self):
         channel = _channel()
@@ -227,11 +232,383 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(result['gpus'], [])
         self.assertEqual(result['coverage'][0]['status'], 'unsupported')
 
+    def testMemoryGrowthIsUnconfirmedAndDetailedInspectionIsOptInAndRateLimited(self):
+        resource = sampler.ResourceSampler.__new__(sampler.ResourceSampler)
+        resource.settings = normalize()
+        resource.history = {7: deque((index * 30, (100 + index * 5) * 1024 ** 2, 2) for index in range(5))}
+        resource.peaks, resource.detailTimes = {}, {}
+        process = mock.Mock()
+        process.memory_full_info.return_value = SimpleNamespace(uss = 10, pss = 20, swap = 0,
+                                                                 private = 11, data = 30, path = 'private_path')
+        item = {'pid': 7, 'rssBytes': 120 * 1024 ** 2, 'threads': 2}
+        result = {'coverage': []}
+        resource._memoryTrend(process, item, 120, result)
+        self.assertEqual(item['memoryGrowth'], 'sustained_growth')
+        self.assertEqual(item['memoryGrowthCause'], 'unconfirmed')
+        self.assertEqual(item['memoryDetailStatus'], 'disabled')
+        process.memory_full_info.assert_not_called()
+        resource.settings['memoryDetails'] = True
+        resource._memoryTrend(process, item, 120, result)
+        self.assertEqual(item['memoryDetailStatus'], 'available')
+        self.assertEqual(item['peakRssBytes'], 120 * 1024 ** 2)
+        self.assertNotIn('path', item['memoryDetails'])
+        resource._memoryTrend(process, item, 150, result)
+        self.assertEqual(item['memoryDetailStatus'], 'rate_limited')
+        process.memory_full_info.assert_called_once()
+
+    def testMemoryDetailUnsupportedFailureIsACoverageGap(self):
+        resource = sampler.ResourceSampler.__new__(sampler.ResourceSampler)
+        resource.settings = normalize({'memoryDetails': True})
+        resource.history = {7: deque((index * 30, (100 + index * 5) * 1024 ** 2, 2) for index in range(5))}
+        resource.peaks, resource.detailTimes = {}, {}
+        process = mock.Mock()
+        process.memory_full_info.side_effect = PermissionError('private path')
+        item = {'pid': 7, 'rssBytes': 120 * 1024 ** 2, 'threads': 2}
+        result = {'coverage': []}
+        resource._memoryTrend(process, item, 120, result)
+        self.assertEqual(item['memoryDetailStatus'], 'unavailable')
+        self.assertEqual(result['coverage'][0]['reason'], 'PermissionError')
+        self.assertNotIn('private path', json.dumps(result))
+
+    def testRepeatedFaultsAreIncludedInFinalPartialSummary(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'UNIT')
+        for _ in range(7):
+            value.event('incident', 'fault', None, {})
+        value.flush(final = True)
+        self.assertEqual(channel.queue.packets[-1]['events'][0]['repeatCount'], 6)
+
     def testWindowRejectsInvalidRange(self):
         with self.assertRaises(ValueError):
             diagnostics.inspect('unused', 'live', 2, 1)
         with self.assertRaises(ValueError):
             diagnostics.inspect('unused', 'live', float('nan'), 1)
+
+    def testRateMetricsHaveRateUnitsAndAreExcludedFromLatencyClassification(self):
+        for name, expected in (('db.bytes_per_s', 'bytes/s'), ('db.rows_per_s', 'rows/s'),
+                                ('db.krows_per_s', 'krows/s'), ('db.write_mb_per_s', 'MB/s'),
+                                ('research_units_per_second', 'units/s'), ('work.events_per_s', 'count/s')):
+            self.assertEqual(storage._unit(name), expected)
+            self.assertEqual(storage._bottlenecks([{'name': name, 'p95': 100}]), [])
+
+    def testAccumulatedCounterTotalsUseSumAndProducerWindowDenominator(self):
+        names = ('market_stream_publish_attempt', 'market_provisional_close_prepared',
+                 'market_verified_zero_publish_attempt', 'market_duplicate',
+                 'analysis_rows_generated', 'analysis_dispatch_attempts')
+        units = ('attempts', 'preparations', 'attempts', 'events', 'rows', 'attempts')
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        diagnostics.observe_many(names, (100,) * len(names))
+        diagnostics.observe_many(names, (200,) * len(names))
+        with mock.patch.object(producer.time, 'monotonic', return_value = value.since + 60):
+            value.flush()
+        packet = value.channel.queue.packets[-1]
+        self.assertEqual(packet['throughputBasis'], 'observation_count_per_producer_window_second')
+        for metric, unit in zip(packet['metrics'], units):
+            metric['elapsed_s'] = packet['elapsed_s']
+            storage._describeMetric(metric)
+            self.assertEqual(metric['count'], 2)
+            self.assertEqual(metric['observationCount'], 2)
+            self.assertEqual(metric['sum'], 300)
+            self.assertEqual(metric['total'], 300)
+            self.assertEqual(metric['denominator_s'], 60)
+            self.assertEqual(metric['denominatorBasis'], 'sum_of_producer_windows_containing_this_series')
+            self.assertAlmostEqual(metric['observationRate_per_s'], 2 / 60)
+            self.assertEqual(metric['total_per_s'], 5)
+            self.assertEqual(metric['unit'], unit)
+            self.assertEqual(metric['totalRateUnit'], unit + '/s')
+        zero = {'name': 'analysis_rows_generated', 'count': 1, 'sum': 100, 'elapsed_s': 0}
+        storage._describeMetric(zero)
+        self.assertIsNone(zero['observationRate_per_s'])
+        self.assertIsNone(zero['total_per_s'])
+
+    def testRepeatedSafeTagsReuseCacheWithoutStoringForbiddenTags(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'UNIT')
+        for _ in range(100):
+            value.observe('work_ms', 1, None, {'symbol': 'BTCUSDT', 'stage': 'analysis'})
+        self.assertEqual(len(value.fast), 1)
+        with mock.patch.object(producer, '_tags', side_effect = AssertionError('cache missed')):
+            value.observe('work_ms', 1, None, {'symbol': 'BTCUSDT', 'stage': 'analysis'})
+        value.observe('work_ms', 1, None, {'account': 'must_not_cache'})
+        self.assertNotIn('must_not_cache', repr(value.fast))
+
+    def testBatchMetricsAndOrderedContextEqualIndividualObservations(self):
+        names = ('one_ms', 'two_ms', 'three_ms')
+        tags = {'symbol': 'BTCUSDT', 'type': 'sampled'}
+        trace = diagnostics.trace_id('BTCUSDT', 1)
+        single = producer._Producer(_channel(), 'SINGLE')
+        batch = producer._Producer(_channel(), 'BATCH')
+        producer._producer = batch
+        for index in range(1000):
+            values = (index, index * 2, index / 2)
+            for name, value in zip(names, values):
+                single.observe(name, value, trace, tags)
+            diagnostics.observe_many(names, values, trace = trace, **tags)
+        keys = ('count', 'sum', 'avg', 'p95', 'p99', 'max', 'sampleCount', 'percentilesApproximate')
+        self.assertEqual(set(single.series), set(batch.series))
+        for key in single.series:
+            left, right = single.series[key].summary(1), batch.series[key].summary(1)
+            self.assertEqual({key: left[key] for key in keys}, {key: right[key] for key in keys})
+        self.assertEqual([item[:4] for item in single.recent], [item[:4] for item in batch.recent])
+        self.assertEqual(len(batch.batches), 1)
+
+    def testBatchReusesNamesTagsAndOnlyAcquiresOneLock(self):
+        names = ('one_ms', 'two_ms', 'three_ms', 'four_ms', 'five_ms', 'six_ms', 'seven_ms')
+        value = producer._Producer(_channel(), 'BATCH')
+        producer._producer = value
+        diagnostics.observe_many(names, (1,) * 7, symbol = 'BTCUSDT')
+        lock = mock.Mock(wraps = threading.Lock())
+        value.lock = lock
+        with mock.patch.object(producer, '_tags', side_effect = AssertionError('cache missed')), \
+             mock.patch.object(producer, '_name', side_effect = AssertionError('names cache missed')):
+            diagnostics.observe_many(names, (2,) * 7, symbol = 'BTCUSDT')
+        lock.acquire.assert_called_once_with(False)
+        lock.release.assert_called_once()
+        self.assertTrue(all(aggregate.count == 2 for aggregate in value.series.values()))
+
+    def testBatchShapeNonFiniteAndOverflowRemainBounded(self):
+        value = producer._Producer(_channel({'maxSeries': 8}), 'BATCH')
+        producer._producer = value
+        diagnostics.observe_many(('invalid_ms',), (float('nan'),))
+        value.flush()
+        self.assertEqual(value.channel.queue.packets[-1]['metrics'], [])
+        diagnostics.observe_many(('bad_shape_ms',), ())
+        self.assertNotIn('bad_shape_ms', repr(value.series))
+        names = tuple('stage' + str(index) + '_ms' for index in range(10))
+        diagnostics.observe_many(names, (1,) * 10)
+        self.assertEqual(len(value.series), 8)
+        self.assertEqual(value.dropped, 2)
+        value.lock.acquire()
+        try:
+            diagnostics.observe_many(names, (1,) * 10)
+        finally:
+            value.lock.release()
+        self.assertEqual(value.dropped, 12)
+
+    def testHotCallsAvoidPidSyscallsAndForkResetRemovesInheritedProducer(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        with mock.patch.object(producer.os, 'getpid', side_effect = AssertionError('pid syscall')):
+            self.assertTrue(diagnostics.enabled())
+            diagnostics.observe('one_ms', 1)
+            diagnostics.observe_many(('two_ms', 'three_ms'), (2, 3))
+            diagnostics.incident('fault', symbol = 'BTCUSDT')
+            diagnostics.recover('fault', symbol = 'BTCUSDT')
+        self.assertEqual(sum(aggregate.count for aggregate in value.series.values()), 3)
+        producer._afterFork()
+        self.assertFalse(diagnostics.enabled())
+        self.assertIsNone(diagnostics.channel())
+
+    def testRepeatedIncidentAvoidsClocksAndRetainsAllOccurrences(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        diagnostics.incident('fault', symbol = 'BTCUSDT')
+        with mock.patch.object(producer.time, 'monotonic', side_effect = AssertionError('clock syscall')):
+            for _ in range(100):
+                diagnostics.incident('fault', symbol = 'BTCUSDT')
+        value.flush()
+        self.assertEqual(value.channel.queue.packets[-1]['events'][0]['repeatCount'], 100)
+
+    def testFinalAckPublicationCannotBeMistakenForMissingStorageAck(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'UNIT')
+        class ReceiveOnRead(list):
+            pending = None
+            def __getitem__(self, index):
+                if self.pending is not None:
+                    channel.saved[index] = self.pending
+                    return self.pending
+                return super().__getitem__(index)
+        channel.received = ReceiveOnRead(channel.received)
+        def putFinal(packet, timeout = None):
+            channel.queue.packets.append(packet)
+            channel.received.pending = packet['sequence']
+        channel.queue.put = putFinal
+        self.assertTrue(value.close())
+        self.assertEqual(channel.unsaved[value.slot], 0)
+
+    def testUnexpectedFinalFlushFailureRetainsLossFlagAndDoesNotJoinFeeder(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'UNIT')
+        with mock.patch.object(value, 'flush', side_effect = RuntimeError('private failure')):
+            self.assertFalse(value.close())
+        self.assertEqual(channel.unsaved[value.slot], 1)
+        self.assertEqual(channel.finalFailures[value.slot], 5)
+        self.assertTrue(channel.queue.cancelled)
+
+    def testLargeFlushBuildsOutsideObservationLockAndFinalWindowKeepsNewSamples(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        for index in range(552):
+            value.observe('stage' + str(index) + '_ms', index, None, {})
+        aggregate = next(iter(value.series.values()))
+        original = aggregate.summary
+        entered, release = threading.Event(), threading.Event()
+        failures = []
+        def slowSummary(elapsed):
+            entered.set()
+            if not release.wait(3):
+                raise RuntimeError('summary test release missing')
+            return original(elapsed)
+        def flush():
+            try:
+                value.flush()
+            except Exception as error:
+                failures.append(type(error).__name__)
+        with mock.patch.object(aggregate, 'summary', side_effect = slowSummary):
+            worker = _REAL_THREAD(target = flush, daemon = True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                value.observe('next_ms', 7, None, {})
+                value.observe_many(('next2_ms', 'next3_ms'), (8, 9), None, {})
+                self.assertEqual(value.dropped, 0)
+                self.assertEqual(sum(item.count for item in value.series.values()), 3)
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(sum(item['count'] for item in value.channel.queue.packets[-1]['metrics']), 552)
+        self.assertTrue(value.close())
+        final = value.channel.queue.packets[-1]
+        self.assertTrue(final['final'])
+        self.assertEqual({item['name'] for item in final['metrics']}, {'next_ms', 'next2_ms', 'next3_ms'})
+        self.assertEqual(sum(item['count'] for item in final['metrics']), 3)
+        self.assertEqual(final['dropped'], 0)
+
+    def testRecoveryDuringSummaryCannotOvertakeDetachedIncidentRepeats(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        value.observe('work_ms', 1, None, {})
+        value.event('incident', 'fault', None, {})
+        value.event('incident', 'fault', None, {})
+        aggregate = next(iter(value.series.values()))
+        original = aggregate.summary
+        entered, release = threading.Event(), threading.Event()
+        def slowSummary(elapsed):
+            entered.set()
+            release.wait(3)
+            return original(elapsed)
+        with mock.patch.object(aggregate, 'summary', side_effect = slowSummary):
+            worker = _REAL_THREAD(target = value.flush, daemon = True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                value.event('recovery', 'fault', None, {})
+                self.assertEqual([item['kind'] for item in value.channel.queue.packets], ['register', 'incident'])
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        packets = value.channel.queue.packets
+        self.assertEqual([item['kind'] for item in packets], ['register', 'incident', 'summary', 'recovery'])
+        self.assertEqual(packets[2]['events'][0]['repeatCount'], 1)
+        self.assertLess(packets[2]['sequence'], packets[3]['sequence'])
+        self.assertEqual(packets[3]['repeatCount'], 0)
+        self.assertEqual(value.dropped, 0)
+
+    def testFailedDetachedWindowCarriesExistingAndConcurrentLossExactlyOnce(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'UNIT')
+        for _ in range(100):
+            value.observe('work_ms', 1, None, {})
+        value.lock.acquire()
+        try:
+            for _ in range(4):
+                value.observe('already_busy_ms', 1, None, {})
+        finally:
+            value.lock.release()
+        aggregate = next(iter(value.series.values()))
+        original = aggregate.summary
+        entered, release = threading.Event(), threading.Event()
+        def slowSummary(elapsed):
+            entered.set()
+            release.wait(3)
+            return original(elapsed)
+        with mock.patch.object(aggregate, 'summary', side_effect = slowSummary):
+            worker = _REAL_THREAD(target = value.flush, daemon = True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(2))
+                value.observe('next_ms', 7, None, {})
+                value.lock.acquire()
+                try:
+                    for _ in range(3):
+                        value.observe('new_busy_ms', 1, None, {})
+                finally:
+                    value.lock.release()
+                channel.queue.full = True
+            finally:
+                release.set()
+                worker.join(3)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(value.dropped, 108)  # 4 old + 3 new + 100 lost samples + 1 envelope.
+        self.assertEqual(value.totalDropped, 108)
+        channel.queue.full = False
+        value.flush()
+        packet = channel.queue.packets[-1]
+        self.assertEqual(packet['dropped'], 108)
+        self.assertEqual(packet['totalDropped'], 108)
+        self.assertEqual(packet['metrics'][0]['name'], 'next_ms')
+        self.assertEqual(packet['metrics'][0]['count'], 1)
+        self.assertEqual(value.dropped, 0)
+
+    def testFinalFlushWaitsForPeriodicPacketAndRetainsFinalAck(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        value.observe('old_ms', 1, None, {})
+        aggregate = next(iter(value.series.values()))
+        original = aggregate.summary
+        entered, release, closing = threading.Event(), threading.Event(), threading.Event()
+        result = []
+        def slowSummary(elapsed):
+            entered.set()
+            release.wait(3)
+            return original(elapsed)
+        def close():
+            closing.set()
+            result.append(value.close())
+        with mock.patch.object(aggregate, 'summary', side_effect = slowSummary):
+            periodic = _REAL_THREAD(target = value.flush, daemon = True)
+            periodic.start()
+            finalizer = None
+            try:
+                self.assertTrue(entered.wait(2))
+                value.observe('final_ms', 2, None, {})
+                finalizer = _REAL_THREAD(target = close, daemon = True)
+                finalizer.start()
+                self.assertTrue(closing.wait(2))
+                self.assertFalse(any(item.get('final') for item in value.channel.queue.packets))
+            finally:
+                release.set()
+                periodic.join(3)
+                if finalizer is not None:
+                    finalizer.join(3)
+        self.assertFalse(periodic.is_alive())
+        self.assertFalse(finalizer.is_alive())
+        self.assertEqual(result, [True])
+        summaries = [item for item in value.channel.queue.packets if item['kind'] == 'summary']
+        self.assertEqual([item['final'] for item in summaries], [False, True])
+        self.assertEqual(summaries[0]['metrics'][0]['name'], 'old_ms')
+        self.assertEqual(summaries[1]['metrics'][0]['name'], 'final_ms')
+        self.assertLess(summaries[0]['sequence'], summaries[1]['sequence'])
+        self.assertEqual(value.channel.saved[value.slot], summaries[1]['sequence'])
+        self.assertEqual(value.channel.unsaved[value.slot], 0)
+
+    def testDetachedSummaryConstructionFailureIsCountedAndNextWindowSurvives(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        value.observe('old_ms', 3, None, {})
+        aggregate = next(iter(value.series.values()))
+        with mock.patch.object(aggregate, 'summary', side_effect = RuntimeError('summary failed')):
+            self.assertIsNone(value.flush())
+        self.assertEqual(value.dropped, 2)  # One detached observation and one failed envelope.
+        self.assertEqual(value.totalDropped, 2)
+        self.assertIsNone(value.deferred)
+        value.observe('next_ms', 4, None, {})
+        value.flush()
+        packet = value.channel.queue.packets[-1]
+        self.assertEqual(packet['dropped'], 2)
+        self.assertEqual(packet['metrics'][0]['name'], 'next_ms')
+        self.assertEqual(packet['metrics'][0]['count'], 1)
 
 
 class DiagnosticsStorageTests(unittest.TestCase):
@@ -283,6 +660,75 @@ class DiagnosticsStorageTests(unittest.TestCase):
         self.assertEqual(result['comparison']['metrics'][0]['changePercent'], 100)
         self.assertTrue(list(second.directory.glob('*.hourly.*.jsonl')))
         self.assertTrue(list(second.directory.glob('*.daily.*.jsonl')))
+
+    def testResourceRollupsKeepObservedPeaksAndExplicitUncertainty(self):
+        value = self.makeStorage()
+        for rss in (100, 200, 150):
+            self.assertTrue(value.write({'kind': 'resource', 'utc': time.time(),
+                                         'system': {'cpuPercent': 5, 'ramAvailableBytes': 1000},
+                                         'processes': [{'process': 'MAIN', 'rssBytes': rss, 'cpuPercent': 10}],
+                                         'gpus': [{'index': 0, 'vramUsedMiB': 4}], 'coverage': []}))
+        value.finish()
+        packet = json.loads(next(value.directory.glob('*.daily.*.jsonl')).read_text(encoding = 'utf-8').splitlines()[-1])
+        self.assertEqual(packet['resources']['processes']['MAIN']['rssBytes'], 200)
+        self.assertEqual(packet['resources']['samples'], 3)
+        self.assertIn('unobserved transient peaks', packet['resources']['semantics'])
+
+    def testUnconfirmedFinalProducerRemainsVisibleInOfflineInspection(self):
+        value = self.makeStorage()
+        value.write(self.summary())
+        value.finish(producerStatus = {'confirmed': False, 'activeSlots': [3], 'unsavedSlots': [3],
+                                        'attachFailures': 0, 'finalFailures': {'3': 'storage_ack_missing'}})
+        result = diagnostics.inspect(self.root, 'live', time.time() - 60, time.time() + 1)
+        self.assertEqual(result['status'], 'partial')
+        self.assertIn('producer_final_records_unconfirmed', result['errors'])
+        self.assertEqual(result['health']['producerFinalization'][0]['finalFailures'], {'3': 'storage_ack_missing'})
+        # A producer ACK failure and a final rollup storage failure are distinct;
+        # both must remain partial after the collector's metadata is persisted.
+        second = self.makeStorage('20200101T000001Z-000000000002')
+        finalPacket = self.summary()
+        second.write(finalPacket)
+        second.totalBytes = 20_000_000_000
+        second.finish(producerStatus = {'confirmed': True, 'activeSlots': [], 'unsavedSlots': [],
+                                         'attachFailures': 0, 'finalFailures': {}})
+        result = diagnostics.inspect(self.root, 'live', finalPacket['utc'], time.time() + 1)
+        self.assertEqual(result['status'], 'partial')
+        self.assertGreater(result['health']['storageDropped'], 0)
+        self.assertTrue(result['health']['producerFinalization'][0]['confirmed'])
+        self.assertNotIn('producer_final_records_unconfirmed', result['errors'])
+        third = self.makeStorage('20200101T000002Z-000000000003')
+        finalPacket = self.summary()
+        third.write(finalPacket)
+        with mock.patch.object(third, '_append', side_effect = OSError('private disk path')):
+            third.finish(producerStatus = {'confirmed': True, 'activeSlots': [], 'unsavedSlots': [],
+                                            'attachFailures': 0, 'finalFailures': {}})
+        result = diagnostics.inspect(self.root, 'live', finalPacket['utc'], time.time() + 1)
+        self.assertEqual(result['status'], 'partial')
+        self.assertEqual(result['runs'][0]['status'], 'failed')
+        self.assertIn('final_storage_write_failed', result['runs'][0]['warnings'])
+        self.assertNotIn('private disk path', json.dumps(result))
+
+    def testAdjacentHalfOpenHourWindowsCountBoundaryOnceAndEmptyWindowReadsNothing(self):
+        value = self.makeStorage()
+        boundary = int(time.time() // 3600) * 3600
+        value.write(self.summary(2, boundary - 1))
+        value.write(self.summary(4, boundary))
+        value.finish()
+        before = diagnostics.inspect(self.root, 'live', boundary - 3600, boundary)
+        after = diagnostics.inspect(self.root, 'live', boundary, boundary + 3600)
+        combined = diagnostics.inspect(self.root, 'live', boundary - 3600, boundary + 3600)
+        self.assertEqual(before['health']['recordsRead'], 1)
+        self.assertEqual(after['health']['recordsRead'], 1)
+        self.assertEqual(before['metrics'][0]['avg'], 2)
+        self.assertEqual(after['metrics'][0]['avg'], 4)
+        self.assertEqual(before['metrics'][0]['count'] + after['metrics'][0]['count'], combined['metrics'][0]['count'])
+        self.assertTrue(before['window']['endExclusive'])
+        with mock.patch.object(Path, 'exists', side_effect = AssertionError('empty window scanned files')):
+            empty = diagnostics.inspect(self.root, 'live', boundary, boundary)
+        self.assertEqual(empty['status'], 'unavailable')
+        self.assertEqual(empty['health']['recordsRead'], 0)
+        self.assertEqual(empty['metrics'], [])
+        self.assertEqual(empty['coverage'][0]['reason'], 'empty_window')
 
     def testRetentionRemovesOnlyOwnedExpiredRecordsAndProtectsUnresolvedEvidence(self):
         first = self.makeStorage()

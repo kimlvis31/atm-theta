@@ -57,6 +57,13 @@ def formatReport(report):
     if report.get('status') == 'no_report':
         return 'Collection inspection: no saved report. Run market inspect first.'
     lines = ['Collection inspection: ' + report.get('status', 'unknown')]
+    diagnostics = report.get('diagnostics')
+    if isinstance(diagnostics, dict):
+        health = diagnostics.get('health', {})
+        lines.append('Diagnostics: %s; producer drops=%s, storage drops=%s, unresolved=%s (separate from legacy counts)' %
+                     (diagnostics.get('status', 'unavailable'), health.get('producerDropped', 'unavailable'),
+                      health.get('storageDropped', 'unavailable'), health.get('unresolvedIncidents', 'unavailable')))
+        lines.append('  Diagnostic P95/P99 are maxima of per-window sample percentiles, not whole-period percentiles.')
     window = report.get('window', {})
     if window:
         lines.append('Window [KST, end exclusive): ' + _when(window['start']) + ' .. ' + _when(window['end']))

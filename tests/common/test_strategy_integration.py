@@ -7,6 +7,7 @@ from statistics import mean, median
 from types import ModuleType, SimpleNamespace
 from unittest import mock
 import os
+import gc
 import math
 import subprocess
 import time
@@ -221,6 +222,8 @@ class StrategyIntegrationTests(unittest.TestCase):
         # The historical default comparison remains unchanged.
         compare_diagnostics = os.environ.get('ATM_TM_CHECKPOINT_BASELINE') == '3ee65f0'
         revision, pairs, count, active, batch = ('3ee65f0' if compare_diagnostics else 'e49a88d'), 40, 963, 50, 25
+        if os.environ.get('ATM_DIAGNOSTICS_PERF') in ('OFF', 'ON'):
+            revision, compare_diagnostics = '2684c92', True
         sources = ((revision, original(account, revision)), ('current', account))
         if compare_diagnostics:
             sources[0][1].paper_timing = original(paper_timing, revision)
@@ -315,11 +318,15 @@ class StrategyIntegrationTests(unittest.TestCase):
              mock.patch.object(account.time, 'time', return_value=wall_time):
             for mode in ('analysis', 'update'):
                 samples = {label: [] for label, _ in sources}
+                track_gc = os.environ.get('ATM_DIAGNOSTICS_PERF') in ('OFF', 'ON')
+                collections = {label: [] for label, _ in sources}
                 for pair in range(pairs):
                     results = {}
                     for label, module in (sources if pair % 2 == 0 else tuple(reversed(sources))):
                         workers = fixture(module)
                         messages = []
+                        if track_gc:
+                            before_gc = [s['collections'] for s in gc.get_stats()]
                         started = time.perf_counter_ns()
                         previous = []
                         for worker, _ in workers:
@@ -338,6 +345,9 @@ class StrategyIntegrationTests(unittest.TestCase):
                                 messages.append(module.paper_timing.end(local_id))
                             previous.append((local_id, time.perf_counter_ns()-snapshot))
                         samples[label].append((time.perf_counter_ns()-started)/1e6)
+                        if track_gc:
+                            collections[label].append([s['collections']-last
+                                                       for s, last in zip(gc.get_stats(), before_gc)])
                         if module is account or compare_diagnostics:
                             for index, message in enumerate(messages):
                                 self.assertIsNotNone(message)
@@ -365,6 +375,7 @@ class StrategyIntegrationTests(unittest.TestCase):
                     positions_per_account=count, active_positions_per_account=active,
                     results_per_account=batch, pairs=pairs, measurement_order='AB/BA',
                     outputs_trackers_positions_equal=True, performance_clock='unmodified perf_counter_ns',
+                    gc_collections=collections if track_gc else None,
                     scope='sequential Account methods with memory GUI/storage sinks; excludes TM transport',
                     timings={label: dict(samples=len(values), mean_ms=mean(values),
                         median_ms=median(values), samples_ms=values) for label, values in samples.items()}),

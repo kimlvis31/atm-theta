@@ -51,6 +51,7 @@ def formatMarketRowsArrays(rows, target, fetchRange):
         keys = np.fromiter(map(itemgetter(open_index), rows), dtype = object, count = len(rows))
         complete = np.array_equal(keys, timestamps)
     if rows and complete:
+        reader._diagnostic('market_data_missing', 0, stage = target, reason = 'research_database_read')
         source = np.asarray(rows, dtype = np.float64)
         values[:, :prefix] = source[:, :prefix]
         values[:, prefix + 1] = source[:, prefix]
@@ -61,10 +62,14 @@ def formatMarketRowsArrays(rows, target, fetchRange):
         indices = np.fromiter((last.get(timestamp, -1) for timestamp in timestamps),
                               dtype = np.int64, count = len(timestamps))
         positions = np.flatnonzero(indices >= 0)
+        reader._diagnostic('market_data_duplicates', len(rows)-len(last), stage = target)
+        reader._diagnostic('market_data_missing', len(timestamps)-len(positions), stage = target, reason = 'research_database_read')
         if len(positions):
             source = np.asarray([rows[index] for index in indices[positions]], dtype = np.float64)
             values[positions, :prefix] = source[:, :prefix]
             values[positions, prefix + 1] = source[:, prefix]
+    if not rows:
+        reader._diagnostic('market_data_missing', len(timestamps), stage = target, reason = 'research_database_read')
     return MarketArrays(format = 'research-market-arrays-v1', timestamps = timestamps, values = values)
 
 
@@ -155,7 +160,14 @@ class Worker:
         #[1]: Reject new borrows after shutdown, including a concurrent pool wait.
         if self.__stopped.is_set():
             raise RuntimeError('Research market worker is stopping')
-        connection = self.__pgPool.getconn()
+        started = time.perf_counter()
+        try:
+            connection = self.__pgPool.getconn()
+        except Exception as error:
+            reader._storageError(error, 'research_connection')
+            raise
+        reader._diagnostic('market_db_connection_wait_ms', (time.perf_counter()-started)*1000, stage = 'research')
+        reader._incident('market_db_failure', recovered = True, stage = 'research_connection')
         with self.__connectionLock:
             if self.__stopped.is_set():
                 self.__pgPool.putconn(connection)
@@ -200,6 +212,10 @@ class Worker:
                 pgConn = self.__getReadConnection()
                 pgCursor = pgConn.cursor()
                 metadata = reader.readDescriptors(pgCursor)
+                reader._incident('market_db_failure', recovered = True, stage = 'research_metadata')
+            except Exception as error:
+                reader._storageError(error, 'research_metadata')
+                raise
             finally:
                 if pgCursor is not None:
                     pgCursor.close()

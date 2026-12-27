@@ -48,6 +48,7 @@ def _load_external_inputs(project, symbol, configuration, fields, start, end):
 
 
 class Simulation:
+    from research.core.simulation.job_diagnostics import job_stage as __jobStage
     def __getGPUWorkload(self):
         from .gpu.precision import resolve_workload
         value=dict(getattr(self,'_Simulation__gpuWorkload',{}) or {})
@@ -270,6 +271,7 @@ class Simulation:
         elif self.__data_nextFetchPoint is not None:
             self.__sendMarketDataFetchRequests()
 
+    @__jobStage('simulation_report', device_attr='_Simulation__device')
     def __convertGPUReports(self, replay, build_reports, **kwargs):
         return build_reports(replay['result'], replay['timestamps'],
             symbols = replay['symbols'], quote = replay['quote'],
@@ -421,6 +423,7 @@ class Simulation:
     def __buildGPUReplay(self, replay_raw = None, final = True):
         self.__executeGPUReplay(self.__prepareGPUReplay(replay_raw), final)
 
+    @__jobStage('simulation_gpu_prepare', device_attr='_Simulation__device')
     def __prepareGPUReplay(self, replay_raw = None):
         import torch
         from .gpu.engine import GPUSimulator, event_buffer_bytes
@@ -584,6 +587,7 @@ class Simulation:
             depth=depth, liquidity=liquidity, event_bytes=event_bytes,
             device_budget=device_budget, allocated_growth=allocated_growth)
 
+    @__jobStage('simulation_gpu_execute', device_attr='_Simulation__device')
     def __executeGPUReplay(self, inputs, final):
         import torch
         from .gpu.engine import GPUSimulator

@@ -17,6 +17,17 @@ _TAGS = frozenset(('stage', 'component', 'result', 'reason', 'type', 'mode',
                    'interval', 'worker', 'queue', 'device', 'category', 'backend', 'code'))
 
 
+def _afterFork():
+    # spawn starts with an empty module. A real fork must not retain the parent's
+    # producer, thread, lock, feeder, or slot. This removes getpid() from hot calls.
+    global _producer
+    _producer = None
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child = _afterFork)
+
+
 def _name(value):
     return value if isinstance(value, str) and _NAME.fullmatch(value) else None
 
@@ -50,7 +61,8 @@ class _Aggregate:
     def add(self, value):
         self.count += 1
         self.total += value
-        self.maximum = value if self.maximum is None else max(self.maximum, value)
+        if self.maximum is None or value > self.maximum:
+            self.maximum = value
         # Deterministic reservoir sampling, independent of global random state.
         if len(self.samples) < self.capacity:
             self.samples.append(value)
@@ -75,7 +87,10 @@ class _Producer:
         self.name = _name(name) or 'WORKER'
         self.pid = os.getpid()
         self.instance = uuid.uuid4().hex[:12]
-        with channel.slots.get_lock():
+        slotLock = channel.slots.get_lock()
+        if not slotLock.acquire(timeout = .1):
+            raise RuntimeError('diagnostics producer registration lock unavailable')
+        try:
             available = [index for index in range(len(channel.received))
                          if not channel.inUse[index] and not channel.unsaved[index]]
             if not available:
@@ -84,14 +99,27 @@ class _Producer:
             channel.inUse[self.slot] = 1
             channel.received[self.slot] = channel.saved[self.slot] = 0
             channel.slots.value += 1
+        finally:
+            slotLock.release()
         self.sequence = 0
         self.closed = False
         self.settings = channel.settings
         self.lock = threading.Lock()
+        self.flushLock = threading.Lock()
+        self.deferred = None
         self.stop = threading.Event()
         self.series = {}
-        self.recent = deque(maxlen = self.settings['recentEvents'])
+        self.fast = {}
+        self.batches = {}
+        self.batchNames = set()
+        self.last = None
+        self.names = {}
+        self.traces = {}
+        self.recent = deque(maxlen = self.settings['recentEvents'] if self.settings['detailedRecords'] else 0)
         self.events = {}
+        self.eventNames = {}
+        self.eventTagLast = None
+        self.eventKeyLast = None
         self.dropped = 0
         self.totalDropped = 0
         self.since = time.monotonic()
@@ -106,6 +134,20 @@ class _Producer:
         self.sequence += 1
         packet.update({'pid': self.pid, 'process': self.name, 'instance': self.instance,
                        'utc': time.time(), 'slot': self.slot, 'sequence': self.sequence})
+        # Events raised during a flush follow its already-reserved sequence.
+        # Their bounded local buffer prevents recovery from overtaking the
+        # detached window's repeated-incident evidence.
+        if self.deferred is not None:
+            if len(self.deferred) < self.settings['queueSize']:
+                self.deferred.append(packet)
+                return True
+        elif self._deliver(packet):
+            return True
+        self.dropped += 1
+        self.totalDropped += 1
+        return False
+
+    def _deliver(self, packet):
         try:
             if packet.get('final'):
                 self.channel.queue.put(packet, timeout = min(.5, self.settings['shutdownTimeout_s']))
@@ -113,8 +155,6 @@ class _Producer:
                 self.channel.queue.put_nowait(packet)
             return True
         except (queue.Full, OSError, ValueError, EOFError):
-            self.dropped += 1
-            self.totalDropped += 1
             return False
 
     def observe(self, name, value, trace, tags):
@@ -123,18 +163,78 @@ class _Producer:
             self.totalDropped += 1
             return
         try:
-            key = (name, tuple(sorted(tags.items())))
-            aggregate = self.series.get(key)
-            if aggregate is None:
-                if len(self.series) >= self.settings['maxSeries']:
-                    self.dropped += 1
-                    self.totalDropped += 1
-                    return
-                aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
+            last = self.last
+            if last is not None and name == last[0] and tags == last[1]:
+                aggregate, clean = last[2], last[1]
+                aggregate.add(value)
+                if self.recent.maxlen:
+                    self.recent.append((name, value, trace, clean, self.utcSince))
+                return
+            try:
+                raw = (name, tuple(tags.items())) if tags else name
+                cached = self.fast.get(raw)
+            except TypeError:
+                raw, cached = None, None
+            if cached is None:
+                clean = _tags(tags)
+                key = (name, tuple(sorted(clean.items())))
+                aggregate = self.series.get(key)
+                if aggregate is None:
+                    if len(self.series) >= self.settings['maxSeries']:
+                        self.dropped += 1
+                        self.totalDropped += 1
+                        return
+                    aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
+                if raw is not None and len(self.fast) < self.settings['maxSeries'] * 2 and clean == tags:
+                    self.fast[raw] = (aggregate, clean)
+                tags = clean
+            else:
+                aggregate, tags = cached
+            self.last = (name, tags, aggregate)
             aggregate.add(value)
             if self.recent.maxlen:
-                self.recent.append({'name': name, 'value': value, 'trace': trace,
-                                    'tags': tags, 'utc': time.time()})
+                self.recent.append((name, value, trace, tags, self.utcSince))
+        finally:
+            self.lock.release()
+
+    def observe_many(self, names, values, trace, tags):
+        if not self.lock.acquire(False):
+            self.dropped += len(names)
+            self.totalDropped += len(names)
+            return
+        try:
+            try:
+                raw = (names, tuple(tags.items())) if tags else names
+                cached = self.batches.get(raw)
+            except TypeError:
+                raw, cached = None, None
+            if cached is None:
+                clean = _tags(tags)
+                identity = tuple(sorted(clean.items()))
+                aggregates = []
+                for name in names:
+                    key = (name, identity)
+                    aggregate = self.series.get(key)
+                    if aggregate is None and len(self.series) < self.settings['maxSeries']:
+                        aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
+                    aggregates.append(aggregate)
+                if raw is not None and clean == tags and len(self.batches) < self.settings['maxSeries']:
+                    self.batches[raw] = (aggregates, clean)
+                tags = clean
+            else:
+                aggregates, tags = cached
+            recent = self.recent
+            keepRecent, window = bool(recent.maxlen), self.utcSince
+            for name, value, aggregate in zip(names, values, aggregates):
+                if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1e100:
+                    continue
+                if aggregate is None:
+                    self.dropped += 1
+                    self.totalDropped += 1
+                    continue
+                aggregate.add(value)
+                if keepRecent:
+                    recent.append((name, value, trace, tags, window))
         finally:
             self.lock.release()
 
@@ -144,52 +244,115 @@ class _Producer:
             self.totalDropped += 1
             return
         try:
-            key = _eventKey(name, trace, tags)
-            now = time.monotonic()
+            previous = self.eventKeyLast
+            if previous is not None and name == previous[0] and trace == previous[1] and tags == previous[2]:
+                key = previous[3]
+            else:
+                key = _eventKey(name, trace, tags)
+                self.eventKeyLast = (name, trace, tags, key)
             repeated = self.events.get(key)
             repeatCount = 1
             if kind == 'incident':
                 if repeated is not None:
                     repeated[1] += 1
-                    if now - repeated[0] < self.settings['summaryInterval_s']:
-                        return
-                    repeatCount = repeated[1]
-                    repeated[:] = [now, 0]
+                    return
                 elif len(self.events) < 256:
-                    self.events[key] = [now, 0]
+                    self.events[key] = [time.monotonic(), 0]
+                    self.eventNames[name] = self.eventNames.get(name, 0) + 1
             else:
                 if repeated is None:
                     return
                 repeatCount = repeated[1]
                 self.events.pop(key, None)
+                self.eventNames[name] -= 1
+                if not self.eventNames[name]:
+                    self.eventNames.pop(name, None)
             self._send({'kind': kind, 'name': name, 'trace': trace, 'tags': tags,
                         'eventId': uuid.uuid4().hex, 'monotonic': time.monotonic(),
                         'repeatCount': repeatCount,
-                        'recent': list(self.recent) if kind == 'incident' and self.settings['detailedRecords'] else []})
+                        'recentTimePrecision': 'ordered_within_summary_window',
+                        'recent': [dict(zip(('name', 'value', 'trace', 'tags', 'windowStart'), item)) for item in self.recent]
+                        if kind == 'incident' and self.settings['detailedRecords'] else []})
         finally:
             self.lock.release()
 
     def flush(self, final = False):
-        with self.lock:
-            now = time.monotonic()
-            elapsed = max(0, now - self.since)
-            metrics = [{'name': key[0], 'tags': dict(key[1]), **value.summary(elapsed)}
-                       for key, value in self.series.items()]
-            dropped = self.dropped
-            packet = {'kind': 'summary', 'start': self.utcSince, 'elapsed_s': elapsed,
-                      'metrics': metrics, 'dropped': dropped, 'totalDropped': self.totalDropped,
-                      'final': final}
-            # A full summary is deliberately discarded when the queue is full.
-            # Count every affected observation so the next successful window exposes the gap.
-            self.series = {}
-            self.since, self.utcSince = now, time.time()
-            self.dropped = 0
-            delivered = self._send(packet)
+        # Serialize periodic and final flushes without holding the observation
+        # lock during quantiles, UUID construction, or queue delivery.
+        acquired = (self.flushLock.acquire(timeout = self.settings['shutdownTimeout_s']) if final
+                    else self.flushLock.acquire(False))
+        if not acquired:
+            return None
+        try:
+            if self.closed and not final:
+                return None
+            newSeries, newFast, newBatches, newDeferred = {}, {}, {}, []
+            with self.lock:
+                now, utc = time.monotonic(), time.time()
+                series, oldCaches = self.series, (self.fast, self.batches, self.last)
+                self.series, self.fast, self.batches, self.last = newSeries, newFast, newBatches, None
+                since, utcSince = self.since, self.utcSince
+                self.since, self.utcSince = now, utc
+                dropped, self.dropped = self.dropped, 0
+                totalDropped = self.totalDropped
+                repeats = []
+                for key, pending in self.events.items():
+                    if pending[1]:
+                        repeats.append((key, pending[1]))
+                        pending[1] = 0
+                self.deferred = newDeferred
+                self.sequence += 1
+                sequence = self.sequence
+            # Keep references to old caches until after the lock is released:
+            # destroying hundreds of cache entries is also observation work.
+            del oldCaches
+            elapsed = max(0, now - since)
+            loss = totalLoss = 0
+            delivered = False
+            try:
+                metrics = [{'name': key[0], 'tags': dict(key[1]), **value.summary(elapsed)}
+                           for key, value in series.items() if value.count]
+                events = [{'name': key[0], 'trace': key[1], 'tags': dict(key[2]),
+                           'repeatCount': count, 'monotonic': now,
+                           'eventId': uuid.uuid4().hex, 'recent': []} for key, count in repeats]
+                packet = {'kind': 'summary', 'start': utcSince, 'elapsed_s': elapsed,
+                          'throughputBasis': 'observation_count_per_producer_window_second',
+                          'metrics': metrics, 'dropped': dropped, 'totalDropped': totalDropped,
+                          'events': events, 'final': final, 'pid': self.pid, 'process': self.name,
+                          'instance': self.instance, 'utc': utc, 'slot': self.slot, 'sequence': sequence}
+                delivered = self._deliver(packet)
+            except Exception:
+                # The detached observations cannot be silently lost if summary
+                # construction or transport fails unexpectedly.
+                delivered = False
             if not delivered:
-                lost = dropped + sum(item['count'] for item in metrics)
-                self.dropped += lost
-                self.totalDropped += sum(item['count'] for item in metrics)
-            return self.sequence if delivered else None
+                totalLoss = 1 + sum(value.count for value in series.values()) + sum(count for _, count in repeats)
+                loss = dropped + totalLoss
+            # Any event accepted while the detached summary was being built is
+            # delivered afterwards. Move batches under the short lock and send
+            # each batch outside it; new observations use the new series buffer.
+            while True:
+                with self.lock:
+                    self.dropped += loss
+                    self.totalDropped += totalLoss
+                    loss = totalLoss = 0
+                    pending = self.deferred
+                    if not pending:
+                        self.deferred = None
+                        break
+                    self.deferred = []
+                for packet in pending:
+                    try:
+                        sent = self._deliver(packet)
+                    except Exception:
+                        sent = False
+                    if not sent:
+                        loss += 1
+                        totalLoss += 1
+                del pending
+            return sequence if delivered else None
+        finally:
+            self.flushLock.release()
 
     def _run(self):
         while not self.stop.wait(self.settings['summaryInterval_s']):
@@ -205,20 +368,40 @@ class _Producer:
         self.closed = True
         self.stop.set()
         self.thread.join(timeout = .2)
-        sequence = self.flush(final = True)
+        try:
+            sequence = self.flush(final = True)
+        except Exception:
+            return self._failedClose(5)
+        reason = 1 if sequence is None else 4
         deadline = time.monotonic() + self.settings['shutdownTimeout_s']
         while sequence is not None and time.monotonic() < deadline:
-            if self.channel.saved[self.slot] >= sequence:
+            # Read the publication marker first, then its saved outcome. Reading
+            # saved first can observe an old value immediately before the writer
+            # publishes both updates and falsely report a missing storage ACK.
+            received = self.channel.received[self.slot]
+            saved = self.channel.saved[self.slot]
+            if received >= sequence and saved >= sequence:
                 self.channel.inUse[self.slot] = 0
                 if hasattr(self, 'finalizer'):
                     self.finalizer.cancel()
                 return True
-            if self.channel.state.value < 0 or self.channel.received[self.slot] >= sequence:
+            if self.channel.state.value < 0 or received >= sequence:
+                reason = 2 if self.channel.state.value < 0 else 3
                 break
             time.sleep(.01)
+        return self._failedClose(reason)
+
+    def _failedClose(self, reason):
+        self.stop.set()
         self.channel.unsaved[self.slot] = 1
+        codes = getattr(self.channel, 'finalFailures', None)
+        if codes is not None:
+            codes[self.slot] = reason
         # Abnormal only: collector is dead, failed, full, or did not confirm disk flush.
-        self.channel.queue.cancel_join_thread()
+        try:
+            self.channel.queue.cancel_join_thread()
+        except (OSError, ValueError):
+            pass
         if hasattr(self, 'finalizer'):
             self.finalizer.cancel()
         return False
@@ -226,7 +409,7 @@ class _Producer:
 
 def enabled():
     producer = _producer
-    return bool(producer is not None and producer.pid == os.getpid()
+    return bool(producer is not None and not producer.closed
                 and producer.channel.state.value == 1)
 
 
@@ -238,8 +421,12 @@ def attach(channel, name):
     try:
         _producer = _Producer(channel, name)
     except Exception:
-        with channel.attachFailures.get_lock():
-            channel.attachFailures.value += 1
+        failureLock = channel.attachFailures.get_lock()
+        if failureLock.acquire(timeout = .1):
+            try:
+                channel.attachFailures.value += 1
+            finally:
+                failureLock.release()
         _producer = None
 
 
@@ -250,12 +437,13 @@ def detach():
         try:
             return producer.close()
         except Exception:
+            producer._failedClose(5)
             return False
     return True
 
 
 def channel():
-    return _producer.channel if _producer is not None and _producer.pid == os.getpid() else None
+    return _producer.channel if _producer is not None and not _producer.closed else None
 
 
 def option(name, default = False):
@@ -264,23 +452,50 @@ def option(name, default = False):
 
 
 def observe(name, value = 1, *, trace = None, **tags):
-    if not enabled() or _name(name) is None or type(value) not in (int, float):
+    current = _producer
+    if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
-        value = float(value)
-        if math.isfinite(value) and abs(value) <= 1e100:
-            _producer.observe(name, value, trace if isinstance(trace, str) and _TRACE.fullmatch(trace) else None,
-                              _tags(tags))
+        if name not in current.names:
+            if _name(name) is None:
+                return
+            if len(current.names) < 2048:
+                current.names[name] = True
+        if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1e100:
+            return
+        if trace is not None and trace not in current.traces:
+            if not isinstance(trace, str) or not _TRACE.fullmatch(trace):
+                trace = None
+            elif len(current.traces) < 256:
+                current.traces[trace] = True
+        current.observe(name, value, trace, tags)
     except Exception:
         pass
 
 
 def _event(kind, name, trace, tags):
-    if not enabled() or _name(name) is None:
+    current = _producer
+    if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
-        _producer.event(kind, name, trace if isinstance(trace, str) and _TRACE.fullmatch(trace) else None,
-                        _tags(tags))
+        if kind == 'recovery' and name not in current.eventNames:
+            return
+        if name not in current.names:
+            if _name(name) is None:
+                return
+            if len(current.names) < 2048:
+                current.names[name] = True
+        clean = current.eventTagLast
+        if clean is None or clean != tags:
+            clean = _tags(tags)
+            if clean == tags:
+                current.eventTagLast = clean
+        if trace is not None and trace not in current.traces:
+            if not isinstance(trace, str) or not _TRACE.fullmatch(trace):
+                trace = None
+            elif len(current.traces) < 256:
+                current.traces[trace] = True
+        current.event(kind, name, trace, clean)
     except Exception:
         pass
 
@@ -291,3 +506,35 @@ def incident(name, *, trace = None, **tags):
 
 def recover(name, *, trace = None, **tags):
     _event('recovery', name, trace, tags)
+
+
+def observe_many(names, values, *, trace = None, **tags):
+    """Observe 1..64 metrics with shared context and one nonblocking lock.
+
+    Fixed tuples of metric names avoid repeated validation. Each valid value has
+    exactly the same count, sum, sample, and breadcrumb meaning as ``observe``.
+    This batches instrumentation work, never the application's business work.
+    """
+    current = _producer
+    if current is None or current.closed or current.channel.state.value != 1:
+        return
+    try:
+        if type(names) not in (tuple, list) or type(values) not in (tuple, list):
+            return
+        if not 0 < len(names) <= 64 or len(names) != len(values):
+            return
+        if type(names) is list:
+            names = tuple(names)
+        if names not in current.batchNames:
+            if any(_name(name) is None for name in names):
+                return
+            if len(current.batchNames) < 512:
+                current.batchNames.add(names)
+        if trace is not None and trace not in current.traces:
+            if not isinstance(trace, str) or not _TRACE.fullmatch(trace):
+                trace = None
+            elif len(current.traces) < 256:
+                current.traces[trace] = True
+        current.observe_many(names, values, trace, tags)
+    except Exception:
+        pass

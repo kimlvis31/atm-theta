@@ -53,6 +53,7 @@ _VIRTUALTRADE_SERVER_PROBABILITY_SUCCESS             = 0.95
 _VIRTUALTRADE_SERVER_PROBABILITY_INCOMPLETEEXECUTION = 0.10
 
 class VirtualAccount:
+    from common import diagnostics as __diagnostics
     #Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self,
                  tmConfig,
@@ -103,7 +104,10 @@ class VirtualAccount:
                                      quoteAsset   = currency['quoteAsset'],
                                      precisions   = currency['precisions'])
         self.__shadow = None
-        if localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
+        if self.__diagnostics.enabled():
+            from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
+            self.__shadow = VirtualAccountDiagnostics()
+        elif localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
             try:
                 from live.core.trading.paper.account_shadow_stream import PaperAccountShadow
                 self.__shadow = PaperAccountShadow(localID, assets, positions, self.__logger)
@@ -853,6 +857,9 @@ class VirtualAccount:
 
         #---[2-3]: Trading Fee
         tradingFee = round(quantity*price*_VIRTUALTRADE_TRADINGFEE[position['contractType']][orderType][quoteAsset], precisions['quote'])
+        if self.__diagnostics.enabled():
+            self.__diagnostics.observe('virtual_fill_accounting', symbol=symbol, stage=orderType,
+                                       result='checked' if quantity > 0 and tradingFee >= 0 else 'invalid')
 
         #[3]: Apply Values
         #---[3-1]: Realized PnL & Trading Fee
@@ -1038,6 +1045,10 @@ class VirtualAccount:
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     #<Processing>
     def process(self):
+        if self.__diagnostics.enabled():
+            from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
+            if not isinstance(getattr(self, '_VirtualAccount__shadow', None), VirtualAccountDiagnostics):
+                self.__shadow = VirtualAccountDiagnostics()
         #[1]: Update Account
         self.__update()
 
@@ -1057,7 +1068,11 @@ class VirtualAccount:
         #[4]: Return Responses
         shadow = getattr(self, '_VirtualAccount__shadow', None)
         if shadow is not None:
-            self.__shadow_call(shadow, 'check', self.getAssets, self.getPositions)
+            from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
+            if isinstance(shadow, VirtualAccountDiagnostics):
+                self.__shadow_call(shadow, 'check', self.__positions)
+            else:
+                self.__shadow_call(shadow, 'check', self.getAssets, self.getPositions)
         return responses
     
     #<System Response>

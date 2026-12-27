@@ -223,6 +223,7 @@ class SimulationObjective:
     evaluation. It excludes builder scratch and never claims to eliminate the
     work of evaluating genuinely distinct analysis parameters.
     """
+    from research.core.simulation.job_diagnostics import job_stage as __jobStage
     def __init__(self, space, prices, configs, *, strategy_parameters, analysis = None,
                  analysis_builder = None, strategy = None, scoring = None,
                  initial_balance = 1000.0, simulator = None, memory_limit_bytes = None,
@@ -449,6 +450,7 @@ class SimulationObjective:
                               largest, analysisBytes, additional, workspace, concurrent_groups=concurrent_groups,
                               window_count=windows,window_bars=bars,checkpoint_bytes=checkpoint)
 
+    @__jobStage('optimization_objective', units='batch_rows')
     def __call__(self, candidates, *, should_stop = None):
         if not self._evaluation_lock.acquire(blocking=False):
             raise RuntimeError('SimulationObjective cannot evaluate concurrent or recursive calls.')
@@ -907,6 +909,7 @@ class ParameterOptimizer:
     Negative infinity excludes a candidate; NaN and positive infinity are errors.
     A search with no valid candidate raises NoValidCandidates.
     """
+    from research.core.simulation.job_diagnostics import job_stage as __jobStage
     def __init__(self, space, objective, config = None, *, device = 'cuda', precision = None):
         self.space = space
         self.objective = objective
@@ -924,6 +927,7 @@ class ParameterOptimizer:
         if self.device.type == 'cpu' and self.precision != 32:
             raise ValueError('FP16 parameter search requires a CUDA objective with native precision support.')
 
+    @__jobStage('optimization_search', device_attr='device', units='evaluations')
     def run(self, *, should_stop = None, progress = None):
         """Run until complete, reporting each StepSummary through progress.
 

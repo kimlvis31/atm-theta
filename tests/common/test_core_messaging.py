@@ -62,11 +62,11 @@ class CoreMessagingTests(unittest.TestCase):
         self.assertEqual(result['sampleEpochSeconds'], 1234.5)
         self.assertEqual([item['code'] for item in result['analysis']], ['PAPER_BTCUSDT'])
         self.assertEqual(result['analysisConfigurations'], [{'code': 'PAPER_A01', 'intervalIDs': [0], 'nIntervals': 2}])
-        manager._TradeManager__accounts.getPaperTestStatus.assert_called_once_with(code = None, symbols = ['BTCUSDT'])
+        manager._TradeManager__accounts.getPaperTestStatus.assert_called_once_with(code = None, symbols = ['BTCUSDT'], allowMixedReadOnly = False)
         manager._TradeManager__currencyAnalysisConfigurations.getConfiguration.assert_called_once_with('PAPER_A01')
         self.assertNotIn('model', str(result))
         self.assertEqual(manager._TradeManager__accounts.mock_calls,
-                         [mock.call.getPaperTestStatus(code = None, symbols = ['BTCUSDT'])])
+                         [mock.call.getPaperTestStatus(code = None, symbols = ['BTCUSDT'], allowMixedReadOnly = False)])
 
     def testCoreSourceSyntaxWithoutApplicationImports(self):
         projectPath = Path(__file__).resolve().parents[2]

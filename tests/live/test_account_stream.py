@@ -231,13 +231,16 @@ def manager_class(revision='current'):
              'getAccountShadowDiagnostics', '__processAccountShadowStreams',
              '__far_generateAccountInstance', '__far_removeAccountInstance',
              '__accountShadowLog', '__activationError', '__closeAccountClient',
-             '__far_getAccountStreamDiagnostics'}
+             '__far_getAccountStreamDiagnostics', '__callREST', '__marketRESTBlocked',
+             '__applyRESTError', '__applyMetricRetryAfter'}
     definition.body = [node for node in definition.body
                        if isinstance(node, ast.FunctionDef) and node.name in names]
     namespace = {'time': time, '_BINANCE_RATELIMITTYPE_REQUESTWEIGHT': 'REQUEST_WEIGHT',
                  '_BINANCE_ACCOUNTDATAREADTOLERATEDCONSECUTIVEFAILS': 3,
                  'binance': types.SimpleNamespace(Client=Mock()), 'requests': requests}
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), SOURCE, 'exec'), namespace)
+    from test_live_order_reconciliation import exchange_support
+    helpers = exchange_support(tree, namespace)
+    exec(compile(ast.Module(body=helpers+[definition], type_ignores=[]), SOURCE, 'exec'), namespace)
     return namespace['BinanceAPIManager']
 
 

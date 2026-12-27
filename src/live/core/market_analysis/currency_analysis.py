@@ -1,5 +1,6 @@
 #ATM Modules
 from common.comm import ipc
+from common import diagnostics as diagnostics
 from common.market_analysis import analyzers
 from common.market_analysis.analysis_order import validateAnalysisModel, CombinedAnalysis, getHistoryTimestamp
 from common.market_data import aggregators
@@ -16,6 +17,28 @@ import threading
 import uuid
 from collections import deque
 from copy import deepcopy
+
+
+def _diagnosticsEnabled():
+    try:
+        return diagnostics.enabled()
+    except Exception:
+        return False
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
+
+
+def _trace(symbol, opened, analysis = None):
+    try:
+        return diagnostics.trace_id(symbol, opened, analysis) if diagnostics.enabled() else None
+    except Exception:
+        return None
 
 #External Constants
 _IPC_THREADTYPE_MT         = ipc._THREADTYPE_MT
@@ -150,7 +173,9 @@ class CurrencyAnalysis:
         self.__currencyAnalysisConfiguration     = deepcopy(currencyAnalysisConfiguration)
         self.__disposed                          = False
         self.__pending                           = pending
-        self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') else None
+        diagnosticMode = _diagnosticsEnabled()
+        self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') or diagnosticMode else None
+        self.__diagnosticComputeTotals           = [0, 0, time.perf_counter_ns()+60000000000, 0] if diagnosticMode else None
         self.__paperTimingPhase                  = sum(currencySymbol.encode('utf-8')) % 5
         self.__paperEarlyAggTradeCloseTS          = None
         self.__paperNoTradeRanges                = deque()
@@ -347,7 +372,17 @@ class CurrencyAnalysis:
         self.__subscribers.clear()
         targets.clear()
 
+    def __flushAnalysisDiagnostics(self, now_ns = None):
+        totals = getattr(self, '_CurrencyAnalysis__diagnosticComputeTotals', None)
+        if totals is None or not totals[0]:
+            return
+        _diagnostic('analysis_rows_generated', totals[0], stage = 'minute_total')
+        _diagnostic('analysis_compute_wall_ms', totals[1]/1e6, stage = 'minute_total')
+        _diagnostic('analysis_dispatch_attempts', totals[3], stage = 'minute_total')
+        self.__diagnosticComputeTotals = [0, 0, (time.perf_counter_ns() if now_ns is None else now_ns)+60000000000, 0]
+
     def __releaseWork(self):
+        self.__flushAnalysisDiagnostics()
         if self.__paperTimings is not None:
             self.__paperTimings.clear()
         self.__paperEarlyAggTradeCloseTS = None
@@ -528,6 +563,8 @@ class CurrencyAnalysis:
     def __deferMutation(self, function, *args):
         # The Analyzer thread retains arrival order while this CA waits on inference.
         if self.__analysisWorker is not None:
+            if not self.__deferredCalls:
+                _diagnostic('analysis_deferred_queue_started', stage = 'dedicated_inference')
             self.__deferredCalls.append((function, args))
             return True
         return False
@@ -539,19 +576,25 @@ class CurrencyAnalysis:
                 params = parameters.get('functionParams', {})
                 isAnalysis = parameters.get('functionID') == 'onAnalysisGeneration'
                 if self.__paperNoTradeQuarantined and (isAnalysis or 'data_agg' in params):
+                    _diagnostic('analysis_dispatch_suppressed', reason = 'quarantined')
                     return
                 if isAnalysis:
                     timestamp = params['linearizedAnalysis']['OPENTIME']
                     suppressThrough = self.__paperReplaySuppressThroughTS
                     if suppressThrough is not None and timestamp <= suppressThrough:
+                        _diagnostic('analysis_dispatch_suppressed', reason = 'replay_duplicate')
                         return
                     self.__paperLastPublishedTS = timestamp
+                    totals = getattr(self, '_CurrencyAnalysis__diagnosticComputeTotals', None)
+                    if totals is not None:
+                        totals[3] += 1
                 return self.ipcA.sendFAR(**parameters)
 
     def __runAnalysisWorker(self, allowPrep):
         try:
             self.__analysisWorkerResult = self.__processSynchronous(allowPrep)
         except Exception as error:
+            _diagnostic('analysis_errors', stage = 'worker', reason = type(error).__name__)
             print(termcolor.colored(f'[ANALYZER] Dedicated analysis failed for {self.__currencyAnalysisCode}: {error}', 'light_red'))
             if not self.__disposed:
                 self.__updateStatus(status = STATUS_ERROR)
@@ -642,6 +685,7 @@ class CurrencyAnalysis:
         if self.__analysisWorker is not None:
             self.__deferMutation(self.restart, deepcopy(currencyAnalysisConfiguration))
             return
+        _diagnostic('analysis_restarts', stage = 'currency_analysis')
         self.__cancelFetchRequests()
         self.__resetSubscribers()
         self.__releaseWork()
@@ -683,6 +727,7 @@ class CurrencyAnalysis:
 
     def __recoverPaperNoTrade(self, stream):
         timestamp = stream[ATINDEX_OPENTIME]
+        _diagnostic('analysis_provisional_correction', trace = _trace(self.__currencySymbol, timestamp, self.__currencyAnalysisCode))
         print(termcolor.colored(f'[ANALYZER] Confirmed no-trade contradicted for {self.__currencyAnalysisCode}, generation {self.__generationID}, aggTrade {timestamp}; reconciling actual data', 'light_red'))
         corrections = dict(self.__paperNoTradeCorrections)
         corrections[timestamp] = _snapshotMarketRow(stream)
@@ -765,6 +810,16 @@ class CurrencyAnalysis:
         stream_openTime = stream[COMMONDATAINDEXES['openTime'][target]]
         stream_closed   = stream[COMMONDATAINDEXES['closed'][target]]
         paperTimings = self.__paperTimings
+        if stream_closed and stream_openTime % 300 == self.__paperTimingPhase*60:
+            diagnosticMode = _diagnosticsEnabled()
+            if diagnosticMode:
+                if paperTimings is None:
+                    paperTimings = self.__paperTimings = {}
+                if getattr(self, '_CurrencyAnalysis__diagnosticComputeTotals', None) is None:
+                    self.__diagnosticComputeTotals = [0, 0, time.perf_counter_ns()+60000000000, 0]
+            elif not self.__currencyAnalysisCode.startswith('PAPER_'):
+                paperTimings = self.__paperTimings = None
+                self.__diagnosticComputeTotals = None
         if paperEarlyClose and (target != 'aggTrade' or not stream_closed):
             return
         if confirmedNoTrade:
@@ -778,6 +833,7 @@ class CurrencyAnalysis:
                     or previous is None or not previous[1] or previous[0] + KLINTERVAL_S != stream_openTime):
                 return
         if target == 'aggTrade' and stream_openTime == self.__paperEarlyAggTradeCloseTS:
+            _diagnostic('analysis_stream_suppressed', stage = target, reason = 'early_close_duplicate')
             return
         arrival_ns = ((analyzerReceived_ns if type(analyzerReceived_ns) is int else time.perf_counter_ns())
                       if paperTimings is not None and stream_closed
@@ -829,6 +885,7 @@ class CurrencyAnalysis:
                 if   stream_openTime <  ls_openTS: discontinuity = _STREAMCONTINUITY_REVERSE
                 elif ls_openTS < stream_openTime:  discontinuity = _STREAMCONTINUITY_FUTURE
             if discontinuity == _STREAMCONTINUITY_FUTURE:
+                _diagnostic('analysis_stream_gap', stage = target, trace = _trace(self.__currencySymbol, stream_openTime, self.__currencyAnalysisCode))
                 if ls_closed: aCheck = (nextOpenTS, stream_openTime-1)
                 else:         aCheck = (ls_openTS,  stream_openTime-1)
                 self.__availabilityChecks[target].append(aCheck)
@@ -836,6 +893,8 @@ class CurrencyAnalysis:
                     self.__updateStatus(status = STATUS_WAITINGDATAAVAILABLE)
                         
         #[5]: Data Record
+        if discontinuity == _STREAMCONTINUITY_REVERSE:
+            _diagnostic('analysis_stream_suppressed', stage = target, reason = 'reordered_or_duplicate')
         if discontinuity != _STREAMCONTINUITY_REVERSE:
             if confirmedNoTrade:
                 self.__recordPaperNoTrade(stream_openTime)
@@ -1102,6 +1161,9 @@ class CurrencyAnalysis:
             #[2-1]: Queue
             aTargetTS = aQueue.popleft()
             paperSample = paperTimings.get(aTargetTS) if paperTimings is not None else None
+            if paperSample is not None and not caCode.startswith('PAPER_') and not _diagnosticsEnabled():
+                # A queued sample must not attach diagnostics after the channel was disabled.
+                paperSample = None
             paperStart_ns = time.perf_counter_ns() if paperSample is not None else None
             if engine is not None:
                 self.__replayRaw(aTargetTS)
@@ -1258,7 +1320,14 @@ class CurrencyAnalysis:
             if count == _ANALYSISCHUNKSIZE:
                 break
         aTime_end_ns = time.perf_counter_ns()
-        if count: aGenTime_ns = (aTime_end_ns-aTime_beg_ns)/count
+        if count:
+            totals = getattr(self, '_CurrencyAnalysis__diagnosticComputeTotals', None)
+            if totals is not None:
+                totals[0] += count
+                totals[1] += aTime_end_ns-aTime_beg_ns
+                if aTime_end_ns >= totals[2]:
+                    self.__flushAnalysisDiagnostics(aTime_end_ns)
+            aGenTime_ns = (aTime_end_ns-aTime_beg_ns)/count
         else:     aGenTime_ns = None
 
         #[3]: Analysis Dispatch
@@ -1313,7 +1382,18 @@ class CurrencyAnalysis:
         return (not aQueue, aGenTime_ns)
 
     def __updateStatus(self, status):
+        previousStatus = self.__status
         self.__status = status
+        if status != previousStatus:
+            _diagnostic('analysis_status_changes', stage = str(status))
+            if _diagnosticsEnabled():
+                try:
+                    if status == STATUS_ERROR:
+                        diagnostics.incident('analysis_failure', trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
+                    elif status == STATUS_ANALYZING:
+                        diagnostics.recover('analysis_failure', trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
+                except Exception:
+                    pass
         if status == STATUS_ANALYZING:
             self.__paperNoTradeQuarantined = False
         if status == STATUS_ERROR:

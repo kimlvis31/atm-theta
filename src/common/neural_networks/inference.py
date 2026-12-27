@@ -2,10 +2,27 @@
 from collections.abc import Mapping
 from copy import deepcopy
 import math
+import time
+from common import diagnostics as diagnostics
 
 from .features import validateInputs
 
 import torch
+
+
+def _diagnosticsEnabled():
+    try:
+        return diagnostics.enabled()
+    except Exception:
+        return False
+
+
+def _diagnostic(name, value = 1, **tags):
+    try:
+        if diagnostics.enabled():
+            diagnostics.observe(name, value, **tags)
+    except Exception:
+        pass
 
 
 
@@ -152,6 +169,21 @@ class _InferenceModel:
         return self.__minInterval
 
     def forward(self, inputData):
+        enabled = _diagnosticsEnabled()
+        if not enabled:
+            return self.__forwardInput(inputData, False)
+        started = time.perf_counter()
+        device = 'cuda' if str(self.__device).startswith('cuda') else 'cpu'
+        try:
+            return self.__forwardInput(inputData, True)
+        except Exception as error:
+            _diagnostic('inference_errors', stage = 'direct', device = device, reason = type(error).__name__)
+            raise
+        finally:
+            # CUDA is asynchronous: this measures host submission, never forces a sync.
+            _diagnostic('inference_forward_host_ms', (time.perf_counter()-started)*1000, stage = 'direct', device = device)
+
+    def __forwardInput(self, inputData, recordDiagnostics):
         if isinstance(inputData, torch.Tensor):
             _input = inputData.detach().to(dtype = torch.float32)
         else:
@@ -166,6 +198,9 @@ class _InferenceModel:
         if _input.shape[0] < 1 or not torch.isfinite(_input).all().item():
             raise ValueError('Input must contain a nonempty batch of finite values')
         _input = _input.to(device = self.__device)
+        if recordDiagnostics:
+            _diagnostic('inference_batch_size', int(_input.shape[0]), stage = 'direct',
+                        device = 'cuda' if str(self.__device).startswith('cuda') else 'cpu')
         with torch.inference_mode():
             _output = self.__model(_input)
         return _output[0] if _single else _output

@@ -113,6 +113,7 @@ _PROCESSTIMEOUT_NS = 100e6
 
 
 class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
+    from research.core.simulation.job_diagnostics import JobDiagnostics as __JobDiagnostics, job_stage as __jobStage
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuChunkDays = 30, gpuWorkload = None):
         #[1]: Instances
@@ -207,7 +208,9 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__lastAnalysisTarget = auxiliaries.getNextIntervalTickTimestamp(intervalID = KLINTERVAL, timestamp = simulationRange[1], nTicks = 0)
         self.__errorMsg           = None
 
+    @__jobStage('simulation_setup', device_attr='_Simulation__device')
     def start(self):
+        self.__diagnosticJob = self.__JobDiagnostics('simulation', self.__device)
         if self.__device == 'GPU':
             try:
                 from .gpu.precision import require_precision
@@ -506,6 +509,14 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         if self.__status == status:
             return
         self.__status = status
+        observation = getattr(self, '_Simulation__diagnosticJob', None)
+        if observation is not None:
+            if status in ('ERROR', 'COMPLETED'):
+                observation.finish('failed' if status == 'ERROR' else 'completed')
+            elif status == 'PAUSED':
+                observation.transition('paused')
+            elif status == 'PROCESSING':
+                observation.transition('execute')
         if status in ('ERROR', 'COMPLETED'):
             self.closeMarketTransport()
 
@@ -747,6 +758,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         if lp is None:
             return
         naTarget = self.__nextAnalysisTarget
+        diagnosticFirstTarget = naTarget
         laTarget = self.__lastAnalysisTarget
         positions = self.__positions
         func_hkls   = self.__handleKlines
@@ -813,11 +825,15 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 self.__saveGPUCompatibleResults()
                 break
         self.__nextAnalysisTarget = naTarget
+        observation = getattr(self, '_Simulation__diagnosticJob', None)
+        if observation is not None:
+            observation.interval('replay', t_elapsed_ns, int((naTarget-diagnosticFirstTarget)/KLINTERVAL_S))
 
         #[4]: Completion Update
         completion_new = round(((naTarget-1)-sRange[0]+1)/(sRange[1]-sRange[0]+1), 5)
         self.__updateCompletion(completion = completion_new)
 
+    @__jobStage('simulation_data_prepare', device_attr='_Simulation__device')
     def __prepareData(self, range_beg, range_end):
         group = self.__data_fetchGroups.get(range_beg, {})
         if (self.__device == 'GPU' and group.get('arrayInput') and

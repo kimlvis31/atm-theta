@@ -9,6 +9,10 @@ import time
 from .settings import normalize
 
 
+_FINAL_FAILURES = {1: 'final_envelope_not_queued', 2: 'collector_failed',
+                   3: 'storage_ack_missing', 4: 'final_ack_timeout', 5: 'final_flush_failed'}
+
+
 @dataclass
 class Channel:
     queue: object
@@ -22,6 +26,7 @@ class Channel:
     unsaved: object
     storageDropped: object
     shutdownAck: object
+    finalFailures: object = None
 
 
 class Controller:
@@ -37,12 +42,15 @@ class Controller:
     @property
     def status(self):
         channel = self.channel
+        codes = getattr(channel, 'finalFailures', None) if channel else None
         return {'enabled': channel is not None, 'alive': bool(self.process and self.process.is_alive()),
                 'pid': self.process.pid if self.process else None,
                 'exitcode': self.process.exitcode if self.process else None,
                 'state': channel.state.value if channel else 0,
                 'storageDropped': channel.storageDropped.value if channel else 0,
                 'unsavedProducers': sum(channel.unsaved) if channel else 0,
+                'finalFailures': {str(index): _FINAL_FAILURES.get(code, 'unconfirmed')
+                                  for index, code in enumerate(codes) if code} if codes is not None else {},
                 'attachFailures': channel.attachFailures.value if channel else 0,
                 'activeProducers': sum(channel.inUse) if channel else 0,
                 'shutdownAcknowledged': bool(channel and channel.shutdownAck.is_set()),
@@ -60,6 +68,8 @@ class Controller:
             warning = warning or 'collector_unavailable'
         elif self.channel.storageDropped.value:
             warning = 'storage_records_dropped'
+        elif any(self.channel.unsaved):
+            warning = 'producer_final_records_unconfirmed'
         if warning and warning != self._reported:
             self._reported = warning
             if notify is not None:
@@ -134,10 +144,11 @@ def start(root, mode, settings = None):
         _notify('start_failed', type(error).__name__)
         return controller
     run = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + f'{time.time_ns() & ((1 << 48) - 1):012x}'
-    process = context.Process(target = _collect, args = (str(Path(root).resolve()), mode, run, channel),
-                              name = 'DIAGNOSTICS', daemon = True)
-    controller = Controller(channel, process)
+    controller = Controller(channel)
     try:
+        process = context.Process(target = _collect, args = (str(Path(root).resolve()), mode, run, channel),
+                                  name = 'DIAGNOSTICS', daemon = True)
+        controller.process = process
         process.start()
         from .producer import attach
         attach(channel, 'MAIN')
@@ -157,7 +168,8 @@ def _createChannel(context, settings):
                       context.Array('Q', 256, lock = False),
                       context.Array('Q', 256, lock = False),
                       context.Array('Q', 256, lock = False),
-                      context.Value('Q', 0, lock = False), context.Event())
+                      context.Value('Q', 0, lock = False), context.Event(),
+                      context.Array('b', 256, lock = False))
 
 
 def _notify(kind, error):
@@ -185,7 +197,15 @@ def _collect(root, mode, run, channel):
                 packet = None
             if packet is not None:
                 if packet.get('kind') == 'shutdown':
-                    storage.finish()
+                    active = [index for index, value in enumerate(channel.inUse) if value]
+                    unsaved = [index for index, value in enumerate(channel.unsaved) if value]
+                    codes = getattr(channel, 'finalFailures', None)
+                    storage.finish(producerStatus = {
+                        'confirmed': not active and not unsaved and not channel.attachFailures.value,
+                        'activeSlots': active, 'unsavedSlots': unsaved,
+                        'attachFailures': channel.attachFailures.value,
+                        'finalFailures': {str(index): _FINAL_FAILURES.get(code, 'unconfirmed')
+                                          for index, code in enumerate(codes) if code} if codes is not None else {}})
                     channel.storageDropped.value = max(channel.storageDropped.value, storage.dropped)
                     if not storage.dropped:
                         channel.shutdownAck.set()

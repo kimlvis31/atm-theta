@@ -105,7 +105,8 @@ def _streamDiagnostics(result):
 
 
 class LiveCommands:
-    help = ('analyzer status|list|placement | analyzer set N (1..20) | analyzer rebalance\n'
+    help = ('diagnostics [--from ISO_MINUTE --to ISO_MINUTE] [--json] (timestamps default to KST)\n'
+            'analyzer status|list|placement | analyzer set N (1..20) | analyzer rebalance\n'
             'analysis list | analysis status CODE | analysis restart CODE\n'
             'analysis add SYMBOL CODE CONFIG | analysis remove CODE | analysis start [--file NAME.json]\n'
             'config list analysis|trade | config detail analysis|trade CODE\n'
@@ -117,7 +118,8 @@ class LiveCommands:
             'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
             'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
             'First activation: use --register; existing account: omit --register. Generation does not activate.')
-    completions = {'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
+    completions = {'diagnostics': {name: None for name in ('--from', '--to', '--json', '--help')},
+                   'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {**{name: None for name in ('list', 'status', 'info', 'collection')},
                               'inspect': {name: None for name in ('--from', '--to', '--json', '--last', '--hourly', '--resume-from', '--help')}},

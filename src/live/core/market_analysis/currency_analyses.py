@@ -35,6 +35,10 @@ _CURRENCYANALYSIS_STATUSINTERPRETATIONS = {
 
 
 class CurrencyAnalyses:
+    from common import diagnostics as __diagnostics
+    __diagnosticTimingNames = ('analysis_tm_received', 'analyzer_to_tm_ms', 'analysis_generation_ms',
+        'kline_api_to_analyzer_ms', 'kline_stream_to_tm_ms', 'depth_api_to_analyzer_ms', 'depth_stream_to_tm_ms',
+        'aggtrade_api_to_analyzer_ms', 'aggtrade_stream_to_tm_ms', 'metric_api_to_analyzer_ms', 'metric_stream_to_tm_ms')
     #Initialization -----------------------------------------------------------------------
     def __init__(self, path_project, ipcA, tmConfig, analyzerProcessNames, currencies, currencyAnalysisConfigurations):
         self.__path_cal = Path(path_project)/'sys'/'data'/'live'/'core'/'tm'/'cal.json'
@@ -118,15 +122,24 @@ class CurrencyAnalyses:
         self.__setStatus(currencyAnalysisCode, status)
 
     def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None, paperTiming = None):
-        received_ns = (time.perf_counter_ns() if paperTiming is not None or
+        diagnosticTiming = self.__diagnostics.enabled()
+        timingAccount = self.__currencyAnalyses.get(currencyAnalysisCode)
+        accountReceivers = timingAccount is not None and bool(timingAccount.appliedAccounts)
+        received_ns = (time.perf_counter_ns() if diagnosticTiming and accountReceivers or paperTiming is not None or
                        (isinstance(currencyAnalysisCode, str) and currencyAnalysisCode.startswith('PAPER_')) else None)
         if not self.__allocator.isOwner(requester, currencyAnalysisCode, generationID):
+            if diagnosticTiming:
+                self.__diagnostics.observe('analysis_delivery_skipped', code=currencyAnalysisCode, reason='stale_owner')
             return
         if currencyAnalysisCode in self.__uncertainAnalyses:
+            if diagnosticTiming:
+                self.__diagnostics.observe('analysis_delivery_skipped', code=currencyAnalysisCode, reason='ownership_uncertain')
             return
         if self.__commands:
             command = self.__commands.get(currencyAnalysisCode)
             if command is not None and command['operation'] == 'restart':
+                if diagnosticTiming:
+                    self.__diagnostics.observe('analysis_delivery_skipped', code=currencyAnalysisCode, reason='restarting')
                 return
         #[2]: Instances
         caCode = currencyAnalysisCode
@@ -147,6 +160,8 @@ class CurrencyAnalyses:
         if lr_klineTS is not None:
             #[4-1]: Timestamp Older
             if la_openTime < lr_klineTS: 
+                if diagnosticTiming:
+                    self.__diagnostics.observe('analysis_delivery_skipped', symbol=ca_symbol, code=caCode, reason='out_of_order')
                 self.__logger(message = (f"An Analysis Result Older Than Expected Received From {caCode}."
                                          f"\n * Symbol:        {ca_symbol}"
                                          f"\n * Last Received: {lr_klineTS}"
@@ -157,11 +172,15 @@ class CurrencyAnalyses:
             
             #[4-2]: Timestamp Same, Simply Ignore
             if lr_klineTS == la_openTime:
+                if diagnosticTiming:
+                    self.__diagnostics.observe('analysis_delivery_skipped', symbol=ca_symbol, code=caCode, reason='duplicate')
                 return
             
             #[4-3]: Timestamp newer, and skipped expected
             klineTS_expected = func_gnitt(intervalID = KLINTERVAL, timestamp = lr_klineTS, nTicks = 1)
             if klineTS_expected < la_openTime:
+                if diagnosticTiming:
+                    self.__diagnostics.incident('analysis_result_gap', symbol=ca_symbol, code=caCode)
                 self.__logger(message = (f"An Analysis Result Loss Detected From {caCode}."
                                          f"\n * Symbol:        {ca_symbol}"
                                          f"\n * Last Received: {lr_klineTS}"
@@ -203,14 +222,58 @@ class CurrencyAnalyses:
             del las_ca_data[las_ca_timestamps.popleft()]
 
         #[7]: Announcement
-        timingEnabled = (received_ns is not None and self.__tmConfig.get('print_Warning', False))
+        timingEnabled = (accountReceivers and
+                         (diagnosticTiming or received_ns is not None and self.__tmConfig.get('print_Warning', False)))
+        trace = None
+        timing = None
         if timingEnabled:
-            paper_timing.receive(linearizedAnalysis, ca_symbol, received_ns, paperTiming is not None)
+            trace = paper_timing.receive(linearizedAnalysis, ca_symbol, received_ns, paperTiming is not None, caCode)
+        if diagnosticTiming:
+            if paperTiming is not None:
+                timing = self.__diagnosticTiming(paperTiming, la_openTime, received_ns)
+                if trace is None:
+                    trace = self.__diagnostics.trace_id(ca_symbol, la_openTime, caCode)
+            if timing is None:
+                self.__diagnostics.observe('analysis_tm_received', trace=trace, symbol=ca_symbol, code=caCode)
+                phase = las_ca.get('diagnosticTimingPhase')
+                if phase is None:
+                    phase = las_ca['diagnosticTimingPhase'] = sum(ca_symbol.encode('utf-8')) % 5
+                if paperTiming is not None or la_openTime % 300 == phase*60:
+                    self.__diagnostics.observe('analysis_timing_unavailable', symbol=ca_symbol, code=caCode,
+                                               reason='invalid_sample' if paperTiming is not None else 'eligible_sample_unobserved')
+            else:
+                self.__diagnostics.observe_many(self.__diagnosticTimingNames, timing,
+                                               trace=trace, symbol=ca_symbol, code=caCode)
+        if not accountReceivers:
+            return
         try:
-            self.__deliverAnalysis(ca, linearizedAnalysis)
+            self.__deliverAnalysis(ca, linearizedAnalysis, trace=trace, sampled=timing is not None)
         finally:
             if timingEnabled:
                 paper_timing.forget(linearizedAnalysis)
+
+    @staticmethod
+    def __diagnosticTiming(timing, timestamp, received_ns):
+        """Extract only the sampled scalar checkpoints used by diagnostics."""
+        if not isinstance(timing, dict) or timing.get('openTime') != timestamp:
+            return None
+        start, dispatch = timing.get('generationStart_ns'), timing.get('dispatch_ns')
+        samples = timing.get('samples')
+        if (type(start) is not int or type(dispatch) is not int or type(received_ns) is not int
+                or not 0 <= start <= dispatch <= received_ns or not isinstance(samples, dict)):
+            return None
+        values = [1, (received_ns-dispatch)/1e6, (dispatch-start)/1e6]
+        for target in ('kline', 'depth', 'aggTrade', 'metric'):
+            row = samples.get(target)
+            api, stream = None, None
+            if isinstance(row, (list, tuple)) and len(row) == 3:
+                arrival, handled, sent = row
+                if type(arrival) is int and type(handled) is int and 0 <= arrival <= handled <= start:
+                    stream = (received_ns-arrival)/1e6
+                    if type(sent) is int and 0 <= sent <= arrival:
+                        api = (arrival-sent)/1e6
+            values.extend((api, stream))
+        return values
 
     @staticmethod
     def __paperTiming(timing, timestamp, received_ns):
@@ -266,7 +329,7 @@ class CurrencyAnalyses:
         self.__ipcA.sendFAR(targetProcess = 'GUI', functionID = 'onCurrencyAnalysisUpdate',
                            functionParams = {'updateType': 'UPDATE_CURRENCYANALYSISCONFIGURATION', 'currencyAnalysisCode': ca.code}, farrHandler = None)
 
-    def __deliverAnalysis(self, ca, linearizedAnalysis):
+    def __deliverAnalysis(self, ca, linearizedAnalysis, trace=None, sampled=False):
         if not ca.appliedAccounts:
             return
         receivers = ca.accountReceivers
@@ -275,14 +338,35 @@ class CurrencyAnalyses:
             ca.accountReceivers = receivers
         reset = linearizedAnalysis is None
         heldAccounts = ca.heldAccounts
+        diagnosticEnabled = self.__diagnostics.enabled()
+        failures = getattr(self, '_CurrencyAnalyses__diagnosticDeliveryFailures', ())
         for accountID, receiver in receivers:
             if not reset and accountID in heldAccounts:
+                if self.__diagnostics.enabled():
+                    self.__diagnostics.observe('analysis_delivery_skipped', symbol=ca.symbol, code=ca.code, reason='account_held')
                 continue
+            started = time.perf_counter_ns() if diagnosticEnabled and sampled else None
             try:
                 receiver(currencyAnalysisCode = ca.code, symbol = ca.symbol, linearizedAnalysis = linearizedAnalysis)
+                if started is not None:
+                    self.__diagnostics.observe('tm_account_delivery_ms', (time.perf_counter_ns()-started)/1e6,
+                                               trace=trace,
+                                               symbol=ca.symbol, code=ca.code)
+                if diagnosticEnabled and (ca.code, accountID) in failures:
+                    failures.remove((ca.code, accountID))
+                    if not any(code == ca.code for code, _ in failures):
+                        self.__diagnostics.recover('analysis_account_delivery_failed', symbol=ca.symbol, code=ca.code)
                 if reset and heldAccounts:
                     heldAccounts.discard(accountID)
             except Exception as error:
+                if diagnosticEnabled:
+                    if not hasattr(self, '_CurrencyAnalyses__diagnosticDeliveryFailures'):
+                        self.__diagnosticDeliveryFailures = set()
+                        failures = self.__diagnosticDeliveryFailures
+                    if (ca.code, accountID) not in failures:
+                        failures.add((ca.code, accountID))
+                        self.__diagnostics.observe('analysis_delivery_error', symbol=ca.symbol, code=ca.code, reason=type(error).__name__)
+                        self.__diagnostics.incident('analysis_account_delivery_failed', symbol=ca.symbol, code=ca.code)
                 if reset:
                     heldAccounts.add(accountID)
                 message = f'Account analysis delivery failed for {ca.code}, account {accountID}: {error}'

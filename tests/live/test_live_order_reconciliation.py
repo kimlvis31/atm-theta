@@ -63,19 +63,43 @@ class IPC:
     def sendFARR(self, **kwargs): self.results.append(kwargs)
 
 
+def exchange_support(tree, namespace):
+    """Load unchanged production REST support for AST-only offline fixtures."""
+    from collections.abc import Mapping
+    from datetime import timezone
+    from email.utils import parsedate_to_datetime
+    from threading import RLock
+    import requests
+    from common import diagnostics
+    namespace.update(Mapping=Mapping, timezone=timezone,
+                     parsedate_to_datetime=parsedate_to_datetime, RLock=RLock,
+                     requests=requests, diagnostics=diagnostics)
+    namespace.setdefault('math', math)
+    helpers = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in (
+                '_diagnostic', '_diagnosticsEnabled', '_incident', '_sampledStreamParams', '_RESTCooldownError'):
+            helpers.append(node)
+        if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id in (
+                '_METRIC_VALUE_LIMIT', '_REST_COOLDOWN_LOCK') for target in node.targets):
+            helpers.append(node)
+    return helpers
+
+
 def load_class(source):
     tree = ast.parse(source)
     definition = next(node for node in tree.body if isinstance(node, ast.ClassDef)
                       and node.name == 'BinanceAPIManager')
     namespace = {'time': time, 'math': math, 'lru_cache': lru_cache,
                  'binance': types.SimpleNamespace(exceptions=types.SimpleNamespace(BinanceAPIException=APIError))}
+    helpers = exchange_support(tree, namespace)
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id.startswith('_BINANCE_'):
                     try: namespace[target.id] = ast.literal_eval(node.value)
                     except (ValueError, TypeError): pass
-    exec(compile(ast.Module(body=[definition], type_ignores=[]), '<unchanged BinanceAPIManager>', 'exec'), namespace)
+    exec(compile(ast.Module(body=helpers+[definition], type_ignores=[]), '<unchanged BinanceAPIManager>', 'exec'), namespace)
     return namespace['BinanceAPIManager']
 
 

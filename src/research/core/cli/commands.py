@@ -26,7 +26,8 @@ def precision_selection(data,*,kind='simulation',requested=None,groups=None):
 
 
 class ResearchCommands:
-    help = ('simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
+    help = ('diagnostics [--from ISO_MINUTE --to ISO_MINUTE] [--json] (timestamps default to KST)\n'
+            'simulator list | simulator status [NAME] | simulator enable|disable INDEX|all\n'
             'simulation list|queue | simulation status ID | simulation start [--file NAME.json]\n'
             'simulation batch start [--file NAME.json] | simulation batch status\n'
             'simulation result ID [summary|trades|reports|analysis] [OFFSET] | simulation compare ID ID [ID ...]\n'
@@ -43,7 +44,8 @@ class ResearchCommands:
             'JSON precision accepts FP32/FP64 only; analysisPrecision FP16 is raised to FP32; strategyParameterPrecision accepts FP16 independently\n'
             'training start: enter safetensors:SOURCE for a new output, CPU/CUDA training device and optional analysisConfig JSON\n'
             'start: step-by-step input, or UTF-8 JSON in scripts/research/{simulation,training}/; Ctrl+C cancels')
-    completions = {'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
+    completions = {'diagnostics': {name: None for name in ('--from', '--to', '--json', '--help')},
+                   'simulator': {name: None for name in ('list', 'status', 'enable', 'disable')},
                    'simulation': {'list': None, 'queue': None, 'status': None, 'result': None, 'compare': None,
                                   'batch': {'start': {'--file': None}, 'status': None}, 'start': {'--file': None}},
                    'optimization': {'start': {'--file': None}, 'list': None, 'queue': None, 'status': None,

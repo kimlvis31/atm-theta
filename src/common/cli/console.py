@@ -64,6 +64,11 @@ def safeFields(item, fields):
 def safeConfig(config):
     # Only known leaves are allowed. Unknown nested settings may contain credentials.
     result = {}
+    diagnostics = config.get('diagnostics')
+    if isinstance(diagnostics, dict):
+        from common.diagnostics.settings import defaultSettings
+        result['diagnostics'] = {key: value for key, value in safeFields(diagnostics, defaultSettings()).items()
+                                 if type(value) is bool or (type(value) in (int, float) and math.isfinite(value))}
     for name in ('nAnalyzers', 'nSimulators', 'SACMaxAttempts', 'SACInterval_s'):
         value = config.get(name)
         if type(value) in (int, float) and math.isfinite(value):
@@ -111,6 +116,7 @@ class CoreConsole:
         self.clock = clock
         self._commands = queue.Queue(maxsize = 128)
         self._submissionLock = threading.Lock()
+        self._diagnosticsLock = threading.Lock()
         self._closed = threading.Event()
         self._shutdownRequested = threading.Event()
         self._viewerClosed = False
@@ -436,6 +442,10 @@ class CoreConsole:
         elif command == 'status' and not args:
             self.notify(f'{self.programID}; pending IPC replies: {len(self._pending)}. CPU sample appears after the first status request.')
             self.show(self.processRows())
+            if getattr(self, 'diagnosticsRuntime', None) is not None:
+                self.show({'diagnostics': self.diagnosticsRuntime.status})
+        elif command == 'diagnostics':
+            self._diagnostics(args)
         elif command in ('process', 'processes') and args and args[0] in ('list', 'status') and len(args) <= 2:
             rows = self.processRows()
             if len(args) == 2:
@@ -504,6 +514,27 @@ class CoreConsole:
             queues = self.ipcA.getIPCStatus().get('localQueues', {})
             return queues.get(target, {}).get('active') is True
         return False
+
+    def _diagnostics(self, args):
+        if not self._diagnosticsLock.acquire(False):
+            self.notify('Diagnostics inspection is already running; wait for its report.')
+            return
+        def inspect():
+            try:
+                from common.diagnostics.cli import runDiagnostics
+                output, _ = runDiagnostics(self.pathProject, self.programID.removesuffix('-core'), args)
+                if not self._closed.is_set():
+                    self.notify(output)
+            except Exception as error:
+                if not self._closed.is_set():
+                    self.notify('Diagnostics unavailable: ' + type(error).__name__)
+            finally:
+                self._diagnosticsLock.release()
+        try:
+            threading.Thread(target = inspect, name = 'diagnostics-inspection', daemon = True).start()
+        except Exception:
+            self._diagnosticsLock.release()
+            self.notify('Diagnostics unavailable: inspection could not start.')
 
     def _ipcPeerNames(self, peer):
         status = self.ipcA.getIPCStatus()
