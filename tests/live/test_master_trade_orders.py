@@ -760,3 +760,84 @@ class MasterTradeAccountsFARTests(OfflineTests):
                 self.assertFalse(ipc.responses[0]['functionResult']['result'])
                 self.assertTrue(ipc.responses[0]['complete'])
                 self.assertFalse(ipc.matching('cancelATMOpenOrders'))
+
+
+class ManualForceClearResponseRoutingTests(OfflineTests):
+    @classmethod
+    def setUpClass(cls):
+        cls.account = production_class(ACCOUNT_SOURCE, 'Account',
+            order_formatting=types.SimpleNamespace(getFormattedOCRString=lambda **kwargs: 'OCR'))
+        cls.accounts = production_class(ACCOUNTS_SOURCE, 'Accounts')
+
+    fixture = MasterTradeAccountsFARTests.fixture
+
+    def route(self, ipc):
+        ipc.requesterMatches = Mock(side_effect=lambda requester, expected, **kwargs:
+            expected == 'GUI' and requester in ('GUI', 'live-gui/GUI'))
+
+    def test_local_and_remote_completion_and_failure_use_original_validated_requester(self):
+        for requester in ('GUI','live-gui/GUI'):
+            for account_type in ('VIRTUAL','ACTUAL'):
+                for remaining, complete in ((0,True),(0.5,False),(1,False)):
+                    with self.subTest(requester=requester,account_type=account_type,remaining=remaining):
+                        accounts, account, ipc = self.fixture()
+                        account._Account__accountType = account_type
+                        self.route(ipc)
+                        accounts._Accounts__far_forceClearPosition(requester,'MANUAL',LOCAL,'offline',SYMBOL)
+                        ipc.requesterMatches.assert_called_once_with(requester,'GUI',allowedPrograms=('live-gui',))
+                        order = account._Account__positions[SYMBOL]['_orderCreationRequest']
+                        self.assertEqual(order['forceClearRequester'],requester)
+                        self.assertEqual(order['orderParams']['type'],'MARKET')
+                        self.assertTrue(order['orderParams']['reduceOnly'])
+                        self.assertFalse(ipc.responses)
+                        account._Account__orderCreationRequest_terminate(SYMBOL,remaining)
+                        self.assertEqual(len(ipc.responses),1)
+                        response = ipc.responses[0]
+                        self.assertEqual((response['targetProcess'],response['requestID']), (requester,'MANUAL'))
+                        self.assertIs(response['functionResult']['result'],complete)
+                        self.assertIs(response['complete'],True)
+                        self.assertIsNone(account._Account__positions[SYMBOL]['_orderCreationRequest'])
+
+    def test_local_and_remote_rejections_and_immediate_dispatch_failure_keep_requester(self):
+        for requester in ('GUI','live-gui/GUI'):
+            for failure in ('missing','password','zero','dispatch'):
+                with self.subTest(requester=requester,failure=failure):
+                    accounts, account, ipc = self.fixture()
+                    self.route(ipc)
+                    local_id = 'MISSING' if failure == 'missing' else LOCAL
+                    password = 'wrong' if failure == 'password' else 'offline'
+                    if failure == 'zero':
+                        account._Account__positions[SYMBOL]['quantity'] = 0
+                    if failure == 'dispatch':
+                        account._Account__orderCreationRequest_generate = Mock(return_value=False)
+                    accounts._Accounts__far_forceClearPosition(requester,'REJECT',local_id,password,SYMBOL)
+                    self.assertEqual(len(ipc.responses),1)
+                    response = ipc.responses[0]
+                    self.assertEqual((response['targetProcess'],response['requestID']),(requester,'REJECT'))
+                    self.assertFalse(response['functionResult']['result'])
+                    self.assertTrue(response['complete'])
+                    self.assertFalse(ipc.matching('createOrder'))
+                    self.assertIsNone(account._Account__positions[SYMBOL]['_orderCreationRequest'])
+
+    def test_invalid_requester_is_rejected_before_accessing_account_or_dispatching(self):
+        for requester in ('OTHER','untrusted/GUI','live-gui/MAIN'):
+            with self.subTest(requester=requester):
+                accounts, account, ipc = self.fixture()
+                self.route(ipc)
+                account.forceClearPosition = Mock()
+                accounts._Accounts__far_forceClearPosition(requester,'INVALID',LOCAL,'offline',SYMBOL)
+                account.forceClearPosition.assert_not_called()
+                self.assertFalse(ipc.matching('createOrder'))
+                self.assertEqual(ipc.responses[0]['targetProcess'],requester)
+                self.assertEqual(ipc.responses[0]['functionResult']['message'],'INVALIDREQUESTER')
+
+    def test_direct_call_default_and_existing_order_without_requester_keep_local_gui(self):
+        for legacy_order in (False,True):
+            with self.subTest(legacy_order=legacy_order):
+                accounts, account, ipc = self.fixture()
+                self.assertTrue(account.forceClearPosition('offline',SYMBOL,'DIRECT')['result'])
+                if legacy_order:
+                    account._Account__positions[SYMBOL]['_orderCreationRequest'].pop('forceClearRequester')
+                account._Account__orderCreationRequest_terminate(SYMBOL,0)
+                self.assertEqual(ipc.responses[0]['targetProcess'],'GUI')
+                self.assertEqual(ipc.responses[0]['requestID'],'DIRECT')

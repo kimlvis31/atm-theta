@@ -190,7 +190,7 @@ class Accounts:
     def __far_activateAccount(self, requester, requestID, localID, password, encryption, apiKey, secretKey):
         #[1]: Source Check
         if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            self.__ipcA.sendFARR(targetProcess  = requester, 
+            self.__ipcA.sendFARR(targetProcess  = requester,
                                  functionResult = {'localID':    localID, 
                                                    'responseOn': 'ACTIVATEACCOUNT', 
                                                    'result':     False, 
@@ -209,7 +209,7 @@ class Accounts:
         #[2]: Account Check
         account = self.__accounts.get(localID, None)
         if account is None:
-            self.__ipcA.sendFARR(targetProcess  = requester, 
+            self.__ipcA.sendFARR(targetProcess  = requester,
                                  functionResult = {'localID':    localID, 
                                                    'responseOn': 'ACTIVATEACCOUNT', 
                                                    'result':     False, 
@@ -406,7 +406,7 @@ class Accounts:
     def __far_forceClearPosition(self, requester, requestID, localID, password, positionSymbol):
         #[1]: Source Check
         if not self.__ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            self.__ipcA.sendFARR(targetProcess  = requester, 
+            self.__ipcA.sendFARR(targetProcess  = requester,
                                  functionResult = {'localID':        localID, 
                                                    'positionSymbol': positionSymbol, 
                                                    'responseOn':     'FORCECLEARPOSITION', 
@@ -419,7 +419,7 @@ class Accounts:
         #[2]: Account Check
         account = self.__accounts.get(localID, None)
         if account is None:
-            self.__ipcA.sendFARR(targetProcess  = "GUI", 
+            self.__ipcA.sendFARR(targetProcess  = requester,
                                  functionResult = {'localID':        localID, 
                                                    'positionSymbol': positionSymbol, 
                                                    'responseOn':     'FORCECLEARPOSITION', 
@@ -432,11 +432,12 @@ class Accounts:
         #[3]: Update
         result = account.forceClearPosition(password  = password, 
                                             symbol    = positionSymbol, 
-                                            requestID = requestID)
+                                            requestID = requestID,
+                                            requester = requester)
 
         #[4]: Result Handling
         if not result['result']:
-            self.__ipcA.sendFARR(targetProcess  = "GUI", 
+            self.__ipcA.sendFARR(targetProcess  = requester,
                                  functionResult = {'localID':        localID, 
                                                    'positionSymbol': positionSymbol, 
                                                    'responseOn':     'FORCECLEARPOSITION', 

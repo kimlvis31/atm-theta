@@ -2452,7 +2452,7 @@ class Account:
                                   logType = 'Update',
                                   color   = 'light_green')
     
-    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, ipcRID = None, tradeHandlerID = None, strategyID = None):
+    def __orderCreationRequest_generate(self, symbol, logicSource, orderType, side, quantity, price, tcTrackerUpdate = None, ipcRID = None, tradeHandlerID = None, strategyID = None, ipcRequester = 'GUI'):
         if self.__positions[symbol].get('_uncertainOrder') is not None:
             if self.__diagnostics.enabled():
                 self.__diagnostics.observe('order_request_blocked', symbol=symbol, reason='order_state_uncertain')
@@ -2518,6 +2518,8 @@ class Account:
                'nAttempts':            1,
                'cancelTime_ns':        None,
                'tradeHandlerID':       tradeHandlerID}
+        if ipcRID is not None:
+            ocr['forceClearRequester'] = ipcRequester
         self.__captureOrderDiagnosticContext(ocr, symbol, tradeHandlerID)
         ocr['strategyID'] = strategyID
         ocr['tradeConfigurationCode'] = position['tradeConfigurationCode']
@@ -2651,7 +2653,7 @@ class Account:
             fcComplete = (updateMode == 'onComplete')
             if fcComplete: msg = f"Account '{lID}' Position '{symbol}' Position Force Clear Successful!"
             else:          msg = f"Account '{lID}' Position '{symbol}' Position Force Clear Failed"
-            self.__ipcA.sendFARR(targetProcess  = 'GUI', 
+            self.__ipcA.sendFARR(targetProcess  = ocr.get('forceClearRequester', 'GUI'),
                                  functionResult = {'localID':        lID, 
                                                    'positionSymbol': symbol, 
                                                    'responseOn':     'FORCECLEARPOSITION',
@@ -3956,7 +3958,7 @@ class Account:
         return {'result':  True,
                 'message': None}
     
-    def forceClearPosition(self, password, symbol, requestID):
+    def forceClearPosition(self, password, symbol, requestID, requester = 'GUI'):
         #[1]: Password Check
         if not self.verifyPassword(password = password):
             return {'result':  False, 
@@ -4009,7 +4011,8 @@ class Account:
                                                             price           = None,
                                                             tcTrackerUpdate = None,
                                                             ipcRID          = requestID,
-                                                            tradeHandlerID  = None)
+                                                            tradeHandlerID  = None,
+                                                            ipcRequester    = requester)
         if ocrGenResult:
             self.__logger(message = (f"OCR Generated For {self.__localID}-{symbol} For Force Clear.\n"
                                      f" * OCR: {order_formatting.getFormattedOCRString(ocr = position['_orderCreationRequest'])}"),
