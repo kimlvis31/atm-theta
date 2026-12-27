@@ -5029,7 +5029,7 @@ class BinanceAPIManager:
     def __diagnosePaperNoTrade(self, sd, event, reason, symbol = None, opened = None, nextTS = None):
         # Best-Effort Paper Diagnostics Only; Bound Logs And Retained Keys Per Symbol/Minute.
         try:
-            if not any(sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
+            if not any(sub.get('paperTiming', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
                 return
             now = time.time()
             minute = int(now//60)
@@ -5069,7 +5069,7 @@ class BinanceAPIManager:
                 opened = min(sd.get('paperNoTrade', {}).get('minutes', {}), default = None)
             if nextTS is None:
                 nextTS = min((sub['paperNoTradeNextTS'] for sub in sd['subscriptions']
-                              if sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER')
+                              if sub['subscriber'].startswith('ANALYZER')
                               and 'paperNoTradeNextTS' in sub), default = None)
             self.__logger(message = (f"Paper No-Trade Guard. unix_s={now} symbol={symbol} event={event} "
                                      f"opened={opened} nextTS={nextTS} startTS={sd.get('paperNoTrade', {}).get('startTS')} reason={reason}"),
@@ -5077,10 +5077,10 @@ class BinanceAPIManager:
         except Exception:
             pass
 
-    def __getPaperNoTradeState(self, sd):
-        # This Evidence Is Private To The Opt-In Paper Announcement Path.
+    def __getPaperNoTradeState(self, sd, observeHandover = False):
+        # Confirmed Empty Minutes Serve All Live Analyzers; Market Storage Is Untouched.
         state = sd.get('paperNoTrade')
-        if not any(sub.get('earlyAggTradeClose', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
+        if not any(sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
             return None
         connectionID = sd.get('connectionID_MAIN')
         connection = self.__binance_TWM_Connections.get(connectionID)
@@ -5089,13 +5089,18 @@ class BinanceAPIManager:
                    and connection is not None and connection.get('status') == TWMSTATUS_READY
                    and connection.get('connectionName_market') is not None
                    and connection.get('connectionName_public') is not None
-                   and sd.get('connectionID_EXPIRED') is None
                    and not sd['klines']['waitingFetch'] and not sd['klines']['buffer']
                    and not sd['aggTrades']['waitingFetch'] and not sd['aggTrades']['buffer'])
         if not healthy:
             if state is not None:
                 state['warmup'] = True
                 self.__diagnosePaperNoTrade(sd, 'unready', 'state_unavailable')
+            return None
+        # A Healthy Main May Collect Proof While The Old Socket Retires.
+        # Publication Still Waits For Retirement; It Must Not Reset The Main's
+        # Already Valid Evidence Merely Because The Expired Flag Is Present.
+        if sd.get('connectionID_EXPIRED') is not None and not observeHandover:
+            self.__diagnosePaperNoTrade(sd, 'unready', 'state_unavailable')
             return None
         if state is None or state['connectionID'] != connectionID or state['warmup']:
             previous = state
@@ -5120,6 +5125,18 @@ class BinanceAPIManager:
             return
         kline = data.get('k', {})
         existing = sd.get('paperNoTrade')
+        # Retiring Sockets Cannot Supply Zero Proof Or Reset Main Evidence.
+        # Positive Reports Still Block Synthetic Closure Conservatively.
+        if connection.get('connectionID') != sd.get('connectionID_MAIN'):
+            if (existing is not None and type(kline) is dict
+                    and type(kline.get('n')) is int and kline['n'] > 0
+                    and type(kline.get('t')) is int):
+                opened = kline['t']//1000
+                if opened >= existing['startTS']:
+                    existing['required'].add(opened)
+                if opened in existing['minutes']:
+                    existing['minutes'][opened]['blocked'] = True
+            return
         if type(kline) is not dict:
             if existing is not None:
                 existing['warmup'] = True
@@ -5136,7 +5153,7 @@ class BinanceAPIManager:
                     and type(data.get('E')) is int and data['E'] > existing['lastEvent']):
                 existing['required'].add(opened)
             return
-        state = self.__getPaperNoTradeState(sd)
+        state = self.__getPaperNoTradeState(sd, observeHandover = True)
         if state is None:
             if existing is None:
                 return
@@ -5195,8 +5212,7 @@ class BinanceAPIManager:
                           logType = 'Warning', color = 'light_magenta')
 
     def __recordPaperAggTradeClose(self, sd, sub, interval):
-        if ('paperNoTrade' not in sd or not sub.get('earlyAggTradeClose', False)
-                or not sub['subscriber'].startswith('ANALYZER') or not interval[ATINDEX_CLOSED]):
+        if ('paperNoTrade' not in sd or not sub['subscriber'].startswith('ANALYZER') or not interval[ATINDEX_CLOSED]):
             return
         state = sd['paperNoTrade']
         if sub.get('paperNoTradeToken') != state['token']:
@@ -5209,7 +5225,7 @@ class BinanceAPIManager:
         if state['lastTradeTS'] == interval[0]:
             state['lastTradeTS'] = None
         if not state['hasZero']:
-            if all(not other.get('earlyAggTradeClose', False) or not other['subscriber'].startswith('ANALYZER')
+            if all(not other['subscriber'].startswith('ANALYZER')
                    or interval[0] in other.get('paperNoTradeResolved', ()) for other in sd['subscriptions']):
                 state['required'].discard(interval[0])
             sub['paperNoTradeResolved'] = {ts for ts in resolved if ts >= interval[0] or ts in state['required']}
@@ -5229,7 +5245,7 @@ class BinanceAPIManager:
         trades = sd['aggTrades']
         active = trades['lastInterval']
         for sub in sd['subscriptions']:
-            if (not sub.get('earlyAggTradeClose', False) or not sub['subscriber'].startswith('ANALYZER')
+            if (not sub['subscriber'].startswith('ANALYZER')
                     or sub['fID_aggTrade'] is None):
                 continue
             if sub.get('paperNoTradeToken') != state['token']:
@@ -5288,8 +5304,9 @@ class BinanceAPIManager:
                     break
                 resolved.add(opened)
                 sub['lastEarlyAggTradeCloseTS'] = opened
-                self.__logger(message = f"Paper Confirmed No-Trade Close Sent. symbol={symbol} openTS={opened} subscriber={sub['subscriber']}",
-                              logType = 'Diagnostic', color = 'light_cyan')
+                if sub.get('paperTiming', False):
+                    self.__logger(message = f"Paper Confirmed No-Trade Close Sent. symbol={symbol} openTS={opened} subscriber={sub['subscriber']}",
+                                  logType = 'Diagnostic', color = 'light_cyan')
                 opened += 60
                 while opened in resolved:
                     opened += 60
@@ -7341,6 +7358,8 @@ class BinanceAPIManager:
 
     #<#COMMON#>
     def __far_registerStreamSubscription(self, requester, subscriptionID, currencySymbol, paperTiming = False, earlyAggTradeClose = False):
+        # Guarded Actual And Confirmed-Empty Closures Serve Every Live Analyzer.
+        earlyAggTradeClose = earlyAggTradeClose or requester.startswith('ANALYZER')
         #[1]: Data Formatting
         if currencySymbol not in self.__binance_TWM_StreamingData:
             self.__initializeStreamingDataForSymbol(symbol = currencySymbol)
@@ -7351,7 +7370,7 @@ class BinanceAPIManager:
                 if paperTiming:
                     existing['paperTiming'] = True
                 if earlyAggTradeClose:
-                    if not existing.get('earlyAggTradeClose', False):
+                    if 'paperNoTradeRegisteredTS' not in existing:
                         existing['paperNoTradeRegisteredTS'] = int(time.time()//60)*60
                     existing['earlyAggTradeClose'] = True
                 return
@@ -7376,7 +7395,7 @@ class BinanceAPIManager:
                         'closedOnly':     False,
                         'paperTiming':    bool(paperTiming),
                         'earlyAggTradeClose': bool(earlyAggTradeClose)}
-        if earlyAggTradeClose:
+        if requester.startswith('ANALYZER'):
             subscription['paperNoTradeRegisteredTS'] = int(time.time()//60)*60
         
         #[3]: Fetch Priority

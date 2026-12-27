@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 REVISION = '252d6d4f530c303f400e3beaf39b66e662b70a50'
 if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1':
     REVISION = '7437becce643b18b4dd9358769f3ed233ce7fe12'
+if os.environ.get('ATM_NO_TRADE_HANDOVER_BASELINE') == '1':
+    REVISION = '3ee65f0'
 PAIRS = 31
 SYMBOLS = 50
 
@@ -343,7 +345,8 @@ class NoTradeSpeedTests(unittest.TestCase):
             old_times = [row['linearizedAnalysis']['OPENTIME'] for row in before_resume['baseline']['outputs'][code]]
             new_times = [row['linearizedAnalysis']['OPENTIME'] for row in before_resume['current']['outputs'][code]]
             self.assertEqual(new_times, [T+index*60 for index in range(gap+1)])
-            if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1':
+            if (os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1'
+                    or os.environ.get('ATM_NO_TRADE_HANDOVER_BASELINE') == '1'):
                 self.assertEqual(old_times, new_times, 'Empty-minute outputs must advance in the same order')
             else:
                 self.assertEqual(old_times, [T])
@@ -358,7 +361,9 @@ class NoTradeSpeedTests(unittest.TestCase):
                 self.assertTrue(params['aggTrade'][8])
                 self.assertEqual(params['aggTrade'][9], binance_api.FORMATTEDDATATYPE_DUMMY)
             reports.append({'gapMinutes': gap,
-                            **({'baselineRevision': REVISION} if os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1' else {}),
+                            **({'baselineRevision': REVISION} if (
+                                os.environ.get('ATM_NO_TRADE_DIAGNOSTIC_BASELINE') == '1'
+                                or os.environ.get('ATM_NO_TRADE_HANDOVER_BASELINE') == '1') else {}),
                             'baselineOutputsBeforeNextTrade': len(old_times),
                             'currentOutputsBeforeNextTrade': len(new_times),
                             'confirmedEmptyOutputsAdvanced': gap, 'databaseIPCParity': True,

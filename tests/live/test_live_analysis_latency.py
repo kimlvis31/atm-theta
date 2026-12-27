@@ -44,8 +44,10 @@ def rows(timestamp, closed = True):
     return result
 
 
-def ready(module, code, indicators = False):
+def ready(module, code, indicators = False, symbol = 'BTCUSDT'):
     ipc = OutputIPC()
+    if symbol != 'BTCUSDT':
+        ipc.currencies[symbol] = ipc.currencies['BTCUSDT']
     for target in TARGETS:
         ipc.currencies['BTCUSDT'][target + 's_availableRanges'] = [[0, 2000000000]]
     configuration = {}
@@ -54,7 +56,7 @@ def ready(module, code, indicators = False):
         settings.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 5,
                         NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
         configuration[0] = settings
-    item = module.CurrencyAnalysis(ipc, code, 'BTCUSDT', 'CONFIG', configuration, '', generationID = 1)
+    item = module.CurrencyAnalysis(ipc, code, symbol, 'CONFIG', configuration, '', generationID = 1)
     item._CurrencyAnalysis__checkDataAvailable()
     # Fixture starts after history preparation; real receive/aggregate/generate paths stay intact.
     item._CurrencyAnalysis__status = module.STATUS_ANALYZING
@@ -78,6 +80,33 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_all_analysis_names_accept_guarded_positive_then_zero_without_timing(self):
+        codes = ('NORMAL', 'ARBITRARY_LIVE_ANALYSIS', 'MEASUREMENT_RKLB_ANALYSIS', 'PAPER_BTCUSDT')
+        worker = analyzer.Analyzer('', MarketSnapshotIPC(), 0)
+        items = {code: ready(currency_analysis, code, symbol='RKLBUSDT')[0] for code in codes}
+        worker._Analyzer__currencyAnalysis = items
+        worker._Analyzer__marketDataSubscription = {'RKLBUSDT': set(codes)}
+        start = 1767225600
+        for item in items.values():
+            item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
+        receive = worker._Analyzer__far_onAggTradeStreamReceival
+        positive = rows(start+60)['aggTrade']
+        receive('BINANCEAPI', 'RKLBUSDT', positive, paperEarlyClose=True)
+        for code, item in items.items():
+            self.assertIn(start+60, item._CurrencyAnalysis__data_raw['aggTrade'])
+            self.assertEqual(item._CurrencyAnalysis__paperTimings is not None, code.startswith('PAPER_'))
+        # Delayed Original Positive Closures Are Deduplicated For Every Analysis.
+        receive('BINANCEAPI', 'RKLBUSDT', positive)
+        timestamp = start+120
+        dummy = (timestamp, timestamp+59)+(None,)*6+(True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+        receive('BINANCEAPI', 'RKLBUSDT', dummy, paperEarlyClose=True, confirmedNoTrade=True)
+        for item in items.values():
+            self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
+        receive('BINANCEAPI', 'RKLBUSDT', dummy)
+        receive('BINANCEAPI', 'RKLBUSDT', dummy, paperEarlyClose=True, confirmedNoTrade=True)
+        for item in items.values():
+            self.assertEqual(item._CurrencyAnalysis__stream['aggTrade']['lastStream'], (timestamp, True))
+
     def test_zero_history_still_reports_latest_paper_result(self):
         code = 'PAPER_BTCUSDT'
         manager = receiver(currency_analyses, code)
@@ -286,7 +315,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         receive = worker._Analyzer__far_onAggTradeStreamReceival
         row = rows(1767225600)['aggTrade']
         receive('BINANCEAPI', 'BTCUSDT', row, paperEarlyClose = True)
-        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'], {})
+        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'][1767225600], row)
         self.assertEqual(paper._CurrencyAnalysis__data_raw['aggTrade'][1767225600], row)
         receive('BINANCEAPI', 'BTCUSDT', rows(1767225600, False)['aggTrade'])
         receive('BINANCEAPI', 'BTCUSDT', row)
@@ -295,7 +324,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         worker._Analyzer__marketDataSubscription['BTCUSDT'].remove('PAPER_BTCUSDT')
         del worker._Analyzer__currencyAnalysis['PAPER_BTCUSDT']
         receive('BINANCEAPI', 'BTCUSDT', rows(1767225660)['aggTrade'], paperEarlyClose = True)
-        self.assertNotIn(1767225660, normal._CurrencyAnalysis__data_raw['aggTrade'])
+        self.assertIn(1767225660, normal._CurrencyAnalysis__data_raw['aggTrade'])
         receive('BINANCEAPI', 'BTCUSDT', rows(1767225660)['aggTrade'])
         self.assertIn(1767225660, normal._CurrencyAnalysis__data_raw['aggTrade'])
 
@@ -311,31 +340,36 @@ class AnalysisLatencyTests(unittest.TestCase):
     def test_confirmed_no_trade_paper_routing_and_original_dummy_deduplication(self):
         worker = analyzer.Analyzer('', MarketSnapshotIPC(), 0)
         paper, paperIPC = ready(currency_analysis, 'PAPER_BTCUSDT')
-        normal, _ = ready(currency_analysis, 'NORMAL')
+        normal, normalIPC = ready(currency_analysis, 'NORMAL')
         worker._Analyzer__currencyAnalysis = {'PAPER_BTCUSDT': paper, 'NORMAL': normal}
         worker._Analyzer__marketDataSubscription = {'BTCUSDT': {'PAPER_BTCUSDT', 'NORMAL'}}
         start = 1767225600
-        for target, row in rows(start).items():
-            paper.onDataStreamReceival(target, row)
-        paper.process(False)
+        for item in (paper, normal):
+            for target, row in rows(start).items():
+                item.onDataStreamReceival(target, row)
+            item.process(False)
         timestamp = start + 60
         dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
         receive = worker._Analyzer__far_onAggTradeStreamReceival
         receive('OTHER', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
         receive('BINANCEAPI', 'BTCUSDT', dummy, confirmedNoTrade = True)
         self.assertNotIn(timestamp, paper._CurrencyAnalysis__data_raw['aggTrade'])
+        self.assertNotIn(timestamp, normal._CurrencyAnalysis__data_raw['aggTrade'])
         receive('BINANCEAPI', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
         self.assertEqual(paper._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
-        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'], {})
-        for target, row in rows(timestamp).items():
-            if target != 'aggTrade':
-                paper.onDataStreamReceival(target, row)
-        paper.process(False)
-        accepted = len(paperIPC.outputs)
+        self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
+        for item in (paper, normal):
+            for target, row in rows(timestamp).items():
+                if target != 'aggTrade':
+                    item.onDataStreamReceival(target, row)
+            item.process(False)
+        accepted = (len(paperIPC.outputs), len(normalIPC.outputs))
+        self.assertTrue(any(row['linearizedAnalysis']['OPENTIME'] == timestamp for row in normalIPC.outputs))
         receive('BINANCEAPI', 'BTCUSDT', dummy)
         receive('BINANCEAPI', 'BTCUSDT', dummy, paperEarlyClose = True, confirmedNoTrade = True)
         paper.process(False)
-        self.assertEqual(len(paperIPC.outputs), accepted)
+        normal.process(False)
+        self.assertEqual((len(paperIPC.outputs), len(normalIPC.outputs)), accepted)
         self.assertEqual(normal._CurrencyAnalysis__data_raw['aggTrade'][timestamp], dummy)
         self.assertIsNone(paper._CurrencyAnalysis__paperEarlyAggTradeCloseTS)
 
@@ -442,74 +476,77 @@ class AnalysisLatencyTests(unittest.TestCase):
         self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], rows(timestamp)['aggTrade'])
 
     def test_confirmed_no_trade_contradiction_rebuilds_without_republishing_history(self):
-        item, ipc = ready(currency_analysis, 'PAPER_BTCUSDT')
-        start = 1767225600
-        for target, row in rows(start).items():
-            item.onDataStreamReceival(target, row)
-        item.process(False)
-        timestamp = start + 60
-        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
-        for target, row in rows(timestamp).items():
-            if target == 'aggTrade':
-                item.onDataStreamReceival(target, dummy, paperEarlyClose = True, confirmedNoTrade = True)
-            else:
+        for code in ('PAPER_BTCUSDT', 'NORMAL', 'MEASUREMENT_RKLB_ANALYSIS'):
+            item, ipc = ready(currency_analysis, code)
+            start = 1767225600
+            for target, row in rows(start).items():
                 item.onDataStreamReceival(target, row)
-        item.process(False)
-        count = len(ipc.outputs)
-        # Even a partial actual row must be detected before reverse-order rejection.
-        actual = rows(timestamp, False)['aggTrade']
-        with patch('builtins.print') as report:
-            item.onDataStreamReceival('aggTrade', actual)
-        self.assertTrue(report.called)
-        self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
-        self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
-        self.assertEqual(item.getGenerationID(), 1)
-        item.process(True)
-        item.process(True)
-        self.assertTrue(item.isRunning())
-        self.assertFalse(item._CurrencyAnalysis__paperNoTradeQuarantined)
-        for target, row in rows(timestamp).items():
-            item.onDataStreamReceival(target, row)
-        item.process(False)
-        self.assertEqual(len(ipc.outputs), count)
-        self.assertTrue(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp][currency_analysis.ATINDEX_CLOSED])
-        for target, row in rows(timestamp + 60).items():
-            item.onDataStreamReceival(target, row)
-        item.process(False)
-        self.assertEqual(len(ipc.outputs), count + 1)
-        self.assertEqual(ipc.outputs[-1]['linearizedAnalysis']['OPENTIME'], timestamp + 60)
+            item.process(False)
+            timestamp = start + 60
+            dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+            for target, row in rows(timestamp).items():
+                if target == 'aggTrade':
+                    item.onDataStreamReceival(target, dummy, paperEarlyClose = True, confirmedNoTrade = True)
+                else:
+                    item.onDataStreamReceival(target, row)
+            item.process(False)
+            count = len(ipc.outputs)
+            # Even a partial actual row must be detected before reverse-order rejection.
+            actual = rows(timestamp, False)['aggTrade']
+            with patch('builtins.print') as report:
+                item.onDataStreamReceival('aggTrade', actual)
+            self.assertTrue(report.called)
+            self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
+            self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
+            self.assertEqual(item.getGenerationID(), 1)
+            item.process(True)
+            item.process(True)
+            self.assertTrue(item.isRunning())
+            self.assertFalse(item._CurrencyAnalysis__paperNoTradeQuarantined)
+            for target, row in rows(timestamp).items():
+                item.onDataStreamReceival(target, row)
+            item.process(False)
+            self.assertEqual(len(ipc.outputs), count)
+            self.assertTrue(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp][currency_analysis.ATINDEX_CLOSED])
+            for target, row in rows(timestamp + 60).items():
+                item.onDataStreamReceival(target, row)
+            item.process(False)
+            self.assertEqual(len(ipc.outputs), count + 1)
+            self.assertEqual(ipc.outputs[-1]['linearizedAnalysis']['OPENTIME'], timestamp + 60)
 
     def test_confirmed_no_trade_worker_blocks_dispatch_before_deferred_recovery(self):
-        item, ipc = ready(currency_analysis, 'PAPER_BTCUSDT')
-        start = 1767225600
-        item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
-        timestamp = start + 60
-        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
-        item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
-        item._CurrencyAnalysis__analysisWorker = object()
-        item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
-        self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
-        item._CurrencyAnalysis__sendAnalysisFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalysisGeneration',
-            functionParams = {'linearizedAnalysis': {'OPENTIME': timestamp}})
-        self.assertEqual(ipc.outputs, [])
-        self.assertEqual(len(item._CurrencyAnalysis__deferredCalls), 1)
-        item._CurrencyAnalysis__analysisWorker = None
-        function, args = item._CurrencyAnalysis__deferredCalls.popleft()
-        with patch('builtins.print'):
-            function(*args)
-        self.assertEqual(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp], rows(timestamp)['aggTrade'])
+        for code in ('PAPER_BTCUSDT', 'NORMAL', 'MEASUREMENT_RKLB_ANALYSIS'):
+            item, ipc = ready(currency_analysis, code)
+            start = 1767225600
+            item.onDataStreamReceival('aggTrade', rows(start)['aggTrade'])
+            timestamp = start + 60
+            dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+            item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
+            item._CurrencyAnalysis__analysisWorker = object()
+            item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
+            self.assertTrue(item._CurrencyAnalysis__paperNoTradeQuarantined)
+            item._CurrencyAnalysis__sendAnalysisFAR(targetProcess = 'TRADEMANAGER', functionID = 'onAnalysisGeneration',
+                functionParams = {'linearizedAnalysis': {'OPENTIME': timestamp}})
+            self.assertEqual(ipc.outputs, [])
+            self.assertEqual(len(item._CurrencyAnalysis__deferredCalls), 1)
+            item._CurrencyAnalysis__analysisWorker = None
+            function, args = item._CurrencyAnalysis__deferredCalls.popleft()
+            with patch('builtins.print'):
+                function(*args)
+            self.assertEqual(item._CurrencyAnalysis__paperNoTradeCorrections[timestamp], rows(timestamp)['aggTrade'])
 
     def test_confirmed_no_trade_correction_overrides_delayed_dummy_history(self):
-        item, _ = ready(currency_analysis, 'PAPER_BTCUSDT')
-        timestamp = 1767225600
-        actual = rows(timestamp)['aggTrade']
-        dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
-        item._CurrencyAnalysis__paperNoTradeCorrections[timestamp] = actual
-        item._CurrencyAnalysis__fetchRequests[1] = {'target': 'aggTrade', 'complete': False}
-        item._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 1,
-            {'result': 'SDF', 'data': [dummy], 'fetchRange': (timestamp, timestamp + 59)})
-        self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
-        self.assertEqual(item._CurrencyAnalysis__status, currency_analysis.STATUS_INITIALANALYZING)
+        for code in ('PAPER_BTCUSDT', 'NORMAL', 'MEASUREMENT_RKLB_ANALYSIS'):
+            item, _ = ready(currency_analysis, code)
+            timestamp = 1767225600
+            actual = rows(timestamp)['aggTrade']
+            dummy = (timestamp, timestamp + 59) + (None,) * 6 + (True, currency_analysis.FORMATTEDDATATYPE_DUMMY)
+            item._CurrencyAnalysis__paperNoTradeCorrections[timestamp] = actual
+            item._CurrencyAnalysis__fetchRequests[1] = {'target': 'aggTrade', 'complete': False}
+            item._CurrencyAnalysis__onFetchRequestResponse_FARR('DATAMANAGER', 1,
+                {'result': 'SDF', 'data': [dummy], 'fetchRange': (timestamp, timestamp + 59)})
+            self.assertEqual(item._CurrencyAnalysis__data_raw['aggTrade'][timestamp], actual)
+            self.assertEqual(item._CurrencyAnalysis__status, currency_analysis.STATUS_INITIALANALYZING)
 
     @unittest.skipUnless(os.environ.get('ATM_PAPER_RECEIPT_BENCHMARK') == '1', 'Opt-in receipt benchmark')
     def test_paper_receipt_interleaved_exact_baseline(self):

@@ -695,10 +695,9 @@ class Analyzer:
         #[4]: Data Rerouting
         for caCode in mds[symbol]:
             if paperEarlyClose:
-                if caCode.startswith('PAPER_'):
-                    cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
-                                                    apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns,
-                                                    paperEarlyClose = True, confirmedNoTrade = confirmedNoTrade)
+                cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,
+                                                apiSent_ns = apiSent_ns, analyzerReceived_ns = received_ns,
+                                                paperEarlyClose = True, confirmedNoTrade = confirmedNoTrade)
                 continue
             if apiSent_ns is not None and caCode.startswith('PAPER_'):
                 cas[caCode].onDataStreamReceival(target = 'aggTrade', stream = aggTrade,

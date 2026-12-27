@@ -533,22 +533,19 @@ class CurrencyAnalysis:
         return False
 
     def __sendAnalysisFAR(self, **parameters):
-        if getattr(self, '_CurrencyAnalysis__paperTimings', None) is None and not getattr(self, '_CurrencyAnalysis__dedicatedInference', False):
-            return self.ipcA.sendFAR(**parameters)
         # Disposal and dispatch share one short lock; inference never owns it.
         with self.__analysisWorkerLock:
             if not self.__disposed:
-                if self.__paperTimings is not None:
-                    params = parameters.get('functionParams', {})
-                    isAnalysis = parameters.get('functionID') == 'onAnalysisGeneration'
-                    if self.__paperNoTradeQuarantined and (isAnalysis or 'data_agg' in params):
+                params = parameters.get('functionParams', {})
+                isAnalysis = parameters.get('functionID') == 'onAnalysisGeneration'
+                if self.__paperNoTradeQuarantined and (isAnalysis or 'data_agg' in params):
+                    return
+                if isAnalysis:
+                    timestamp = params['linearizedAnalysis']['OPENTIME']
+                    suppressThrough = self.__paperReplaySuppressThroughTS
+                    if suppressThrough is not None and timestamp <= suppressThrough:
                         return
-                    if isAnalysis:
-                        timestamp = params['linearizedAnalysis']['OPENTIME']
-                        suppressThrough = self.__paperReplaySuppressThroughTS
-                        if suppressThrough is not None and timestamp <= suppressThrough:
-                            return
-                        self.__paperLastPublishedTS = timestamp
+                    self.__paperLastPublishedTS = timestamp
                 return self.ipcA.sendFAR(**parameters)
 
     def __runAnalysisWorker(self, allowPrep):
@@ -738,7 +735,7 @@ class CurrencyAnalysis:
         # Detect before worker deferral and reverse/early-close rejection. The same lock
         # prevents a worker dispatch from escaping after the contradiction is observed.
         contradiction = False
-        if self.__paperTimings is not None and target == 'aggTrade' and not confirmedNoTrade:
+        if target == 'aggTrade' and not confirmedNoTrade:
             timestamp = stream[ATINDEX_OPENTIME]
             if timestamp in self.__paperNoTradeCorrections and stream[ATINDEX_SOURCE] == FORMATTEDDATATYPE_DUMMY:
                 return
@@ -756,7 +753,7 @@ class CurrencyAnalysis:
         if contradiction:
             self.__recoverPaperNoTrade(stream)
             return
-        if (self.__paperTimings is not None and target == 'aggTrade'
+        if (target == 'aggTrade'
                 and stream[ATINDEX_OPENTIME] in self.__paperNoTradeCorrections):
             previousCorrection = self.__paperNoTradeCorrections[stream[ATINDEX_OPENTIME]]
             if not previousCorrection[ATINDEX_CLOSED] or stream[ATINDEX_CLOSED]:
@@ -768,11 +765,11 @@ class CurrencyAnalysis:
         stream_openTime = stream[COMMONDATAINDEXES['openTime'][target]]
         stream_closed   = stream[COMMONDATAINDEXES['closed'][target]]
         paperTimings = self.__paperTimings
-        if paperEarlyClose and (paperTimings is None or target != 'aggTrade' or not stream_closed):
+        if paperEarlyClose and (target != 'aggTrade' or not stream_closed):
             return
         if confirmedNoTrade:
             previous = sControl_dt['lastStream']
-            if (not paperEarlyClose or paperTimings is None or target != 'aggTrade'
+            if (not paperEarlyClose or target != 'aggTrade'
                     or self.__status != STATUS_ANALYZING or self.__paperNoTradeQuarantined
                     or not stream_closed or len(stream) != ATINDEX_SOURCE + 1
                     or stream[ATINDEX_SOURCE] != FORMATTEDDATATYPE_DUMMY
@@ -780,7 +777,7 @@ class CurrencyAnalysis:
                     or stream[ATINDEX_CLOSETIME] != stream_openTime + KLINTERVAL_S - 1
                     or previous is None or not previous[1] or previous[0] + KLINTERVAL_S != stream_openTime):
                 return
-        if paperTimings is not None and target == 'aggTrade' and stream_openTime == self.__paperEarlyAggTradeCloseTS:
+        if target == 'aggTrade' and stream_openTime == self.__paperEarlyAggTradeCloseTS:
             return
         arrival_ns = ((analyzerReceived_ns if type(analyzerReceived_ns) is int else time.perf_counter_ns())
                       if paperTimings is not None and stream_closed
@@ -1317,7 +1314,7 @@ class CurrencyAnalysis:
 
     def __updateStatus(self, status):
         self.__status = status
-        if status == STATUS_ANALYZING and self.__paperTimings is not None:
+        if status == STATUS_ANALYZING:
             self.__paperNoTradeQuarantined = False
         if status == STATUS_ERROR:
             self.__resetSubscribers()
