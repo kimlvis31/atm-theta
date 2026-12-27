@@ -1,7 +1,7 @@
 """Compare the original and current TEF decision paths without running a core."""
 from collections import deque
 from copy import deepcopy
-from itertools import product
+from itertools import count, product
 from pathlib import Path
 from statistics import mean, median
 from types import ModuleType, SimpleNamespace
@@ -76,7 +76,7 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
         live._Account__localID = 'offline'
         if paper_diagnostic:
             live._Account__accountType = module.ACCOUNT_TYPE_VIRTUAL
-            live._Account__localID = 'ATM_PAPER_03'
+            live._Account__localID = 'USER_ACCOUNT'
         live._Account__logger = output.log
         live._Account__ipcA = live._Account__accountStorage = output
         evaluate = live._Account__handleAnalysisResult
@@ -98,57 +98,61 @@ def decision(module, timestamp, quantity = 1, direction = 'BOTH', stopped = None
 
 
 class StrategyIntegrationTests(unittest.TestCase):
-    def testZilThreeAccountPriceExpiryAndInBandTiming(self):
-        import json
+    def testThreeArbitraryAccountsPriceExpiryAndInBandTiming(self):
         from live.core import paper_timing
 
         opened, symbol = 1798334580, 'ZILUSDT'
         with mock.patch.dict(paper_timing._received, clear=True), \
              mock.patch.dict(paper_timing._queued, clear=True), \
              mock.patch.dict(paper_timing._rounds, clear=True), \
-             mock.patch.dict(paper_timing._omissions, clear=True), \
+             mock.patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
+             mock.patch.object(paper_timing.diagnostics, 'observe') as observe, \
+             mock.patch.object(paper_timing.diagnostics, 'evidence') as evidence, \
              mock.patch.object(account.time, 'time', return_value=opened+60.95104):
             for price, expired in ((.0009937, True), (.0010003, False)):
                 for index in range(1, 4):
+                    observe.reset_mock()
+                    evidence.reset_mock()
                     evaluate, args, _, _, output = decision(account, opened, paper_diagnostic=True)
                     worker, analysis = evaluate.__self__, args[1]
-                    local_id = 'ATM_PAPER_0'+str(index)
+                    local_id = 'USER_ACCOUNT_'+str(index)
                     worker._Account__localID = local_id
-                    worker._Account__tmConfig = {'print_Warning': True}
                     worker._Account__positions[symbol] = worker._Account__positions.pop(SYMBOL)
                     worker._Account__positions[symbol]['currentPrice'] = price
                     analysis['KLINE_CLOSEPRICE'] = .0010003
                     with mock.patch.object(paper_timing.time, 'perf_counter_ns',
-                                           side_effect=[930000000, 960000000, 970000000,
-                                                        980000000, 990000000, 1000000000]):
+                                           side_effect=count(930000000, 30000000)):
                         paper_timing.receive(analysis, symbol, 927830000, False)
                         paper_timing.enqueue(local_id, symbol, analysis)
                         paper_timing.begin(local_id, 950000000, 951040000, 955000000, [])
                         paper_timing.update(local_id)
                         paper_timing.handling(local_id)
-                        worker._Account__paperDecisionTiming = paper_timing.take(local_id, symbol, analysis)
+                        worker._Account__diagnosticDecisionTiming = paper_timing.take(local_id, symbol, analysis)
                         evaluate(symbol, analysis)
-                    payload = json.loads(paper_timing.end(local_id).split(' data=', 1)[1])
+                    self.assertIsNone(paper_timing.end(local_id))
                     self.assertFalse(output.errors)
-                    self.assertEqual(len(payload['rows']), 0 if expired else 1)
+                    decisions = [event for event in observe.call_args_list if event.args[0] == 'tm_to_decision_ms']
+                    self.assertEqual(len(decisions), 0 if expired else 1)
+                    omissions = [event.kwargs for event in evidence.call_args_list if event.args[0] == 'decision_skipped']
                     if expired:
-                        self.assertEqual(payload['omissions']['counts'], {'expired_price': 1})
-                        evidence = payload['omissions']['evidence'][0]
-                        self.assertEqual((evidence['symbol'], evidence['openTime']), (symbol, opened))
-                        self.assertAlmostEqual(evidence['deviation'], abs(price/.0010003-1))
-                        self.assertAlmostEqual(evidence['delay_ms'], 951.04, places=2)
+                        self.assertEqual(len(omissions), 1)
+                        row = omissions[0]
+                        self.assertEqual((row['symbol'], row['openTime'], row['reason']), (symbol, opened, 'expired_price'))
+                        self.assertAlmostEqual(row['deviation'], abs(price/.0010003-1))
+                        self.assertAlmostEqual(row['delay_ms'], 951.04, places=2)
                     else:
-                        self.assertNotIn('omissions', payload)
+                        self.assertEqual(omissions, [])
 
-    def testMissingTimingAndQueuedAfterRoundAreBounded(self):
-        import json
+    def testMissingTimingAndQueuedAfterRoundUseCommonEvidence(self):
         from live.core import paper_timing
 
-        local_id, analysis = 'ATM_PAPER_01', {'OPENTIME': 120}
+        local_id, analysis = 'USER_ACCOUNT', {'OPENTIME': 120}
         with mock.patch.dict(paper_timing._received, clear=True), \
              mock.patch.dict(paper_timing._queued, clear=True), \
              mock.patch.dict(paper_timing._rounds, clear=True), \
-             mock.patch.dict(paper_timing._omissions, clear=True):
+             mock.patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
+             mock.patch.object(paper_timing.diagnostics, 'observe') as observe, \
+             mock.patch.object(paper_timing.diagnostics, 'evidence') as evidence:
             paper_timing.begin(local_id, 20, 20, 40, [])
             self.assertIsNone(paper_timing.take(local_id, SYMBOL, analysis))
             with mock.patch.object(paper_timing.time, 'perf_counter_ns', side_effect=[30, 50, 60, 70]):
@@ -160,49 +164,49 @@ class StrategyIntegrationTests(unittest.TestCase):
                 paper_timing.decision(checkpoint, 80, 90)
             for _ in range(20):
                 paper_timing.skip(local_id, SYMBOL, 120, 'expired_time', delay_ms=61000)
-            payload = json.loads(paper_timing.end(local_id).split(' data=', 1)[1])
-            self.assertEqual(payload['rows'], [])
-            self.assertEqual(payload['omissions']['counts'],
+            self.assertIsNone(paper_timing.end(local_id))
+            reasons = [event.kwargs['reason'] for event in observe.call_args_list if event.args[0] == 'decision_skipped']
+            self.assertEqual({reason: reasons.count(reason) for reason in set(reasons)},
                              {'missing_timing': 1, 'queued_after_round_start': 1, 'expired_time': 20})
-            self.assertEqual(len(payload['omissions']['evidence']), 8)
-            self.assertEqual(payload['omissions']['omitted'], 14)
+            self.assertEqual(len(evidence.call_args_list), 22)
 
-    def testPaperCheckpointTimerAttributionAndActualAccountExclusion(self):
-        import json
+    def testCommonCheckpointTimerAttributionForArbitraryAccounts(self):
         from live.core import paper_timing
 
         row = dict(OPENTIME=120, KLINE_CLOSEPRICE=100)
         with mock.patch.dict(paper_timing._received, clear=True), \
              mock.patch.dict(paper_timing._queued, clear=True), \
-             mock.patch.dict(paper_timing._rounds, clear=True):
+             mock.patch.dict(paper_timing._rounds, clear=True), \
+             mock.patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
+             mock.patch.object(paper_timing.diagnostics, 'observe_many') as observe:
             for deadline, expected_wait, expected_late in ((30, 10, 10), (10, 0, 20), (80, 20, 0)):
+                observe.reset_mock()
                 with self.subTest(deadline=deadline), \
                      mock.patch.object(paper_timing.time, 'perf_counter_ns',
                                        side_effect=[20_000_000, 50_000_000, 60_000_000, 70_000_000]):
                     paper_timing.receive(row, SYMBOL, 10_000_000, True)
-                    paper_timing.enqueue('ATM_PAPER_01', SYMBOL, row)
-                    paper_timing.begin('ATM_PAPER_01', deadline*1_000_000,
+                    paper_timing.enqueue('USER_ACCOUNT', SYMBOL, row)
+                    paper_timing.begin('USER_ACCOUNT', deadline*1_000_000,
                                        40_000_000, 45_000_000, [])
-                    paper_timing.update('ATM_PAPER_01')
-                    paper_timing.handling('ATM_PAPER_01')
-                    checkpoint = paper_timing.take('ATM_PAPER_01', SYMBOL, row)
+                    paper_timing.update('USER_ACCOUNT')
+                    paper_timing.handling('USER_ACCOUNT')
+                    checkpoint = paper_timing.take('USER_ACCOUNT', SYMBOL, row)
                     paper_timing.decision(checkpoint, 80_000_000, 90_000_000)
-                    payload = json.loads(paper_timing.end('ATM_PAPER_01').split(' data=', 1)[1])
-                    self.assertEqual((payload['version'], payload['unit']), (1, 'ns'))
-                    result = payload['rows'][0]
-                    self.assertEqual((result[4], result[5]),
-                                     (expected_wait*1_000_000, expected_late*1_000_000))
-                    self.assertEqual(sum(result[3:12]), result[12])
-                    self.assertEqual(result[12], 80_000_000)
+                self.assertIsNone(paper_timing.end('USER_ACCOUNT'))
+                values = {name: value for event in observe.call_args_list
+                          for name, value in zip(event.args[0], event.args[1])}
+                self.assertEqual((values['account_timer_wait_ms'], values['account_timer_late_ms']),
+                                 (expected_wait, expected_late))
+                self.assertEqual(values['tm_to_decision_ms'], 80)
+                self.assertEqual(values['tm_to_queue_ms'] + values['queue_to_decision_ms'], 70)
             worker = account.Account.__new__(account.Account)
-            worker._Account__localID = 'ATM_PAPER_01'
+            worker._Account__localID = 'USER_ACCOUNT'
             worker._Account__accountType = account.ACCOUNT_TYPE_ACTUAL
-            worker._Account__tmConfig = dict(print_Warning=True, print_Update=True)
             worker._Account__positions = {SYMBOL: dict(currencyAnalysisCode='TEST',
                 tradeStatus=True, _linearizedAnalyses=deque())}
             worker.onAnalysisGeneration('TEST', SYMBOL, row)
-            self.assertFalse(paper_timing._queued)
-            self.assertIsNone(paper_timing.end('ATM_PAPER_01'))
+            self.assertIn(('USER_ACCOUNT', SYMBOL, id(row)), paper_timing._queued)
+            paper_timing.reset('USER_ACCOUNT', SYMBOL)
             self.assertEqual(list(worker._Account__positions[SYMBOL]['_linearizedAnalyses']), [row])
 
     @unittest.skipUnless(os.environ.get('ATM_TM_CHECKPOINT_COMPARE') == '1',
@@ -311,7 +315,8 @@ class StrategyIntegrationTests(unittest.TestCase):
                                          ['example_momentum']['lastReason'], 'baseline')
                 result.append((deepcopy(worker._Account__assets),
                                deepcopy(worker._Account__positions), deepcopy(output.events),
-                               deepcopy(getattr(worker, '_Account__paperStrategyEvaluations', {}))))
+                               deepcopy(getattr(worker, '_Account__strategyEvaluations',
+                                            getattr(worker, '_Account__paperStrategyEvaluations', {})))))
             return result
 
         with mock.patch('socket.socket', side_effect=AssertionError('Network forbidden')), \
@@ -348,7 +353,9 @@ class StrategyIntegrationTests(unittest.TestCase):
                         if track_gc:
                             collections[label].append([s['collections']-last
                                                        for s, last in zip(gc.get_stats(), before_gc)])
-                        if module is account or compare_diagnostics:
+                        if module is account:
+                            self.assertEqual(messages, [None] * len(workers))
+                        elif compare_diagnostics:
                             for index, message in enumerate(messages):
                                 self.assertIsNotNone(message)
                                 self.assertTrue(message.startswith('PaperDecisionTiming account=ATM_PAPER_0' +
@@ -419,20 +426,8 @@ class StrategyIntegrationTests(unittest.TestCase):
             server.getAccount.return_value.getAssets.return_value = asset_input
             server.getAccount.return_value.getPositions.return_value = position_input
             manager.process()
-            timing_logs = [call.kwargs['message'] for call in manager._Accounts__logger.call_args_list]
-            self.assertEqual(len(timing_logs), 3)
-            for index, message in enumerate(timing_logs):
-                payload = json.loads(message.split(' data=', 1)[1])
-                self.assertEqual((payload['version'], payload['unit']), (1, 'ns'))
-                rows = payload['rows']
-                self.assertEqual(len(rows), 1)
-                self.assertEqual(rows[0][0], SYMBOL)
-                self.assertFalse(rows[0][2])
-                self.assertEqual(len(payload['priorAccount_ns']), index)
-                self.assertGreaterEqual(payload['priorAccountsOther_ns'], 0)
-                self.assertEqual(sum(rows[0][3:12]), rows[0][12])
-                self.assertEqual(sum(elapsed for _, elapsed in payload['priorAccount_ns']) +
-                                 payload['priorAccountsOther_ns'], rows[0][6])
+            # Shared diagnostics persist through the diagnostics collector; no test-account log is emitted.
+            manager._Accounts__logger.assert_not_called()
 
     @unittest.skipUnless(os.environ.get('ATM_PAPER_BATCH_COMPARE') == '1',
                          'opt-in offline paper batch diagnostic comparison')
@@ -532,7 +527,8 @@ class StrategyIntegrationTests(unittest.TestCase):
                 else:
                     self.assertEqual(position['tradeControlTracker'], positions[symbol]['tradeControlTracker'])
             return (worker._Account__assets, worker._Account__positions, output.events,
-                    getattr(worker, '_Account__paperStrategyEvaluations', {}))
+                    getattr(worker, '_Account__strategyEvaluations',
+                                            getattr(worker, '_Account__paperStrategyEvaluations', {})))
 
         # A fixed wall clock makes expiry and evaluatedAt identical; the actual
         # monotonic performance clock, GC and measured method bodies stay intact.
@@ -549,14 +545,7 @@ class StrategyIntegrationTests(unittest.TestCase):
                         samples[label].append((time.perf_counter_ns() - started) / 1e6)
                         outcomes[label] = outcome(worker, output)
                         diagnostics = [event for event in output.logs if event['message'].startswith(prefix)]
-                        self.assertEqual(len(diagnostics), int(label == 'current' and mode == 'batch'))
-                        if diagnostics:
-                            event = diagnostics[0]
-                            self.assertEqual(event['logType'], 'Update')
-                            self.assertNotIn('\n', event['message'])
-                            self.assertRegex(event['message'], re.escape(prefix) +
-                                r' Local ID: ATM_PAPER_03 Results: 25 Queue Before: 25'
-                                r' Elapsed \[ms\]: \d+\.\d{3} Slowest Elapsed \[ms\]: \d+\.\d{3}$')
+                        self.assertEqual(diagnostics, [])
                     self.assertEqual(outcomes[revision], outcomes['current'])
                 print(json.dumps({'event': 'offline_paper_batch_comparison', 'baseline': revision,
                     'positions': count, 'active_positions': 50, 'batch_size': batch,

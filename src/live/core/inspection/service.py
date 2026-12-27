@@ -10,7 +10,6 @@ from pathlib import Path
 
 from .logs import inspectLogs
 from .market import inspectMarket
-from .paper import inspectPaper
 from .runtime import inspectRuntime
 
 _ROW_BYTES = {'kline': 132, 'depth': 156, 'aggTrade': 105, 'metric': 81}
@@ -224,7 +223,7 @@ def inspectDiagnostics(root, start = None, end = None, **filters):
                 'errorType': type(error).__name__}
 
 
-def _scan(root, start, end, state, mode, legacyPaper = True):
+def _scan(root, start, end, state, mode):
     issues, components = [], {}
     observedAt = time.time()
     for name, scan in (('logs', lambda: inspectLogs(root, start, end)),
@@ -284,21 +283,10 @@ def _scan(root, start, end, state, mode, legacyPaper = True):
         'semantics': 'latest observed requested-window snapshot; not current health'}
     report['live'] = {key: liveStatus[key] for key in ('status', 'coverage', 'counts', 'semantics', 'asOf') if key in liveStatus}
     report['live']['checkpointIndependent'] = True
-    # Historical paper evidence is explicitly optional; general Live status does
-    # not depend on starting a second monitor or scanning legacy timing logs.
-    report['paper'] = {'status': 'not_requested', 'reason': 'historical_paper_disabled'}
-    if legacyPaper:
-        try:
-            paper = json.loads(json.dumps(inspectPaper(root, start, end), allow_nan=False))
-            if type(paper) is not dict:
-                raise TypeError
-            report['paper'] = paper
-        except Exception as error:
-            report['paper'] = {'status': 'unavailable', 'errorType': type(error).__name__}
     return report, snapshot, complete
 
 
-def inspectCollection(root, start=None, end=None, *, hourly=False, last=False, resumeFrom=None, now=None, legacyPaper=True):
+def inspectCollection(root, start=None, end=None, *, hourly=False, last=False, resumeFrom=None, now=None):
     """Inspect UTC [start,end); explicit windows never write checkpoints.
 
     Automatic minute and hourly modes have independent atomic states. Data gaps
@@ -328,7 +316,7 @@ def inspectCollection(root, start=None, end=None, *, hourly=False, last=False, r
         state = _loadState(path)
         # Manual windows never recheck or mutate the automatic queue.
         state['outstanding'] = []
-        report, _, _ = _scan(root, start, end, state, 'manual', legacyPaper = legacyPaper)
+        report, _, _ = _scan(root, start, end, state, 'manual')
         report['rates'] = {'available': False, 'reason': 'manual_window', 'kips': None, 'logicalMBps': None}
         return report
     with _stateLock(path):
@@ -347,7 +335,7 @@ def inspectCollection(root, start=None, end=None, *, hourly=False, last=False, r
                 report['checkpoint']['advanced'] = False
                 return report
             raise ValueError('No completed interval is available after the initial checkpoint.')
-        report, snapshot, complete = _scan(root, start, cutoff, state, 'hourly' if hourly else 'automatic', legacyPaper = legacyPaper)
+        report, snapshot, complete = _scan(root, start, cutoff, state, 'hourly' if hourly else 'automatic')
         candidate = copy.deepcopy(state)
         if complete:
             candidate['checkpoint'] = max(checkpoint or 0, cutoff)

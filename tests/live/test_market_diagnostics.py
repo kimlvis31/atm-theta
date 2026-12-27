@@ -154,7 +154,7 @@ class MarketDiagnosticsCheckpoint(unittest.TestCase):
         with patch.object(module.diagnostics, 'enabled', side_effect=RuntimeError('observer failed')):
             self.assertIs(api._BinanceAPIManager__callREST(Mock(return_value=result), _stage='account'), result)
 
-    def test_generic_stream_sample_preserves_off_shape_and_legacy_timing(self):
+    def test_generic_stream_sample_obeys_common_diagnostic_setting_for_every_analyzer(self):
         module, _ = self.api()
         symbol, opened = 'NORMALUSDT', 120
         phase = opened//60
@@ -163,7 +163,7 @@ class MarketDiagnosticsCheckpoint(unittest.TestCase):
         with patch.object(module.diagnostics, 'enabled', return_value=False):
             self.assertIs(module._sampledStreamParams(params, generic, symbol, opened, phase, 'aggTrade'), params)
             legacy = module._sampledStreamParams(params, dict(generic, paperTiming=True), symbol, opened, phase, 'aggTrade')
-            self.assertIn('apiSent_ns', legacy)
+            self.assertIs(legacy, params)
         with patch.object(module.diagnostics, 'enabled', return_value=True), patch.object(module.diagnostics, 'observe') as observe, \
              patch.object(module.diagnostics, 'trace_id') as trace:
             sampled = module._sampledStreamParams(params, generic, symbol, opened, phase, 'aggTrade')

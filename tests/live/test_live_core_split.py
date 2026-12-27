@@ -291,7 +291,10 @@ class LiveCoreSplitTests(unittest.TestCase):
                                        linearizeAnalysis = lambda **values: {'CLOSED_0': False})
         with mock.patch.dict('sys.modules', {'constants': constants, 'auxiliaries': auxiliaries}):
             module = importlib.import_module('live.core.market_analysis.currency_analysis')
-        instance = module.CurrencyAnalysis.__new__(module.CurrencyAnalysis)
+        from test_analyzer_worker import MarketSnapshotIPC
+        instance = module.CurrencyAnalysis(MarketSnapshotIPC(), 'TEST', 'BTCUSDT', 'CONFIG', {},
+                                           str(projectPath), generationID=1)
+        self.addCleanup(instance.dispose)
         instance.ipcA = mock.Mock()
         fields = {'data_raw': raw, 'data_agg': aggregated, 'data_timestamps': timestamps,
                   'lastClosedAggregations': closed, 'lastClosedAggregations_timestamps': closedTS,
@@ -336,7 +339,10 @@ class LiveCoreSplitTests(unittest.TestCase):
                           'dependencies': [{'source': 'aggregated', 'target': target, 'intervalID': 1, 'referenceLength': 1}
                                            for target in ('kline', 'depth')]}}
         engine = CombinedAnalysis(configuration, {0: {}, 1: {}}, {}, {'TREND': {'FN_GENERATE': combined}})
-        instance = module.CurrencyAnalysis.__new__(module.CurrencyAnalysis)
+        from test_analyzer_worker import MarketSnapshotIPC
+        instance = module.CurrencyAnalysis(MarketSnapshotIPC(), 'TEST', 'BTCUSDT', 'CONFIG', {},
+                                           str(projectPath), generationID=1)
+        self.addCleanup(instance.dispose)
         instance.ipcA = mock.Mock()
         data = {iID: {target: {} for target in targets} for iID in (0, 1)}
         closed = {iID: {target: {} for target in targets} for iID in data}

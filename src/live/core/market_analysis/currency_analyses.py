@@ -227,8 +227,7 @@ class CurrencyAnalyses:
             del las_ca_data[las_ca_timestamps.popleft()]
 
         #[7]: Announcement
-        timingEnabled = (accountReceivers and
-                         (diagnosticTiming or received_ns is not None and self.__tmConfig.get('print_Warning', False)))
+        timingEnabled = accountReceivers and diagnosticTiming
         trace = None
         timing = None
         if timingEnabled:
@@ -932,12 +931,6 @@ class CurrencyAnalyses:
             if earlierReceived_ns:
                 items[-1]['paperEarlierReceived_ns'] = earlierReceived_ns
         return items
-
-    def getPaperTestStatus(self, symbols = None, measurement = False):
-        """Compatibility view for the explicitly named paper monitor."""
-        return [row for row in self.getDiagnosticStatus(symbols = symbols)
-                if row['code'].startswith('PAPER_') or (measurement is True
-                    and row['code'] == 'MEASUREMENT_RKLB_ANALYSIS' and row['symbol'] == 'RKLBUSDT')]
 
     def getUpdates(self):
         updates = self.__updates.copy()

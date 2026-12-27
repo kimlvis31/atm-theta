@@ -607,11 +607,10 @@ class Account:
             asset['riskLevel'] = round(sum(rls)/len(rls), 5) if rls else None
 
         #[8]: Trade Handling
-        if self.__paperTimingEnabled():
+        if self.__diagnosticTimingEnabled():
             paper_timing.handling(self.__localID)
-        self.__processMeasurementControl()
         self.__handleAnalysisResults()
-        paperTiming = self.__paperTimingEnabled()
+        paperTiming = self.__diagnosticTimingEnabled()
         if paperTiming:
             handlerQueueBefore = sum(len(position.get('_tradeHandlers') or ()) for position in positions.values())
             handlerStarted_ns = time.perf_counter_ns()
@@ -626,15 +625,6 @@ class Account:
                     paper_timing.slow(self.__localID, 'trade_handler_processing', handlerElapsed_ns,
                                       handlerQueueBefore, sum(len(p.get('_tradeHandlers') or ()) for p in positions.values()),
                                       len(positions))
-            if 250000000 <= handlerElapsed_ns and self.__legacyPaperTimingEnabled():
-                handlerQueueAfter = sum(len(position.get('_tradeHandlers') or ()) for position in positions.values())
-                self.__logger(message = (f"Paper Test Trade Handler Processing Was Slow.\n"
-                                         f" * Local ID:             {self.__localID}\n"
-                                         f" * Positions Visited:    {len(positions)}\n"
-                                         f" * Queue Depth Before:   {handlerQueueBefore}\n"
-                                         f" * Queue Depth After:    {handlerQueueAfter}\n"
-                                         f" * Elapsed [ms]:         {handlerElapsed_ns/1e6:.3f}"),
-                              logType = 'Warning', color = 'light_yellow')
         
         #[9]: Announce Updated Data
         db_uReqs = []
@@ -1066,9 +1056,6 @@ class Account:
                         functionResult.get('result') is False and fr_fType == 'APIERROR' and
                         type(functionResult.get('errorCode')) is int and functionResult['errorCode'] == -5022):
                     fr_fType = 'ORDERREJECTED'
-                if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-                    self.__measurementControl().response(time.time(), symbol, functionResult.get('result') is True,
-                                                         fr_fType == 'ORDERREJECTED')
                 fr_oResult = functionResult['orderResult']
                 fr_eMsg    = functionResult['errorMessage']
 
@@ -1191,34 +1178,119 @@ class Account:
             self.__observeOrderResponse(ocr, symbol, 'cancel', result, functionResult['failType'], functionResult.get('errorCode'))
             ocr['lastRequestReceived'] = True
 
+    def __captureOrderDiagnosticContext(self, ocr, symbol, tradeHandlerID):
+        try:
+            position = self.__positions[symbol]
+            loaded = getattr(self, '_Account__tradeConfigurations_loaded', {})
+            configuration = loaded.get(position.get('tradeConfigurationCode')) or {}
+            ocr['_configuredOrderType'] = configuration.get('orderType')
+            ocr['_diagnosticConfiguration'] = {key: configuration.get(key) for key in
+                                             ('strategyType', 'teff_functionType')}
+            ocr['_diagnosticConfigurationTrace'] = self.__diagnostics.trace_id(
+                'configuration', position.get('tradeConfigurationCode'), repr(configuration))
+            context = getattr(self, '_Account__diagnosticOrderContext', None)
+            if context is not None and context[:2] == (symbol, tradeHandlerID):
+                ocr['_diagnosticDecisionTrace'] = context[2]
+        except Exception:
+            pass
+
+    def __observeOrderRoute(self, ocr, stage, result):
+        try:
+            if not self.__diagnostics.enabled():
+                return
+            mode = ocr.get('_configuredOrderType')
+            actual = ocr.get('orderParams', {}).get('type')
+            source = ocr.get('logicSource')
+            self.__diagnostics.observe('order_route',
+                mode=mode if mode in ('MARKET', 'LIMIT', 'ADAPTIVE') else 'UNKNOWN',
+                type=actual if actual in ('MARKET', 'LIMIT') else 'UNKNOWN',
+                code=source if source in ('ENTRY', 'EXIT', 'CLEAR', 'FSLIMMED', 'FSLCLOSE',
+                                         'LIQUIDATION', 'FORCECLEAR', 'UNKNOWN') else 'UNKNOWN',
+                stage=stage, result=result)
+        except Exception:
+            pass
+
+    def __diagnosticDetail(self, name, symbol, stage, reason, ocr=None, configurationCode=None, **details):
+        # Observer failures must never interrupt account updates or order dispatch.
+        try:
+            if not self.__diagnostics.enabled():
+                return
+            position = self.__positions[symbol]
+            code = (ocr.get('tradeConfigurationCode') if ocr is not None else
+                    position.get('tradeConfigurationCode')) if configurationCode is None else configurationCode
+            configuration = (ocr.get('_diagnosticConfiguration') if ocr is not None else None) or getattr(self, '_Account__tradeConfigurations_loaded', {}).get(code) or {}
+            analysisCode = position.get('currencyAnalysisCode')
+            if name == 'decision_detail' and stage == 'evaluation' and reason != 'expired_analysis':
+                checkpoint = position.get('tradeControlTracker', {}).get('strategyState', {}).get(configuration.get('strategyType'), {})
+                reported = checkpoint.get('lastReason')
+                if type(reported) is str and reported:
+                    reason = reported
+            worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+            payload = dict(worker=worker, symbol=symbol, stage=stage, reason=reason,
+                           observedAt=time.time(),
+                           configurationTrace=(ocr.get('_diagnosticConfigurationTrace') if ocr is not None else None) or
+                               self.__diagnostics.trace_id('configuration', code, repr(configuration)),
+                           analysisTrace=self.__diagnostics.trace_id('analysis', analysisCode),
+                           strategyType=configuration.get('strategyType', 'tef'),
+                           teff_functionType=configuration.get('teff_functionType'))
+            trace = details.pop('trace', None)
+            if ocr is not None:
+                trace = self.__orderDiagnosticTrace(ocr, symbol)
+                requested = ocr.get('orderParams', {}).get('quantity')
+                executed = details.get('cumulativeFilledQuantity', ocr.get('executedQuantity', 0))
+                if (type(requested) in (int, float) and requested > 0 and
+                        type(executed) in (int, float) and math.isfinite(executed)):
+                    payload['fillRatio'] = max(0, min(1, executed/requested))
+                payload.update(mode=ocr.get('_configuredOrderType', 'UNKNOWN'),
+                               type=ocr.get('orderParams', {}).get('type', 'UNKNOWN'),
+                               code=ocr.get('logicSource', 'UNKNOWN'), attempt=ocr.get('nAttempts', 1))
+                decisionTrace = ocr.get('_diagnosticDecisionTrace')
+                if decisionTrace is not None:
+                    payload['decisionTrace'] = decisionTrace
+            if self.__diagnostics.option('accountDetails'):
+                payload.update(tradeConfigurationCode=code, currencyAnalysisCode=analysisCode)
+                if ocr is not None:
+                    payload.update(requestedQuantity=ocr['orderParams']['quantity'],
+                                   cumulativeFilledQuantity=ocr.get('executedQuantity', 0),
+                                   remainingQuantity=max(0, ocr['orderParams']['quantity']-ocr.get('executedQuantity', 0)))
+            else:
+                for key in ('requestedQuantity', 'fillQuantity', 'cumulativeFilledQuantity', 'remainingQuantity'):
+                    details.pop(key, None)
+            payload.update(details)
+            self.__diagnostics.evidence(name, trace=trace, **payload)
+        except Exception:
+            pass
+
     def __observeOrderResponse(self, ocr, symbol, stage, accepted, reason, errorCode=None):
-        if not self.__diagnostics.enabled():
-            return
-        trace = self.__orderDiagnosticTrace(ocr, symbol)
-        tags = dict(trace=trace, symbol=symbol, stage=stage, reason='accepted' if accepted else reason)
-        if not accepted and type(errorCode) is int and errorCode == -5022:
-            tags['code'] = 'GTX_REJECTED'
-        attempt = ocr.get('_cancelAttempts', 1) if stage == 'cancel' else ocr['nAttempts']
-        if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement' and ocr.get('logicSource') == 'CLEAR':
-            attempt = self.__measurementControl().clear_attempts.get(symbol, attempt)
-            episode = getattr(self, '_Account__measurementClearDiagnostics', {}).get(symbol)
-            if episode is not None:
-                episode['after'] = time.time()
-        self.__diagnostics.observe('order_response', attempt, **tags)
-        started = ocr.get('_requestSentByStage_ns', {}).pop(stage, None)
-        if started is not None:
-            self.__diagnostics.observe('order_response_ms', (time.perf_counter_ns()-started)/1e6,
-                                trace=trace, symbol=symbol, stage=stage)
-        if accepted:
-            failed = ocr.get('_diagnosticRequestFailures', set())
-            if stage in failed:
-                failed.remove(stage)
-                self.__diagnostics.recover('order_request_failed', **tags)
-        else:
-            failed = ocr.setdefault('_diagnosticRequestFailures', set())
-            if stage not in failed:
-                failed.add(stage)
-                self.__diagnostics.incident('order_request_failed', **tags)
+        try:
+            self.__observeOrderRoute(ocr, 'response_'+stage, 'accepted' if accepted else 'failed')
+            self.__diagnosticDetail('order_detail', symbol, 'response_'+stage, 'accepted' if accepted else reason,
+                                    ocr=ocr, result='accepted' if accepted else 'failed')
+            if not self.__diagnostics.enabled():
+                return
+            trace = self.__orderDiagnosticTrace(ocr, symbol)
+            tags = dict(trace=trace, symbol=symbol, stage=stage, reason='accepted' if accepted else reason)
+            if not accepted and type(errorCode) is int and errorCode == -5022:
+                tags['code'] = 'GTX_REJECTED'
+            attempt = ocr.get('_cancelAttempts', 1) if stage == 'cancel' else ocr['nAttempts']
+            self.__diagnostics.observe('order_response', attempt, **tags)
+            started = ocr.get('_requestSentByStage_ns', {}).pop(stage, None)
+            if started is not None:
+                self.__diagnostics.observe('order_response_ms', (time.perf_counter_ns()-started)/1e6,
+                                    trace=trace, symbol=symbol, stage=stage)
+            if accepted:
+                failed = ocr.get('_diagnosticRequestFailures', set())
+                if stage in failed:
+                    failed.remove(stage)
+                    self.__diagnostics.recover('order_request_failed', **tags)
+            else:
+                failed = ocr.setdefault('_diagnosticRequestFailures', set())
+                if stage not in failed:
+                    failed.add(stage)
+                    self.__diagnostics.incident('order_request_failed', **tags)
+
+        except Exception:
+            pass
 
     def __orderDiagnosticTrace(self, ocr, symbol):
         trace = ocr.get('_diagnosticTrace')
@@ -1232,8 +1304,6 @@ class Account:
              trade_control_tracker.copyTradeControlTracker(self.__positions[symbol]['tradeControlTracker']))]})
 
     def __trackClearSafety(self, symbol, ocr, *, pending, uncertain=False, incomplete=False, reason=None):
-        if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-            return {}
         tracker = self.__positions[symbol]['tradeControlTracker']
         previous = tracker.get('clearSafety', {})
         state = dict(previous, trace=self.__orderDiagnosticTrace(ocr, symbol), attempts=ocr['nAttempts'],
@@ -1518,6 +1588,8 @@ class Account:
         tcs          = self.__tradeConfigurations
         tcs_attached = self.__tradeConfigurations_attached
 
+        self.__diagnosticDetail('configuration_switch', symbol, 'before', 'configuration_requested')
+
         #[2]: Unregister Position Trade Configuration
         if position['tradeConfigurationCode'] != tcCode and position.get('_tradeHandlers'):
             tradeHandlers = position['_tradeHandlers']
@@ -1536,6 +1608,7 @@ class Account:
 
         #[4]: Position Update
         position['tradeConfigurationCode'] = tcCode
+        self.__diagnosticDetail('configuration_switch', symbol, 'after', 'configuration_loaded' if loaded else 'configuration_unavailable')
         position['_linearizedAnalyses']    = None
         self.__updatePositionAnalysisHistorySize(symbol, updateCurrencyAnalysis)
     
@@ -1599,98 +1672,21 @@ class Account:
 
 
     #<Trade Processing>
-    def __paperTimingEnabled(self):
-        # Preserve the historical opt-in log when common diagnostics is off.
-        return self.__diagnostics.enabled() or self.__legacyPaperTimingEnabled()
+    def __diagnosticTimingEnabled(self):
+        return self.__diagnostics.enabled()
 
-    def __legacyPaperTimingEnabled(self):
-        return (getattr(self, '_Account__localID', None) in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
-                getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
-                getattr(self, '_Account__tmConfig', {}).get('print_Warning', False))
 
-    def __processMeasurementControl(self):
-        positions = self.__positions
-        if not self.__measurementConfigured():
-            guard = getattr(self, '_Account__measurementGuard', None)
-            if guard is not None:
-                guard.armed = False
-                guard.origin = None
-            return
-        if self.__measurementConfigured():
-            guard = self.__measurementControl()
-            guard.observe(time.time(), self.__assets.get('USDT', {}).get('marginBalance'),
-                          self.__positions, getattr(self, '_Account__measurementCompletedAt', None))
-            if guard.uncertain:
-                for measurementSymbol in ('XRPUSDT', 'RKLBUSDT'):
-                    queue = positions[measurementSymbol]['_tradeHandlers']
-                    retained = [h for h in queue if h.get('strategyID') != 'two_symbol_measurement']
-                    queue.clear()
-                    queue.extend(retained)
-                return
-            if guard.halted or any(time.time()-started >= 180 for started in guard.started.values()):
-                for measurementSymbol in ('XRPUSDT', 'RKLBUSDT'):
-                    if not guard.halted and time.time()-guard.started.get(measurementSymbol, time.time()) < 180:
-                        continue
-                    p = positions[measurementSymbol]
-                    queue = p['_tradeHandlers']
-                    retained = [h for h in queue if h.get('strategyID') != 'two_symbol_measurement']
-                    queue.clear()
-                    queue.extend(retained)
-                    control = guard.snapshot(time.time(), time.time(), measurementSymbol,
-                                             positions, True)
-                    ocr = p['_orderCreationRequest']
-                    action = None
-                    if (ocr is not None and ocr.get('strategyID') == 'two_symbol_measurement'
-                            and ocr.get('logicSource') == 'ENTRY'):
-                        action, side = 'CANCEL', ocr['orderParams']['side']
-                    elif control['state_known'] and ocr is None and p.get('quantity') and measurementSymbol in guard.owned:
-                        action = 'CLEAR'
-                        side = 'SELL' if p['quantity'] > 0 else 'BUY'
-                    if action is not None:
-                        queue.append({'type': action, 'side': side, 'tefVal': 1,
-                            'sizeType': 'QUANTITY', 'sizeValue': 1, 'orderType': 'MARKET',
-                            'price': None, 'reduceOnly': action == 'CLEAR',
-                            'expiration': time.time()+5, 'strategyID': 'two_symbol_measurement',
-                            'tradeConfigurationCode': p['tradeConfigurationCode'],
-                            'timestamp': time.time(), 'id': p['_tradeHandlers_genCounter'],
-                            'generationTime_ns': time.time_ns(), 'suspendedTime_ns': 0})
-                        p['_tradeHandlers_genCounter'] += 1
 
-    def __measurementControl(self):
-        if not hasattr(self, '_Account__measurementGuard'):
-            from live.core.trading.accounts.measurement_control import MeasurementControl
-            self.__measurementGuard = MeasurementControl()
-        return self.__measurementGuard
 
-    def __measurementPaperEnabled(self):
-        return (getattr(self, '_Account__accountType', None) == 'VIRTUAL' and
-                getattr(self, '_Account__localID', None) == 'ATM_PAPER_04')
 
-    def __measurementConfigured(self):
-        if (getattr(self, '_Account__accountType', None) == 'VIRTUAL' and
-                not self.__measurementPaperEnabled()):
-            return False
-        for symbol in ('XRPUSDT', 'RKLBUSDT'):
-            position = getattr(self, '_Account__positions', {}).get(symbol, {})
-            tc = getattr(self, '_Account__tradeConfigurations_loaded', {}).get(position.get('tradeConfigurationCode'), {})
-            if tc.get('strategyParams', {}).get('virtualOnly') is True and not self.__measurementPaperEnabled():
-                return False
-            if (tc.get('strategyType') != 'two_symbol_measurement' or
-                    tc.get('strategyParams', {}).get('enabled') is not True or
-                    position.get('maxAllocatedBalance') != 10 or tc.get('leverage') != 1 or
-                    type(tc.get('isolated')) is not bool):
-                return False
-        return True
 
-    def getTwoSymbolMeasurementStatus(self):
-        return self.__measurementControl().status()
 
     def __handleAnalysisResults(self):
         #[1]: Instances
         currencies = self.__currencies
         positions  = self.__positions
         func_hAR   = self.__handleAnalysisResult
-        paperTiming = self.__paperTimingEnabled()
+        paperTiming = self.__diagnosticTimingEnabled()
         if paperTiming:
             started_ns = time.perf_counter_ns()
             queueBefore = sum(len(position.get('_linearizedAnalyses') or ()) for position in positions.values())
@@ -1725,11 +1721,11 @@ class Account:
             while las:
                 analysis = las.popleft()
                 if paperTiming:
-                    self.__paperDecisionTiming = paper_timing.take(self.__localID, symbol, analysis)
+                    self.__diagnosticDecisionTiming = paper_timing.take(self.__localID, symbol, analysis)
                     try:
                         func_hAR(symbol = symbol, linearizedAnalysis = analysis)
                     finally:
-                        self.__paperDecisionTiming = None
+                        self.__diagnosticDecisionTiming = None
                 else:
                     func_hAR(symbol = symbol, linearizedAnalysis = analysis)
                 if paperTiming:
@@ -1750,24 +1746,6 @@ class Account:
                     paper_timing.slow(self.__localID, 'account_analysis_processing', elapsed_ns, queueBefore,
                                       sum(len(p.get('_linearizedAnalyses') or ()) for p in positions.values()),
                                       resultsProcessed, symbol=slowestSymbol, max_ns=slowestElapsed_ns)
-            if 250000000 <= elapsed_ns and self.__legacyPaperTimingEnabled():
-                queueAfter = sum(len(position.get('_linearizedAnalyses') or ()) for position in positions.values())
-                self.__logger(message = (f"Paper Test Analysis Result Processing Was Slow.\n"
-                                         f" * Local ID:             {self.__localID}\n"
-                                         f" * Results Processed:    {resultsProcessed}\n"
-                                         f" * Symbols Processed:    {symbolsProcessed}\n"
-                                         f" * Queue Depth Before:   {queueBefore}\n"
-                                         f" * Queue Depth After:    {queueAfter}\n"
-                                         f" * Elapsed [ms]:         {elapsed_ns/1e6:.3f}\n"
-                                         f" * Slowest Symbol:       {slowestSymbol}\n"
-                                         f" * Slowest Results:      {slowestResults}\n"
-                                         f" * Slowest Elapsed [ms]: {slowestElapsed_ns/1e6:.3f}"),
-                              logType = 'Warning', color = 'light_yellow')
-            if self.__localID == 'ATM_PAPER_03' and 0 < resultsProcessed and self.__legacyPaperTimingEnabled():
-                self.__logger(message = (f"Paper Test Analysis Result Timing. Local ID: {self.__localID} "
-                                         f"Results: {resultsProcessed} Queue Before: {queueBefore} "
-                                         f"Elapsed [ms]: {elapsed_ns/1e6:.3f} Slowest Elapsed [ms]: {slowestElapsed_ns/1e6:.3f}"),
-                              logType = 'Update', color = 'light_blue')
     
     def __handleAnalysisResult(self, symbol, linearizedAnalysis):
         #[1]: Instances
@@ -1780,7 +1758,7 @@ class Account:
 
         #[2]: Trade Configuraion Check
         if tc is None: 
-            if self.__paperTimingEnabled():
+            if self.__diagnosticTimingEnabled():
                 paper_timing.skip(lID, symbol, la['OPENTIME'], 'missing_configuration',
                                   currentPrice=position['currentPrice'], closePrice=la.get('KLINE_CLOSEPRICE'))
             return
@@ -1794,7 +1772,7 @@ class Account:
         tsInterval_this = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  0)
         tsInterval_next = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  1)
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
-        if ar_expired and self.__paperTimingEnabled():
+        if ar_expired and self.__diagnosticTimingEnabled():
             details = {'delay_ms': (t_current_s-la_openTime-KLINTERVAL_S)*1000,
                        'currentPrice': position['currentPrice'], 'closePrice': la_cp}
             if la_cp is None:
@@ -1805,21 +1783,9 @@ class Account:
             if la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next):
                 paper_timing.skip(lID, symbol, la_openTime, 'expired_time', **details)
 
-        if tc.get('strategyType') == 'two_symbol_measurement':
-            # Historical catch-up cannot create an executable handler and must
-            # not reserve the current measurement slot.
-            if ar_expired:
-                return
-            states = tcTracker.setdefault('strategyState', {})
-            measurementState = states.setdefault('two_symbol_measurement', {})
-            measurementGuard = self.__measurementControl()
-            measurementSnapshot = measurementGuard.snapshot(
-                time.time(), la_openTime, symbol, self.__positions, self.__measurementConfigured())
-            measurementGuard.release_entry_reservation(measurementState, measurementSnapshot)
-            measurementState['_measurement_control'] = measurementSnapshot
 
         #[4]: Strategy Evaluation
-        checkpoint = getattr(self, '_Account__paperDecisionTiming', None) if not ar_expired else None
+        checkpoint = getattr(self, '_Account__diagnosticDecisionTiming', None) if not ar_expired else None
         diagnosticTiming = self.__diagnostics.enabled()
         diagnosticTrace = None
         diagnosticWorker = 'a'+self.__diagnostics.trace_id('account', lID) if diagnosticTiming else None
@@ -1867,6 +1833,11 @@ class Account:
                           color   = 'light_red')
             return
 
+        self.__diagnosticDetail('decision_detail', symbol, 'evaluation',
+                                'expired_analysis' if ar_expired else ('handlers_returned' if tradeHandlers else 'no_handlers_returned'),
+                                trace=diagnosticTrace, analysisTimestamp=la_openTime,
+                                count=len(tradeHandlers) if isinstance(tradeHandlers, (tuple, list)) else 0)
+
         if not hasattr(self, '_Account__strategyEvaluations'):
             self.__strategyEvaluations = dict()
         self.__strategyEvaluations.pop(symbol, None)
@@ -1883,13 +1854,6 @@ class Account:
         if len(self.__strategyEvaluations) > 4096:
             self.__strategyEvaluations.pop(next(iter(self.__strategyEvaluations)))
 
-        if (not ar_expired and getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
-            lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
-            if not hasattr(self, '_Account__paperStrategyEvaluations'):
-                self.__paperStrategyEvaluations = dict()
-            self.__paperStrategyEvaluations[symbol] = self.__strategyEvaluations[symbol]
-            if len(self.__paperStrategyEvaluations) > 4096:
-                self.__paperStrategyEvaluations.pop(next(iter(self.__paperStrategyEvaluations)))
 
         #[5]: Control Tracker Persistence
         #---[5-2]: Control Tracker Save (If Not Based On Expired Linearized Analysis Result)
@@ -1909,11 +1873,13 @@ class Account:
         #[6]: Trade Continuation Check
         if ar_expired:                  return
         if not self.__tradeStatus:
+            self.__diagnosticDetail('decision_detail', symbol, 'skip', 'account_stopped', trace=diagnosticTrace, analysisTimestamp=la_openTime)
             if diagnosticTiming:
                 paper_timing.skip(lID, symbol, la_openTime, 'account_stopped',
                                   currentPrice=position['currentPrice'], closePrice=la_cp)
             return
         if not position['tradeStatus']:
+            self.__diagnosticDetail('decision_detail', symbol, 'skip', 'position_stopped', trace=diagnosticTrace, analysisTimestamp=la_openTime)
             if diagnosticTiming:
                 paper_timing.skip(lID, symbol, la_openTime, 'position_stopped',
                                   currentPrice=position['currentPrice'], closePrice=la_cp)
@@ -2110,27 +2076,18 @@ class Account:
             #[2-5]: Handling
             #---[2-5-1]: ENTRY
             if th_type == 'ENTRY':
-                if th.get('strategyID') == 'two_symbol_measurement':
-                    guard = self.__measurementControl()
-                    if (not self.__measurementConfigured() or not guard.armed or guard.halted or guard.uncertain or
-                            guard.received is None or not 0 <= time.time()-guard.received <= 10 or
-                            position.get('quantity') or
-                            (guard.last_entry is not None and time.time()-guard.last_entry < 360*(2**min(guard.level, 20))) or
-                            any(p.get('quantity') or p.get('_orderCreationRequest') is not None or p.get('_tradeHandlers')
-                                for p in self.__positions.values() if p is not position and
-                                p.get('tradeConfigurationCode') in (
-                                    self.__positions['XRPUSDT'].get('tradeConfigurationCode'),
-                                    self.__positions['RKLBUSDT'].get('tradeConfigurationCode')))):
-                        continue
                 #[2-5-1-1]: Post Stop Loss Reentry Check
                 if not tc['postStopLossReentry'] and position['tradeControlTracker']['slExited'] is not None:
+                    self.__diagnosticDetail('decision_detail', symbol, 'skip', 'post_stop_loss_reentry_disabled', trace=th.get('_diagnosticTrace'))
                     continue
 
                 #[2-5-1-2]: Reduce Only Check
                 if position['reduceOnly'] or th.get('reduceOnly', False):
+                    self.__diagnosticDetail('decision_detail', symbol, 'skip', 'reduce_only', trace=th.get('_diagnosticTrace'))
                     continue
                 if (th.get('strategyID') not in (None, 'tef') and
                     tc['direction'] not in ('BOTH', 'LONG' if th_side == 'BUY' else 'SHORT')):
+                    self.__diagnosticDetail('decision_detail', symbol, 'skip', 'direction_restricted', trace=th.get('_diagnosticTrace'))
                     continue
 
                 #[2-5-1-3]: Balance Commitment Check
@@ -2548,22 +2505,13 @@ class Account:
                'nAttempts':            1,
                'cancelTime_ns':        None,
                'tradeHandlerID':       tradeHandlerID}
+        self.__captureOrderDiagnosticContext(ocr, symbol, tradeHandlerID)
         ocr['strategyID'] = strategyID
         ocr['tradeConfigurationCode'] = position['tradeConfigurationCode']
         position['_orderCreationRequest'] = ocr
         if self.__diagnostics.enabled():
             ocr['_requestSentByStage_ns'] = {'create': time.perf_counter_ns()}
             self.__orderDiagnosticTrace(ocr, symbol)
-            if self.__measurementPaperEnabled() and strategyID == 'two_symbol_measurement' and logicSource == 'CLEAR':
-                guard = self.__measurementControl()
-                episodes = getattr(self, '_Account__measurementClearDiagnostics', None)
-                if episodes is None:
-                    episodes = self.__measurementClearDiagnostics = {}
-                episode = episodes.get(symbol)
-                if episode is None or not guard.clear_attempts.get(symbol):
-                    episode = episodes[symbol] = dict(trace=ocr['_diagnosticTrace'], failures=set())
-                ocr['_diagnosticTrace'] = episode['trace']
-                ocr['_diagnosticRequestFailures'] = episode['failures']
             context = getattr(self, '_Account__diagnosticOrderContext', None)
             if context is not None and tradeHandlerID is not None and context[:2] == (symbol, tradeHandlerID):
                 decision = context[3]
@@ -2573,10 +2521,6 @@ class Account:
             self.__diagnostics.observe('order_request', trace=ocr.get('_diagnosticTrace'), symbol=symbol, stage='create', code=logicSource)
         if self.__automatedClear(ocr):
             self.__trackClearSafety(symbol, ocr, pending=True)
-        if self.__measurementPaperEnabled() and strategyID == 'two_symbol_measurement':
-            self.__measurementControl().request(time.time(), symbol, logicSource)
-        if strategyID == 'two_symbol_measurement' and logicSource == 'ENTRY':
-            self.__measurementControl().entry(time.time(), symbol)
 
         #[4]: Request Dispatch
         #---[4-1]: Virtual
@@ -2590,10 +2534,12 @@ class Account:
                                                     functionID     = 'createOrder', 
                                                     functionParams = {'localID':        lID, 
                                                                       'positionSymbol': symbol, 
-                                                                      'orderParams':    ocr['orderParams'].copy(),
-                                                                      **({'measurementStrategyID': strategyID} if strategyID == 'two_symbol_measurement' or self.__diagnostics.enabled() else {})},
+                                                                      'orderParams':    ocr['orderParams'].copy()},
                                                     farrHandler    = self.__farr_onPositionControlResponse)
             
+        self.__observeOrderRoute(ocr, 'request_create', 'dispatched')
+        self.__diagnosticDetail('order_detail', symbol, 'request_create', 'dispatched', ocr=ocr)
+
         #[5]: Finally
         return True
     
@@ -2626,7 +2572,7 @@ class Account:
         ocr['fillResult'] = None
         ocr['orderStatusPending'] = False
         for key in ('_cancelAttempts', '_cancelRetryAfter', '_cancelRetryQuantity', '_cancelRetryBlocked',
-                    '_measurementCancelAttempts', '_measurementCancelRetryAfter', '_clearAwaitingSnapshot'):
+                    '_clearAwaitingSnapshot'):
             ocr.pop(key, None)
         #---[3-1]: Virtual
         if aType == ACCOUNT_TYPE_VIRTUAL:
@@ -2639,9 +2585,10 @@ class Account:
                                                     functionID     = 'createOrder', 
                                                     functionParams = {'localID':        lID, 
                                                                       'positionSymbol': symbol, 
-                                                                      'orderParams':    ocr['orderParams'].copy(),
-                                                                      **({'measurementStrategyID': ocr.get('strategyID')} if self.__diagnostics.enabled() or ocr.get('strategyID') == 'two_symbol_measurement' else {})},
+                                                                      'orderParams':    ocr['orderParams'].copy()},
                                                     farrHandler    = self.__farr_onPositionControlResponse)
+        self.__observeOrderRoute(ocr, 'request_create', 'retry')
+        self.__diagnosticDetail('order_detail', symbol, 'request_create', 'retry', ocr=ocr)
     
     def __orderCreationRequest_terminate(self, symbol, quantity_new):
         #[1]: Instances
@@ -2729,36 +2676,17 @@ class Account:
             confirmed = (snapshot is not None and
                          self.__freshSnapshot(time.time(), snapshot['started'], snapshot['completed'], retryAfter)
                          and snapshot['quantities'].get(symbol) == ocr.get('_cancelRetryQuantity'))
-            if not confirmed and self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-                # Legacy virtual observations are synchronous in-process
-                # snapshots, so their receipt is also their request start.
-                guard = self.__measurementControl()
-                confirmed = (self.__freshSnapshot(time.time(), guard.received, guard.received, retryAfter)
-                             and guard.quantities.get(symbol) == ocr.get('_cancelRetryQuantity'))
             if not confirmed or position['quantity'] != ocr.get('_cancelRetryQuantity'):
                 if self.__diagnostics.enabled():
                     self.__diagnostics.observe('order_retry_blocked', symbol=symbol, stage='cancel', reason='snapshot_unconfirmed')
                 return False
         if ocr.get('_cancelAttempts', 0) >= _TRADE_MAXIMUMOCRGENERATIONATTEMPTS:
             ocr['_cancelRetryBlocked'] = True
-            if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-                self.__measurementControl().lock('virtual_cancel_attempt_limit')
             if self.__diagnostics.enabled():
                 self.__diagnostics.incident('order_retry_limit', trace=self.__orderDiagnosticTrace(ocr, symbol),
                                             symbol=symbol, stage='cancel')
             return False
 
-        if ocr is not None and self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-            guard = self.__measurementControl()
-            if guard.uncertain:
-                return False
-            if (ocr.get('_measurementCancelRetryAfter') is not None and
-                    (guard.received is None or guard.received <= ocr['_measurementCancelRetryAfter'])):
-                return False
-            if ocr.get('_measurementCancelAttempts', 0) >= _TRADE_MAXIMUMOCRGENERATIONATTEMPTS:
-                guard.lock('virtual_cancel_attempt_limit')
-                return False
-            ocr['_measurementCancelAttempts'] = ocr.get('_measurementCancelAttempts', 0)+1
 
         #[2]: OCR Check
         if ocr is None:
@@ -2793,6 +2721,8 @@ class Account:
                                                     farrHandler    = self.__farr_onPositionControlResponse)
 
         #[4]: Status Update
+        self.__observeOrderRoute(ocr, 'request_cancel', 'dispatched')
+        self.__diagnosticDetail('order_detail', symbol, 'request_cancel', 'dispatched', ocr=ocr)
         ocr['status']        = 'CANCELING'
         ocr['cancelTime_ns'] = time.time_ns()
         
@@ -2891,9 +2821,11 @@ class Account:
                     tradingFee        = round(eq_delta*ocr_orderResult['averagePrice']*_TRADINGFEE[position['contractType']][ocr_orderParams['type']][qAsset], precisions['quote'])
                     walletBalance_new = round(asset['walletBalance']+profit-tradingFee,                                                                        precisions['quote'])
 
-                    if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
-                        self.__measurementControl().fill(symbol, ocr['logicSource'], eq_delta,
-                                                         tradingFee, quantity_new_ocr, profit)
+
+                    self.__observeOrderRoute(ocr, 'fill', 'filled')
+                    self.__diagnosticDetail('order_detail', symbol, 'fill', 'confirmed_execution', ocr=ocr,
+                                            fillQuantity=eq_delta, cumulativeFilledQuantity=eq_reported,
+                                            remainingQuantity=quantity_unfilled)
 
                     #[3-1-2-1-3]: Queue Trade Log Save in Account Storage
                     tradeLog = {'timestamp':          time.time(),
@@ -3001,51 +2933,10 @@ class Account:
                 elif failureKind == 'not_submitted':
                     ocrHandler = ('TERMINATE', 'NOTSUBMITTED')
 
-            if ocr.get('strategyID') == 'two_symbol_measurement':
-                guard = self.__measurementControl()
-                paper_random = (self.__measurementPaperEnabled() and
-                    ocr_result.get('result') is False and ocr_result.get('failType') == 'VIRTUALRANDOM' and
-                    ocr_result.get('requestType') in ('CREATE', 'CANCEL') and quantity_delta_unknown == 0)
-                paper_cancel_retry = paper_random and ocr_result.get('requestType') == 'CANCEL'
-                terminal_partial = (self.__measurementPaperEnabled() and quantity_delta_unknown == 0
-                    and self.__clearResidual(ocr, ocr_result, quantity_new, precisions['quantity']) is not None
-                    and self.__getMatchingOrderResult(dict(ocr_result, localID=lID, positionSymbol=symbol),
-                                                     ocr, allowCanceled=True) is not None)
-                paper_clear_retry = (ocr.get('logicSource') == 'CLEAR' and quantity_new > 0 and
-                    (paper_random and ocr_result.get('requestType') == 'CREATE' or terminal_partial))
-                if (quantity_delta_unknown != 0 or ocrHandler[1] in
-                        ('ORDERSTATEUNKNOWN', 'DUPLICATECLIENTORDERID', 'UNKNOWNSTATE', 'UNKNOWNTRADEDETECTED') or
-                        (not ocr_result.get('result') and ocr_result.get('failType') not in ('ORDERREJECTED',)
-                         and not paper_random)):
-                    guard.lock('order_or_position_uncertain')
-                if ocrHandler[0] == 'REGENERATE':
-                    ocrHandler = ('TERMINATE', ocrHandler[1])
-                if paper_cancel_retry:
-                    ocr['_measurementCancelRetryAfter'] = time.time()
-                    ocrHandler = ('WAIT', 'RESTING')
-                if paper_clear_retry and not guard.uncertain:
-                    allowed = guard.retry_clear(time.time(), symbol, quantity_new, _TRADE_MAXIMUMOCRGENERATIONATTEMPTS)
-                    if self.__diagnostics.enabled():
-                        episode = getattr(self, '_Account__measurementClearDiagnostics', {}).get(symbol)
-                        tags = dict(trace=self.__orderDiagnosticTrace(ocr, symbol), symbol=symbol, stage='clear',
-                                    reason=ocr_result.get('failType') or 'terminal_partial')
-                        self.__diagnostics.observe('measurement_clear_attempts', guard.clear_attempts.get(symbol, 0), **tags)
-                        if allowed:
-                            self.__diagnostics.observe('order_retry', guard.clear_attempts.get(symbol, 0)+1, **tags)
-                        elif episode is not None and not episode.get('retryLimit'):
-                            episode['retryLimit'] = True
-                            self.__diagnostics.incident('order_retry_limit', **tags)
-                        if episode is not None and not episode.get('incomplete'):
-                            episode['incomplete'] = True
-                            self.__diagnostics.incident('clear_incomplete', **tags)
-                elif (ocr.get('logicSource') == 'CLEAR' and ocrHandler[0] == 'TERMINATE' and
-                      ocrHandler[1] != 'COMPLETION' and not ocr_result.get('result')):
-                    guard.lock('clear_incomplete')
 
             # Only the retained reduce-only CLEAR can retry. The safety state
             # outlives OCR termination, strategy calls and configuration changes.
             if (self.__automatedClear(ocr)
-                    and not (self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement')
                     and ocrHandler[0] in ('TERMINATE', 'REGENERATE')):
                 residual = self.__clearResidual(ocr, ocr_result, quantity_new, precisions['quantity'])
                 matched = self.__getMatchingOrderResult(dict(ocr_result, localID=lID, positionSymbol=symbol),
@@ -3058,7 +2949,6 @@ class Account:
                            or ocr.get('tradeConfigurationCode') != position.get('tradeConfigurationCode')
                            or position.get('_marginTypeControlRequest') is not None
                            or position.get('_leverageControlRequest') is not None)
-                uncertain = (ocr.get('strategyID') == 'two_symbol_measurement' and self.__measurementControl().uncertain)
                 rejected = self.__clearRejectionQuantity(ocr, ocr_result, quantity_new, self.__accountType)
                 definiteFailure = (ocr_result.get('result') is False and ocr_result.get('requestType') == 'CREATE'
                                    and failureKind in ('rejected', 'not_submitted'))
@@ -3071,7 +2961,7 @@ class Account:
                 if quantity_new == 0:
                     ocr.pop('_clearAwaitingSnapshot', None)
                 elif (retryQuantity is not None and quantity_delta_unknown == 0 and position['quantity'] == quantity_new
-                        and not stopped and not uncertain and not ocr.get('_orderUncertain')
+                        and not stopped and not ocr.get('_orderUncertain')
                         and ocr_orderParams['side'] == ('SELL' if quantity_new > 0 else 'BUY')
                         and ocr['nAttempts'] < _TRADE_MAXIMUMOCRGENERATIONATTEMPTS):
                     if (snapshot is not None and
@@ -3178,8 +3068,6 @@ class Account:
                 if not position.get('_diagnosticReconciliationFailed'):
                     position['_diagnosticReconciliationFailed'] = True
                     self.__diagnostics.incident('position_reconciliation', symbol=symbol)
-            if symbol in ('XRPUSDT', 'RKLBUSDT') and self.__measurementConfigured():
-                self.__measurementControl().lock('external_position_change')
             #[3-2-1]: Trade Log Save
             if   quantity_delta_unknown < 0: side = 'SELL'
             elif 0 < quantity_delta_unknown: side = 'BUY'
@@ -3232,21 +3120,6 @@ class Account:
                      logType = 'Update', 
                      color   = 'light_blue')
         self.__recoverClearSafety(symbol, quantity_new)
-        if quantity_new == 0 and self.__diagnostics.enabled():
-            episodes = getattr(self, '_Account__measurementClearDiagnostics', None)
-            snapshot = getattr(self, '_Account__orderSnapshot', None)
-            if (episodes is not None and symbol in episodes and position['_orderCreationRequest'] is None
-                    and position.get('_uncertainOrder') is None and snapshot is not None
-                    and self.__freshSnapshot(time.time(), snapshot['started'], snapshot['completed'],
-                                            episodes[symbol].get('after', time.time()))
-                    and snapshot['quantities'].get(symbol) == 0
-                    and not self.__measurementControl().uncertain):
-                episode = episodes.pop(symbol)
-                tags = dict(trace=episode['trace'], symbol=symbol, stage='clear', reason='confirmed_flat')
-                if episode.get('incomplete'):
-                    self.__diagnostics.recover('clear_incomplete', **tags)
-                if episode.get('retryLimit'):
-                    self.__diagnostics.recover('order_retry_limit', **tags)
     
     def __trade_checkConditionalExits(self, symbol, kline):
         #[1]: Instances
@@ -3547,7 +3420,7 @@ class Account:
 
         #[3]: Update Linearized Analyses Buffer
         position_las = position['_linearizedAnalyses']
-        timing = self.__paperTimingEnabled()
+        timing = self.__diagnosticTimingEnabled()
         if timing and linearizedAnalysis is None:
             paper_timing.reset(self.__localID, symbol)
         if linearizedAnalysis is None:
@@ -3574,12 +3447,6 @@ class Account:
     def isVirtual(self):
         return (self.__accountType == ACCOUNT_TYPE_VIRTUAL)
 
-    def getPaperStrategyEvaluation(self, symbol):
-        if (getattr(self, '_Account__accountType', None) != ACCOUNT_TYPE_VIRTUAL or
-            getattr(self, '_Account__localID', None) not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
-            return None
-        evaluation = getattr(self, '_Account__paperStrategyEvaluations', {}).get(symbol)
-        return None if evaluation is None else {key: evaluation[key] for key in ('configuration', 'timestamp', 'evaluatedAt')}
 
     def getStrategyEvaluation(self, symbol):
         evaluation = getattr(self, '_Account__strategyEvaluations', {}).get(symbol)
@@ -3818,7 +3685,7 @@ class Account:
 
     def update(self, assets, positions, measurementCompletedAt = None, measurementStartedAt = None):
         diagnosticStarted_ns = time.perf_counter_ns() if self.__diagnostics.enabled() else None
-        if self.__paperTimingEnabled():
+        if self.__diagnosticTimingEnabled():
             paper_timing.update(self.__localID)
         #[1]: Instances
         currencies = self.__currencies
@@ -3888,13 +3755,6 @@ class Account:
         if self.__accountType == ACCOUNT_TYPE_VIRTUAL:
             # This account is updated directly from the in-process virtual server.
             orderSnapshotStartedAt = orderSnapshotCompletedAt = time.time()
-            if self.__measurementPaperEnabled():
-                measurementStartedAt = measurementCompletedAt = orderSnapshotCompletedAt
-        if (type(measurementStartedAt) not in (int, float) or
-                type(measurementCompletedAt) not in (int, float) or
-                not 0 <= measurementCompletedAt-measurementStartedAt <= 10):
-            measurementCompletedAt = None
-        self.__measurementCompletedAt = measurementCompletedAt
         snapshotQuantities = {}
         currentPositions = self.__positions
         for symbol, row in positions_pp.items():
@@ -3907,7 +3767,7 @@ class Account:
         ownTimingRound = diagnosticStarted_ns is not None and not paper_timing.has_round(self.__localID)
         if ownTimingRound:
             paper_timing.begin(self.__localID, diagnosticStarted_ns, diagnosticStarted_ns, diagnosticStarted_ns, (),
-                               legacy=self.__legacyPaperTimingEnabled(), timer=False)
+                               timer=False)
             paper_timing.update(self.__localID)
         try:
             self.__update(assets = assets_pp, positions = positions_pp)
@@ -3939,10 +3799,6 @@ class Account:
         return {'result': True, 'message': None}
 
     def __announceAccountTradeStatus(self, newStatus):
-        if self.__measurementPaperEnabled() and not newStatus:
-            self.__measurementControl().armed = False
-        if newStatus and not self.__tradeStatus and self.__measurementConfigured():
-            self.__measurementControl().resume(time.time(), self.__positions)
         self.__tradeStatus = newStatus
         self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
                                 prdAddress    = ('ACCOUNTS', self.__localID, 'tradeStatus'),

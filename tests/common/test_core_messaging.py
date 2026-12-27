@@ -10,63 +10,58 @@ from common.runtime.loader import loadTradeManager
 
 
 class CoreMessagingTests(unittest.TestCase):
-    def paperStatusManager(self):
-        # Compile the production handler itself without starting application managers.
+    def diagnosticStatusManager(self):
+        # Compile production handlers without starting application managers.
         path = Path(__file__).resolve().parents[2] / 'src/live/core/trading/trade_manager.py'
         tree = ast.parse(path.read_text(encoding = 'utf-8'))
         classNode = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'TradeManager')
-        classNode.body = [node for node in classNode.body if isinstance(node, ast.FunctionDef) and
-                          node.name == '__far_getPaperTestStatus']
-        namespace = {'time': mock.Mock()}
+        names = ('__far_getLiveDiagnosticStatus', '__diagnosticStrategyInputs')
+        classNode.body = [node for node in classNode.body if isinstance(node, ast.FunctionDef) and node.name in names]
+        namespace = {'time': mock.Mock(), 'getDeclaredAnalysisInputs': mock.Mock(return_value = ())}
         namespace['time'].time.return_value = 1234.5
         exec(compile(ast.fix_missing_locations(ast.Module(body = [classNode], type_ignores = [])), str(path), 'exec'), namespace)
         manager = namespace['TradeManager']()
-        manager.ipcA = mock.Mock()
-        manager.ipcA.requesterMatches.return_value = True
         manager._TradeManager__accounts = mock.Mock()
-        manager._TradeManager__accounts.getPaperTestStatus.return_value = {'result': True, 'items': []}
+        manager._TradeManager__accounts.getDiagnosticStatus.return_value = {'result': True, 'accounts': []}
         manager._TradeManager__currencyAnalyses = mock.Mock()
-        manager._TradeManager__currencyAnalyses.getPaperTestStatus.return_value = [
-            {'code': 'PAPER_BTCUSDT', 'symbol': 'BTCUSDT', 'nnaReady': False},
-            {'code': 'unrelated', 'symbol': 'BTCUSDT'}]
-        configurations = manager._TradeManager__currencyAnalysisConfigurations = mock.Mock()
-        configurations.getCodes.return_value = ['PAPER_A01', 'UNRELATED']
-        configurations.getConfiguration.return_value = {0: {'model': 'file'}, 'combined': {'model': 'file2'}}
+        manager._TradeManager__currencyAnalyses.getDiagnosticStatus.return_value = [
+            {'code': 'ARBITRARY_ANALYSIS', 'symbol': 'BTCUSDT', 'nnaReady': False}]
         manager._TradeManager__tradeConfigurations = mock.Mock()
-        manager._TradeManager__tradeConfigurations.exists.return_value = True
+        manager._TradeManager__tradeConfigurations.getCodes.return_value = []
         return manager
 
-    def testPaperStatusRejectsOtherRolesAndUnboundedInputsBeforeReading(self):
-        manager = self.paperStatusManager()
-        handler = manager._TradeManager__far_getPaperTestStatus
-        for requester in ('GUI', 'MAIN', 'research-gui/GUI', 'live-gui/MAIN'):
+    def testDiagnosticStatusRejectsOtherRolesAndUnboundedInputsBeforeReading(self):
+        manager = self.diagnosticStatusManager()
+        handler = manager._TradeManager__far_getLiveDiagnosticStatus
+        for requester in ('GUI', 'live-gui/GUI', 'research-gui/GUI', 'live-gui/MAIN'):
             self.assertFalse(handler(requester)['result'])
-        for params in ({'code': 'OTHER'}, {'symbols': ['BTCUSDT'] * 51},
-                       {'symbols': ['BTCUSDT', 'BTCUSDT']}, {'symbols': ['bad symbol']},
-                       {'symbols': ['BTCUSDT', []]}):
-            self.assertFalse(handler('live-gui/GUI', **params)['result'])
-        manager._TradeManager__accounts.getPaperTestStatus.assert_not_called()
-        manager._TradeManager__currencyAnalyses.getPaperTestStatus.assert_not_called()
+        for params in ({'accountCode': 1}, {'analysisCode': []}, {'symbols': ['BTCUSDT'] * 51},
+                       {'symbols': ['']}, {'symbols': ['BTCUSDT', []]}):
+            self.assertFalse(handler('MAIN', **params)['result'])
+        manager._TradeManager__accounts.getDiagnosticStatus.assert_not_called()
+        manager._TradeManager__currencyAnalyses.getDiagnosticStatus.assert_not_called()
 
-    def testPaperStatusRejectsAccountGuardWithoutReadingConfigurations(self):
-        manager = self.paperStatusManager()
-        manager._TradeManager__accounts.getPaperTestStatus.return_value = {'result': False}
-        self.assertFalse(manager._TradeManager__far_getPaperTestStatus('live-gui/GUI')['result'])
-        manager._TradeManager__currencyAnalyses.getPaperTestStatus.assert_not_called()
-        manager._TradeManager__currencyAnalysisConfigurations.getCodes.assert_not_called()
-
-    def testPaperStatusReturnsOnlyNamedDiagnosticsWithoutMutation(self):
-        manager = self.paperStatusManager()
-        result = manager._TradeManager__far_getPaperTestStatus('live-gui/GUI', symbols = ['BTCUSDT'])
+    def testDiagnosticStatusReturnsArbitraryNamesWithoutMutation(self):
+        manager = self.diagnosticStatusManager()
+        result = manager._TradeManager__far_getLiveDiagnosticStatus('MAIN',
+            accountCode = 'USER_ACCOUNT', analysisCode = 'ARBITRARY_ANALYSIS', symbols = ['BTCUSDT'])
         self.assertTrue(result['result'])
         self.assertEqual(result['sampleEpochSeconds'], 1234.5)
-        self.assertEqual([item['code'] for item in result['analysis']], ['PAPER_BTCUSDT'])
-        self.assertEqual(result['analysisConfigurations'], [{'code': 'PAPER_A01', 'intervalIDs': [0], 'nIntervals': 2}])
-        manager._TradeManager__accounts.getPaperTestStatus.assert_called_once_with(code = None, symbols = ['BTCUSDT'], allowMixedReadOnly = False)
-        manager._TradeManager__currencyAnalysisConfigurations.getConfiguration.assert_called_once_with('PAPER_A01')
+        self.assertEqual([item['code'] for item in result['analysis']], ['ARBITRARY_ANALYSIS'])
+        manager._TradeManager__accounts.getDiagnosticStatus.assert_called_once_with(
+            code = 'USER_ACCOUNT', symbols = ['BTCUSDT'])
+        manager._TradeManager__currencyAnalyses.getDiagnosticStatus.assert_called_once_with(
+            symbols = ['BTCUSDT'], code = 'ARBITRARY_ANALYSIS', strategyInputs = {})
         self.assertNotIn('model', str(result))
         self.assertEqual(manager._TradeManager__accounts.mock_calls,
-                         [mock.call.getPaperTestStatus(code = None, symbols = ['BTCUSDT'], allowMixedReadOnly = False)])
+                         [mock.call.getDiagnosticStatus(code = 'USER_ACCOUNT', symbols = ['BTCUSDT'])])
+
+    def testNamedTestDiagnosticHandlersAreAbsent(self):
+        path = Path(__file__).resolve().parents[2] / 'src/live/core/trading/trade_manager.py'
+        tree = ast.parse(path.read_text(encoding = 'utf-8'))
+        methods = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        self.assertNotIn('__far_getPaperTestStatus', methods)
+        self.assertNotIn('__far_getMeasurementPaperStatus', methods)
 
     def testCoreSourceSyntaxWithoutApplicationImports(self):
         projectPath = Path(__file__).resolve().parents[2]

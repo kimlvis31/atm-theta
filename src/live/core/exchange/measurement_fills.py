@@ -32,9 +32,6 @@ class MeasurementFills:
         self._orders = {}
         self._rejected = 0
         self._gaps = 0
-        self._emitted = {}
-        self._emittedGaps = 0
-        self._emittedRejected = 0
         self._sequence = 0
         self._positions = {}
         self._snapshotRows = {}
@@ -158,16 +155,15 @@ class MeasurementFills:
         state['after'] = received_ms
         state['dirty'] = True
 
-    def register(self, clientOrderId, *, strategyID, symbol, sent_ms=None, action=None):
-        legacy = strategyID == 'two_symbol_measurement' and symbol in ('XRPUSDT', 'RKLBUSDT')
-        if ((not legacy and not diagnostics.enabled()) or type(symbol) is not str
+    def register(self, clientOrderId, *, symbol, sent_ms=None, action=None):
+        if (not diagnostics.enabled() or type(symbol) is not str
                 or not symbol or type(clientOrderId) is not str or not clientOrderId):
             return False
         if clientOrderId in self._orders:
             return self._orders[clientOrderId]['symbol'] == symbol
         if len(self._orders) >= self._capacity:
-            completed = next((key for key, row in self._orders.items() if not row['legacy']
-                              and row['status'] in ('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')), None)
+            completed = next((key for key, row in self._orders.items()
+                              if row['status'] in ('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')), None)
             if completed is not None:
                 del self._orders[completed]
                 if diagnostics.enabled():
@@ -181,7 +177,7 @@ class MeasurementFills:
         self._orders[clientOrderId] = dict(symbol=symbol, sent=sent_ms, response=None,
             sentMonotonic_ns=time.perf_counter_ns() if diagnostics.enabled() else None,
             sequence=self._sequence, action=action if action in ('ENTRY', 'CLEAR') else 'unknown',
-            outcome='pending', status=None, legacy=legacy,
+            outcome='pending', status=None,
             responseObserved=False, requestCompleted=False, seen=set(), fills=0,
             partial=0, full=0, maker=0, taker=0, unknownLiquidity=0,
             fees={}, missingFee=0, pnl=Decimal(0), missingPNL=0,
@@ -319,70 +315,3 @@ class MeasurementFills:
                 if not row.get('diagnosticMismatch'):
                     row['diagnosticMismatch'] = True
                     diagnostics.incident('fill_quantity_reconciliation', symbol=row['symbol'])
-
-    def checkpoint(self):
-        rows = []
-        for row in self._orders.values():
-            # Keep the historical explicit measurement export scoped to its
-            # original workflow. General diagnostics export classifications only.
-            if not row['legacy']:
-                continue
-            completed = row['complete'] and row['status'] == 'FILLED' and row['full'] > 0
-            rows.append(dict(sequence=row['sequence'], action=row['action'],
-                outcome=row['outcome'], orderStatus=row['status'],
-                symbol=row['symbol'], observedFills=row['fills'],
-                partialFillEvents=row['partial'], fullFillEvents=row['full'],
-                makerFills=row['maker'], takerFills=row['taker'],
-                unknownLiquidityFills=row['unknownLiquidity'],
-                observedCommissionByAsset={key: str(value) for key, value in row['fees'].items()},
-                commissionComplete=completed and not row['missingFee'],
-                missingCommissionFills=row['missingFee'],
-                observedRealizedPNLUSDT=str(row['pnl']) if row['fills'] and row['missingPNL'] < row['fills'] else None,
-                realizedPNLComplete=completed and not row['missingPNL'],
-                missingRealizedPNLFills=row['missingPNL'],
-                observedFillQuantity=str(row['quantity']) if row['fills'] else None,
-                streamCoverageComplete=completed, duplicates=row['duplicates'],
-                malformedFills=row['malformed'], responseObserved=row['responseObserved'],
-                responseRoundTrip_ms=row['response'],
-                eventWallDelaySamples=row['latencySamples'],
-                meanEventWallDelay_ms=(row['latencyTotal']/row['latencySamples'] if row['latencySamples'] else None)))
-        return dict(source='ORDER_TRADE_UPDATE', estimatedFees=False,
-                    registeredOrders=len(rows), rejectedRegistrations=self._rejected,
-                    streamGaps=self._gaps, orders=rows)
-
-    def pendingSummary(self):
-        """Return changed rows with numeric deltas; commit only after logging."""
-        report = self.checkpoint()
-        changes = []
-        numeric = ('observedFills', 'partialFillEvents', 'fullFillEvents', 'makerFills',
-                   'takerFills', 'unknownLiquidityFills', 'missingCommissionFills',
-                   'missingRealizedPNLFills', 'duplicates', 'malformedFills', 'eventWallDelaySamples')
-        for row in report['orders']:
-            previous = self._emitted.get(row['sequence'])
-            if row == previous:
-                continue
-            delta = {key: row[key] for key in ('sequence', 'action', 'outcome', 'orderStatus',
-                'symbol', 'commissionComplete', 'realizedPNLComplete', 'streamCoverageComplete')}
-            delta.update({key: row[key]-(previous[key] if previous else 0) for key in numeric})
-            priorFees = previous['observedCommissionByAsset'] if previous else {}
-            delta['commissionDeltaByAsset'] = {key: str(Decimal(value)-Decimal(priorFees.get(key, '0')))
-                for key, value in row['observedCommissionByAsset'].items()
-                if value != priorFees.get(key)}
-            oldPNL = previous['observedRealizedPNLUSDT'] if previous else None
-            delta['realizedPNLDeltaUSDT'] = (str(Decimal(row['observedRealizedPNLUSDT'])-Decimal(oldPNL or '0'))
-                if row['observedRealizedPNLUSDT'] is not None else None)
-            delta['responseRoundTrip_ms'] = row['responseRoundTrip_ms'] if not previous or not previous['responseObserved'] else None
-            samples = delta['eventWallDelaySamples']
-            previousSamples = previous['eventWallDelaySamples'] if previous else 0
-            previousMean = previous['meanEventWallDelay_ms'] if previous else None
-            delta['meanEventWallDelay_ms'] = ((row['meanEventWallDelay_ms']*row['eventWallDelaySamples']
-                -(previousMean or 0)*previousSamples)/samples if samples else None)
-            changes.append(delta)
-        return dict(source='ORDER_TRADE_UPDATE', orders=changes,
-                    streamGapDelta=self._gaps-self._emittedGaps,
-                    rejectedRegistrationDelta=self._rejected-self._emittedRejected), report
-
-    def commitSummary(self, report):
-        self._emitted = {row['sequence']: row for row in report['orders']}
-        self._emittedGaps = report['streamGaps']
-        self._emittedRejected = report['rejectedRegistrations']

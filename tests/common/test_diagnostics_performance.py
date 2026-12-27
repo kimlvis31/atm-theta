@@ -1,7 +1,7 @@
 """Run the existing offline AB/BA workloads with the real collector on or off.
 
 Set ATM_DIAGNOSTICS_PERF=ON or OFF and ATM_NO_TRADE_BENCHMARK,
-ATM_MEASUREMENT_BENCHMARK, ATM_TM_CHECKPOINT_COMPARE to 1.
+ATM_TM_CHECKPOINT_COMPARE to 1.
 Run this module alone using tests/run_tests.py. No live subscription or order.
 
 ATM_DIAGNOSTICS_PERF=KEY runs a fixed, offline producer and storage/read
@@ -340,14 +340,12 @@ def load_tests(loader, tests, pattern):
     if os.environ.get('ATM_DIAGNOSTICS_PROFILE') == '1':
         return unittest.TestSuite([DiagnosticsComparison([DiagnosticsProfile('test_pipeline_profile')])])
     if any(os.environ.get(name) != '1' for name in
-           ('ATM_NO_TRADE_BENCHMARK', 'ATM_MEASUREMENT_BENCHMARK', 'ATM_TM_CHECKPOINT_COMPARE')):
+           ('ATM_NO_TRADE_BENCHMARK', 'ATM_TM_CHECKPOINT_COMPARE')):
         raise ValueError('Enable all three offline benchmark workloads')
     from test_live_no_trade_speed import NoTradeSpeedTests
-    from test_live_two_symbol_measurement import MeasurementPairedTimingTests
     from test_strategy_integration import StrategyIntegrationTests
     # run_tests.py adds each child of the loaded suite to its common suite.
-    # Keep the collector lifetime around all three cases, even after that step.
+    # Keep the collector lifetime around both cases, even after that step.
     return unittest.TestSuite([DiagnosticsComparison([
         NoTradeSpeedTests('test_paired_real_functions_50_symbols'),
-        MeasurementPairedTimingTests('test_paired_measurement_timing'),
         StrategyIntegrationTests('testOfflineTMCheckpointComparison')])])

@@ -592,7 +592,7 @@ def inspectPaper(root, start, end):
         for ready in state['ready'].values():
             ready['missingObservations'] = state['observations']-ready['known']
     try:
-        from .paper_decisions import inspectDecisions
+        from paper_decision_history import inspectDecisions
         decisions = json.loads(json.dumps(inspectDecisions(root, start, end), allow_nan=False))
         if type(decisions) is not dict:
             raise TypeError

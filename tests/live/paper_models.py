@@ -165,27 +165,6 @@ def build_plan(symbols, allocation = 'cpu5_gpu45'):
     return result
 
 
-def _guard(client, symbols):
-    status = client.call('getPaperTestStatus', symbols = list(symbols))
-    if not isinstance(status, dict) or status.get('result') is not True:
-        raise RuntimeError('Paper-only live diagnostic refused the operation')
-    accounts = status.get('accounts')
-    if isinstance(accounts, dict):
-        if accounts.get('result') is False:
-            raise RuntimeError('Paper account identity validation failed')
-        accounts = accounts.get('items', accounts.get('accounts'))
-    if not isinstance(accounts, list):
-        raise RuntimeError('Paper diagnostic did not provide account identities')
-    for account in accounts:
-        if (account.get('id') not in ALLOWED_ACCOUNTS or account.get('virtual') is not True
-                or account.get('virtualServerConfirmed') is not True):
-            raise RuntimeError('Only confirmed virtual paper accounts may coexist with fixture analyses')
-    for item in status.get('analysis', []):
-        if any(account not in ALLOWED_ACCOUNTS for account in item.get('appliedAccounts', [])):
-            raise RuntimeError('An analysis is attached to an account outside the paper test')
-    return status
-
-
 def _fixture(metadata):
     import torch
     from common.neural_networks.inference import createModel
@@ -217,111 +196,6 @@ def _model_preflight(require_cuda = True, exact = False):
                 raise FileExistsError('Existing model weights differ from the paper fixture: ' + code)
         prepared.append((code, metadata, model, stored, path))
     return prepared
-
-
-def _prepare_models(client, emit, symbols):
-    from common.neural_networks.model_store import saveInferenceModel
-    from common.neural_networks.model_registry import getInferenceModel
-    _guard(client, symbols)
-    prepared = _model_preflight()
-    for code, metadata, model, stored, path in prepared:
-        _guard(client, symbols)
-        created = stored is None
-        if created:
-            stored = saveInferenceModel(ROOT, code, metadata, model, overwrite = False)
-        inference = getInferenceModel(ROOT, code, stored)
-        emit('paper_model', code = code, created = created, revision = stored['revision'],
-             bytes = path.stat().st_size, device = inference.getDevice(),
-             type = metadata['neuralNetworkType'], scope = metadata['analysisScope'],
-             nKlines = 8, hiddenSize = 32, trained = False)
-    return {'models': len(prepared)}
-
-
-def _configure(client, emit, plan, limit):
-    from common.market_analysis.configuration import decodeConfiguration
-    symbols = [item['symbol'] for item in plan]
-    status = _guard(client, symbols)
-    existing = {item['code']: item for item in status.get('analysis', [])}
-    configurationCodes = {item['code'] if isinstance(item, dict) else item
-                          for item in status.get('analysisConfigurations', [])}
-    # Check every collision and all models before the first live mutation.
-    for code, metadata, model, stored, path in _model_preflight():
-        if stored is None:
-            raise RuntimeError('Prepare every fixture model before analysis configuration: ' + code)
-    for item in plan:
-        name = item['configurationCode']
-        path = ROOT / 'sys/data/live/core/tm/cac' / (name + '.cac')
-        if path.exists():
-            stored = decodeConfiguration(json.loads(path.read_text(encoding = 'utf-8')), allowExecutionMode = True)
-            if {key: value for key, value in stored.items() if key != 'nnaExecutionMode'} != item['configuration']:
-                raise FileExistsError('Existing paper analysis configuration differs: ' + name)
-        elif name in configurationCodes:
-            raise RuntimeError('Registered analysis configuration has no verifiable saved file: ' + name)
-        analysis = existing.get(item['analysisCode'])
-        if analysis is not None and (analysis.get('symbol') != item['symbol']
-                                     or analysis.get('configurationCode') != name):
-            raise FileExistsError('Existing analysis identity differs: ' + item['analysisCode'])
-    for item in plan[:limit]:
-        _guard(client, symbols)
-        name = item['configurationCode']
-        if name not in configurationCodes:
-            response = client.call('addCurrencyAnalysisConfiguration',
-                                   currencyAnalysisConfigurationCode = name,
-                                   currencyAnalysisConfiguration = item['configuration'])
-            if not isinstance(response, dict) or response.get('result') is not True:
-                raise RuntimeError('Live analysis configuration creation failed: ' + name)
-        if item['analysisCode'] not in existing:
-            response = client.call('addCurrencyAnalysis', currencySymbol = item['symbol'],
-                                   currencyAnalysisCode = item['analysisCode'],
-                                   currencyAnalysisConfigurationCode = name)
-            if not isinstance(response, dict) or response.get('result') is not True:
-                raise RuntimeError('Live paper analysis creation failed: ' + item['analysisCode'])
-        emit('paper_analysis_configured', **{key: value for key, value in item.items() if key != 'configuration'},
-             intervalIDs = sorted(key for key in item['configuration'] if type(key) is int))
-    selected = plan[:limit]
-    return {'analyses': len(selected),
-            'intervalNNA': sum(item['nna']['scope'] == 'interval' for item in selected),
-            'combinedNNA': sum(item['nna']['scope'] == 'combined' for item in selected),
-            'generalIndicators': 10 * len(selected)}
-
-
-def _status(client, emit, plan):
-    status = _guard(client, [item['symbol'] for item in plan])
-    expected = {item['analysisCode']: item for item in plan}
-    items = status.get('analysis', [])
-    ready = 0
-    for item in items:
-        specification = expected.get(item.get('code'))
-        if specification is None:
-            continue
-        timestamp = item.get('latestOutputTimestamp')
-        age = time.time() - timestamp if isinstance(timestamp, (int, float)) and math.isfinite(timestamp) else None
-        complete = (item.get('status') == 'ANALYZING' and item.get('nnaReady') is True
-                    and len(item.get('nna', [])) == 1 and item.get('generalIndicatorCount') == 10
-                    and item.get('generalIndicatorsReady') == 10 and age is not None and 0 <= age <= 180
-                    and item.get('configurationCode') == specification['configurationCode'])
-        ready += int(complete)
-        emit('paper_analysis_status', **item, ready = complete, outputAgeSeconds = age)
-    result = {'expected': 50, 'found': sum(item.get('code') in expected for item in items), 'ready': ready,
-              'limitation': 'ANALYZING alone does not prove readiness. General indicators count finite fields; '
-                            'SWING can require a market reversal. Combined NNA requires eight 3m closes '
-                            'and eight finite 1m MMACD values. Fixture outputs are untrained.'}
-    emit('paper_analysis_summary', **result)
-    return result
-
-
-def run_models(client, emit, symbols, mode, limit = None):
-    """Execute one explicitly selected phase; never starts accounts or trades."""
-    plan = build_plan(symbols)
-    if limit is not None and (type(limit) is not int or not 1 <= limit <= 50):
-        raise ValueError('Paper analysis creation limit must be an integer in 1..50')
-    if mode in ('model_prepare', 'models'):
-        return _prepare_models(client, emit, [item['symbol'] for item in plan])
-    if mode in ('analysis_configure', 'analyses', 'config'):
-        return _configure(client, emit, plan, 1 if limit is None else limit)
-    if mode in ('analysis_status', 'status'):
-        return _status(client, emit, plan)
-    raise ValueError('Unknown paper model phase: ' + str(mode))
 
 
 def _read_bytes(path, maximum = 4 * 1024 * 1024):

@@ -106,7 +106,6 @@ def make_api(module, symbols=SYMBOLS):
                 'fID_kline': 'onKlineStreamReceival', 'fID_depth': 'onDepthStreamReceival',
                 'fID_aggTrade': 'onAggTradeStreamReceival', 'fID_metric': 'onMetricStreamReceival',
                 'closedOnly': subscriber == 'DATAMANAGER',
-                'paperTiming': subscriber == 'ANALYZER0',
                 'earlyAggTradeClose': subscriber == 'ANALYZER0'})
     return api, data, sent, logs, requests
 
@@ -134,7 +133,7 @@ class Pipeline:
         self.worker = modules['analyzer'].Analyzer.__new__(modules['analyzer'].Analyzer)
         subscriptions = {}
         for symbol in self.data:
-            code = 'PAPER_' + symbol
+            code = 'ANALYSIS_' + symbol
             item, ipc = make_analysis(modules['analysis'], symbol, code)
             self.items[code], self.ipcs[code] = item, ipc
             self.receipts[code] = []
@@ -265,7 +264,7 @@ def api_workload(modules):
 
 
 def analysis_workload(modules):
-    analyses = [make_analysis(modules['analysis'], 'TEST'+str(index)+'USDT', 'PAPER_BENCH'+str(index))
+    analyses = [make_analysis(modules['analysis'], 'TEST'+str(index)+'USDT', 'ANALYSIS_BENCH'+str(index))
                 for index in range(SYMBOLS)]
     inputs = [rows(T+index*60) for index in range(32)]
     gc.collect()

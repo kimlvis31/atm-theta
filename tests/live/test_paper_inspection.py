@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from live.core.inspection import paper, service
+import paper_history as paper
+from live.core.inspection import service
 from live.core.inspection.command import formatReport
 
 
@@ -57,7 +58,7 @@ class PaperInspectionTests(unittest.TestCase):
     def inspect(self, rows, start=60, end=180, decisions=None):
         module = SimpleNamespace(inspectDecisions=mock.Mock(return_value=decisions or {'status': 'ok'}))
         with (mock.patch.object(paper, '_rows', side_effect=lambda path, diagnostics: iter(copy.deepcopy(rows.get(path.name, [])))),
-              mock.patch.dict(sys.modules, {'live.core.inspection.paper_decisions': module})):
+              mock.patch.dict(sys.modules, {'paper_decision_history': module})):
             return paper.inspectPaper(Path('/checkout'), start, end)
 
     def testCoverageSeparatesFailuresSkippedMissingAndDeduplicatesSlots(self):
@@ -279,7 +280,7 @@ class PaperInspectionTests(unittest.TestCase):
     def testDecisionFailureIsIsolatedWithoutRawException(self):
         module = SimpleNamespace(inspectDecisions=mock.Mock(side_effect=RuntimeError('password=hidden')))
         with (mock.patch.object(paper, '_rows', return_value=iter([_sample(60)])),
-              mock.patch.dict(sys.modules, {'live.core.inspection.paper_decisions': module})):
+              mock.patch.dict(sys.modules, {'paper_decision_history': module})):
             report = paper.inspectPaper(Path('/checkout'), 60, 90)
         self.assertEqual(report['status'], 'ok')
         self.assertEqual(report['decisions'], {'status': 'unavailable', 'errorType': 'RuntimeError'})
@@ -303,19 +304,10 @@ class PaperInspectionTests(unittest.TestCase):
         self.assertEqual(diagnostics['invalidRows'], 1)
         self.assertEqual(diagnostics['oversizedRows'], 1)
 
-    def testPaperFailureNeverChangesMarketCheckpointCompletion(self):
-        state = service._emptyState()
-        market = {'complete': True, 'history': {}, 'outstanding_gaps': []}
-        with (mock.patch.object(service, 'inspectLogs', return_value={'coverage': {'complete': True}}),
-              mock.patch.object(service, 'inspectMarket', return_value=market),
-              mock.patch.object(service, 'inspectRuntime', return_value={}),
-              mock.patch.object(service, '_physicalLogs', return_value=0),
-              mock.patch.object(service, 'inspectPaper', side_effect=RuntimeError('password=hidden'))):
-            report, _, complete = service._scan(Path('/checkout'), 60, 120, state, 'hourly', legacyPaper=True)
-        self.assertTrue(complete)
-        self.assertEqual(report['status'], 'ok')
-        self.assertEqual(report['paper'], {'status': 'unavailable', 'errorType': 'RuntimeError'})
-        self.assertNotIn('hidden', json.dumps(report))
+    def testHistoricalReaderIsSeparateFromCollectionInspection(self):
+        import inspect
+        self.assertNotIn('legacyPaper', inspect.signature(service.inspectCollection).parameters)
+        self.assertFalse(hasattr(service, 'inspectPaper'))
 
     def testHistoricalSamplerPreservesEveryDeclaredAnalysisStatus(self):
         from paper_sampling import _status
@@ -323,11 +315,12 @@ class PaperInspectionTests(unittest.TestCase):
         for status in CurrencyAnalysisStatus:
             self.assertEqual(_status(status.value), status.value)
 
-    def testShortDisplayIncludesPaperCoverageAndRetainedDelay(self):
+    def testHistoricalJsonIncludesCoverageAndRetainedDelay(self):
         report = self.inspect({'paper_samples_19700101.jsonl': [_sample(60, 0, 70000)]}, end=90)
-        output = formatReport({'status': 'ok', 'paper': report})
-        self.assertIn('Paper stability: ok; samples=1/1', output)
-        self.assertIn('Paper delay barCloseToReceive: full-minute=1', output)
+        output = json.loads(json.dumps(report))
+        self.assertEqual(output['status'], 'ok')
+        self.assertEqual(output['coverage']['observedSamples'], 1)
+        self.assertEqual(output['latencies']['stages']['barCloseToReceive']['fullMinuteDelayCount'], 1)
 
 
 if __name__ == '__main__':

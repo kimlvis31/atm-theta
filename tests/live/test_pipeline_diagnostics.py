@@ -32,7 +32,7 @@ class PipelineDiagnosticsCheckpoint(unittest.TestCase):
     def test_event_driven_account_round_has_valid_phases_without_timer_wait(self):
         row = ('BTCUSDT', 123, 1, True, None, 3)
         state = {'deadline': 2, 'started': 2, 'snapshot': 2, 'update': 4, 'handling': 5,
-                 'legacy': False, 'timer': False, 'rows': []}
+                 'timer': False}
         with patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
              patch.object(paper_timing.diagnostics, 'observe_many') as observe, \
              patch.object(paper_timing.diagnostics, 'evidence') as evidence:
@@ -44,7 +44,7 @@ class PipelineDiagnosticsCheckpoint(unittest.TestCase):
             self.assertNotIn('account_timer_late_ms', names)
             evidence.assert_not_called()
 
-    def test_general_evaluation_getter_is_a_copy_and_paper_guard_remains(self):
+    def test_general_evaluation_getter_is_a_copy_for_arbitrary_account(self):
         account = Account.__new__(Account)
         account._Account__localID = 'GENERAL_ACCOUNT'
         account._Account__accountType = 'ACTUAL'
@@ -52,7 +52,7 @@ class PipelineDiagnosticsCheckpoint(unittest.TestCase):
         row = account.getStrategyEvaluation('BTCUSDT')
         row['timestamp'] = 999
         self.assertEqual(account.getStrategyEvaluation('BTCUSDT')['timestamp'], 1)
-        self.assertIsNone(account.getPaperStrategyEvaluation('BTCUSDT'))
+        self.assertFalse(hasattr(Account, 'getPaperStrategyEvaluation'))
 
     def test_periodic_status_excludes_only_idle_unconfigured_symbols(self):
         account = Account.__new__(Account)

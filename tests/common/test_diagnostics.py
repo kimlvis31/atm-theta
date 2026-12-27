@@ -203,6 +203,61 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(len(value.evidenceRows), 256)
         self.assertEqual(value.dropReasons['evidence_capacity'], 4)
 
+    def testLifecycleEvidencePreservesOpaqueIdentityAndHidesAccountDetails(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        trace = diagnostics.trace_id('order', 1)
+        config = diagnostics.trace_id('configuration', 1)
+        diagnostics.evidence('order_detail', trace=trace, worker='a'+trace, symbol='BTCUSDT',
+            stage='partial_fill', result='PARTIALLY_FILLED', configurationTrace=config,
+            decisionTrace=trace, analysisTrace=trace, strategyType='example_momentum',
+            requestedQuantity=10, fillQuantity=2, cumulativeFilledQuantity=2, remainingQuantity=8,
+            fillRatio=.2, tradeConfigurationCode='PRIVATE_TC', currencyAnalysisCode='PRIVATE_ANALYSIS',
+            observedAt=100, analysisTimestamp=60, attempt=1, clientOrderID='private-id')
+        self.assertFalse([p for p in value.channel.queue.packets if p['kind'] == 'evidence'])
+        value.flush()
+        batch = next(p for p in value.channel.queue.packets if p['kind'] == 'evidence_batch')
+        event = batch['records'][0]
+        self.assertEqual(event['trace'], trace)
+        self.assertEqual(event['tags']['configurationTrace'], config)
+        self.assertEqual(event['tags']['fillRatio'], .2)
+        self.assertEqual(event['tags']['result'], 'PARTIALLY_FILLED')
+        self.assertNotIn('PRIVATE_TC', repr(batch))
+        self.assertNotIn('private-id', repr(batch))
+        self.assertFalse(producer._EVIDENCE_DETAILS.intersection(event['tags']))
+
+    def testLifecycleAccountDetailsAreExplicitAndScalar(self):
+        tags = dict(requestedQuantity=10, fillQuantity=2, cumulativeFilledQuantity=2, remainingQuantity=8,
+                    fillRatio=.2, tradeConfigurationCode='USER_TC', currencyAnalysisCode='USER_ANALYSIS',
+                    configurationTrace='invalid-private-text', apiKey='secret')
+        hidden, shown = producer._evidenceTags(tags), producer._evidenceTags(tags, True)
+        self.assertEqual(hidden, {'fillRatio': .2})
+        self.assertEqual(shown['remainingQuantity'], 8)
+        self.assertEqual(shown['tradeConfigurationCode'], 'USER_TC')
+        self.assertNotIn('configurationTrace', shown)
+        self.assertNotIn('apiKey', shown)
+
+    def testLifecycleTrafficHasSeparateCapacityAndBatchedOrderPriority(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        for index in range(2050):
+            diagnostics.evidence('decision_detail', trace=diagnostics.trace_id('decision', index),
+                                 symbol='BTCUSDT', stage='evaluated')
+        for index in range(1026):
+            diagnostics.evidence('order_detail', trace=diagnostics.trace_id('order', index),
+                                 symbol='BTCUSDT', stage='request_create')
+        diagnostics.evidence('clear_risk', symbol='BTCUSDT', reason='uncertain')
+        self.assertEqual((len(value.decisionRows), len(value.lifecycleRows), len(value.evidenceRows)), (2048, 1024, 1))
+        self.assertEqual(value.dropReasons['decision_capacity'], 2)
+        self.assertEqual(value.dropReasons['lifecycle_capacity'], 2)
+        self.assertEqual(value.dropReasons['evidence_capacity'], 0)
+        value.flush()
+        batches = [p for p in value.channel.queue.packets if p['kind'] == 'evidence_batch']
+        self.assertEqual(len(batches), 48)
+        self.assertTrue(all(len(p['records']) <= 64 for p in batches))
+        self.assertEqual(batches[0]['records'][0]['name'], 'order_detail')
+        self.assertEqual(batches[-1]['records'][0]['name'], 'decision_detail')
+
     def testStatusCopiesAllowlistedBoundedSnapshots(self):
         value = producer._Producer(_channel(), 'UNIT')
         producer._producer = value
@@ -278,6 +333,7 @@ class DiagnosticsUnitTests(unittest.TestCase):
 
     def testEvidenceRetentionSeparatesAnomaliesAndRoutineInactiveSkips(self):
         value = storage.Storage.__new__(storage.Storage)
+        value.settings = diagnostics.defaultSettings()
         value._maintain, value._append, value._metadata = mock.Mock(), mock.Mock(return_value='saved'), mock.Mock()
         value.observedStart = value.observedEnd = 100
         packet = {'kind': 'evidence', 'name': 'decision_skipped', 'utc': 100,
@@ -913,6 +969,49 @@ class DiagnosticsStorageTests(unittest.TestCase):
                 'metrics': [{'name': 'analysis.elapsed_ms', 'tags': {}, 'count': 2,
                              'sum': value * 2, 'avg': value, 'p95': value, 'p99': value,
                              'max': value, 'sampleCount': 2, 'percentilesApproximate': False}]}
+
+    def testLifecycleStorageInspectionAndCliKeepFullCountsBeyondDetailCap(self):
+        from common.diagnostics import cli
+        value = self.makeStorage()
+        now = time.time()
+        common = dict(kind='evidence', utc=now, process='TRADEMANAGER', repeatCount=1)
+        rows = [dict(common, name='decision_detail', trace=diagnostics.trace_id('decision', index),
+                     tags=dict(worker='opaque', symbol='BTCUSDT', stage='evaluated', reason='no_signal'))
+                for index in range(2050)]
+        orderTrace = diagnostics.trace_id('order', 1)
+        rows.extend([dict(common, name='order_detail', trace=orderTrace,
+                          tags=dict(worker='opaque', symbol='BTCUSDT', stage='partial_fill',
+                                    result='PARTIALLY_FILLED', fillRatio=.5, remainingQuantity=10,
+                                    configurationTrace=diagnostics.trace_id('configuration', 1))),
+                     dict(common, name='configuration_switch', tags=dict(stage='before', reason='configuration_requested')),
+                     dict(common, name='configuration_switch', tags=dict(stage='after', reason='configuration_loaded')),
+                     dict(common, name='clear_risk', tags=dict(reason='uncertain'))])
+        for index in range(0, len(rows), 64):
+            self.assertTrue(value.write(dict(kind='evidence_batch', records=rows[index:index+64])))
+        value.finish()
+        report = diagnostics.inspect(self.root, 'live', now-1, now+1)
+        self.assertEqual(report['lifecycleSummary']['decisionObservations'], 2050)
+        self.assertEqual(report['lifecycleSummary']['configurationChanges'], 1)
+        self.assertEqual(report['lifecycleSummary']['ordersObserved'], 1)
+        self.assertTrue(report['evidenceDisplay']['truncated'])
+        self.assertEqual(report['evidenceDisplay']['omittedRecords']['decision'], 2)
+        self.assertNotIn('evidence_output_truncated', report['errors'])
+        self.assertEqual(report['health']['producerDropped'], 0)
+        self.assertTrue(report['evidenceCounts']['exact'])
+        order = next(row for row in report['evidence'] if row['name'] == 'order_detail')
+        self.assertEqual(order['tags']['fillRatio'], .5)
+        self.assertNotIn('remainingQuantity', order['tags'])
+        self.assertTrue(any(row['name'] == 'clear_risk' for row in report['evidence']))
+        # Real CLI JSON performs a fresh read through the shared inspection API.
+        output, _ = cli.runDiagnostics(self.root, 'live', ['--json', '--full'])
+        document = json.loads(output)
+        self.assertEqual(document['lifecycleSummary']['decisionObservations'], 2050)
+        self.assertEqual(document['lifecycleSummary']['configurationChanges'], 1)
+        self.assertTrue(any(row['name'] == 'order_detail' for row in document['evidence']))
+        self.assertTrue(any(row['name'] == 'decision_detail' for row in document['evidence']))
+        compact = cli.compact(document)
+        self.assertEqual(compact['lifecycleSummary']['decisionObservations'], 2050)
+        self.assertTrue(any(row['name'] == 'clear_risk' for row in compact['evidence']))
 
     def testStorageFailureIsContainedAndCounted(self):
         value = self.makeStorage()

@@ -570,7 +570,7 @@ class ArchiveFilesystemTests(unittest.TestCase):
 
     def testRealCompressedPaperReaderAndPlainLegacyDiscovery(self):
         import json
-        from live.core.inspection.paper import _rows
+        from paper_history import _rows
         path = self.directory/'paper_samples_20261212.jsonl.zst'
         value = {'schemaVersion': 1, 'event': 'paper_inspection_sample', 'epoch': 60}
         path.write_bytes(archive.compress_bytes((json.dumps(value)+'\n').encode()))

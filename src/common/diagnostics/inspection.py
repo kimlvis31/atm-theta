@@ -328,6 +328,50 @@ def assess(report):
     return report
 
 
+class LifecycleAccumulator:
+    """Count the scanned window before bounded detail presentation."""
+    def __init__(self):
+        self.stages, self.orders = {}, set()
+        self.decisions, self.switches, self.records = 0, 0, 0
+        self.orderCountExact, self.stageCountsExact = True, True
+
+    def feed(self, event):
+        name, tags = event.get('name'), event.get('tags', {})
+        if name not in ('order_detail', 'decision_detail', 'configuration_switch'):
+            return
+        self.records += 1
+        count = event.get('repeatCount', 1)
+        key = name+':'+str(tags.get('stage', 'unknown'))+':'+str(tags.get('reason', 'unspecified'))
+        if key not in self.stages and len(self.stages) >= 256:
+            key = 'other_lifecycle_stages'
+            self.stageCountsExact = False
+        self.stages[key] = self.stages.get(key, 0)+count
+        if name == 'order_detail' and event.get('trace'):
+            identity = (event.get('process'), tags.get('worker'), event['trace'])
+            if identity in self.orders or len(self.orders) < 16384:
+                self.orders.add(identity)
+            else:
+                self.orderCountExact = False
+        self.decisions += count if name == 'decision_detail' else 0
+        if (name == 'configuration_switch' and tags.get('stage') == 'after'
+                and tags.get('reason') == 'configuration_loaded'):
+            self.switches += count
+
+    def result(self):
+        return {'ordersObserved': len(self.orders), 'orderCountExact': self.orderCountExact,
+                'decisionObservations': self.decisions, 'configurationChanges': self.switches,
+                'recordsScanned': self.records, 'stages': dict(self.stages), 'stageCountsExact': self.stageCountsExact,
+                'detailField': 'evidence', 'correlation': 'trace, worker, configurationTrace, analysisTrace, decisionTrace',
+                'semantics': 'all scanned requested-window records before detail caps; window boundaries and input loss may clip lifecycles'}
+
+
+def lifecycleSummary(events):
+    state = LifecycleAccumulator()
+    for event in events:
+        state.feed(event)
+    return state.result()
+
+
 def inspect(root, mode, start = None, end = None, *, level = None, unresolved = False,
             recovery = False, process = None, metric = None):
     """Return UTC epoch-second [start,end) windows; empty data is unavailable.
@@ -338,7 +382,7 @@ def inspect(root, mode, start = None, end = None, *, level = None, unresolved = 
     if mode not in ('live', 'research'):
         raise ValueError('diagnostics mode must be live or research')
     from .storage import readInspection
-    report = assess(readInspection(Path(root), mode, start, end))
+    report = assess(readInspection(Path(root), mode, start, end, process=process))
     from .rules import LEVELS
     levels = {str(value).upper() for value in (level if isinstance(level, (tuple, list, set)) else [level])} if level else None
     if levels and not levels.issubset(LEVELS):
@@ -352,6 +396,9 @@ def inspect(root, mode, start = None, end = None, *, level = None, unresolved = 
                              if (not levels or row['level'] in levels) and (not process or row.get('process') == process)]
     report['metrics'] = [row for row in report.get('metrics', [])
                          if (not process or row.get('process') == process) and (not metric or row.get('name') == metric)]
+    report['evidence'] = [row for row in report.get('evidence', [])
+                          if not process or row.get('process') == process]
+    report.setdefault('lifecycleSummary', lifecycleSummary(report['evidence']))
     report['filters'] = {'level': sorted(levels) if levels else [], 'unresolved': unresolved,
                          'recovery': recovery, 'process': process, 'metric': metric}
     return report

@@ -175,7 +175,7 @@ class CurrencyAnalysis:
         self.__disposed                          = False
         self.__pending                           = pending
         diagnosticMode = _diagnosticsEnabled()
-        self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') or diagnosticMode else None
+        self.__paperTimings                      = {} if diagnosticMode else None
         self.__diagnosticComputeTotals           = [0, 0, time.perf_counter_ns()+60000000000, 0] if diagnosticMode else None
         self.__nnaObservations                   = {}
         self.__nnaDiagnosticActive               = diagnosticMode
@@ -841,7 +841,7 @@ class CurrencyAnalysis:
                     paperTimings = self.__paperTimings = {}
                 if getattr(self, '_CurrencyAnalysis__diagnosticComputeTotals', None) is None:
                     self.__diagnosticComputeTotals = [0, 0, time.perf_counter_ns()+60000000000, 0]
-            elif not self.__currencyAnalysisCode.startswith('PAPER_'):
+            else:
                 paperTimings = self.__paperTimings = None
                 self.__diagnosticComputeTotals = None
         if paperEarlyClose and (target != 'aggTrade' or not stream_closed):
@@ -1191,7 +1191,7 @@ class CurrencyAnalysis:
             #[2-1]: Queue
             aTargetTS = aQueue.popleft()
             paperSample = paperTimings.get(aTargetTS) if paperTimings is not None else None
-            if paperSample is not None and not caCode.startswith('PAPER_') and not _diagnosticsEnabled():
+            if paperSample is not None and not _diagnosticsEnabled():
                 # A queued sample must not attach diagnostics after the channel was disabled.
                 paperSample = None
             paperStart_ns = time.perf_counter_ns() if paperSample is not None else None

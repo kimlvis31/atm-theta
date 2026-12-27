@@ -36,7 +36,6 @@ class CollectionInspectionTests(unittest.TestCase):
                 ('_saveState', self.save), ('_physicalLogs', mock.Mock(return_value=1000)),
                 ('inspectMarket', self.marketScan),
                 ('inspectLogs', mock.Mock(side_effect=lambda *args: copy.deepcopy(self.logs))),
-                ('inspectPaper', mock.Mock(return_value={'status': 'unavailable'})),
                 ('inspectRuntime', mock.Mock(side_effect=lambda *args: copy.deepcopy(self.runtime)))):
             patch = mock.patch.object(service, name, value)
             patch.start()
@@ -65,12 +64,12 @@ class CollectionInspectionTests(unittest.TestCase):
                 'coverage': {'accounts': {'complete': True, 'observedRows': 1, 'expectedRows': 1},
                              'analyses': {'complete': False, 'reason': 'status_not_observed'}}}
         with mock.patch.object(service, 'inspectDiagnostics', return_value={'status': 'available', 'liveStatus': live}):
-            report = self.inspect(now=10031, legacyPaper=False)
-        service.inspectPaper.assert_not_called()
+            report = self.inspect(now=10031)
+        self.assertFalse(hasattr(service, 'inspectPaper'))
         self.assertTrue(report['checkpoint']['advanced'])
         self.assertEqual(report['status'], 'ok')
         self.assertEqual(report['live']['status'], 'partial')
-        self.assertEqual(report['paper']['status'], 'not_requested')
+        self.assertNotIn('paper', report)
         output = formatReport(report)
         self.assertIn('Live accounts/analysis: partial', output)
         self.assertIn('status_not_observed', output)
@@ -82,11 +81,10 @@ class CollectionInspectionTests(unittest.TestCase):
         self.assertFalse(report['live']['coverage']['accounts']['complete'])
         self.assertTrue(report['checkpoint']['advanced'])
 
-    def testDefaultInspectionStillIncludesHistoricalPaperEvidence(self):
-        service.inspectPaper.return_value = {'status': 'ok', 'coverage': {'observedSamples': 1}}
+    def testDefaultInspectionUsesGeneralDiagnosticsOnly(self):
         report = self.inspect(now=10031)
-        service.inspectPaper.assert_called_once()
-        self.assertEqual(report['paper']['coverage']['observedSamples'], 1)
+        self.assertNotIn('paper', report)
+        self.assertFalse(hasattr(service, 'inspectPaper'))
 
     def testHourlyCheckpointIsIndependentAndClosesAtHour(self):
         self.inspect(now=10031)

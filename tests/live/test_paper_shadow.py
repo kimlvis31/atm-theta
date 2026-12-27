@@ -16,7 +16,7 @@ SYMBOL = 'SHADOWUSDT'
 MODULE = 'live.core.trading.paper.account_virtual_server'
 
 
-def make_account(localID='ATM_PAPER_01', count=1, active=0):
+def make_account(localID='ORDINARY_VIRTUAL', count=1, active=0, independent_shadow=False):
     """Reusable fixture for the separate supervisor performance coverage."""
     symbols = [SYMBOL] + ['SHADOW' + str(index) + 'USDT' for index in range(1, count)]
     precisions = {'quantity': 3, 'price': 4, 'quote': 8}
@@ -33,6 +33,11 @@ def make_account(localID='ATM_PAPER_01', count=1, active=0):
     account = VirtualAccount({'print_Update': True, 'print_Warning': True, 'print_Error': True},
                              currencies, localID,
                              {'USDT': {'crossWalletBalance': 1000000.0}}, positions)
+    if independent_shadow:
+        from live.core.trading.paper.account_shadow_stream import PaperAccountShadow
+        account._VirtualAccount__shadow = PaperAccountShadow(
+            localID, account._VirtualAccount__assets, account._VirtualAccount__positions,
+            account._VirtualAccount__logger)
     for symbol in symbols:
         account.onKlineStreamReceival(symbol, kline())
     return account
@@ -62,7 +67,14 @@ def order(account, client='test-order', kind='LIMIT', price=90.0, side='BUY', qu
 
 
 class PaperShadowTests(unittest.TestCase):
+    @staticmethod
+    def make_account(*args, **kwargs):
+        return make_account(*args, independent_shadow=True, **kwargs)
+
     def setUp(self):
+        diagnostics = patch('common.diagnostics.enabled', return_value=False)
+        diagnostics.start()
+        self.addCleanup(diagnostics.stop)
         self.random = patch(MODULE + '.random.randint', return_value=0)
         self.partial = patch(MODULE + '.random.random', return_value=0.9)
         self.random.start()
@@ -77,13 +89,16 @@ class PaperShadowTests(unittest.TestCase):
         self.assertEqual(result['mismatches'], 0, result)
         return result
 
-    def test_only_three_paper_accounts_activate(self):
-        for localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
-            self.assertIsNotNone(make_account(localID)._VirtualAccount__shadow)
-        self.assertIsNone(make_account('OTHER')._VirtualAccount__shadow)
+    def test_diagnostics_toggle_applies_to_every_virtual_account(self):
+        from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
+        for localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03', 'ORDINARY_VIRTUAL'):
+            with patch('common.diagnostics.enabled', return_value=False):
+                self.assertIsNone(make_account(localID)._VirtualAccount__shadow)
+            with patch('common.diagnostics.enabled', return_value=True):
+                self.assertIsInstance(make_account(localID)._VirtualAccount__shadow, VirtualAccountDiagnostics)
 
     def test_order_cancel_config_and_transfer(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         self.assertParity(account)
         account.updateMarginType(SYMBOL, 'CROSSED', 'margin')
@@ -99,7 +114,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertEqual(account._VirtualAccount__shadow.counts['order_events'], 2)
 
     def test_partial_then_full_fill_and_close(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         order(account, price=98.0)
         account.process()
@@ -117,7 +132,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertParity(account)
 
     def test_baseline_outputs_and_random_sequence_unchanged(self):
-        baseline, observed = make_account(), make_account()
+        baseline, observed = self.make_account(), self.make_account()
         baseline._VirtualAccount__shadow = None
         for account in (baseline, observed):
             order(account, kind='MARKET')
@@ -129,7 +144,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertParity(observed)
 
     def test_new_symbol_metadata_and_mark_are_source_driven(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         currency = deepcopy(account._VirtualAccount__currencies[SYMBOL])
         account._VirtualAccount__currencies['ADDEDUSDT'] = currency
@@ -139,20 +154,20 @@ class PaperShadowTests(unittest.TestCase):
         self.assertParity(account)
 
     def test_failed_stream_and_delist_cannot_claim_pass(self):
-        account = make_account(active=1)
+        account = self.make_account(active=1)
         bridge = account._VirtualAccount__shadow
         with patch.object(bridge.shadow, 'onEvent', side_effect=RuntimeError('private data')):
             account.updateLeverage(SYMBOL, 7, 'leverage')
             account.process()
         self.assertTrue(bridge.failed)
         self.assertEqual(force_compare(account)['status'], 'invalid')
-        account = make_account(active=1)
+        account = self.make_account(active=1)
         account._VirtualAccount__currencies[SYMBOL]['info_server']['status'] = 'REMOVED'
         account.process()
         self.assertEqual(force_compare(account)['status'], 'invalid')
 
     def test_liquidation_emits_source_position_and_wallet(self):
-        account = make_account(active=1)
+        account = self.make_account(active=1)
         account.onKlineStreamReceival(SYMBOL, kline(low=70.0))
         account.process()
         self.assertEqual(account.getPositions()[0]['positionAmt'], 0)
@@ -160,7 +175,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertParity(account)
 
     def test_unexpected_public_hook_failure_keeps_authoritative_result(self):
-        baseline, observed = make_account(), make_account()
+        baseline, observed = self.make_account(), self.make_account()
         baseline._VirtualAccount__shadow = None
         for account in (baseline, observed):
             order(account, kind='MARKET')
@@ -171,7 +186,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertEqual(force_compare(observed)['status'], 'invalid')
 
     def test_dropped_source_event_stays_a_mismatch(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         self.assertParity(account)
         bridge = account._VirtualAccount__shadow
@@ -186,7 +201,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertEqual(second['status'], 'mismatch')
 
     def test_aggregate_diagnostics_do_not_expose_payload(self):
-        account = make_account()
+        account = self.make_account()
         bridge = account._VirtualAccount__shadow
         records = []
         bridge.logger = lambda **kwargs: records.append(kwargs)
@@ -203,7 +218,7 @@ class PaperShadowTests(unittest.TestCase):
         self.assertNotIn('1000000', text)
 
     def test_order_status_counts_and_engine_window_deltas(self):
-        account = make_account()
+        account = self.make_account()
         bridge = account._VirtualAccount__shadow
         account.process()
         order(account, price=98.0)
@@ -240,7 +255,7 @@ class PaperShadowTests(unittest.TestCase):
             self.assertEqual(records[-1]['counts']['stream_invalidations'], 0)
 
     def test_actual_virtual_account_logger_receives_small_message(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         bridge = account._VirtualAccount__shadow
         bridge.nextLog = 0
@@ -255,7 +270,7 @@ class PaperShadowTests(unittest.TestCase):
     def test_silent_engine_invalidation_never_reseeds_from_comparison(self):
         for event in ({'e': 'STREAM_GAP'}, {'e': 'ACCOUNT_UPDATE', 'E': 1, 'T': 1}):
             with self.subTest(event=event['e']):
-                account = make_account()
+                account = self.make_account()
                 account.process()
                 bridge = account._VirtualAccount__shadow
                 bridge.shadow.onEvent(event)
@@ -270,7 +285,7 @@ class PaperShadowTests(unittest.TestCase):
                 self.assertTrue(bridge.failed)
 
     def test_missing_state_raises_warning_summary(self):
-        account = make_account()
+        account = self.make_account()
         account.process()
         bridge = account._VirtualAccount__shadow
         records = []

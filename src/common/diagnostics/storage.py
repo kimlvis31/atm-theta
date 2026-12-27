@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import datetime
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -349,6 +350,14 @@ class Storage:
                 'resources': bucket.get('resources', {})}
 
     def write(self, packet):
+        if packet.get('kind') == 'evidence_batch':
+            records = packet.get('records')
+            if (not isinstance(records, list) or not 1 <= len(records) <= 64 or
+                    any(type(row) is not dict or row.get('kind') != 'evidence' for row in records)):
+                return False
+            # Every child still passes the normal scalar/privacy allowlist.
+            saved = [self.write(row) for row in records]
+            return all(saved)
         try:
             self._maintain()
             observed = packet.get('utc')
@@ -356,7 +365,7 @@ class Storage:
                 self.observedStart = min(self.observedStart, observed)
                 self.observedEnd = max(self.observedEnd, observed)
             if packet.get('kind') in ('status', 'evidence'):
-                from .producer import _name, _statusValue, _tags, _EVIDENCE_NUMBERS, _TRACE
+                from .producer import _name, _statusValue, _evidenceTags, _TRACE
                 if _name(packet.get('name')) is None:
                     return False
                 safe = {key: packet[key] for key in ('kind', 'name', 'utc', 'process', 'pid', 'instance', 'slot', 'sequence')
@@ -368,10 +377,7 @@ class Storage:
                     safe['snapshot'] = snapshot if isinstance(snapshot, str) and _TRACE.fullmatch(snapshot) else None
                     safe['rows'] = [_statusValue(row) for row in packet.get('rows', [])[:50] if type(row) is dict]
                 else:
-                    safe['tags'] = _tags(packet.get('tags', {}))
-                    safe['tags'].update((key, value) for key, value in packet.get('tags', {}).items()
-                                         if key in _EVIDENCE_NUMBERS and type(value) in (int, float)
-                                         and math.isfinite(value) and abs(value) <= 1e100)
+                    safe['tags'] = _evidenceTags(packet.get('tags', {}), self.settings.get('accountDetails', False))
                     trace = packet.get('trace')
                     safe['trace'] = trace if isinstance(trace, str) and _TRACE.fullmatch(trace) else None
                     safe.update({key: packet[key] for key in ('repeatCount', 'firstUtc', 'lastUtc')
@@ -539,7 +545,7 @@ def _describeMetric(metric):
         metric['totalRateBasis'] = 'sum_of_values_per_denominator_s'
 
 
-def readInspection(root, mode, start, end):
+def readInspection(root, mode, start, end, *, process=None):
     now = time.time()
     start = now - 3600 if start is None else float(start)
     end = now if end is None else float(end)
@@ -564,7 +570,12 @@ def readInspection(root, mode, start, end):
     from .inspection import FrequencyAccumulator, LiveStatusAccumulator
     frequencies = FrequencyAccumulator()
     liveStatus = LiveStatusAccumulator()
+    from .inspection import LifecycleAccumulator
+    lifecycle = LifecycleAccumulator()
+    evidenceHeaps = {name: [] for name in ('decision', 'order', 'anomaly')}
+    evidenceOmitted = dict.fromkeys(evidenceHeaps, 0)
     dropped = 0
+    dropReasons = {}
     scanned = 0
     try:
         directories = sorted((path for path in base.iterdir() if _RUN.fullmatch(path.name)
@@ -615,6 +626,11 @@ def readInspection(root, mode, start, end):
             kind = packet.get('kind')
             if kind == 'summary':
                 dropped += packet.get('dropped', 0)
+                for reason, count in packet.get('dropReasons', {}).items():
+                    if (reason in ('series_capacity', 'lock_contention', 'transport', 'evidence_capacity',
+                                   'status_capacity', 'lifecycle_capacity', 'decision_capacity')
+                            and type(count) is int and count >= 0):
+                        dropReasons[reason] = dropReasons.get(reason, 0)+count
                 for metric in packet.get('metrics', []):
                     key = _metricKey(packet.get('process'), metric)
                     if directory == primary and (key in currentMetrics or len(currentMetrics) < _MAX_SERIES):
@@ -633,16 +649,25 @@ def readInspection(root, mode, start, end):
             elif kind == 'status':
                 liveStatus.feed(packet, directory.name)
             elif kind == 'evidence':
+                if process and packet.get('process') != process:
+                    continue
                 packet['run'] = directory.name
                 result['evidenceCounts']['records'] += 1
                 result['evidenceCounts']['observations'] += packet.get('repeatCount', 1)
                 if packet.get('repeatCount', 1) > 1:
                     result['evidenceCounts']['eventTimeExact'] = False
-                result['evidence'].append(packet)
-                if len(result['evidence']) > 256:
-                    result['evidence'].sort(key=lambda row: row.get('utc', 0))
-                    result['evidence'].pop(0)
-                    errors.add('evidence_output_truncated')
+                lifecycle.feed(packet)
+                from .producer import _LIFECYCLE
+                name = packet.get('name')
+                group = ('decision' if name == 'decision_detail' else 'order' if name in _LIFECYCLE else 'anomaly')
+                capacity = 2048 if group == 'decision' else 1024 if group == 'order' else 256
+                rows = evidenceHeaps[group]
+                item = (packet.get('utc', 0), scanned, packet)
+                if len(rows) < capacity:
+                    heapq.heappush(rows, item)
+                else:
+                    heapq.heappushpop(rows, item)
+                    evidenceOmitted[group] += 1
             elif kind in ('incident', 'recovery'):
                 packet['run'] = directory.name
                 frequencies.feed(packet)
@@ -668,12 +693,18 @@ def readInspection(root, mode, start, end):
     result['resources'].sort(key = lambda item: item.get('utc', 0))
     result['incidents'].sort(key = lambda item: item.get('utc', 0))
     result['eventFrequencies'] = frequencies.result()
-    result['evidence'].sort(key=lambda row: row.get('utc', 0))
+    result['evidence'] = [item[2] for rows in evidenceHeaps.values() for item in rows]
+    result['evidence'].sort(key=lambda row: (row.get('utc', 0), row.get('sequence', 0)))
+    result['lifecycleSummary'] = lifecycle.result()
+    result['evidenceDisplay'] = {'truncated': any(evidenceOmitted.values()), 'omittedRecords': evidenceOmitted,
+                                 'capacities': {'decision': 2048, 'order': 1024, 'anomaly': 256},
+                                 'semantics': 'detail display cap only; summary counts include all scanned records'}
     result['liveStatus'] = liveStatus.result(end)
     if mode == 'live' and result['liveStatus']['status'] != 'available':
         result['coverage'].append({'status': result['liveStatus']['status'], 'reason': 'live_status_coverage_incomplete'})
     result['bottlenecks'] = _bottlenecks(result['metrics'])
     result['health'] = {'recordsRead': scanned, 'producerDropped': dropped,
+                        'producerDropReasons': dropReasons,
                         'producerDropSemantics': 'lost_observations_or_incidents_plus_failed_envelopes',
                         'storageDropped': sum(item.get('storageDropped', 0) for item in result['runs']),
                         'unresolvedIncidents': sum(item.get('unresolvedCount', 0) for item in result['runs'])}
@@ -726,6 +757,8 @@ def readInspection(root, mode, start, end):
                                              'resources': {'previous': baselineResources, 'current': resourcePeaks}})
         except (OSError, ValueError, TypeError):
             errors.add('baseline_unavailable')
+    if result.get('lifecycleSummary'):
+        result['lifecycleSummary']['inputComplete'] = not (errors or dropped or result['health']['storageDropped'])
     result['errors'] = sorted(errors)
     if result['comparison']['status'] == 'unavailable':
         result['comparison']['reason'] = 'no_previous_run_or_comparable_recorded_baseline'

@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from live.core.inspection import paper_decisions as decisions
+import paper_decision_history as decisions
 
 
 START = int(datetime(2026, 11, 29, tzinfo=timezone.utc).timestamp())

@@ -219,19 +219,14 @@ class AccountShadowStream:
                 lastComparisonAge_s=None if self._lastComparison is None else max(0, now-self._lastComparison))
             return result
 
-    def registerMeasurementOrder(self, clientOrderId, *, strategyID, symbol, sent_ms=None, action=None):
+    def registerOrder(self, clientOrderId, *, symbol, sent_ms=None, action=None):
         with self._lock:
-            return self._measurementFills.register(clientOrderId, strategyID=strategyID,
+            return self._measurementFills.register(clientOrderId,
                                                    symbol=symbol, sent_ms=sent_ms, action=action)
 
-    def recordMeasurementResponse(self, clientOrderId, received_ms, *, observed=True, outcome=None):
+    def recordOrderResponse(self, clientOrderId, received_ms, *, observed=True, outcome=None):
         with self._lock:
             self._measurementFills.response(clientOrderId, received_ms, observed=observed, outcome=outcome)
-
-    def measurementCheckpoint(self):
-        """Independent anonymized checkpoint; no account or order identifiers."""
-        with self._lock:
-            return self._measurementFills.checkpoint()
 
     def budgetDeferred(self):
         return self._clock() < self._deferUntil
@@ -281,19 +276,6 @@ class AccountShadowStream:
             except Exception:
                 with self._lock:
                     self._total['loggerErrors'] += 1
-            if due or summary:
-                with self._lock:
-                    measurement, checkpoint = self._measurementFills.pendingSummary()
-                if (measurement['orders'] or (checkpoint['registeredOrders'] and
-                        (measurement['streamGapDelta'] or measurement['rejectedRegistrationDelta']))):
-                    try:
-                        self._log('TwoSymbolMeasurement ' + json.dumps(measurement, sort_keys=True))
-                    except Exception:
-                        with self._lock:
-                            self._total['loggerErrors'] += 1
-                    else:
-                        with self._lock:
-                            self._measurementFills.commitSummary(checkpoint)
         with self._lock:
             self._lastLoggedStatus = status
             if due or summary:

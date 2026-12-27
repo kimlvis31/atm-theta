@@ -159,27 +159,6 @@ def formatReport(report):
         lines.append('GPU %s runtime snapshot: utilization=%s%%, memory=%s/%s MiB, temperature=%s C' %
                      (device.get('index'), device.get('utilizationPercent'), device.get('memoryUsedMiB'),
                       device.get('memoryTotalMiB'), device.get('temperatureC')))
-    paper = report.get('paper')
-    if isinstance(paper, dict) and paper.get('status') != 'not_requested':
-        coverage = paper.get('coverage', {})
-        lines.append('Paper stability: %s; samples=%s/%s, missing=%s, failed=%s, skipped=%s' %
-                     (paper.get('status', 'unavailable'), coverage.get('observedSamples', 0),
-                      coverage.get('expectedSamples', '?'), coverage.get('missingSamples', '?'),
-                      coverage.get('failedSamples', '?'), coverage.get('skippedSamples', '?')))
-        for account, row in paper.get('accounts', {}).items():
-            metrics = row.get('metrics', {})
-            opened = metrics.get('nOpenPositions', {})
-            lines.append('  %s: observed=%s, open positions=%s -> %s, pending symbols=%s' %
-                         (account, row.get('observations', 0), opened.get('first'), opened.get('last'),
-                          ','.join(sorted(row.get('pendingSymbols', {}))) or 'none observed'))
-        for name, timing in paper.get('latencies', {}).get('stages', {}).items():
-            if timing.get('fullMinuteDelayCount', 0):
-                worst = timing.get('worst') or {}
-                lines.append('  Paper delay %s: full-minute=%s, max=%sms, symbol=%s, time=%s, recoveries=%s' %
-                             (name, timing['fullMinuteDelayCount'], timing.get('max'),
-                              worst.get('symbol'), _when(worst['epoch']) if type(worst.get('epoch')) in (int, float) else '?',
-                              timing.get('recoveries', 0)))
-        lines.append('  Paper decisions: ' + str(paper.get('decisions', {}).get('status', 'unavailable')))
     issues = report.get('issues', [])
     lines.append('Issues: ' + str(len(issues)) + '; outstanding gap groups: ' + str(len(market.get('outstanding_gaps', []))))
     for gap in market.get('outstanding_gaps', [])[:15]:

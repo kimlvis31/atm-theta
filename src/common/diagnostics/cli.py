@@ -44,7 +44,9 @@ def compact(report, maxBytes = 32768):
               'filters': report.get('filters', {}), 'frequencies': report.get('frequencies', [])[:30],
               'sensorCoverage': report.get('sensorCoverage', [])[:16],
               'metrics': [], 'incidents': [], 'resources': {},
-              'evidence': report.get('evidence', [])[-30:],
+              'evidence': [],
+              'lifecycleSummary': report.get('lifecycleSummary', {}),
+              'evidenceDisplay': report.get('evidenceDisplay', {}),
               'evidenceCounts': report.get('evidenceCounts', {}),
               'liveStatus': {key: value for key, value in report.get('liveStatus', {}).items()
                              if key not in ('accounts', 'analyses', 'accountSummary')},
@@ -52,6 +54,12 @@ def compact(report, maxBytes = 32768):
               'comparison': {'status': report.get('comparison', {}).get('status', 'unavailable')},
               'percentiles': 'maximum of per-window bounded sample percentiles; not the whole-period percentile',
               'legacyCountsCombined': False}
+    from .producer import _LIFECYCLE
+    evidence = report.get('evidence', [])
+    # Compact display retains anomaly priority; --json --full exposes retained lifecycle detail.
+    routine = [row for row in evidence if row.get('name') in _LIFECYCLE]
+    anomalies = [row for row in evidence if row.get('name') not in _LIFECYCLE]
+    result['evidence'] = routine[-30:] + anomalies[-30:]
     live = report.get('liveStatus', {})
     result['liveStatus']['accountSummary'] = list(live.get('accountSummary', []))
     result['liveStatus']['accounts'] = [{**row, 'positions': dict(list(row.get('positions', {}).items())[:50])}
@@ -64,7 +72,7 @@ def compact(report, maxBytes = 32768):
                                  'accounts': len(live.get('accounts', [])),
                                  'analyses': len(live.get('analyses', [])),
                                  'positions': sum(len(row.get('positions', {})) for row in live.get('accounts', []))}
-    if (len(report.get('evidence', [])) > 30 or len(live.get('accounts', [])) > 50 or
+    if (len(result['evidence']) < len(report.get('evidence', [])) or len(live.get('accounts', [])) > 50 or
             len(live.get('analyses', [])) > 50 or any(len(row.get('positions', {})) > 50 for row in live.get('accounts', []))):
         result['truncated'] = True
     if len(report.get('metrics', [])) > 100 or len(report.get('incidents', [])) > 30 or len(report.get('frequencies', [])) > 30:

@@ -6,8 +6,6 @@ from live.core.trading.accounts.account_shadow import AccountShadow
 
 
 class PaperAccountShadow:
-    ACCOUNTS = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
-
     def __init__(self, localID, assets, positions, logger):
         self.localID = localID
         self.logger = logger

@@ -50,6 +50,29 @@ class DiagnosticsCLITests(unittest.TestCase):
         self.assertFalse(result['coverage']['analyses']['complete'])
         self.assertFalse(result['coverage']['accounts']['complete'])
 
+    def testLifecycleJsonSummaryAndCompactRiskPriority(self):
+        from common.diagnostics.inspection import lifecycleSummary
+        trace = 'a'*24
+        events = [dict(kind='evidence', name='order_detail', trace=trace, repeatCount=1,
+                       tags=dict(worker='opaque', stage='partial_fill', fillRatio=.5,
+                                 configurationTrace='b'*24, result='PARTIALLY_FILLED')),
+                  dict(kind='evidence', name='decision_detail', repeatCount=3,
+                       tags=dict(stage='evaluated', reason='no_signal')),
+                  dict(kind='evidence', name='configuration_switch', repeatCount=1,
+                       tags=dict(stage='after', reason='configuration_loaded'))]
+        summary = lifecycleSummary(events)
+        self.assertEqual((summary['ordersObserved'], summary['decisionObservations'], summary['configurationChanges']),
+                         (1, 3, 1))
+        risk = dict(name='clear_risk', tags=dict(reason='uncertain'))
+        report = cli.compact({'status': 'available', 'evidence': [risk]+events*40,
+                              'lifecycleSummary': summary})
+        self.assertEqual(report['lifecycleSummary']['ordersObserved'], 1)
+        self.assertIn(risk, report['evidence'])
+        self.assertTrue(report['truncated'])
+        output = json.loads(json.dumps(report, allow_nan=False))
+        details = [event for event in output['evidence'] if event['name'] == 'order_detail']
+        self.assertEqual(details[0]['tags']['fillRatio'], .5)
+
     def testCompactEvidenceRetainsCountsAndPlainNumericContext(self):
         report = cli.compact({'status': 'available', 'evidenceCounts': {'records': 100, 'observations': 500, 'exact': True},
             'evidence': [{'name': 'decision_skipped', 'utc': index, 'repeatCount': 5,
@@ -221,7 +244,6 @@ class DiagnosticsCLITests(unittest.TestCase):
             stack.enter_context(mock.patch.object(service, 'inspectLogs', return_value = {'coverage': {'complete': True}}))
             stack.enter_context(mock.patch.object(service, 'inspectMarket', return_value = {'complete': True}))
             runtime = stack.enter_context(mock.patch.object(service, 'inspectRuntime', return_value = {}))
-            stack.enter_context(mock.patch.object(service, 'inspectPaper', return_value = {}))
             stack.enter_context(mock.patch.object(service, '_runtimeDelta'))
             stack.enter_context(mock.patch.object(service, '_snapshot', return_value = {}))
             stack.enter_context(mock.patch.object(service, '_compare', return_value = ({}, {})))

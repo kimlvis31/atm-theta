@@ -94,116 +94,57 @@ class WalletReflectionTests(unittest.TestCase):
         self.assertFalse(any(call.args[0].startswith('WalletReflection ') for call in log.call_args_list))
 
 
-class MeasurementFillTests(unittest.TestCase):
+class FillObservationTests(unittest.TestCase):
     @staticmethod
     def fill(trade=1, **fields):
-        order = dict(c='PRIVATE_ORDER', s='XRPUSDT', x='TRADE', t=trade,
+        order = dict(c='PRIVATE_ORDER', s='BTCUSDT', x='TRADE', t=trade,
                      X='PARTIALLY_FILLED', m=True, n='0.001', N='USDT',
                      rp='0.02', l='2', z='2')
         order.update(fields)
         return dict(e='ORDER_TRADE_UPDATE', E=1000, o=order)
 
-    def registered(self, **kwargs):
-        observer = MeasurementFills(**kwargs)
-        self.assertTrue(observer.register('PRIVATE_ORDER', strategyID='two_symbol_measurement',
-                                          symbol='XRPUSDT', sent_ms=900))
-        return observer
-
-    def test_account_isolation_attribution_dedup_and_anonymous_checkpoint(self):
-        observer = self.registered()
+    def test_account_isolation_and_duplicate_classifications_are_anonymous(self):
+        observer = MeasurementFills()
         other = MeasurementFills()
-        event = self.fill()
-        for target in (observer, other):
-            target.observe(event, 1010)
-            target.observe(event, 1011)
-        observer.observe(self.fill(2, X='FILLED', m=False, n='0.002', N='BNB',
-                                   rp='-0.01', l='1', z='3'), 1020)
-        observer.response('PRIVATE_ORDER', 950)
-        report = observer.checkpoint()
-        row = report['orders'][0]
-        self.assertEqual(row['observedFills'], 2)
-        self.assertEqual(row['duplicates'], 1)
-        self.assertEqual(row['observedCommissionByAsset'], {'USDT': '0.001', 'BNB': '0.002'})
-        self.assertEqual(row['observedRealizedPNLUSDT'], '0.01')
-        self.assertEqual((row['makerFills'], row['takerFills']), (1, 1))
-        self.assertEqual((row['partialFillEvents'], row['fullFillEvents']), (1, 1))
-        self.assertEqual(row['responseRoundTrip_ms'], 50)
-        self.assertEqual(other.checkpoint()['orders'], [])
-        self.assertNotIn('PRIVATE_ORDER', json.dumps(report))
-        self.assertNotIn('tradeId', json.dumps(report))
+        with patch('common.diagnostics.enabled', return_value=True), \
+                patch('common.diagnostics.observe') as observe:
+            observer.register('PRIVATE_ORDER', symbol='BTCUSDT', sent_ms=900)
+            for target in (observer, other):
+                target.observe(self.fill(), 1010)
+                target.observe(self.fill(), 1011)
+        names = [call.args[0] for call in observe.call_args_list]
+        self.assertEqual(names.count('order_fill'), 1)
+        self.assertEqual(names.count('order_fill_duplicate'), 1)
+        self.assertNotIn('PRIVATE_ORDER', repr(observe.call_args_list))
 
-    def test_missing_values_gaps_and_timeouts_are_unknown(self):
-        observer = self.registered()
-        observer.observe(self.fill(n=None, N=None, rp=None, m=None, z='5'), 990)
-        observer.response('PRIVATE_ORDER', 1200, observed=False)
-        observer.gap()
-        row = observer.checkpoint()['orders'][0]
-        self.assertFalse(row['commissionComplete'])
-        self.assertFalse(row['realizedPNLComplete'])
-        self.assertFalse(row['streamCoverageComplete'])
-        self.assertIsNone(row['observedRealizedPNLUSDT'])
-        self.assertIsNone(row['responseRoundTrip_ms'])
-        self.assertIsNone(row['meanEventWallDelay_ms'])
-        self.assertEqual(row['missingCommissionFills'], 1)
-        self.assertEqual(row['unknownLiquidityFills'], 1)
+    def test_capacity_rejects_new_orders_and_preserves_fill_deduplication(self):
+        observer = MeasurementFills(capacity=1)
+        with patch('common.diagnostics.enabled', return_value=True), \
+                patch('common.diagnostics.observe') as observe:
+            self.assertTrue(observer.register('PRIVATE_ORDER', symbol='BTCUSDT'))
+            self.assertFalse(observer.register('OTHER', symbol='ETHUSDT'))
+            observer.observe(self.fill(), 1010)
+            observer.observe(self.fill(2), 1020)
+            observer.observe(self.fill(), 1030)
+        names = [call.args[0] for call in observe.call_args_list]
+        self.assertIn('fill_observer_rejected', names)
+        self.assertEqual(names.count('order_fill'), 1)
+        self.assertEqual(names.count('order_fill_duplicate'), 1)
 
-    def test_capacity_never_evicts_dedup_keys_or_accepts_unattributed_orders(self):
-        observer = self.registered(capacity=1)
-        self.assertFalse(observer.register('OTHER', strategyID='other', symbol='XRPUSDT'))
-        self.assertFalse(observer.register('OTHER', strategyID='two_symbol_measurement', symbol='RKLBUSDT'))
-        observer.observe(self.fill(), 1010)
-        observer.observe(self.fill(2), 1020)
-        observer.observe(self.fill(), 1030)
-        row = observer.checkpoint()['orders'][0]
-        self.assertEqual(row['observedFills'], 1)
-        self.assertEqual(row['duplicates'], 1)
-        self.assertFalse(row['streamCoverageComplete'])
-
-    def test_stream_checkpoint_is_separate_from_identifier_bearing_diagnostics(self):
-        stream = AccountShadowStream('PRIVATE_KEY')
-        stream.registerMeasurementOrder('PRIVATE_ORDER', strategyID='two_symbol_measurement',
-                                        symbol='XRPUSDT', sent_ms=900)
-        socket = Mock()
-        socket.recv.return_value = json.dumps(self.fill())
-        stream._receive(socket)
-        report = stream.measurementCheckpoint()
-        self.assertEqual(report['orders'][0]['observedFills'], 1)
-        self.assertNotIn('accountID', report)
-        self.assertNotIn('PRIVATE', json.dumps(report))
-
-    def test_emit_reports_only_changed_measurement_deltas_and_preserves_cli(self):
-        now = [0]
+    def test_stream_preserves_normal_summary_without_order_exports(self):
         log = Mock()
-        stream = AccountShadowStream('PRIVATE_KEY', clock=lambda: now[0],
-                                     wallClock=lambda: 1.1, logger=log)
-        stream.registerMeasurementOrder('PRIVATE_ORDER', strategyID='two_symbol_measurement',
-                                        symbol='XRPUSDT', sent_ms=900, action='ENTRY')
-        socket = Mock()
-        socket.recv.return_value = json.dumps(self.fill())
-        stream._receive(socket)
-        now[0] = 30
-        stream._emit()
+        stream = AccountShadowStream('PRIVATE_KEY', logger=log)
+        with patch('common.diagnostics.enabled', return_value=True):
+            stream.registerOrder('PRIVATE_ORDER', symbol='BTCUSDT', sent_ms=900)
+            socket = Mock()
+            socket.recv.return_value = json.dumps(self.fill())
+            stream._receive(socket)
+            stream._emit(summary=True)
         messages = [call.args[0] for call in log.call_args_list]
         self.assertTrue(any(message.startswith('AccountShadow ') for message in messages))
-        measured = [json.loads(message.split(' ', 1)[1]) for message in messages
-                    if message.startswith('TwoSymbolMeasurement ')]
-        self.assertEqual(measured[0]['orders'][0]['observedFills'], 1)
-        self.assertEqual(measured[0]['orders'][0]['action'], 'ENTRY')
-        self.assertFalse(measured[0]['orders'][0]['commissionComplete'])
-        log.reset_mock()
-        now[0] = 60
-        stream._emit()
-        self.assertFalse(any(call.args[0].startswith('TwoSymbolMeasurement ')
-                             for call in log.call_args_list))
-        stream._receive(socket)
-        now[0] = 90
-        stream._emit()
-        measured = [json.loads(call.args[0].split(' ', 1)[1]) for call in log.call_args_list
-                    if call.args[0].startswith('TwoSymbolMeasurement ')]
-        self.assertEqual(measured[0]['orders'][0]['observedFills'], 0)
-        self.assertEqual(measured[0]['orders'][0]['duplicates'], 1)
-        self.assertEqual(measured[0]['orders'][0]['commissionDeltaByAsset'], {})
-        self.assertNotIn('PRIVATE', json.dumps(measured))
+        self.assertNotIn('PRIVATE_ORDER', repr(messages))
+        self.assertNotIn('TwoSymbolMeasurement', repr(messages))
+        self.assertEqual(stream.diagnostics()['total']['orderEvents'], 1)
 
     def test_observer_failure_does_not_suppress_original_event_queue(self):
         stream = AccountShadowStream('PRIVATE_KEY')

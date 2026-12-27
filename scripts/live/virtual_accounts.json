@@ -1,0 +1,429 @@
+{
+  "version": 1,
+  "policy": {
+    "accountIDs": [
+      "ATM_PAPER_01",
+      "ATM_PAPER_02",
+      "ATM_PAPER_03"
+    ],
+    "preserveHeldPositions": true,
+    "preserveAnalyses": true,
+    "positionCounts": [
+      51,
+      51,
+      50
+    ],
+    "additionalSymbols": {
+      "ATM_PAPER_01": [
+        "RKLBUSDT"
+      ],
+      "ATM_PAPER_02": [
+        "RKLBUSDT"
+      ]
+    },
+    "assignOnlyFlat": true,
+    "newPositionSettings": {
+      "assumedRatio": 0.005,
+      "maxAllocatedBalance": 10.0,
+      "leverage": 1
+    },
+    "additionalAnalysisCodes": {
+      "RKLBUSDT": "MEASUREMENT_RKLB_ANALYSIS"
+    },
+    "additionalTradeConfigurationCodes": {
+      "ATM_PAPER_01": {
+        "RKLBUSDT": "USER_example_momentum_MARKET_1X"
+      },
+      "ATM_PAPER_02": {
+        "RKLBUSDT": "USER_example_momentum_ADAPTIVE_1X"
+      }
+    }
+  },
+  "tradeConfigurations": {
+    "USER_MMACDDEFAULT_MARKET_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "LONG",
+      "leverage": 1,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_MMACDDEFAULT_MARKET_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "SHORT",
+      "leverage": 2,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": true,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_MMACDDEFAULT_LIMIT_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "SHORT",
+      "leverage": 2,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": true,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_MMACDDEFAULT_LIMIT_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "BOTH",
+      "leverage": 3,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": false,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_MMACDDEFAULT_ADAPTIVE_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "BOTH",
+      "leverage": 3,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_MMACDDEFAULT_ADAPTIVE_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "LONG",
+      "leverage": 1,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": true,
+      "teff_functionType": "MMACDDEFAULT",
+      "teff_functionParams": [
+        1.0,
+        1.4,
+        0.0,
+        0.9,
+        0.95,
+        0.75
+      ]
+    },
+    "USER_SPDDEFAULT_MARKET_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "LONG",
+      "leverage": 2,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": true,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_SPDDEFAULT_MARKET_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "SHORT",
+      "leverage": 3,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": false,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_SPDDEFAULT_LIMIT_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "SHORT",
+      "leverage": 3,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_SPDDEFAULT_LIMIT_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "BOTH",
+      "leverage": 1,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": true,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_SPDDEFAULT_ADAPTIVE_CROSS": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": false,
+      "direction": "BOTH",
+      "leverage": 1,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": true,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_SPDDEFAULT_ADAPTIVE_ISO": {
+      "strategyType": "tef",
+      "strategyParams": {},
+      "isolated": true,
+      "direction": "LONG",
+      "leverage": 2,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": false,
+      "teff_functionType": "SPDDEFAULT",
+      "teff_functionParams": [
+        0.0,
+        0.9,
+        0.025,
+        0.0,
+        0.95,
+        0.03
+      ]
+    },
+    "USER_example_momentum_MARKET_CROSS": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": false,
+      "direction": "LONG",
+      "leverage": 3,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false
+    },
+    "USER_example_momentum_MARKET_ISO": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": true,
+      "direction": "SHORT",
+      "leverage": 1,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": true
+    },
+    "USER_example_momentum_LIMIT_CROSS": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": false,
+      "direction": "SHORT",
+      "leverage": 1,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": true
+    },
+    "USER_example_momentum_LIMIT_ISO": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": true,
+      "direction": "BOTH",
+      "leverage": 2,
+      "orderType": "LIMIT",
+      "orderOffset": 0.0002,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": false
+    },
+    "USER_example_momentum_ADAPTIVE_CROSS": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": false,
+      "direction": "BOTH",
+      "leverage": 2,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false
+    },
+    "USER_example_momentum_ADAPTIVE_ISO": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": true,
+      "direction": "LONG",
+      "leverage": 3,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.04,
+      "fullStopLossClose": 0.025,
+      "postStopLossReentry": true
+    },
+    "USER_example_momentum_MARKET_1X": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": false,
+      "direction": "BOTH",
+      "leverage": 1,
+      "orderType": "MARKET",
+      "orderOffset": 0,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false
+    },
+    "USER_example_momentum_ADAPTIVE_1X": {
+      "strategyType": "example_momentum",
+      "strategyParams": {
+        "threshold": 0.001,
+        "quantity": 1.0
+      },
+      "isolated": false,
+      "direction": "BOTH",
+      "leverage": 1,
+      "orderType": "ADAPTIVE",
+      "orderOffset": 0.0001,
+      "fullStopLossImmediate": 0.03,
+      "fullStopLossClose": 0.02,
+      "postStopLossReentry": false
+    }
+  },
+  "assignments": {
+    "strategies": [
+      "MMACDDEFAULT",
+      "SPDDEFAULT",
+      "example_momentum"
+    ],
+    "orderTypes": [
+      "MARKET",
+      "LIMIT",
+      "ADAPTIVE"
+    ],
+    "roundRobin": true
+  }
+}

@@ -63,7 +63,7 @@ def fixture(cls=production.BinanceAPIManager, symbols=1):
 
 def subscribe(api, requester='ANALYZER0', early=True):
     call(api, 'far_registerStreamSubscription', requester, None, 'TESTUSDT',
-         paperTiming=early, earlyAggTradeClose=early)
+         earlyAggTradeClose=early)
 
 
 def reconcile(data, closed=True):
@@ -87,7 +87,7 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
         self.assertIsNone(data['aggTrades']['lastStream'])
         self.assertFalse(data['aggTrades']['aggTrades'])
         ordinary = next(sub for sub in data['subscriptions'] if sub['subscriber'] == 'ANALYZER1')
-        self.assertFalse(ordinary['paperTiming'])
+        self.assertNotIn('paperTiming', ordinary)
         self.assertTrue(ordinary['earlyAggTradeClose'])
 
     def setup_stream(self, early=True):
@@ -149,7 +149,9 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
     def early(sent):
         return [row for row in sent if row['functionParams'].get('confirmedNoTrade')]
 
-    def test_exact_dummy_consecutive_minutes_and_storage_isolation(self):
+    @patch.object(production, '_diagnosticsEnabled', return_value=True)
+    @patch.object(production.diagnostics, 'evidence')
+    def test_exact_dummy_consecutive_minutes_and_storage_isolation(self, evidence, enabled):
         api, data, sent, logs, _, connection = self.setup_stream()
         self.kline(api, connection, T)
         self.announce(api, data, T+61, 101.)
@@ -164,7 +166,8 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
         self.assertIsNone(data['aggTrades']['lastInterval'])
         self.assertIsNone(data['aggTrades']['lastStream'])
         self.assertFalse(data['aggTrades']['aggTrades'])
-        self.assertTrue(any(f'openTS={T}' in row['message'] for row in logs))
+        self.assertTrue(any(event.args[0] == 'market_no_trade_guard' and event.kwargs.get('openTime') == T
+                            for event in evidence.call_args_list))
         self.kline(api, connection, T+60, monotonic=110.)
         self.announce(api, data, T+122, 112.)
         self.announce(api, data, T+123, 113.)
@@ -315,7 +318,9 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
                 self.announce(api, data)
                 self.assertEqual(len(self.early(sent)), int(not positive))
 
-    def test_guard_diagnostics_are_bounded_and_logger_failure_preserves_protection(self):
+    @patch.object(production, '_diagnosticsEnabled', return_value=True)
+    @patch.object(production.diagnostics, 'evidence')
+    def test_guard_diagnostics_are_bounded_and_logger_failure_preserves_protection(self, evidence, enabled):
         api, data, sent, logs, _, connection = self.setup_stream()
         self.kline(api, connection, T)
         getattr(api, PREFIX+'binance_TWM_Connections')[2] = {
@@ -326,18 +331,14 @@ class ConfirmedNoTradeClosureTests(unittest.TestCase):
         for _ in range(10):
             self.kline(api, connection, T+60)
             self.announce(api, data, T+122, 112.)
-        guards = [row['message'] for row in logs if row['message'].startswith('Paper No-Trade Guard.')]
-        self.assertTrue(any('event=unready' in row and 'reason=connection_handover' in row
+        guards = [event.kwargs for event in evidence.call_args_list if event.args[0] == 'market_no_trade_guard']
+        self.assertTrue(any(row.get('stage') == 'unready' and 'connection_handover' in row.get('reason', '')
                             for row in guards))
         self.assertLessEqual(len(guards), 6)
         self.assertFalse(self.early(sent))
         self.assertFalse(data['paperNoTrade']['warmup'])
-        self.assertTrue(all('connectionID' not in row and 'subscriber=' not in row for row in guards))
-        def logger(**params):
-            if params['message'].startswith('Paper No-Trade Guard.'):
-                raise RuntimeError('offline diagnostic failure')
-            logs.append(params)
-        setattr(api, PREFIX+'logger', logger)
+        self.assertTrue(all('connectionID' not in row and 'subscriber' not in row for row in guards))
+        evidence.side_effect = RuntimeError('offline diagnostic failure')
         data['connectionID_EXPIRED'] = None
         self.kline(api, connection, T+120, False, monotonic=120.)
         self.kline(api, connection, T+120, monotonic=130.)
@@ -399,7 +400,8 @@ class MinuteClosureTests(unittest.TestCase):
         with patch.object(production.time, 'time', return_value=timestamp):
             call(api, 'generateInternalStreamMessages')
 
-    def test_matching_kline_grace_optin_and_storage_isolation(self):
+    @patch.object(production, '_diagnosticsEnabled', return_value=True)
+    def test_matching_kline_grace_diagnostics_and_storage_isolation(self, enabled):
         api, data, sent, _, _ = fixture()
         subscribe(api)
         subscribe(api, 'DATAMANAGER', False)
@@ -555,7 +557,7 @@ class MinuteClosureTests(unittest.TestCase):
         subscribe(api, early=False)
         subscribe(api)
         self.assertEqual(len(data['subscriptions']), 1)
-        self.assertTrue(data['subscriptions'][0]['paperTiming'])
+        self.assertNotIn('paperTiming', data['subscriptions'][0])
         self.assertTrue(data['subscriptions'][0]['earlyAggTradeClose'])
         setattr(api, PREFIX+'binance_MarketExchangeInfo_Symbols', {'NEW': {'pricePrecision': 2, 'quantityPrecision': 2, 'quotePrecision': 2}})
         setattr(api, PREFIX+'binance_TWM_StreamingData_SubscriptionsBackUp', {})
@@ -712,7 +714,6 @@ class OriginalComparisonTests(unittest.TestCase):
                                     'fID_kline': 'onKlineStreamReceival', 'fID_depth': 'onDepthStreamReceival',
                                     'fID_aggTrade': 'onAggTradeStreamReceival', 'fID_metric': 'onMetricStreamReceival',
                                     'closedOnly': subscriber == 'DATAMANAGER',
-                                    'paperTiming': subscriber == 'ANALYZER0',
                                     'earlyAggTradeClose': subscriber == 'ANALYZER0'})
                             # Actual Exchange-Closed Kline Input, Not A Synthetic Closure.
                             call(api, 'processTWMStreamMessages_Kline', {
@@ -755,7 +756,7 @@ class OriginalComparisonTests(unittest.TestCase):
                             self.assertTrue(all(row['aggTrade'][8] for row in early))
                             for row in early:
                                 sampled = row['aggTrade'][0] % 300 == (sum(row['symbol'].encode('utf-8')) % 5)*60
-                                self.assertEqual('apiSent_ns' in row, sampled)
+                                self.assertEqual('apiSent_ns' in row, sampled and production._diagnosticsEnabled())
                     if repeat >= 2: timings[mode][label].append(elapsed/1e6/len(batches))
                     signatures[label] = [(state['aggTrades']['lastStream'], state['aggTrades']['lastInterval'],
                                           state['metrics']['lastInterval']) for state in data.values()]

@@ -16,7 +16,10 @@ _TRACE = re.compile(r'^[a-fA-F0-9]{16,64}$')
 _TAGS = frozenset(('stage', 'component', 'result', 'reason', 'type', 'mode',
                    'interval', 'worker', 'queue', 'device', 'category', 'backend', 'code'))
 _EVIDENCE_NUMBERS = frozenset(('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'openTime',
-                              'queued_after_start_ms', 'before', 'after', 'count', 'elapsed_ms', 'max_ms'))
+                              'queued_after_start_ms', 'before', 'after', 'count', 'elapsed_ms', 'max_ms',
+                              'observedAt', 'analysisTimestamp', 'attempt', 'nextOpenTime', 'fillRatio'))
+_EVIDENCE_DETAILS = frozenset(('requestedQuantity', 'fillQuantity', 'cumulativeFilledQuantity', 'remainingQuantity'))
+_LIFECYCLE = frozenset(('order_detail', 'decision_detail', 'configuration_switch'))
 _STATUS_KEYS = frozenset(('code', 'symbol', 'status', 'analyzer', 'lastReceived', 'received_ns',
                          'chronologicalStatus', 'latestOutputTimestamp', 'generalIndicatorCount',
                          'generalIndicatorsReady', 'missingGeneralIndicators', 'nnaReady', 'strategyInputsReady',
@@ -83,6 +86,26 @@ def _tags(tags):
     if isinstance(symbol, str) and re.fullmatch(r'[A-Z0-9]{2,20}(?:/[A-Z0-9]{2,12})?(?::[A-Z0-9]{2,12})?', symbol):
         result['symbol'] = symbol
     return result
+
+
+def _evidenceTags(tags, accountDetails=False):
+    """Declare lifecycle metadata once for producer and collector privacy checks."""
+    clean = _tags(tags)
+    numbers = _EVIDENCE_NUMBERS | (_EVIDENCE_DETAILS if accountDetails else frozenset())
+    clean.update((key, value) for key, value in tags.items() if key in numbers
+                 and type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100)
+    for key in ('configurationTrace', 'analysisTrace', 'decisionTrace'):
+        value = tags.get(key)
+        if isinstance(value, str) and _TRACE.fullmatch(value):
+            clean[key] = value
+    tokens = ('strategyType', 'teff_functionType')
+    if accountDetails:
+        tokens += ('tradeConfigurationCode', 'currencyAnalysisCode')
+    for key in tokens:
+        value = tags.get(key)
+        if _name(value) is not None:
+            clean[key] = value
+    return clean
 
 
 def _eventKey(name, trace, tags):
@@ -184,11 +207,13 @@ class _Producer:
         self.eventTagLast = None
         self.eventKeyLast = None
         self.evidenceRows = {}
+        self.lifecycleRows = {}
+        self.decisionRows = {}
         self.statusRows = []
         self.dropped = 0
         self.totalDropped = 0
         self.dropReasons = {'series_capacity': 0, 'lock_contention': 0, 'transport': 0, 'evidence_capacity': 0,
-                            'status_capacity': 0}
+                            'status_capacity': 0, 'lifecycle_capacity': 0, 'decision_capacity': 0}
         self.totalDropReasons = dict(self.dropReasons)
         self.since = time.monotonic()
         self.utcSince = time.time()
@@ -415,21 +440,28 @@ class _Producer:
             return
         try:
             key = (name, tuple((key, tags[key]) for key in ('worker', 'symbol', 'reason', 'stage') if key in tags))
-            previous = self.evidenceRows.get(key)
+            if name in _LIFECYCLE:
+                key += (trace, tags.get('attempt'), tags.get('cumulativeFilledQuantity'), tags.get('fillRatio'))
+            rows = (self.decisionRows if name == 'decision_detail' else
+                    self.lifecycleRows if name in _LIFECYCLE else self.evidenceRows)
+            previous = rows.get(key)
             if previous is not None:
                 previous['repeatCount'] += 1
                 previous['tags'], previous['trace'] = tags, trace
                 previous['lastUtc'] = self.recordUtc if self.recordUtc is not None else time.time()
                 return
-            if len(self.evidenceRows) >= 256:
+            capacity = 2048 if name == 'decision_detail' else 1024 if name in _LIFECYCLE else 256
+            if len(rows) >= capacity:
                 self.dropped += 1
                 self.totalDropped += 1
-                self._dropReason('evidence_capacity', 1)
+                self._dropReason('decision_capacity' if name == 'decision_detail' else
+                                 'lifecycle_capacity' if name in _LIFECYCLE else 'evidence_capacity', 1)
                 return
             now = self.recordUtc if self.recordUtc is not None else time.time()
-            self.evidenceRows[key] = {'kind': 'evidence', 'name': name, 'trace': trace, 'tags': tags,
-                                      'repeatCount': 0, 'firstUtc': now, 'lastUtc': now}
-            self._send(dict(self.evidenceRows[key], repeatCount=1))
+            rows[key] = {'kind': 'evidence', 'name': name, 'trace': trace, 'tags': tags,
+                                      'repeatCount': int(name in _LIFECYCLE), 'firstUtc': now, 'lastUtc': now}
+            if name not in _LIFECYCLE:
+                self._send(dict(rows[key], repeatCount=1))
         finally:
             if not _locked:
                 self.lock.release()
@@ -480,7 +512,14 @@ class _Producer:
                 self.deferred = newDeferred
                 pendingRecords = [self._envelope(packet) for packet in self.evidenceRows.values()
                                   if packet['repeatCount']]
+                # Orders have reserved capacity and are transported before routine decisions.
+                for rows in (self.lifecycleRows, self.decisionRows):
+                    records = [self._envelope(dict(packet)) for packet in rows.values()]
+                    pendingRecords.extend(self._envelope({'kind': 'evidence_batch', 'records': records[index:index+64]})
+                                          for index in range(0, len(records), 64))
                 self.evidenceRows = {}
+                self.lifecycleRows = {}
+                self.decisionRows = {}
                 pendingRecords.extend(self._envelope(packet) for packet in self.statusRows)
                 self.statusRows = []
                 self.sequence += 1
@@ -509,8 +548,10 @@ class _Producer:
                 for record in pendingRecords:
                     if not self._deliver(record):
                         recordsDelivered = False
-                        loss += 1
-                        totalLoss += 1
+                        missing = (sum(row.get('repeatCount', 1) for row in record.get('records', []))
+                                   if record.get('kind') == 'evidence_batch' else 1)
+                        loss += missing
+                        totalLoss += missing
                 delivered = self._deliver(packet)
             except Exception:
                 # The detached observations cannot be silently lost if summary
@@ -719,16 +760,14 @@ def recover(name, *, trace = None, **tags):
 
 
 def evidence(name, *, trace = None, **tags):
-    """Retain bounded anomaly evidence; repeated successful events do not belong here."""
+    """Retain bounded anomaly and lifecycle evidence, with explicit capacity loss."""
     current = _producer
     if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
         if _name(name) is None:
             return
-        clean = _tags(tags)
-        clean.update((key, value) for key, value in tags.items() if key in _EVIDENCE_NUMBERS
-                     and type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100)
+        clean = _evidenceTags(tags, current.settings.get('accountDetails', False))
         if trace is not None and (not isinstance(trace, str) or not _TRACE.fullmatch(trace)):
             trace = None
         current.evidence(name, trace, clean)

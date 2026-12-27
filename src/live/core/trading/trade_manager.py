@@ -243,35 +243,9 @@ class TradeManager:
         self.ipcA.addFARHandler('getLiveStatus', self.__far_getLiveStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveDiagnosticStatus', self.__far_getLiveDiagnosticStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveConfigurations', self.__far_getLiveConfigurations, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
-        self.ipcA.addFARHandler('getPaperTestStatus', self.__far_getPaperTestStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
-        self.ipcA.addFARHandler('getMeasurementPaperStatus', self.__far_getMeasurementPaperStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
 
     def __analyzerRequesterAllowed(self, requester):
         return requester == 'MAIN' or self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',))
-
-    def __far_getMeasurementPaperStatus(self, requester, requestID = None):
-        if requester != 'live-gui/GUI' or not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            return {'result': False, 'message': 'MEASUREMENT_PAPER_GUARD_REJECTED'}
-        result = self.__accounts.getMeasurementPaperStatus()
-        if result.get('result') is not True:
-            return result
-        analyses = self.__currencyAnalyses.getPaperTestStatus(symbols = ['XRPUSDT', 'RKLBUSDT'], measurement = True)
-        result['analysis'] = [{key: row.get(key) for key in (
-            'code', 'symbol', 'configurationCode', 'status', 'chronologicalStatus',
-            'lastReceived', 'generalIndicatorCount', 'generalIndicatorsReady')}
-            for row in analyses if row.get('code') in ('PAPER_XRPUSDT', 'MEASUREMENT_RKLB_ANALYSIS')]
-        result['tradeConfigurations'] = {code: self.__tradeConfigurations.getConfiguration(code)
-            for code in ('PAPER04_MEASUREMENT_XRP', 'PAPER04_MEASUREMENT_RKLB')}
-        row = next((row for row in analyses if row.get('code') == 'MEASUREMENT_RKLB_ANALYSIS'), None)
-        collecting = self.__currencies.get('RKLBUSDT', {}).get('collecting')
-        known = isinstance(collecting, (list, tuple)) and len(collecting) == 2 and all(type(v) is bool for v in collecting)
-        result['marketPreparation'] = {
-            'configuration': self.__currencyAnalysisConfigurations.getConfiguration('SMA20'),
-            'analysis': None if row is None else {key: row.get(key) for key in ('code', 'symbol', 'configurationCode', 'status')} | {
-                'ready': row.get('chronologicalStatus') == 'current' and row.get('generalIndicatorCount', 0) > 0 and
-                    row.get('generalIndicatorsReady') == row.get('generalIndicatorCount')},
-            'collecting': list(collecting) if known else None}
-        return result
 
     def __far_setAnalyzerCount(self, requester, requestID = None, nAnalyzers = None):
         if not self.__analyzerRequesterAllowed(requester):
@@ -287,41 +261,6 @@ class TradeManager:
         if not self.__analyzerRequesterAllowed(requester):
             return {'result': False, 'message': 'Invalid requester'}
         return {'result': True, **self.__analyzerControl.status()}
-
-    def __far_getPaperTestStatus(self, requester, requestID = None, code = None, symbols = None, allowMixedReadOnly = False):
-        """Bounded, read-only evidence for the explicitly named paper test."""
-        rejected = {'result': False, 'message': 'PAPER_TEST_STATUS_REJECTED'}
-        if type(allowMixedReadOnly) is not bool:
-            return rejected
-        if requester != 'live-gui/GUI' or not self.ipcA.requesterMatches(requester, 'GUI', allowedPrograms = ('live-gui',)):
-            return rejected
-        if code is not None and code not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
-            return rejected
-        if symbols is not None and (not isinstance(symbols, (list, tuple)) or len(symbols) > 50 or
-                any(type(symbol) is not str or not 0 < len(symbol) <= 64 or
-                    not symbol.isascii() or not symbol.isalnum() or not symbol.isupper() or
-                    not symbol.endswith('USDT') for symbol in symbols) or len(set(symbols)) != len(symbols)):
-            return rejected
-        accounts = self.__accounts.getPaperTestStatus(code = code, symbols = symbols, allowMixedReadOnly = allowMixedReadOnly)
-        if accounts.get('result') is not True:
-            return rejected
-        analyses = self.__currencyAnalyses.getPaperTestStatus(symbols = symbols)
-        analyses = [item for item in analyses if isinstance(item, dict) and
-                    isinstance(item.get('code'), str) and item['code'].startswith('PAPER_')]
-        configurations = []
-        allowedCodes = {f'PAPER_A{index:02d}' for index in range(1, 51)}
-        for name in self.__currencyAnalysisConfigurations.getCodes():
-            if name not in allowedCodes:
-                continue
-            configuration = self.__currencyAnalysisConfigurations.getConfiguration(name)
-            configurations.append({'code': name,
-                                   'intervalIDs': sorted(key for key in configuration if type(key) is int),
-                                   'nIntervals': len(configuration)})
-        return {'result': True, 'sampleEpochSeconds': time.time(),
-                'accounts': accounts, 'analysis': analyses,
-                'analysisConfigurations': configurations,
-                'tradeConfigurations': [{'code': name} for name in ('PAPER_T01', 'PAPER_T02', 'PAPER_T03')
-                                        if self.__tradeConfigurations.exists(name)]}
 
     def __far_getLiveConfigurations(self, requester, requestID = None, kind = None, code = None):
         if requester != 'MAIN' or kind not in ('analysis', 'trade') or (code is not None and not isinstance(code, str)):

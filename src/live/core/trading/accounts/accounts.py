@@ -924,131 +924,6 @@ class Accounts:
                                  symbolBatch=batch, symbolBatches=chunks))
         return {'result': True, 'accounts': rows}
 
-    def getPaperTestStatus(self, code = None, symbols = None, allowMixedReadOnly = False):
-        """Read only, bounded diagnostics for the three isolated paper test accounts."""
-        from copy import deepcopy
-        allowed = ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
-        rejected = {'result': False, 'message': 'PAPER_ACCOUNT_GUARD_REJECTED'}
-        if type(allowMixedReadOnly) is not bool:
-            return rejected
-        if code is not None and code not in allowed:
-            return rejected
-        if symbols is None:
-            symbols = ()
-        if (not isinstance(symbols, (tuple, list)) or len(symbols) > 50 or
-            any(type(symbol) is not str or not symbol.endswith('USDT') for symbol in symbols) or
-            len(set(symbols)) != len(symbols)):
-            return rejected
-        if allowMixedReadOnly:
-            # Classify unrelated accounts without reading real descriptions/UIDs.
-            for localID, account in self.__accounts.items():
-                if localID == 'ATM_PAPER_04':
-                    if not account.isVirtual() or self.__virtualServer.getAccount(localID) is None:
-                        return rejected
-                    fourth = account.getAccountDescription()
-                    if fourth.get('accountType') != 'VIRTUAL' or fourth.get('buid') is not None:
-                        return rejected
-                elif localID in allowed:
-                    if not account.isVirtual() or self.__virtualServer.getAccount(localID) is None:
-                        return rejected
-                elif (not isinstance(localID, str) or localID.casefold() in {name.casefold() for name in allowed}
-                      or account.isVirtual()):
-                    return rejected
-            if any(localID not in self.__accounts for localID in allowed):
-                return rejected
-        elif any(localID not in allowed or not account.isVirtual()
-                 for localID, account in self.__accounts.items()):
-            return rejected
-        items = []
-        for localID in allowed:
-            account = self.__accounts.get(localID)
-            if account is None or (code is not None and code != localID):
-                continue
-            description = account.getAccountDescription()
-            if description['accountType'] != 'VIRTUAL' or description['buid'] is not None:
-                return rejected
-            positions = {}
-            for symbol in symbols:
-                position = description['positions'].get(symbol)
-                if position is None:
-                    continue
-                positions[symbol] = {key: deepcopy(position.get(key)) for key in
-                                     ('tradeStatus', 'tradable', 'currencyAnalysisCode', 'tradeConfigurationCode',
-                                      'quantity', 'entryPrice', 'currentPrice', 'leverage', 'isolated',
-                                      'assumedRatio', 'maxAllocatedBalance', 'allocatedBalance', 'unrealizedPNL',
-                                      'openOrderInitialMargin')}
-                tracker = position.get('tradeControlTracker', {})
-                positions[symbol]['decisionState'] = deepcopy({key: tracker.get(key) for key in
-                                                              ('teff_model', 'strategyState', 'strategyObservations')})
-                positions[symbol]['strategyEvaluation'] = account.getPaperStrategyEvaluation(symbol)
-                positions[symbol]['orderRequestPending'] = position.get('_orderCreationRequest') is not None
-                positions[symbol]['pendingHandlers'] = len(position.get('_tradeHandlers', ()))
-            asset = description['assets'].get('USDT', {})
-            items.append({'id': localID, 'virtual': True, 'status': description['status'],
-                          'tradeStatus': description['tradeStatus'],
-                          'virtualServerConfirmed': self.__virtualServer.getAccount(localID) is not None,
-                          'enabledOutsideSelection': sum(position['tradeStatus'] is True
-                                                         for symbol, position in description['positions'].items()
-                                                         if symbol not in symbols) if symbols else 0,
-                          'assets': {'USDT': {key: asset.get(key) for key in
-                                             ('crossWalletBalance', 'walletBalance', 'availableBalance',
-                                              'allocationRatio', 'unrealizedPNL')}},
-                          'positions': positions})
-        configurations = {name: self.__tradeConfigurations.getConfiguration(name)
-                          for name in ('PAPER_T01', 'PAPER_T02', 'PAPER_T03')}
-        return {'result': True, 'items': items, 'tradeConfigurations': configurations}
-
-    def getMeasurementPaperStatus(self):
-        """Only the fixed fourth virtual account; never inspect real accounts."""
-        import secrets
-        from copy import deepcopy
-        rejected = {'result': False, 'message': 'MEASUREMENT_PAPER_GUARD_REJECTED'}
-        if any(type(name) is not str or (name != 'ATM_PAPER_04' and name.casefold() == 'atm_paper_04')
-               for name in self.__accounts):
-            return rejected
-        account = self.__accounts.get('ATM_PAPER_04')
-        if account is None:
-            return {'result': True, 'exists': False, 'id': 'ATM_PAPER_04'}
-        if not account.isVirtual() or self.__virtualServer.getAccount('ATM_PAPER_04') is None:
-            return rejected
-        description = account.getAccountDescription()
-        if description.get('accountType') != 'VIRTUAL' or description.get('buid') is not None:
-            return rejected
-        # A runtime observation epoch proves object equality, not historical
-        # account creation. The runner separately records acknowledged creation.
-        identity = getattr(self, '_Accounts__measurementPaperIdentity', None)
-        if identity is None or identity[0] is not account:
-            identity = (account, secrets.token_hex(16), time.time())
-            self.__measurementPaperIdentity = identity
-        selected = ('XRPUSDT', 'RKLBUSDT')
-        rows = {}
-        for symbol in selected:
-            position = description['positions'].get(symbol)
-            if position is None:
-                continue
-            rows[symbol] = {key: deepcopy(position.get(key)) for key in (
-                'tradeStatus', 'tradable', 'currencyAnalysisCode', 'tradeConfigurationCode',
-                'quantity', 'entryPrice', 'currentPrice', 'leverage', 'isolated',
-                'assumedRatio', 'maxAllocatedBalance', 'allocatedBalance', 'unrealizedPNL')}
-            rows[symbol]['orderRequestPending'] = position.get('_orderCreationRequest') is not None
-            rows[symbol]['pendingHandlers'] = len(position.get('_tradeHandlers', ()))
-        asset = description['assets'].get('USDT', {})
-        return {'result': True, 'exists': True, 'id': 'ATM_PAPER_04',
-                'virtual': True, 'uidAbsent': True, 'virtualServerConfirmed': True,
-                'runtimeToken': identity[1], 'runtimeObservedAt': identity[2],
-                'status': description['status'], 'tradeStatus': description['tradeStatus'],
-                'enabledOutsideSelection': sum(p.get('tradeStatus') is True
-                    for symbol, p in description['positions'].items() if symbol not in selected),
-                'nonzeroOutsideSelection': sum(p.get('quantity') is not None and p.get('quantity') != 0
-                    for symbol, p in description['positions'].items() if symbol not in selected),
-                'unknownOutsideSelection': sum(p.get('quantity') is None
-                    for symbol, p in description['positions'].items() if symbol not in selected),
-                'pendingOutsideSelection': sum(p.get('_orderCreationRequest') is not None or bool(p.get('_tradeHandlers'))
-                    for symbol, p in description['positions'].items() if symbol not in selected),
-                'assets': {'USDT': {key: asset.get(key) for key in (
-                    'crossWalletBalance', 'walletBalance', 'marginBalance', 'allocationRatio', 'availableBalance')}},
-                'positions': rows, 'measurement': account.getTwoSymbolMeasurementStatus()}
-
     def getStatus(self, code = None):
         items = []
         for localID, account in self.__accounts.items():
@@ -1129,11 +1004,9 @@ class Accounts:
 
                 #[3-2-3]: Account Data Update
                 timingSnapshot_ns = time.perf_counter_ns()
-                timingEnabled = (diagnostics.enabled() or lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and
-                                 self.__tmConfig.get('print_Warning', False))
+                timingEnabled = diagnostics.enabled()
                 if timingEnabled:
-                    paper_timing.begin(lID, timingDeadline_ns, t_current_ns, timingSnapshot_ns, timingPrevious,
-                                       legacy=lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03') and self.__tmConfig.get('print_Warning', False))
+                    paper_timing.begin(lID, timingDeadline_ns, t_current_ns, timingSnapshot_ns, timingPrevious)
                 try:
                     account.update(assets    = account_vs.getAssets(),
                                    positions = account_vs.getPositions())
@@ -1141,13 +1014,7 @@ class Accounts:
                     timingElapsed_ns = time.perf_counter_ns() - timingSnapshot_ns
                     timingPrevious.append((lID, timingElapsed_ns))
                     if timingEnabled:
-                        timingMessage = paper_timing.end(lID)
-                        if timingMessage is not None:
-                            try:
-                                self.__logger(message = timingMessage, logType = 'Update', color = 'light_blue')
-                            except Exception:
-                                # Diagnostic output must not interrupt account updates.
-                                pass
+                        paper_timing.end(lID)
                 
             #[3-3]: Timer Update
             self.__virtualAccounts_lastUpdated_ns = t_current_ns

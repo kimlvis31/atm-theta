@@ -106,18 +106,7 @@ class VirtualAccount:
         self.__shadow = None
         if self.__diagnostics.enabled():
             from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
-            self.__shadow = VirtualAccountDiagnostics()
-        elif localID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03'):
-            try:
-                from live.core.trading.paper.account_shadow_stream import PaperAccountShadow
-                self.__shadow = PaperAccountShadow(localID, assets, positions, self.__logger)
-            except Exception as error:
-                # Diagnostic initialization must never prevent paper operation.
-                try:
-                    self.__logger(message=f'AccountShadow initialization_failed account={localID} error={type(error).__name__}',
-                                  logType='Warning', color='light_magenta')
-                except Exception:
-                    pass
+            self.__shadow = VirtualAccountDiagnostics(self.__localID)
     #Initialization END ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     
     
@@ -1051,7 +1040,7 @@ class VirtualAccount:
         if self.__diagnostics.enabled():
             from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
             if not isinstance(getattr(self, '_VirtualAccount__shadow', None), VirtualAccountDiagnostics):
-                self.__shadow = VirtualAccountDiagnostics()
+                self.__shadow = VirtualAccountDiagnostics(self.__localID)
         #[1]: Update Account
         self.__update()
 

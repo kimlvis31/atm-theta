@@ -211,8 +211,7 @@ def _sampledStreamParams(params, subscription, symbol, opened, phase, stage, clo
         return params
     try:
         enabled = _diagnosticsEnabled() if recordDiagnostics is None else recordDiagnostics
-        if not (subscription.get('paperTiming', False)
-                or enabled and subscription['subscriber'].startswith('ANALYZER')):
+        if not (enabled and subscription['subscriber'].startswith('ANALYZER')):
             return params
         # Receipt-side timing owns the trace. Preparing parameters is not delivery evidence.
         return dict(params, apiSent_ns = time.perf_counter_ns())
@@ -4830,16 +4829,12 @@ class BinanceAPIManager:
         except Exception:
             return {'status': 'observer_failed'}
 
-    def __far_getAccountStreamDiagnostics(self, requester, requestID=None, localID=None, measurementOnly=False):
+    def __far_getAccountStreamDiagnostics(self, requester, requestID=None, localID=None):
         if requester != 'MAIN':
             return {'result': False}
         if not isinstance(localID, str) or not localID:
             return {'result': False}
         try:
-            if measurementOnly is True:
-                stream = self.__accountShadowStreams.get(localID)
-                return {'result': True, 'measurement': (stream.measurementCheckpoint()
-                    if stream is not None else {'status': 'unavailable'})}
             return {'result': True, 'diagnostics': self.getAccountShadowDiagnostics(localID)}
         except Exception:
             return {'result': False}
@@ -5293,6 +5288,8 @@ class BinanceAPIManager:
                               if sub['subscriber'].startswith('ANALYZER')
                               and 'paperNoTradeNextTS' in sub), default = None)
             _diagnostic('market_no_trade_guard', symbol = symbol, stage = event, reason = reason)
+            diagnostics.evidence('market_no_trade_guard', symbol=symbol, stage=event, reason=reason,
+                                 openTime=opened, nextOpenTime=nextTS)
             if event == 'unready':
                 _incident('market_no_trade_unavailable', symbol = symbol, reason = reason)
             elif event == 'recreated':
@@ -5530,6 +5527,7 @@ class BinanceAPIManager:
                 resolved.add(opened)
                 sub['lastEarlyAggTradeCloseTS'] = opened
                 self.__streamDiagnosticCount('market_confirmed_no_trade_sent', 'aggTrade')
+                self.__diagnosePaperNoTrade(sd, 'confirmed', 'sent', symbol, opened, opened+60)
                 opened += 60
                 while opened in resolved:
                     opened += 60
@@ -5712,7 +5710,7 @@ class BinanceAPIManager:
                         if fID is None:                                       continue
                         if sub['closedOnly'] and not item[meta['closedIdx']]: continue
                         params = far_fParams
-                        if sampledClose and (sub.get('paperTiming', False) or recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
+                        if sampledClose and (recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
                             params = _sampledStreamParams(far_fParams, sub, symbol, ts, timingPhase, dataType, recordDiagnostics = recordDiagnostics)
                         ipca_sendFAR(targetProcess  = sub['subscriber'],
                                      functionID     = fID,
@@ -5733,7 +5731,7 @@ class BinanceAPIManager:
                             if fID is None:
                                 continue
                             params = {'symbol': symbol, 'aggTrade': early, 'paperEarlyClose': True}
-                            if early[0] % 300 == timingPhase*60 and (sub.get('paperTiming', False) or recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
+                            if early[0] % 300 == timingPhase*60 and (recordDiagnostics and sub['subscriber'].startswith('ANALYZER')):
                                 params = _sampledStreamParams(params, sub, symbol, early[0], timingPhase, 'aggTrade', recordDiagnostics = recordDiagnostics)
                             ipca_sendFAR(targetProcess = sub['subscriber'], functionID = fID,
                                          functionParams = params, farrHandler = None)
@@ -7255,7 +7253,7 @@ class BinanceAPIManager:
         #[6]: Result Return
         return {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'LEVERAGEUPDATE', 'result': True,  'apiResult': apiResult}
     
-    def __far_createOrder(self, requester, requestID, localID, positionSymbol, orderParams, measurementStrategyID=None):
+    def __far_createOrder(self, requester, requestID, localID, positionSymbol, orderParams):
         #[1]: Source Check
         if requester != 'TRADEMANAGER':
             self.ipcA.sendFARR(targetProcess  = requester, 
@@ -7318,18 +7316,18 @@ class BinanceAPIManager:
         errorCode            = None
         # Optional observer metadata is never forwarded to the exchange. A
         # failed observer cannot alter order dispatch, response or timeouts.
-        measurementObserver = None
-        if measurementStrategyID == 'two_symbol_measurement' or _diagnosticsEnabled():
+        fillObserver = None
+        if _diagnosticsEnabled():
             try:
-                measurementObserver = getattr(self, '_BinanceAPIManager__accountShadowStreams', {}).get(localID)
-                if measurementObserver is not None:
-                    measurementObserver.registerMeasurementOrder(coID,
-                        strategyID=measurementStrategyID, symbol=positionSymbol,
+                fillObserver = getattr(self, '_BinanceAPIManager__accountShadowStreams', {}).get(localID)
+                if fillObserver is not None:
+                    fillObserver.registerOrder(coID,
+                        symbol=positionSymbol,
                         sent_ms=time.time()*1000,
                         action='CLEAR' if orderParams.get('reduceOnly') is True else 'ENTRY')
             except Exception:
-                measurementObserver = None
-        if measurementObserver is None:
+                fillObserver = None
+        if fillObserver is None:
             _diagnostic('order_fill_accounting_unavailable', symbol=positionSymbol, reason='account_stream_disabled')
         try:                   
             response_createOrder = self.__callREST(client.futures_create_order, _stage = 'futures_create_order', **orderParams)
@@ -7347,9 +7345,9 @@ class BinanceAPIManager:
         except Exception as e: #Network-Level Failure (Timeout, Connection Error, etc.) - The Request May Have Reached The Server
             errorMsg    = str(e)
             isAmbiguous = True
-        if measurementObserver is not None:
+        if fillObserver is not None:
             try:
-                measurementObserver.recordMeasurementResponse(coID, time.time()*1000,
+                fillObserver.recordOrderResponse(coID, time.time()*1000,
                     observed=response_createOrder is not None or errorCode is not None,
                     outcome=('acknowledged' if response_createOrder is not None else
                              'unknown' if isAmbiguous else 'rejected'))
@@ -7639,7 +7637,7 @@ class BinanceAPIManager:
 
 
     #<#COMMON#>
-    def __far_registerStreamSubscription(self, requester, subscriptionID, currencySymbol, paperTiming = False, earlyAggTradeClose = False):
+    def __far_registerStreamSubscription(self, requester, subscriptionID, currencySymbol, earlyAggTradeClose = False):
         # Guarded Actual And Confirmed-Empty Closures Serve Every Live Analyzer.
         earlyAggTradeClose = earlyAggTradeClose or requester.startswith('ANALYZER')
         #[1]: Data Formatting
@@ -7649,8 +7647,6 @@ class BinanceAPIManager:
 
         for existing in sd['subscriptions']:
             if existing['subscriber'] == requester and existing['subscriptionID'] == subscriptionID:
-                if paperTiming:
-                    existing['paperTiming'] = True
                 if earlyAggTradeClose:
                     if 'paperNoTradeRegisteredTS' not in existing:
                         existing['paperNoTradeRegisteredTS'] = int(time.time()//60)*60
@@ -7675,7 +7671,6 @@ class BinanceAPIManager:
                         'fID_aggTrade':   fID_aggTrade,
                         'fID_metric':     fID_metric,
                         'closedOnly':     False,
-                        'paperTiming':    bool(paperTiming),
                         'earlyAggTradeClose': bool(earlyAggTradeClose)}
         if requester.startswith('ANALYZER'):
             subscription['paperNoTradeRegisteredTS'] = int(time.time()//60)*60

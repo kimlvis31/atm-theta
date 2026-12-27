@@ -1,7 +1,6 @@
-"""Bounded account checkpoints, with the historical paper log kept readable."""
+"""Bounded diagnostic account checkpoints."""
 from collections import OrderedDict
 import math
-import json
 import time
 from common.logs.logger import getLogger
 from common import diagnostics
@@ -16,27 +15,21 @@ def _isolated(function):
         except Exception:
             # A diagnostic failure must never change strategy or account handling.
             try:
-                _LOGGER.exception("PaperDecisionTiming checkpoint failed: %s", function.__name__)
+                _LOGGER.exception("Decision timing checkpoint failed: %s", function.__name__)
             except Exception:
                 pass
             return None
     return checkpoint
 
-ROW_FIELDS = ('symbol', 'openTime', 'sampled', 'tmToQueue_ns', 'timerWait_ns',
-              'timerLate_ns', 'priorAccounts_ns', 'snapshot_ns', 'update_ns',
-              'handleToPop_ns', 'popToStrategy_ns', 'strategy_ns', 'total_ns')
-
 _LIMIT = 4096
 _received = OrderedDict()
 _queued = OrderedDict()
 _rounds = {}
-_omissions = {}
 OMISSION_REASONS = ('missing_configuration', 'expired_missing_close', 'expired_price', 'expired_time',
                     'missing_timing', 'missing_round', 'queued_after_round_start', 'invalid_chronology',
                     'missing_price', 'missing_server_input', 'account_stopped', 'position_stopped',
                     'configuration_mismatch')
 OMISSION_FIELDS = ('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'queued_after_start_ms', 'count')
-_EVIDENCE_LIMIT = 8
 
 
 @_isolated
@@ -53,14 +46,6 @@ def skip(account, symbol, opened, reason, **details):
         worker = 'a'+diagnostics.trace_id('account', account)
         diagnostics.observe('decision_skipped', trace=trace, worker=worker, symbol=symbol, reason=reason)
         diagnostics.evidence('decision_skipped', trace=trace, worker=worker, **row)
-    if not _rounds.get(account, {}).get('legacy', account in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
-        return
-    state = _omissions.setdefault(account, {'counts': {}, 'evidence': [], 'omitted': 0})
-    state['counts'][reason] = state['counts'].get(reason, 0)+1
-    if len(state['evidence']) >= _EVIDENCE_LIMIT:
-        state['omitted'] += 1
-        return
-    state['evidence'].append(row)
 
 
 @_isolated
@@ -104,11 +89,9 @@ def reset(account, symbol):
 
 
 @_isolated
-def begin(account, deadline, started, snapshot, previous, legacy=None, timer=True):
-    if legacy is None:
-        legacy = account in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
+def begin(account, deadline, started, snapshot, previous, timer=True):
     _rounds[account] = {'deadline': int(deadline), 'started': started,
-                        'snapshot': snapshot, 'previous': tuple(previous), 'rows': [], 'legacy': legacy,
+                        'snapshot': snapshot, 'previous': tuple(previous),
                         'timer': timer}
 
 
@@ -147,7 +130,6 @@ def decision(checkpoint, strategy_start, strategy_end):
     row, state, popped, account = checkpoint
     symbol, opened, received, sampled, trace, queued = row
     diagnostic = diagnostics.enabled()
-    legacy = state.get('legacy', False)
     total = strategy_end-received
     if diagnostic:
         trace = trace or diagnostics.trace_id(symbol, opened)
@@ -180,13 +162,6 @@ def decision(checkpoint, strategy_start, strategy_end):
                                          (before_due/1e6, after_due/1e6), **tags)
         else:
             diagnostics.observe('tm_to_decision_ms', total/1e6, **tags)
-        if not legacy:
-            return
-    state['rows'].append((symbol, opened, sampled,
-                          queued-received, before_due, after_due, state['snapshot']-started,
-                          state['update']-state['snapshot'], state['handling']-state['update'],
-                          popped-state['handling'], strategy_start-popped,
-                          strategy_end-strategy_start, strategy_end-received))
 
 
 @_isolated
@@ -194,18 +169,6 @@ def end(account):
     state = _rounds.pop(account, None)
     if state is None:
         return None
-    omissions = _omissions.pop(account, None)
     if diagnostics.enabled():
         diagnostics.observe('account_update_round_ms', (time.perf_counter_ns()-state['snapshot'])/1e6,
                             worker='a'+diagnostics.trace_id('account', account))
-        if not state.get('legacy', False):
-            return None
-    if not state['rows'] and omissions is None:
-        return None
-    payload = {'version': 1, 'unit': 'ns', 'priorAccount_ns': state['previous'],
-               'priorAccountsOther_ns': state['snapshot']-state['started']-
-                                        sum(elapsed for _, elapsed in state['previous']),
-               'rows': state['rows']}
-    if omissions is not None:
-        payload['omissions'] = omissions
-    return 'PaperDecisionTiming account=' + account + ' data=' + json.dumps(payload, separators=(',', ':'))
