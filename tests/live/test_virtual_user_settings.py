@@ -3,7 +3,10 @@
 On kbeeshome, after stopping the other GUI monitor, run with .venv-core:
 ATM_VIRTUAL_USER_SETTINGS=confirm ATM_VIRTUAL_USER_MODE=status \
   .venv-core/bin/python tests/run_tests.py test_virtual_user_settings
-Modes: status (read only), prepare, enable, remove04. Each invocation attaches
+Modes: status (read only), prepare, enable, clear_mismatched, remove04.
+clear_mismatched additionally requires ATM_VIRTUAL_CLEAR_TARGETS as a JSON
+object mapping explicitly named virtual account IDs to symbol lists.
+Each invocation attaches
 to the unique repository MAIN. A restart or uncertain response stops this run;
 inspect status before a new explicit invocation. No automatic mutation retries.
 """
@@ -116,7 +119,7 @@ def database():
                 table = 'apt_' + name  # Exact fixed account constants, never user SQL identifiers.
                 positions = [dict(position) for position in connection.execute(
                     'SELECT symbol,quantity,tradeStatus,currencyAnalysisCode,tradeConfigurationCode,'
-                    'assumedRatio,maxAllocatedBalance FROM "' + table + '"')]
+                    'assumedRatio,maxAllocatedBalance,leverage,isolated FROM "' + table + '"')]
                 require(len({position['symbol'] for position in positions}) == len(positions) and
                         all(number(position['quantity']) and position['tradeStatus'] in (0, 1)
                             for position in positions), 'Invalid stored position settings')
@@ -195,7 +198,8 @@ class UserClient:
 
     def call(self, function, **parameters):
         allowed = {'verifyPassword', 'addTradeConfiguration', 'updatePositionTraderParams',
-                   'updatePositionTradeStatus', 'setAccountTradeStatus', 'removeAccount', 'removeTradeConfiguration'}
+                   'updatePositionTradeStatus', 'setAccountTradeStatus', 'removeAccount', 'removeTradeConfiguration',
+                   'forceClearPosition'}
         require(function in allowed, 'Unsupported ordinary GUI operation')
         require(function in ('addTradeConfiguration', 'removeTradeConfiguration') or parameters.get('localID') in (*ACCOUNTS, FOURTH),
                 'Operation is outside intended virtual accounts')
@@ -205,6 +209,9 @@ class UserClient:
                 'Only the fourth virtual account may be removed')
         require(function != 'setAccountTradeStatus' or (parameters.get('localID') in ACCOUNTS and
                 parameters.get('newStatus') is True), 'Only the first three virtual masters may be enabled')
+        require(function != 'forceClearPosition' or
+                (parameters.get('localID'), parameters.get('positionSymbol')) in getattr(self, 'clear_targets', set()),
+                'Clear request is outside the explicit virtual target list')
         self.validate()
         responses = []
 
@@ -230,14 +237,16 @@ class UserClient:
             raise SettingsError('GUI operation rejected or uncertain; inspect status, no retry')
         expected = {'verifyPassword': 'VERIFYPASSWORD', 'updatePositionTraderParams': 'UPDATEPOSITIONTRADERPARAMS',
                     'updatePositionTradeStatus': 'UPDATEPOSITIONTRADESTATUS',
-                    'setAccountTradeStatus': 'SETACCOUNTTRADESTATUS', 'removeAccount': 'REMOVEACCOUNT'}
+                    'setAccountTradeStatus': 'SETACCOUNTTRADESTATUS', 'removeAccount': 'REMOVEACCOUNT',
+                    'forceClearPosition': 'FORCECLEARPOSITION'}
         if function in expected:
             require(responses[0].get('responseOn') == expected[function] and
                     responses[0].get('localID') == parameters['localID'], 'Unexpected GUI response operation or identity')
         if 'positionSymbol' in parameters:
             require(responses[0].get('positionSymbol') == parameters['positionSymbol'], 'Unexpected GUI response position')
+        self.last_request_completed = time.time()
         if function in ('setAccountTradeStatus', 'removeAccount'):
-            self.minimum_observed = time.time()
+            self.minimum_observed = self.last_request_completed
         return responses[0]
 
 
@@ -470,7 +479,7 @@ def matrix_coverage(state, settings):
     return expected & coverage, expected
 
 
-def prepared(state, settings, *, enabled=False):
+def prepared(state, settings, *, enabled=False, runtime=True):
     accounts, configs, stored = state
     if any(configs.get(code) != config for code, config in settings['tradeConfigurations'].items()):
         return False
@@ -484,6 +493,8 @@ def prepared(state, settings, *, enabled=False):
             if (not matches(current, row) or not matches(persisted, row) or
                     current.get('tradeStatus') != 1 or persisted.get('tradeStatus') != 1 or
                     row['tradeConfigurationCode'] not in configs):
+                return False
+            if runtime and accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is not True:
                 return False
             if row['symbol'] == 'RKLBUSDT' and (current.get('maxAllocatedBalance') != 10 or
                     configs[row['tradeConfigurationCode']].get('leverage') != 1):
@@ -499,12 +510,51 @@ def emit_status(state, settings, held):
     output = {'event': 'virtual_user_settings', 'virtualOnly': True,
               'intendedBindings': [len(row['positions']) for row in settings['accounts']],
               'heldBindingsPreserved': len(held), 'prepared': prepared(state, settings),
+              'storedPrepared': prepared(state, settings, runtime=False),
               'matrixCells': len(matrix_coverage(state, settings)[0]), 'requiredMatrixCells': 18,
               'accounts': [{'localID': name, 'master': accounts[name]['tradeStatus'],
-                            'enabledPositions': sum(row.get('tradeStatus') == 1 for row in accounts[name]['positions'].values())}
-                           for name in ACCOUNTS], 'fourthPresent': FOURTH in accounts,
+                            'storedEnabledPositions': sum(stored[name].get(row['symbol'], {}).get('tradeStatus') == 1
+                                                          for row in account['positions']),
+                            'runtimeEnabledPositions': sum(accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is True
+                                                           for row in account['positions']),
+                            'runtimeDisabledPositions': sum(accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is False
+                                                            for row in account['positions']),
+                            'runtimeUnknownPositions': sum(type(accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus')) is not bool
+                                                           for row in account['positions'])}
+                           for account in settings['accounts'] for name in (account['localID'],)],
+              'fourthPresent': FOURTH in accounts,
               'fourthMasterOff': FOURTH not in accounts or accounts[FOURTH]['tradeStatus'] is False}
     print(json.dumps(output, sort_keys=True))
+
+
+def wait_completion(client, settings, held, *, enabled=False):
+    """Observe after the last request; never repeat a request to repair a result."""
+    client.minimum_observed = max(client.minimum_observed, getattr(client, 'last_request_completed', 0))
+    deadline = time.monotonic() + 180
+    while True:
+        state = snapshot(client, settings)
+        if prepared(state, settings, enabled=enabled):
+            return state
+        if time.monotonic() >= deadline:
+            emit_status(state, settings, held)
+            raise SettingsError('Stored and runtime enabled counts differ or settings are incomplete; no retry')
+        time.sleep(5)
+
+
+def runtime_enable_allowed(state, name, expected):
+    account, configs, stored = state[0][name], state[1], state[2]
+    current = stored[name].get(expected['symbol'], {})
+    observation = account['diagnosticPositions'].get(expected['symbol'], {})
+    config = configs.get(current.get('tradeConfigurationCode'), {})
+    return (current.get('tradeStatus') == 1 and matches(current, expected) and
+            observation.get('tradeStatus') is False and observation.get('code') == expected['currencyAnalysisCode'] and
+            observation.get('hasCurrentPrice') is True and observation.get('processingStatus') == 'trading_inactive' and
+            observation.get('strategyType') == config.get('strategyType') and
+            observation.get('teff_functionType') == config.get('teff_functionType') and
+            variant(config)[0] in ('MMACDDEFAULT', 'SPDDEFAULT', 'example_momentum') and
+            all(observation.get(key) is True for key in ('tradable', 'currencyAnalysisReady',
+                'tradeConfigurationReady', 'openOrderReady', 'marginModeMatches', 'leverageMatches')) and
+            all(observation.get(key) is False for key in ('orderPending', 'orderUncertain', 'clearPending')))
 
 
 def mutation_ready(state, name, row):
@@ -540,8 +590,64 @@ def retired_configurations(stored, *, fourth_removed=False):
         require(FOURTH not in stored, 'Fourth account must be absent before configuration cleanup')
 
 
+def masters_off(state):
+    require(all(state[0][name]['tradeStatus'] is False for name in ACCOUNTS),
+            'All three virtual masters must be OFF before settings changes or clearing')
+
+
+def clear_targets(settings):
+    try:
+        targets = json.loads(os.environ.get('ATM_VIRTUAL_CLEAR_TARGETS', ''))
+    except Exception:
+        raise SettingsError('Explicit JSON virtual account and symbol lists are required') from None
+    require(isinstance(targets, dict) and targets and set(targets) <= set(ACCOUNTS),
+            'Clear targets must name only intended virtual accounts')
+    intended = {account['localID']: {row['symbol'] for row in account['positions']}
+                for account in settings['accounts']}
+    selected = set()
+    for name, symbols in targets.items():
+        require(isinstance(symbols, list) and symbols and all(type(symbol) is str for symbol in symbols) and
+                len(symbols) == len(set(symbols)) and set(symbols) <= intended[name],
+                'Clear targets must contain distinct intended symbols')
+        selected.update((name, symbol) for symbol in symbols)
+    return selected
+
+
+def clear_ready(state, settings, targets):
+    masters_off(state)
+    require(FOURTH not in state[0] and FOURTH not in state[2], 'Fourth account must already be removed')
+    for name in ACCOUNTS:
+        observations = state[0][name]['diagnosticPositions']
+        require(all(all(row.get(key) is False for key in ('orderPending', 'orderUncertain', 'clearPending'))
+                    for row in observations.values()), 'Pending or uncertain orders prohibit virtual clearing')
+    for name, symbol in targets:
+        current = state[2][name].get(symbol, {})
+        observation = state[0][name]['diagnosticPositions'].get(symbol, {})
+        code = current.get('tradeConfigurationCode')
+        config = state[1].get(code, {})
+        require(type(code) is str and code.startswith('USER_') and
+                code in settings['tradeConfigurations'] and config == settings['tradeConfigurations'][code],
+                'Only positions bound to the approved new USER configurations may be cleared')
+        require(number(current.get('quantity')) and current['quantity'] != 0 and
+                observation.get('code') == current.get('currencyAnalysisCode') and
+                observation.get('strategyType') == config.get('strategyType') and
+                observation.get('teff_functionType') == config.get('teff_functionType') and
+                all(observation.get(key) is False for key in ('tradeConfigurationReady', 'tradable', 'tradeStatus')) and
+                all(observation.get(key) is True for key in
+                    ('currencyAnalysisReady', 'openOrderReady', 'hasCurrentPrice')) and
+                all(type(observation.get(key)) is bool for key in ('marginModeMatches', 'leverageMatches')),
+                'Nonzero position and safe current configuration evidence are required')
+        margin_mismatch = (current.get('isolated') in (0, 1) and
+                           bool(current['isolated']) != config.get('isolated') and
+                           observation['marginModeMatches'] is False)
+        leverage_mismatch = (number(current.get('leverage')) and
+                             current['leverage'] != config.get('leverage') and
+                             observation['leverageMatches'] is False)
+        require(margin_mismatch or leverage_mismatch, 'Actual margin or leverage mismatch must be confirmed')
+
+
 def run(mode):
-    require(mode in {'status', 'prepare', 'enable', 'remove04'}, 'Unsupported virtual settings mode')
+    require(mode in {'status', 'prepare', 'enable', 'clear_mismatched', 'remove04'}, 'Unsupported virtual settings mode')
     settings = original_settings(load_settings(), database())
     client = UserClient()
     try:
@@ -553,6 +659,10 @@ def run(mode):
         if mode == 'status':
             emit_status(initial, effective, held)
             return
+        if mode == 'clear_mismatched':
+            client.clear_targets = clear_targets(settings)
+            client.minimum_observed = time.time()
+            clear_ready(snapshot(client, settings), settings, client.clear_targets)
         secrets = passwords(settings, include_fourth=mode == 'remove04')
         for name in ACCOUNTS + ((FOURTH,) if mode == 'remove04' else ()):
             require(name in initial[0], 'Required virtual account is missing')
@@ -561,6 +671,14 @@ def run(mode):
             require(result.get('result_detailed', {}).get('isPasswordCorrect') is True,
                     'Existing virtual password verification failed')
         if mode == 'prepare':
+            changes = (any(initial[1].get(code) != config for code, config in settings['tradeConfigurations'].items()) or
+                       any(not matches(initial[2][account['localID']][row['symbol']], row) or
+                           initial[2][account['localID']][row['symbol']]['tradeStatus'] != 1 or
+                           any(initial[0][account['localID']]['diagnosticPositions'].get(row['symbol'], {}).get(key) is False
+                               for key in ('marginModeMatches', 'leverageMatches'))
+                           for account in effective['accounts'] for row in account['positions']))
+            if changes:
+                masters_off(initial)
             projected = copy.deepcopy(initial)
             projected[1].update(settings['tradeConfigurations'])
             for account in effective['accounts']:
@@ -573,6 +691,7 @@ def run(mode):
                 existing = state[1].get(code)
                 require(existing is None or existing == config, 'Existing configuration differs; manual review required')
                 if existing is None:
+                    masters_off(state)
                     client.call('addTradeConfiguration', tradeConfigurationCode=code, tradeConfiguration=config)
                     wait_state(client, settings, lambda value: value[1].get(code) == config)
             for account in effective['accounts']:
@@ -581,6 +700,7 @@ def run(mode):
                     state = snapshot(client, settings)
                     current = state[0][name]['positions'][row['symbol']]
                     if not matches(current, row):
+                        masters_off(state)
                         mutation_ready(state, name, row)
                         client.call('updatePositionTraderParams', localID=name, password=secrets[name],
                                     positionSymbol=row['symbol'], newCurrencyAnalysisCode=row['currencyAnalysisCode'],
@@ -588,20 +708,49 @@ def run(mode):
                                     newAssumedRatio=row['assumedRatio'], newMaxAllocatedBalance=row['maxAllocatedBalance'])
                         state = wait_state(client, settings, lambda value: matches(value[0][name]['positions'][row['symbol']], row))
                     if state[0][name]['positions'][row['symbol']]['tradeStatus'] != 1:
-                        snapshot(client, settings)
+                        masters_off(snapshot(client, settings))
                         client.call('updatePositionTradeStatus', localID=name, password=secrets[name],
                                     positionSymbol=row['symbol'], newTradeStatus=True)
                         wait_state(client, settings, lambda value: value[0][name]['positions'][row['symbol']]['tradeStatus'] == 1)
-            final = wait_state(client, settings, lambda value: prepared(value, effective))
+            final = wait_completion(client, effective, held)
         elif mode == 'enable':
-            require(prepared(initial, effective), 'Prepare and verify all 152 bindings before enabling')
+            require(prepared(initial, effective, runtime=False), 'Prepare and verify all 152 stored bindings before enabling')
+            candidates = {(account['localID'], row['symbol']) for account in effective['accounts']
+                          for row in account['positions']
+                          if initial[2][account['localID']][row['symbol']].get('tradeStatus') == 1 and
+                          initial[0][account['localID']]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is False}
+            for account in effective['accounts']:
+                name = account['localID']
+                for row in account['positions']:
+                    if (name, row['symbol']) not in candidates:
+                        continue
+                    state = snapshot(client, settings)
+                    if runtime_enable_allowed(state, name, row):
+                        client.call('updatePositionTradeStatus', localID=name, password=secrets[name],
+                                    positionSymbol=row['symbol'], newTradeStatus=True)
+            verified = wait_completion(client, effective, held)
             for name in ACCOUNTS:
-                state = snapshot(client, settings)
-                require(prepared(state, effective), 'Prepared settings changed before enable')
-                if state[0][name]['tradeStatus'] is False:
+                client.validate()
+                stored = database()
+                require(set(stored) == set(verified[2]) and
+                        prepared((verified[0], verified[1], stored), effective, runtime=False),
+                        'Stored settings or virtual identities changed before master enable')
+                if verified[0][name]['tradeStatus'] is False:
                     client.call('setAccountTradeStatus', localID=name, password=secrets[name], newStatus=True)
-                    wait_state(client, settings, lambda value: value[0][name]['tradeStatus'] is True)
-            final = wait_state(client, settings, lambda value: prepared(value, effective, enabled=True))
+            final = wait_completion(client, effective, held, enabled=True)
+        elif mode == 'clear_mismatched':
+            remaining = set(client.clear_targets)
+            for name, symbol in sorted(client.clear_targets):
+                state = snapshot(client, settings)
+                clear_ready(state, settings, remaining)
+                client.call('forceClearPosition', localID=name, password=secrets[name], positionSymbol=symbol)
+                wait_state(client, settings, lambda value: value[2][name][symbol]['quantity'] == 0)
+                remaining.remove((name, symbol))
+            client.minimum_observed = max(client.minimum_observed, client.last_request_completed)
+            final = snapshot(client, settings, fourth_absent=True)
+            masters_off(final)
+            require(all(final[2][name][symbol]['quantity'] == 0 for name, symbol in client.clear_targets),
+                    'Stored flat confirmation failed; no retry')
         else:
             require(prepared(initial, effective, enabled=True), 'Three enabled accounts and 152 bindings must be verified first')
             retired_configurations(initial[2])
