@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import threading
 
-from common.logs.archive import open_binary, paths_for, source_stat
+from common.logs.archive import open_binary, paths_for
 
 
 _KST = timezone(timedelta(hours=9))
@@ -280,8 +280,9 @@ def _parse(record, pending, epoch=None):
 def _read(path, start, stop):
     """Incremental per-inode cache also follows an active file after rotation."""
     stat = path.stat()
-    source = source_stat(path)
-    identity = (str(path.parent.resolve()), source.st_dev, source.st_ino)
+    # Archived source inodes can be reused by unrelated active files. Cache
+    # cursors belong to the physical file, never to its archived provenance.
+    identity = (str(path.parent.resolve()), stat.st_dev, stat.st_ino)
     if not stat.st_ino:
         identity += (path.name,)
     compressed = path.name.endswith(('.gz', '.zst'))
@@ -529,13 +530,17 @@ def inspectLogs(root, start, end):
             except OSError as error:
                 coverage['errors'].append({'reason': 'discovery_failed', 'error_type': type(error).__name__})
                 break
+            # Only aggregate the latest successful discovery. A plain file can
+            # become a different physical compressed file between passes (and
+            # can also acquire a numbered name); retaining both doubles it.
+            previousStates, states = states, {}
             for path in paths:
                 try:
                     state, cached = _read(path, start, end+_READ_THROUGH)
                 except (OSError, EOFError) as error:
                     coverage['errors'].append({'file': path.name, 'reason': 'file_unreadable', 'error_type': type(error).__name__})
                     continue
-                previous = states.get(id(state))
+                previous = states.get(id(state), previousStates.get(id(state)))
                 states[id(state)] = (state, path.name, cached and (previous[2] if previous else True))
         for state, filename, cached in states.values():
             coverage['files'].append({'file': filename, 'bytes': state['signature'][0], 'cached': cached})

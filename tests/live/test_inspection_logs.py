@@ -3,9 +3,13 @@
 from datetime import datetime, timezone
 import fnmatch
 import gzip
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import statistics
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -235,6 +239,215 @@ class InspectionLogTests(unittest.TestCase):
         for start, end in ((START, START), (True, START), (-1, START), (START, 1.0)):
             with self.assertRaises(ValueError):
                 logs.inspectLogs(Path('repo'), start, end)
+
+
+@unittest.skipUnless(importlib.util.find_spec('zstandard'), 'zstandard unavailable')
+class PhysicalArchiveInspectionTests(unittest.TestCase):
+    """Real Path/archive reader code; only filesystem and catalog I/O are virtual."""
+    def setUp(self):
+        logs._CACHE.clear()
+        self.fs = MemoryLogs()
+        self.bytesOpened = 0
+
+        def key(path):
+            return str(path).replace('\\', '/')
+
+        def stat(path, *args, **kwargs):
+            item = self.fs.files[key(path)]
+            return SimpleNamespace(st_size=len(item['data']), st_dev=1,
+                                   st_ino=item['inode'], st_mtime_ns=item['version'])
+
+        def openPath(path, *args, **kwargs):
+            data = self.fs.files[key(path)]['data']
+            self.fs.opens += 1
+            self.bytesOpened += len(data)
+            return io.BytesIO(data)
+
+        def glob(path, pattern):
+            prefix = key(path)+'/'
+            return [Path(name) for name in list(self.fs.files)
+                    if name.startswith(prefix) and '/' not in name[len(prefix):]
+                    and fnmatch.fnmatch(name[len(prefix):], pattern)]
+
+        def row(query, params):
+            item = self.fs.files[key(params[0])]
+            return SimpleNamespace(fetchone=lambda: (
+                item.get('source_size', len(item['data'])), 1,
+                item.get('source_inode', item['inode']), 1, item['inode'],
+                len(item['data']), item['version']))
+
+        connection = mock.MagicMock()
+        connection.__enter__.return_value.execute.side_effect = row
+        for patch in (mock.patch.object(Path, 'stat', stat),
+                      mock.patch.object(Path, 'open', openPath),
+                      mock.patch.object(Path, 'glob', glob),
+                      mock.patch.object(Path, 'resolve', lambda path, *args, **kwargs: path),
+                      mock.patch.object(Path, 'as_uri', return_value='file:///memory-archive.sqlite3'),
+                      mock.patch.object(Path, 'is_file', lambda path: path.name == '.archive.sqlite3'
+                                        or key(path) in self.fs.files),
+                      mock.patch.object(archive.sqlite3, 'connect', return_value=connection)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.addCleanup(logs._CACHE.clear)
+
+    def putArchive(self, name, data, source_inode):
+        self.fs.put(name, archive.compress_bytes(data))
+        item = self.fs.files['repo/logs/live/core/'+name]
+        item.update(source_inode=source_inode, source_size=len(data))
+
+    def inspect(self):
+        return logs.inspectLogs(Path('repo'), START, START+60)
+
+    def testArchivedSourceInodeReuseDoesNotMergeActiveFilesOrCursors(self):
+        archived = record(1, 'WebSocket Connection Generated.')
+        self.putArchive('2026-11-29.16.log.zst', archived, 101)
+        self.putArchive('2026-11-29.18.log.zst', archived, 102)
+        self.fs.put('2026-11-29.log', record(2, 'WebSocket Connection Generated.'))
+        self.fs.put('2026-11-29.abnormal.log',
+                    record(3, 'Market fetch failed with synthetic diagnostic padding', level='ERROR')+
+                    record(4, 'WebSocket Connection Generated.'))
+        self.fs.files['repo/logs/live/core/2026-11-29.log']['inode'] = 101
+        self.fs.files['repo/logs/live/core/2026-11-29.abnormal.log']['inode'] = 102
+        # Assert the actual archive catalog path exposes historical source IDs.
+        for number, inode in ((16, 101), (18, 102)):
+            self.assertEqual(archive.source_stat(Path('repo/logs/live/core/'+
+                             f'2026-11-29.{number}.log.zst')).st_ino, inode)
+        for cached in (False, True):
+            result = self.inspect()
+            self.assertEqual(len(result['coverage']['files']), 4)
+            self.assertEqual(result['counts']['market_records'], 5)
+            self.assertEqual(result['counts']['websocket_connected'], 4)
+            self.assertEqual(result['coverage']['invalid_records'], 0)
+            self.assertTrue(result['coverage']['complete'])
+            self.assertTrue(all(item['cached'] == cached for item in result['coverage']['files']))
+
+    def testCompressionBetweenDiscoveryPassesDoesNotDoubleCount(self):
+        data = record(1, 'WebSocket Connection Generated.')
+        self.fs.put('2026-11-29.1.log', data)
+        original = logs._read
+        rotated = False
+
+        def read(path, start, stop):
+            nonlocal rotated
+            result = original(path, start, stop)
+            if not rotated:
+                rotated = True
+                source = self.fs.files.pop('repo/logs/live/core/2026-11-29.1.log')
+                self.putArchive('2026-11-29.1.log.zst', data, source['inode'])
+            return result
+
+        with mock.patch.object(logs, '_read', side_effect=read):
+            result = self.inspect()
+        self.assertEqual(result['counts']['market_records'], 1)
+        self.assertEqual([item['file'] for item in result['coverage']['files']],
+                         ['2026-11-29.1.log.zst'])
+
+    def testPublishedPlainAndCompressedCopiesCountOnce(self):
+        data = record(1, 'WebSocket Connection Generated.')
+        self.fs.put('2026-11-29.1.log', data)
+        self.putArchive('2026-11-29.1.log.zst', data, 1)
+        result = self.inspect()
+        self.assertEqual(result['counts']['market_records'], 1)
+        self.assertEqual([item['file'] for item in result['coverage']['files']],
+                         ['2026-11-29.1.log'])
+
+    def testRotationBetweenPassesKeepsNumberedAndNewActiveFiles(self):
+        for compressed, newActive in ((False, True), (True, True), (True, False)):
+            with self.subTest(compressed=compressed, new_active=newActive):
+                self.fs.files.clear()
+                logs._CACHE.clear()
+                data = record(1, 'WebSocket Connection Generated.')
+                self.fs.put('2026-11-29.log', data)
+                original = logs._read
+                rotated = False
+
+                def read(path, start, stop):
+                    nonlocal rotated
+                    result = original(path, start, stop)
+                    if not rotated:
+                        rotated = True
+                        source = self.fs.files.pop('repo/logs/live/core/2026-11-29.log')
+                        if compressed:
+                            self.putArchive('2026-11-29.1.log.zst', data, source['inode'])
+                        else:
+                            self.fs.files['repo/logs/live/core/2026-11-29.1.log'] = source
+                        if newActive:
+                            self.fs.put('2026-11-29.log', record(2, 'WebSocket Connection Generated.'))
+                    return result
+
+                with mock.patch.object(logs, '_read', side_effect=read):
+                    result = self.inspect()
+                self.assertEqual(result['counts']['market_records'], 2 if newActive else 1)
+                self.assertEqual(len(result['coverage']['files']), 2 if newActive else 1)
+                self.assertEqual(result['coverage']['invalid_records'], 0)
+
+
+@unittest.skipUnless(os.environ.get('ATM_INSPECTION_LOGS_BENCHMARK') == '1',
+                     'set ATM_INSPECTION_LOGS_BENCHMARK=1 for the offline benchmark')
+class InspectionLogBenchmark(PhysicalArchiveInspectionTests):
+    # Do not inherit regression methods: the opt-in class measures fixed normal
+    # inputs on either implementation, including the pre-fix implementation.
+    testArchivedSourceInodeReuseDoesNotMergeActiveFilesOrCursors = None
+    testCompressionBetweenDiscoveryPassesDoesNotDoubleCount = None
+    testPublishedPlainAndCompressedCopiesCountOnce = None
+    testRotationBetweenPassesKeepsNumberedAndNewActiveFiles = None
+
+    def testFixedInputOfflineBenchmark(self):
+        rows = [record(index % 50, 'WebSocket Connection Generated.' if index % 4 == 0 else
+                       'Market fetch failed' if index % 4 == 1 else
+                       'unrelated synthetic message', process='BINANCEAPI' if index % 4 < 2 else 'ANALYZER')
+                for index in range(1024)]
+        data = b''.join(rows)
+        self.fs.put('2026-11-29.log', data)
+        self.putArchive('2026-11-29.1.log.zst', data, 10001)
+        path = Path('repo/logs/live/core/2026-11-29.log')
+
+        def stable(result):
+            if isinstance(result, tuple):
+                state = result[0]
+                return dict(events=len(state['events']), invalid=state['invalid'],
+                            offset=state['offset'], partial=state['partial'])
+            if isinstance(result, dict) and 'coverage' in result:
+                result = json.loads(json.dumps(result))
+                for item in result['coverage']['files']:
+                    item.pop('cached', None)
+            return result
+
+        def parseRows():
+            pending = {}
+            return sum(logs._parse(json.loads(line), pending) is not None for line in rows)
+
+        def measure(name, prepare, action):
+            elapsed, outputs, opens, byteCounts = [], [], [], []
+            for _ in range(7):
+                prepare()
+                beforeOpens, beforeBytes = self.fs.opens, self.bytesOpened
+                started = time.perf_counter()
+                output = action()
+                elapsed.append((time.perf_counter()-started)*1000)
+                opens.append(self.fs.opens-beforeOpens)
+                byteCounts.append(self.bytesOpened-beforeBytes)
+                outputs.append(hashlib.sha256(json.dumps(stable(output), sort_keys=True).encode()).hexdigest())
+            self.assertEqual(len(set(outputs)), 1)
+            print('INSPECTION_BENCH '+json.dumps(dict(
+                path=name, samples=7, median_ms=statistics.median(elapsed),
+                fixture_sha256=hashlib.sha256(data).hexdigest(), rows_per_file=len(rows),
+                plain_bytes_per_file=len(data), output_sha256=outputs[0],
+                open_calls=opens, encoded_bytes_opened=byteCounts), sort_keys=True))
+
+        def warmRead():
+            logs._CACHE.clear()
+            logs._read(path, START, START+3660)
+
+        def warmInspect():
+            logs._CACHE.clear()
+            self.inspect()
+
+        measure('parse_normal', logs._CACHE.clear, parseRows)
+        measure('read_cold_plain', logs._CACHE.clear, lambda: logs._read(path, START, START+3660))
+        measure('read_cached_plain', warmRead, lambda: logs._read(path, START, START+3660))
+        measure('inspect_cold_plain_and_zstd', logs._CACHE.clear, self.inspect)
+        measure('inspect_cached_plain_and_zstd', warmInspect, self.inspect)
 
 
 class LegacyArchiveReaderTests(unittest.TestCase):
