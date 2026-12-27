@@ -13,6 +13,10 @@ ATM_PAPER_TARGET_PID + ATM_PAPER_TARGET_CREATED pair. Path, loopback listener,
 process creation time and the fixed 50-symbol collection remain validated.
 resume_virtual_only separately requires that PID/time pair and
 ATM_PAPER_CONFIRM_VIRTUAL_RESUME=confirm; the mixed observation flag is forbidden.
+ATM_PAPER_SERVER_RESUME=confirm additionally selects the existing Linux server
+layout: all 50 position switches in each virtual01..03 must already be ON,
+with the original analysis/strategy bindings and the guarded extra RKLB collection.
+It changes only those three master switches once; virtual04 is outside this mode.
 ATM_PAPER_MONITOR_MEASUREMENT=confirm adds guarded virtual04 observation to the
 same monitor client; mixed-read confirmation and ATM_MULTI_EXTRA_RKLB=confirm
 are required. Do not run the separate virtual04 monitor concurrently.
@@ -34,6 +38,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import sys
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, mock_open, patch
@@ -84,6 +89,7 @@ def measurement_monitor_sample(client, token=None, *, state_sink=None):
 
 def collection_matches(settings, symbols, mode, environment=None):
     environment = os.environ if environment is None else environment
+    server_resume = server_resume_mode(mode, environment)
     original = set(symbols)
     flag = environment.get('ATM_MULTI_EXTRA_RKLB')
     if flag is not None and (flag != 'confirm' or mode not in
@@ -97,11 +103,31 @@ def collection_matches(settings, symbols, mode, environment=None):
         if 'RKLBUSDT' in original:
             raise ValueError('RKLB must be outside the original selection')
         allowed.append(original | {'RKLBUSDT'})
+        if server_resume:
+            allowed = [original | {'RKLBUSDT'}]
         if mode in ATTACH_MODES and environment.get('ATM_PAPER_CONFIRM_ATTACH') == 'confirm':
             allowed = [original | {'RKLBUSDT'}]
     for key in ('collectingStream', 'collectingHistorical'):
         if {symbol for symbol, value in settings.items() if value.get(key, False)} not in allowed:
             return False
+    return True
+
+
+def server_resume_mode(mode, environment=None):
+    """Only the explicitly selected Linux server resume may use the all-ON layout."""
+    environment = os.environ if environment is None else environment
+    if 'ATM_PAPER_SERVER_RESUME' not in environment:
+        return False
+    if (environment.get('ATM_PAPER_SERVER_RESUME') != 'confirm'
+            or environment.get('ATM_PAPER') != 'confirm'
+            or environment.get('ATM_PAPER_MODE') != 'resume_virtual_only'
+            or mode != 'resume_virtual_only'
+            or environment.get('ATM_PAPER_CONFIRM_VIRTUAL_RESUME') != 'confirm'
+            or environment.get('ATM_MULTI_EXTRA_RKLB') != 'confirm'
+            or 'ATM_PAPER_ALLOW_MIXED_READ_ONLY' in environment
+            or os.name != 'posix' or sys.platform != 'linux'
+            or manual_target('account_status', environment) is None):
+        raise ValueError('Server resume requires Linux, its explicit mode, PID/time and every virtual/RKLB confirmation')
     return True
 
 
@@ -116,6 +142,7 @@ def virtual_resume_target(environment = None):
     target = manual_target('account_status', environment)
     if target is None:
         raise ValueError('Virtual resume requires an explicit PID and creation time')
+    server_resume_mode('resume_virtual_only', environment)
     return target
 
 
@@ -236,6 +263,7 @@ def resume_virtual_only(client, symbols):
             (client.pid, client.created) != (target['main'], target['created'])):
         raise PaperSafetyError('Virtual resume target does not match the explicit identity')
     selected = _symbols(symbols)
+    server_resume = server_resume_mode(getattr(client, 'mode', None))
     baseline = None
     resumed = set()
     vault = _Vault(LOG_DIR, selected).state['accounts']
@@ -246,6 +274,9 @@ def resume_virtual_only(client, symbols):
         raise PaperSafetyError('Complete protected virtual funding evidence is required')
 
     def verify():
+        if server_resume and (not server_resume_mode(getattr(client, 'mode', None)) or
+                (client.pid, client.created) != (target['main'], target['created'])):
+            raise PaperSafetyError('Server resume authorization or target identity changed')
         outer, state = _status(client, selected, allow_mixed_read_only=True)
         storage = _read_database(ROOT, allow_mixed_read_only=True)
         stored = {row['id']: row for row in storage['accounts']}
@@ -260,11 +291,15 @@ def resume_virtual_only(client, symbols):
                 {('PAPER_'+s, s) for s in selected} or not isinstance(configs, dict) or
                 any(configs.get(code) != trade_configurations()[code] for code in TRADE_CODES)):
             raise PaperSafetyError('Virtual resume selection or configuration evidence changed')
+        if server_resume and any(row.get('configurationCode') != 'PAPER_A%02d' % index
+                for index, symbol in enumerate(selected, 1)
+                for row in analyses if row.get('symbol') == symbol):
+            raise PaperSafetyError('Server resume requires the original fifty analysis configurations')
         switches = {}
         for index, name in enumerate(ACCOUNT_IDS):
             account = accounts[name]
             if (account['tradeStatus'] is not (name in resumed) or
-                    not _account_prepared(account, _expected_positions(index, selected))):
+                    not _account_prepared(account, _expected_positions(index, selected), enabled=server_resume)):
                 raise PaperSafetyError('Virtual resume requires the expected prepared account state')
             balance = account['assets']['USDT']['crossWalletBalance']
             rows = stored[name]['positions']
@@ -287,9 +322,10 @@ def resume_virtual_only(client, symbols):
                         row.get('tradeConfigurationCode') != TRADE_CODES[index]):
                     raise PaperSafetyError('Virtual runtime and stored position switches differ')
                 switches[name][symbol] = flag
-            protected = ('KAVAUSDT', 'EGLDUSDT') if index == 0 else ('EGLDUSDT',)
-            if any(switches[name].get(symbol) is not False for symbol in protected):
-                raise PaperSafetyError('Protected stopped virtual positions must remain disabled')
+            if not server_resume:
+                protected = ('KAVAUSDT', 'EGLDUSDT') if index == 0 else ('EGLDUSDT',)
+                if any(switches[name].get(symbol) is not False for symbol in protected):
+                    raise PaperSafetyError('Protected stopped virtual positions must remain disabled')
         if baseline is not None and switches != baseline:
             raise PaperSafetyError('Virtual position switches changed during resume')
         return switches
@@ -395,6 +431,7 @@ class LiveClient:
         self.ipc = ipc
         self.psutil = psutil
         self.mode = mode
+        server_resume_mode(mode)
         self.observe_measurement = measurement_observation(mode)
         if type(allow_mixed_read_only) is not bool or (allow_mixed_read_only and mode not in OBSERVATION_MODES):
             raise ValueError('Mixed account observation requires an observation mode')
@@ -999,6 +1036,170 @@ class PaperInspectionTests(unittest.TestCase):
         self.assertEqual(second['processes'][0]['cpuPercent'], 100)
         self.assertEqual(second['processes'][0]['privateBytes'], 100)
         self.assertEqual(second['gpu'], {'status': 'unavailable', 'devices': []})
+
+
+class ServerResumeTests(unittest.TestCase):
+    def environment(self):
+        return dict(ATM_PAPER='confirm', ATM_PAPER_MODE='resume_virtual_only',
+                    ATM_PAPER_SERVER_RESUME='confirm', ATM_PAPER_CONFIRM_VIRTUAL_RESUME='confirm',
+                    ATM_MULTI_EXTRA_RKLB='confirm', ATM_PAPER_TARGET_PID='20', ATM_PAPER_TARGET_CREATED='100')
+
+    def test_server_resume_requires_each_guard_and_linux(self):
+        environment = self.environment()
+        with patch(__name__+'.os.name', 'posix'), patch(__name__+'.sys.platform', 'linux'):
+            self.assertTrue(server_resume_mode('resume_virtual_only', environment))
+            for key in environment:
+                changed = dict(environment)
+                changed.pop(key)
+                with self.subTest(missing=key):
+                    if key == 'ATM_PAPER_SERVER_RESUME':
+                        self.assertFalse(server_resume_mode('resume_virtual_only', changed))
+                    else:
+                        with self.assertRaises(ValueError):
+                            server_resume_mode('resume_virtual_only', changed)
+            for mode in ('monitor', 'account_status', 'accounts', 'resume_accounts', None):
+                with self.subTest(mode=mode), self.assertRaises(ValueError):
+                    server_resume_mode(mode, environment)
+            for changes in ({'ATM_PAPER_SERVER_RESUME': ''}, {'ATM_PAPER_TARGET_PID': '0'},
+                            {'ATM_PAPER_TARGET_CREATED': 'nan'}, {'ATM_MULTI_EXTRA_RKLB': ''},
+                            {'ATM_PAPER_ALLOW_MIXED_READ_ONLY': 'confirm'}):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    server_resume_mode('resume_virtual_only', dict(environment, **changes))
+        with patch(__name__+'.os.name', 'nt'), self.assertRaises(ValueError):
+            server_resume_mode('resume_virtual_only', environment)
+
+    def test_server_collection_requires_exact_original_fifty_plus_rklb(self):
+        symbols = ['T%02dUSDT' % index for index in range(50)]
+        settings = {symbol: dict(collectingStream=True, collectingHistorical=True) for symbol in symbols}
+        with patch(__name__+'.os.name', 'posix'), patch(__name__+'.sys.platform', 'linux'):
+            self.assertFalse(collection_matches(settings, symbols, 'resume_virtual_only', self.environment()))
+            settings['RKLBUSDT'] = dict(collectingStream=True, collectingHistorical=True)
+            self.assertTrue(collection_matches(settings, symbols, 'resume_virtual_only', self.environment()))
+            settings['RKLBUSDT']['collectingHistorical'] = False
+            self.assertFalse(collection_matches(settings, symbols, 'resume_virtual_only', self.environment()))
+            settings['RKLBUSDT']['collectingHistorical'] = True
+            settings['EXTRAUSDT'] = dict(collectingStream=True, collectingHistorical=True)
+            self.assertFalse(collection_matches(settings, symbols, 'resume_virtual_only', self.environment()))
+
+    def fixture(self, outcome):
+        from types import SimpleNamespace
+        from paper_accounts import ACCOUNT_IDS, _expected_positions, trade_configurations
+        symbols = ['KAVAUSDT', 'EGLDUSDT']+['T%02dUSDT' % index for index in range(48)]
+        accounts, stored = [], []
+        for index, name in enumerate(ACCOUNT_IDS):
+            positions = {symbol: dict(currencyAnalysisCode=code, tradeConfigurationCode=trade,
+                                     assumedRatio=ratio, maxAllocatedBalance=balance,
+                                     tradable=True, tradeStatus=True, quantity=7)
+                         for symbol, (code, trade, ratio, balance) in _expected_positions(index, symbols).items()}
+            accounts.append(dict(id=name, virtual=True, virtualServerConfirmed=True, status='ACTIVE',
+                                 enabledOutsideSelection=0, tradeStatus=False, positions=positions,
+                                 assets={'USDT': dict(crossWalletBalance=1000, allocationRatio=1.0)}))
+            stored.append(dict(id=name, positions=[dict(symbol=symbol, tradeStatus=1,
+                currencyAnalysisCode=position['currencyAnalysisCode'],
+                tradeConfigurationCode=position['tradeConfigurationCode']) for symbol, position in positions.items()]))
+        analysis = [dict(code='PAPER_'+symbol, symbol=symbol, configurationCode='PAPER_A%02d' % index)
+                    for index, symbol in enumerate(symbols, 1)]
+        configs = trade_configurations()
+        if outcome == 'position_off':
+            accounts[0]['positions']['KAVAUSDT']['tradeStatus'] = False
+            stored[0]['positions'][0]['tradeStatus'] = 0
+        elif outcome == 'stored_mismatch':
+            stored[0]['positions'][0]['tradeStatus'] = 0
+        elif outcome == 'analysis_changed':
+            analysis[0]['configurationCode'] = 'OTHER'
+        elif outcome == 'strategy_changed':
+            configs['PAPER_T01']['leverage'] += 1
+        elif outcome == 'real_account':
+            accounts[0]['virtual'] = False
+        elif outcome == 'already_on':
+            accounts[0]['tradeStatus'] = True
+        elif outcome == 'wrong_binding':
+            accounts[0]['positions']['KAVAUSDT']['tradeConfigurationCode'] = 'OTHER'
+        elif outcome == 'outside_enabled':
+            stored[0]['positions'].append(dict(symbol='EXTRAUSDT', tradeStatus=1,
+                currencyAnalysisCode='PAPER_EXTRAUSDT', tradeConfigurationCode='PAPER_T01'))
+        client = LiveClient.__new__(LiveClient)
+        client.pid, client.created, client.mode = 20, 100.0, 'resume_virtual_only'
+        client.symbols, client.resume_virtual_only = symbols, True
+        client.failed, client.read_only, client.allow_mixed_read_only = False, False, False
+        client.resumed_requests, client.attempted_mutations = set(), 0
+        client.config = {'requestTimeout_s': .01}
+        client.validate = lambda: None
+        client.pump = lambda: None
+        client.ipc = SimpleNamespace(_FAR_TIMEOUT='timeout', _FAR_INVALIDFUNCTIONID='invalid',
+                                    _FAR_DELIVERYFAILED='failed', _FAR_DELIVERYUNKNOWN='unknown')
+        mutations = []
+
+        def send(**request):
+            params = request['functionParams']
+            if request['functionID'] == 'getPaperTestStatus':
+                self.assertEqual(params, dict(symbols=symbols, allowMixedReadOnly=True))
+                reply = dict(result=True, analysis=copy.deepcopy(analysis), accounts=dict(
+                    result=True, items=copy.deepcopy(accounts), tradeConfigurations=copy.deepcopy(configs)))
+            else:
+                self.assertEqual(request['functionID'], 'setAccountTradeStatus')
+                mutations.append((params['localID'], params['newStatus']))
+                if outcome == 'uncertain':
+                    return None
+                reply = dict(result=outcome != 'rejected')
+                if reply['result']:
+                    accounts[ACCOUNT_IDS.index(params['localID'])]['tradeStatus'] = True
+                    if outcome == 'changed_after_first':
+                        accounts[1]['positions']['EGLDUSDT']['tradeStatus'] = False
+            request['farrHandler']('live-core/TRADEMANAGER', 1, reply)
+            return 1
+
+        client.gui = SimpleNamespace(sendFAR=send)
+        return client, symbols, accounts, stored, mutations
+
+    def test_server_resume_only_three_master_requests_and_no_retries(self):
+        from paper_accounts import ACCOUNT_IDS, PaperCallError, PaperSafetyError
+        for outcome in ('accepted', 'uncertain', 'rejected', 'position_off', 'stored_mismatch',
+                        'analysis_changed', 'strategy_changed', 'real_account', 'already_on', 'wrong_binding',
+                        'outside_enabled', 'server_flag_missing', 'changed_after_first'):
+            with self.subTest(outcome=outcome):
+                client, symbols, accounts, stored, mutations = self.fixture(outcome)
+                original = copy.deepcopy(accounts)
+                environment = self.environment()
+                if outcome == 'server_flag_missing':
+                    environment.pop('ATM_PAPER_SERVER_RESUME')
+                with patch.dict(os.environ, environment, clear=True), \
+                     patch(__name__+'.os.name', 'posix'), patch(__name__+'.sys.platform', 'linux'), \
+                     patch('paper_accounts._Vault') as vault, patch(__name__+'.emit'), \
+                     patch('paper_accounts._read_database', return_value=dict(result=True, databaseReadOnly=True, accounts=stored)):
+                    vault.return_value.state = dict(accounts={name: dict(password='synthetic-only', funding='complete') for name in ACCOUNT_IDS})
+                    if outcome == 'accepted':
+                        resume_virtual_only(client, symbols)
+                        self.assertEqual(mutations, [(name, True) for name in ACCOUNT_IDS])
+                        for before, after in zip(original, accounts):
+                            self.assertEqual(before['positions'], after['positions'])
+                            self.assertEqual(before['assets'], after['assets'])
+                        for name in (*ACCOUNT_IDS, 'ATM_PAPER_04'):
+                            with self.assertRaises(ValueError):
+                                client.call('setAccountTradeStatus', localID=name, password='synthetic-only', newStatus=True)
+                        vault.return_value.save.assert_not_called()
+
+                    else:
+                        with self.assertRaises((PaperCallError, PaperSafetyError)):
+                            resume_virtual_only(client, symbols)
+                        self.assertEqual(len(mutations), 1 if outcome in ('uncertain', 'rejected', 'changed_after_first') else 0)
+                        self.assertTrue(client.failed)
+                        with self.assertRaises(RuntimeError):
+                            client.call('setAccountTradeStatus', localID='ATM_PAPER_02', password='synthetic-only', newStatus=True)
+                        vault.return_value.save.assert_not_called()
+
+    def test_server_identity_mismatch_stops_before_vault_or_storage_reads(self):
+        from paper_accounts import PaperSafetyError
+        client, symbols, _, _, mutations = self.fixture('accepted')
+        client.pid = 21
+        with patch.dict(os.environ, self.environment(), clear=True), \
+             patch(__name__+'.os.name', 'posix'), patch(__name__+'.sys.platform', 'linux'), \
+             patch('paper_accounts._Vault') as vault, patch('paper_accounts._read_database') as database:
+            with self.assertRaises(PaperSafetyError):
+                resume_virtual_only(client, symbols)
+            vault.assert_not_called()
+            database.assert_not_called()
+        self.assertEqual(mutations, [])
 
 
 class LivePaperTests(unittest.TestCase):
