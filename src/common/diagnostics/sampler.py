@@ -112,6 +112,7 @@ class ResourceSampler:
                 result['coverage'].append({'metric': 'system', 'status': 'unavailable', 'reason': type(error).__name__})
             for pid, metadata in list(self.registry.items()):
                 item = {'pid': pid, 'process': metadata['process'], 'lastReceived': metadata['lastReceived'],
+                        'instance': metadata['instance'],
                         'heartbeatAge_s': max(0, now - metadata['lastMonotonic']),
                         'producerFinal': metadata['final']}
                 try:

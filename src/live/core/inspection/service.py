@@ -209,6 +209,21 @@ def _runtimeDelta(runtime, previous):
         live['cpuPercentScale'] = '100_percent_per_cpu_core'
 
 
+def inspectDiagnostics(root, start = None, end = None, **filters):
+    """Shared read-only diagnostic supplement for hourly reports and UI clients.
+
+    Failures cannot advance or invalidate collection checkpoints. The common
+    adapter retains exact full-evidence counts before it bounds displayed rows.
+    """
+    try:
+        from common.diagnostics.cli import inspectCompact
+        return inspectCompact(root, 'live', start, end, **filters)
+    except Exception as error:
+        return {'status': 'unavailable', 'level': 'UNKNOWN',
+                'health': {'level': 'UNKNOWN', 'reason': 'inspection_failed'},
+                'errorType': type(error).__name__}
+
+
 def _scan(root, start, end, state, mode):
     issues, components = [], {}
     observedAt = time.time()
@@ -227,8 +242,8 @@ def _scan(root, start, end, state, mode):
             issues.append(_issue(name, 'read_failed', errorType=type(error).__name__))
     runtimeSnapshot = None
     try:
-        from common.diagnostics.cli import inspectCompact, runtimeSnapshot
-        diagnostics = inspectCompact(root, 'live', start, end)
+        from common.diagnostics.cli import runtimeSnapshot
+        diagnostics = inspectDiagnostics(root, start, end)
     except Exception as error:
         diagnostics = {'status': 'unavailable', 'errorType': type(error).__name__}
     try:

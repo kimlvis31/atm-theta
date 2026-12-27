@@ -2,17 +2,23 @@
 import argparse
 import datetime
 import json
+import math
+import re
 import time
 
-from .inspection import inspect
+from .inspection import inspect, query, eventHistory
+from .rules import LEVELS, SEVERITY
 
 
 KST = datetime.timezone(datetime.timedelta(hours = 9))
+OPTIONS = ('--from', '--to', '--period', '--level', '--unresolved', '--recovery', '--incidents',
+           '--frequencies', '--process', '--metric', '--timeseries', '--graph', '--resolution',
+           '--compare-from', '--compare-to', '--fail-on', '--json', '--help')
 
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message):
-        raise ValueError('Use diagnostics [--from ISO_MINUTE --to ISO_MINUTE] [--json]; times default to KST.')
+        raise ValueError('Invalid diagnostics arguments: ' + message + '. Use diagnostics --help; times default to KST.')
 
 
 def parseTimestamp(value):
@@ -34,15 +40,19 @@ def compact(report, maxBytes = 32768):
     """A size-capped supplement; never combine legacy counts with these metrics."""
     result = {'status': report.get('status', 'unavailable'), 'source': 'common_diagnostics',
               'window': report.get('window', {}), 'health': report.get('health', {}),
+              'level': report.get('level', report.get('health', {}).get('level', 'UNKNOWN')),
+              'filters': report.get('filters', {}), 'frequencies': report.get('frequencies', [])[:30],
+              'sensorCoverage': report.get('sensorCoverage', [])[:16],
               'metrics': [], 'incidents': [], 'resources': {},
               'coverage': report.get('coverage', [])[:32], 'errors': report.get('errors', [])[:16],
               'comparison': {'status': report.get('comparison', {}).get('status', 'unavailable')},
               'percentiles': 'maximum of per-window bounded sample percentiles; not the whole-period percentile',
               'legacyCountsCombined': False}
-    if len(report.get('metrics', [])) > 100 or len(report.get('incidents', [])) > 30:
+    if len(report.get('metrics', [])) > 100 or len(report.get('incidents', [])) > 30 or len(report.get('frequencies', [])) > 30:
         result['truncated'] = True
         result['availableCounts'] = {'metrics': len(report.get('metrics', [])),
-                                     'incidents': len(report.get('incidents', []))}
+                                     'incidents': len(report.get('incidents', [])),
+                                     'frequencies': len(report.get('frequencies', []))}
     for metric in report.get('metrics', [])[:100]:
         selected = {key: metric[key] for key in ('name', 'process', 'tags', 'count', 'sum', 'avg', 'max',
                                                 'unit', 'sampleCount', 'throughput_s', 'percentileMethod',
@@ -54,7 +64,8 @@ def compact(report, maxBytes = 32768):
         result['metrics'].append(selected)
     for event in report.get('incidents', [])[-30:]:
         selected = {key: event[key] for key in ('name', 'kind', 'process', 'trace', 'utc', 'incidentId',
-                                               'duration_s', 'occurrences', 'occurrence', 'linkStatus') if key in event}
+                                               'duration_s', 'occurrences', 'occurrence', 'linkStatus', 'level',
+                                               'identity', 'resolved', 'resolution', 'rule', 'evidence') if key in event}
         if event.get('tags', {}).get('symbol'):
             selected['symbol'] = event['tags']['symbol']
         result['incidents'].append(selected)
@@ -84,7 +95,7 @@ def compact(report, maxBytes = 32768):
         return len(json.dumps(result, ensure_ascii = False, allow_nan = False).encode('utf-8'))
     while size() > maxBytes:
         result['truncated'] = True
-        for key in ('metrics', 'incidents', 'bottlenecks'):
+        for key in ('metrics', 'incidents', 'bottlenecks', 'frequencies'):
             if result[key]:
                 result[key].pop()
                 break
@@ -101,17 +112,19 @@ def compact(report, maxBytes = 32768):
     return result
 
 
-def inspectCompact(root, mode, start = None, end = None):
+def inspectCompact(root, mode, start = None, end = None, **filters):
     try:
-        return compact(inspect(root, mode, start, end))
+        return compact(inspect(root, mode, start, end, **filters))
     except Exception as error:
         return {'status': 'unavailable', 'source': 'common_diagnostics',
+                'level': 'UNKNOWN', 'health': {'level': 'UNKNOWN', 'reason': 'inspection_failed'},
                 'coverage': [{'status': 'unavailable', 'reason': 'inspection_failed'}],
                 'errorType': type(error).__name__}
 
 
 def formatReport(report):
-    lines = ['Diagnostics: ' + report.get('status', 'unavailable')]
+    lines = ['Diagnostics: ' + report.get('status', 'unavailable') + '; health=' +
+             report.get('health', {}).get('level', report.get('level', 'UNKNOWN'))]
     window = report.get('window', {})
     if 'start' in window and 'end' in window:
         when = lambda value: datetime.datetime.fromtimestamp(value, KST).isoformat(timespec = 'minutes')
@@ -119,6 +132,17 @@ def formatReport(report):
     health = report.get('health', {})
     lines.append('Records=%s, producer drops=%s, storage drops=%s, unresolved incidents=%s' %
                  tuple(health.get(key, 'unavailable') for key in ('recordsRead', 'producerDropped', 'storageDropped', 'unresolvedIncidents')))
+    counts = health.get('incidentCounts', {})
+    if counts:
+        lines.append('Window incidents=%s occurrences=%s recoveries=%s; counts=%s' %
+                     (counts.get('incidents'), counts.get('occurrences'), counts.get('recoveries'),
+                      'exact' if counts.get('exact') else 'lower bound'))
+    for event in report.get('incidents', [])[-10:]:
+        lines.append('%s %s/%s at %s; %s' % (event.get('level', 'UNKNOWN'), event.get('process'),
+                     event.get('name'), event.get('utc'), event.get('resolution', event.get('linkStatus', 'unconfirmed'))))
+    for row in report.get('frequencies', [])[:10]:
+        lines.append('Frequency %s/%s: occurrences=%s recoveries=%s rate=%s/hour' %
+                     (row.get('process'), row.get('name'), row.get('occurrences'), row.get('recoveries'), row.get('occurrences_per_hour')))
     for metric in report.get('metrics', [])[:20]:
         if metric.get('valueSemantics') == 'interval_total':
             lines.append('%s/%s: total=%s %s, total rate=%s %s; observations=%s, observation rate=%s/s; denominator=%ss (producer windows containing this series)' %
@@ -132,7 +156,105 @@ def formatReport(report):
     lines.append('P95/P99 above are maxima of window sample percentiles, not whole-period percentiles.')
     lines.append('Coverage gaps=%s; baseline=%s; legacy counts are separate.' %
                  (len(report.get('coverage', [])), report.get('comparison', {}).get('status', 'unavailable')))
+    for sensor in report.get('sensorCoverage', []):
+        lines.append('Sensor %s: %s (missing/unsupported is not a normal reading).' %
+                     (sensor.get('metric'), sensor.get('level', 'UNKNOWN')))
+    if report.get('timeseries'):
+        lines.extend(formatSeries(report['timeseries'], graph = report.get('graph', False)))
+    if report.get('eventHistory'):
+        lines.extend(formatHistory(report['eventHistory'], graph = report.get('graph', False)))
+    if report.get('periodComparison'):
+        comparison = report['periodComparison']
+        lines.append('Comparison period: %s; health=%s; workload equivalence not established.' %
+                     (comparison.get('status'), comparison.get('health', {}).get('level', 'UNKNOWN')))
     return '\n'.join(lines)
+
+
+def parsePeriod(value):
+    match = re.fullmatch(r'([1-9][0-9]*)(m|h|d)', value or '')
+    if not match:
+        raise ValueError('Period must be a positive integer followed by m, h or d.')
+    seconds = int(match[1]) * {'m': 60, 'h': 3600, 'd': 86400}[match[2]]
+    if seconds > 90 * 86400:
+        raise ValueError('Diagnostics period cannot exceed 90 days.')
+    return seconds
+
+
+def exitCode(report, failOn = None):
+    """0 available; 1 unavailable/partial; optional health gate 2 abnormal, 3 unknown.
+
+    Default preserves existing availability-based script behavior. Health gating
+    is explicit so a healthy partial report cannot silently pass automation.
+    """
+    if report.get('status') != 'available':
+        return 1
+    if failOn:
+        level = report.get('health', {}).get('level', 'UNKNOWN')
+        if level == 'UNKNOWN':
+            return 3
+        if SEVERITY.get(level, -1) >= SEVERITY[failOn]:
+            return 2
+    return 0
+
+
+def formatSeries(document, *, graph = False):
+    """Plain terminal graph of bounded series; original numeric points stay JSON."""
+    lines = ['Time series: ' + document.get('status', 'unavailable')]
+    for row in document.get('series', [])[:20]:
+        values = []
+        for point in row.get('points', []):
+            value = point.get('avg', point.get('value')) if isinstance(point, dict) else None
+            if type(value) in (int, float) and math.isfinite(value):
+                values.append(value)
+        if not values:
+            continue
+        text = '%s/%s: %s points, min=%s max=%s' % (row.get('process'), row.get('metric', row.get('name')), len(values), min(values), max(values))
+        if graph:
+            values = values[-64:]
+            low, high = min(values), max(values)
+            text += ' ' + ''.join(' .:-=+*#%@'[min(9, int((value-low)*9/(high-low)))] if high > low else '=' for value in values)
+        lines.append(text)
+    return lines
+
+
+def formatHistory(document, *, graph = False):
+    counts = document.get('counts', {})
+    lines = ['Hourly incident history: %s; incidents=%s occurrences=%s recoveries=%s; counts=%s' %
+             (document.get('status'), counts.get('incidents'), counts.get('occurrences'),
+              counts.get('recoveries'), 'exact' if document.get('exact') else 'incomplete')]
+    lines.append('Occurrences count incident observations, not retry attempts; order_response observation counts measure responses.')
+    hours = document.get('hours', [])
+    for row in hours[:24]:
+        stamp = datetime.datetime.fromtimestamp(row['utc'], KST).isoformat(timespec = 'minutes')
+        lines.append('%s %s %s/%s: incidents=%s occurrences=%s recoveries=%s' %
+                     (stamp, row.get('level'), row.get('process'), row.get('name'), row.get('incidents'),
+                      row.get('occurrences'), row.get('recoveries')))
+    if len(hours) > 24 or document.get('hoursTruncated'):
+        lines.append('Hourly rows shown are bounded; JSON contains returned rows, totals remain separate.')
+    if graph and hours:
+        window = document.get('window', {})
+        start = window.get('start', hours[0]['utc']) // 3600 * 3600
+        end = window.get('end', hours[-1]['utc'] + 3600)
+        width = max(3600, math.ceil(max(1, end - start) / (64 * 3600)) * 3600)
+        bins = {}
+        for row in hours:
+            index = int((row['utc'] - start) // width)
+            bins[index] = bins.get(index, 0) + row.get('occurrences', 0)
+        maximum = max(bins.values(), default = 0)
+        values = []
+        for index in range(min(64, max(1, math.ceil((end - start) / width)))):
+            value = bins.get(index)
+            values.append('?' if value is None else ' .:-=+*#%@'[min(9, int(value * 9 / maximum))] if maximum else '=')
+        lines.append('Occurrences (%sh/bin; ? = no recorded row/coverage unknown): %s' % (width // 3600, ''.join(values)))
+    return lines
+
+
+def _historyReport(history, filters):
+    return {'status': history['status'], 'source': 'indexed_diagnostics', 'window': history['window'],
+            'level': 'UNKNOWN', 'health': {'level': 'UNKNOWN', 'reason': 'history_does_not_confirm_current_health',
+                'incidentCounts': {**history['counts'], 'exact': history['exact'], 'scope': 'indexed_requested_window'}},
+            'metrics': [], 'incidents': [], 'frequencies': [], 'eventHistory': history,
+            'coverage': [], 'errors': history['errors'], 'filters': filters}
 
 
 def runDiagnostics(root, mode, arguments):
@@ -141,17 +263,80 @@ def runDiagnostics(root, mode, arguments):
     parser.add_argument('--from', dest = 'start', type = parseTimestamp)
     parser.add_argument('--to', dest = 'end', type = parseTimestamp)
     parser.add_argument('--json', action = 'store_true')
+    parser.add_argument('--period', type = parsePeriod, metavar = '1h|7d', help = 'look back from --to; at most 90d')
+    parser.add_argument('--level', action = 'append', type = str.upper, choices = LEVELS)
+    parser.add_argument('--unresolved', action = 'store_true', help = 'show incidents without observed recovery')
+    parser.add_argument('--recovery', action = 'store_true', help = 'show recovery evidence only')
+    parser.add_argument('--incidents', action = 'store_true', help = 'show incident evidence and exact pre-compaction counts')
+    parser.add_argument('--frequencies', action = 'store_true', help = 'show occurrences and recoveries per rule')
+    parser.add_argument('--process', help = 'exact diagnostic process name')
+    parser.add_argument('--metric', help = 'exact diagnostic metric name')
+    parser.add_argument('--timeseries', action = 'store_true')
+    parser.add_argument('--graph', action = 'store_true', help = 'bounded terminal graph of recorded time series')
+    parser.add_argument('--resolution', choices = ('minute', 'hour', 'day'))
+    parser.add_argument('--compare-from', dest = 'compareStart', type = parseTimestamp)
+    parser.add_argument('--compare-to', dest = 'compareEnd', type = parseTimestamp)
+    parser.add_argument('--fail-on', type = str.upper, choices = ('WARNING', 'ERROR', 'CRITICAL'),
+                        help = 'exit 2 on health threshold, 3 on unknown; 1 remains unavailable/partial')
     parser.add_argument('-h', '--help', action = 'store_true')
     options = parser.parse_args(list(arguments))
     if options.help:
         return parser.format_help(), 0
     end = time.time() if options.end is None else options.end
-    start = end - 3600 if options.start is None else options.start
+    if options.period is not None and options.start is not None:
+        raise ValueError('Diagnostics --period and --from cannot be combined.')
+    if options.unresolved and options.recovery:
+        raise ValueError('Diagnostics --unresolved and --recovery cannot be combined.')
+    if options.frequencies and (options.unresolved or options.recovery or options.metric):
+        raise ValueError('Indexed --frequencies supports --process and --level; use --incidents for unresolved/recovery filtering and --timeseries for metric filtering.')
+    if (options.compareStart is None) != (options.compareEnd is None):
+        raise ValueError('Comparison requires both --compare-from and --compare-to.')
+    if options.compareStart is not None and options.compareStart >= options.compareEnd:
+        raise ValueError('Comparison start must precede end.')
+    start = max(0, end - (options.period or 3600)) if options.start is None else options.start
     if start > end:
         raise ValueError('Diagnostics --from must not be after --to.')
-    report = inspectCompact(root, mode, start, end)
+    filters = {key: value for key, value in {'level': options.level, 'unresolved': options.unresolved,
+               'recovery': options.recovery, 'process': options.process, 'metric': options.metric}.items() if value}
+    if options.frequencies and not options.incidents:
+        history = eventHistory(root, mode, start, end, process = options.process, level = options.level)
+        report = _historyReport(history, filters)
+    else:
+        report = inspectCompact(root, mode, start, end, **filters)
+        if options.frequencies:
+            report['eventHistory'] = eventHistory(root, mode, start, end, process = options.process, level = options.level)
+            if report['eventHistory']['status'] != 'available' and report['status'] == 'available':
+                report['status'] = 'partial'
+    report['graph'] = options.graph
+    if options.incidents or options.frequencies:
+        report['metrics'], report['bottlenecks'] = [], []
+        if not options.incidents:
+            report['incidents'] = []
+        if not options.frequencies:
+            report['frequencies'] = []
+    if options.timeseries or (options.graph and not options.frequencies):
+        report['timeseries'] = query(root, mode, start, end, metric = options.metric,
+                                     process = options.process, resolution = options.resolution)
+        report['graph'] = options.graph
+        if report['timeseries'].get('status') != 'available' and report['status'] == 'available':
+            report['status'] = 'partial'
+    if options.compareStart is not None:
+        if options.frequencies and not options.incidents:
+            history = eventHistory(root, mode, options.compareStart, options.compareEnd,
+                                    process = options.process, level = options.level)
+            previous = _historyReport(history, filters)
+        else:
+            previous = inspectCompact(root, mode, options.compareStart, options.compareEnd, **filters)
+        report['periodComparison'] = {'status': 'available' if previous['status'] == 'available' else 'partial',
+                                      'window': previous.get('window', {}), 'health': previous.get('health', {}),
+                                      'metrics': previous.get('metrics', []), 'conditionsMatched': False,
+                                      'note': 'observational; workload equivalence not established'}
+        if previous.get('eventHistory'):
+            report['periodComparison']['eventHistory'] = previous['eventHistory']
+        if previous['status'] != 'available' and report['status'] == 'available':
+            report['status'] = 'partial'
     output = json.dumps(report, ensure_ascii = False, allow_nan = False) if options.json else formatReport(report)
-    return output, 0 if report['status'] == 'available' else 1
+    return output, exitCode(report, options.fail_on)
 
 
 def runtimeSnapshot(report):

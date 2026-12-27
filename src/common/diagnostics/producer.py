@@ -55,14 +55,25 @@ class _Aggregate:
         self.count = 0
         self.total = 0.0
         self.maximum = None
+        self.minimum = None
+        self.first = None
+        self.last = None
+        self.firstUtc = None
+        self.maxUtc = None
         self.samples = []
         self.capacity = capacity
 
     def add(self, value):
         self.count += 1
         self.total += value
+        self.last = value
+        if self.firstUtc is None:
+            self.first, self.firstUtc = value, time.time()
+        if self.minimum is None or value < self.minimum:
+            self.minimum = value
         if self.maximum is None or value > self.maximum:
             self.maximum = value
+            self.maxUtc = time.time()
         # Deterministic reservoir sampling, independent of global random state.
         if len(self.samples) < self.capacity:
             self.samples.append(value)
@@ -76,6 +87,9 @@ class _Aggregate:
         def percentile(fraction):
             return values[max(0, math.ceil(len(values) * fraction) - 1)] if values else None
         return {'count': self.count, 'sum': self.total, 'avg': self.total / self.count,
+                'min': self.minimum, 'first': self.first, 'last': self.last,
+                'firstUtc': self.firstUtc, 'maxUtc': self.maxUtc,
+                'lastTimePrecision': 'summary_window_end',
                 'p95': percentile(.95), 'p99': percentile(.99), 'max': self.maximum,
                 'throughput_s': self.count / max(elapsed, .000001),
                 'sampleCount': len(values), 'percentilesApproximate': self.count > len(values)}
@@ -104,6 +118,7 @@ class _Producer:
         self.sequence = 0
         self.closed = False
         self.settings = channel.settings
+        self.maxSeries = self.settings.get('maxSeriesByProcess', {}).get(self.name, self.settings['maxSeries'])
         self.lock = threading.Lock()
         self.flushLock = threading.Lock()
         self.deferred = None
@@ -122,6 +137,8 @@ class _Producer:
         self.eventKeyLast = None
         self.dropped = 0
         self.totalDropped = 0
+        self.dropReasons = {'series_capacity': 0, 'lock_contention': 0, 'transport': 0}
+        self.totalDropReasons = dict(self.dropReasons)
         self.since = time.monotonic()
         self.utcSince = time.time()
         self._send({'kind': 'register'})
@@ -145,7 +162,12 @@ class _Producer:
             return True
         self.dropped += 1
         self.totalDropped += 1
+        self._dropReason('transport', 1)
         return False
+
+    def _dropReason(self, reason, count):
+        self.dropReasons[reason] += count
+        self.totalDropReasons[reason] += count
 
     def _deliver(self, packet):
         try:
@@ -161,6 +183,7 @@ class _Producer:
         if not self.lock.acquire(False):
             self.dropped += 1
             self.totalDropped += 1
+            self._dropReason('lock_contention', 1)
             return
         try:
             last = self.last
@@ -180,12 +203,13 @@ class _Producer:
                 key = (name, tuple(sorted(clean.items())))
                 aggregate = self.series.get(key)
                 if aggregate is None:
-                    if len(self.series) >= self.settings['maxSeries']:
+                    if len(self.series) >= self.maxSeries:
                         self.dropped += 1
                         self.totalDropped += 1
+                        self._dropReason('series_capacity', 1)
                         return
                     aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
-                if raw is not None and len(self.fast) < self.settings['maxSeries'] * 2 and clean == tags:
+                if raw is not None and len(self.fast) < self.maxSeries * 2 and clean == tags:
                     self.fast[raw] = (aggregate, clean)
                 tags = clean
             else:
@@ -201,6 +225,7 @@ class _Producer:
         if not self.lock.acquire(False):
             self.dropped += len(names)
             self.totalDropped += len(names)
+            self._dropReason('lock_contention', len(names))
             return
         try:
             try:
@@ -215,10 +240,10 @@ class _Producer:
                 for name in names:
                     key = (name, identity)
                     aggregate = self.series.get(key)
-                    if aggregate is None and len(self.series) < self.settings['maxSeries']:
+                    if aggregate is None and len(self.series) < self.maxSeries:
                         aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
                     aggregates.append(aggregate)
-                if raw is not None and clean == tags and len(self.batches) < self.settings['maxSeries']:
+                if raw is not None and clean == tags and len(self.batches) < self.maxSeries:
                     self.batches[raw] = (aggregates, clean)
                 tags = clean
             else:
@@ -231,6 +256,7 @@ class _Producer:
                 if aggregate is None:
                     self.dropped += 1
                     self.totalDropped += 1
+                    self._dropReason('series_capacity', 1)
                     continue
                 aggregate.add(value)
                 if keepRecent:
@@ -242,31 +268,38 @@ class _Producer:
         if not self.lock.acquire(False):
             self.dropped += 1
             self.totalDropped += 1
+            self._dropReason('lock_contention', 1)
             return
         try:
-            previous = self.eventKeyLast
-            if previous is not None and name == previous[0] and trace == previous[1] and tags == previous[2]:
-                key = previous[3]
+            # Account owns first-failure suppression and authoritative recovery
+            # per OCR/stage. Retaining those same traces here would consume the
+            # general incident budget and suppress recovery after 256 orders.
+            if name == 'order_request_failed' and trace is not None:
+                repeatCount = 1 if kind == 'incident' else 0
             else:
-                key = _eventKey(name, trace, tags)
-                self.eventKeyLast = (name, trace, tags, key)
-            repeated = self.events.get(key)
-            repeatCount = 1
-            if kind == 'incident':
-                if repeated is not None:
-                    repeated[1] += 1
-                    return
-                elif len(self.events) < 256:
-                    self.events[key] = [time.monotonic(), 0]
-                    self.eventNames[name] = self.eventNames.get(name, 0) + 1
-            else:
-                if repeated is None:
-                    return
-                repeatCount = repeated[1]
-                self.events.pop(key, None)
-                self.eventNames[name] -= 1
-                if not self.eventNames[name]:
-                    self.eventNames.pop(name, None)
+                previous = self.eventKeyLast
+                if previous is not None and name == previous[0] and trace == previous[1] and tags == previous[2]:
+                    key = previous[3]
+                else:
+                    key = _eventKey(name, trace, tags)
+                    self.eventKeyLast = (name, trace, tags, key)
+                repeated = self.events.get(key)
+                repeatCount = 1
+                if kind == 'incident':
+                    if repeated is not None:
+                        repeated[1] += 1
+                        return
+                    elif len(self.events) < 256:
+                        self.events[key] = [time.monotonic(), 0]
+                        self.eventNames[name] = self.eventNames.get(name, 0) + 1
+                else:
+                    if repeated is None:
+                        return
+                    repeatCount = repeated[1]
+                    self.events.pop(key, None)
+                    self.eventNames[name] -= 1
+                    if not self.eventNames[name]:
+                        self.eventNames.pop(name, None)
             self._send({'kind': kind, 'name': name, 'trace': trace, 'tags': tags,
                         'eventId': uuid.uuid4().hex, 'monotonic': time.monotonic(),
                         'repeatCount': repeatCount,
@@ -295,6 +328,9 @@ class _Producer:
                 self.since, self.utcSince = now, utc
                 dropped, self.dropped = self.dropped, 0
                 totalDropped = self.totalDropped
+                dropReasons, self.dropReasons = self.dropReasons, dict.fromkeys(self.dropReasons, 0)
+                totalDropReasons = dict(self.totalDropReasons)
+                recent = list(self.recent) if self.settings['detailedRecords'] and series else []
                 repeats = []
                 for key, pending in self.events.items():
                     if pending[1]:
@@ -318,7 +354,10 @@ class _Producer:
                 packet = {'kind': 'summary', 'start': utcSince, 'elapsed_s': elapsed,
                           'throughputBasis': 'observation_count_per_producer_window_second',
                           'metrics': metrics, 'dropped': dropped, 'totalDropped': totalDropped,
+                          'dropReasons': dropReasons, 'totalDropReasons': totalDropReasons,
                           'events': events, 'final': final, 'pid': self.pid, 'process': self.name,
+                          'recent': [dict(zip(('name', 'value', 'trace', 'tags', 'windowStart'), item)) for item in recent],
+                          'recentTimePrecision': 'ordered_within_summary_window',
                           'instance': self.instance, 'utc': utc, 'slot': self.slot, 'sequence': sequence}
                 delivered = self._deliver(packet)
             except Exception:
@@ -331,10 +370,16 @@ class _Producer:
             # Any event accepted while the detached summary was being built is
             # delivered afterwards. Move batches under the short lock and send
             # each batch outside it; new observations use the new series buffer.
+            restoreReasons = dropReasons if not delivered else {}
             while True:
                 with self.lock:
+                    for reason, count in restoreReasons.items():
+                        self.dropReasons[reason] += count
+                    restoreReasons = {}
                     self.dropped += loss
                     self.totalDropped += totalLoss
+                    if totalLoss:
+                        self._dropReason('transport', totalLoss)
                     loss = totalLoss = 0
                     pending = self.deferred
                     if not pending:
@@ -478,7 +523,8 @@ def _event(kind, name, trace, tags):
     if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
-        if kind == 'recovery' and name not in current.eventNames:
+        if (kind == 'recovery' and name not in current.eventNames and
+                not (name == 'order_request_failed' and trace is not None)):
             return
         if name not in current.names:
             if _name(name) is None:

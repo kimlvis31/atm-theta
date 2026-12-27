@@ -64,6 +64,11 @@ def formatReport(report):
                      (diagnostics.get('status', 'unavailable'), health.get('producerDropped', 'unavailable'),
                       health.get('storageDropped', 'unavailable'), health.get('unresolvedIncidents', 'unavailable')))
         lines.append('  Diagnostic P95/P99 are maxima of per-window sample percentiles, not whole-period percentiles.')
+        counts = health.get('incidentCounts', {})
+        lines.append('  Health=%s; window incidents=%s occurrences=%s recoveries=%s; counts=%s' %
+                     (health.get('level', 'UNKNOWN'), counts.get('incidents', 'unavailable'),
+                      counts.get('occurrences', 'unavailable'), counts.get('recoveries', 'unavailable'),
+                      'exact' if counts.get('exact') else 'unknown/lower bound'))
     window = report.get('window', {})
     if window:
         lines.append('Window [KST, end exclusive): ' + _when(window['start']) + ' .. ' + _when(window['end']))
@@ -188,6 +193,10 @@ def formatReport(report):
 
 def runInspection(root, arguments):
     """Return output and an exit status for both standalone and interactive CLI."""
+    arguments = list(arguments)
+    if arguments and arguments[0] == 'diagnostics':
+        from common.diagnostics.cli import runDiagnostics
+        return runDiagnostics(Path(root), 'live', arguments[1:])
     argumentParser = parser()
     options = argumentParser.parse_args(list(arguments))
     if options.help:

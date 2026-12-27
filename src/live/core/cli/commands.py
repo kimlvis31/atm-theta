@@ -4,6 +4,7 @@ import math
 import shlex
 import threading
 from common.cli.console import _privateCommand, safeFields
+from common.diagnostics.cli import OPTIONS as DIAGNOSTIC_OPTIONS
 from live.core.cli.aaf import readAAF, safeActivationError
 from live.core.cli.generate_aaf import generatePrompt
 from live.core.cli.launch import identifier, readInput, validate
@@ -105,7 +106,7 @@ def _streamDiagnostics(result):
 
 
 class LiveCommands:
-    help = ('diagnostics [--from ISO_MINUTE --to ISO_MINUTE] [--json] (timestamps default to KST)\n'
+    help = ('diagnostics [--period 1h|--from ISO_MINUTE --to ISO_MINUTE] [--level LEVEL] [--unresolved|--recovery] [--incidents|--frequencies] [--timeseries|--graph] [--json] (details: diagnostics --help; KST)\n'
             'analyzer status|list|placement | analyzer set N (1..20) | analyzer rebalance\n'
             'analysis list | analysis status CODE | analysis restart CODE\n'
             'analysis add SYMBOL CODE CONFIG | analysis remove CODE | analysis start [--file NAME.json]\n'
@@ -118,7 +119,7 @@ class LiveCommands:
             'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
             'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
             'First activation: use --register; existing account: omit --register. Generation does not activate.')
-    completions = {'diagnostics': {name: None for name in ('--from', '--to', '--json', '--help')},
+    completions = {'diagnostics': {name: None for name in DIAGNOSTIC_OPTIONS},
                    'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {**{name: None for name in ('list', 'status', 'info', 'collection')},

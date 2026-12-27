@@ -135,3 +135,79 @@ class DiagnosticsCLITests(unittest.TestCase):
         self.assertIn('Diagnostics: unavailable', output)
         self.assertIn('separate from legacy counts', output)
         self.assertIn('not whole-period percentiles', output)
+
+    def testHealthExitCodesRemainSeparateFromAvailability(self):
+        for level, expected in (('NORMAL', 0), ('RECOVERED', 0), ('WARNING', 2), ('ERROR', 2),
+                                ('CRITICAL', 2), ('UNKNOWN', 3)):
+            with self.subTest(level = level):
+                report = {'status': 'available', 'health': {'level': level}}
+                self.assertEqual(cli.exitCode(report), 0)
+                self.assertEqual(cli.exitCode(report, 'WARNING'), expected)
+        self.assertEqual(cli.exitCode({'status': 'partial', 'health': {'level': 'NORMAL'}}, 'WARNING'), 1)
+
+    def testPeriodFiltersAndGraphUseCommonReadOnlyApis(self):
+        result = {'status': 'available', 'health': {'level': 'ERROR'}}
+        with mock.patch.object(cli.time, 'time', return_value = 36000), \
+             mock.patch.object(cli, 'inspectCompact', return_value = result) as inspect, \
+             mock.patch.object(cli, 'query', return_value = {'status': 'available', 'series': []}) as query:
+            output, code = cli.runDiagnostics('unused', 'research', ['--period', '2h', '--level', 'ERROR',
+                '--unresolved', '--graph', '--metric', 'research_stage_ms', '--process', 'SIMULATOR0',
+                '--resolution', 'minute', '--fail-on', 'WARNING', '--json'])
+        self.assertEqual(code, 2)
+        inspect.assert_called_once_with('unused', 'research', 28800, 36000, level = ['ERROR'],
+                                        unresolved = True, process = 'SIMULATOR0', metric = 'research_stage_ms')
+        query.assert_called_once_with('unused', 'research', 28800, 36000, metric = 'research_stage_ms',
+                                      process = 'SIMULATOR0', resolution = 'minute')
+        self.assertEqual(json.loads(output)['timeseries']['status'], 'available')
+
+    def testContradictoryFilterArgumentsFailBeforeInspection(self):
+        for arguments in (['--unresolved', '--recovery'],
+                          ['--period', '1h', '--from', '2026-12-18T08:00'],
+                          ['--compare-from', '2026-12-18T08:00'], ['--period', '91d']):
+            with self.subTest(arguments = arguments), mock.patch.object(cli, 'inspectCompact') as inspect:
+                with self.assertRaises(ValueError):
+                    cli.runDiagnostics('unused', 'live', arguments)
+                inspect.assert_not_called()
+
+    def testStandaloneDiagnosticsSubcommandReusesSharedAdapter(self):
+        with mock.patch.object(cli, 'runDiagnostics', return_value = ('diagnostic report', 2)) as run:
+            result = command.runInspection('unused', ['diagnostics', '--period', '1h', '--json'])
+        self.assertEqual(result, ('diagnostic report', 2))
+        self.assertEqual(run.call_args.args[1:], ('live', ['--period', '1h', '--json']))
+
+    def testCompactKeepsExactCountsWhenEvidenceDisplayIsTruncated(self):
+        report = cli.compact({'status': 'available', 'health': {'level': 'ERROR',
+            'incidentCounts': {'incidents': 150, 'occurrences': 1000, 'recoveries': 100, 'exact': True}},
+            'incidents': [{'name': 'failure', 'kind': 'incident', 'level': 'ERROR', 'utc': i} for i in range(150)]})
+        self.assertEqual(len(report['incidents']), 30)
+        self.assertEqual(report['health']['incidentCounts']['occurrences'], 1000)
+        self.assertTrue(report['health']['incidentCounts']['exact'])
+
+    def testFrequencyGraphUsesOnlyIndexedHistoryAndPreservesCounts(self):
+        history = {'status': 'available', 'window': {'start': 0, 'end': 7200},
+                   'hours': [{'utc': 0, 'name': 'order_effect', 'level': 'ERROR', 'process': 'ACCOUNT',
+                              'incidents': 1, 'occurrences': 8, 'recoveries': 1}],
+                   'counts': {'incidents': 1, 'occurrences': 8, 'recoveries': 1},
+                   'exact': True, 'hoursTruncated': False, 'errors': []}
+        with mock.patch.object(cli, 'eventHistory', return_value = history) as indexed, \
+             mock.patch.object(cli, 'inspectCompact') as raw, mock.patch.object(cli, 'query') as metrics:
+            output, code = cli.runDiagnostics('unused', 'live', ['--period', '90d', '--frequencies',
+                                                                '--graph', '--json', '--level', 'ERROR'])
+        raw.assert_not_called()
+        metrics.assert_not_called()
+        self.assertEqual(indexed.call_args.kwargs['level'], ['ERROR'])
+        result = json.loads(output)
+        self.assertEqual(code, 0)
+        self.assertEqual(result['health']['level'], 'UNKNOWN')
+        self.assertEqual(result['eventHistory']['counts']['occurrences'], 8)
+        self.assertIn('? = no recorded row/coverage unknown', '\n'.join(cli.formatHistory(history, graph = True)))
+
+    def testLegacyFrequencyHistoryStaysPartialAndCannotPassAvailabilityGate(self):
+        history = {'status': 'partial', 'window': {'start': 0, 'end': 60}, 'hours': [],
+                   'counts': {'incidents': 0, 'occurrences': 0, 'recoveries': 0},
+                   'exact': False, 'errors': ['legacy_or_index_coverage_unavailable']}
+        with mock.patch.object(cli, 'eventHistory', return_value = history), mock.patch.object(cli, 'inspectCompact') as raw:
+            output, code = cli.runDiagnostics('unused', 'research', ['--frequencies', '--json'])
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(output)['health']['incidentCounts']['exact'])
+        raw.assert_not_called()

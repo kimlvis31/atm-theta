@@ -224,6 +224,7 @@ def _collect(root, mode, run, channel):
                 if not storage.write(sampler.sample()):
                     channel.storageDropped.value += 1
                 nextSample = time.monotonic() + channel.settings['resourceInterval_s']
+            storage.flush()
         channel.state.value = 2
     except BaseException as error:
         failed = True

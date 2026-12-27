@@ -1,15 +1,20 @@
 """Owned JSONL records, bounded rollups, retention, and read-only inspection."""
 from collections import OrderedDict
 import datetime
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import sqlite3
 import time
+
+from common.logs.archive import Archive, open_text, paths_for
 
 
 _RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
-_RECORD = re.compile(r'^\d{8}T\d{2}\.(records|hourly|daily)\.\d+\.jsonl$')
+_RECORD = re.compile(r'^\d{8}T\d{2}\.(records|normal|trace|trace_events|abnormal|hourly|daily)\.\d+\.jsonl$')
 _MAX_INSPECT = 2000
 _MAX_SERIES = 16384
 _TOTAL_UNITS = {'market_stream_publish_attempt': 'attempts',
@@ -24,7 +29,7 @@ def _utc(value):
 
 
 def _load(path):
-    with path.open('r', encoding = 'utf-8') as stream:
+    with open_text(path) as stream:
         return json.load(stream)
 
 
@@ -107,11 +112,26 @@ class Storage:
         self.warnings = set()
         self.finished = False
         self.producerStatus = None
+        self.ownerPid = os.getpid()
+        self.ownerCreated = None
+        try:
+            import psutil
+            self.ownerCreated = psutil.Process(self.ownerPid).create_time()
+        except (ImportError, OSError):
+            pass
+        self.archive = Archive(self.root, mode, settings)
+        from .series import Writer
+        from .rules import Evaluator
+        self.series = Writer(self.root, mode, settings, self.archive)
+        self.evaluator = Evaluator(self.root, mode, settings)
+        self.fileEnds = {}
+        self._recoverClosed()
         self._metadata()
         self._maintain()
 
     def _metadata(self, ended = None):
         document = {'schema': 1, 'run': self.run, 'mode': self.mode, 'start': self.started,
+                    'ownerPid': self.ownerPid, 'ownerCreated': self.ownerCreated,
                     'end': ended, 'status': 'failed' if self.finished and ended is None else
                     ('complete' if ended is not None else 'running'),
                     'storageDropped': self.dropped, 'warnings': sorted(self.warnings),
@@ -120,64 +140,67 @@ class Storage:
                     'protectedFiles': sorted({value['file'] for value in self.active.values() if value.get('file')})}
         with (self.directory / 'metadata.json').open('w', encoding = 'utf-8') as stream:
             json.dump(document, stream, allow_nan = False)
+        self.archive.observe(self.directory / 'metadata.json')
 
-    def _maintain(self):
-        if time.monotonic() - self.lastMaintenance < 300:
-            return
-        self.lastMaintenance = time.monotonic()
-        now = time.time()
-        candidates = []
-        logRoot = self.root / 'logs'
-        self.totalBytes = 0
-        # Read size only for other log owners; never delete their files.
-        for path in logRoot.rglob('*'):
+    def _recoverClosed(self):
+        # Startup only, within this owner's run directories. Never repeatedly
+        # walk the full log tree. Unknown and possibly active writers are safe.
+        directories = sorted((path for path in self.directory.parent.iterdir()
+                              if _RUN.fullmatch(path.name) and path != self.directory and not path.is_symlink()), reverse = True)
+        for directory in directories[:256]:
             try:
-                if path.is_symlink() or not path.is_file():
+                metadata = _load(directory / 'metadata.json')
+                if metadata.get('schema') != 1 or metadata.get('mode') != self.mode or metadata.get('run') != directory.name:
                     continue
-                self.totalBytes += path.stat().st_size
-            except OSError:
-                self.warnings.add('log_size_scan_incomplete')
-        for mode in ('live', 'research'):
-            base = logRoot / mode / 'diagnostics'
-            if not base.exists():
-                continue
-            for directory in base.iterdir():
-                if not _RUN.fullmatch(directory.name) or directory.is_symlink() or not directory.is_dir():
-                    continue
-                try:
-                    metadata = _load(directory / 'metadata.json')
-                except (OSError, ValueError):
-                    continue
-                if metadata.get('schema') != 1 or metadata.get('run') != directory.name or metadata.get('mode') != mode:
-                    continue
-                # Active writers, unresolved evidence, and unknown files are protected.
-                if directory != self.directory and metadata.get('status') == 'running':
-                    continue
-                protected = set(metadata.get('protectedFiles', []))
-                for path in directory.iterdir():
-                    match = _RECORD.fullmatch(path.name)
-                    if not match or path.is_symlink() or path.name in protected or path in self.currentFiles.values():
+                if metadata.get('status') == 'running':
+                    pid, created = metadata.get('ownerPid'), metadata.get('ownerCreated')
+                    if type(pid) is not int or created is None:
                         continue
                     try:
-                        stamp = datetime.datetime.strptime(path.name[:11], '%Y%m%dT%H').replace(tzinfo = datetime.timezone.utc).timestamp()
-                        age = self.settings['retentionDays' if match[1] == 'records' else 'rollupRetentionDays']
-                        candidates.append((stamp, path, stamp < now - age * 86400))
-                    except (OSError, ValueError):
+                        import psutil
+                        process = psutil.Process(pid)
+                        if abs(process.create_time() - created) < 1:
+                            continue
+                    except ImportError:
                         continue
-        budget = int(self.settings['maxTotalLogs_GB'] * 1_000_000_000)
-        for _, path, expired in sorted(candidates):
-            if not expired and self.totalBytes <= budget:
-                continue
-            try:
-                size = path.stat().st_size
-                path.unlink()
-                self.totalBytes = max(0, self.totalBytes - size)
-            except OSError:
-                self.warnings.add('retention_failed')
-        if self.totalBytes > budget:
-            self.warnings.add('overall_log_limit_unachievable_owned_files_protected')
+                    except psutil.NoSuchProcess:
+                        pass
+                    except psutil.Error:
+                        continue
+                for path in directory.iterdir():
+                    match = _RECORD.fullmatch(path.name)
+                    if not match or path.is_symlink():
+                        continue
+                    stamp = datetime.datetime.strptime(path.name[:11], '%Y%m%dT%H').replace(tzinfo = datetime.timezone.utc).timestamp()
+                    kind = match[1]
+                    policy = 'abnormal' if kind == 'records' else 'normal' if kind in ('hourly', 'daily') else 'trace' if kind == 'trace_events' else kind
+                    end = stamp + (86400 if kind == 'daily' else 3600)
+                    self.archive.seal(path, policy, end)
+            except (OSError, ValueError, TypeError):
+                self.warnings.add('archive_recovery_incomplete')
 
-    def _append(self, packet, kind = 'records', sync = False):
+    def _maintain(self):
+        if time.monotonic() - self.lastMaintenance < 30:
+            return
+        self.lastMaintenance = time.monotonic()
+        # The shared archive maintains its own incremental catalog. No recursive
+        # log scan or competing retention owner runs in this collector.
+        self.series.maintain()
+        status = self.archive.status()
+        self.totalBytes = status.get('totalBytes', self.totalBytes)
+        if status.get('warning'):
+            self.warnings.add(status['warning'])
+        self.warnings.update(self.series.warnings)
+
+    def _seal(self, path, kind):
+        policy = 'normal' if kind in ('hourly', 'daily') else 'trace' if kind == 'trace_events' else kind
+        protected = any(value.get('file') == path.name for value in self.active.values())
+        self.archive.seal(path, policy, self.fileEnds.pop(str(path), time.time()), protected = protected)
+
+    def flush(self):
+        self.series.flush()
+
+    def _append(self, packet, kind = 'normal', sync = False):
         stamp = _utc(packet.get('utc', time.time())).strftime('%Y%m%dT%H')
         key = (stamp, kind)
         sequence = self.sequences.get(key, 0)
@@ -193,7 +216,12 @@ class Storage:
             sequence += 1
             self.sequences[key] = sequence
             path = self.directory / f'{stamp}.{kind}.{sequence}.jsonl'
+        previous = self.currentFiles.get(kind)
+        if previous is not None and previous != path:
+            self._seal(previous, kind)
         self.currentFiles[kind] = path
+        end = packet.get('utc', time.time()) + (3600 if kind == 'hourly' else 86400 if kind == 'daily' else 0)
+        self.fileEnds[str(path)] = max(self.fileEnds.get(str(path), 0), end)
         with path.open('a', encoding = 'utf-8', newline = '\n') as stream:
             stream.write(line)
             stream.flush()
@@ -201,18 +229,48 @@ class Storage:
                 import os
                 os.fsync(stream.fileno())
         self.totalBytes += size
+        self.archive.observe(path)
         # Bound filename/sequence bookkeeping to current hour, not run duration.
         self.sequences = {key: value for key, value in self.sequences.items() if key[0] == stamp}
         return path
 
     def _event(self, packet):
         from .producer import _eventKey
+        from .rules import classifyEvent
         key = (packet.get('process'), packet.get('instance'),
                _eventKey(packet.get('name'), packet.get('trace'), packet.get('tags', {})))
         event = dict(packet)
+        expectedKey = hashlib.sha256(json.dumps([self.run, key], sort_keys = True).encode()).hexdigest()
+        expected = self.series.expectedLink(expectedKey) if key not in self.active else None
+        explicitChange = (packet['kind'] == 'incident' and
+                          any(key in packet.get('tags', {}) for key in ('reason', 'code')) and
+                          classifyEvent(packet) != 'TRACE')
+        expectedOutcome = (expected is not None and not explicitChange) or (packet['kind'] == 'incident' and classifyEvent(packet) == 'TRACE')
+        if expectedOutcome:
+            event['tags'] = {**(expected or {}).get('tags', {}), **event.get('tags', {})}
+            event.update(level = 'TRACE', expectedOutcome = True,
+                         incidentId = expected['eventId'] if expected else packet['eventId'],
+                         linkStatus = 'expected_outcome_matched' if expected else 'expected_outcome_observed')
+            if expected:
+                event['duration_s'] = max(0, packet['monotonic'] - expected['monotonic'])
+            count = (expected or {}).get('occurrences', 0) + packet.get('repeatCount', 1 if packet['kind'] == 'incident' else 0)
+            event['occurrence' if packet['kind'] == 'incident' else 'occurrences'] = count
+            path = self._append(event, 'abnormal' if packet['kind'] == 'recovery' else 'trace_events')
+            if path is not None:
+                if packet['kind'] == 'recovery':
+                    self.series.expectedLink(expectedKey, remove = True)
+                else:
+                    self.series.expectedLink(expectedKey, {'eventId': event['incidentId'], 'utc': packet['utc'],
+                        'monotonic': (expected or packet)['monotonic'], 'occurrences': count,
+                        'tags': event['tags'], 'level': 'TRACE'})
+                self.series.event({**event, 'run': self.run})
+            return path is not None
         if packet['kind'] == 'incident':
             active = self.active.get(key)
             if active is not None:
+                event['tags'] = {**active.get('tags', {}), **event.get('tags', {})}
+                if active.get('level'):
+                    event.setdefault('level', active['level'])
                 active['occurrences'] += packet.get('repeatCount', 1)
                 event.update({'incidentId': active['eventId'], 'occurrence': active['occurrences'],
                               'duration_s': max(0, packet['monotonic'] - active['monotonic']), 'recent': []})
@@ -234,9 +292,16 @@ class Storage:
             event['incidentId'] = active['eventId'] if active else None
             event['linkStatus'] = 'matched' if active else 'no_observed_incident'
             if active:
+                event['tags'] = {**active.get('tags', {}), **event.get('tags', {})}
+                if active.get('level'):
+                    event.setdefault('level', active['level'])
                 event['duration_s'] = max(0, packet['monotonic'] - active['monotonic'])
                 event['occurrences'] = active['occurrences'] + packet.get('repeatCount', 0)
-        path = self._append(event)
+        path = self._append(event, 'abnormal')
+        if path is not None:
+            if expected is not None:
+                self.series.expectedLink(expectedKey, remove = True)
+            self.series.event({**event, 'run': self.run})
         if key in self.active and path is not None and self.active[key]['file'] is None:
             self.active[key]['file'] = path.name
         self._metadata()
@@ -280,8 +345,13 @@ class Storage:
     def write(self, packet):
         try:
             self._maintain()
+            self.series.feed(packet)
+            derived = list(self.evaluator.feed(packet))
+            derivedSaved = True
+            for event in derived:
+                derivedSaved = self._event(event) and derivedSaved
             if packet.get('kind') in ('incident', 'recovery'):
-                return self._event(packet)
+                return self._event(packet) and derivedSaved
             if packet.get('kind') == 'summary':
                 self._rollup(packet)
                 eventSaved = True
@@ -289,13 +359,19 @@ class Storage:
                     eventSaved = self._event({**packet, **event, 'kind': 'incident', 'metrics': [], 'events': []}) and eventSaved
             elif packet.get('kind') == 'resource':
                 self._rollupResource(packet)
-            saved = self._append(packet, sync = bool(packet.get('final'))) is not None
+            normal = dict(packet)
+            normal.pop('recent', None)
+            normal.pop('events', None)
+            saved = self._append(normal, sync = bool(packet.get('final'))) is not None and derivedSaved
+            if packet.get('recent') and self.settings.get('detailedRecords', True):
+                saved = self._append({'kind': 'trace', 'utc': packet['utc'], 'process': packet.get('process'),
+                                      'instance': packet.get('instance'), 'recent': packet['recent']}, 'trace') is not None and saved
             if packet.get('kind') == 'summary':
                 saved = saved and eventSaved
             if packet.get('final'):
                 self._metadata()
             return saved
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, sqlite3.Error):
             self.dropped += 1
             self.warnings.add('storage_write_failed')
             return False
@@ -314,18 +390,32 @@ class Storage:
             self.dropped += 1
             self.warnings.add('final_storage_write_failed')
             failed = True
+        try:
+            self.evaluator.close()
+            self.series.close()
+            self.warnings.update(self.series.warnings)
+            for kind, path in self.currentFiles.items():
+                self._seal(path, kind)
+            self.archive.close()
+        except Exception:
+            self.dropped += 1
+            self.warnings.add('final_archive_write_failed')
+            failed = True
         self._metadata(ended = None if failed else time.time())
 
 
 def _records(directory, start, end, errors):
-    for path in sorted(directory.glob('*.records.*.jsonl')):
-        if not _RECORD.fullmatch(path.name) or path.is_symlink():
+    paths = []
+    for kind in ('records', 'normal', 'abnormal', 'trace_events'):
+        paths.extend(paths_for(directory, '*.' + kind + '.*.jsonl'))
+    for path in sorted(paths):
+        if not _RECORD.fullmatch(path.name.removesuffix('.zst')) or path.is_symlink():
             continue
         try:
             stamp = datetime.datetime.strptime(path.name[:11], '%Y%m%dT%H').replace(tzinfo = datetime.timezone.utc).timestamp()
             if stamp >= end or stamp + 3600 <= start:
                 continue
-            with path.open('r', encoding = 'utf-8') as stream:
+            with open_text(path) as stream:
                 for line in stream:
                     try:
                         packet = json.loads(line)
@@ -417,6 +507,8 @@ def readInspection(root, mode, start, end):
         result['coverage'].append({'status': 'unavailable', 'reason': 'no_diagnostics_records'})
         return result
     errors, metrics, baseline = set(), {}, {}
+    from .inspection import FrequencyAccumulator
+    frequencies = FrequencyAccumulator()
     dropped = 0
     scanned = 0
     try:
@@ -483,6 +575,8 @@ def readInspection(root, mode, start, end):
                     _merge(metrics[key], metric)
                     metrics[key]['elapsed_s'] += packet.get('elapsed_s', 0)
             elif kind in ('incident', 'recovery'):
+                packet['run'] = directory.name
+                frequencies.feed(packet)
                 result['incidents'].append(packet)
                 if len(result['incidents']) > _MAX_INSPECT:
                     result['incidents'].sort(key = lambda item: item.get('utc', 0))
@@ -504,6 +598,7 @@ def readInspection(root, mode, start, end):
     result['metrics'] = list(metrics.values())
     result['resources'].sort(key = lambda item: item.get('utc', 0))
     result['incidents'].sort(key = lambda item: item.get('utc', 0))
+    result['eventFrequencies'] = frequencies.result()
     result['bottlenecks'] = _bottlenecks(result['metrics'])
     result['health'] = {'recordsRead': scanned, 'producerDropped': dropped,
                         'producerDropSemantics': 'lost_observations_or_incidents_plus_failed_envelopes',
@@ -517,11 +612,11 @@ def readInspection(root, mode, start, end):
     if previous is not None:
         # Previous-run rollups are bounded aggregates; never read its full detail history.
         try:
-            paths = sorted(previous.glob('*.daily.*.jsonl'))[-2:]
+            paths = sorted(paths_for(previous, '*.daily.*.jsonl'))[-2:]
             for path in paths:
-                if not _RECORD.fullmatch(path.name) or path.is_symlink():
+                if not _RECORD.fullmatch(path.name.removesuffix('.zst')) or path.is_symlink():
                     continue
-                with path.open('r', encoding = 'utf-8') as stream:
+                with open_text(path) as stream:
                     for line in stream:
                         packet = json.loads(line)
                         _mergeResourcePeaks(baselineResources, packet.get('resources', {}))

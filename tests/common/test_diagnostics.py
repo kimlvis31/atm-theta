@@ -20,9 +20,15 @@ from unittest import mock
 from common import diagnostics, program_config
 from common.diagnostics import producer, runtime, sampler, storage
 from common.diagnostics.settings import defaultSettings, normalize
+from common.logs.archive import open_text, paths_for
 
 
 _REAL_THREAD = threading.Thread
+
+
+def _readText(path):
+    with open_text(path) as stream:
+        return stream.read()
 
 
 def _childObserve(channel):
@@ -110,6 +116,38 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(result['future'], {'keep': [1]})
         self.assertTrue(result['accountDetails'])
 
+    def testOnlyExactLegacyDefaultsMigrateTradeManagerSeriesCapacity(self):
+        legacy = defaultSettings()
+        legacy.pop('maxSeriesByProcess')
+        legacy['rollupRetentionDays'] = 90
+        self.assertEqual(normalize(legacy)['maxSeriesByProcess'], {'TRADEMANAGER': 2048})
+        self.assertEqual(normalize({'maxSeries': 128})['maxSeriesByProcess'], {})
+        changed = {**legacy, 'queueSize': 32}
+        self.assertEqual(normalize(changed)['maxSeriesByProcess'], {})
+        tm = producer._Producer(_channel(), 'TRADEMANAGER')
+        for index in range(1125):
+            tm.observe('metric' + str(index), 1, None, {})
+        self.assertEqual(len(tm.series), 1125)
+        self.assertEqual(tm.dropped, 0)
+
+    def testObservationDropsExposeBoundedReasonsAndCumulativeCounts(self):
+        value = producer._Producer(_channel({'maxSeries': 8}), 'UNIT')
+        for index in range(9):
+            value.observe('metric' + str(index), 1, None, {})
+        value.lock.acquire()
+        try:
+            value.observe('busy', 1, None, {})
+        finally:
+            value.lock.release()
+        value.flush()
+        packet = value.channel.queue.packets[-1]
+        self.assertEqual(packet['dropReasons']['series_capacity'], 1)
+        self.assertEqual(packet['dropReasons']['lock_contention'], 1)
+        self.assertEqual(sum(packet['dropReasons'].values()), packet['dropped'])
+        value.flush()
+        self.assertEqual(sum(value.channel.queue.packets[-1]['dropReasons'].values()), 0)
+        self.assertEqual(sum(value.channel.queue.packets[-1]['totalDropReasons'].values()), 2)
+
     def testTraceIsOpaqueStableAndAnalysisSpecific(self):
         trace = diagnostics.trace_id('BTCUSDT', 123)
         self.assertEqual(trace, diagnostics.trace_id('BTCUSDT', 123))
@@ -193,6 +231,57 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(len(channel.queue.packets), 2)
         value.event('recovery', 'fault', None, {})
         self.assertEqual(channel.queue.packets[-1]['repeatCount'], 999)
+
+    def testAccountOwnedOrderFailuresBypassGeneralCacheAndRecoverAfterThreeHundredOrders(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'TRADEMANAGER')
+        producer._producer = value
+        tags = {'symbol': 'BTCUSDT', 'stage': 'create', 'reason': 'VIRTUALRANDOM'}
+        for index in range(300):
+            diagnostics.incident('order_request_failed', trace = '%016x' % index, **tags)
+        self.assertEqual(value.events, {})
+        self.assertEqual(value.eventNames, {})
+        self.assertLessEqual(len(value.traces), 256)
+        diagnostics.recover('order_request_failed', trace = '%016x' % 299, **tags)
+        recovery = channel.queue.packets[-1]
+        self.assertEqual((recovery['kind'], recovery['name'], recovery['trace'], recovery['repeatCount']),
+                         ('recovery', 'order_request_failed', '%016x' % 299, 0))
+        # Real clearing effects still use the bounded coalescing/recovery path.
+        diagnostics.incident('clear_incomplete', trace = '%016x' % 299, symbol = 'BTCUSDT')
+        self.assertEqual(len(value.events), 1)
+        diagnostics.recover('clear_incomplete', trace = '%016x' % 299, symbol = 'BTCUSDT')
+        self.assertEqual(channel.queue.packets[-1]['kind'], 'recovery')
+        self.assertEqual(channel.queue.packets[-1]['name'], 'clear_incomplete')
+        self.assertEqual(value.events, {})
+        self.assertEqual(len([packet for packet in channel.queue.packets
+                              if packet.get('name') == 'order_request_failed' and packet['kind'] == 'incident']), 300)
+
+    def testAccountOwnedOrderRecoveryBypassesFullGeneralCacheWithoutEviction(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'TRADEMANAGER')
+        producer._producer = value
+        for index in range(256):
+            diagnostics.incident('fault', trace = '%016x' % index)
+        self.assertEqual(len(value.events), 256)
+        diagnostics.incident('order_request_failed', trace = 'a' * 24, stage = 'cancel')
+        diagnostics.recover('order_request_failed', trace = 'a' * 24, stage = 'cancel')
+        self.assertEqual(channel.queue.packets[-1]['kind'], 'recovery')
+        self.assertEqual(channel.queue.packets[-1]['name'], 'order_request_failed')
+        self.assertEqual(len(value.events), 256)
+        self.assertNotIn('order_request_failed', value.eventNames)
+
+    def testUntracedOrInvalidOrderFailureRetainsNormalCoalescingAndRecovery(self):
+        channel = _channel()
+        value = producer._Producer(channel, 'TRADEMANAGER')
+        producer._producer = value
+        for trace in (None, 'invalid-private-identifier'):
+            diagnostics.incident('order_request_failed', trace = trace, stage = 'create')
+            diagnostics.incident('order_request_failed', trace = trace, stage = 'create')
+            self.assertEqual(len(value.events), 1)
+            diagnostics.recover('order_request_failed', trace = trace, stage = 'create')
+            self.assertIsNone(channel.queue.packets[-1]['trace'])
+            self.assertEqual(channel.queue.packets[-1]['repeatCount'], 1)
+            self.assertEqual(value.events, {})
 
     def testNormalRecoveriesDoNotSendIpcAndSymbolsAreIndependent(self):
         channel = _channel()
@@ -618,7 +707,9 @@ class DiagnosticsStorageTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
 
     def makeStorage(self, run = '20200101T000000Z-000000000001', settings = None):
-        return storage.Storage(self.root, 'live', run, normalize(settings))
+        value = storage.Storage(self.root, 'live', run, normalize(settings))
+        self.addCleanup(value.finish)
+        return value
 
     def summary(self, value = 4, utc = None):
         return {'kind': 'summary', 'utc': time.time() if utc is None else utc,
@@ -641,11 +732,69 @@ class DiagnosticsStorageTests(unittest.TestCase):
         self.assertTrue(value.write(event))
         self.assertTrue(value.write({**event, 'eventId': 'b', 'monotonic': 12, 'repeatCount': 2}))
         self.assertTrue(value.write({**event, 'kind': 'recovery', 'eventId': 'c', 'monotonic': 15, 'repeatCount': 1}))
-        records = [json.loads(line) for path in value.directory.glob('*.records.*.jsonl')
-                   for line in path.read_text(encoding = 'utf-8').splitlines()]
+        records = [json.loads(line) for path in paths_for(value.directory, '*.abnormal.*.jsonl')
+                   for line in _readText(path).splitlines()]
         self.assertEqual(records[-1]['incidentId'], 'a')
         self.assertEqual(records[-1]['duration_s'], 5)
         self.assertEqual(records[-1]['occurrences'], 4)
+
+    def testExpectedRejectionsDoNotConsumeAbnormalCapacityAndKeepIndexedRecoveryLinks(self):
+        value = self.makeStorage()
+        now = time.time()
+        base = {'kind': 'incident', 'name': 'order_request_failed', 'process': 'TRADEMANAGER',
+                'instance': 'worker', 'monotonic': 10, 'utc': now, 'recent': [], 'repeatCount': 1,
+                'tags': {'symbol': 'BTCUSDT', 'stage': 'create', 'reason': 'VIRTUALRANDOM'}}
+        for index in range(300):
+            self.assertTrue(value.write({**base, 'trace': '%016x' % index, 'eventId': 'expected-' + str(index)}))
+        self.assertEqual(len(value.active), 0)
+        self.assertNotIn('active_incident_capacity_exceeded', value.warnings)
+        self.assertEqual(value.series.connection.execute('SELECT COUNT(*) FROM expected_links').fetchone()[0], 300)
+        first = {**base, 'trace': '%016x' % 0, 'eventId': 'recovered', 'kind': 'recovery',
+                 'monotonic': 20, 'repeatCount': 0}
+        self.assertTrue(value.write(first))
+        recovered = [json.loads(line) for path in paths_for(value.directory, '*.abnormal.*.jsonl')
+                     for line in _readText(path).splitlines()][-1]
+        self.assertEqual(recovered['incidentId'], 'expected-0')
+        self.assertTrue(recovered['expectedOutcome'])
+        self.assertEqual(recovered['level'], 'TRACE')
+        self.assertEqual(value.series.connection.execute('SELECT COUNT(*) FROM expected_links').fetchone()[0], 299)
+        self.assertTrue(paths_for(value.directory, '*.trace_events.*.jsonl'))
+        self.assertTrue(value.write({**base, 'name': 'clear_incomplete', 'trace': '%016x' % 0,
+                                     'eventId': 'real-effect', 'tags': {'symbol': 'BTCUSDT'}}))
+        self.assertEqual(len(value.active), 1)
+
+    def testExpectedRequestAndActualClearRemainOneEpisodeWithIndependentRecovery(self):
+        from common.diagnostics.series import event_history
+        value = self.makeStorage()
+        now = time.time()
+        request = {'kind': 'incident', 'name': 'order_request_failed', 'process': 'TRADEMANAGER',
+                   'instance': 'worker', 'monotonic': 1, 'utc': now, 'repeatCount': 1,
+                   'trace': 'a' * 24, 'eventId': 'request',
+                   'tags': {'symbol': 'BTCUSDT', 'stage': 'create', 'code': 'GTX_REJECTED'}}
+        clear = {**request, 'name': 'clear_incomplete', 'eventId': 'clear', 'tags': {'symbol': 'BTCUSDT'}}
+        self.assertTrue(value.write(request))
+        self.assertTrue(value.write(clear))
+        self.assertEqual(len(value.active), 1)
+        value.series.flush(force = True)
+        error = event_history(self.root, 'live', now - 1, now + 1, level = 'ERROR')
+        self.assertEqual(error['counts']['incidents'], 1)
+        self.assertTrue(value.write({**request, 'kind': 'recovery', 'eventId': 'request-recovery', 'repeatCount': 0}))
+        self.assertEqual(len(value.active), 1)
+        self.assertTrue(value.write({**clear, 'kind': 'recovery', 'eventId': 'clear-recovery', 'repeatCount': 0}))
+        self.assertEqual(len(value.active), 0)
+        value.series.flush(force = True)
+        combined = event_history(self.root, 'live', now - 1, now + 1)
+        self.assertEqual(combined['counts'], {'incidents': 1, 'occurrences': 1, 'recoveries': 1})
+        # Responses are observations of attempts; a first-failure incident is
+        # one episode even when the authoritative response count is larger.
+        packet = self.summary(utc = now)
+        packet['metrics'] = [{'name': 'order_response', 'tags': {'stage': 'create'},
+                              'count': 8, 'sum': 36, 'avg': 4.5, 'max': 8}]
+        self.assertTrue(value.write(packet))
+        value.series.flush(force = True)
+        from common.diagnostics.series import query
+        response = query(self.root, 'live', now - 60, now + 60, metric = 'order_response')
+        self.assertEqual(sum(point['count'] for row in response['series'] for point in row['points']), 8)
 
     def testHourlyDailyRollupAndPreviousRunComparison(self):
         first = self.makeStorage()
@@ -658,8 +807,8 @@ class DiagnosticsStorageTests(unittest.TestCase):
         self.assertEqual(result['status'], 'available')
         self.assertEqual(result['comparison']['status'], 'available')
         self.assertEqual(result['comparison']['metrics'][0]['changePercent'], 100)
-        self.assertTrue(list(second.directory.glob('*.hourly.*.jsonl')))
-        self.assertTrue(list(second.directory.glob('*.daily.*.jsonl')))
+        self.assertTrue(paths_for(second.directory, '*.hourly.*.jsonl'))
+        self.assertTrue(paths_for(second.directory, '*.daily.*.jsonl'))
 
     def testResourceRollupsKeepObservedPeaksAndExplicitUncertainty(self):
         value = self.makeStorage()
@@ -669,7 +818,7 @@ class DiagnosticsStorageTests(unittest.TestCase):
                                          'processes': [{'process': 'MAIN', 'rssBytes': rss, 'cpuPercent': 10}],
                                          'gpus': [{'index': 0, 'vramUsedMiB': 4}], 'coverage': []}))
         value.finish()
-        packet = json.loads(next(value.directory.glob('*.daily.*.jsonl')).read_text(encoding = 'utf-8').splitlines()[-1])
+        packet = json.loads(_readText(paths_for(value.directory, '*.daily.*.jsonl')[0]).splitlines()[-1])
         self.assertEqual(packet['resources']['processes']['MAIN']['rssBytes'], 200)
         self.assertEqual(packet['resources']['samples'], 3)
         self.assertIn('unobserved transient peaks', packet['resources']['semantics'])
@@ -732,10 +881,10 @@ class DiagnosticsStorageTests(unittest.TestCase):
 
     def testRetentionRemovesOnlyOwnedExpiredRecordsAndProtectsUnresolvedEvidence(self):
         first = self.makeStorage()
-        stamp = 1577836800
+        stamp = time.time() - 8 * 86400
         first.write(self.summary(4, stamp))
         first.finish()
-        owned = next(first.directory.glob('*.records.*.jsonl'))
+        owned = first.directory / (time.strftime('%Y%m%dT%H', time.gmtime(stamp)) + '.normal.0.jsonl')
         userFile = first.directory / 'user-notes.jsonl'
         userFile.write_text('keep', encoding = 'utf-8')
         unrelated = self.root / 'logs' / 'manual.log'
@@ -748,9 +897,9 @@ class DiagnosticsStorageTests(unittest.TestCase):
                  'trace': None, 'eventId': 'protected', 'monotonic': 10, 'utc': stamp, 'recent': []}
         second.write(event)
         second.finish()
-        protected = next(second.directory.glob('*.records.*.jsonl'))
+        protected = paths_for(second.directory, '*.abnormal.*.jsonl')[0]
         self.makeStorage('20200103T000000Z-000000000003')
-        self.assertTrue(protected.exists())
+        self.assertTrue(paths_for(second.directory, '*.abnormal.*.jsonl'))
 
     def testOverallBudgetIsDecimalAndNeverDeletesOtherOwners(self):
         value = self.makeStorage()

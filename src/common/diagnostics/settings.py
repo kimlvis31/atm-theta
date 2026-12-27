@@ -6,10 +6,10 @@ import copy
 def defaultSettings():
     return {'enabled': True, 'detailedRecords': True, 'accountDetails': False,
             'memoryDetails': False, 'memoryDetailInterval_s': 300.0,
-            'queueSize': 256, 'maxSeries': 1024,
+            'queueSize': 256, 'maxSeries': 1024, 'maxSeriesByProcess': {'TRADEMANAGER': 2048},
             'samplesPerSeries': 256, 'recentEvents': 32,
             'summaryInterval_s': 60.0, 'resourceInterval_s': 30.0,
-            'retentionDays': 7, 'rollupRetentionDays': 90,
+            'retentionDays': 7, 'rollupRetentionDays': 7,
             'maxFileSize_MB': 16, 'maxTotalLogs_GB': 20,
             'shutdownTimeout_s': 3.0}
 
@@ -17,6 +17,13 @@ def defaultSettings():
 def normalize(settings = None):
     result = defaultSettings()
     if not isinstance(settings, dict):
+        return result
+    legacy = defaultSettings()
+    legacy.pop('maxSeriesByProcess')
+    legacy['rollupRetentionDays'] = 90
+    if settings == legacy:
+        # Older releases persisted the complete default object automatically.
+        # Only this exact schema is a known default, never a customized cap.
         return result
     for key, value in settings.items():
         if key not in result:
@@ -37,4 +44,13 @@ def normalize(settings = None):
         if type(value) in (int, float) and math.isfinite(value):
             value = min(high, max(low, value))
             result[key] = float(value) if type(result[key]) is float else int(value)
+    overrides = settings.get('maxSeriesByProcess')
+    if isinstance(overrides, dict):
+        result['maxSeriesByProcess'] = {name: min(4096, max(8, int(value)))
+                                       for name, value in overrides.items()
+                                       if isinstance(name, str) and len(name) <= 96 and type(value) in (int, float)
+                                       and math.isfinite(value)}
+    elif 'maxSeries' in settings:
+        # An explicitly supplied global cap must keep its original meaning.
+        result['maxSeriesByProcess'] = {}
     return result
