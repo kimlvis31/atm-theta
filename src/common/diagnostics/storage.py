@@ -208,9 +208,6 @@ class Storage:
 
     def _append(self, packet, kind = 'normal', sync = False):
         stamp = _utc(packet.get('utc', time.time())).strftime('%Y%m%dT%H')
-        key = (stamp, kind)
-        sequence = self.sequences.get(key, 0)
-        path = self.directory / f'{stamp}.{kind}.{sequence}.jsonl'
         line = json.dumps(packet, ensure_ascii = False, allow_nan = False, separators = (',', ':')) + '\n'
         size = len(line.encode('utf-8'))
         budget = int(self.settings['maxTotalLogs_GB'] * 1_000_000_000)
@@ -218,13 +215,18 @@ class Storage:
             self.dropped += 1
             self.warnings.add('storage_budget_exhausted')
             return None
-        if path.exists() and path.stat().st_size + size > self.settings['maxFileSize_MB'] * 1024 ** 2:
-            sequence += 1
-            self.sequences[key] = sequence
-            path = self.directory / f'{stamp}.{kind}.{sequence}.jsonl'
         previous = self.currentFiles.get(kind)
-        if previous is not None and previous != path:
-            self._seal(previous, kind)
+        path = previous
+        if (path is None or path.name[:11] != stamp or
+                (path.exists() and path.stat().st_size + size > self.settings['maxFileSize_MB'] * 1024 ** 2)):
+            # Never reopen a sealed name, including while compression is still
+            # queued. One counter per kind stays bounded across late hours,
+            # rotations, compression and retention removal alike.
+            sequence = self.sequences.get(kind, 0)
+            self.sequences[kind] = sequence + 1
+            path = self.directory / f'{stamp}.{kind}.{sequence}.jsonl'
+            if previous is not None:
+                self._seal(previous, kind)
         self.currentFiles[kind] = path
         end = packet.get('utc', time.time()) + (3600 if kind == 'hourly' else 86400 if kind == 'daily' else 0)
         self.fileEnds[str(path)] = max(self.fileEnds.get(str(path), 0), end)
@@ -236,8 +238,6 @@ class Storage:
                 os.fsync(stream.fileno())
         self.totalBytes += size
         self.archive.observe(path)
-        # Bound filename/sequence bookkeeping to current hour, not run duration.
-        self.sequences = {key: value for key, value in self.sequences.items() if key[0] == stamp}
         return path
 
     def _event(self, packet):
@@ -444,17 +444,24 @@ class Storage:
 
 
 def _records(directory, start, end, errors):
-    paths = []
-    for kind in ('records', 'normal', 'abnormal', 'trace_events'):
-        paths.extend(paths_for(directory, '*.' + kind + '.*.jsonl'))
-    for path in sorted(paths):
-        if not _RECORD.fullmatch(path.name.removesuffix('.zst')) or path.is_symlink():
-            continue
+    def inWindow(path):
+        if not _RECORD.fullmatch(path.name.removesuffix('.zst').removesuffix('.gz')):
+            return False
         try:
             stamp = datetime.datetime.strptime(path.name[:11], '%Y%m%dT%H').replace(tzinfo = datetime.timezone.utc).timestamp()
-            if stamp >= end or stamp + 3600 <= start:
-                continue
-            with open_text(path) as stream:
+            return stamp < end and stamp + 3600 > start
+        except ValueError:
+            errors.add('record_unreadable')
+            return False
+    paths = []
+    for kind in ('records', 'normal', 'abnormal', 'trace_events'):
+        paths.extend(paths_for(directory, '*.' + kind + '.*.jsonl', preserve_distinct = True, path_filter = inWindow))
+    compressed = {str(path).rsplit('.', 1)[0] for path in paths if path.suffix in ('.zst', '.gz')}
+    for path in sorted(paths):
+        try:
+            # A distinct compressed sibling is read separately. If this plain
+            # file disappears, falling back to that sibling would count it twice.
+            with open_text(path, fallback = str(path).removesuffix('.zst').removesuffix('.gz') not in compressed) as stream:
                 for line in stream:
                     try:
                         packet = json.loads(line)
@@ -679,11 +686,14 @@ def readInspection(root, mode, start, end):
     if previous is not None:
         # Previous-run rollups are bounded aggregates; never read its full detail history.
         try:
-            paths = sorted(paths_for(previous, '*.daily.*.jsonl'))[-2:]
+            paths = sorted(paths_for(previous, '*.daily.*.jsonl', preserve_distinct = True))
+            latest = set(sorted({str(path).removesuffix('.zst').removesuffix('.gz') for path in paths})[-2:])
+            paths = [path for path in paths if str(path).removesuffix('.zst').removesuffix('.gz') in latest]
+            compressed = {str(path).rsplit('.', 1)[0] for path in paths if path.suffix in ('.zst', '.gz')}
             for path in paths:
-                if not _RECORD.fullmatch(path.name.removesuffix('.zst')) or path.is_symlink():
+                if not _RECORD.fullmatch(path.name.removesuffix('.zst').removesuffix('.gz')) or path.is_symlink():
                     continue
-                with open_text(path) as stream:
+                with open_text(path, fallback = str(path).removesuffix('.zst').removesuffix('.gz') not in compressed) as stream:
                     for line in stream:
                         packet = json.loads(line)
                         _mergeResourcePeaks(baselineResources, packet.get('resources', {}))

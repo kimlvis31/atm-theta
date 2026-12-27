@@ -1,6 +1,7 @@
 """Offline archive regression fixtures: in-memory SQLite and filesystem only."""
 import importlib.util
 import io
+import json
 import os
 import queue
 import sqlite3
@@ -323,6 +324,183 @@ class ArchiveFilesystemTests(unittest.TestCase):
         self.awaitCondition(lambda: research.status()['ready'], research)
         self.assertEqual(research.database, runtime.database)
         self.assertEqual(archive.source_stat(destination).st_size, len(payload))
+
+    def testDiagnosticsLateHoursAndRotationNeverReopenQueuedOrCompressedNames(self):
+        from common.diagnostics.storage import Storage
+        writer = object.__new__(Storage)
+        writer.directory = self.directory
+        writer.settings = {'maxTotalLogs_GB': 20, 'maxFileSize_MB': 1}
+        writer.currentFiles, writer.sequences, writer.fileEnds, writer.active = {}, {}, {}, {}
+        writer.totalBytes, writer.dropped, writer.warnings = 0, 0, set()
+        writer.archive = mock.Mock()
+        stamp = 1798369200
+        def append(hour, value):
+            return writer._append({'kind': 'status', 'utc': stamp + hour * 3600, 'value': value})
+        first = append(0, 'original')
+        append(1, 'next hour')
+        late = append(0, 'late before compression')
+        self.assertNotEqual(first, late)
+        self.assertEqual(json.loads(first.read_text())['value'], 'original')
+        self.assertEqual(append(0, 'same active file'), late)
+        writer.settings['maxFileSize_MB'] = 0
+        rotated = append(0, 'rotated')
+        self.assertNotIn(rotated, (first, late))
+        destination = first.with_name(first.name + '.zst')
+        destination.write_bytes(archive.compress_bytes(first.read_bytes()))
+        first.unlink()
+        append(2, 'later hour')
+        afterCompression = append(0, 'late after compression')
+        self.assertNotIn(afterCompression, (first, late, rotated))
+        self.assertFalse(first.exists())
+        with archive.open_text(destination) as stream:
+            self.assertEqual(json.loads(stream.read())['value'], 'original')
+        destination.unlink()
+        append(3, 'after retention')
+        afterRetention = append(0, 'late after retention')
+        self.assertNotIn(afterRetention, (first, late, rotated, afterCompression))
+        self.assertEqual(set(writer.sequences), {'normal'})
+        self.assertEqual(len(writer.currentFiles), 1)
+        self.assertEqual(len(writer.fileEnds), 1)
+        sealed = [call.args[0] for call in writer.archive.seal.call_args_list]
+        self.assertEqual(len(sealed), len(set(sealed)))
+
+    def testDiagnosticsReadsAllDistinctCollidingRecordsAndDeduplicatesIdenticalCopies(self):
+        from common.diagnostics.storage import _records
+        stamp = 1798369200
+        path = self.directory/'20261227T11.normal.0.jsonl'
+        archived = [{'kind': 'resource', 'utc': stamp, 'number': index} for index in range(17)]
+        current = [{'kind': 'status', 'utc': stamp, 'number': index} for index in range(17, 21)]
+        def payload(records):
+            return ''.join(json.dumps(record) + '\n' for record in records).encode()
+        destination = path.with_name(path.name + '.zst')
+        destination.write_bytes(archive.compress_bytes(payload(archived)))
+        path.write_bytes(payload(current))
+        errors = set()
+        rows = list(_records(self.directory, stamp - 3600, stamp + 7200, errors))
+        self.assertEqual(sorted(row['number'] for row in rows), list(range(21)))
+        self.assertFalse(errors)
+        # Preserve the default discovery contract for unrelated log readers.
+        self.assertEqual(archive.paths_for(self.directory, '*.jsonl'), [path])
+        path.write_bytes(payload(archived))
+        rows = list(_records(self.directory, stamp - 3600, stamp + 7200, errors))
+        self.assertEqual(len(rows), 17)
+        self.assertEqual(archive.paths_for(self.directory, '*.jsonl', preserve_distinct=True), [destination])
+        self.assertFalse(errors)
+
+    def testDiagnosticsPublishDuringDiscoveryCountsVerifiedCopyOnce(self):
+        from common.diagnostics.storage import _records
+        stamp = 1798369200
+        path = self.directory/'20261227T11.normal.0.jsonl'
+        payload = (json.dumps({'kind': 'status', 'utc': stamp}) + '\n').encode()
+        path.write_bytes(payload)
+        destination = path.with_name(path.name + '.zst')
+        def discover(pattern):
+            if pattern == '*.normal.*.jsonl.zst':
+                destination.write_bytes(archive.compress_bytes(payload))
+                path.unlink()
+            return list(self.directory.glob(pattern))
+        directory = mock.Mock()
+        directory.glob.side_effect = discover
+        errors = set()
+        rows = list(_records(directory, stamp - 3600, stamp + 7200, errors))
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(errors)
+
+    def testDiagnosticsDistinctCopiesNeverFallBackToEachOtherAfterDiscovery(self):
+        from common.diagnostics import storage
+        stamp = 1798369200
+        path = self.directory/'20261227T11.normal.0.jsonl'
+        destination = path.with_name(path.name + '.zst')
+        for removed, expected in ((path, 'archived'), (destination, 'current')):
+            with self.subTest(removed=removed.name):
+                path.write_text(json.dumps({'kind': 'status', 'utc': stamp, 'value': 'current'}) + '\n')
+                destination.write_bytes(archive.compress_bytes(
+                    (json.dumps({'kind': 'resource', 'utc': stamp, 'value': 'archived'}) + '\n').encode()))
+                def discover(directory, pattern, **kwargs):
+                    found = archive.paths_for(directory, pattern, **kwargs)
+                    if pattern == '*.normal.*.jsonl':
+                        removed.unlink()
+                    return found
+                errors = set()
+                with mock.patch.object(storage, 'paths_for', side_effect=discover):
+                    rows = list(storage._records(self.directory, stamp - 3600, stamp + 7200, errors))
+                self.assertEqual([row['value'] for row in rows], [expected])
+                self.assertEqual(errors, {'record_unreadable'})
+
+    def testHistoricalDiagnosticCollisionKeepsCatalogIdentityAndRetentionWithoutRetryWarnings(self):
+        with mock.patch.object(archive.Archive, '_run'):
+            runtime = self.makeArchive(settings={'archiveRate_MB_s': 1000000})
+        directory = self.root/'logs/live/diagnostics/20261227T110000Z-abcdef123456'
+        directory.mkdir(parents=True)
+        source = directory/'20261227T11.normal.0.jsonl'
+        destination = source.with_name(source.name + '.zst')
+        original, current = b'{"number":1}\n', b'{"number":2}\n'
+        source.write_bytes(original)
+        with runtime._connect() as db:
+            runtime._upsert(db, source, 'normal', time.time() - 3600, 'sealed', protected=True)
+            db.commit()
+            runtime._compress(db, db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone())
+            archived = dict(db.execute('SELECT * FROM files WHERE path=?', (str(destination),)).fetchone())
+            source.write_bytes(current)
+            runtime._upsert(db, source, 'normal', time.time(), 'sealed', protected=True)
+            db.commit()
+            before = dict(db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone())
+            runtime._compress(db, before)
+            after = dict(db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone())
+            self.assertGreater(after.pop('retry'), before['expires'])
+            before.pop('retry')
+            # Only retry changes; source and compressed retention/protection
+            # and the compressed file's original source identity stay intact.
+            self.assertEqual(after, before)
+            self.assertEqual(dict(db.execute('SELECT * FROM files WHERE path=?', (str(destination),)).fetchone()), archived)
+            self.assertIsNone(db.execute('SELECT path FROM files WHERE state=? AND retry<=?', ('sealed', time.time())).fetchone())
+            self.assertIsNone(runtime.warning)
+            self.assertEqual(source.read_bytes(), current)
+            self.assertEqual(archive.decompress_bytes(destination.read_bytes()), original)
+            db.execute('UPDATE files SET expires=?', (time.time() - 1,))
+            db.commit()
+            runtime._maintain(db)
+            self.assertFalse(source.exists())
+            self.assertFalse(destination.exists())
+
+    def testDiagnosticCollisionStillReportsCorruptOrUnownedDestination(self):
+        with mock.patch.object(archive.Archive, '_run'):
+            runtime = self.makeArchive(settings={'archiveRate_MB_s': 1000000})
+        directory = self.root/'logs/live/diagnostics/20261227T110000Z-abcdef123456'
+        directory.mkdir(parents=True)
+        source = directory/'20261227T11.normal.0.jsonl'
+        destination = source.with_name(source.name + '.zst')
+        source.write_bytes(b'current evidence\n')
+        destination.write_bytes(b'corrupt compressed evidence')
+        with runtime._connect() as db:
+            runtime._upsert(db, source, 'normal', time.time(), 'sealed')
+            db.commit()
+            row = db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone()
+            runtime._compress(db, row)
+            self.assertIn('destination already exists', runtime.warning)
+            runtime.warning = None
+            runtime._upsert(db, destination, 'normal', time.time(), 'compressed')
+            db.commit()
+            with self.assertRaises(OSError):
+                runtime._compress(db, row)
+            self.assertTrue(source.exists())
+            self.assertEqual(destination.read_bytes(), b'corrupt compressed evidence')
+
+    def testDiagnosticsFiltersOutOfWindowFilesBeforeComparingDuplicates(self):
+        from common.diagnostics.storage import _records
+        stamp = 1798369200
+        old = self.directory/'20261226T11.normal.0.jsonl'
+        old.write_bytes(b'old evidence\n')
+        old.with_name(old.name + '.zst').write_bytes(b'outside-window corrupt archive')
+        current = self.directory/'20261227T11.normal.0.jsonl'
+        current.write_text(json.dumps({'kind': 'status', 'utc': stamp}) + '\n')
+        errors = set()
+        with mock.patch.object(archive, 'open_binary', wraps=archive.open_binary) as opened:
+            rows = list(_records(self.directory, stamp, stamp + 3600, errors))
+        self.assertEqual(len(rows), 1)
+        self.assertFalse(errors)
+        self.assertTrue(opened.called)
+        self.assertTrue(all('20261226' not in str(call.args[0]) for call in opened.call_args_list))
 
     def testRealShutdownSealsAndRestartCompressesWithoutReopeningArchiveNames(self):
         import datetime

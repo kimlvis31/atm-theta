@@ -23,6 +23,8 @@ import uuid
 
 _DAYS = {'trace': 1, 'normal': 7, 'abnormal': 90, 'series': 90}
 _CORE_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?(?:\.(trace|abnormal))?\.log$')
+_DIAGNOSTIC_RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
+_DIAGNOSTIC_NAME = re.compile(r'^\d{8}T\d{2}\.(records|normal|trace|trace_events|abnormal|hourly|daily)\.\d+\.jsonl$')
 _CHUNK = 256 * 1024
 
 
@@ -66,27 +68,70 @@ def decompress_bytes(data):
         return reader.read()
 
 
-def paths_for(directory, glob_pattern):
+def paths_for(directory, glob_pattern, preserve_distinct = False, path_filter = None):
     """Return one actual path per logical file, preferring the plain copy.
 
     During the verified publish/delete window both names can exist. Returning
-    both would double count evidence. No path is created by this read helper.
+    both would double count evidence. Diagnostics can opt into comparing copies
+    to retain historical filename collisions containing different evidence.
+    An optional path filter runs before any copy comparison or content reads.
+    No path is created by this read helper.
     """
     directory = directory if hasattr(directory, 'glob') else Path(directory)
     selected = {}
     for pattern in (glob_pattern, glob_pattern + '.zst', glob_pattern + '.gz'):
         for path in directory.glob(pattern):
+            if path_filter is not None and not path_filter(path):
+                continue
+            if preserve_distinct and path.is_symlink():
+                continue
             logical = path.name
             compressed = logical.endswith(('.zst', '.gz'))
             if compressed:
                 logical = logical.rsplit('.', 1)[0]
-            if logical not in selected or not compressed:
+            if preserve_distinct:
+                copies = selected.setdefault(logical, [])
+                for index, other in enumerate(copies):
+                    try:
+                        with open_binary(other, fallback = False) as first, open_binary(path, fallback = False) as second:
+                            while True:
+                                left, right = first.read(_CHUNK), second.read(_CHUNK)
+                                if left != right or not left:
+                                    break
+                        if left == right:
+                            # The compressed copy survives the publisher's
+                            # source deletion, unlike its identical plain copy.
+                            if compressed:
+                                copies[index] = path
+                            break
+                    except FileNotFoundError:
+                        if not other.exists():
+                            copies[index] = path
+                            break
+                    except OSError:
+                        # Retain unreadable evidence for the caller to report.
+                        pass
+                else:
+                    copies.append(path)
+            elif logical not in selected or not compressed:
                 selected[logical] = path
+    if preserve_distinct:
+        return [path for copies in selected.values() for path in copies]
     return list(selected.values())
 
 
+def _signature(path):
+    """Read through the checksum/footer before trusting a historical archive."""
+    digest, length = hashlib.sha256(), 0
+    with open_binary(path, fallback = False) as stream:
+        while block := stream.read(_CHUNK):
+            digest.update(block)
+            length += len(block)
+    return length, digest.digest()
+
+
 @contextmanager
-def open_binary(path, opener = None):
+def open_binary(path, opener = None, fallback = True):
     """Read a log as bytes, including an atomic plain -> zstd rotation race."""
     if not isinstance(path, (str, os.PathLike)):
         if opener is None:
@@ -96,10 +141,11 @@ def open_binary(path, opener = None):
         return
     path = Path(path)
     candidates = [path]
-    if path.suffix not in ('.zst', '.gz'):
-        candidates.extend((Path(str(path) + '.zst'), Path(str(path) + '.gz')))
-    else:
-        candidates.append(path.with_suffix(''))
+    if fallback:
+        if path.suffix not in ('.zst', '.gz'):
+            candidates.extend((Path(str(path) + '.zst'), Path(str(path) + '.gz')))
+        else:
+            candidates.append(path.with_suffix(''))
     raw = None
     for candidate in candidates:
         try:
@@ -129,8 +175,8 @@ def open_binary(path, opener = None):
 
 
 @contextmanager
-def open_text(path):
-    with open_binary(path) as stream:
+def open_text(path, fallback = True):
+    with open_binary(path, fallback = fallback) as stream:
         with io.TextIOWrapper(stream, encoding = 'utf-8') as text:
             yield text
 
@@ -516,6 +562,22 @@ class Archive:
             return
         destination = Path(str(path) + '.zst')
         if destination.exists():
+            if (path.parent.parent.name == 'diagnostics' and path.parent.parent == self.root / self.mode / 'diagnostics'
+                    and _DIAGNOSTIC_RUN.fullmatch(path.parent.name)
+                    and _DIAGNOSTIC_NAME.fullmatch(path.name)):
+                archived = db.execute('SELECT * FROM files WHERE path=? AND state=?',
+                                      (str(destination), 'compressed')).fetchone()
+                if archived is not None and self._same(destination, archived):
+                    if (_signature(path) != _signature(destination) and self._same(path, row)
+                            and self._same(destination, archived)):
+                        # A historical diagnostic writer reused a compressed
+                        # name. Both are valid, different evidence. Keep the
+                        # archive row/identity/retention intact and leave this
+                        # sealed source to its existing retention, not retries.
+                        with db:
+                            db.execute('UPDATE files SET retry=MAX(retry,expires+1) WHERE path=? AND state=?',
+                                       (str(path), 'sealed'))
+                        return
             self.warning = 'Archive destination already exists; both copies remain protected: ' + path.name
             with db:
                 db.execute('UPDATE files SET retry=? WHERE path=? AND state=?',
