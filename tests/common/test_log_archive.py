@@ -125,6 +125,7 @@ class LogArchiveTests(unittest.TestCase):
         self.runtime._safe = lambda path: path
         for patch in (mock.patch.object(archive, 'Path', side_effect=lambda path: MemoryPath(self.files, path)),
                       mock.patch.object(archive.os, 'link', side_effect=self.files.link),
+                      mock.patch.object(archive, '_syncDirectory'),
                       mock.patch.object(archive.os, 'fsync')):
             patch.start()
             self.addCleanup(patch.stop)

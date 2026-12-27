@@ -45,6 +45,16 @@ class _ForwardReader(io.BufferedReader):
         return self.tell()
 
 
+def _syncDirectory(path):
+    if os.name == 'nt':
+        return
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def compress_bytes(data):
     import zstandard
     return zstandard.ZstdCompressor(level = 1, threads = 0, write_checksum = True).compress(data)
@@ -256,6 +266,7 @@ class Archive:
             self._sealed.put_nowait((path, kind, end, bool(protected)))
         except queue.Full:
             self.warning = 'Archive seal queue full; original files are retained for recovery'
+            self.observe(path)
             return False
         self._wake.set()
         return True
@@ -341,7 +352,7 @@ class Archive:
                                    (stat.st_size, stat.st_dev, stat.st_ino, stat.st_mtime_ns,
                                     str(path), 'unknown', 'active'))
                     match = _CORE_NAME.fullmatch(name) if path.parent == directory / 'core' else None
-                    if mode == self.mode and match and match[1] < today:
+                    if mode == self.mode and match and (match[1] < today or match[2] is not None):
                         try:
                             # Legacy files can mix severities. Preserve them for
                             # the longest tier rather than discard old warnings.
@@ -421,7 +432,9 @@ class Archive:
                                (str(destination), 'compressed', outputInfo.st_size, outputInfo.st_dev,
                                 outputInfo.st_ino, outputInfo.st_mtime_ns, str(path), 'working'))
                     db.commit()
-                    path.unlink()
+                    _syncDirectory(destination.parent)
+                    path.unlink(missing_ok = True)
+                    _syncDirectory(destination.parent)
                     temp.unlink(missing_ok = True)
                     db.execute('DELETE FROM files WHERE path=? AND state=?', (str(temp), 'unknown'))
                     db.execute('UPDATE files SET temp=NULL WHERE path=?', (str(destination),))
@@ -454,7 +467,9 @@ class Archive:
             if source and (source['dev'], source['ino'], source['size']) == (
                     row['source_dev'], row['source_ino'], row['source_size']):
                 if self._same(destination, row) and self._verify(original, destination) and self._same(original, source):
-                    original.unlink()
+                    _syncDirectory(destination.parent)
+                    original.unlink(missing_ok = True)
+                    _syncDirectory(destination.parent)
                     db.execute('DELETE FROM files WHERE path=? AND state=?', (str(original), 'unknown'))
         db.commit()
 
@@ -535,6 +550,7 @@ class Archive:
                 raise OSError('sealed source changed before publication')
             os.link(temp, destination)
             published = True
+            _syncDirectory(destination.parent)
             info = destination.stat()
             db.execute('''UPDATE files SET path=?,state=?,size=?,dev=?,ino=?,mtime=?,owner=NULL,claimed=0
                           WHERE path=? AND owner=?''',
@@ -544,6 +560,7 @@ class Archive:
             db.commit()
             if self._same(path, row):
                 path.unlink(missing_ok = True)
+                _syncDirectory(destination.parent)
         except BaseException:
             db.rollback()
             with db:
