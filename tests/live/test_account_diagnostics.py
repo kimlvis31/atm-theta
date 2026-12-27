@@ -14,7 +14,7 @@ from common import diagnostics
 from common.trade_core import trade_control_tracker
 from live.core import paper_timing
 from live.core.exchange.measurement_fills import MeasurementFills
-from live.core.trading.accounts.order_retry_guard import clear_residual, fresh_snapshot, creation_failure_kind
+from live.core.trading.accounts.order_retry_guard import clear_residual, fresh_snapshot, creation_failure_kind, clear_rejection_quantity
 from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
 import test_paper_cancel_race as cancellation
 
@@ -58,6 +58,23 @@ def account_fixture(account_class, kind='VIRTUAL', action='ENTRY'):
 
 
 class RetryGuardTests(unittest.TestCase):
+    def test_clear_rejection_requires_definite_rejection_without_quantity_change(self):
+        ocr = dict(logicSource='CLEAR', forceClearRID=None, tradeHandlerID=3,
+                   originalQuantity=2.0, targetQuantity=0, executedQuantity=0,
+                   orderParams=dict(type='MARKET', reduceOnly=True, quantity=2.0))
+        result = dict(requestType='CREATE', result=False, failType='VIRTUALRANDOM', orderResult=None)
+        self.assertEqual(clear_rejection_quantity(ocr, result, 2.0, 'VIRTUAL'), 2.0)
+        self.assertIsNone(clear_rejection_quantity(ocr, result, 2.0, 'ACTUAL'))
+        for reason in ('ORDERSTATEUNKNOWN', 'DUPLICATECLIENTORDERID', 'UNCLASSIFIED',
+                       'APIRATELIMITREACHED', 'ACCOUNTNOTACTIVATED', 'INVALIDREQUESTER'):
+            self.assertIsNone(clear_rejection_quantity(ocr, dict(result, failType=reason), 2.0, 'ACTUAL'))
+        for reason in ('APIERROR', 'ORDERREJECTED'):
+            self.assertEqual(clear_rejection_quantity(ocr, dict(result, failType=reason), 2.0, 'ACTUAL'), 2.0)
+        for quantity in (0, -2, 1, 3, float('nan')):
+            self.assertIsNone(clear_rejection_quantity(ocr, result, quantity, 'VIRTUAL'))
+        self.assertIsNone(clear_rejection_quantity(dict(ocr, executedQuantity=1), result, 2.0, 'VIRTUAL'))
+        self.assertIsNone(clear_rejection_quantity(dict(ocr, forceClearRID='manual'), result, 2.0, 'VIRTUAL'))
+
     def test_freshness_requires_started_after_result_with_valid_clock_and_duration(self):
         self.assertTrue(fresh_snapshot(1004, 1002, 1003, 1001))
         for values in ((1004, 1000, 1003, 1001), (1004, 1001, 1003, 1001),
@@ -182,7 +199,7 @@ class AccountRequestTests(unittest.TestCase):
             account._Account__ipcA.sendFAR.assert_not_called()
             account._Account__virtualServer.createOrder.assert_not_called()
 
-    def test_confirmed_cancel_without_fill_and_confirmed_retry_cap_do_not_lock_symbol(self):
+    def test_terminal_incomplete_and_retry_cap_lock_entry_without_marking_order_uncertain(self):
         for executed, remaining, attempts in ((0.0, 2.0, 1), (1.0, 1.0, 5)):
             account, position, ocr = account_fixture(self.account_class, action='CLEAR')
             ocr['results'][-1]['orderResult']['executedQuantity'] = executed
@@ -192,7 +209,112 @@ class AccountRequestTests(unittest.TestCase):
                 account._Account__trade_checkTrade(SYMBOL, remaining, 1.0)
             self.assertIsNone(position['_orderCreationRequest'])
             self.assertNotIn('_uncertainOrder', position)
+            self.assertTrue(position['tradeControlTracker']['clearSafety']['incomplete'])
+            self.assertFalse(account._Account__orderCreationRequest_generate(SYMBOL, 'ENTRY', 'MARKET', 'BUY', 2, None))
+            self.assertFalse(account._Account__orderCreationRequest_generate(
+                SYMBOL, 'CLEAR', 'MARKET', 'SELL', remaining, None, tradeHandlerID=9))
             account._Account__virtualServer.createOrder.assert_not_called()
+
+    def test_confirmed_clear_rejection_waits_for_new_snapshot_and_retries_exact_current_quantity(self):
+        for kind, reason in (('ACTUAL', 'APIERROR'), ('ACTUAL', 'ORDERREJECTED'), ('VIRTUAL', 'VIRTUALRANDOM')):
+            for direction in (1, -1):
+                account, position, ocr = account_fixture(self.account_class, kind, 'CLEAR')
+                position['quantity'] = ocr['originalQuantity'] = 2.0*direction
+                ocr['orderParams']['side'] = 'SELL' if direction > 0 else 'BUY'
+                ocr['results'][-1].update(result=False, failType=reason, orderResult=None)
+                account._Account__orderSnapshot = dict(started=999, completed=1003, quantities={SYMBOL: 2.0*direction})
+                with self.subTest(kind=kind, direction=direction), patch.object(time, 'time', return_value=1004):
+                    account._Account__trade_checkTrade(SYMBOL, 2.0*direction, 1.0)
+                    self.assertTrue(ocr['_clearAwaitingSnapshot'])
+                    self.assertEqual(ocr['nAttempts'], 1)
+                    account._Account__orderSnapshot['started'] = 1002
+                    account._Account__trade_checkTrade(SYMBOL, 2.0*direction, 1.0)
+                self.assertEqual(ocr['nAttempts'], 2)
+                self.assertEqual(ocr['orderParams']['quantity'], 2.0)
+                self.assertTrue(ocr['orderParams']['reduceOnly'])
+                self.assertNotEqual(ocr['clientOrderID'], 'offline-original')
+                self.assertIs(position['_orderCreationRequest'], ocr)
+
+    def test_clear_retries_stop_at_cap_and_new_strategy_calls_cannot_reset_count(self):
+        for kind, reason in (('ACTUAL', 'APIERROR'), ('VIRTUAL', 'VIRTUALRANDOM')):
+            account, position, ocr = account_fixture(self.account_class, kind, 'CLEAR')
+            for attempt in range(1, 6):
+                ocr.update(status='SETTLED', lastRequestReceived=True)
+                ocr['results'].append(dict(requestType='CREATE', result=False, failType=reason,
+                    orderResult=None, errorMessage=None, resultReceivalTime=1000.0+attempt))
+                account._Account__orderSnapshot = dict(started=1001.0+attempt, completed=1002.0+attempt,
+                                                      quantities={SYMBOL: 2.0})
+                with patch.object(time, 'time', return_value=1003.0+attempt):
+                    account._Account__trade_checkTrade(SYMBOL, 2.0, 1.0)
+                self.assertEqual(ocr['nAttempts'], min(attempt+1, 5))
+            self.assertIsNone(position['_orderCreationRequest'])
+            self.assertTrue(position['tradeControlTracker']['clearSafety']['retryLimit'])
+            for _ in range(3):
+                self.assertFalse(account._Account__orderCreationRequest_generate(
+                    SYMBOL, 'CLEAR', 'MARKET', 'SELL', 2.0, None, tradeHandlerID=10))
+                self.assertFalse(account._Account__orderCreationRequest_generate(
+                    SYMBOL, 'ENTRY', 'MARKET', 'BUY', 2.0, None, tradeHandlerID=10))
+            dispatch = account._Account__virtualServer.createOrder if kind == 'VIRTUAL' else account._Account__ipcA.sendFAR
+            self.assertEqual(dispatch.call_count, 4)
+
+    def test_clear_retry_refuses_stopped_position_configuration_switch_and_quantity_disruption(self):
+        for changes in ({'tradeStatus': False}, {'tradeConfigurationCode': 'SWITCHED'},
+                        {'_marginTypeControlRequest': 'pending'}, {'_leverageControlRequest': 'pending'},
+                        {'quantity': 3.0}):
+            for kind in ('ACTUAL', 'VIRTUAL'):
+                account, position, ocr = account_fixture(self.account_class, kind, 'CLEAR')
+                position.update(changes)
+                ocr['results'][-1].update(result=False, failType='ORDERREJECTED', orderResult=None)
+                account._Account__orderSnapshot = dict(started=1002, completed=1003, quantities={SYMBOL: 2.0})
+                with patch.object(time, 'time', return_value=1004):
+                    account._Account__trade_checkTrade(SYMBOL, 2.0, 1.0)
+                self.assertIsNone(position['_orderCreationRequest'])
+                account._Account__virtualServer.createOrder.assert_not_called()
+                self.assertFalse(any(call.kwargs.get('functionID') == 'createOrder'
+                                     for call in account._Account__ipcA.sendFAR.call_args_list))
+
+    def test_clear_unknown_outcome_never_retries_even_with_matching_snapshot(self):
+        for reason in ('ORDERSTATEUNKNOWN', 'DUPLICATECLIENTORDERID', 'UNCLASSIFIED'):
+            account, position, ocr = account_fixture(self.account_class, 'ACTUAL', 'CLEAR')
+            ocr['results'][-1].update(result=False, failType=reason, orderResult=None)
+            account._Account__orderSnapshot = dict(started=1002, completed=1003, quantities={SYMBOL: 2.0})
+            with patch.object(time, 'time', return_value=1004):
+                account._Account__trade_checkTrade(SYMBOL, 2.0, 1.0)
+            self.assertIs(position['_uncertainOrder'], ocr)
+            self.assertTrue(position['tradeControlTracker']['clearSafety']['uncertain'])
+            account._Account__ipcA.sendFAR.assert_not_called()
+
+    def test_clear_safety_copy_survives_restart_and_scopes_account_symbol(self):
+        account, position, ocr = account_fixture(self.account_class, action='CLEAR')
+        account._Account__trackClearSafety(SYMBOL, ocr, pending=False, incomplete=True)
+        saved = trade_control_tracker.copyTradeControlTracker(position['tradeControlTracker'])
+        saved['clearSafety']['attempts'] = 5
+        self.assertEqual(position['tradeControlTracker']['clearSafety']['attempts'], 1)
+        restored, other_position, _ = account_fixture(self.account_class, action='ENTRY')
+        other_position['_orderCreationRequest'] = None
+        other_position['tradeControlTracker'] = deepcopy(saved)
+        self.assertFalse(restored._Account__orderCreationRequest_generate(SYMBOL, 'ENTRY', 'MARKET', 'BUY', 1, None))
+        other_position['quantity'] = 2.0
+        self.assertTrue(restored._Account__orderCreationRequest_generate(SYMBOL, 'EXIT', 'MARKET', 'SELL', 1, None))
+        independent, independent_position, _ = account_fixture(self.account_class)
+        independent_position['_orderCreationRequest'] = None
+        self.assertTrue(independent._Account__orderCreationRequest_generate(SYMBOL, 'ENTRY', 'MARKET', 'BUY', 1, None))
+
+    def test_clear_safety_only_recovers_on_later_flat_snapshot_or_explicit_settlement(self):
+        account, position, ocr = account_fixture(self.account_class, 'ACTUAL', 'CLEAR')
+        account._Account__trackClearSafety(SYMBOL, ocr, pending=False, incomplete=True)
+        position['_orderCreationRequest'] = None
+        account._Account__orderSnapshot = dict(started=999, completed=1003, quantities={SYMBOL: 0.0})
+        with patch.object(time, 'time', return_value=1004):
+            self.assertFalse(account._Account__recoverClearSafety(SYMBOL, 0.0))
+            account._Account__orderSnapshot['started'] = 1002
+            self.assertTrue(account._Account__recoverClearSafety(SYMBOL, 0.0))
+            account._Account__trackClearSafety(SYMBOL, ocr, pending=True, uncertain=True, incomplete=True)
+            self.assertFalse(account._Account__recoverClearSafety(SYMBOL, 0.0))
+            account._Account__accountControlRequest = dict(stage='SETTLING', confirmedCancellationAt=1001)
+            self.assertTrue(account._Account__recoverClearSafety(SYMBOL, 2.0) is False)
+            account._Account__orderSnapshot['quantities'][SYMBOL] = 2.0
+            self.assertTrue(account._Account__recoverClearSafety(SYMBOL, 2.0))
 
     def test_confirmed_not_submitted_failure_ends_without_freezing_or_retrying(self):
         for reason in ('APIRATELIMITREACHED', 'SERVERUNAVAILABLE', 'LOCALIDNOTFOUND',
@@ -287,6 +409,77 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertEqual(traces, {diagnostics.trace_id(SYMBOL, analysis['OPENTIME'], 'CUSTOM_ANALYSIS')})
         self.assertNotEqual(next(iter(traces)), diagnostics.trace_id(SYMBOL, analysis['OPENTIME'], 'OTHER_ANALYSIS'))
         self.assertNotIn('PRIVATE_ACCOUNT', repr(self.calls))
+
+    def test_clear_failure_retry_incomplete_limit_and_flat_recovery_share_opaque_order_trace(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, position, ocr = account_fixture(cls, action='CLEAR')
+        ocr['results'][-1].update(result=False, failType='VIRTUALRANDOM', orderResult=None)
+        account._Account__orderSnapshot = dict(started=1002, completed=1003, quantities={SYMBOL: 2.0})
+        with patch.object(time, 'time', return_value=1004):
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'create', False, 'VIRTUALRANDOM')
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'create', False, 'VIRTUALRANDOM')
+            account._Account__trade_checkTrade(SYMBOL, 2.0, 1.0)
+            ocr.update(nAttempts=5, status='SETTLED')
+            ocr['results'].append(dict(requestType='CREATE', result=False, failType='VIRTUALRANDOM',
+                orderResult=None, errorMessage=None, resultReceivalTime=1000.0))
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'create', False, 'VIRTUALRANDOM')
+            account._Account__trade_checkTrade(SYMBOL, 2.0, 1.0)
+            # Production reconciliation sees an authoritative later flat row.
+            # The normal unknown-trade tracker reset must retain the safety
+            # state until its recovery has been emitted with the same trace.
+            account._Account__orderSnapshot['quantities'][SYMBOL] = 0.0
+            account._Account__trade_checkTrade(SYMBOL, 0.0, None)
+        linked = {'order_response', 'order_request_failed', 'order_retry', 'clear_incomplete', 'order_retry_limit'}
+        calls = [(kind, args, tags) for kind, args, tags in self.calls if args[0] in linked]
+        traces = {tags.get('trace') for _, _, tags in calls}
+        self.assertEqual(len(traces), 1)
+        self.assertRegex(next(iter(traces)), r'^[a-f0-9]{24}$')
+        self.assertEqual(sum(kind == 'incident' and args[0] == 'order_request_failed' for kind, args, _ in calls), 1)
+        self.assertTrue(any(kind == 'recover' and args[0] == 'clear_incomplete' for kind, args, _ in calls))
+        self.assertTrue(any(kind == 'recover' and args[0] == 'order_retry_limit' for kind, args, _ in calls))
+        self.assertTrue(any(kind == 'recover' and args[0] == 'order_request_failed' for kind, args, _ in calls))
+        retries = [args[1] for _, args, _ in calls if args[0] == 'order_retry']
+        self.assertEqual(retries, [2])
+        self.assertTrue(all(tags['reason'] == 'VIRTUALRANDOM' for kind, args, tags in calls
+                            if args[0] == 'order_response'))
+        self.assertNotIn('clearSafety', position['tradeControlTracker'])
+        self.assertNotIn('ARBITRARY_ACCOUNT', repr(calls))
+        self.assertNotIn('offline-original', repr(calls))
+        other, _, other_ocr = account_fixture(cls)
+        other._Account__localID = 'SECOND_ACCOUNT'
+        self.assertNotEqual(next(iter(traces)), other._Account__orderDiagnosticTrace(other_ocr, SYMBOL))
+
+    def test_gtx_classification_requires_integer_exchange_rejection_code(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, _, ocr = account_fixture(cls, 'ACTUAL')
+        for code in (-5022, '-5022', -1000, None, False):
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'create', False, 'APIERROR', code)
+        responses = [tags for _, args, tags in self.calls if args[0] == 'order_response']
+        self.assertEqual([tags.get('code') for tags in responses], ['GTX_REJECTED', None, None, None, None])
+
+    def test_measurement_clear_responses_show_guard_attempts_across_new_ocrs(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, _, ocr = account_fixture(cls, action='CLEAR')
+        account._Account__localID = 'ATM_PAPER_04'
+        ocr['strategyID'] = 'two_symbol_measurement'
+        guard = account._Account__measurementControl()
+        guard.request(1000, SYMBOL, 'CLEAR')
+        guard.request(1001, SYMBOL, 'CLEAR')
+        account._Account__observeOrderResponse(ocr, SYMBOL, 'create', False, 'VIRTUALRANDOM')
+        responses = [args[1] for _, args, tags in self.calls if args[0] == 'order_response']
+        self.assertEqual(responses, [2])
+        self.assertEqual(ocr['nAttempts'], 1)
+
+    def test_waiting_order_skips_detailed_formatting_when_trace_is_disabled(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, _, _ = account_fixture(cls)
+        account._Account__coreLog = Mock()
+        account._Account__coreLog.isEnabledFor.return_value = False
+        with patch.object(cancellation.order_formatting, 'getFormattedOCRString') as formatted:
+            account._Account__trade_checkTrade(SYMBOL, 0.0, None)
+        formatted.assert_not_called()
+        self.assertIn('OCR Waiting', account._Account__logger.call_args.kwargs['message'])
+        self.assertNotIn('\n', account._Account__logger.call_args.kwargs['message'])
 
     def test_price_and_time_skips_apply_to_arbitrary_account(self):
         paper_timing.skip('OTHER_ACCOUNT', SYMBOL, 1800000000, 'expired_price', deviation=.006)

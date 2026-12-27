@@ -52,3 +52,34 @@ def clear_residual(ocr, result, remaining, precision):
         return None
     expected = round(requested-executed, precision)
     return abs(remaining) if expected == abs(remaining) else None
+
+
+def automated_clear(ocr):
+    params = ocr.get('orderParams', {})
+    return (ocr.get('logicSource') == 'CLEAR' and params.get('type') == 'MARKET'
+            and params.get('reduceOnly') is True and ocr.get('tradeHandlerID') is not None
+            and ocr.get('forceClearRID') is None and ocr.get('targetQuantity') == 0)
+
+
+def clear_rejection_quantity(ocr, result, remaining, account_type):
+    """No fill may be inferred from a rejected CREATE or an empty terminal order.
+
+    Fresh authoritative quantities, result identity and manual controls are the
+    caller's responsibility. A quantity change or a previous unattributed fill
+    cannot be repaired by sending a new order here.
+    """
+    params = ocr.get('orderParams', {})
+    requested, recorded = params.get('quantity'), ocr.get('executedQuantity')
+    original = ocr.get('originalQuantity')
+    if (not automated_clear(ocr) or not all(finite(value) for value in
+            (remaining, requested, recorded, original)) or remaining == 0 or original*remaining <= 0
+            or abs(remaining) > abs(original) or abs(remaining) != requested or recorded != 0):
+        return None
+    if result.get('result') is False and result.get('requestType') == 'CREATE':
+        if creation_failure_kind(result.get('failType'), account_type) == 'rejected':
+            return abs(remaining)
+    order = result.get('orderResult') or {}
+    if (result.get('result') is True and order.get('status') == 'REJECTED'
+            and order.get('executedQuantity') == 0):
+        return abs(remaining)
+    return None

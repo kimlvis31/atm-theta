@@ -22,4 +22,6 @@ def copyTradeControlTracker(tradeControlTracker):
         tcTracker_copy['strategyState'] = deepcopy(tradeControlTracker['strategyState'])
     if 'strategyObservations' in tradeControlTracker:
         tcTracker_copy['strategyObservations'] = deepcopy(tradeControlTracker['strategyObservations'])
+    if 'clearSafety' in tradeControlTracker:
+        tcTracker_copy['clearSafety'] = deepcopy(tradeControlTracker['clearSafety'])
     return tcTracker_copy
