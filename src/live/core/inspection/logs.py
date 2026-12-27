@@ -20,7 +20,7 @@ import threading
 
 
 _KST = timezone(timedelta(hours=9))
-_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log(?:\.gz)?$')
+_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?(?:\.(?:trace|abnormal))?\.log(?:\.(?:gz|zst))?$')
 _CACHE = OrderedDict()
 _LOCK = threading.RLock()
 _MAX_FILES = 128

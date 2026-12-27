@@ -86,6 +86,30 @@ class MemoryPath:
 
 
 class CoreLogTests(unittest.TestCase):
+    def testTraceRequiresExplicitMinimumLevelAndKeepsStructuredContext(self):
+        records = queue.Queue()
+        producer = logger.LogProducer(records, 'MAIN')
+        producer.emit('TRACE', 'module', 'hidden')
+        self.assertTrue(records.empty())
+        with mock.patch.object(logger, '_producer', logger.LogProducer(records, 'MAIN', level = 'TRACE')):
+            logger.getLogger('module').trace('trace detail', operation = 'checkpoint')
+        record = records.get_nowait()
+        self.assertEqual(record['level'], 'TRACE')
+        self.assertEqual(record['context']['operation'], 'checkpoint')
+
+    def testWriterSeparatesRetentionTiersWithoutChangingRecords(self):
+        files = {}
+        writer = LogWriter(queue.Queue(), 'unused')
+        writer.directory = MemoryPath(files)
+        for level in ('TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'):
+            writer.write({'level': level, 'message': level, 'styled': level + '\n'})
+        today = datetime.date.today().isoformat()
+        self.assertEqual(set(files), {f'{today}.trace.log', f'{today}.log', f'{today}.abnormal.log'})
+        self.assertEqual([json.loads(line)['level'] for line in files[f'{today}.trace.log'].splitlines()], ['TRACE'])
+        self.assertEqual([json.loads(line)['level'] for line in files[f'{today}.log'].splitlines()], ['DEBUG', 'INFO'])
+        self.assertEqual([json.loads(line)['level'] for line in files[f'{today}.abnormal.log'].splitlines()],
+                         ['WARNING', 'ERROR', 'CRITICAL'])
+
     def testMultilineStylesRestoreAtFilterAndInterleavedThreadBoundaries(self):
         records = queue.Queue()
         stream = logger.LogStream(logger.LogProducer(records, 'DATAMANAGER'), 'INFO', 'stdout')

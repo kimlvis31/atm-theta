@@ -291,7 +291,7 @@ class LogViewerTests(unittest.TestCase):
                 output = io.StringIO()
                 def stop(_):
                     writeSlot(reopened.buf, 0, dict(controls, closing = True))
-                with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+                with mock.patch('common.logs.viewer.TierLogTail', return_value = tail), \
                         mock.patch.object(tail, 'clear', wraps = tail.clear) as clear, \
                         mock.patch('common.logs.viewer.time.sleep', side_effect = stop), \
                         mock.patch('sys.stdout', output):
@@ -423,7 +423,7 @@ class LogViewerTests(unittest.TestCase):
             clock[0] += duration
             if clock[0] >= 100.5:
                 writeSlot(memory.buf, 0, dict(state, closing = True))
-        with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+        with mock.patch('common.logs.viewer.TierLogTail', return_value = tail), \
                 mock.patch('common.logs.viewer.time.monotonic', side_effect = lambda: clock[0]), \
                 mock.patch('common.logs.viewer.time.sleep', side_effect = advance), \
                 mock.patch('sys.stdout', io.StringIO()):
@@ -458,7 +458,7 @@ class LogViewerTests(unittest.TestCase):
                 tail, output, clock = self.tail(), io.StringIO(), [100.0]
                 def advance(duration):
                     clock[0] += duration
-                with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+                with mock.patch('common.logs.viewer.TierLogTail', return_value = tail), \
                         mock.patch('common.logs.viewer.time.monotonic', side_effect = lambda: clock[0]), \
                         mock.patch('common.logs.viewer.time.sleep', side_effect = advance), \
                         mock.patch('sys.stdout', output):
@@ -480,7 +480,7 @@ class LogViewerTests(unittest.TestCase):
         tail = mock.Mock(revision = 0, error = '')
         def stop(_):
             writeSlot(memory.buf, 0, dict(state, closing = True))
-        with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+        with mock.patch('common.logs.viewer.TierLogTail', return_value = tail), \
                 mock.patch('common.logs.viewer.time.sleep', side_effect = stop), \
                 mock.patch('sys.stdout', output):
             runViewer(self.directory, memory, 'token')
@@ -500,7 +500,7 @@ class LogViewerTests(unittest.TestCase):
         tail.visible.return_value = [(1, styled)]
         def stop(_):
             writeSlot(memory.buf, 0, dict(state, closing = True))
-        with mock.patch('common.logs.viewer.LogTail', return_value = tail), \
+        with mock.patch('common.logs.viewer.TierLogTail', return_value = tail), \
                 mock.patch('common.logs.viewer.time.sleep', side_effect = stop), \
                 mock.patch('sys.stdout', output):
             runViewer(self.directory, memory, 'token')
@@ -624,3 +624,4 @@ class LogViewerSubprocessTests(unittest.TestCase):
             leaked = shared_memory.SharedMemory(name = name)
             leaked.close()
         self.assertFalse(project.exists())
+

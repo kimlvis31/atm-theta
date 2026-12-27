@@ -12,7 +12,7 @@ from datetime import date
 from pathlib import Path
 
 
-LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
+LEVELS = {'TRACE': 5, 'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
 SLOT_SIZE = 32768
 _ESCAPE = re.compile(r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-_])')
 _SGR = re.compile(r'\x1b\[[0-9;:]*m\Z')
@@ -87,7 +87,7 @@ def _openRead(path):
 class LogTail:
     """Short-lived file handles, rotation cursor and bounded complete-record history."""
     def __init__(self, directory, historyLimit = 5000, maxHistoryBytes = 8 * 1024 * 1024,
-                 clock = date.today, opener = _openRead):
+                 clock = date.today, opener = _openRead, tier = 'normal'):
         self.directory = Path(directory)
         self.records = deque()
         self.historyLimit = historyLimit
@@ -102,9 +102,10 @@ class LogTail:
         self.historyBytes = 0
         self.error = ''
         self.revision = 0
+        self.tier = '' if tier == 'normal' else '.' + tier
 
     def _currentPath(self):
-        return self.directory / (self.clock().isoformat() + '.log')
+        return self.directory / (self.clock().isoformat() + self.tier + '.log')
 
     def _stat(self, path):
         info = path.stat()
@@ -128,6 +129,11 @@ class LogTail:
                 continue
             size = len(line)
             self.records.append((record, size))
+            if (len(self.records) > 1 and isinstance(record.get('writerOrder'), int)
+                    and self.records[-2][0].get('writerStarted') == record.get('writerStarted')
+                    and self.records[-2][0].get('writerOrder', 0) > record['writerOrder']):
+                self.records = deque(sorted(self.records, key = lambda item: (
+                    item[0].get('writerStarted', 0), item[0].get('writerOrder', 0))))
             self.historyBytes += size
             while len(self.records) > self.historyLimit or self.historyBytes > self.maxHistoryBytes:
                 _, oldSize = self.records.popleft()
@@ -149,7 +155,7 @@ class LogTail:
         firstDay, lastDay = self.path.name[:10], target.name[:10]
         ordered = []
         for path in self.directory.glob('*.log'):
-            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log', path.name)
+            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.(\d+))?' + re.escape(self.tier) + r'\.log', path.name)
             if match and firstDay <= match[1] <= lastDay:
                 # Size archives precede the active file of the same date.
                 ordered.append(((match[1], int(match[2]) if match[2] else float('inf')), path))
@@ -174,7 +180,7 @@ class LogTail:
                         if oldIdentity == self.identity:
                             found = True
                         elif found:
-                            self.path = self.directory / (previous.name[:10] + '.log')
+                            self.path = self.directory / (previous.name[:10] + self.tier + '.log')
                             self.identity = oldIdentity
                             self.offset, self.fragment, self.discarding = 0, b'', False
                         else:
@@ -266,6 +272,41 @@ class LogTail:
         return rendered
 
 
+class TierLogTail(LogTail):
+    """Merge the three retention streams into one bounded viewer history."""
+    def __init__(self, directory):
+        super().__init__(directory)
+        self.tails = [LogTail(directory, tier = tier) for tier in ('normal', 'trace', 'abnormal')]
+        self._revisions = None
+
+    def poll(self):
+        for tail in self.tails:
+            tail.poll()
+        revisions = tuple(tail.revision for tail in self.tails)
+        if revisions != self._revisions:
+            records = sorted((item for tail in self.tails for item in tail.records),
+                             key = lambda item: (item[0].get('writerStarted', 0), item[0].get('writerOrder', 0),
+                                                 str(item[0].get('timestamp', ''))))
+            self.records = deque(records[-self.historyLimit:])
+            self.historyBytes = sum(size for _, size in self.records)
+            while self.records and self.historyBytes > self.maxHistoryBytes:
+                self.historyBytes -= self.records.popleft()[1]
+            self._revisions = revisions
+            self.revision += 1
+        self.error = '; '.join(tail.error for tail in self.tails
+                               if tail.error and not tail.error.startswith('Waiting for log file:'))
+
+    def clear(self):
+        for tail in self.tails:
+            tail.clear()
+        self.records.clear()
+        self.historyBytes = 0
+        self.revision += 1
+
+    def caughtUp(self):
+        return all(tail.caughtUp() for tail in self.tails)
+
+
 def _attachMemory(name):
     from multiprocessing import shared_memory
     try:
@@ -281,7 +322,7 @@ def _attachMemory(name):
 def runViewer(directory, memory = None, token = None, initialLines = 200, interval = 0.1):
     state = {'process': 'ALL', 'level': 'DEBUG', 'search': '', 'lines': initialLines,
              'paused': False, 'clear': 0}
-    tail = LogTail(directory)
+    tail = TierLogTail(directory)
     previous, clearCounter, previousKey = None, 0, None
     nextRefresh, controlKey = 0, None
     closingAt, finalRenderedAt, finalDrained = None, None, False

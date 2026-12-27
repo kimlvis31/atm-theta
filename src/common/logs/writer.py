@@ -2,6 +2,7 @@
 import datetime
 import json
 import multiprocessing
+import re
 from pathlib import Path
 import queue
 import sys
@@ -13,7 +14,7 @@ from common.logs.logger import configureProducer, flushProducer, sanitize, sanit
 
 class LogWriter:
     def __init__(self, logQueue, directory, maxBytes = 100 * 1024 * 1024,
-                 retentionDays = 30, flushInterval_s = 1.0):
+                 retentionDays = 7, flushInterval_s = 1.0, archive = None):
         self.queue = logQueue
         self.directory = Path(directory)
         self.maxBytes = maxBytes
@@ -27,39 +28,113 @@ class LogWriter:
         self.stop = threading.Event()
         self.thread = None
         self.drained = False
+        self.archive = archive
+        self.streams = {}
+        self.kind = 'normal'
+        self.path = None
+        self.lastTimestamp = None
+        self.started = time.time_ns()
+        self.sequence = 0
+
+    def _name(self, day, kind, sequence = None):
+        number = '' if sequence is None else f'.{sequence}'
+        tier = '' if kind == 'normal' else f'.{kind}'
+        return f'{day}{number}{tier}.log'
+
+    def _closeFile(self):
+        if self.file is None:
+            return
+        self.file.close()
+        if self.archive is not None and self.path is not None:
+            # Never compress a name that a same-day restart will reopen. Leave
+            # the active name free and keep monotonically numbered archives.
+            path = self.path
+            sequence = 1
+            while ((self.directory / self._name(self.date, self.kind, sequence)).exists()
+                   or (self.directory / (self._name(self.date, self.kind, sequence) + '.zst')).exists()):
+                sequence += 1
+            closedPath = self.directory / self._name(self.date, self.kind, sequence)
+            try:
+                path.rename(closedPath)
+                self.archive.forget_active(path)
+                self.archive.seal(closedPath, self.kind, self.lastTimestamp or time.time())
+            except OSError as error:
+                self.warning = sanitize(f'Unable to seal {path.name}: {error}')
+        self.file = None
+
+    def _saveStream(self):
+        self.streams[self.kind] = (self.file, self.date, self.size, self.path, self.lastTimestamp)
+
+    def _select(self, kind):
+        if kind != self.kind:
+            self._saveStream()
+            self.kind = kind
+            self.file, self.date, self.size, self.path, self.lastTimestamp = self.streams.pop(
+                kind, (None, None, 0, None, None))
+
+    def _flush(self):
+        today = datetime.date.today().isoformat()
+        originalKind = self.kind
+        for kind in list(self.streams):
+            self._select(kind)
+            if self.date != today and self.file is not None:
+                self._closeFile()
+                self.date, self.path, self.size = None, None, 0
+        self._select(originalKind)
+        if self.date != today and self.file is not None:
+            self._closeFile()
+            self.date, self.path, self.size = None, None, 0
+        if self.file is not None:
+            self.file.flush()
+            if self.archive is not None:
+                self.archive.observe(self.path, self.size)
+        for stream, _, size, path, _ in self.streams.values():
+            if stream is not None:
+                stream.flush()
+                if self.archive is not None:
+                    self.archive.observe(path, size)
 
     def _prune(self, today):
-        cutoff = today - datetime.timedelta(days = self.retentionDays)
+        if self.archive is not None:
+            return
         for path in self.directory.glob('*.log'):
             try:
                 fileDate = datetime.date.fromisoformat(path.name[:10])
             except ValueError:
                 continue
             # Do not remove files unrelated to this writer's naming scheme.
-            suffix = path.name[10:-4]
-            if suffix and not (suffix.startswith('.') and suffix[1:].isdigit()):
+            match = re.fullmatch(r'\d{4}-\d{2}-\d{2}(?:\.\d+)?(?:\.(trace|abnormal))?\.log', path.name)
+            if match is None:
                 continue
-            if fileDate < cutoff:
+            tierCutoff = today - datetime.timedelta(days = {'trace': 1, 'abnormal': 90}.get(match[1], self.retentionDays))
+            if fileDate < tierCutoff:
                 try:
                     path.unlink()
                 except OSError as error:
                     self.warning = sanitize(f'Unable to prune {path.name}: {error}')
 
     def _open(self, day):
-        if self.file is not None:
-            self.file.close()
+        self._closeFile()
         self.directory.mkdir(parents = True, exist_ok = True)
         self._prune(datetime.date.fromisoformat(day))
-        path = self.directory / f'{day}.log'
+        path = self.directory / self._name(day, self.kind)
         self.file = path.open('a', encoding = 'utf-8', newline = '\n')
         self.date = day
         self.size = path.stat().st_size
+        self.path = path
+        if self.archive is not None:
+            self.archive.observe(path, self.size)
 
     def write(self, record):
+        level = str(record.get('level', 'INFO')).upper()
+        self._select('trace' if level == 'TRACE' else 'abnormal' if level in ('WARNING', 'ERROR', 'CRITICAL') else 'normal')
         day = datetime.datetime.now().date().isoformat()
         if self.date != day:
             self._open(day)
         record = dict(record)
+        self.sequence += 1
+        record['writerStarted'] = self.started
+        record['writerOrder'] = self.sequence
         styled = record.get('styled')
         stylePrefix = record.get('stylePrefix')
         styleAfter = record.get('styleAfter')
@@ -75,12 +150,17 @@ class LogWriter:
         if self.size and self.size + length > self.maxBytes:
             self.file.close()
             self.file = None
-            path = self.directory / f'{day}.log'
+            path = self.path
             sequence = 1
-            while (self.directory / f'{day}.{sequence}.log').exists():
+            while ((self.directory / self._name(day, self.kind, sequence)).exists()
+                   or (self.directory / (self._name(day, self.kind, sequence) + '.zst')).exists()):
                 sequence += 1
             try:
-                path.rename(self.directory / f'{day}.{sequence}.log')
+                closedPath = self.directory / self._name(day, self.kind, sequence)
+                path.rename(closedPath)
+                if self.archive is not None:
+                    self.archive.forget_active(path)
+                    self.archive.seal(closedPath, self.kind, self.lastTimestamp or time.time())
             except OSError as error:
                 # A viewer can briefly hold the active file open on Windows.
                 # Keep logging and report the size limit violation to MAIN.
@@ -88,6 +168,10 @@ class LogWriter:
             self._open(day)
         self.file.write(line)
         self.size += length
+        try:
+            self.lastTimestamp = datetime.datetime.fromisoformat(str(record.get('timestamp', '')).replace('Z', '+00:00')).timestamp()
+        except (ValueError, OverflowError, OSError):
+            self.lastTimestamp = time.time()
 
     def start(self):
         # Open synchronously so an unwritable log location fails before startup.
@@ -110,16 +194,18 @@ class LogWriter:
                         break
                     self.write(record)
                 if time.monotonic() - lastFlush >= self.flushInterval_s:
-                    self.file.flush()
+                    self._flush()
                     lastFlush = time.monotonic()
         except BaseException as error:
             self.failure = sanitize(f'{type(error).__name__}: {error}')
         finally:
-            if self.file is not None:
-                try:
-                    self.file.close()
-                except Exception as error:
-                    self.failure = sanitize(f'{type(error).__name__}: {error}')
+            try:
+                self._closeFile()
+                for kind in list(self.streams):
+                    self._select(kind)
+                    self._closeFile()
+            except Exception as error:
+                self.failure = sanitize(f'{type(error).__name__}: {error}')
 
 
 class CoreLogRuntime:

@@ -9,7 +9,8 @@ from common import program_config
 
 
 CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCriticalErrors': True},
-                 'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 30,
+                 'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 7,
+                             'traceRetentionDays': 1, 'abnormalRetentionDays': 90, 'maxTotalLogs_GB': 20,
                              'queueSize': 10000, 'flushInterval_s': 1.0},
                  'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
 NNA_BATCH_SETTINGS_DEFAULTS = {'IMMEDIATE': {}, 'FIXED': {'period_ms': 100},
@@ -305,7 +306,7 @@ class ProgramConfigTests(unittest.TestCase):
         invalidRoles = (
             {'CLI': {'historySize': True}}, {'CLI': {'autoComplete': 1}},
             {'CLI': {'showCriticalErrors': 'true'}},
-            {'Logging': {'level': 'TRACE'}}, {'Logging': {'maxFileSize_MB': 0}},
+            {'Logging': {'level': 'VERBOSE'}}, {'Logging': {'maxFileSize_MB': 0}},
             {'Logging': {'maxFileSize_MB': float('inf')}},
             {'Logging': {'retentionDays': 0}}, {'Logging': {'queueSize': 1.5}},
             {'Logging': {'flushInterval_s': float('nan')}},

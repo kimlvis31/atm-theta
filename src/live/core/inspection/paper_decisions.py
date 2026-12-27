@@ -18,7 +18,7 @@ import threading
 
 _ACCOUNTS = tuple('ATM_PAPER_%02d' % value for value in range(1, 5))
 _KST = timezone(timedelta(hours=9))
-_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.log(?:\.gz)?$')
+_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?(?:\.(?:trace|abnormal))?\.log(?:\.(?:gz|zst))?$')
 _SYMBOL = re.compile(r'[A-Z0-9_]{2,40}')
 _TIMING = re.compile(r'\bPaperDecisionTiming account=(ATM_PAPER_0[1-4]) data=')
 _IDENTITY = re.compile(r'\b(?:Local\s+ID|localID|account(?:\s+ID)?)\s*[:=]\s*[\'\"]?([A-Za-z0-9_-]+)', re.I)

@@ -208,7 +208,7 @@ class LogViewerManager:
                 if 'level' in updates:
                     value = str(updates['level']).upper()
                     if value not in LEVELS:
-                        raise ValueError('Log level must be DEBUG, INFO, WARNING, ERROR or CRITICAL')
+                        raise ValueError('Log level must be TRACE, DEBUG, INFO, WARNING, ERROR or CRITICAL')
                     updates['level'] = value
                 if 'search' in updates and (not isinstance(updates['search'], str)
                                              or len(updates['search']) > 4096):

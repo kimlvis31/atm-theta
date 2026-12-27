@@ -15,10 +15,11 @@ _PROGRAM_PORTS = {'live-core':     48100,
                   'research-core': 48102,
                   'research-gui':  48103}
 _CORE_DEFAULTS = {'CLI': {'historySize': 100, 'autoComplete': True, 'showCriticalErrors': True},
-                  'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 30,
+                  'Logging': {'level': 'INFO', 'maxFileSize_MB': 100, 'retentionDays': 7,
+                              'traceRetentionDays': 1, 'abnormalRetentionDays': 90, 'maxTotalLogs_GB': 20,
                               'queueSize': 10000, 'flushInterval_s': 1.0},
                   'LogViewer': {'initialLines': 200, 'refreshInterval_ms': 100}}
-_LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
+_LOG_LEVELS = ('TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
 _NNA_BATCH_MODES = ('IMMEDIATE', 'FIXED', 'EXTENSIVE', 'DYNAMIC')
 _NNA_BATCH_MODE_ALIASES = {'ADAPTIVE': 'EXTENSIVE', 'QUEUE': 'DYNAMIC'}
 _NNA_BATCH_SETTINGS_DEFAULTS = {
@@ -177,6 +178,9 @@ def _normalizeCoreConfig(config):
             raise ValueError(f'{section} must be an object')
         normalized = defaults.copy()
         normalized.update(values)
+        if (section == 'Logging' and values.get('retentionDays') == 30
+                and 'traceRetentionDays' not in values and 'abnormalRetentionDays' not in values):
+            normalized['retentionDays'] = 7
         result[section] = normalized
 
     cli = result['CLI']
@@ -189,11 +193,11 @@ def _normalizeCoreConfig(config):
     logging = result['Logging']
     if logging['level'] not in _LOG_LEVELS:
         raise ValueError('Logging.level must be a known log level')
-    for name in ('maxFileSize_MB', 'flushInterval_s'):
+    for name in ('maxFileSize_MB', 'flushInterval_s', 'maxTotalLogs_GB'):
         value = logging[name]
         if type(value) not in (int, float) or not 0 < value < math.inf:
             raise ValueError(f'Logging.{name} must be a finite positive number')
-    for name in ('retentionDays', 'queueSize'):
+    for name in ('retentionDays', 'traceRetentionDays', 'abnormalRetentionDays', 'queueSize'):
         if type(logging[name]) is not int or logging[name] <= 0:
             raise ValueError(f'Logging.{name} must be a positive integer')
 

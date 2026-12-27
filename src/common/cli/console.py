@@ -90,12 +90,13 @@ def safeConfig(config):
     if isinstance(cli, dict):
         result['CLI'] = {name: cli[name] for name in ('historySize', 'autoComplete', 'showCriticalErrors')
                          if type(cli.get(name)) is (int if name == 'historySize' else bool)}
-    for section, fields in (('Logging', ('level', 'maxFileSize_MB', 'retentionDays', 'queueSize', 'flushInterval_s')),
+    for section, fields in (('Logging', ('level', 'maxFileSize_MB', 'retentionDays', 'traceRetentionDays',
+                                        'abnormalRetentionDays', 'maxTotalLogs_GB', 'queueSize', 'flushInterval_s')),
                             ('LogViewer', ('initialLines', 'refreshInterval_ms'))):
         settings = config.get(section, {})
         if isinstance(settings, dict):
             result[section] = {name: value for name, value in safeFields(settings, fields).items()
-                               if (name == 'level' and value in ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'))
+                               if (name == 'level' and value in ('TRACE', 'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'))
                                or (name != 'level' and type(value) in (int, float) and math.isfinite(value))}
     return result
 
@@ -437,7 +438,7 @@ class CoreConsole:
                         'ipc status | ipc ping [PEER] | ipc watch [PEER] | ipc watch off | ipc process NAME\n'
                         'database status | exchange status (local worker only)\n'
                         'log open|close|status|clear|pause|resume|reset\n'
-                        'log filter [--process NAME|ALL] [--level DEBUG|INFO|WARNING|ERROR|CRITICAL] [--search "TEXT"] [--lines N]\n'
+                        'log filter [--process NAME|ALL] [--level TRACE|DEBUG|INFO|WARNING|ERROR|CRITICAL] [--search "TEXT"] [--lines N]\n'
                         + self.role.help)
         elif command == 'status' and not args:
             self.notify(f'{self.programID}; pending IPC replies: {len(self._pending)}. CPU sample appears after the first status request.')

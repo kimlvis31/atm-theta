@@ -19,7 +19,7 @@ _SECRET_TEXT = re.compile(r'''(?i)(["']?(?:''' + _KEY_PATTERN + r''')["']?\s*[:=
 _SECRET_PREFIX = re.compile(r'''(?i)(?:["']?(?:''' + _KEY_PATTERN + r''')["']?\s*[:=]\s*|Bearer\s+)$''')
 _URL = re.compile(r'(?i)\b(?:https?|wss?|ftp)://[^\s<>"\']+')
 _BEARER = re.compile(r'(?i)\bBearer\s+[^\s,;}]+')
-_LEVELS = {'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
+_LEVELS = {'TRACE': 5, 'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
 _producer = None
 
 
@@ -220,6 +220,7 @@ class CoreLogger:
         if _producer is not None:
             _producer.emit(level, self.module, message, fields)
 
+    def trace(self, message, *args, **fields): self.log('TRACE', message, *args, **fields)
     def debug(self, message, *args, **fields): self.log('DEBUG', message, *args, **fields)
     def info(self, message, *args, **fields): self.log('INFO', message, *args, **fields)
     def warning(self, message, *args, **fields): self.log('WARNING', message, *args, **fields)
