@@ -40,6 +40,20 @@ def _sample(epoch, bar=0, delay=20):
 
 
 class PaperInspectionTests(unittest.TestCase):
+    @staticmethod
+    def armedIdleSample(epoch, requests=0):
+        row = _sample(epoch)
+        row.update(pid=123, created=1)
+        row['accounts'] = [{'id': 'ATM_PAPER_04', 'exists': True, 'enabled': True,
+                            'armed': True, 'status': 'ACTIVE', 'nEnabledPositions': 2,
+                            'nOpenPositions': 0, 'nPendingHandlers': 0, 'nPendingRequests': 0,
+                            'pendingSymbols': [], 'risk': {'risk_halted': False,
+                                'uncertain': False, 'snapshot_known': True,
+                                'restart_requires_manual_resume': False}}]
+        row['measurement'] = {'exists': True, 'armed': True, 'observations': {
+            'requests': requests, 'open_positions': 0, 'pending_orders': 0}}
+        return row
+
     def inspect(self, rows, start=60, end=180, decisions=None):
         module = SimpleNamespace(inspectDecisions=mock.Mock(return_value=decisions or {'status': 'ok'}))
         with (mock.patch.object(paper, '_rows', side_effect=lambda path, diagnostics: iter(copy.deepcopy(rows.get(path.name, [])))),
@@ -56,6 +70,47 @@ class PaperInspectionTests(unittest.TestCase):
         self.assertEqual([gap['reason'] for gap in coverage['gaps']], ['failure', 'skipped', 'missing'])
         self.assertEqual(report['status'], 'partial')
         self.assertEqual(report['accounts']['ATM_PAPER_01']['observations'], 1)
+
+    def testArmedIdleReportsLongestObservedSpanInSlotOrder(self):
+        rows = [self.armedIdleSample(epoch, 7) for epoch in (120, 60, 90)]
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, end=150)
+        self.assertEqual(report['armedIdleObservation']['longestContinuousSpan'], {
+            'firstObservedEpoch': 61, 'lastObservedEpoch': 121,
+            'observedDurationSeconds': 60, 'continuousObservedSamples': 3,
+            'requestCount': 7, 'stillObservedAtWindowEnd': True})
+
+    def testArmedIdleBreaksAtMissingResetRestartAndUnknownState(self):
+        for boundary in ('gap', 'failure', 'reset', 'restart', 'unknown', 'risk', 'pending'):
+            with self.subTest(boundary=boundary):
+                rows = [self.armedIdleSample(epoch, 7) for epoch in (60, 90, 120, 150)]
+                if boundary == 'gap':
+                    rows.pop(2)
+                elif boundary == 'failure':
+                    rows[2]['outcome'] = 'failure'
+                elif boundary == 'reset':
+                    rows[2]['measurement']['observations']['requests'] = 0
+                elif boundary == 'restart':
+                    rows[2]['created'] = 2
+                elif boundary == 'unknown':
+                    del rows[2]['accounts'][0]['risk']['snapshot_known']
+                elif boundary == 'risk':
+                    rows[2]['accounts'][0]['risk']['uncertain'] = True
+                else:
+                    rows[2]['measurement']['observations']['pending_orders'] = 1
+                report = self.inspect({'paper_samples_19700101.jsonl': rows}, end=180)
+                span = report['armedIdleObservation']['longestContinuousSpan']
+                self.assertEqual(span['continuousObservedSamples'], 2)
+                self.assertEqual(span['observedDurationSeconds'], 30)
+                self.assertFalse(span['stillObservedAtWindowEnd'])
+
+    def testArmedIdleMissingFinalSampleAndMissingIdentityDoNotProveContinuity(self):
+        rows = [self.armedIdleSample(epoch) for epoch in (60, 90)]
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, end=150)
+        self.assertFalse(report['armedIdleObservation']['longestContinuousSpan']['stillObservedAtWindowEnd'])
+        for row in rows:
+            del row['created']
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, end=120)
+        self.assertIsNone(report['armedIdleObservation']['longestContinuousSpan'])
 
     def testAlignedEpochsAndUtcMidnightUseBothFilesEndExclusive(self):
         rows = {'paper_samples_19700101.jsonl': [_sample(86370, 86280), _sample(86399)],
@@ -159,6 +214,60 @@ class PaperInspectionTests(unittest.TestCase):
         self.assertEqual(report['diagnostics']['outsideWindowReceipts'], 2)
         self.assertEqual(report['diagnostics']['mismatchedTimingBars'], 1)
         self.assertEqual(report['symbols']['BTCUSDT']['observations'], 3)
+
+    def testStaleEpisodesRetainRecoveredSimultaneousStalls(self):
+        rows = [_sample(180, 0), _sample(210, 0), _sample(240, 180)]
+        for row in rows[:2]:
+            row['analysis'][0]['chronologicalStatus'] = 'stale'
+        second = copy.deepcopy(rows[1]['analysis'][0])
+        second['symbol'] = 'ETHUSDT'
+        rows[1]['analysis'].append(second)
+        rows[2]['analysis'][0]['chronologicalStatus'] = 'current'
+        recovered = copy.deepcopy(rows[2]['analysis'][0])
+        recovered['symbol'] = 'ETHUSDT'
+        rows[2]['analysis'].append(recovered)
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, start=180, end=270)
+        episode = report['delayIncidents']['staleEpisodes'][0]
+        self.assertEqual(episode, {'firstObservedEpoch': 181, 'lastObservedEpoch': 211,
+                                  'continuousObservedSamples': 2, 'peakBarCloseAgeSeconds': 151,
+                                  'affectedSymbols': ['BTCUSDT', 'ETHUSDT'],
+                                  'affectedSymbolsTruncated': False, 'simultaneousStaleSymbolsPeak': 2,
+                                  'resolution': 'recovered', 'recoveryEpoch': 241, 'unresolved': False})
+
+    def testStaleEpisodeGapsAndUnknownSymbolsDoNotImplyRecovery(self):
+        rows = [_sample(180, 0), _sample(240, 0), _sample(270, 0), _sample(300, 0)]
+        rows[2]['analysis'] = []
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, start=180, end=330)
+        episodes = report['delayIncidents']['staleEpisodes']
+        self.assertEqual([value['resolution'] for value in episodes], ['unknown', 'unknown', 'window_end'])
+        self.assertEqual([value['continuousObservedSamples'] for value in episodes], [1, 1, 1])
+        self.assertTrue(all(value['unresolved'] and value['recoveryEpoch'] is None for value in episodes))
+
+    def testHourlySubMinuteWorstUsesReceiptClockAndDeduplicatesBars(self):
+        rows = [_sample(3540, 3480, 51000), _sample(3570, 3480, 59000),
+                _sample(3600, 3540, 42000), _sample(3630, 3600, 60000),
+                _sample(3660, 3660, -1)]
+        rows[2]['analysis'][0]['paperReceived_ns'] = 3600500000000
+        report = self.inspect({'paper_samples_19700101.jsonl': rows}, start=3540, end=3690)
+        hourly = report['delayIncidents']['worstSubMinuteBarCloseToReceiveByHour']
+        self.assertEqual(hourly, [
+            {'hourStartEpoch': 0, 'epoch': 3541, 'symbol': 'BTCUSDT', 'openTime': 3480,
+             'barCloseToReceiveMs': 51000},
+            {'hourStartEpoch': 3600, 'epoch': 3600.5, 'symbol': 'BTCUSDT', 'openTime': 3540,
+             'barCloseToReceiveMs': 42000}])
+
+    def testDelayIncidentStorageIsBounded(self):
+        incidents = paper._DelayIncidents()
+        for index in range(paper._MAX_GAPS+1):
+            incidents.observe(index*90, {'BTCUSDT': (True, index)})
+            incidents.observe(index*90+30, {'BTCUSDT': (False, 0)})
+            incidents.receipt(20, index*3600, 'BTCUSDT', index*3600-60)
+        report = incidents.report()
+        self.assertEqual(len(report['staleEpisodes']), paper._MAX_GAPS)
+        self.assertEqual(report['staleEpisodeCount'], paper._MAX_GAPS+1)
+        self.assertTrue(report['staleEpisodesTruncated'])
+        self.assertEqual(len(report['worstSubMinuteBarCloseToReceiveByHour']), paper._MAX_GAPS)
+        self.assertEqual(report['droppedSubMinuteHourlyIncidents'], 1)
 
     def testNoSamplesAreUnavailableAndDecisionsRemainSeparate(self):
         report = self.inspect({}, decisions={'status': 'ok', 'counts': {'decisions': 2}})

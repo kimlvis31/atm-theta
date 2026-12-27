@@ -153,6 +153,16 @@ class PaperDecisionTests(unittest.TestCase):
         self.assertEqual(later['accounts']['ATM_PAPER_01']['measured_decisions'], 2)
         self.assertEqual(later['coverage']['partial_lines'], 0)
 
+    def testSameWindowAppendAfterOutOfOrderFutureRecordCountsOnce(self):
+        self.fs.put('2026-11-29.log', timing(1)+timing(70)+timing(2))
+        self.assertEqual(self.inspect()['accounts']['ATM_PAPER_01']['measured_decisions'], 2)
+        item = self.fs.files['repo/logs/live/core/2026-11-29.log']
+        item['data'] += timing(3)
+        item['version'] += 1
+        result = self.inspect()
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 3)
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['timing_records'], 3)
+
     def testSlowIncidentsKeepOnlyAllowedScalars(self):
         data = record(1, 'Paper Test Analysis Result Processing Was Slow.', level='WARNING')
         for line in ('Local ID: ATM_PAPER_01', 'Queue Depth Before: 400', 'Queue Depth After: 0',
@@ -181,13 +191,39 @@ class PaperDecisionTests(unittest.TestCase):
 
     def testScanAndRetentionLimitsAreExplicit(self):
         self.fs.put('2026-11-29.log', timing(1, rows=[row(), row(), row()]))
-        with mock.patch.object(decisions, '_MAX_EVENTS', 2):
+        with mock.patch.object(decisions, '_MAX_DECISIONS', 2):
             result = self.inspect()
         self.assertGreater(result['coverage']['omitted_records'], 0)
         self.assertFalse(result['coverage']['complete'])
         decisions._CACHE.clear()
         with mock.patch.object(decisions, '_MAX_BYTES', 10):
             result = self.inspect()
+        self.assertTrue(result['coverage']['scan_limited'])
+
+    def testDecisionSamplesBeyondEventLimitKeepExactStatistics(self):
+        chunks = [timing(1, rows=[row()]*1000)]*150
+        chunks.append(timing(2, rows=[row('XRPUSDT', 2, True)]))
+        self.fs.put('2026-11-29.log', b''.join(chunks))
+        result = self.inspect()
+        account = result['accounts']['ATM_PAPER_01']
+        self.assertEqual(account['measured_decisions'], 150001)
+        self.assertEqual(account['sampled_decisions'], 1)
+        self.assertEqual(account['timings']['total']['p95_ms'], 136)
+        self.assertEqual(account['timings']['total']['max_ms'], 272)
+        self.assertEqual(account['timings']['total']['slowest']['symbol'], 'XRPUSDT')
+        self.assertEqual(result['coverage']['omitted_records'], 0)
+        self.assertTrue(result['coverage']['complete'])
+
+    def testMultiHourScanBudgetScalesAndHasHardCeiling(self):
+        self.fs.put('2026-11-29.log', timing(1)+timing(3601))
+        with mock.patch.object(decisions, '_MAX_BYTES', len(timing(1))+10):
+            result = self.inspect(end=7200)
+        self.assertTrue(result['coverage']['complete'])
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 2)
+        decisions._CACHE.clear()
+        with mock.patch.object(decisions, '_MAX_BYTES', 100), mock.patch.object(decisions, '_MAX_SCAN_BYTES', 150):
+            result = self.inspect(end=7*3600)
+        self.assertEqual(result['coverage']['scan_budget_bytes'], 150)
         self.assertTrue(result['coverage']['scan_limited'])
 
     def testExpectedValidationRejectionsAreNotExceptions(self):
@@ -209,6 +245,7 @@ class PaperDecisionTests(unittest.TestCase):
 
     def testMarketOnlyBytesAreSkippedBeforeJsonParsing(self):
         self.fs.put('2026-11-29.log', record(1, 'Market stream data', process='DATAMANAGER')+
+                    record(1, 'Normal account worker update')+
                     record(2, 'Manager process failed', level='ERROR'))
         original = json.loads
         decoded = []
@@ -220,6 +257,37 @@ class PaperDecisionTests(unittest.TestCase):
         self.assertEqual(result['counts']['trade_manager_crash'], 1)
         self.assertEqual(len(decoded), 1)
         self.assertNotIn(b'DATAMANAGER', decoded[0])
+
+    def testEscapedContinuationStillAssociatesVirtualIdentity(self):
+        self.fs.put('2026-11-29.log', record(1, 'Paper Test Analysis Result Processing Was Slow.')+
+                    record(1, '\t* Local ID: ATM_PAPER_02'))
+        result = self.inspect()
+        self.assertEqual(result['incidents'][0]['account'], 'ATM_PAPER_02')
+
+    def testOrdinaryMessageInvalidatesPendingContinuation(self):
+        self.fs.put('2026-11-29.log', record(1, 'Paper Test Analysis Result Processing Was Slow.')+
+                    record(1, 'Normal worker update\n')+record(1, ' * Local ID: ATM_PAPER_02'))
+        result = self.inspect()
+        self.assertNotIn('account', result['incidents'][0])
+
+    def testOrdinaryOtherSourceAvoidsGenericParsingAndRepeatedSourceHashing(self):
+        content = record(1, 'Paper Test Analysis Result Processing Was Slow.', module='pending.module')
+        content += record(1, 'Normal worker update\n', module='worker.module')*40
+        content += record(1, ' * Local ID: ATM_PAPER_02', module='pending.module')
+        self.fs.put('2026-11-29.log', content)
+        with mock.patch.object(decisions, '_parse', wraps=decisions._parse) as parsed, \
+                mock.patch.object(decisions.hashlib, 'sha256', wraps=decisions.hashlib.sha256) as hashed:
+            result = self.inspect()
+        self.assertEqual(parsed.call_count, 2)
+        self.assertEqual(hashed.call_count, 2)
+        self.assertEqual(result['incidents'][0]['account'], 'ATM_PAPER_02')
+
+    def testMalformedOrdinaryRecordWithPendingEvidenceRemainsInvalid(self):
+        self.fs.put('2026-11-29.log', record(1, 'Paper Test Analysis Result Processing Was Slow.')+
+                    b'{"process":"TRADEMANAGER","message":"ordinary",broken}\n')
+        result = self.inspect()
+        self.assertEqual(result['coverage']['invalid_records'], 1)
+        self.assertFalse(result['coverage']['complete'])
 
     def testStableOldRotationDoesNotConsumeWindowScanBudget(self):
         old = record(-900, 'Old market evidence '+'x'*2000, process='DATAMANAGER')*200
@@ -267,6 +335,41 @@ class PaperDecisionTests(unittest.TestCase):
             # A previous truncated read must be completed rather than reclassified
             # as covered from age metadata and new edge samples alone.
             self.assertIsNone(decisions._oldRotation(path, START+3600, [160*1024]))
+
+    def testStableNewerActiveFileDoesNotHideEarlierHour(self):
+        later = record(7200, 'Later market evidence '+'x'*2000, process='DATAMANAGER')*200
+        self.fs.put('2026-11-29.log', later)
+        self.fs.files['repo/logs/live/core/2026-11-29.log']['mtime_ns'] = (START+7500)*10**9
+        self.fs.put('2026-11-29.1.log', timing(1))
+        descriptors = {}
+        class RegularStream(io.BytesIO):
+            def fileno(self):
+                return self.descriptor
+        def opened(path, mode):
+            stream = RegularStream(self.fs.files[str(path)]['data'])
+            stream.descriptor = self.fs.files[str(path)]['inode']+10000
+            descriptors[stream.descriptor] = path.stat()
+            return stream
+        with mock.patch.object(decisions, 'open', side_effect=opened), \
+                mock.patch.object(decisions.os, 'fstat', side_effect=lambda descriptor: descriptors[descriptor]), \
+                mock.patch.object(decisions, '_MAX_BYTES', 160*1024):
+            result = self.inspect()
+        self.assertTrue(result['coverage']['complete'])
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 1)
+        self.assertEqual(result['coverage']['skipped_new_files'][0]['file'], '2026-11-29.log')
+
+    def testNewerMetadataDoesNotHideCurrentEdgeEvidence(self):
+        self.fs.put('2026-11-29.log', timing(1)+timing(7200))
+        path = MemoryPath(self.fs, 'repo/logs/live/core/2026-11-29.log')
+        self.fs.files[str(path)]['mtime_ns'] = (START+7500)*10**9
+        class RegularStream(io.BytesIO):
+            def fileno(self):
+                return 10000
+        with mock.patch.object(decisions, 'open', side_effect=lambda value, mode: RegularStream(self.fs.files[str(value)]['data'])), \
+                mock.patch.object(decisions.os, 'fstat', side_effect=lambda descriptor: path.stat()):
+            result = self.inspect()
+        self.assertEqual(result['coverage']['skipped_new_files'], [])
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 1)
 
     def testMissingDateAndInvalidWindow(self):
         result = self.inspect()
@@ -333,6 +436,29 @@ class PaperFillTests(unittest.TestCase):
         self.assertTrue(result['accounts']['ATM_PAPER_01']['truncated'])
         self.assertEqual(result['accounts']['ATM_PAPER_01']['confirmed_executions'], 2)
         self.assertFalse(result['complete'])
+
+    def testHistoricalHourBeyondTenThousandRecentIdsAndUnorderedTimes(self):
+        connection = self.database()
+        def encoded(offset):
+            return json.dumps(dict(timestamp=START+offset, logicSource='ENTRY', side='BUY',
+                                   requestComplete=True, quantity=1, price=2))
+        # Even the earliest id has a future timestamp: stopping at a time
+        # boundary would silently miss the older requested-hour record.
+        connection.executemany('INSERT INTO atlt_ATM_PAPER_01 VALUES (?,?)',
+                               ((index, encoded(1 if index == 7 else 7200)) for index in range(25001)))
+        connection.commit()
+        statements = []
+        connection.set_trace_callback(statements.append)
+        result = self.inspect(connection)
+        account = result['accounts']['ATM_PAPER_01']
+        self.assertEqual(account['confirmed_executions'], 1)
+        self.assertEqual(account['examined_records'], 25001)
+        self.assertFalse(account['truncated'])
+        self.assertEqual(account['id_high_watermark'], 25000)
+        selects = [sql for sql in statements if sql.startswith('SELECT id,substr(tradeLog')]
+        self.assertGreater(len(selects), 1)
+        self.assertTrue(all('ORDER BY id DESC LIMIT 64' in sql for sql in selects))
+        self.assertEqual(statements.count('BEGIN'), statements.count('ROLLBACK'))
 
 
 if __name__ == '__main__':

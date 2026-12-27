@@ -1,5 +1,6 @@
 """Read-only, bounded paper decision evidence. No strategy/account code is imported."""
 
+from array import array
 from collections import Counter, OrderedDict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -27,13 +28,39 @@ _CACHE = OrderedDict()
 _LOCK = threading.RLock()
 _MAX_FILES = 64
 _MAX_EVENTS = 150000
-_MAX_BYTES = 256 * 1024 * 1024
+_MAX_BYTES = 512 * 1024 * 1024
+_MAX_SCAN_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_DECISIONS = 2000000
 _MAX_LINE = 1024 * 1024
 _MAX_INCIDENTS = 200
-_FILL_LIMIT = 10000
+_FILL_LIMIT = 250000
+_FILL_PAGE = 64
 _OLD_OVERLAP = 300
 _BOUND_BYTES = 64 * 1024
-_RELEVANT = re.compile(b'TRADEMANAGER|ANALYZER|inference_service|Inference service|Core startup or main loop failed')
+
+
+def _measurement():
+    return {'count': 0, 'sampled': 0, 'records': 0, 'invalid_rows': 0, 'values': [array('d') for _ in range(11)],
+            'slowest': [None]*11, 'maxima': [-1]*11}
+
+
+def _measure(target, event):
+    row = event['row']
+    values = [*row[3:], row[12]-row[4]]
+    target['count'] += 1
+    target['sampled'] += row[2]
+    for index, value in enumerate(values):
+        target['values'][index].append(value/1e6)
+        if value > target['maxima'][index]:
+            target['maxima'][index] = value
+            target['slowest'][index] = {'symbol': row[0], 'time': event['time'], 'open_time': row[1]}
+
+
+def _measurementStatistics(values, slowest):
+    ordered = sorted(values)
+    return {'count': len(ordered), 'mean_ms': sum(ordered)/len(ordered) if ordered else None,
+            'p95_ms': ordered[math.ceil(len(ordered)*.95)-1] if ordered else None,
+            'max_ms': ordered[-1] if ordered else None, 'slowest': slowest}
 
 
 def _number(value):
@@ -42,16 +69,34 @@ def _number(value):
 
 def _epoch(record):
     stamp = datetime.fromisoformat(record['timestamp'])
-    if stamp.tzinfo is None or not math.isfinite(stamp.timestamp()):
+    value = stamp.timestamp()
+    if stamp.tzinfo is None or not math.isfinite(value):
         raise ValueError('timezone required')
-    return stamp.timestamp()
+    return value
+
+
+def _sourceKey(record, cache):
+    process, module, pid = record['process'], record.get('module', ''), record.get('pid')
+    if not isinstance(process, str) or not isinstance(module, str):
+        raise ValueError('invalid fields')
+    # Keep only the digest in persistent continuation state. The small transient
+    # cache avoids JSON encoding/hashing the same valid logger source per line.
+    source = (process, pid, module) if type(pid) is int else None
+    if source is not None and source in cache:
+        return cache[source]
+    key = hashlib.sha256(json.dumps([process, pid, module], default=str).encode()).digest()
+    if source is not None:
+        if len(cache) >= 128:
+            cache.clear()
+        cache[source] = key
+    return key
 
 
 def _category(process, module, text, level):
     lower = text.lower()
     if module == 'common.neural_networks.inference_service' or 'inference service' in lower:
         component = 'inference'
-    elif re.fullmatch(r'ANALYZER\d+', process) or 'analyzer process' in lower:
+    elif (process.startswith('ANALYZER') and process[8:].isdecimal()) or 'analyzer process' in lower:
         component = 'analyzer'
     elif process == 'TRADEMANAGER':
         component = 'trade_manager'
@@ -79,17 +124,19 @@ def _category(process, module, text, level):
     return None
 
 
-def _parse(record, pending):
-    stamp = _epoch(record)
+def _parse(record, pending, stamp=None, key=None):
+    if stamp is None:
+        stamp = _epoch(record)
     text, process = record['message'], record['process']
     module = record.get('module', '')
     if not all(isinstance(value, str) for value in (text, process, module)):
         raise ValueError('invalid fields')
-    key = hashlib.sha256(json.dumps([process, record.get('pid'), module], default=str).encode()).digest()
-    identity = _IDENTITY.search(text)
+    if key is None:
+        key = _sourceKey(record, {})
+    continuation = re.match(r'\s*(?:\*|Traceback|File |\w*(?:Error|Exception):)', text)
+    identity = _IDENTITY.search(text) if continuation else None
     account = identity[1] if identity else None
     previous = pending.get(key)
-    continuation = re.match(r'\s*(?:\*|Traceback|File |\w*(?:Error|Exception):)', text)
     if continuation:
         if previous is not None and 0 <= stamp-previous['time'] <= 2:
             if account:
@@ -135,6 +182,8 @@ def _parse(record, pending):
             # Only fixed-position, scalar allowlisted evidence enters the cache.
             events.append({'time': stamp, 'account': account, 'kind': 'decision', 'row': tuple(row)})
         return events
+    identity = _IDENTITY.search(text)
+    account = identity[1] if identity else None
     if account is not None and account not in _ACCOUNTS:
         return []
     # Account/order diagnostics cannot safely become shared-process incidents.
@@ -165,20 +214,17 @@ def _read(path, start, end, budget):
     if state and state['signature'] == signature and state['start'] == start and state['end'] == end and not state['limited']:
         _CACHE.move_to_end(identity)
         return state, True
-    reset = (state is None or compressed or start < state['start'] or end < state['end'] or
+    reset = (state is None or compressed or start != state['start'] or end != state['end'] or
              stat.st_size < state['offset'] or
              (stat.st_size == state['signature'][0] and signature != state['signature']))
     if reset:
         state = dict(signature=signature, identity=identity, offset=0, events=[], pending={}, invalid=0,
                      oversized=0, partial=False, omitted=0, start=start, end=end,
-                     future=None, limited=False)
-    else:
-        state['events'] = [event for event in state['events'] if start <= event['time'] < end]
-        if state['future'] is not None:
-            state['offset'] = min(state['offset'], state['future'])
-        state['future'] = None
+                     future=None, limited=False, measurements={}, measured=0,
+                     observed_start=None, observed_end=None)
     state.update(start=start, end=end, limited=False)
     retained = {event['_offset'] for event in state['events']}
+    source_keys = {}
     opener = gzip.open if compressed else open
     with opener(path, 'rb') as stream:
         try:
@@ -190,7 +236,7 @@ def _read(path, start, end, budget):
         if not compressed:
             stream.seek(state['offset'])
         while budget[0] > 0:
-            offset = stream.tell()
+            offset = state['offset']
             line = stream.readline(min(_MAX_LINE+1, budget[0]+1))
             if not line:
                 state['partial'] = False
@@ -201,20 +247,32 @@ def _read(path, start, end, budget):
                 break
             if len(line) > _MAX_LINE:
                 state['oversized'] += 1
+                consumed = len(line)
                 while line and not line.endswith(b'\n') and budget[0] > 0:
                     line = stream.readline(min(_MAX_LINE+1, budget[0]+1))
                     budget[0] -= len(line)
+                    consumed += len(line)
                 if line and not line.endswith(b'\n'):
                     state['limited'] = True
                     break
-                state['offset'] = stream.tell()
+                state['offset'] = offset+consumed
                 continue
             if not line.endswith(b'\n'):
                 state['partial'] = True
                 state['offset'] = offset
                 break
-            state['offset'] = stream.tell()
-            if _RELEVANT.search(line) is None:
+            state['offset'] = offset+len(line)
+            if not (b'TRADEMANAGER' in line or b'ANALYZER' in line or b'inference_service' in line or
+                    b'Inference service' in line or b'Core startup or main loop failed' in line):
+                continue
+            # Literal byte searches run in C. Newline/tab JSON escapes do not
+            # obscure diagnostic keywords; unicode escapes can, so decode those.
+            lower = line.lower()
+            evidence = (b'paperdecisiontiming' in lower or b'slow' in lower or b'failed' in lower or
+                        b'error' in lower or b'critical' in lower or b'exception' in lower or
+                        b'traceback' in lower or b'crash' in lower or b'fatal' in lower or
+                        b'exited' in lower or b'*' in lower or b'file ' in lower or b'\\u' in line)
+            if not state['pending'] and not evidence:
                 continue
             try:
                 record = json.loads(line)
@@ -227,12 +285,38 @@ def _read(path, start, end, budget):
                     continue
                 if offset in retained:
                     continue
-                events = _parse(record, state['pending'])
+                key = _sourceKey(record, source_keys)
+                if not evidence:
+                    if not isinstance(record['message'], str):
+                        raise ValueError('invalid fields')
+                    state['pending'].pop(key, None)
+                    continue
+                events = _parse(record, state['pending'], stamp, key)
+                if events and events[0]['kind'] == 'record':
+                    state['observed_start'] = stamp if state['observed_start'] is None else min(state['observed_start'], stamp)
+                    state['observed_end'] = stamp if state['observed_end'] is None else max(state['observed_end'], stamp)
                 for event in events:
                     event['_offset'] = offset
-                available = max(0, _MAX_EVENTS-len(state['events']))
-                state['events'].extend(events[:available])
-                state['omitted'] += max(0, len(events)-available)
+                for event in events:
+                    if event['kind'] in ('record', 'invalid_row'):
+                        target = state['measurements'].get(event['account'])
+                        if target is None:
+                            target = state['measurements'][event['account']] = _measurement()
+                        target['records' if event['kind'] == 'record' else 'invalid_rows'] += 1
+                        continue
+                    if event['kind'] == 'decision':
+                        if state['measured'] < _MAX_DECISIONS:
+                            target = state['measurements'].get(event['account'])
+                            if target is None:
+                                target = state['measurements'][event['account']] = _measurement()
+                            _measure(target, event)
+                            state['measured'] += 1
+                        else:
+                            state['omitted'] += 1
+                    elif len(state['events']) < _MAX_EVENTS:
+                        state['events'].append(event)
+                    else:
+                        state['omitted'] += 1
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
                 state['invalid'] += 1
         else:
@@ -240,38 +324,46 @@ def _read(path, start, end, budget):
     state['signature'] = signature
     _CACHE[identity] = state
     _CACHE.move_to_end(identity)
-    while len(_CACHE) > _MAX_FILES or sum(len(item['events']) for item in _CACHE.values()) > _MAX_EVENTS:
+    while (len(_CACHE) > _MAX_FILES or
+           sum(len(item['events'])+item['measured'] for item in _CACHE.values()) > _MAX_EVENTS):
         _CACHE.popitem(last=False)
     return state, False
 
 
-def _oldRotation(path, start, budget, proven=None):
+def _oldRotation(path, start, budget, proven=None, end=None):
     """Conservative same-host clock evidence; never infer age from record order.
 
-    Rotation mtime must precede the window by five minutes, both bounded edge
-    samples must agree, and metadata must remain stable across the read. Active
-    files, compressed files, uncertain clocks/bounds and incomplete cached reads
-    retain the ordinary bounded scan. This is not a proof against backdated
-    filesystem metadata or arbitrary future timestamps in an interior record.
+    For old rotations, mtime and both edge samples precede the window by five
+    minutes. With end supplied, mtime and samples must follow the window by the
+    same margin (also allowed for a stable active file). Metadata must remain
+    stable across the read. Compressed files and uncertain/incomplete evidence
+    retain the bounded scan. This assumes consistent same-host clocks; edge
+    samples cannot prove absence of arbitrary interior timestamp anomalies.
     """
     match = _NAME.fullmatch(path.name)
-    if match is None or match[2] is None or path.name.endswith('.gz'):
+    newer = end is not None
+    if match is None or (match[2] is None and not newer) or path.name.endswith('.gz'):
         return None
     try:
         before = path.stat()
-        if not file_stat.S_ISREG(before.st_mode) or before.st_mtime_ns/1e9 >= start-_OLD_OVERLAP:
+        if not file_stat.S_ISREG(before.st_mode):
+            return None
+        if (before.st_mtime_ns/1e9 <= end+_OLD_OVERLAP if newer else
+                before.st_mtime_ns/1e9 >= start-_OLD_OVERLAP):
             return None
         identity = (str(path.parent.resolve()), before.st_dev, before.st_ino)
         if not before.st_ino:
             return None
         signature = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-        proof_key = (identity, signature)
+        proof_key = (identity, signature, start, end)
         if proven is not None and proof_key in proven:
             return identity, proven[proof_key]
         previous = _CACHE.get(identity)
         if previous is not None and (previous['limited'] or previous['omitted'] or previous['partial'] or
                 previous['invalid'] or previous['oversized'] or previous['future'] is not None or
-                any(event['time'] >= start-_OLD_OVERLAP for event in previous['events'])):
+                previous.get('measured', 0) or
+                any(event['time'] <= end+_OLD_OVERLAP if newer else event['time'] >= start-_OLD_OVERLAP
+                    for event in previous['events'])):
             return None
         sample_size = min(before.st_size, 2*_BOUND_BYTES)
         if sample_size <= 0 or budget[0] < sample_size:
@@ -301,26 +393,18 @@ def _oldRotation(path, start, budget, proven=None):
             timestamps = [_epoch(json.loads(line)) for line in (*heads, *tails)]
             if not unchanged(os.fstat(stream.fileno())) or not unchanged(path.stat()):
                 return None
-        if max(timestamps) >= start-_OLD_OVERLAP:
+        if (min(timestamps) <= end+_OLD_OVERLAP if newer else max(timestamps) >= start-_OLD_OVERLAP):
             return None
         evidence = {'file': path.name, 'bytes': before.st_size, 'modified_time': before.st_mtime_ns/1e9,
                     'sampled_min_time': min(timestamps), 'sampled_max_time': max(timestamps),
-                    'sampled_bytes': sample_size, 'reason': 'stable_rotated_mtime_and_edge_samples_precede_window'}
+                    'sampled_bytes': sample_size,
+                    'reason': ('stable_mtime_and_edge_samples_follow_window' if newer else
+                               'stable_rotated_mtime_and_edge_samples_precede_window')}
         if proven is not None:
             proven[proof_key] = evidence
         return identity, evidence
     except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return None
-
-
-def _statistics(samples):
-    values = sorted(value for value, event in samples)
-    slowest = max(samples, key=lambda sample: sample[0])[1] if samples else None
-    return {'count': len(values), 'mean_ms': sum(values)/len(values) if values else None,
-            'p95_ms': values[math.ceil(len(values)*.95)-1] if values else None,
-            'max_ms': values[-1] if values else None,
-            'slowest': {'symbol': slowest['row'][0], 'time': slowest['time'],
-                        'open_time': slowest['row'][1]} if slowest else None}
 
 
 def _fills(root, start, end):
@@ -335,12 +419,11 @@ def _fills(root, start, end):
         with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro', uri=True, timeout=1)) as connection:
             connection.execute('PRAGMA query_only=ON')
             # A VM instruction budget also bounds work on malformed/unindexed DBs.
-            remaining = [2000]
+            remaining = [20000]
             def progress():
                 remaining[0] -= 1
                 return remaining[0] <= 0
             connection.set_progress_handler(progress, 1000)
-            connection.execute('BEGIN')
             for account in _ACCOUNTS[:3]:
                 rows = connection.execute('SELECT localID,accountType,buid,tradeLogsTableName '
                     'FROM accountDescriptions WHERE localID = ? COLLATE BINARY LIMIT 2', (account,)).fetchall()
@@ -354,8 +437,34 @@ def _fills(root, start, end):
                 if schema != ('table',) or not any(row[1] == 'id' and row[2].upper() == 'INTEGER' and row[5] == 1 for row in columns):
                     result['accounts'][account] = {'status': 'unavailable', 'unavailable_reason': 'indexed_trade_table_not_proven'}
                     continue
-                candidates = connection.execute('SELECT id,substr(tradeLog,1,?) FROM "'+expected+'" ORDER BY id DESC LIMIT ?',
-                                                (_MAX_LINE+1, _FILL_LIMIT+1))
+                upper = connection.execute('SELECT max(id) FROM "'+expected+'"').fetchone()[0]
+                schema_version = connection.execute('PRAGMA schema_version').fetchone()[0]
+                def pages():
+                    before = None
+                    left = _FILL_LIMIT+1
+                    while upper is not None and left > 0:
+                        # Each small page has its own read transaction. Retain an id
+                        # high-water mark, never infer timestamp order from id order.
+                        connection.execute('BEGIN')
+                        try:
+                            identity = connection.execute('SELECT localID,accountType,buid,tradeLogsTableName '
+                                'FROM accountDescriptions WHERE localID = ? COLLATE BINARY LIMIT 2', (account,)).fetchall()
+                            version = connection.execute('PRAGMA schema_version').fetchone()[0]
+                            if identity != [(account, 'VIRTUAL', None, expected)] or version != schema_version:
+                                raise sqlite3.DatabaseError('identity or schema changed')
+                            bound = 'id <= ?' if before is None else 'id < ?'
+                            cursor = connection.execute('SELECT id,substr(tradeLog,1,?) FROM "'+expected+'" '
+                                'WHERE '+bound+' ORDER BY id DESC LIMIT ?',
+                                (_MAX_LINE+1, upper if before is None else before, min(_FILL_PAGE, left)))
+                            batch = cursor.fetchall()
+                        finally:
+                            connection.rollback()
+                        if not batch:
+                            break
+                        yield from batch
+                        before = batch[-1][0]
+                        left -= len(batch)
+                candidates = pages()
                 count = unknown = invalid = examined = 0
                 first = last = None
                 truncated = False
@@ -387,7 +496,9 @@ def _fills(root, start, end):
                         invalid += 1
                 result['accounts'][account] = {'status': 'observed', 'confirmed_executions': count,
                     'unconfirmed_records': unknown, 'invalid_records': invalid, 'examined_records': examined,
-                    'truncated': truncated, 'first_execution_time': first, 'last_execution_time': last}
+                    'truncated': truncated, 'first_execution_time': first, 'last_execution_time': last,
+                    'id_high_watermark': upper, 'page_size': _FILL_PAGE,
+                    'incomplete_reason': 'historical_id_limit' if truncated else None}
             result['status'] = 'observed'
             result['complete'] = all(item['status'] == 'observed' and not item['truncated'] and not item['invalid_records']
                                      for item in result['accounts'].values())
@@ -410,9 +521,14 @@ def inspectDecisions(root, start, end):
     coverage = dict(requested_start=start, requested_end=end, filename_timezone='Asia/Seoul',
                     files=[], errors=[], invalid_records=0, partial_lines=0, oversized_lines=0,
                     omitted_records=0, scan_limited=False, observed_start=None, observed_end=None, complete=False,
-                    skipped_old_files=[], old_file_safety_overlap_s=_OLD_OVERLAP)
+                    skipped_old_files=[], skipped_new_files=[], old_file_safety_overlap_s=_OLD_OVERLAP)
     events, seen, present, proven = [], set(), set(), {}
-    budget = [_MAX_BYTES]
+    measurements = {}
+    hours = max(1, math.ceil((end-start)/3600))
+    budget = [min(_MAX_SCAN_BYTES, _MAX_BYTES*hours)]
+    coverage['scan_budget_bytes'] = budget[0]
+    coverage['decision_sample_limit'] = _MAX_DECISIONS
+    measured_total = 0
     with _LOCK:
         for attempt in range(2):
             try:
@@ -429,13 +545,18 @@ def inspectDecisions(root, start, end):
                     coverage['scan_limited'] = True
                     break
                 old = _oldRotation(path, start, budget, proven)
+                newer = False
+                if old is None:
+                    old = _oldRotation(path, start, budget, proven, end=end)
+                    newer = old is not None
                 if old is not None:
                     identity, evidence = old
                     if identity not in seen:
                         seen.add(identity)
                         present.add(path.name[:10])
-                        coverage['skipped_old_files'].append(evidence)
-                        coverage['files'].append({'file': path.name, 'bytes': evidence['bytes'], 'cached': False, 'skipped_old': True})
+                        coverage['skipped_new_files' if newer else 'skipped_old_files'].append(evidence)
+                        coverage['files'].append({'file': path.name, 'bytes': evidence['bytes'], 'cached': False,
+                                                  'skipped_new' if newer else 'skipped_old': True})
                     continue
                 try:
                     state, cached = _read(path, start, end, budget)
@@ -451,27 +572,57 @@ def inspectDecisions(root, start, end):
                     coverage[{'invalid': 'invalid_records', 'oversized': 'oversized_lines', 'omitted': 'omitted_records'}[name]] += state[name]
                 coverage['partial_lines'] += int(state['partial'])
                 coverage['scan_limited'] |= state['limited']
+                if state['observed_start'] is not None:
+                    coverage['observed_start'] = (state['observed_start'] if coverage['observed_start'] is None else
+                                                  min(coverage['observed_start'], state['observed_start']))
+                    coverage['observed_end'] = (state['observed_end'] if coverage['observed_end'] is None else
+                                                max(coverage['observed_end'], state['observed_end']))
                 available = max(0, _MAX_EVENTS-len(events))
                 selected = [event for event in state['events'] if start <= event['time'] < end]
                 events.extend(selected[:available])
                 coverage['omitted_records'] += max(0, len(selected)-available)
+                for account, source in state['measurements'].items():
+                    target = measurements.get(account)
+                    if target is None:
+                        target = measurements[account] = _measurement()
+                    target['records'] += source['records']
+                    target['invalid_rows'] += source['invalid_rows']
+                    take = min(source['count'], max(0, _MAX_DECISIONS-measured_total))
+                    coverage['omitted_records'] += source['count']-take
+                    if not take:
+                        continue
+                    # All samples from a file are required for exact maxima and
+                    # sampled counts. A partial merge is explicitly incomplete.
+                    if take != source['count']:
+                        coverage['omitted_records'] += take
+                        continue
+                    target['count'] += source['count']
+                    target['sampled'] += source['sampled']
+                    measured_total += take
+                    for index in range(11):
+                        target['values'][index].extend(source['values'][index])
+                        if source['maxima'][index] > target['maxima'][index]:
+                            target['maxima'][index] = source['maxima'][index]
+                            target['slowest'][index] = source['slowest'][index]
+                # The returned state can exceed the cache budget; release its
+                # arrays before opening the next file once merged.
+                del state
     # Missing date count stays bounded even for a very large requested interval.
     coverage['missing_date_count'] = (last-first).days+1-len(present)
     counts, accounts, incidents = Counter(), {}, []
     rejections = {'count': 0, 'counts': {}, 'first_time': None, 'last_time': None}
     for account in _ACCOUNTS:
-        rows = [event for event in events if event.get('account') == account]
-        measured = [event for event in rows if event['kind'] == 'decision']
-        timings = {phase: _statistics([(event['row'][index+3]/1e6, event) for event in measured])
+        measured = measurements.get(account) or _measurement()
+        timings = {phase: _measurementStatistics(measured['values'][index], measured['slowest'][index])
                    for index, phase in enumerate(_PHASES)}
         timings['wait'] = dict(timings['timer_wait'])
-        timings['active_path'] = _statistics([((event['row'][12]-event['row'][4])/1e6, event) for event in measured])
-        accounts[account] = {'status': 'measured' if measured else 'unmeasured',
-            'measured_decisions': len(measured), 'sampled_decisions': sum(event['row'][2] for event in measured),
-            'timing_records': sum(event['kind'] == 'record' for event in rows),
-            'invalid_rows': sum(event['kind'] == 'invalid_row' for event in rows),
+        timings['active_path'] = _measurementStatistics(measured['values'][10], measured['slowest'][10])
+        accounts[account] = {'status': 'measured' if measured['count'] else 'unmeasured',
+            'measured_decisions': measured['count'], 'sampled_decisions': measured['sampled'],
+            'timing_records': measured['records'],
+            'invalid_rows': measured['invalid_rows'],
             'unmeasured_decisions': None,
-            'unavailable_reason': None if measured else ('account_not_instrumented' if account == _ACCOUNTS[3] else 'no_valid_timing_rows'),
+            'unavailable_reason': None if measured['count'] else ('account_not_instrumented' if account == _ACCOUNTS[3] else 'no_valid_timing_rows'),
             'timings': timings}
     for event in events:
         if event.get('excluded'):
@@ -501,10 +652,10 @@ def inspectDecisions(root, start, end):
                 'Decision timing ends at strategy evaluation; order submission and fill latency are unavailable.']
     if not coverage['complete']:
         warnings.append('Some requested log evidence is missing, malformed, incomplete or outside inspection limits.')
-    if coverage['skipped_old_files']:
-        warnings.append('Old rotation exclusion uses stable filesystem time plus bounded timestamp samples; '
+    if coverage['skipped_old_files'] or coverage['skipped_new_files']:
+        warnings.append('Out-of-window file exclusion uses stable filesystem time plus bounded timestamp samples; '
                         'it assumes consistent same-host clocks and unmodified file metadata.')
-    status = 'partial' if not coverage['complete'] else ('observed' if events else 'unavailable')
+    status = 'partial' if not coverage['complete'] else ('observed' if events or measurements else 'unavailable')
     return {'status': status, 'accounts': accounts, 'counts': dict(counts), 'incidents': sorted(incidents[:_MAX_INCIDENTS], key=lambda item: item['time']),
             'incidents_omitted': max(0, len(incidents)-_MAX_INCIDENTS), 'coverage': coverage,
             'validation_rejections': rejections, 'fills': _fills(root, start, end), 'warnings': warnings}

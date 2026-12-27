@@ -44,6 +44,10 @@ def _number(value):
 
 
 def _value(text, name):
+    # ASCII substring absence proves the case-insensitive field regex cannot
+    # match. Unicode keeps the regex's broader case-insensitive semantics.
+    if text.isascii() and name.lower() not in text.lower():
+        return None
     match = re.search(r'(?<![\w])' + re.escape(name) + r'\s*[:=]\s*([^\n,]+)', text, re.I)
     return match.group(1).strip().strip("'\"") if match else None
 
@@ -138,32 +142,44 @@ def _fields(event, text):
             event['tags'].add('disconnect')
 
 
-def _parse(record, pending):
-    stamp = datetime.fromisoformat(record['timestamp'])
-    if stamp.tzinfo is None:
-        raise ValueError('timezone required')
-    epoch = stamp.timestamp()
-    if not math.isfinite(epoch):
-        raise ValueError('invalid timestamp')
+def _parse(record, pending, epoch=None):
+    if epoch is None:
+        stamp = datetime.fromisoformat(record['timestamp'])
+        if stamp.tzinfo is None:
+            raise ValueError('timezone required')
+        epoch = stamp.timestamp()
+        if not math.isfinite(epoch):
+            raise ValueError('invalid timestamp')
     message, process = record['message'], record['process']
     if not isinstance(message, str) or not isinstance(process, str):
         raise ValueError('invalid log fields')
+    possibleMarket = (process.startswith(('BINANCEAPI', 'HISTORYFETCHER', 'DATAMANAGER')) or
+                      '[DATAMANAGER-MARKETDATAWORKER]' in message)
+    # Pending continuations are indexed by process so unrelated paper/analyzer
+    # rows avoid hashing, serialization and regex work altogether.
+    if not possibleMarket and process not in pending:
+        return None
     key = hashlib.sha256(json.dumps([process, record.get('pid'), record.get('module')],
                                    default=str).encode()).digest()
+    sourcePending = pending.get(process, {})
     lower = message.lower()
     # Reject private/trading messages before examining even their numeric fields.
     private = re.search(r'account|created order|order (?:id|creation|status|trades)|user.?stream|listenkey|paper ', lower)
     if private and 'globallongshortaccountratio' not in lower and 'invalid symbol' not in lower:
-        pending.pop(key, None)
+        sourcePending.pop(key, None)
+        if not sourcePending:
+            pending.pop(process, None)
         return None
-    previous = pending.get(key)
+    previous = sourcePending.get(key)
     if message.lstrip().startswith('*') or re.match(r'\s*(?:Traceback|File |\w*(?:Error|Exception):)', message):
         if previous is not None and 0 <= epoch-previous['last_time'] <= 2:
             _fields(previous, message)
             previous['last_time'] = epoch
         return None
-    pending.pop(key, None)
-    market = (re.search(r'\[DATAMANAGER-MARKETDATAWORKER\]', message) or
+    sourcePending.pop(key, None)
+    if not sourcePending:
+        pending.pop(process, None)
+    market = ('[DATAMANAGER-MARKETDATAWORKER]' in message or
               (process.startswith(('BINANCEAPI', 'HISTORYFETCHER', 'DATAMANAGER')) and
                re.search(r'metric|kline|aggtrade|depth|market|websocket|\btwm\b|binance server|'
                          r'first open|vision|history fetch|recovery|network probe|connection state|api memory ownership', lower)))
@@ -204,9 +220,6 @@ def _parse(record, pending):
         tags.add('metric_requested_missing')
     elif 'unexpected metric detected' in lower:
         tags.add('metric_unexpected')
-    bucket = _numeric(message, 'Timestamp')
-    if bucket is not None and bucket >= 0:
-        event['bucket'] = int(bucket)//300*300
     if 'metric recovery:' in lower:
         name = _value(message, 'event')
         if name in _RECOVERY_EVENTS:
@@ -258,7 +271,7 @@ def _parse(record, pending):
                             event['resources'][name] = value
             except (ValueError, TypeError, RecursionError):
                 pass
-    pending[key] = event
+    pending.setdefault(process, {})[key] = event
     return event
 
 
@@ -334,7 +347,7 @@ def _read(path, start, stop):
                     continue
                 if offset in state['events']:
                     continue
-                event = _parse(record, state['pending'])
+                event = _parse(record, state['pending'], epoch)
                 if event is not None:
                     state['events'][offset] = event
             except (ValueError, TypeError, KeyError, OverflowError, RecursionError):

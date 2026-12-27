@@ -36,6 +36,7 @@ class CollectionInspectionTests(unittest.TestCase):
                 ('_saveState', self.save), ('_physicalLogs', mock.Mock(return_value=1000)),
                 ('inspectMarket', self.marketScan),
                 ('inspectLogs', mock.Mock(side_effect=lambda *args: copy.deepcopy(self.logs))),
+                ('inspectPaper', mock.Mock(return_value={'status': 'unavailable'})),
                 ('inspectRuntime', mock.Mock(side_effect=lambda *args: copy.deepcopy(self.runtime)))):
             patch = mock.patch.object(service, name, value)
             patch.start()
@@ -253,6 +254,69 @@ class InspectionAdapterTests(unittest.TestCase):
         self.assertTrue(_isLive(process, root))
         process.cwd = lambda: str(root.parent)
         self.assertFalse(_isLive(process, root))
+
+
+class InspectionLogFastPathTests(unittest.TestCase):
+    def record(self, message, process='ANALYZER0', pid=1, module='worker'):
+        return {'timestamp': '1970-01-01T00:01:00+00:00', 'message': message,
+                'process': process, 'pid': pid, 'module': module, 'level': 'INFO'}
+
+    def testUnrelatedPaperSourcesSkipHashingAndRegexAfterValidation(self):
+        from live.core.inspection import logs
+        pending = {}
+        logs._parse(self.record('market websocket connected', 'DATAMANAGER'), pending)
+        with (mock.patch.object(logs.hashlib, 'sha256', side_effect=AssertionError('unexpected hash')),
+              mock.patch.object(logs.re, 'search', side_effect=AssertionError('unexpected regex'))):
+            for process in ('ANALYZER0', 'TRADEMANAGER', 'MASTER'):
+                self.assertIsNone(logs._parse(self.record('paper account processed', process), pending))
+            with self.assertRaises(ValueError):
+                logs._parse(self.record(None), pending)
+            malformed = self.record('paper account processed')
+            malformed['timestamp'] = 'invalid'
+            with self.assertRaises(ValueError):
+                logs._parse(malformed, pending)
+
+    def testTaggedNonMarketSourceKeepsIsolatedContinuationsAndClearsOnPrivateRows(self):
+        from live.core.inspection import logs
+        pending = {}
+        event = logs._parse(self.record('[DATAMANAGER-MARKETDATAWORKER] market error'), pending)
+        logs._parse(self.record('* HTTP Status: 429', pid=2), pending, 61)
+        self.assertNotIn('http_status', event)
+        logs._parse(self.record('* HTTP Status: 503'), pending, 61)
+        self.assertEqual(event['http_status'], 503)
+        logs._parse(self.record('paper account updated'), pending, 61)
+        logs._parse(self.record('* HTTP Status: 429'), pending, 62)
+        self.assertEqual(event['http_status'], 503)
+        self.assertFalse(pending)
+
+    def testContinuationDeadlineAndNonContinuationStillClearPending(self):
+        from live.core.inspection import logs
+        for message, epoch in (('* HTTP Status: 429', 63), ('unrelated normal message', 61)):
+            with self.subTest(message=message):
+                pending = {}
+                event = logs._parse(self.record('[DATAMANAGER-MARKETDATAWORKER] market error'), pending)
+                logs._parse(self.record(message), pending, epoch)
+                self.assertNotIn('http_status', event)
+                if not message.startswith('*'):
+                    self.assertFalse(pending)
+
+    def testAlreadyValidatedEpochAvoidsSecondTimestampParse(self):
+        from live.core.inspection import logs
+        record = self.record('market Timestamp=301, Count=4', 'DATAMANAGER')
+        expected = logs._parse(record, {})
+        with mock.patch.object(logs, 'datetime') as timestamp:
+            actual = logs._parse(record, {}, 60)
+        timestamp.fromisoformat.assert_not_called()
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual['bucket'], 300)
+        self.assertEqual(actual['extra_rows'], 4)
+
+    def testFieldSkipRetainsUnicodeCaseInsensitiveAndBoundarySemantics(self):
+        from live.core.inspection import logs
+        self.assertEqual(logs._value('SYMBOL=BTCUSDT', 'symbol'), 'BTCUSDT')
+        self.assertEqual(logs._value('\u017fymbol=ETHUSDT', 'symbol'), 'ETHUSDT')
+        self.assertIsNone(logs._value('other_symbol=BTCUSDT', 'symbol'))
+        self.assertIsNone(logs._numeric('market connected', 'Retry-After'))
 
 
 class InspectionAtomicStateTests(unittest.TestCase):

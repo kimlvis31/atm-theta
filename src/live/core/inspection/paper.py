@@ -123,6 +123,144 @@ def _metric(groups, name, value, epoch, symbol=None, quantiles=False, openTime=N
     groups[name].add(value, epoch, symbol, openTime)
 
 
+class _DelayIncidents:
+    """Bounded observed episodes; missing observations never prove recovery."""
+    def __init__(self):
+        self.episodes = []
+        self.episodeCount = 0
+        self.active = None
+        self.previousSlot = None
+        self.previousStale = set()
+        self.hourly = {}
+        self.droppedHourlyIncidents = 0
+
+    def _finish(self, resolution, recoveryEpoch=None):
+        if self.active is None:
+            return
+        self.active.update(resolution=resolution, recoveryEpoch=recoveryEpoch,
+                           unresolved=resolution != 'recovered')
+        self.episodeCount += 1
+        if len(self.episodes) < _MAX_GAPS:
+            self.episodes.append(self.active)
+        self.active = None
+
+    def observe(self, epoch, observations):
+        slot = int(epoch//_INTERVAL)*_INTERVAL
+        stale = {symbol for symbol, (value, age) in observations.items() if value is True}
+        continuous = self.previousSlot is not None and slot == self.previousSlot+_INTERVAL
+        known = all(observations.get(symbol, (None, None))[0] is not None
+                    for symbol in self.previousStale)
+        if self.active is not None and (not continuous or not known):
+            self._finish('unknown')
+        if stale:
+            if self.active is None:
+                self.active = {'firstObservedEpoch': epoch, 'lastObservedEpoch': epoch,
+                               'continuousObservedSamples': 0, 'peakBarCloseAgeSeconds': None,
+                               'affectedSymbols': [], 'affectedSymbolsTruncated': False,
+                               'simultaneousStaleSymbolsPeak': 0}
+            incident = self.active
+            incident['lastObservedEpoch'] = epoch
+            incident['continuousObservedSamples'] += 1
+            incident['simultaneousStaleSymbolsPeak'] = max(incident['simultaneousStaleSymbolsPeak'], len(stale))
+            affected = sorted(set(incident['affectedSymbols']) | stale)
+            incident['affectedSymbolsTruncated'] |= len(affected) > 64
+            incident['affectedSymbols'] = affected[:64]
+            ages = [observations[symbol][1] for symbol in stale if observations[symbol][1] is not None]
+            if ages:
+                peak = max(ages)
+                old = incident['peakBarCloseAgeSeconds']
+                incident['peakBarCloseAgeSeconds'] = peak if old is None else max(old, peak)
+        elif self.active is not None:
+            self._finish('recovered', epoch)
+        self.previousSlot, self.previousStale = slot, stale
+
+    def receipt(self, delay, epoch, symbol, bar):
+        if delay is None or not 0 <= delay < 60000:
+            return
+        hour = int(epoch//3600)*3600
+        old = self.hourly.get(hour)
+        if old is None and len(self.hourly) >= _MAX_GAPS:
+            self.droppedHourlyIncidents += 1
+            return
+        if old is None or delay > old['barCloseToReceiveMs']:
+            self.hourly[hour] = {'hourStartEpoch': hour, 'epoch': epoch, 'symbol': symbol,
+                                 'openTime': bar, 'barCloseToReceiveMs': delay}
+
+    def report(self):
+        self._finish('window_end')
+        return {'staleEpisodes': self.episodes, 'staleEpisodeCount': self.episodeCount,
+                'staleEpisodesTruncated': self.episodeCount > len(self.episodes),
+                'staleEpisodeScope': 'consecutive_observed_samples_with_any_stale_symbol',
+                'worstSubMinuteBarCloseToReceiveByHour': [self.hourly[key] for key in sorted(self.hourly)],
+                'droppedSubMinuteHourlyIncidents': self.droppedHourlyIncidents}
+
+
+class _ArmedIdleObservation:
+    """Observed inactivity only; missing state or identity breaks continuity."""
+    def __init__(self):
+        self.active = self.longest = None
+        self.previousSlot = self.identity = None
+
+    @staticmethod
+    def sample(row, epoch):
+        items = [item for item in _list(row.get('accounts'))
+                 if type(item) is dict and item.get('id') == 'ATM_PAPER_04']
+        if len(items) != 1:
+            return None
+        item = items[0]
+        risk = item.get('risk')
+        measured = row.get('measurement')
+        if type(risk) is not dict or type(measured) is not dict:
+            return None
+        observations = measured.get('observations')
+        if type(observations) is not dict:
+            return None
+        requests = _number(observations.get('requests'))
+        pid, created = row.get('pid'), _number(row.get('created'))
+        if (type(pid) is not int or pid <= 0 or created is None or
+                requests is None or requests < 0 or
+                item.get('status') != 'ACTIVE' or
+                any(item.get(key) is not True for key in ('exists', 'enabled', 'armed')) or
+                measured.get('exists') is not True or measured.get('armed') is not True or
+                _number(item.get('nEnabledPositions')) != 2 or
+                any(_number(item.get(key)) != 0 for key in
+                    ('nOpenPositions', 'nPendingHandlers', 'nPendingRequests')) or
+                item.get('pendingSymbols') != [] or
+                any(risk.get(key) is not False for key in
+                    ('risk_halted', 'uncertain', 'restart_requires_manual_resume')) or
+                risk.get('snapshot_known') is not True or
+                any(_number(observations.get(key)) != 0 for key in ('open_positions', 'pending_orders'))):
+            return None
+        return epoch, requests, (pid, created)
+
+    def observe(self, slot, sample):
+        if sample is None:
+            self.active = self.previousSlot = self.identity = None
+            return
+        epoch, requests, identity = sample
+        continuous = (self.active is not None and self.previousSlot == slot-_INTERVAL and
+                      self.identity == identity and self.active['requestCount'] == requests)
+        if not continuous:
+            self.active = {'firstObservedEpoch': epoch, 'lastObservedEpoch': epoch,
+                           'observedDurationSeconds': 0, 'continuousObservedSamples': 0,
+                           'requestCount': requests}
+        self.active['lastObservedEpoch'] = epoch
+        self.active['observedDurationSeconds'] = epoch-self.active['firstObservedEpoch']
+        self.active['continuousObservedSamples'] += 1
+        if (self.longest is None or
+                self.active['observedDurationSeconds'] >= self.longest['observedDurationSeconds']):
+            self.longest = dict(self.active)
+        self.previousSlot, self.identity = slot, identity
+
+    def report(self):
+        span = dict(self.longest) if self.longest is not None else None
+        if span is not None:
+            span['stillObservedAtWindowEnd'] = self.active == self.longest
+        return {'account': 'ATM_PAPER_04', 'longestContinuousSpan': span,
+                'scope': 'consecutive_30_second_samples_with_unchanged_requests',
+                'interpretation': 'observed_inactivity_only_not_a_fault_diagnosis'}
+
+
 def _rows(path, diagnostics):
     try:
         with path.open('r', encoding='utf-8') as handle:
@@ -219,8 +357,9 @@ def _accounts(row, epoch, accounts):
                 _metric(account['metrics'], name, int(value) if type(value) is bool else value, epoch)
 
 
-def _analysis(row, epoch, symbols, latencies, diagnostics, start=None, end=None):
+def _analysis(row, epoch, symbols, latencies, diagnostics, start=None, end=None, incidents=None):
     slot = int(epoch//_INTERVAL)*_INTERVAL
+    observations = {}
     for item in _list(row.get('analysis')):
         if type(item) is not dict or not isinstance(item.get('symbol'), str) or not _SYMBOL.fullmatch(item['symbol']):
             continue
@@ -292,6 +431,7 @@ def _analysis(row, epoch, symbols, latencies, diagnostics, start=None, end=None)
         _metric(state['metrics'], 'outputBarCloseAgeSeconds', freshnessAge, epoch)
         stale = (chronological == 'stale' if chronological in ('current', 'future', 'stale') else
                  freshnessAge > 120 if freshnessAge is not None else None)
+        observations[symbol] = (stale, freshnessAge)
         if stale is not None:
             state['staleObservations'] += int(stale)
             state['staleRecoveries'] += int(state['previousStale'] is True and not stale)
@@ -322,6 +462,8 @@ def _analysis(row, epoch, symbols, latencies, diagnostics, start=None, end=None)
             diagnostics['outsideWindowReceipts'] += 1
             continue
         diagnostics['measuredBars'] += 1
+        if incidents is not None:
+            incidents.receipt(delay, latencyEpoch, symbol, bar)
         _metric(latencies, 'barCloseToReceive', item.get('barCloseToReceive_ms'), latencyEpoch, symbol, True, bar)
         average = _number(item.get('averageAnalysisGenerationTime_ns'))
         _metric(latencies, 'analysisGeneration', average/1000000 if average is not None else None, latencyEpoch, symbol, True, bar)
@@ -344,6 +486,8 @@ def _analysis(row, epoch, symbols, latencies, diagnostics, start=None, end=None)
                             value = _number(data.get(name))
                             if value is not None and value >= 0:
                                 _metric(latencies, kind+'.'+name[:-3], value, latencyEpoch, symbol, True, bar)
+    if incidents is not None:
+        incidents.observe(epoch, observations)
 
 
 def inspectPaper(root, start, end):
@@ -366,6 +510,8 @@ def inspectPaper(root, start, end):
     names = ['barCloseToReceive', 'analysisGeneration', 'generation', 'dispatchToTradeManager']
     names.extend(kind+'.'+name[:-3] for kind in ('K', 'D', 'A', 'M') for name in _DATA_TIMINGS)
     latencies = {name: _Stats(True) for name in names}
+    incidents = _DelayIncidents()
+    armedIdle = _ArmedIdleObservation()
     day = start//86400*86400
     gap = None
     def finishGap():
@@ -377,6 +523,7 @@ def inspectPaper(root, start, end):
             gap = None
     while day < end:
         slots = {}
+        idleSamples = {}
         date = datetime.fromtimestamp(day, timezone.utc).strftime('%Y%m%d')
         path = root/'logs'/'live'/'core'/('paper_samples_'+date+'.jsonl')
         for row in _rows(path, diagnostics):
@@ -402,9 +549,10 @@ def inspectPaper(root, start, end):
                 continue
             observedEpoch = _number(row.get('observedEpochSeconds'))
             observedEpoch = observedEpoch if observedEpoch is not None and epoch <= observedEpoch < epoch+30 else epoch
+            idleSamples[int(epoch)] = armedIdle.sample(row, observedEpoch)
             _resources(row, observedEpoch, metrics)
             _accounts(row, observedEpoch, accounts)
-            _analysis(row, observedEpoch, symbols, latencies, diagnostics, start, end)
+            _analysis(row, observedEpoch, symbols, latencies, diagnostics, start, end, incidents)
             for name in ('nAnalyzers', 'nRunningAnalyzers', 'expectedAnalyzers'):
                 _metric(metrics, 'analyzers.'+name, row.get(name), observedEpoch)
             measured = row.get('measurement', {})
@@ -415,6 +563,7 @@ def inspectPaper(root, start, end):
         first = max((start+29)//30*30, day)
         for epoch in range(first, min(end, day+86400), _INTERVAL):
             rank = slots.get(epoch, 0)
+            armedIdle.observe(epoch, idleSamples.get(epoch) if rank == 3 else None)
             key = 'observedSamples' if rank == 3 else 'failedSamples' if rank == 2 else 'skippedSamples' if rank == 1 else 'missingSamples'
             coverage[key] += 1
             if rank == 3:
@@ -462,4 +611,5 @@ def inspectPaper(root, start, end):
             'fullMinuteDelayThresholdMs': 60000, 'staleBarCloseAgeSeconds': 120,
             'staleClassification': 'runtime_chronologicalStatus_else_bar_close_age_over_120_seconds',
             'cpuPercentScale': '100_percent_per_cpu_core',
+            'delayIncidents': incidents.report(), 'armedIdleObservation': armedIdle.report(),
             'diagnostics': diagnostics, 'decisions': decisions}
