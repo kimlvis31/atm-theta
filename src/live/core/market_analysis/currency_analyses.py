@@ -860,13 +860,13 @@ class CurrencyAnalyses:
                 if invalid or parameters is None:
                     configurationKnown = False
                     continue
-                for code in parameters:
-                    (nnaCodes if code.startswith('NNA_') else generalCodes).append(str(interval) + '_' + code)
-            for code, settings in configuration.get('combined', {}).items():
-                (nnaCodes if settings.get('analysisType') == 'NNA' else generalCodes).append('combined_' + code)
+                for indicatorCode in parameters:
+                    (nnaCodes if indicatorCode.startswith('NNA_') else generalCodes).append(str(interval) + '_' + indicatorCode)
+            for indicatorCode, settings in configuration.get('combined', {}).items():
+                (nnaCodes if settings.get('analysisType') == 'NNA' else generalCodes).append('combined_' + indicatorCode)
             nna = []
-            for code in nnaCodes:
-                key = code + '_NNA'
+            for indicatorCode in nnaCodes:
+                key = indicatorCode + '_NNA'
                 value = latest.get(key)
                 finite = finiteValue(value)
                 observed = state.get('nnaStatus', {}).get(key, {})
@@ -876,13 +876,13 @@ class CurrencyAnalyses:
                             'modelStatus': observed.get('model', 'unknown')})
             missingGeneralIndicators = []
             readyGeneral = 0
-            for code in generalCodes:
-                ready = any(key.startswith(code + '_') and finiteValue(value)
+            for indicatorCode in generalCodes:
+                ready = any(key.startswith(indicatorCode + '_') and finiteValue(value)
                             for key, value in latest.items())
                 if ready:
                     readyGeneral += 1
                 else:
-                    missingGeneralIndicators.append(code)
+                    missingGeneralIndicators.append(indicatorCode)
             closePriceReady = finiteValue(latest.get('KLINE_CLOSEPRICE')) and latest['KLINE_CLOSEPRICE'] > 0
             strategyInputsReady = {
                 'MMACDDEFAULT': finiteValue(latest.get('0_MMACD_MSDELTAABSMAREL')),

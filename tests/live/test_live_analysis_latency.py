@@ -80,6 +80,62 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_diagnostic_status_preserves_filters_across_51_indicator_records(self):
+        settings = {key + '_Master': False for key in currency_analysis.analyzers.ANALYSES}
+        general = dict(settings, SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 5,
+                       NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        nna = dict(settings, NNA_Master = True, NNA_0_LineActive = True, NNA_0_NeuralNetworkCode = 'INTERVAL',
+                   NNA_0_Alpha = .5, NNA_0_Beta = 2, NI_MinCompleteAnalysis = 1, NI_NAnalysisToDisplay = 2)
+        profiles = (('general', {0: general}, 1, []),
+                    ('interval_nna', {0: nna}, 0, ['0_NNA_0_NNA']),
+                    ('combined_nna', {'combined': {'NNA_0': {'analysisType': 'NNA', 'nnCode': 'COMBINED'}}},
+                     0, ['combined_NNA_0_NNA']))
+        for profile, configuration, generalCount, nnaKeys in profiles:
+            with self.subTest(profile = profile):
+                records, states = {}, {}
+                for index in range(51):
+                    code = (('PAPER_' if index % 2 == 0 else 'LIVE_') + str(index)
+                            if index < 50 else 'MEASUREMENT_RKLB_ANALYSIS')
+                    symbol = ('BTCUSDT', 'ETHUSDT', 'RKLBUSDT')[index % 3] if index < 50 else 'RKLBUSDT'
+                    records[code] = CurrencyAnalysisRecord(code, symbol, 'CONFIG', configuration,
+                        CurrencyAnalysisStatus.ANALYZING, allocatedAnalyzer = 0)
+                    latest = {'OPENTIME': 1767225600, 'KLINE_CLOSEPRICE': 100.0,
+                              '0_SMA_0_VALUE': float(index), '0_NNA_0_NNA': .5, 'combined_NNA_0_NNA': .75}
+                    states[code] = {'lastReceived': latest['OPENTIME'], 'data': {latest['OPENTIME']: latest}}
+                manager = receiver(currency_analyses, 'PAPER_0')
+                manager._CurrencyAnalyses__currencyAnalyses = records
+                manager._CurrencyAnalyses__linearizedAnalyses = states
+                manager._CurrencyAnalyses__allocator = AnalyzerAllocator(OutputIPC(), ['ANALYZER0'], records,
+                    lambda *args: None, lambda *args: None, lambda *args: None, lambda *args: None)
+
+                result = manager.getDiagnosticStatus()
+                self.assertEqual([row['code'] for row in result], list(records))
+                self.assertEqual(len(result), 51)
+                for row in result:
+                    self.assertEqual(row['generalIndicatorCount'], generalCount)
+                    self.assertEqual(row['generalIndicatorsReady'], generalCount)
+                    self.assertEqual(row['missingGeneralIndicators'], [])
+                    self.assertEqual([item['key'] for item in row['nna']], nnaKeys)
+                    self.assertEqual(row['nnaReady'], bool(nnaKeys))
+                for code in ('PAPER_0', 'LIVE_25', 'MEASUREMENT_RKLB_ANALYSIS'):
+                    self.assertEqual([row['code'] for row in manager.getDiagnosticStatus(code = code)], [code])
+                    self.assertEqual([row['code'] for row in manager.getDiagnosticStatus(
+                        code = code, symbols = [records[code].symbol])], [code])
+                    self.assertEqual(manager.getDiagnosticStatus(code = code, symbols = ['MISSING']), [])
+                self.assertEqual(manager.getDiagnosticStatus(code = 'MISSING'), [])
+                self.assertEqual(manager.getDiagnosticStatus(symbols = []), [])
+                for symbol in ('BTCUSDT', 'ETHUSDT', 'RKLBUSDT'):
+                    self.assertEqual([row['code'] for row in manager.getDiagnosticStatus(symbols = [symbol])],
+                                     [code for code, record in records.items() if record.symbol == symbol])
+                paperCodes = [code for code in records if code.startswith('PAPER_')]
+                self.assertEqual([row['code'] for row in manager.getPaperTestStatus()], paperCodes)
+                self.assertEqual([row['code'] for row in manager.getPaperTestStatus(measurement = True)],
+                                 paperCodes + ['MEASUREMENT_RKLB_ANALYSIS'])
+                self.assertEqual([row['code'] for row in manager.getPaperTestStatus(
+                    symbols = ['RKLBUSDT'], measurement = True)],
+                    [code for code in paperCodes + ['MEASUREMENT_RKLB_ANALYSIS']
+                     if records[code].symbol == 'RKLBUSDT'])
+
     def test_general_zero_history_receipt_readiness_and_reset(self):
         code = 'ARBITRARY_LIVE_ANALYSIS'
         manager = receiver(currency_analyses, code)
