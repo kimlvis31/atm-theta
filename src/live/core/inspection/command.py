@@ -75,6 +75,14 @@ def formatReport(report):
     checkpoint = report.get('checkpoint', {})
     lines.append('Checkpoint: ' + ('advanced' if checkpoint.get('advanced') else 'unchanged') +
                  (' (manual read-only window)' if report.get('mode') == 'manual' else ''))
+    liveStatus = report.get('live', {})
+    lines.append('Live accounts/analysis: %s (independent of collection checkpoint)' % liveStatus.get('status', 'unavailable'))
+    for source in ('accounts', 'analyses'):
+        coverage = liveStatus.get('coverage', {}).get(source, {})
+        lines.append('  %s coverage: complete=%s, observed=%s/%s, reason=%s' %
+                     (source, coverage.get('complete', False), coverage.get('observedRows', 'unknown'),
+                      coverage.get('expectedRows', 'unknown'), coverage.get('reason', 'unknown')))
+    lines.append('  Live status is the latest observation in the requested window; missing coverage means unknown.')
     market = report.get('market', {})
     totals = {}
     for hour in market.get('hourly', []):
@@ -152,7 +160,7 @@ def formatReport(report):
                      (device.get('index'), device.get('utilizationPercent'), device.get('memoryUsedMiB'),
                       device.get('memoryTotalMiB'), device.get('temperatureC')))
     paper = report.get('paper')
-    if isinstance(paper, dict):
+    if isinstance(paper, dict) and paper.get('status') != 'not_requested':
         coverage = paper.get('coverage', {})
         lines.append('Paper stability: %s; samples=%s/%s, missing=%s, failed=%s, skipped=%s' %
                      (paper.get('status', 'unavailable'), coverage.get('observedSamples', 0),

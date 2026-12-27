@@ -9,10 +9,103 @@ from unittest import mock
 from common.cli.console import CoreConsole, safeConfig
 from common.diagnostics import cli
 from common.diagnostics import storage
+from common.diagnostics.inspection import LiveStatusAccumulator
 from live.core.inspection import command, service
 
 
 class DiagnosticsCLITests(unittest.TestCase):
+    def testLatestStatusBatchesMergeAllSymbolsAndKeepCanonicalFreshness(self):
+        state = LiveStatusAccumulator()
+        for batch in range(2):
+            positions = {('S'+str(index)+'USDT'): {'code': 'GENERAL', 'tradeStatus': True,
+                         'evaluation': {'timestamp': 60, 'evaluatedAt': 130, 'expired': False},
+                         'analysisQueueDepth': 0, 'handlerCount': 0}
+                         for index in range(batch*50, min(51, (batch+1)*50))}
+            state.feed({'name': 'accounts', 'snapshot': 'first', 'observedUtc': 155, 'sequence': batch+1,
+                        'batch': batch, 'batches': 2, 'totalRows': 2, 'rows': [
+                            {'worker': 'opaque', 'tradeStatus': True, 'positions': positions,
+                             'symbolBatch': batch, 'symbolBatches': 2}]}, 'run')
+        state.feed({'name': 'analyses', 'observedUtc': 155, 'sequence': 3, 'rows': [
+            {'code': 'GENERAL', 'symbol': 'S0USDT', 'lastReceived': 60,
+             'latestOutputTimestamp': 60, 'chronologicalStatus': 'current'}]}, 'run')
+        result = state.result(160)
+        self.assertEqual(result['status'], 'available')
+        self.assertTrue(result['coverage']['accounts']['complete'])
+        self.assertTrue(result['coverage']['analyses']['complete'])
+        self.assertEqual(len(result['accounts']), 1)
+        self.assertEqual(len(result['accounts'][0]['positions']), 51)
+        self.assertEqual(result['analyses'][0]['receivalStatus'], 'current')
+        self.assertEqual(result['analyses'][0]['expectedCloseAgeAtSnapshot_s'], 35)
+        self.assertEqual(result['accounts'][0]['positions']['S0USDT']['processingStatus'], 'evaluated_no_signal')
+
+    def testStatusUsesSequenceAfterClockChangeAndMarksIncompleteBatches(self):
+        state = LiveStatusAccumulator()
+        for sequence, observed in ((10, 200), (20, 100), (9, 300)):
+            state.feed({'name': 'analyses', 'snapshot': str(sequence), 'observedUtc': observed,
+                        'sequence': sequence, 'rows': [{'symbol': 'BTCUSDT'}]}, 'run')
+        result = state.result(220)
+        self.assertEqual(result['coverage']['analyses']['observedUtc'], 100)
+        self.assertTrue(result['coverage']['analyses']['clockChanged'])
+        self.assertEqual(result['status'], 'partial')
+        self.assertFalse(result['coverage']['analyses']['complete'])
+        self.assertFalse(result['coverage']['accounts']['complete'])
+
+    def testCompactEvidenceRetainsCountsAndPlainNumericContext(self):
+        report = cli.compact({'status': 'available', 'evidenceCounts': {'records': 100, 'observations': 500, 'exact': True},
+            'evidence': [{'name': 'decision_skipped', 'utc': index, 'repeatCount': 5,
+                          'tags': {'worker': 'opaque', 'symbol': 'BTCUSDT', 'currentPrice': 102,
+                                   'closePrice': 100, 'deviation': .02, 'reason': 'expired_price'}} for index in range(100)]})
+        self.assertEqual(report['evidenceCounts']['observations'], 500)
+        self.assertEqual(len(report['evidence']), 30)
+        self.assertTrue(report['truncated'])
+        self.assertEqual(report['status'], 'partial')
+        text = cli.formatReport(report)
+        self.assertIn('currentPrice', text)
+        self.assertIn('closePrice', text)
+        self.assertIn('Display truncated', text)
+
+    def testBulkStatusDoesNotCrowdOutLatenciesIncidentsOrAnomalyEvidence(self):
+        state = LiveStatusAccumulator()
+        accounts = [{'worker': 'a'+str(account), 'tradeStatus': True, 'virtual': False,
+                     'positions': {'S'+str(symbol)+'USDT': {
+                         'code': 'GENERAL', 'tradeStatus': True, 'hasCurrentPrice': True,
+                         'analysisQueueDepth': 0, 'handlerQueueDepth': 0, 'handlerCount': 0,
+                         'evaluation': {'timestamp': 60, 'evaluatedAt': 125, 'expired': False}}
+                         for symbol in range(50)}, 'totalSymbolCount': 50} for account in range(4)]
+        accounts[-1]['positions']['S49USDT']['orderUncertain'] = True
+        state.feed({'name': 'accounts', 'observedUtc': 150, 'sequence': 1, 'rows': accounts}, 'run')
+        analyses = [{'code': 'GENERAL', 'symbol': 'S'+str(index)+'USDT', 'chronologicalStatus': 'current',
+                     'lastReceived': 60, 'latestOutputTimestamp': 60, 'strategyInputsReady': {'strategy': True}}
+                    for index in range(51)]
+        for batch in range(2):
+            state.feed({'name': 'analyses', 'snapshot': 'snapshot', 'observedUtc': 150, 'sequence': batch+2,
+                        'batch': batch, 'batches': 2, 'totalRows': 51, 'rows': analyses[batch*50:(batch+1)*50]}, 'run')
+        report = cli.compact({'status': 'available', 'liveStatus': state.result(160),
+            'metrics': [{'name': 'tm_to_decision_ms', 'avg': 10, 'max': 20, 'p95': 15, 'count': 100}],
+            'incidents': [{'name': 'order_state_uncertain', 'level': 'ERROR', 'kind': 'incident'}],
+            'evidence': [{'name': 'decision_skipped', 'tags': {'reason': 'expired_price', 'currentPrice': 123}}]})
+        self.assertLessEqual(len(json.dumps(report, ensure_ascii=False, allow_nan=False).encode()), 32768)
+        self.assertTrue(report['metrics'])
+        self.assertTrue(report['incidents'])
+        self.assertTrue(report['evidence'])
+        self.assertEqual(report['liveStatus']['summary']['accounts'], 4)
+        self.assertEqual(report['liveStatus']['summary']['positions'], 200)
+        self.assertEqual(report['liveStatus']['summary']['uncertainOrders'], 1)
+        self.assertEqual(len(report['liveStatus']['accountSummary']), 4)
+        self.assertTrue(report['liveStatus']['accounts'][0]['positions']['S49USDT']['orderUncertain'])
+        self.assertEqual(report['availableCounts']['analyses'], 51)
+
+    def testFullJsonUsesRetainedInspectionAndRequiresJson(self):
+        with mock.patch.object(cli, 'inspect', return_value={'status': 'available', 'liveStatus': {'accounts': [1]}}) as full, \
+             mock.patch.object(cli, 'inspectCompact') as compact:
+            output, code = cli.runDiagnostics('unused', 'live', ['--json', '--full'])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(output)['liveStatus']['accounts'], [1])
+        full.assert_called_once()
+        compact.assert_not_called()
+        with self.assertRaises(ValueError):
+            cli.runDiagnostics('unused', 'live', ['--full'])
+
     def testNaiveTimesUseKstAndAwareTimesKeepOffset(self):
         self.assertEqual(cli.parseTimestamp('2026-12-18T08:00'),
                          cli.parseTimestamp('2026-12-17T23:00Z'))
@@ -71,6 +164,18 @@ class DiagnosticsCLITests(unittest.TestCase):
         self.assertIn('total=300 rows, total rate=5.0 rows/s', text)
         self.assertIn('observations=2, observation rate=', text)
         self.assertIn('denominator=60s', text)
+
+    def testOrderAmountsKeepAssetUnitsAndRoundtripsKeepCountUnits(self):
+        commission = {'name': 'order_fill_commission', 'count': 2, 'sum': .02, 'tags': {'code': 'BNB'}}
+        storage._describeMetric(commission)
+        self.assertEqual(commission['unit'], 'BNB')
+        self.assertEqual(commission['valueSemantics'], 'asset_amount')
+        trips = {'name': 'order_roundtrip', 'count': 2, 'sum': 2, 'elapsed_s': 60, 'tags': {}}
+        storage._describeMetric(trips)
+        self.assertEqual(trips['unit'], 'roundtrips')
+        self.assertEqual(trips['total'], 2)
+        self.assertNotEqual(storage._metricKey('ACCOUNT', commission),
+                            storage._metricKey('ACCOUNT', dict(commission, tags={'code': 'USDT'})))
 
     def testBothCoreCommandsUseSameReadOnlyAdapter(self):
         for mode in ('live', 'research'):

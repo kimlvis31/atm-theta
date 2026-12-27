@@ -339,6 +339,28 @@ class AccountRequestTests(unittest.TestCase):
             self.assertFalse(ocr.get('_orderUncertain'))
             self.assertEqual(account._Account__ipcA.sendFAR.call_args.kwargs['functionID'], 'createOrder')
 
+    def test_numeric_gtx_rejection_is_classified_for_arbitrary_strategy_and_account(self):
+        for kind in ('ACTUAL', 'VIRTUAL'):
+            account, position, ocr = account_fixture(self.account_class, kind)
+            account._Account__onPositionControlResponse(dict(localID='ARBITRARY_ACCOUNT', positionSymbol=SYMBOL,
+                responseOn='CREATEORDER', result=False, failType='APIERROR', errorCode=-5022,
+                orderResult=None, errorMessage='synthetic'), 'original-dispatch')
+            self.assertEqual(ocr['results'][-1]['failType'], 'ORDERREJECTED')
+
+    def test_measurement_unknown_order_keeps_common_identity_lock(self):
+        account, position, ocr = account_fixture(self.account_class, 'VIRTUAL')
+        account._Account__localID = 'ATM_PAPER_04'
+        account._Account__measurementPaperEnabled = Mock(return_value=True)
+        guard = Mock(uncertain=True)
+        account._Account__measurementControl = Mock(return_value=guard)
+        ocr.update(status='SETTLED', strategyID='two_symbol_measurement')
+        ocr['results'][-1].update(result=False, failType='ORDERSTATEUNKNOWN', orderResult=None)
+        account._Account__trade_checkTrade(SYMBOL, 0.0, None)
+        self.assertIs(position['_uncertainOrder'], ocr)
+        self.assertTrue(ocr['_orderUncertain'])
+        guard.lock.assert_called()
+        account._Account__virtualServer.createOrder.assert_not_called()
+
     def test_authoritative_late_result_releases_uncertainty_without_new_order(self):
         account, position, ocr = account_fixture(self.account_class, 'ACTUAL')
         ocr['status'] = 'SETTLED'
@@ -409,6 +431,16 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertEqual(traces, {diagnostics.trace_id(SYMBOL, analysis['OPENTIME'], 'CUSTOM_ANALYSIS')})
         self.assertNotEqual(next(iter(traces)), diagnostics.trace_id(SYMBOL, analysis['OPENTIME'], 'OTHER_ANALYSIS'))
         self.assertNotIn('PRIVATE_ACCOUNT', repr(self.calls))
+
+    def test_create_and_cancel_response_latencies_keep_separate_request_starts(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, position, ocr = account_fixture(cls)
+        ocr['_requestSentByStage_ns'] = dict(create=1000000, cancel=3000000)
+        with patch.object(time, 'perf_counter_ns', return_value=5000000):
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'create', True, None)
+            account._Account__observeOrderResponse(ocr, SYMBOL, 'cancel', True, None)
+        samples = [(kw['stage'], args[1]) for _, args, kw in self.calls if args[0] == 'order_response_ms']
+        self.assertEqual(samples, [('create', 4), ('cancel', 2)])
 
     def test_clear_failure_retry_incomplete_limit_and_flat_recovery_share_opaque_order_trace(self):
         cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
@@ -511,6 +543,11 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertEqual(len(received), 2)
         self.assertFalse(any(args[0] == 'analysis_timing_unavailable' for _, args, _ in self.calls))
         self.assertNotIn('paperLatestAnalysis', manager._CurrencyAnalyses__linearizedAnalyses['ARBITRARY_ANALYSIS'])
+        state = manager._CurrencyAnalyses__linearizedAnalyses['ARBITRARY_ANALYSIS']
+        status = manager.getDiagnosticStatus()[0]
+        self.assertEqual(status['latestOutputTimestamp'], 1800000060)
+        self.assertEqual(status['received_ns'], state['received_ns'])
+        self.assertIs(state['latestAnalysis'], state['data'][1800000060])
         manager = receiver(currency_analyses, 'ARBITRARY_ANALYSIS')
         phase = sum('BTCUSDT'.encode('utf-8')) % 5
         manager._CurrencyAnalyses__far_onAnalysisGeneration('ANALYZER0', 'ARBITRARY_ANALYSIS',
@@ -534,12 +571,12 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertNotIn('private-client-id', exported)
         self.assertNotIn('0.003', exported)
 
-    def test_scalar_virtual_reconciliation_is_opt_in_and_uses_existing_rows(self):
+    def test_scalar_virtual_reconciliation_uses_existing_rows_with_details_disabled(self):
         observer = VirtualAccountDiagnostics()
         row = {'quantity': 2, 'entryPrice': 1}
         with patch.object(diagnostics, 'option', return_value=False):
             observer.account(SYMBOL, row, {})
-            self.assertFalse(observer.pending)
+            self.assertIn(SYMBOL, observer.pending)
         with patch.object(diagnostics, 'option', return_value=True):
             observer.account(SYMBOL, row, {})
             observer.check({SYMBOL: dict(row, quantity=1)})
@@ -549,6 +586,94 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertIn(('incident', 'virtual_position_mismatch'), names)
         self.assertIn(('recover', 'virtual_position_mismatch'), names)
         self.assertFalse(observer.pending)
+
+    def test_general_fill_roundtrip_requires_flat_baseline_and_following_flat_snapshot(self):
+        observer = MeasurementFills()
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 40, 50)
+        observer.register('private-entry', strategyID='arbitrary', symbol=SYMBOL, sent_ms=60, action='ENTRY')
+        with patch.object(time, 'perf_counter_ns', return_value=1000000):
+            observer.response('private-entry', 70, outcome='acknowledged')
+        entry = dict(e='ORDER_TRADE_UPDATE', E=80, o=dict(c='private-entry', s=SYMBOL,
+            X='FILLED', x='TRADE', t=1, S='BUY', m=True, n='0.01', N='USDT', rp='0', l='2', z='2'))
+        with patch.object(time, 'perf_counter_ns', return_value=21000000):
+            observer.observe(entry, 90)
+        observer.observe(entry, 91)
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='2')]}, 100, 110)
+        observer.register('private-exit', strategyID='arbitrary', symbol=SYMBOL, sent_ms=120, action='CLEAR')
+        exit_event = dict(e='ORDER_TRADE_UPDATE', E=130, o=dict(c='private-exit', s=SYMBOL,
+            X='FILLED', x='TRADE', t=2, S='SELL', m=False, n='0.02', N='USDT', rp='1.5', l='2', z='2'))
+        with patch.object(diagnostics, 'option', return_value=True):
+            observer.observe(exit_event, 140)
+            self.assertFalse(any(args[0] == 'order_roundtrip' for _, args, _ in self.calls))
+            observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 145, 150)
+            observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 160, 170)
+        trips = [args for _, args, _ in self.calls if args[0] == 'order_roundtrip']
+        net = [args[1] for _, args, _ in self.calls if args[0] == 'order_roundtrip_net_pnl']
+        self.assertEqual(len(trips), 1)
+        self.assertEqual(net, [1.47])
+        self.assertEqual([args[1] for _, args, _ in self.calls if args[0] == 'order_response_to_fill_ms'], [20])
+        self.assertNotIn('private-entry', repr(self.calls))
+        self.assertNotIn('private-exit', repr(self.calls))
+
+    def test_general_roundtrip_gap_foreign_fill_and_missing_currency_do_not_invent_net_pnl(self):
+        for disruption in ('gap', 'foreign', 'no_baseline', 'missing_fee', 'other_currency'):
+            self.calls.clear()
+            observer = MeasurementFills()
+            if disruption != 'no_baseline':
+                observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 40, 50)
+            observer.register('entry', strategyID='arbitrary', symbol=SYMBOL, sent_ms=60, action='ENTRY')
+            observer.observe(dict(e='ORDER_TRADE_UPDATE', E=80, o=dict(c='entry', s=SYMBOL,
+                X='FILLED', x='TRADE', t=1, S='BUY', m=True, n='0.01', N='USDT', rp='0', l='2', z='2')), 90)
+            if disruption == 'gap':
+                observer.gap()
+            elif disruption == 'foreign':
+                observer.observe(dict(e='ORDER_TRADE_UPDATE', o=dict(c='manual', s=SYMBOL, x='TRADE')), 100)
+            observer.register('exit', strategyID='arbitrary', symbol=SYMBOL, sent_ms=120, action='CLEAR')
+            with patch.object(diagnostics, 'option', return_value=True):
+                observer.observe(dict(e='ORDER_TRADE_UPDATE', E=130, o=dict(c='exit', s=SYMBOL,
+                    X='FILLED', x='TRADE', t=2, S='SELL', m=False,
+                    n=None if disruption == 'missing_fee' else '0.02',
+                    N='BNB' if disruption == 'other_currency' else 'USDT', rp='1.5', l='2', z='2')), 140)
+                observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 145, 150)
+            self.assertFalse(any(args[0] == 'order_roundtrip_net_pnl' for _, args, _ in self.calls), disruption)
+            if disruption in ('gap', 'foreign', 'no_baseline'):
+                self.assertFalse(any(args[0] == 'order_roundtrip' for _, args, _ in self.calls), disruption)
+
+    def test_general_account_mismatch_recovers_and_rejected_orders_retire_at_capacity(self):
+        observer = MeasurementFills(capacity=1)
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 40, 50)
+        observer.register('first', strategyID='arbitrary', symbol=SYMBOL, sent_ms=60, action='ENTRY')
+        observer.observe(dict(e='ORDER_TRADE_UPDATE', E=80, o=dict(c='first', s=SYMBOL,
+            X='FILLED', x='TRADE', t=1, S='BUY', m=True, n='0.01', N='USDT', rp='0', l='2', z='2')), 90)
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='3')]}, 100, 110)
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='3')]}, 120, 130)
+        self.assertNotIn(('recover', 'order_account_mismatch'), [(kind, args[0]) for kind, args, _ in self.calls])
+        observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='2')]}, 135, 138)
+        self.assertIn(('incident', 'order_account_mismatch'), [(kind, args[0]) for kind, args, _ in self.calls])
+        self.assertIn(('recover', 'order_account_mismatch'), [(kind, args[0]) for kind, args, _ in self.calls])
+        self.assertTrue(observer.register('rejection', strategyID='arbitrary', symbol=SYMBOL, sent_ms=140))
+        observer.response('rejection', 150, observed=True, outcome='rejected')
+        self.assertTrue(observer.register('replacement', strategyID='arbitrary', symbol=SYMBOL, sent_ms=160))
+        self.assertEqual(len(observer._orders), 1)
+
+    def test_virtual_roundtrip_counts_and_wallet_reconciliation_do_not_require_detail_export(self):
+        observer = VirtualAccountDiagnostics()
+        opened = dict(quantity=2, entryPrice=1, quoteAsset='USDT')
+        flat = dict(quantity=0, entryPrice=None, quoteAsset='USDT')
+        with patch.object(diagnostics, 'option', return_value=False):
+            observer.fill(SYMBOL, 0, 2, 2, 0, .01, 'USDT', 'LIMIT')
+            observer.account(SYMBOL, opened, dict(crossWalletBalance=99.99))
+            observer.check({SYMBOL: opened}, {'USDT': dict(crossWalletBalance=99.99)})
+            observer.fill(SYMBOL, 2, 0, 2, 1.5, .02, 'USDT', 'MARKET')
+            observer.account(SYMBOL, flat, dict(crossWalletBalance=101.47))
+            observer.check({SYMBOL: flat}, {'USDT': dict(crossWalletBalance=101.46)})
+            observer.account(SYMBOL, flat, dict(crossWalletBalance=101.47))
+            observer.check({SYMBOL: flat}, {'USDT': dict(crossWalletBalance=101.47)})
+        names = [(kind, args[0]) for kind, args, _ in self.calls]
+        self.assertEqual(names.count(('observe', 'order_roundtrip')), 1)
+        self.assertIn(('incident', 'virtual_wallet_mismatch'), names)
+        self.assertIn(('recover', 'virtual_wallet_mismatch'), names)
+        self.assertNotIn(('observe', 'order_fill_realized_pnl'), names)
 
 
 if __name__ == '__main__':

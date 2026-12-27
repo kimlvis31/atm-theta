@@ -17,6 +17,7 @@ import threading
 import uuid
 from collections import deque
 from copy import deepcopy
+from contextlib import nullcontext
 
 
 def _diagnosticsEnabled():
@@ -176,6 +177,8 @@ class CurrencyAnalysis:
         diagnosticMode = _diagnosticsEnabled()
         self.__paperTimings                      = {} if currencyAnalysisCode.startswith('PAPER_') or diagnosticMode else None
         self.__diagnosticComputeTotals           = [0, 0, time.perf_counter_ns()+60000000000, 0] if diagnosticMode else None
+        self.__nnaObservations                   = {}
+        self.__nnaDiagnosticActive               = diagnosticMode
         self.__paperTimingPhase                  = sum(currencySymbol.encode('utf-8')) % 5
         self.__paperEarlyAggTradeCloseTS          = None
         self.__paperNoTradeRanges                = deque()
@@ -402,6 +405,7 @@ class CurrencyAnalysis:
         for state in self.__stream.values():
             state['lastStream'] = None
         self.__neuralNetworks.clear()
+        self.__nnaObservations.clear()
         self.__analysisKwargs = None
         self.__neuralNetworkInputCaches = {}
         self.__combinedEngine = None
@@ -461,7 +465,11 @@ class CurrencyAnalysis:
                     self.__causalAnalysis = True
                     versionTwoCodes.add(neuralNetworkCode)
                 nns[neuralNetworkCode] = nn
+                _diagnostic('nna_model_load', stage = 'loaded', symbol = self.__currencySymbol,
+                            trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
         except Exception as error:
+            _diagnostic('nna_model_load', stage = 'failed', reason = type(error).__name__,
+                        symbol = self.__currencySymbol, trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
             print(termcolor.colored(f"[ANALYZER] Unable to load saved neural network '{neuralNetworkCode}': {error}", 'light_red'))
             self.__updateStatus(status = STATUS_ERROR)
             return
@@ -487,6 +495,22 @@ class CurrencyAnalysis:
 
         #[8]: Status Update
         self.__updateStatus(status = STATUS_WAITINGSTREAM)
+
+    def __observeNNA(self, key, model, inputStatus, outputStatus):
+        state = {'input': inputStatus, 'output': outputStatus,
+                 'model': 'loaded' if model is not None else 'unknown'}
+        previous = self.__nnaObservations.get(key)
+        self.__nnaObservations[key] = state
+        if previous != state:
+            _diagnostic('nna_input_state', stage = inputStatus, symbol = self.__currencySymbol,
+                        code = key, trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
+            _diagnostic('nna_output_state', stage = outputStatus, symbol = self.__currencySymbol,
+                        code = key, trace = _trace(self.__currencySymbol, 0, self.__currencyAnalysisCode))
+
+    def __observeCombinedNNA(self, model, inputStatus, outputStatus):
+        for code, settings in self.__currencyAnalysisConfiguration.get('combined', {}).items():
+            if settings.get('analysisType') == 'NNA' and self.__neuralNetworks.get(settings.get('nnCode')) is model:
+                self.__observeNNA('combined_' + code + '_NNA', model, inputStatus, outputStatus)
 
     def addSubscriber(self, subscriber, requestID, targetProcess = 'GUI'):
         if self.__disposed:
@@ -1147,6 +1171,12 @@ class CurrencyAnalysis:
         mc         = self.__memCtrl
         engine = getattr(self, '_CurrencyAnalysis__combinedEngine', None)
         requirements = engine.retention if engine is not None else None
+        nnaDiagnostics = _diagnosticsEnabled() and bool(self.__neuralNetworks)
+        if nnaDiagnostics != self.__nnaDiagnosticActive:
+            self.__nnaObservations.clear()
+            self.__nnaDiagnosticActive = nnaDiagnostics
+        if nnaDiagnostics:
+            from common.neural_networks.features import observeNNA
         historyTimestamp = getHistoryTimestamp if engine is not None else auxiliaries.getNextIntervalTickTimestamp
         func_aGen      = analyzers.analysisGenerator
         func_gnitt     = auxiliaries.getNextIntervalTickTimestamp
@@ -1215,12 +1245,15 @@ class CurrencyAnalysis:
                 timestamps = dTSs[iID][aCode]
                 if aggTS not in results:
                     timestamps.append(aggTS)
-                nAR_keep, nBD_keep = func_aGen(analysisType = 'NNA', timestamp = aggTS,
-                                               analysisResults = results,
-                                               rawTimestamp = aTargetTS, dataRaw = dRaw,
-                                               dataAggregated = dAgg,
-                                               neuralNetworkInputCaches = inputCaches.setdefault(iID, {}),
-                                               **aKwargs[iID], **aParams[iID][aCode])
+                observer = ((lambda model, inputs, output, key=str(iID) + '_' + aCode + '_NNA':
+                             self.__observeNNA(key, model, inputs, output)) if nnaDiagnostics else None)
+                with observeNNA(observer) if nnaDiagnostics else nullcontext():
+                    nAR_keep, nBD_keep = func_aGen(analysisType = 'NNA', timestamp = aggTS,
+                                                   analysisResults = results,
+                                                   rawTimestamp = aTargetTS, dataRaw = dRaw,
+                                                   dataAggregated = dAgg, diagnosticObserver = observer,
+                                                   neuralNetworkInputCaches = inputCaches.setdefault(iID, {}),
+                                                   **aKwargs[iID], **aParams[iID][aCode])
                 retention[iID][0][aCode] = max(mc[iID]['analysisDisplayLength'], nAR_keep)+1
                 retention[iID][1] = max(retention[iID][1], nBD_keep+1)
 
@@ -1229,7 +1262,8 @@ class CurrencyAnalysis:
                 now = max(self.__engineClock or 0, min(wallTime, aTargetTS+60))
                 if aTargetTS+60 < wallTime:
                     engine.advanceBefore(now)
-                self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg, updatedIntervals = updatedIntervals)
+                with observeNNA(self.__observeCombinedNNA) if nnaDiagnostics else nullcontext():
+                    self.__combinedLinearized = engine.update(aTargetTS, now, dRaw, dAgg, updatedIntervals = updatedIntervals)
                 self.__engineClock = now
 
             if getattr(self, '_CurrencyAnalysis__disposed', False):
@@ -1305,6 +1339,8 @@ class CurrencyAnalysis:
                 parameters = {'currencyAnalysisCode': caCode,
                               'generationID': self.__generationID,
                               'linearizedAnalysis': aLinearized}
+                if nnaDiagnostics:
+                    parameters['nnaStatus'] = {key: dict(value) for key, value in self.__nnaObservations.items()}
                 if paperSample is not None:
                     samples = paperTimings.pop(aTargetTS, {})
                     parameters['paperTiming'] = {'openTime': aTargetTS, 'generationStart_ns': paperStart_ns,

@@ -10,6 +10,7 @@ STRATEGY_DIRECTORY = Path(__file__).resolve().parents[3] / 'sys' / 'data' / 'com
 DEFAULT_ANALYSIS_HISTORY_SIZE = 1440
 _STRATEGIES = {}
 _ANALYSIS_HISTORY_SIZES = {}
+_ANALYSIS_INPUTS = {}
 _STRATEGY_TYPE_PATTERN = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
 _RESERVED_NAMES = frozenset(('CON', 'PRN', 'AUX', 'NUL',
                             *('COM' + str(i) for i in range(1, 10)),
@@ -65,6 +66,8 @@ def _loadStrategy(normalized, key):
         if not isinstance(strategyClass, type) or not issubclass(strategyClass, TradingStrategy) or strategyClass is TradingStrategy:
             raise TypeError('Strategy must inherit TradingStrategy')
         _ANALYSIS_HISTORY_SIZES[key] = getattr(module, 'ANALYSIS_HISTORY_SIZE', None)
+        _ANALYSIS_INPUTS[key] = _declaredInputs(getattr(module, 'REQUIRED_ANALYSIS_INPUTS',
+                                                     getattr(strategyClass, 'requiredAnalysisInputs', None)))
         _STRATEGIES[key] = strategyClass
     except BaseException:
         if previous is None:
@@ -73,6 +76,42 @@ def _loadStrategy(normalized, key):
             sys.modules[name] = previous
         raise
     return strategyClass
+
+
+def _declaredInputs(inputs):
+    if (not isinstance(inputs, (tuple, list)) or len(inputs) > 256
+            or any(type(key) is not str or not 0 < len(key) <= 128 for key in inputs)):
+        return None
+    return tuple(dict.fromkeys(inputs))
+
+
+def getDeclaredAnalysisInputs(configuration):
+    """Read optional REQUIRED_ANALYSIS_INPUTS from already loaded strategies.
+
+    None means unknown. This observer never loads/reloads strategy code or reads
+    files; normal strategy loading owns metadata discovery.
+    """
+    if not isinstance(configuration, Mapping):
+        return None
+    try:
+        normalized = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+    except ValueError:
+        return None
+    if normalized == 'tef':
+        functionType = configuration.get('teff_functionType')
+        if type(functionType) is not str:
+            return None
+        known = {'MMACDDEFAULT': ('0_MMACD_MSDELTAABSMAREL',),
+                 'SPDDEFAULT': ('0_SWING_0_LSPRICE', '0_SWING_0_LSTYPE', 'KLINE_CLOSEPRICE')}
+        if functionType in known:
+            return known[functionType]
+        functions = sys.modules.get('common.trade_strat.teffunctions')
+        function = getattr(functions, 'TEFFUNCTIONS_GET_TEF', {}).get(functionType)
+        module = sys.modules.get(getattr(function, '__module__', ''))
+        return _declaredInputs(getattr(module, 'REQUIRED_ANALYSIS_INPUTS', None))
+    if normalized == 'example_momentum':
+        return ('KLINE_CLOSEPRICE',)
+    return _ANALYSIS_INPUTS.get((str(STRATEGY_DIRECTORY), normalized))
 
 
 def getAnalysisHistorySize(configuration):

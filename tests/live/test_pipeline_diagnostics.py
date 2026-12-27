@@ -10,9 +10,73 @@ from unittest.mock import Mock, patch
 import test_live_analysis_latency as latency
 from common.comm import ipc, ipc_socket
 from live.core.market_analysis import analyzer, currency_analysis
+from live.core import paper_timing
+from live.core.trading.accounts.account import Account
 
 
 class PipelineDiagnosticsCheckpoint(unittest.TestCase):
+    def test_common_omission_evidence_keeps_prices_and_opaque_account(self):
+        with patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
+             patch.object(paper_timing.diagnostics, 'observe') as observe, \
+             patch.object(paper_timing.diagnostics, 'evidence') as evidence:
+            paper_timing.skip('private-real-account', 'BTCUSDT', 123, 'expired_price',
+                              currentPrice=102, closePrice=100, deviation=.02, delay_ms=1500)
+            tags = evidence.call_args.kwargs
+            self.assertEqual(tags['currentPrice'], 102)
+            self.assertEqual(tags['closePrice'], 100)
+            self.assertEqual(tags['openTime'], 123)
+            self.assertEqual(tags['delay_ms'], 1500)
+            self.assertTrue(tags['worker'].startswith('a'))
+            self.assertNotIn('private-real-account', repr(observe.call_args_list)+repr(evidence.call_args_list))
+
+    def test_event_driven_account_round_has_valid_phases_without_timer_wait(self):
+        row = ('BTCUSDT', 123, 1, True, None, 3)
+        state = {'deadline': 2, 'started': 2, 'snapshot': 2, 'update': 4, 'handling': 5,
+                 'legacy': False, 'timer': False, 'rows': []}
+        with patch.object(paper_timing.diagnostics, 'enabled', return_value=True), \
+             patch.object(paper_timing.diagnostics, 'observe_many') as observe, \
+             patch.object(paper_timing.diagnostics, 'evidence') as evidence:
+            paper_timing.decision((row, state, 6, 'real-account'), 7, 8)
+            names = [name for call in observe.call_args_list for name in call.args[0]]
+            self.assertIn('tm_to_decision_ms', names)
+            self.assertIn('account_handling_to_pop_ms', names)
+            self.assertNotIn('account_timer_wait_ms', names)
+            self.assertNotIn('account_timer_late_ms', names)
+            evidence.assert_not_called()
+
+    def test_general_evaluation_getter_is_a_copy_and_paper_guard_remains(self):
+        account = Account.__new__(Account)
+        account._Account__localID = 'GENERAL_ACCOUNT'
+        account._Account__accountType = 'ACTUAL'
+        account._Account__strategyEvaluations = {'BTCUSDT': {'timestamp': 1, 'expired': False}}
+        row = account.getStrategyEvaluation('BTCUSDT')
+        row['timestamp'] = 999
+        self.assertEqual(account.getStrategyEvaluation('BTCUSDT')['timestamp'], 1)
+        self.assertIsNone(account.getPaperStrategyEvaluation('BTCUSDT'))
+
+    def test_periodic_status_excludes_only_idle_unconfigured_symbols(self):
+        account = Account.__new__(Account)
+        account._Account__localID = 'private-account'
+        account._Account__accountType = 'ACTUAL'
+        account._Account__tradeStatus = False
+        account._Account__diagnostics = paper_timing.diagnostics
+        account._Account__tradeConfigurations_loaded = {'TC': {'strategyType': 'strategy'}}
+        account._Account__positions = {
+            'IDLEUSDT': {'tradeStatus': False, 'quantity': 0},
+            'BTCUSDT': {'tradeStatus': False, 'quantity': 0, 'tradeConfigurationCode': 'TC'},
+            'ETHUSDT': {'tradeStatus': False, 'quantity': 1},
+            'XRPUSDT': {'tradeStatus': False, 'quantity': 0, '_uncertainOrder': {}},
+        }
+        originalKeys = {symbol: set(row) for symbol, row in account._Account__positions.items()}
+        rpc = account.getDiagnosticStatus()
+        periodic = account.getDiagnosticStatus(periodic=True)
+        self.assertEqual(len(rpc['positions']), 4)
+        self.assertEqual(set(periodic['positions']), {'BTCUSDT', 'ETHUSDT', 'XRPUSDT'})
+        self.assertEqual(periodic['totalSymbolCount'], 4)
+        self.assertEqual(periodic['unconfiguredSymbolCount'], 1)
+        self.assertNotIn('private-account', repr(periodic))
+        self.assertEqual(originalKeys, {symbol: set(row) for symbol, row in account._Account__positions.items()})
+
     def test_generic_analysis_routing_includes_timing_only_when_enabled(self):
         worker = analyzer.Analyzer.__new__(analyzer.Analyzer)
         analysis = Mock()

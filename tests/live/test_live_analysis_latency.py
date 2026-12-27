@@ -80,6 +80,90 @@ def receiver(module, code):
 
 
 class AnalysisLatencyTests(unittest.TestCase):
+    def test_general_zero_history_receipt_readiness_and_reset(self):
+        code = 'ARBITRARY_LIVE_ANALYSIS'
+        manager = receiver(currency_analyses, code)
+        manager.attachAccount(code, 'A', lambda **event: None, analysisHistorySize = 0)
+        row = {'OPENTIME': 1767225600, 'KLINE_CLOSEPRICE': 100.0, 'custom_signal': 2.0}
+        manager._CurrencyAnalyses__far_onAnalysisGeneration('ANALYZER0', code, row, generationID = 1)
+        status = manager.getDiagnosticStatus(strategyInputs = {
+            'declared': ('custom_signal',), 'missing': ('not_present',), 'unknown': None})[0]
+        self.assertEqual(status['latestOutputTimestamp'], row['OPENTIME'])
+        self.assertIsInstance(status['received_ns'], int)
+        self.assertEqual(status['strategyInputsReady'], {'declared': True, 'missing': False, 'unknown': None})
+        self.assertEqual(status['strategyInputsStatus'], 'unknown')
+        self.assertEqual(status['nnaInputStatus'], 'not_required')
+        self.assertEqual(manager.getPaperTestStatus(), [])
+        self.assertEqual(list(manager.getLinearizedAnalysis(code)), [])
+        state = manager._CurrencyAnalyses__linearizedAnalyses[code]
+        self.assertIs(state['latestAnalysis'], row)
+        self.assertNotIn('paperLatestAnalysis', state)
+        manager._CurrencyAnalyses__resetAnalysis(code, CurrencyAnalysisStatus.ANALYZING)
+        reset = manager.getDiagnosticStatus(strategyInputs = {'declared': ('custom_signal',)})[0]
+        self.assertIsNone(reset['received_ns'])
+        self.assertEqual(reset['strategyInputsReady'], {'declared': False})
+
+    def test_declared_strategy_inputs_observation_never_loads_strategy(self):
+        from common.trade_strat import strategy_loader
+        configuration = {'strategyType': 'undeclared_strategy'}
+        key = (str(strategy_loader.STRATEGY_DIRECTORY), 'undeclared_strategy')
+        with patch.object(strategy_loader, '_loadStrategy', side_effect=AssertionError('observer loaded code')):
+            self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(configuration))
+            with patch.dict(strategy_loader._ANALYSIS_INPUTS, {key: ('custom_signal',)}):
+                self.assertEqual(strategy_loader.getDeclaredAnalysisInputs(configuration), ('custom_signal',))
+        self.assertEqual(strategy_loader.getDeclaredAnalysisInputs({'strategyType': 'example_momentum'}),
+                         ('KLINE_CLOSEPRICE',))
+        self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs({'teff_functionType': []}))
+
+    def test_nna_observer_distinguishes_missing_input_invalid_output_and_ready(self):
+        from common.neural_networks import features
+        model = types.SimpleNamespace(getInputs=lambda: (), getNKlines=lambda: 1,
+                                      forward=lambda **kwargs: [float('nan')])
+        observed = []
+        observer = lambda model, inputs, output: observed.append((inputs, output))
+        with features.observeNNA(observer), patch.object(features, 'buildInputTensor', return_value=None):
+            self.assertIsNone(features.evaluateNNA(model, 0, {}, {}, {}, .5, 2))
+        with features.observeNNA(observer), patch.object(features, 'buildInputTensor', return_value=object()):
+            self.assertIsNone(features.evaluateNNA(model, 0, {}, {}, {}, .5, 2))
+            model.forward = lambda **kwargs: [.75]
+            self.assertIsInstance(features.evaluateNNA(model, 0, {}, {}, {}, .5, 2), float)
+        self.assertEqual(observed, [('unavailable', 'unknown'), ('ready', 'invalid'), ('ready', 'ready')])
+        with features.observeNNA(lambda *args: (_ for _ in ()).throw(RuntimeError('observer'))), \
+             patch.object(features, 'buildInputTensor', return_value=object()):
+            self.assertIsInstance(features.evaluateNNA(model, 0, {}, {}, {}, .5, 2), float)
+
+    def test_nna_actual_load_branches_report_success_and_failure(self):
+        item, _ = ready(currency_analysis, 'NORMAL')
+        model = types.SimpleNamespace(getNKlines=lambda: 2)
+        item._CurrencyAnalysis__neuralNetworks = {'DUMMY': None}
+        with patch.object(currency_analysis, 'loadInferenceData', return_value={'formatVersion': 1}), \
+             patch.object(currency_analysis, 'validateAnalysisModel'), \
+             patch.object(currency_analysis, 'configurePendingCPUInference'), \
+             patch.object(currency_analysis, 'getInferenceModel', return_value=model), \
+             patch.object(currency_analysis, '_diagnostic') as diagnostic:
+            item._CurrencyAnalysis__loadNeuralNetworks()
+        self.assertTrue(any(call.args[0] == 'nna_model_load' and call.kwargs['stage'] == 'loaded'
+                            for call in diagnostic.call_args_list))
+        item._CurrencyAnalysis__neuralNetworks = {'DUMMY': None}
+        with patch.object(currency_analysis, 'loadInferenceData', return_value=None), \
+             patch.object(currency_analysis, 'configurePendingCPUInference'), \
+             patch.object(currency_analysis, '_diagnostic') as diagnostic:
+            item._CurrencyAnalysis__loadNeuralNetworks()
+        self.assertEqual(item._CurrencyAnalysis__status, currency_analysis.STATUS_ERROR)
+        self.assertTrue(any(call.args[0] == 'nna_model_load' and call.kwargs['stage'] == 'failed'
+                            for call in diagnostic.call_args_list))
+
+    def test_legacy_nna_reports_missing_input_even_when_fallback_output_is_zero(self):
+        model = types.SimpleNamespace(getInputs=lambda: None, getNKlines=lambda: 2)
+        results, observed = {}, []
+        for timestamp in (0, 60):
+            currency_analysis.analyzers.analysisGenerator(analysisType='NNA', intervalID=0, timestamp=timestamp,
+                klines={}, neuralNetworks={'DUMMY': model}, nnCode='DUMMY', alpha=.5, beta=2,
+                analysisResults=results,
+                diagnosticObserver=lambda model, inputs, output: observed.append((inputs, output)))
+        self.assertEqual(observed, [('unavailable', 'unknown'), ('unavailable', 'ready')])
+        self.assertEqual(results[60]['NNA'], 0)
+
     def test_all_analysis_names_accept_guarded_positive_then_zero_without_timing(self):
         codes = ('NORMAL', 'ARBITRARY_LIVE_ANALYSIS', 'MEASUREMENT_RKLB_ANALYSIS', 'PAPER_BTCUSDT')
         worker = analyzer.Analyzer('', MarketSnapshotIPC(), 0)
@@ -218,6 +302,8 @@ class AnalysisLatencyTests(unittest.TestCase):
         manager._CurrencyAnalyses__resetAnalysis(code, CurrencyAnalysisStatus.ANALYZING)
         self.assertIsNone(manager.getPaperTestStatus()[0]['paperPrevReceived_ns'])
         self.assertNotIn('paperReceived_ns', state)
+        self.assertNotIn('received_ns', state)
+        self.assertNotIn('latestAnalysis', state)
         accept('ANALYZER0', code, {'OPENTIME': start}, generationID = 1)
         self.assertIsNone(manager.getPaperTestStatus()[0]['paperPrevReceived_ns'])
         legacy = receiver(currency_analyses, 'NORMAL')
@@ -228,6 +314,8 @@ class AnalysisLatencyTests(unittest.TestCase):
         self.assertNotIn('paperPrevReceived_ns', legacy_state)
         self.assertNotIn('paperReceived_ns', legacy_state)
         self.assertNotIn('paperEarlierReceived_ns', legacy_state)
+        self.assertEqual(legacy_state['latestAnalysis'], {'OPENTIME': start})
+        self.assertIsInstance(legacy_state['received_ns'], int)
 
     def test_paper_status_lists_unready_general_indicators(self):
         code = 'PAPER_BTCUSDT'
@@ -455,13 +543,17 @@ class AnalysisLatencyTests(unittest.TestCase):
                 for target, row in batch.items():
                     flags = {'paperEarlyClose': True, 'confirmedNoTrade': True} if mode == 0 and index and target == 'aggTrade' else {}
                     item.onDataStreamReceival(target, row, **flags)
-                item.process(False)
+                with patch.object(currency_analysis, '_diagnosticsEnabled', return_value=True):
+                    item.process(False)
         expected = [value['linearizedAnalysis'] for value in analyses[1][1].outputs]
         actual = [value['linearizedAnalysis'] for value in analyses[0][1].outputs]
         self.assertEqual(actual, expected)
         self.assertTrue(actual)
         self.assertIsNotNone(actual[-1]['0_NNA_0_NNA'])
         self.assertIsNotNone(actual[-1]['combined_NNA_0_NNA'])
+        for key in ('0_NNA_0_NNA', 'combined_NNA_0_NNA'):
+            self.assertEqual(analyses[0][1].outputs[-1]['nnaStatus'][key]['input'], 'ready')
+            self.assertEqual(analyses[0][1].outputs[-1]['nnaStatus'][key]['output'], 'ready')
         # A closed actual row arriving before causal replay replaces the provisional
         # input without discarding previously generated ordinary/NNA/combined state.
         item = analyses[0][0]

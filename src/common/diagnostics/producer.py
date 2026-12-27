@@ -15,6 +15,47 @@ _NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_.:-]{0,95}$')
 _TRACE = re.compile(r'^[a-fA-F0-9]{16,64}$')
 _TAGS = frozenset(('stage', 'component', 'result', 'reason', 'type', 'mode',
                    'interval', 'worker', 'queue', 'device', 'category', 'backend', 'code'))
+_EVIDENCE_NUMBERS = frozenset(('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'openTime',
+                              'queued_after_start_ms', 'before', 'after', 'count', 'elapsed_ms', 'max_ms'))
+_STATUS_KEYS = frozenset(('code', 'symbol', 'status', 'analyzer', 'lastReceived', 'received_ns',
+                         'chronologicalStatus', 'latestOutputTimestamp', 'generalIndicatorCount',
+                         'generalIndicatorsReady', 'missingGeneralIndicators', 'nnaReady', 'strategyInputsReady',
+                         'strategyInputsStatus', 'nnaMissingKeys', 'generation_ms', 'dispatchToTradeManager_ms',
+                         'worker', 'virtual', 'tradeStatus', 'positions', 'omittedSymbolCount', 'strategyType',
+                         'teff_functionType', 'hasCurrentPrice', 'analysisQueueDepth', 'handlerQueueDepth',
+                         'evaluation', 'timestamp', 'evaluatedAt', 'expired', 'requiredInputs'))
+_STATUS_KEYS = _STATUS_KEYS | frozenset(('nnaInputStatus', 'nnaOutputStatus', 'symbolBatch', 'symbolBatches',
+                                       'orderPending', 'orderUncertain', 'clearPending', 'handlerCount', 'barCloseToReceive_ms',
+                                       'nnaStatus', 'key', 'inputStatus', 'outputStatus', 'modelStatus',
+                                       'totalSymbolCount', 'unconfiguredSymbolCount', 'missingGeneralIndicatorCount',
+                                       'nnaMissingCount', 'nnaStatusOmitted', 'strategyInputsOmitted'))
+_SYMBOL = re.compile(r'^[A-Z0-9]{2,20}(?:/[A-Z0-9]{2,12})?(?::[A-Z0-9]{2,12})?$')
+_STATUS_TOKEN = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.:/+-]{0,95}$')
+
+
+def _statusValue(value, context=None, depth=0):
+    """Copy only the declared public status schema, with fixed traversal bounds."""
+    if depth > 6:
+        return None
+    if value is None or type(value) is bool:
+        return value
+    if type(value) in (int, float):
+        return value if math.isfinite(value) and abs(value) <= 1e100 else None
+    if type(value) is str:
+        return value if _STATUS_TOKEN.fullmatch(value) else None
+    if type(value) in (tuple, list):
+        return [_statusValue(item, depth=depth+1) for item in value[:64]]
+    if type(value) is dict:
+        result = {}
+        for key, item in value.items():
+            if len(result) >= 64:
+                break
+            if (context == 'positions' and isinstance(key, str) and _SYMBOL.fullmatch(key) or
+                    context == 'strategyInputsReady' and isinstance(key, str) and _STATUS_TOKEN.fullmatch(key) or
+                    context not in ('positions', 'strategyInputsReady') and key in _STATUS_KEYS):
+                result[key] = _statusValue(item, context=key, depth=depth+1)
+        return result
+    return None
 
 
 def _afterFork():
@@ -135,9 +176,12 @@ class _Producer:
         self.eventNames = {}
         self.eventTagLast = None
         self.eventKeyLast = None
+        self.evidenceRows = {}
+        self.statusRows = []
         self.dropped = 0
         self.totalDropped = 0
-        self.dropReasons = {'series_capacity': 0, 'lock_contention': 0, 'transport': 0}
+        self.dropReasons = {'series_capacity': 0, 'lock_contention': 0, 'transport': 0, 'evidence_capacity': 0,
+                            'status_capacity': 0}
         self.totalDropReasons = dict(self.dropReasons)
         self.since = time.monotonic()
         self.utcSince = time.time()
@@ -147,10 +191,17 @@ class _Producer:
         # Runs before multiprocessing Queue's normal feeder join finalizer.
         self.finalizer = Finalize(self, self.close, exitpriority = 20)
 
-    def _send(self, packet):
+    def _envelope(self, packet):
         self.sequence += 1
+        observed = (packet.get('observedUtc') if packet.get('kind') == 'status' else
+                    packet.get('lastUtc') if packet.get('kind') == 'evidence' else None)
         packet.update({'pid': self.pid, 'process': self.name, 'instance': self.instance,
-                       'utc': time.time(), 'slot': self.slot, 'sequence': self.sequence})
+                       'utc': observed if observed is not None else time.time(),
+                       'slot': self.slot, 'sequence': self.sequence})
+        return packet
+
+    def _send(self, packet):
+        self._envelope(packet)
         # Events raised during a flush follow its already-reserved sequence.
         # Their bounded local buffer prevents recovery from overtaking the
         # detached window's repeated-incident evidence.
@@ -309,6 +360,48 @@ class _Producer:
         finally:
             self.lock.release()
 
+    def evidence(self, name, trace, tags):
+        if not self.lock.acquire(False):
+            self.dropped += 1
+            self.totalDropped += 1
+            self._dropReason('lock_contention', 1)
+            return
+        try:
+            key = (name, tuple((key, tags[key]) for key in ('worker', 'symbol', 'reason', 'stage') if key in tags))
+            previous = self.evidenceRows.get(key)
+            if previous is not None:
+                previous['repeatCount'] += 1
+                previous['tags'], previous['trace'] = tags, trace
+                previous['lastUtc'] = time.time()
+                return
+            if len(self.evidenceRows) >= 256:
+                self.dropped += 1
+                self.totalDropped += 1
+                self._dropReason('evidence_capacity', 1)
+                return
+            now = time.time()
+            self.evidenceRows[key] = {'kind': 'evidence', 'name': name, 'trace': trace, 'tags': tags,
+                                      'repeatCount': 0, 'firstUtc': now, 'lastUtc': now}
+            self._send(dict(self.evidenceRows[key], repeatCount=1))
+        finally:
+            self.lock.release()
+
+    def status(self, name, rows, metadata):
+        if not self.lock.acquire(False):
+            self.dropped += 1
+            self.totalDropped += 1
+            self._dropReason('lock_contention', 1)
+            return
+        try:
+            if len(self.statusRows) >= 256:
+                self.dropped += 1
+                self.totalDropped += 1
+                self._dropReason('status_capacity', 1)
+                return
+            self.statusRows.append({'kind': 'status', 'name': name, 'rows': rows, **metadata})
+        finally:
+            self.lock.release()
+
     def flush(self, final = False):
         # Serialize periodic and final flushes without holding the observation
         # lock during quantiles, UUID construction, or queue delivery.
@@ -337,6 +430,11 @@ class _Producer:
                         repeats.append((key, pending[1]))
                         pending[1] = 0
                 self.deferred = newDeferred
+                pendingRecords = [self._envelope(packet) for packet in self.evidenceRows.values()
+                                  if packet['repeatCount']]
+                self.evidenceRows = {}
+                pendingRecords.extend(self._envelope(packet) for packet in self.statusRows)
+                self.statusRows = []
                 self.sequence += 1
                 sequence = self.sequence
             # Keep references to old caches until after the lock is released:
@@ -345,6 +443,7 @@ class _Producer:
             elapsed = max(0, now - since)
             loss = totalLoss = 0
             delivered = False
+            recordsDelivered = True
             try:
                 metrics = [{'name': key[0], 'tags': dict(key[1]), **value.summary(elapsed)}
                            for key, value in series.items() if value.count]
@@ -359,13 +458,18 @@ class _Producer:
                           'recent': [dict(zip(('name', 'value', 'trace', 'tags', 'windowStart'), item)) for item in recent],
                           'recentTimePrecision': 'ordered_within_summary_window',
                           'instance': self.instance, 'utc': utc, 'slot': self.slot, 'sequence': sequence}
+                for record in pendingRecords:
+                    if not self._deliver(record):
+                        recordsDelivered = False
+                        loss += 1
+                        totalLoss += 1
                 delivered = self._deliver(packet)
             except Exception:
                 # The detached observations cannot be silently lost if summary
                 # construction or transport fails unexpectedly.
                 delivered = False
             if not delivered:
-                totalLoss = 1 + sum(value.count for value in series.values()) + sum(count for _, count in repeats)
+                totalLoss += 1 + sum(value.count for value in series.values()) + sum(count for _, count in repeats)
                 loss = dropped + totalLoss
             # Any event accepted while the detached summary was being built is
             # delivered afterwards. Move batches under the short lock and send
@@ -395,7 +499,7 @@ class _Producer:
                         loss += 1
                         totalLoss += 1
                 del pending
-            return sequence if delivered else None
+            return sequence if delivered and recordsDelivered else None
         finally:
             self.flushLock.release()
 
@@ -552,6 +656,47 @@ def incident(name, *, trace = None, **tags):
 
 def recover(name, *, trace = None, **tags):
     _event('recovery', name, trace, tags)
+
+
+def evidence(name, *, trace = None, **tags):
+    """Retain bounded anomaly evidence; repeated successful events do not belong here."""
+    current = _producer
+    if current is None or current.closed or current.channel.state.value != 1:
+        return
+    try:
+        if _name(name) is None:
+            return
+        clean = _tags(tags)
+        clean.update((key, value) for key, value in tags.items() if key in _EVIDENCE_NUMBERS
+                     and type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100)
+        if trace is not None and (not isinstance(trace, str) or not _TRACE.fullmatch(trace)):
+            trace = None
+        current.evidence(name, trace, clean)
+    except Exception:
+        pass
+
+
+def status(name, rows, *, snapshot=None, batch=0, batches=1, totalRows=None, observedUtc=None):
+    """Publish a bounded allowlisted snapshot batch without arbitrary payloads."""
+    current = _producer
+    if current is None or current.closed or current.channel.state.value != 1:
+        return
+    try:
+        if _name(name) is None or type(rows) not in (tuple, list):
+            return
+        if (type(batch) is not int or type(batches) is not int or not 0 <= batch < batches <= 65536 or
+                totalRows is not None and (type(totalRows) is not int or not 0 <= totalRows <= 10000000)):
+            return
+        if snapshot is not None and (not isinstance(snapshot, str) or not _TRACE.fullmatch(snapshot)):
+            return
+        if type(observedUtc) not in (int, float) or not math.isfinite(observedUtc):
+            observedUtc = time.time()
+        metadata = {'observedUtc': observedUtc, 'snapshot': snapshot, 'batch': batch, 'batches': batches,
+                    'totalRows': len(rows) if totalRows is None else totalRows,
+                    'omittedRows': max(0, len(rows)-50)}
+        current.status(name, [_statusValue(row) for row in rows[:50] if type(row) is dict], metadata)
+    except Exception:
+        pass
 
 
 def observe_many(names, values, *, trace = None, **tags):

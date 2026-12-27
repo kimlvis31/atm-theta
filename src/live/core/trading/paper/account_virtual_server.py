@@ -547,10 +547,9 @@ class VirtualAccount:
                             'responseOn':     'CREATEORDER', 
                             'result':         False, 
                             'orderResult':    None, 
-                            'failType':       'APIERROR',
+                            'failType':       'ORDERREJECTED',
+                            'errorCode':      -5022,
                             'errorMessage':   ('[Mimic] APIError(code=-5022): Due to the order could not be executed as maker, the Post Only order will be rejected. The order will not be recorded in the order history')}
-                    if lID == 'ATM_PAPER_04':
-                        resp['errorCode'] = -5022
                     responses.append((resp, requestID))
                     continue
 
@@ -829,6 +828,7 @@ class VirtualAccount:
         quoteAsset = position['quoteAsset']
         asset      = self.__assets[quoteAsset]
         precisions = position['precisions']
+        quantity_previous = position['quantity']
 
         #[2]: Compute New Values
         #---[2-1]: Quantity
@@ -879,6 +879,9 @@ class VirtualAccount:
 
         shadow = getattr(self, '_VirtualAccount__shadow', None)
         if shadow is not None:
+            if callable(getattr(shadow, 'fill', None)):
+                self.__shadow_call(shadow, 'fill', symbol, quantity_previous,
+                                   quantity_new, quantity, profit, tradingFee, quoteAsset, orderType)
             self.__shadow_call(shadow, 'account', symbol, position, asset)
 
     def __handle_requests_transfer_balance(self):
@@ -1070,7 +1073,7 @@ class VirtualAccount:
         if shadow is not None:
             from live.core.trading.paper.account_diagnostics import VirtualAccountDiagnostics
             if isinstance(shadow, VirtualAccountDiagnostics):
-                self.__shadow_call(shadow, 'check', self.__positions)
+                self.__shadow_call(shadow, 'check', self.__positions, self.__assets)
             else:
                 self.__shadow_call(shadow, 'check', self.getAssets, self.getPositions)
         return responses

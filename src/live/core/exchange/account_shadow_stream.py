@@ -390,6 +390,14 @@ class AccountShadowStream:
                         self._total['snapshotsRejected'] += 1
                     continue
                 started = self._clock()
+                try:
+                    preparedFills = self._measurementFills.prepareSnapshot(positions)
+                    with self._lock:
+                        if generation == self._generation and self._connected:
+                            self._measurementFills.snapshot(preparedFills, requestStart_ms, received_ms, prepared=True)
+                except Exception:
+                    with self._lock:
+                        self._measurementFills.gap()
                 report = self._shadow.compare(assets, positions,
                     requestStart_ms=requestStart_ms, received_ms=received_ms)
                 with self._lock:

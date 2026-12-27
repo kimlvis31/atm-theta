@@ -318,7 +318,7 @@ class BinanceAPIManager:
                 if failures is None:
                     failures = self.__restDiagnosticFailures = set()
                 failures.add(_stage)
-            _incident('api_request_failure', stage = _stage)
+            _incident('api_request_failure', stage = _stage, reason = type(error).__name__)
             raise
         else:
             response = (result if isinstance(getattr(result, 'headers', None), Mapping)
@@ -5245,9 +5245,9 @@ class BinanceAPIManager:
         return receiver
 
     def __diagnosePaperNoTrade(self, sd, event, reason, symbol = None, opened = None, nextTS = None):
-        # Best-Effort Paper Diagnostics Only; Bound Logs And Retained Keys Per Symbol/Minute.
+        # Best-Effort Diagnostics For Every Live Analyzer; Emit State Changes Only.
         try:
-            if not any(sub.get('paperTiming', False) and sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
+            if not _diagnosticsEnabled() or not any(sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
                 return
             now = time.time()
             minute = int(now//60)
@@ -5275,9 +5275,12 @@ class BinanceAPIManager:
             if diagnostic.get('minute') != minute:
                 diagnostic['minute'], diagnostic['sent'] = minute, set()
             key = (event, reason)
+            if diagnostic.get('lastEvent') == key:
+                return
             if key in diagnostic['sent'] or len(diagnostic['sent']) >= 6:
                 return
             diagnostic['sent'].add(key)
+            diagnostic['lastEvent'] = key
             if symbol is None:
                 symbol = diagnostic.get('symbol')
                 if symbol is None:
@@ -5289,9 +5292,11 @@ class BinanceAPIManager:
                 nextTS = min((sub['paperNoTradeNextTS'] for sub in sd['subscriptions']
                               if sub['subscriber'].startswith('ANALYZER')
                               and 'paperNoTradeNextTS' in sub), default = None)
-            self.__logger(message = (f"Paper No-Trade Guard. unix_s={now} symbol={symbol} event={event} "
-                                     f"opened={opened} nextTS={nextTS} startTS={sd.get('paperNoTrade', {}).get('startTS')} reason={reason}"),
-                          logType = 'Diagnostic', color = 'light_yellow')
+            _diagnostic('market_no_trade_guard', symbol = symbol, stage = event, reason = reason)
+            if event == 'unready':
+                _incident('market_no_trade_unavailable', symbol = symbol, reason = reason)
+            elif event == 'recreated':
+                _incident('market_no_trade_unavailable', recovered = True, symbol = symbol)
         except Exception:
             pass
 
@@ -5524,9 +5529,7 @@ class BinanceAPIManager:
                 self.__streamDiagnosticCount('market_stream_publish_attempt', 'aggTrade')
                 resolved.add(opened)
                 sub['lastEarlyAggTradeCloseTS'] = opened
-                if sub.get('paperTiming', False):
-                    self.__logger(message = f"Paper Confirmed No-Trade Close Sent. symbol={symbol} openTS={opened} subscriber={sub['subscriber']}",
-                                  logType = 'Diagnostic', color = 'light_cyan')
+                self.__streamDiagnosticCount('market_confirmed_no_trade_sent', 'aggTrade')
                 opened += 60
                 while opened in resolved:
                     opened += 60
@@ -7311,7 +7314,8 @@ class BinanceAPIManager:
         response_createOrder = None
         errorMsg             = None
         isAmbiguous          = False
-        measurementPostOnlyRejected = False
+        postOnlyRejected     = False
+        errorCode            = None
         # Optional observer metadata is never forwarded to the exchange. A
         # failed observer cannot alter order dispatch, response or timeouts.
         measurementObserver = None
@@ -7325,6 +7329,8 @@ class BinanceAPIManager:
                         action='CLEAR' if orderParams.get('reduceOnly') is True else 'ENTRY')
             except Exception:
                 measurementObserver = None
+        if measurementObserver is None:
+            _diagnostic('order_fill_accounting_unavailable', symbol=positionSymbol, reason='account_stream_disabled')
         try:                   
             response_createOrder = self.__callREST(client.futures_create_order, _stage = 'futures_create_order', **orderParams)
         except _RESTCooldownError as e:
@@ -7332,22 +7338,19 @@ class BinanceAPIManager:
             isAmbiguous = False
         except binance.exceptions.BinanceAPIException as e:
             errorMsg    = str(e)
+            errorCode   = e.code if type(e.code) is int else None
             isAmbiguous = (e.code in (-1000, -1001, -1006, -1007, -1008))
             # Only the typed Binance API exception's numeric code is evidence.
-            # Error strings and every unrelated account/strategy retain APIERROR.
-            measurementPostOnlyRejected = (
-                measurementStrategyID == 'two_symbol_measurement' and
-                positionSymbol in ('XRPUSDT', 'RKLBUSDT') and
-                type(e.code) is int and e.code == -5022 and
-                orderParams.get('type') == 'LIMIT' and orderParams.get('timeInForce') == 'GTX' and
-                orderParams.get('reduceOnly') is False)
+            # Classification is shared by every account, symbol and strategy.
+            postOnlyRejected = (errorCode == -5022 and
+                orderParams.get('type') == 'LIMIT' and orderParams.get('timeInForce') == 'GTX')
         except Exception as e: #Network-Level Failure (Timeout, Connection Error, etc.) - The Request May Have Reached The Server
             errorMsg    = str(e)
             isAmbiguous = True
         if measurementObserver is not None:
             try:
                 measurementObserver.recordMeasurementResponse(coID, time.time()*1000,
-                    observed=response_createOrder is not None,
+                    observed=response_createOrder is not None or errorCode is not None,
                     outcome=('acknowledged' if response_createOrder is not None else
                              'unknown' if isAmbiguous else 'rejected'))
             except Exception:
@@ -7459,7 +7462,7 @@ class BinanceAPIManager:
         #---[9-4]: Certain API Error
         else: 
             self.ipcA.sendFARR(targetProcess  = 'TRADEMANAGER', 
-                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': ('ORDERREJECTED' if measurementPostOnlyRejected else 'APIERROR'), 'errorMessage': errorMsg},
+                               functionResult = {'localID': localID, 'positionSymbol': positionSymbol, 'responseOn': 'CREATEORDER', 'result': False, 'orderResult': None, 'failType': ('ORDERREJECTED' if postOnlyRejected else 'APIERROR'), 'errorCode': errorCode, 'errorMessage': errorMsg},
                                requestID      = requestID, 
                                complete       = True)
 

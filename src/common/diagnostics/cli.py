@@ -13,7 +13,7 @@ from .rules import LEVELS, SEVERITY
 KST = datetime.timezone(datetime.timedelta(hours = 9))
 OPTIONS = ('--from', '--to', '--period', '--level', '--unresolved', '--recovery', '--incidents',
            '--frequencies', '--process', '--metric', '--timeseries', '--graph', '--resolution',
-           '--compare-from', '--compare-to', '--fail-on', '--json', '--help')
+           '--compare-from', '--compare-to', '--fail-on', '--json', '--full', '--help')
 
 
 class _Parser(argparse.ArgumentParser):
@@ -44,15 +44,31 @@ def compact(report, maxBytes = 32768):
               'filters': report.get('filters', {}), 'frequencies': report.get('frequencies', [])[:30],
               'sensorCoverage': report.get('sensorCoverage', [])[:16],
               'metrics': [], 'incidents': [], 'resources': {},
+              'evidence': report.get('evidence', [])[-30:],
+              'evidenceCounts': report.get('evidenceCounts', {}),
+              'liveStatus': {key: value for key, value in report.get('liveStatus', {}).items()
+                             if key not in ('accounts', 'analyses', 'accountSummary')},
               'coverage': report.get('coverage', [])[:32], 'errors': report.get('errors', [])[:16],
               'comparison': {'status': report.get('comparison', {}).get('status', 'unavailable')},
               'percentiles': 'maximum of per-window bounded sample percentiles; not the whole-period percentile',
               'legacyCountsCombined': False}
+    live = report.get('liveStatus', {})
+    result['liveStatus']['accountSummary'] = list(live.get('accountSummary', []))
+    result['liveStatus']['accounts'] = [{**row, 'positions': dict(list(row.get('positions', {}).items())[:50])}
+                                       for row in live.get('accounts', [])[:50]]
+    result['liveStatus']['analyses'] = live.get('analyses', [])[:50]
+    result['availableCounts'] = {'metrics': len(report.get('metrics', [])),
+                                 'incidents': len(report.get('incidents', [])),
+                                 'frequencies': len(report.get('frequencies', [])),
+                                 'evidence': len(report.get('evidence', [])),
+                                 'accounts': len(live.get('accounts', [])),
+                                 'analyses': len(live.get('analyses', [])),
+                                 'positions': sum(len(row.get('positions', {})) for row in live.get('accounts', []))}
+    if (len(report.get('evidence', [])) > 30 or len(live.get('accounts', [])) > 50 or
+            len(live.get('analyses', [])) > 50 or any(len(row.get('positions', {})) > 50 for row in live.get('accounts', []))):
+        result['truncated'] = True
     if len(report.get('metrics', [])) > 100 or len(report.get('incidents', [])) > 30 or len(report.get('frequencies', [])) > 30:
         result['truncated'] = True
-        result['availableCounts'] = {'metrics': len(report.get('metrics', [])),
-                                     'incidents': len(report.get('incidents', [])),
-                                     'frequencies': len(report.get('frequencies', []))}
     for metric in report.get('metrics', [])[:100]:
         selected = {key: metric[key] for key in ('name', 'process', 'tags', 'count', 'sum', 'avg', 'max',
                                                 'unit', 'sampleCount', 'throughput_s', 'percentileMethod',
@@ -92,23 +108,63 @@ def compact(report, maxBytes = 32768):
     result['bottlenecks'] = [{key: value for key, value in item.items() if key != 'p95'} |
                              {'windowP95Max': item.get('p95')} for item in report.get('bottlenecks', [])[:10]]
     def size():
+        if result.get('truncated'):
+            result['status'] = 'partial'
+            status = result['liveStatus']
+            status['displayTruncated'] = True
+            status.setdefault('collectionStatus', status.get('status', 'unavailable'))
+            status['status'] = 'unavailable' if status['collectionStatus'] == 'unavailable' else 'partial'
+            status['omittedDisplayRows'] = {
+                'accounts': result['availableCounts']['accounts']-len(status['accounts']),
+                'analyses': result['availableCounts']['analyses']-len(status['analyses']),
+                'positions': result['availableCounts']['positions']-sum(len(row.get('positions', {})) for row in status['accounts']),
+                'accountSummary': len(live.get('accountSummary', []))-len(status['accountSummary'])}
+            status['fullDetailCLI'] = 'diagnostics --json --full --from <KST-minute> --to <KST-minute>'
         return len(json.dumps(result, ensure_ascii = False, allow_nan = False).encode('utf-8'))
     while size() > maxBytes:
         result['truncated'] = True
-        for key in ('metrics', 'incidents', 'bottlenecks', 'frequencies'):
-            if result[key]:
-                result[key].pop()
-                break
+        status = result['liveStatus']
+        populated = max(status.get('accounts', []), key=lambda row: len(row.get('positions', {})), default=None)
+        if populated is not None and len(populated.get('positions', {})) > 3:
+            populated['positions'] = dict(list(populated['positions'].items())[:max(3, len(populated['positions'])//2)])
+        elif len(status.get('analyses', [])) > 5:
+            status['analyses'] = status['analyses'][:max(5, len(status['analyses'])//2)]
+        elif len(status.get('accounts', [])) > 10:
+            status['accounts'] = status['accounts'][:max(10, len(status['accounts'])//2)]
+        elif result['comparison'].get('metrics'):
+            result['comparison']['metrics'] = result['comparison']['metrics'][:len(result['comparison']['metrics'])//2]
+        elif result['resources'].get('observedPeaks'):
+            result['resources'].pop('observedPeaks')
+        elif len(result['metrics']) > 20:
+            result['metrics'] = result['metrics'][:max(20, len(result['metrics'])//2)]
+        elif len(result['incidents']) > 5:
+            result['incidents'] = result['incidents'][-max(5, len(result['incidents'])//2):]
+        elif len(result['evidence']) > 5:
+            result['evidence'] = result['evidence'][-max(5, len(result['evidence'])//2):]
+        elif populated is not None and len(populated.get('positions', {})) > 1:
+            populated['positions'] = dict(list(populated['positions'].items())[:1])
+        elif len(result['resources'].get('processes', [])) > 8:
+            result['resources']['processes'] = result['resources']['processes'][:8]
         else:
-            if result['resources']:
-                result['resources'] = {}
-            elif result['comparison'].get('metrics'):
-                result['comparison']['metrics'].pop()
-            elif result['coverage']:
-                result['coverage'].pop()
+            for key in ('bottlenecks', 'frequencies', 'metrics', 'incidents', 'evidence'):
+                if len(result[key]) > 1:
+                    result[key] = result[key][:max(1, len(result[key])//2)]
+                    break
             else:
-                return {'status': 'partial', 'source': 'common_diagnostics', 'truncated': True,
-                        'coverage': [{'status': 'unavailable', 'reason': 'compact_size_limit'}]}
+                if status.get('analyses'):
+                    status['analyses'] = status['analyses'][:len(status['analyses'])//2]
+                elif populated is not None and populated.get('positions'):
+                    populated['positions'] = {}
+                elif status.get('accounts'):
+                    status['accounts'] = status['accounts'][:len(status['accounts'])//2]
+                elif status.get('accountSummary'):
+                    status['accountSummary'] = status['accountSummary'][:len(status['accountSummary'])//2]
+                elif result['coverage']:
+                    result['coverage'] = result['coverage'][:len(result['coverage'])//2]
+                else:
+                    return {'status': 'partial', 'source': 'common_diagnostics', 'truncated': True,
+                            'availableCounts': result['availableCounts'], 'evidenceCounts': result['evidenceCounts'],
+                            'coverage': [{'status': 'unavailable', 'reason': 'compact_size_limit'}]}
     return result
 
 
@@ -143,6 +199,30 @@ def formatReport(report):
     for row in report.get('frequencies', [])[:10]:
         lines.append('Frequency %s/%s: occurrences=%s recoveries=%s rate=%s/hour' %
                      (row.get('process'), row.get('name'), row.get('occurrences'), row.get('recoveries'), row.get('occurrences_per_hour')))
+    live = report.get('liveStatus', {})
+    if live:
+        counts = live.get('counts', {})
+        lines.append('Live state: %s; accounts=%s positions=%s analysis rows=%s; observed within requested window.' %
+                     (live.get('status', 'unavailable'), counts.get('accounts', 0), counts.get('positions', 0), counts.get('analysesRows', 0)))
+        for account in live.get('accounts', []):
+            lines.append('Account %s: virtual=%s tradeStatus=%s' % (account.get('worker'), account.get('virtual'), account.get('tradeStatus')))
+            for symbol, position in account.get('positions', {}).items():
+                lines.append('  %s: evaluation=%s processing=%s analysis queue=%s handler queue=%s last=%s' %
+                             (symbol, position.get('evaluationStatus'), position.get('processingStatus'),
+                              position.get('analysisQueueDepth'), position.get('handlerQueueDepth'), position.get('evaluation')))
+        for analysis in live.get('analyses', []):
+            lines.append('Analysis %s/%s: output=%s reception=%s general=%s nna=%s strategy inputs=%s' %
+                         (analysis.get('code'), analysis.get('symbol'), analysis.get('latestOutputTimestamp'),
+                          analysis.get('receivalStatus'), analysis.get('generalIndicatorsReady'), analysis.get('nnaInputStatus'),
+                          analysis.get('strategyInputsReady')))
+        for source, coverage in live.get('coverage', {}).items():
+            lines.append('Live coverage %s: %s; %s' % (source, coverage.get('status'), coverage.get('reason', 'snapshot_observed')))
+    for evidence in report.get('evidence', []):
+        lines.append('Evidence %s/%s at %s count=%s: %s' % (evidence.get('process'), evidence.get('name'),
+                     evidence.get('utc'), evidence.get('repeatCount', 1), json.dumps(evidence.get('tags', {}), ensure_ascii=False)))
+    if report.get('truncated'):
+        lines.append('Display truncated; available counts=%s; evidence totals=%s.' %
+                     (report.get('availableCounts', {}), report.get('evidenceCounts', {})))
     for metric in report.get('metrics', [])[:20]:
         if metric.get('valueSemantics') == 'interval_total':
             lines.append('%s/%s: total=%s %s, total rate=%s %s; observations=%s, observation rate=%s/s; denominator=%ss (producer windows containing this series)' %
@@ -263,6 +343,7 @@ def runDiagnostics(root, mode, arguments):
     parser.add_argument('--from', dest = 'start', type = parseTimestamp)
     parser.add_argument('--to', dest = 'end', type = parseTimestamp)
     parser.add_argument('--json', action = 'store_true')
+    parser.add_argument('--full', action = 'store_true', help = 'return retained uncompressed detail with --json; storage bounds still apply')
     parser.add_argument('--period', type = parsePeriod, metavar = '1h|7d', help = 'look back from --to; at most 90d')
     parser.add_argument('--level', action = 'append', type = str.upper, choices = LEVELS)
     parser.add_argument('--unresolved', action = 'store_true', help = 'show incidents without observed recovery')
@@ -282,6 +363,8 @@ def runDiagnostics(root, mode, arguments):
     options = parser.parse_args(list(arguments))
     if options.help:
         return parser.format_help(), 0
+    if options.full and not options.json:
+        raise ValueError('Diagnostics --full requires --json.')
     end = time.time() if options.end is None else options.end
     if options.period is not None and options.start is not None:
         raise ValueError('Diagnostics --period and --from cannot be combined.')
@@ -302,7 +385,8 @@ def runDiagnostics(root, mode, arguments):
         history = eventHistory(root, mode, start, end, process = options.process, level = options.level)
         report = _historyReport(history, filters)
     else:
-        report = inspectCompact(root, mode, start, end, **filters)
+        report = (inspect(root, mode, start, end, **filters) if options.full else
+                  inspectCompact(root, mode, start, end, **filters))
         if options.frequencies:
             report['eventHistory'] = eventHistory(root, mode, start, end, process = options.process, level = options.level)
             if report['eventHistory']['status'] != 'available' and report['status'] == 'available':

@@ -21,7 +21,11 @@ _TOTAL_UNITS = {'market_stream_publish_attempt': 'attempts',
                 'market_provisional_close_prepared': 'preparations',
                 'market_verified_zero_publish_attempt': 'attempts',
                 'market_duplicate': 'events', 'analysis_rows_generated': 'rows',
-                'analysis_dispatch_attempts': 'attempts'}
+                'analysis_dispatch_attempts': 'attempts', 'order_roundtrip': 'roundtrips',
+                'order_account_fill': 'fills', 'order_account_reconciliation': 'checks',
+                'virtual_wallet_reconciliation': 'checks'}
+_AMOUNT_METRICS = frozenset(('order_roundtrip_gross_pnl', 'order_roundtrip_net_pnl',
+                            'order_fill_realized_pnl', 'order_fill_commission'))
 
 
 def _utc(value):
@@ -101,6 +105,7 @@ class Storage:
         self.directory = self.root / 'logs' / mode / 'diagnostics' / run
         self.directory.mkdir(parents = True, exist_ok = False)
         self.started = time.time()
+        self.observedStart = self.observedEnd = self.started
         self.active = OrderedDict()
         self.recurrences = OrderedDict()
         self.buckets = {}
@@ -131,6 +136,7 @@ class Storage:
 
     def _metadata(self, ended = None):
         document = {'schema': 1, 'run': self.run, 'mode': self.mode, 'start': self.started,
+                    'observedStart': self.observedStart, 'observedEnd': self.observedEnd,
                     'ownerPid': self.ownerPid, 'ownerCreated': self.ownerCreated,
                     'end': ended, 'status': 'failed' if self.finished and ended is None else
                     ('complete' if ended is not None else 'running'),
@@ -345,6 +351,39 @@ class Storage:
     def write(self, packet):
         try:
             self._maintain()
+            observed = packet.get('utc')
+            if type(observed) in (int, float) and math.isfinite(observed):
+                self.observedStart = min(self.observedStart, observed)
+                self.observedEnd = max(self.observedEnd, observed)
+            if packet.get('kind') in ('status', 'evidence'):
+                from .producer import _name, _statusValue, _tags, _EVIDENCE_NUMBERS, _TRACE
+                if _name(packet.get('name')) is None:
+                    return False
+                safe = {key: packet[key] for key in ('kind', 'name', 'utc', 'process', 'pid', 'instance', 'slot', 'sequence')
+                        if key in packet}
+                if packet['kind'] == 'status':
+                    safe.update({key: packet[key] for key in ('observedUtc', 'batch', 'batches', 'totalRows', 'omittedRows')
+                                 if type(packet.get(key)) in (int, float) and math.isfinite(packet[key])})
+                    snapshot = packet.get('snapshot')
+                    safe['snapshot'] = snapshot if isinstance(snapshot, str) and _TRACE.fullmatch(snapshot) else None
+                    safe['rows'] = [_statusValue(row) for row in packet.get('rows', [])[:50] if type(row) is dict]
+                else:
+                    safe['tags'] = _tags(packet.get('tags', {}))
+                    safe['tags'].update((key, value) for key, value in packet.get('tags', {}).items()
+                                         if key in _EVIDENCE_NUMBERS and type(value) in (int, float)
+                                         and math.isfinite(value) and abs(value) <= 1e100)
+                    trace = packet.get('trace')
+                    safe['trace'] = trace if isinstance(trace, str) and _TRACE.fullmatch(trace) else None
+                    safe.update({key: packet[key] for key in ('repeatCount', 'firstUtc', 'lastUtc')
+                                 if type(packet.get(key)) in (int, float) and math.isfinite(packet[key])})
+                abnormal = (packet['kind'] == 'evidence' and
+                            (packet.get('name', '').endswith('_slow') or
+                             packet.get('name') == 'decision_skipped' and safe.get('tags', {}).get('reason') not in
+                             ('account_stopped', 'position_stopped', 'missing_timing', 'missing_round')))
+                saved = self._append(safe, 'abnormal' if abnormal else 'normal') is not None
+                if packet['kind'] == 'status' and packet.get('batch', 0) == 0:
+                    self._metadata()
+                return saved
             self.series.feed(packet)
             derived = list(self.evaluator.feed(packet))
             derivedSaved = True
@@ -472,6 +511,10 @@ def _describeMetric(metric):
     """Distinguish observation frequency from the rate of accumulated values."""
     elapsed = metric.get('elapsed_s', 0)
     metric['unit'] = _unit(metric['name'])
+    if metric['name'] in _AMOUNT_METRICS:
+        asset = metric.get('tags', {}).get('code')
+        metric['unit'] = asset if isinstance(asset, str) and re.fullmatch(r'[A-Z0-9]{1,20}', asset) else 'asset_amount_unknown'
+        metric['valueSemantics'] = 'asset_amount'
     metric['denominator_s'] = elapsed
     metric['denominatorBasis'] = 'sum_of_producer_windows_containing_this_series'
     metric['observationCount'] = metric['count']
@@ -480,7 +523,8 @@ def _describeMetric(metric):
     metric['throughput_s'] = metric['observationRate_per_s']
     metric['throughputBasis'] = 'observation_count_per_denominator_s'
     total = metric['name'] in _TOTAL_UNITS or metric.get('tags', {}).get('stage') == 'minute_total'
-    metric['valueSemantics'] = 'interval_total' if total else 'observation'
+    if metric['name'] not in _AMOUNT_METRICS:
+        metric['valueSemantics'] = 'interval_total' if total else 'observation'
     if total:
         metric['total'] = metric['sum']
         metric['total_per_s'] = metric['sum'] / elapsed if elapsed > 0 else None
@@ -496,7 +540,10 @@ def readInspection(root, mode, start, end):
         raise ValueError('diagnostics window requires finite UTC start <= end')
     result = {'status': 'unavailable', 'window': {'start': start, 'end': end, 'timezone': 'UTC', 'endExclusive': True},
               'runs': [], 'metrics': [], 'incidents': [], 'resources': [], 'coverage': [],
-              'bottlenecks': [], 'comparison': {'status': 'unavailable'}, 'health': {}, 'errors': []}
+              'bottlenecks': [], 'comparison': {'status': 'unavailable'}, 'health': {}, 'errors': [],
+              'evidence': [], 'evidenceCounts': {'records': 0, 'observations': 0, 'exact': True,
+                                               'scope': 'retained_packets_with_observation_UTC_in_requested_window',
+                                               'eventTimeExact': True}}
     if start == end:
         result['health'] = {'recordsRead': 0, 'producerDropped': 0, 'storageDropped': 0,
                             'unresolvedIncidents': 0, 'producerFinalization': []}
@@ -507,8 +554,9 @@ def readInspection(root, mode, start, end):
         result['coverage'].append({'status': 'unavailable', 'reason': 'no_diagnostics_records'})
         return result
     errors, metrics, baseline = set(), {}, {}
-    from .inspection import FrequencyAccumulator
+    from .inspection import FrequencyAccumulator, LiveStatusAccumulator
     frequencies = FrequencyAccumulator()
+    liveStatus = LiveStatusAccumulator()
     dropped = 0
     scanned = 0
     try:
@@ -526,20 +574,21 @@ def readInspection(root, mode, start, end):
             errors.add('inspection_run_scan_limit_reached')
             break
         try:
-            # Run directory timestamp permits skipping future runs without opening files.
             runStart = datetime.datetime.strptime(directory.name[:16], '%Y%m%dT%H%M%SZ').replace(tzinfo = datetime.timezone.utc).timestamp()
-            if runStart > end + 1:
-                continue
             metadata = _load(directory / 'metadata.json')
             if metadata.get('schema') != 1 or metadata.get('run') != directory.name or metadata.get('mode') != mode:
                 errors.add('unrecognized_run_metadata')
                 continue
             metadata = {key: metadata[key] for key in ('schema', 'run', 'mode', 'start', 'end', 'status',
                                                        'storageDropped', 'warnings', 'unresolvedCount',
-                                                       'producerShutdown') if key in metadata}
+                                                       'producerShutdown', 'observedStart', 'observedEnd') if key in metadata}
+            # New runs record packet bounds so a clock adjustment does not
+            # exclude observations; legacy runs retain their original pruning.
+            if runStart > end + 1 and metadata.get('observedStart', runStart) > end + 1:
+                continue
             if primary is not None and previous is None:
                 previous = directory
-            if metadata.get('end') is not None and metadata['end'] < start:
+            if metadata.get('end') is not None and metadata['end'] < start and metadata.get('observedEnd', metadata['end']) < start:
                 if previous is None:
                     previous = directory
                 continue
@@ -574,6 +623,19 @@ def readInspection(root, mode, start, end):
                                         'process': packet.get('process'), 'elapsed_s': 0}
                     _merge(metrics[key], metric)
                     metrics[key]['elapsed_s'] += packet.get('elapsed_s', 0)
+            elif kind == 'status':
+                liveStatus.feed(packet, directory.name)
+            elif kind == 'evidence':
+                packet['run'] = directory.name
+                result['evidenceCounts']['records'] += 1
+                result['evidenceCounts']['observations'] += packet.get('repeatCount', 1)
+                if packet.get('repeatCount', 1) > 1:
+                    result['evidenceCounts']['eventTimeExact'] = False
+                result['evidence'].append(packet)
+                if len(result['evidence']) > 256:
+                    result['evidence'].sort(key=lambda row: row.get('utc', 0))
+                    result['evidence'].pop(0)
+                    errors.add('evidence_output_truncated')
             elif kind in ('incident', 'recovery'):
                 packet['run'] = directory.name
                 frequencies.feed(packet)
@@ -599,6 +661,10 @@ def readInspection(root, mode, start, end):
     result['resources'].sort(key = lambda item: item.get('utc', 0))
     result['incidents'].sort(key = lambda item: item.get('utc', 0))
     result['eventFrequencies'] = frequencies.result()
+    result['evidence'].sort(key=lambda row: row.get('utc', 0))
+    result['liveStatus'] = liveStatus.result(end)
+    if mode == 'live' and result['liveStatus']['status'] != 'available':
+        result['coverage'].append({'status': result['liveStatus']['status'], 'reason': 'live_status_coverage_incomplete'})
     result['bottlenecks'] = _bottlenecks(result['metrics'])
     result['health'] = {'recordsRead': scanned, 'producerDropped': dropped,
                         'producerDropSemantics': 'lost_observations_or_incidents_plus_failed_envelopes',
@@ -608,6 +674,7 @@ def readInspection(root, mode, start, end):
                                                for item in result['runs'] if isinstance(item.get('producerShutdown'), dict)]
     result['resourcePeaks'] = resourcePeaks
     if dropped:
+        result['evidenceCounts']['exact'] = False
         result['coverage'].append({'status': 'partial', 'reason': 'producer_records_dropped', 'count': dropped})
     if previous is not None:
         # Previous-run rollups are bounded aggregates; never read its full detail history.

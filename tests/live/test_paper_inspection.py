@@ -311,11 +311,17 @@ class PaperInspectionTests(unittest.TestCase):
               mock.patch.object(service, 'inspectRuntime', return_value={}),
               mock.patch.object(service, '_physicalLogs', return_value=0),
               mock.patch.object(service, 'inspectPaper', side_effect=RuntimeError('password=hidden'))):
-            report, _, complete = service._scan(Path('/checkout'), 60, 120, state, 'hourly')
+            report, _, complete = service._scan(Path('/checkout'), 60, 120, state, 'hourly', legacyPaper=True)
         self.assertTrue(complete)
         self.assertEqual(report['status'], 'ok')
         self.assertEqual(report['paper'], {'status': 'unavailable', 'errorType': 'RuntimeError'})
         self.assertNotIn('hidden', json.dumps(report))
+
+    def testHistoricalSamplerPreservesEveryDeclaredAnalysisStatus(self):
+        from paper_sampling import _status
+        from live.core.market_analysis.currency_analysis_record import CurrencyAnalysisStatus
+        for status in CurrencyAnalysisStatus:
+            self.assertEqual(_status(status.value), status.value)
 
     def testShortDisplayIncludesPaperCoverageAndRetainedDelay(self):
         report = self.inspect({'paper_samples_19700101.jsonl': [_sample(60, 0, 70000)]}, end=90)

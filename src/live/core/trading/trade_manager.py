@@ -1,5 +1,7 @@
 #ATM Modules
 from common.comm import ipc
+from common import diagnostics
+from common.trade_strat.strategy_loader import getDeclaredAnalysisInputs
 from live.core.trading.analyzer_control import AnalyzerControl
 import constants
 from live.core.trading.trade_configurations                      import TradeConfigurations
@@ -16,6 +18,7 @@ import json
 import os
 import traceback
 from datetime import datetime
+from itertools import islice
 
 #Constants
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
@@ -134,6 +137,7 @@ class TradeManager:
                 self.process_TradeConfigurationUpdates()
                 self.process_CurrencyAnalysisConfigurationUpdates()
                 self.process_CurrencyAnalysisUpdates()
+                self.__processDiagnosticStatus()
 
                 #[4-5]: Loop Sleep
                 time.sleep(0.001)
@@ -237,6 +241,7 @@ class TradeManager:
         self.ipcA.addFARHandler('rebalanceAnalyzers', self.__far_rebalanceAnalyzers, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getAnalyzerStatus', self.__far_getAnalyzerStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveStatus', self.__far_getLiveStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
+        self.ipcA.addFARHandler('getLiveDiagnosticStatus', self.__far_getLiveDiagnosticStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getLiveConfigurations', self.__far_getLiveConfigurations, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getPaperTestStatus', self.__far_getPaperTestStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
         self.ipcA.addFARHandler('getMeasurementPaperStatus', self.__far_getMeasurementPaperStatus, executionThread = _IPC_THREADTYPE_MT, immediateResponse = True)
@@ -366,6 +371,86 @@ class TradeManager:
                       'status': currency['info_server']['status'] if currency.get('info_server') is not None else None}
                      for symbol, currency in self.__currencies.items() if code is None or symbol == code]
         return {'result': True, 'items': items}
+
+    def __far_getLiveDiagnosticStatus(self, requester, requestID = None, analysisCode = None, accountCode = None, symbols = None):
+        """General read-only status; existing GUI permissions are unchanged."""
+        if requester != 'MAIN':
+            return {'result': False, 'message': 'Invalid requester'}
+        if any(code is not None and not isinstance(code, str) for code in (analysisCode, accountCode)):
+            return {'result': False, 'message': 'analysisCode/accountCode must be a string or None'}
+        if symbols is not None and (not isinstance(symbols, (tuple, list)) or len(symbols) > 50
+                or any(not isinstance(symbol, str) or not 0 < len(symbol) <= 64 for symbol in symbols)):
+            return {'result': False, 'message': 'Invalid symbols'}
+        return {'result': True, 'sampleEpochSeconds': time.time(),
+                'accounts': self.__accounts.getDiagnosticStatus(code = accountCode, symbols = symbols),
+                'analysis': self.__currencyAnalyses.getDiagnosticStatus(symbols = symbols, code = analysisCode,
+                                                                         strategyInputs = self.__diagnosticStrategyInputs())}
+
+    def __diagnosticStrategyInputs(self):
+        inputs = {}
+        for code in self.__tradeConfigurations.getCodes():
+            configuration = self.__tradeConfigurations.getConfiguration(code)
+            if not isinstance(configuration, dict):
+                continue
+            strategy = configuration.get('strategyType', 'tef')
+            name = configuration.get('teff_functionType') if strategy == 'tef' else strategy
+            if isinstance(name, str):
+                inputs[name] = getDeclaredAnalysisInputs(configuration)
+        return inputs
+
+    def __processDiagnosticStatus(self):
+        """Keep sanitized snapshots independent of monitor RPCs and trading work."""
+        try:
+            if not diagnostics.enabled():
+                return
+            now = time.monotonic()
+            if now < getattr(self, '_TradeManager__diagnosticStatusDue', 0):
+                return
+            self.__diagnosticStatusDue = now + 30
+            analyses = []
+            for row in self.__currencyAnalyses.getDiagnosticStatus(strategyInputs = self.__diagnosticStrategyInputs()):
+                item = {key: row.get(key) for key in (
+                    'code', 'symbol', 'status', 'analyzer', 'lastReceived', 'received_ns',
+                    'chronologicalStatus', 'latestOutputTimestamp', 'generalIndicatorCount',
+                    'generalIndicatorsReady', 'missingGeneralIndicators', 'nnaReady', 'nnaInputStatus',
+                    'nnaOutputStatus', 'strategyInputsReady', 'strategyInputsStatus')}
+                missingGeneral = row.get('missingGeneralIndicators') or []
+                item['missingGeneralIndicators'] = missingGeneral[:64]
+                item['missingGeneralIndicatorCount'] = len(missingGeneral)
+                missingNNA = [value['key'] for value in row['nna'] if value['value'] is None]
+                item['nnaMissingKeys'] = missingNNA[:64]
+                item['nnaMissingCount'] = len(missingNNA)
+                item['nnaStatus'] = [{key: value[key] for key in ('key', 'inputStatus', 'outputStatus', 'modelStatus')}
+                                     for value in row['nna'][:64]]
+                item['nnaStatusOmitted'] = max(0, len(row['nna']) - 64)
+                strategyReadiness = row.get('strategyInputsReady') or {}
+                item['strategyInputsReady'] = dict(islice(strategyReadiness.items(), 64))
+                item['strategyInputsOmitted'] = max(0, len(strategyReadiness) - 64)
+                timing = row.get('timing') or {}
+                item['generation_ms'] = timing.get('generation_ms')
+                item['dispatchToTradeManager_ms'] = timing.get('dispatchToTradeManager_ms')
+                analyses.append(item)
+                trace = diagnostics.trace_id(row['symbol'], 0, row['code'])
+                if row['chronologicalStatus'] == 'stale':
+                    diagnostics.incident('analysis_stale', trace = trace, symbol = row['symbol'], code = row['code'])
+                elif row['chronologicalStatus'] == 'current':
+                    diagnostics.recover('analysis_stale', trace = trace, symbol = row['symbol'], code = row['code'])
+            accounts = self.__accounts.getDiagnosticStatus(periodic = True).get('accounts', [])
+            observedUtc = time.time()
+            snapshot = diagnostics.trace_id('status', time.monotonic_ns())
+            for name, rows in (('analyses', analyses), ('accounts', accounts)):
+                batches = max(1, (len(rows) + 49)//50)
+                if not rows:
+                    diagnostics.status(name, [], snapshot = snapshot, totalRows = 0, observedUtc = observedUtc)
+                for start in range(0, len(rows), 50):
+                    diagnostics.status(name, rows[start:start + 50], snapshot = snapshot,
+                                       batch = start//50, batches = batches, totalRows = len(rows), observedUtc = observedUtc)
+        except Exception as error:
+            # A failed observer must never interrupt account/market processing.
+            try:
+                diagnostics.observe('status_errors', stage = 'trade_manager', reason = type(error).__name__)
+            except Exception:
+                pass
 
     #<DATAMANAGER>
     def __far_onCurrenciesUpdate(self, requester, updatedContents):

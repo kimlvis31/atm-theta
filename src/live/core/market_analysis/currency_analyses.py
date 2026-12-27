@@ -121,12 +121,11 @@ class CurrencyAnalyses:
                 return
         self.__setStatus(currencyAnalysisCode, status)
 
-    def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None, paperTiming = None):
+    def __far_onAnalysisGeneration(self, requester, currencyAnalysisCode, linearizedAnalysis, generationID = None, paperTiming = None, nnaStatus = None):
         diagnosticTiming = self.__diagnostics.enabled()
         timingAccount = self.__currencyAnalyses.get(currencyAnalysisCode)
         accountReceivers = timingAccount is not None and bool(timingAccount.appliedAccounts)
-        received_ns = (time.perf_counter_ns() if diagnosticTiming and accountReceivers or paperTiming is not None or
-                       (isinstance(currencyAnalysisCode, str) and currencyAnalysisCode.startswith('PAPER_')) else None)
+        received_ns = time.perf_counter_ns()
         if not self.__allocator.isOwner(requester, currencyAnalysisCode, generationID):
             if diagnosticTiming:
                 self.__diagnostics.observe('analysis_delivery_skipped', code=currencyAnalysisCode, reason='stale_owner')
@@ -187,28 +186,34 @@ class CurrencyAnalyses:
                                          f"\n * Received:      {la_openTime}"),
                               logType = 'Warning', 
                               color   = 'light_red')
+            elif diagnosticTiming:
+                self.__diagnostics.recover('analysis_result_gap', symbol=ca_symbol, code=caCode)
         las_ca['lastReceived'] = la_openTime
-        if caCode.startswith('PAPER_'):
-            las_ca['paperLatestAnalysis'] = linearizedAnalysis
-            if lr_klineTS is not None and la_openTime == lr_klineTS + 60:
-                previousTiming = las_ca.get('paperTiming')
-                previousReceived_ns = las_ca.get('paperReceived_ns')
-                try:
-                    las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
-                                             previousTiming[3], previousTiming[4], previousTiming[5])
-                except (TypeError, IndexError):
-                    earlierReceived_ns = (previousTiming[3] if isinstance(previousTiming, tuple)
-                                          and len(previousTiming) == 4 and previousTiming[2] == lr_klineTS - 60 else None)
-                    las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
-                                             earlierReceived_ns, None, None)
-            else:
-                las_ca['paperTiming'] = (paperTiming, received_ns, lr_klineTS, None, None, None, None)
-            las_ca['paperReceived_ns'] = time.time_ns()
-        elif caCode == 'MEASUREMENT_RKLB_ANALYSIS' and ca_symbol == 'RKLBUSDT':
-            # One detached latest result supports pre-account readiness when
-            # retained history is zero; no additional analysis history.
-            las_ca['paperLatestAnalysis'] = dict(linearizedAnalysis)
-            las_ca['paperReceived_ns'] = time.time_ns()
+        # Keep one latest reference even when requested history retention is zero.
+        las_ca['latestAnalysis'] = linearizedAnalysis
+        if lr_klineTS is not None and la_openTime == lr_klineTS + 60:
+            previousTiming = las_ca.get('diagnosticTiming')
+            previousReceived_ns = las_ca.get('received_ns')
+            try:
+                las_ca['diagnosticTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
+                                         previousTiming[3], previousTiming[4], previousTiming[5])
+            except (TypeError, IndexError):
+                earlierReceived_ns = (previousTiming[3] if isinstance(previousTiming, tuple)
+                                      and len(previousTiming) == 4 and previousTiming[2] == lr_klineTS - 60 else None)
+                las_ca['diagnosticTiming'] = (paperTiming, received_ns, lr_klineTS, previousReceived_ns,
+                                         earlierReceived_ns, None, None)
+        else:
+            las_ca['diagnosticTiming'] = (paperTiming, received_ns, lr_klineTS, None, None, None, None)
+        las_ca['received_ns'] = time.time_ns()
+        if isinstance(nnaStatus, dict):
+            las_ca['nnaStatus'] = {key: {name: value.get(name) for name in ('input', 'output', 'model')}
+                                  for key, value in islice(nnaStatus.items(), 256)
+                                  if isinstance(key, str) and isinstance(value, dict)
+                                  and value.get('input') in ('ready', 'unavailable', 'unknown')
+                                  and value.get('output') in ('ready', 'invalid', 'unknown')
+                                  and value.get('model') in ('loaded', 'unknown')}
+        else:
+            las_ca.pop('nnaStatus', None)
         
         #[5]: Analysis Result Save
         las_ca_data       = las_ca['data']
@@ -378,9 +383,10 @@ class CurrencyAnalyses:
         result['data'].clear()
         result['timestamps'].clear()
         result['lastReceived'] = None
-        result.pop('paperTiming', None)
-        result.pop('paperReceived_ns', None)
-        result.pop('paperLatestAnalysis', None)
+        result.pop('diagnosticTiming', None)
+        result.pop('received_ns', None)
+        result.pop('latestAnalysis', None)
+        result.pop('nnaStatus', None)
         self.__deliverAnalysis(ca, None)
         self.__setStatus(code, status)
 
@@ -803,7 +809,7 @@ class CurrencyAnalyses:
                  'analyzer': analyzers[ca.allocatedAnalyzer]['processName'] if ca.allocatedAnalyzer is not None else None}
                 for ca in self.__currencyAnalyses.values()]
 
-    def getPaperTestStatus(self, symbols = None, measurement = False):
+    def getDiagnosticStatus(self, symbols = None, code = None, strategyInputs = None):
         """Return bounded, on-demand analysis readiness without exposing histories."""
         import math
         from numbers import Real
@@ -820,15 +826,14 @@ class CurrencyAnalyses:
             return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
         items = []
         for ca in self.__currencyAnalyses.values():
-            if (not ca.code.startswith('PAPER_') and not (measurement is True and
-                    ca.code == 'MEASUREMENT_RKLB_ANALYSIS' and ca.symbol == 'RKLBUSDT')) or (selected is not None and ca.symbol not in selected):
+            if (code is not None and ca.code != code) or (selected is not None and ca.symbol not in selected):
                 continue
             state = self.__linearizedAnalyses.get(ca.code, {})
             timestamp = state.get('lastReceived')
-            latest = state.get('data', {}).get(timestamp, state.get('paperLatestAnalysis', {}))
+            latest = state.get('data', {}).get(timestamp, state.get('latestAnalysis', {}))
             now_ns = time.time_ns()
-            received_ns = state.get('paperReceived_ns') if timestamp is not None else None
-            timing = state.get('paperTiming')
+            received_ns = state.get('received_ns') if timestamp is not None else None
+            timing = state.get('diagnosticTiming')
             timingLength = len(timing) if isinstance(timing, tuple) else 0
             previousReceived_ns = (timing[3] if timestamp is not None
                                    and timingLength in (4, 7) and timing[2] == timestamp - 60 else None)
@@ -846,12 +851,14 @@ class CurrencyAnalyses:
             closeToReceive = ((received_ns - (timestamp + 60) * 1000000000) / 1000000
                               if type(timestamp) in (int, float) and type(received_ns) is int else None)
             configuration = ca.configuration or {}
+            configurationKnown = ca.configuration is not None
             generalCodes, nnaCodes = [], []
             for interval, settings in configuration.items():
                 if type(interval) is not int:
                     continue
                 parameters, invalid = constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration(settings)
                 if invalid or parameters is None:
+                    configurationKnown = False
                     continue
                 for code in parameters:
                     (nnaCodes if code.startswith('NNA_') else generalCodes).append(str(interval) + '_' + code)
@@ -862,7 +869,11 @@ class CurrencyAnalyses:
                 key = code + '_NNA'
                 value = latest.get(key)
                 finite = finiteValue(value)
-                nna.append({'key': key, 'value': float(value) if finite else None})
+                observed = state.get('nnaStatus', {}).get(key, {})
+                nna.append({'key': key, 'value': float(value) if finite else None,
+                            'inputStatus': observed.get('input', 'ready_inferred' if finite else 'unknown'),
+                            'outputStatus': observed.get('output', 'ready' if finite else 'missing'),
+                            'modelStatus': observed.get('model', 'unknown')})
             missingGeneralIndicators = []
             readyGeneral = 0
             for code in generalCodes:
@@ -879,6 +890,15 @@ class CurrencyAnalyses:
                               and latest.get('0_SWING_0_LSTYPE') in (-1, 1)
                               and closePriceReady,
                 'example_momentum': closePriceReady}
+            if strategyInputs is not None:
+                knownReadiness = strategyInputsReady
+                strategyInputsReady = {}
+                for strategy, inputs in strategyInputs.items():
+                    declared = (isinstance(inputs, (list, tuple))
+                                and all(isinstance(key, str) and key for key in inputs))
+                    strategyInputsReady[strategy] = ((knownReadiness[strategy] if strategy in knownReadiness
+                                                      else all(finiteValue(latest.get(key)) for key in inputs))
+                                                     if declared else None)
             owner = ca.allocatedAnalyzer
             analyzer = self.__allocator.analyzers[owner]['processName'] if owner is not None else None
             average = self.__allocator.central['averageAnalysisGenerationTime_ns'].get(owner)
@@ -887,6 +907,8 @@ class CurrencyAnalyses:
             items.append({'code': ca.code, 'symbol': ca.symbol, 'configurationCode': ca.configCode,
                           'status': ca.status._value_, 'analyzer': analyzer,
                           'appliedAccounts': sorted(ca.appliedAccounts), 'lastReceived': timestamp,
+                          'received_ns': received_ns, 'previousReceived_ns': previousReceived_ns,
+                          'freshness': chronological, 'timing': timing,
                           'paperReceived_ns': received_ns, 'chronologicalStatus': chronological,
                           'paperPrevReceived_ns': previousReceived_ns,
                           'paperTiming': timing,
@@ -894,14 +916,28 @@ class CurrencyAnalyses:
                           'barCloseToReceive_ms': closeToReceive,
                           'latestOutputTimestamp': latest.get('OPENTIME'), 'nna': nna,
                           'nnaReady': bool(nna) and all(item['value'] is not None for item in nna),
+                          'nnaInputStatus': ('unknown' if not configurationKnown else 'not_required' if not nna else
+                              'unavailable' if any(item['inputStatus'] == 'unavailable' for item in nna) else
+                              'ready' if all(item['inputStatus'] in ('ready', 'ready_inferred') for item in nna) else 'unknown'),
+                          'nnaOutputStatus': ('unknown' if not configurationKnown else 'not_required' if not nna else
+                              'invalid' if any(item['outputStatus'] == 'invalid' for item in nna) else
+                              'ready' if all(item['value'] is not None for item in nna) else 'missing'),
                           'generalIndicatorCount': len(generalCodes),
                           'generalIndicatorsReady': readyGeneral,
                           'missingGeneralIndicators': missingGeneralIndicators,
                           'strategyInputsReady': strategyInputsReady,
+                          'strategyInputsStatus': ('unknown' if not strategyInputsReady or
+                              any(value is None for value in strategyInputsReady.values()) else 'declared'),
                           'averageAnalysisGenerationTime_ns': average})
             if earlierReceived_ns:
                 items[-1]['paperEarlierReceived_ns'] = earlierReceived_ns
         return items
+
+    def getPaperTestStatus(self, symbols = None, measurement = False):
+        """Compatibility view for the explicitly named paper monitor."""
+        return [row for row in self.getDiagnosticStatus(symbols = symbols)
+                if row['code'].startswith('PAPER_') or (measurement is True
+                    and row['code'] == 'MEASUREMENT_RKLB_ANALYSIS' and row['symbol'] == 'RKLBUSDT')]
 
     def getUpdates(self):
         updates = self.__updates.copy()

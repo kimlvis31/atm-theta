@@ -163,6 +163,7 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
     #[3]: NNA
     nn  = neuralNetworks.get(nnCode, None)
     nna = None
+    inputStatus = 'unknown'
     if nn is not None and getattr(nn, 'getInputs', lambda: None)() is not None:
         from common.neural_networks.features import InputTensorCache, evaluateNNA
         rawTimestamp = _.get('rawTimestamp')
@@ -182,6 +183,7 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
         nSamples = nn.getNKlines()
         if analysisCount < nSamples-1:
             nna = None
+            inputStatus = 'unavailable'
         else:
             kl0 = klines.get(func_gnitt(intervalID = intervalID, timestamp = timestamp, nTicks = -(nSamples-1)), None)
             #[2-1]: Invalid Input
@@ -194,8 +196,10 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
                 kl0[KLINDEX_VOLBASETAKERBUY] is None
                 ): 
                 nna = 0
+                inputStatus = 'unavailable'
             #[2-2]: Valid Input
             else:
+                inputStatus = 'ready'
                 #[2-2-1]: Input Tensor Construction
                 values_raw = []
                 cp_last    = None
@@ -261,6 +265,12 @@ def generate(intervalID, timestamp, klines, neuralNetworks, nnCode, alpha, beta,
     nnaResult = {'NNA':           nna,
                  'analysisCount': analysisCount}
     nnas[timestamp] = nnaResult
+    observer = _.get('diagnosticObserver')
+    if observer is not None:
+        try:
+            observer(nn, inputStatus, 'unknown' if nna is None else 'ready' if math.isfinite(nna) else 'invalid')
+        except Exception:
+            pass
 
     #[5]: Memory Optimization References
     #---nAnalysisToKeep, nKlinesToKeep

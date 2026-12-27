@@ -37,6 +37,19 @@ def _childObserve(channel):
     for value in (2, 4, 6):
         diagnostics.observe('analysis.elapsed_ms', value, trace = diagnostics.trace_id('BTCUSDT', 1),
                             symbol = 'BTCUSDT', account = 'must_not_record')
+    observed = time.time()
+    snapshot = diagnostics.trace_id('status', observed)
+    for batch in range(2):
+        diagnostics.status('analyses', [{'code': 'GENERAL', 'symbol': '1000PEPEUSDT',
+                           'latestOutputTimestamp': observed-60, 'chronologicalStatus': 'current',
+                           'missingGeneralIndicators': ['0_SWING'], 'apiKey': 'must_not_record',
+                           'nnaStatus': [{'key': '0_NNA', 'inputStatus': 'ready', 'outputStatus': 'ready',
+                                          'modelStatus': 'loaded', 'secret': 'must_not_record'}]}],
+                           snapshot=snapshot, batch=batch, batches=2, totalRows=2, observedUtc=observed)
+    diagnostics.evidence('decision_skipped', symbol='BTCUSDT', reason='expired_price', currentPrice=102,
+                         closePrice=100, openTime=observed-60, account='must_not_record')
+    diagnostics.evidence('decision_skipped', symbol='BTCUSDT', reason='expired_price', currentPrice=103,
+                         closePrice=100, openTime=observed-60)
     if not diagnostics.detach():
         raise RuntimeError('final diagnostics not confirmed')
 
@@ -155,6 +168,115 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertNotEqual(trace, diagnostics.trace_id('BTCUSDT', 124))
         self.assertNotEqual(diagnostics.trace_id('BTCUSDT', 123, 'a'),
                             diagnostics.trace_id('BTCUSDT', 123, 'b'))
+
+    def testAnomalyEvidenceIsBoundedRepeatedAndNumericOnly(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        trace = diagnostics.trace_id('BTCUSDT', 1)
+        for opened in range(10):
+            diagnostics.evidence('decision_skipped', trace=trace, worker='a'+trace, symbol='BTCUSDT',
+                                 reason='expired_price', currentPrice=123, closePrice=120,
+                                 openTime=opened, account='private-account', payload={'secret': 1})
+        packets = [p for p in value.channel.queue.packets if p['kind'] == 'evidence']
+        self.assertEqual(len(packets), 1)
+        self.assertEqual(packets[0]['tags']['currentPrice'], 123)
+        self.assertNotIn('private-account', repr(packets))
+        self.assertNotIn('secret', repr(packets))
+        value.flush()
+        packets = [p for p in value.channel.queue.packets if p['kind'] == 'evidence']
+        self.assertEqual([p['repeatCount'] for p in packets], [1, 9])
+        self.assertEqual(packets[-1]['tags']['openTime'], 9)
+        for index in range(260):
+            diagnostics.evidence('anomaly', worker='a'+str(index))
+        self.assertEqual(len(value.evidenceRows), 256)
+        self.assertEqual(value.dropReasons['evidence_capacity'], 4)
+
+    def testStatusCopiesAllowlistedBoundedSnapshots(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        rows = [{'worker': 'opaque', 'virtual': False, 'account': 'private-account',
+                 'positions': {'BTCUSDT': {'tradeStatus': True, 'handlerQueueDepth': 1,
+                                          'evaluation': {'timestamp': 1, 'expired': False},
+                                          'apiKey': 'private-key'}},
+                 'strategyInputsReady': {'strategy': None}, 'generation_ms': float('nan')}]
+        diagnostics.status('accounts', rows)
+        rows[0]['positions']['BTCUSDT']['handlerQueueDepth'] = 999
+        value.flush()
+        packet = [p for p in value.channel.queue.packets if p['kind'] == 'status'][-1]
+        self.assertEqual(packet['rows'][0]['positions']['BTCUSDT']['handlerQueueDepth'], 1)
+        self.assertNotIn('private-', repr(packet))
+        self.assertIsNone(packet['rows'][0]['generation_ms'])
+        diagnostics.status('accounts', [{'worker': 'first'}])
+        diagnostics.status('accounts', [{'worker': 'latest'}])
+        value.flush()
+        packets = [p for p in value.channel.queue.packets if p['kind'] == 'status']
+        self.assertEqual(len(packets), 3)
+        self.assertEqual(packets[-1]['rows'], [{'worker': 'latest'}])
+
+    def testStatusRetainsAllBatchesAndNumericFirstTokens(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        rows = [{'symbol': '1000PEPEUSDT', 'missingGeneralIndicators': ['0_SWING'],
+                 'strategyInputsReady': {'0_strategy': True}} for _ in range(51)]
+        snapshot = diagnostics.trace_id('status', 1)
+        for batch in range(2):
+            diagnostics.status('analyses', rows[batch*50:(batch+1)*50], snapshot=snapshot,
+                               batch=batch, batches=2, totalRows=51, observedUtc=123)
+        value.flush()
+        packets = [p for p in value.channel.queue.packets if p['kind'] == 'status']
+        self.assertEqual(sum(len(p['rows']) for p in packets), 51)
+        self.assertEqual([p['batch'] for p in packets], [0, 1])
+        self.assertTrue(all(p['snapshot'] == snapshot and p['totalRows'] == 51 for p in packets))
+        self.assertEqual(packets[0]['rows'][0]['symbol'], '1000PEPEUSDT')
+        self.assertEqual(packets[0]['rows'][0]['missingGeneralIndicators'], ['0_SWING'])
+        self.assertEqual(packets[0]['rows'][0]['strategyInputsReady'], {'0_strategy': True})
+
+    def testBufferedEvidenceAndStatusPrecedeFinalAndKeepObservationUtc(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        with mock.patch.object(producer.time, 'time', return_value=100):
+            diagnostics.evidence('anomaly', currentPrice=1)
+            diagnostics.evidence('anomaly', currentPrice=2)
+            diagnostics.status('accounts', [{'worker': 'opaque'}], observedUtc=99)
+        with mock.patch.object(producer.time, 'time', return_value=200):
+            finalSequence = value.flush(final=True)
+        packets = value.channel.queue.packets
+        self.assertEqual(packets[-1]['kind'], 'summary')
+        self.assertTrue(packets[-1]['final'])
+        self.assertEqual(packets[-1]['sequence'], finalSequence)
+        self.assertEqual([p['sequence'] for p in packets], sorted(p['sequence'] for p in packets))
+        self.assertEqual([p['utc'] for p in packets if p['kind'] == 'evidence'], [100, 100])
+        self.assertEqual([p['utc'] for p in packets if p['kind'] == 'status'], [99])
+
+    def testEvidenceAndStatusRemainNonblockingAndUnavailableSafe(self):
+        diagnostics.evidence('anomaly', currentPrice=1)
+        diagnostics.status('accounts', [])
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        value.lock.acquire()
+        try:
+            diagnostics.evidence('anomaly', currentPrice=1)
+            diagnostics.status('accounts', [])
+        finally:
+            value.lock.release()
+        self.assertEqual(value.dropReasons['lock_contention'], 2)
+
+    def testEvidenceRetentionSeparatesAnomaliesAndRoutineInactiveSkips(self):
+        value = storage.Storage.__new__(storage.Storage)
+        value._maintain, value._append, value._metadata = mock.Mock(), mock.Mock(return_value='saved'), mock.Mock()
+        value.observedStart = value.observedEnd = 100
+        packet = {'kind': 'evidence', 'name': 'decision_skipped', 'utc': 100,
+                  'repeatCount': 1, 'tags': {'reason': 'expired_price', 'currentPrice': 102, 'closePrice': 100,
+                                            'account': 'must_not_record'}}
+        self.assertTrue(value.write(packet))
+        self.assertEqual(value._append.call_args.args[1], 'abnormal')
+        self.assertNotIn('must_not_record', repr(value._append.call_args))
+        self.assertTrue(value.write(dict(packet, tags={'reason': 'account_stopped'})))
+        self.assertEqual(value._append.call_args.args[1], 'normal')
+        self.assertTrue(value.write({'kind': 'status', 'name': 'accounts', 'utc': 101, 'observedUtc': 101,
+                                     'rows': [{'worker': 'opaque', 'apiKey': 'must_not_record'}]}))
+        self.assertEqual(value._append.call_args.args[1], 'normal')
+        self.assertNotIn('must_not_record', repr(value._append.call_args))
 
     def testAggregationPercentilesThroughputAndBoundedMemory(self):
         channel = _channel({'maxSeries': 8, 'samplesPerSeries': 16, 'recentEvents': 4})
@@ -966,6 +1088,10 @@ class DiagnosticsSpawnTests(unittest.TestCase):
         self.assertEqual(metric['count'], 3)
         self.assertEqual(metric['avg'], 4)
         self.assertEqual(metric['max'], 6)
+        self.assertEqual(len(result['liveStatus']['analyses']), 2)
+        self.assertEqual(result['liveStatus']['coverage']['analyses']['observedBatches'], 2)
+        self.assertEqual(result['liveStatus']['analyses'][0]['nnaStatus'][0]['modelStatus'], 'loaded')
+        self.assertEqual(result['evidenceCounts']['observations'], 2)
         self.assertNotIn('must_not_record', json.dumps(result))
 
     def testCollectorEarlyDeathCannotReportSuccessfulShutdown(self):

@@ -907,6 +907,23 @@ class Accounts:
 
 
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    def getDiagnosticStatus(self, code = None, symbols = None, periodic = False):
+        if (code is not None and type(code) is not str or
+                symbols is not None and (not isinstance(symbols, (tuple, list)) or len(symbols) > 50 or
+                                          any(type(symbol) is not str for symbol in symbols))):
+            return {'result': False, 'message': 'INVALID_DIAGNOSTIC_FILTER'}
+        rows = []
+        for localID, account in self.__accounts.items():
+            if code is not None and code != localID:
+                continue
+            row = account.getDiagnosticStatus(symbols=symbols, periodic=periodic)
+            positions = tuple(row['positions'].items())
+            chunks = max(1, (len(positions)+49)//50)
+            for batch in range(chunks):
+                rows.append(dict(row, positions=dict(positions[batch*50:(batch+1)*50]),
+                                 symbolBatch=batch, symbolBatches=chunks))
+        return {'result': True, 'accounts': rows}
+
     def getPaperTestStatus(self, code = None, symbols = None, allowMixedReadOnly = False):
         """Read only, bounded diagnostics for the three isolated paper test accounts."""
         from copy import deepcopy

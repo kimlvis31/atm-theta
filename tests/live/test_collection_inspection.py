@@ -60,6 +60,34 @@ class CollectionInspectionTests(unittest.TestCase):
         self.assertEqual(second['window']['start'], 10020)
         self.assertEqual(second['window']['end'], 10080)
 
+    def testGeneralLiveStatusDoesNotRequirePaperMonitorOrGateCheckpoint(self):
+        live = {'status': 'partial', 'accounts': [{'worker': 'ahashed'}], 'analyses': [],
+                'coverage': {'accounts': {'complete': True, 'observedRows': 1, 'expectedRows': 1},
+                             'analyses': {'complete': False, 'reason': 'status_not_observed'}}}
+        with mock.patch.object(service, 'inspectDiagnostics', return_value={'status': 'available', 'liveStatus': live}):
+            report = self.inspect(now=10031, legacyPaper=False)
+        service.inspectPaper.assert_not_called()
+        self.assertTrue(report['checkpoint']['advanced'])
+        self.assertEqual(report['status'], 'ok')
+        self.assertEqual(report['live']['status'], 'partial')
+        self.assertEqual(report['paper']['status'], 'not_requested')
+        output = formatReport(report)
+        self.assertIn('Live accounts/analysis: partial', output)
+        self.assertIn('status_not_observed', output)
+
+    def testUnavailableGeneralStatusHasExplicitUnknownCoverage(self):
+        with mock.patch.object(service, 'inspectDiagnostics', return_value={'status': 'unavailable'}):
+            report = self.inspect(now=10031)
+        self.assertEqual(report['live']['status'], 'unavailable')
+        self.assertFalse(report['live']['coverage']['accounts']['complete'])
+        self.assertTrue(report['checkpoint']['advanced'])
+
+    def testDefaultInspectionStillIncludesHistoricalPaperEvidence(self):
+        service.inspectPaper.return_value = {'status': 'ok', 'coverage': {'observedSamples': 1}}
+        report = self.inspect(now=10031)
+        service.inspectPaper.assert_called_once()
+        self.assertEqual(report['paper']['coverage']['observedSamples'], 1)
+
     def testHourlyCheckpointIsIndependentAndClosesAtHour(self):
         self.inspect(now=10031)
         hourly = self.inspect(hourly=True, resumeFrom=3600, now=10931)

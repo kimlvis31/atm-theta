@@ -598,7 +598,8 @@ def inspectPaper(root, start, end):
             raise TypeError
     except Exception as error:
         decisions = {'status': 'unavailable', 'errorType': type(error).__name__}
-    return {'schemaVersion': 1, 'status': 'ok' if coverage['complete'] else 'partial' if observed else 'unavailable',
+    return {'schemaVersion': 1, 'source': 'historical_paper_monitor',
+            'status': 'ok' if coverage['complete'] else 'partial' if observed else 'unavailable',
             'window': {'start': start, 'end': end, 'endExclusive': True}, 'coverage': coverage,
             'accounts': accounts, 'symbols': symbols, 'resources': {key: value.report(observed) for key, value in metrics.items()},
             'latencies': {'unit': 'ms', 'deduplication': 'symbol_latestOutputTimestamp',

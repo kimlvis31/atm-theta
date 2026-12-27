@@ -318,6 +318,35 @@ class LiveOrderReconciliation(unittest.TestCase):
             self.assertTrue(result['complete'])
             self.assertFalse(trackers(manager))
 
+    def test_typed_post_only_rejection_is_shared_by_all_accounts_and_reduce_only_modes(self):
+        for local_id in (LOCAL, 'ATM_PAPER_04', 'OTHER_ACCOUNT'):
+            for reduce_only in (False, True, None):
+                with self.subTest(account=local_id, reduceOnly=reduce_only):
+                    manager, client, _ = fixture(self.current, tracked=False)
+                    setattr(manager, PREFIX+'__binance_client_users', {local_id: {'accountInstance': client}})
+                    setattr(manager, PREFIX+'__binance_activatedAccounts_LocalIDs', {local_id})
+                    client.create = APIError(-5022)
+                    params = dict(symbol=SYMBOL, newClientOrderId=CLIENT, type='LIMIT',
+                                  side='BUY', quantity=2, timeInForce='GTX')
+                    if reduce_only is not None:
+                        params['reduceOnly'] = reduce_only
+                    getattr(manager, PREFIX+'__far_createOrder')(
+                        'TRADEMANAGER', 'CREATE_ID', local_id, SYMBOL, params)
+                    result = manager.ipcA.results[-1]['functionResult']
+                    self.assertEqual(result['failType'], 'ORDERREJECTED')
+                    self.assertEqual(result['errorCode'], -5022)
+                    self.assertFalse(trackers(manager))
+
+    def test_post_only_classification_requires_numeric_code_and_gtx_limit(self):
+        for code, order_type, tif in (('-5022', 'LIMIT', 'GTX'), (-5022, 'LIMIT', 'GTC'),
+                                      (-5022, 'MARKET', 'GTX'), (-2010, 'LIMIT', 'GTX')):
+            manager, client, _ = fixture(self.current, tracked=False)
+            client.create = APIError(code)
+            getattr(manager, PREFIX+'__far_createOrder')('TRADEMANAGER', 'CREATE_ID', LOCAL, SYMBOL,
+                dict(symbol=SYMBOL, newClientOrderId=CLIENT, type=order_type,
+                     side='BUY', quantity=2, timeInForce=tif))
+            self.assertEqual(manager.ipcA.results[-1]['functionResult']['failType'], 'APIERROR')
+
     def test_final_cancel_without_tracker_does_not_close_unrelated_request(self):
         manager, _, _ = fixture(self.current, tracked=False)
         cancel(manager)

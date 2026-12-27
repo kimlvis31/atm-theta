@@ -61,7 +61,10 @@ def _status(value):
     if type(value) is int and 0 <= value <= 7:
         return value
     return value if value in ('ACTIVE', 'INACTIVE', 'RUNNING', 'STOPPED', 'INITIALIZING',
-                             'READY', 'ERROR', 'ANALYZING', 'current', 'stale', 'missing', 'future', 'unknown', 'empty') else None
+                             'READY', 'ERROR', 'ANALYZING', 'CURRENCYNOTFOUND', 'WAITINGTRADING',
+                             'CONFIGNOTFOUND', 'WAITINGSTREAM', 'WAITINGDATAAVAILABLE', 'QUEUED',
+                             'FETCHING', 'INITIALANALYZING',
+                             'current', 'stale', 'missing', 'future', 'unknown', 'empty') else None
 
 
 def analysis_sample(row, symbols):

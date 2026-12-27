@@ -619,8 +619,13 @@ class Account:
         if paperTiming:
             handlerElapsed_ns = time.perf_counter_ns()-handlerStarted_ns
             if self.__diagnostics.enabled():
-                self.__diagnostics.observe('trade_handler_processing_ms', handlerElapsed_ns/1e6)
-                self.__diagnostics.observe('trade_handler_queue_depth', handlerQueueBefore)
+                worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+                self.__diagnostics.observe('trade_handler_processing_ms', handlerElapsed_ns/1e6, worker=worker)
+                self.__diagnostics.observe('trade_handler_queue_depth', handlerQueueBefore, worker=worker)
+                if 250000000 <= handlerElapsed_ns:
+                    paper_timing.slow(self.__localID, 'trade_handler_processing', handlerElapsed_ns,
+                                      handlerQueueBefore, sum(len(p.get('_tradeHandlers') or ()) for p in positions.values()),
+                                      len(positions))
             if 250000000 <= handlerElapsed_ns and self.__legacyPaperTimingEnabled():
                 handlerQueueAfter = sum(len(position.get('_tradeHandlers') or ()) for position in positions.values())
                 self.__logger(message = (f"Paper Test Trade Handler Processing Was Slow.\n"
@@ -1056,9 +1061,7 @@ class Account:
             if expectedResponse or matchedFill is not None:
                 #[2-3-2-1]: Instances
                 fr_fType   = functionResult['failType']
-                if (self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement'
-                        and ocr.get('logicSource') == 'ENTRY' and
-                        ocr['orderParams'].get('type') == 'LIMIT' and
+                if (ocr['orderParams'].get('type') == 'LIMIT' and
                         ocr['orderParams'].get('timeInForce') == 'GTX' and
                         functionResult.get('result') is False and fr_fType == 'APIERROR' and
                         type(functionResult.get('errorCode')) is int and functionResult['errorCode'] == -5022):
@@ -1198,8 +1201,11 @@ class Account:
         attempt = ocr.get('_cancelAttempts', 1) if stage == 'cancel' else ocr['nAttempts']
         if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement' and ocr.get('logicSource') == 'CLEAR':
             attempt = self.__measurementControl().clear_attempts.get(symbol, attempt)
+            episode = getattr(self, '_Account__measurementClearDiagnostics', {}).get(symbol)
+            if episode is not None:
+                episode['after'] = time.time()
         self.__diagnostics.observe('order_response', attempt, **tags)
-        started = ocr.pop('_requestSent_ns', None)
+        started = ocr.get('_requestSentByStage_ns', {}).pop(stage, None)
         if started is not None:
             self.__diagnostics.observe('order_response_ms', (time.perf_counter_ns()-started)/1e6,
                                 trace=trace, symbol=symbol, stage=stage)
@@ -1696,15 +1702,19 @@ class Account:
         for symbol, position in positions.items():
             #[2-1]: Current Price Check
             if position['currentPrice'] is None:
-                if self.__diagnostics.enabled() and position.get('_linearizedAnalyses'):
-                    self.__diagnostics.observe('decision_skipped', symbol=symbol, reason='missing_price')
+                if paperTiming and position.get('_linearizedAnalyses'):
+                    pending = position['_linearizedAnalyses']
+                    paper_timing.skip(self.__localID, symbol, pending[0]['OPENTIME'], 'missing_price', count=len(pending),
+                                      closePrice=pending[0].get('KLINE_CLOSEPRICE'))
                 continue
 
             #[2-2]: Server Data Check
             currency = currencies.get(symbol, None)
             if currency is None or currency['info_server'] is None:
-                if self.__diagnostics.enabled() and position.get('_linearizedAnalyses'):
-                    self.__diagnostics.observe('decision_skipped', symbol=symbol, reason='missing_server_input')
+                if paperTiming and position.get('_linearizedAnalyses'):
+                    pending = position['_linearizedAnalyses']
+                    paper_timing.skip(self.__localID, symbol, pending[0]['OPENTIME'], 'missing_server_input', count=len(pending),
+                                      currentPrice=position['currentPrice'], closePrice=pending[0].get('KLINE_CLOSEPRICE'))
                 continue
 
             #[2-3]: Analysis Handling
@@ -1733,8 +1743,13 @@ class Account:
         if paperTiming:
             elapsed_ns = time.perf_counter_ns()-started_ns
             if self.__diagnostics.enabled():
-                self.__diagnostics.observe('account_analysis_processing_ms', elapsed_ns/1e6)
-                self.__diagnostics.observe('account_analysis_queue_depth', queueBefore)
+                worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+                self.__diagnostics.observe('account_analysis_processing_ms', elapsed_ns/1e6, worker=worker)
+                self.__diagnostics.observe('account_analysis_queue_depth', queueBefore, worker=worker)
+                if 250000000 <= elapsed_ns:
+                    paper_timing.slow(self.__localID, 'account_analysis_processing', elapsed_ns, queueBefore,
+                                      sum(len(p.get('_linearizedAnalyses') or ()) for p in positions.values()),
+                                      resultsProcessed, symbol=slowestSymbol, max_ns=slowestElapsed_ns)
             if 250000000 <= elapsed_ns and self.__legacyPaperTimingEnabled():
                 queueAfter = sum(len(position.get('_linearizedAnalyses') or ()) for position in positions.values())
                 self.__logger(message = (f"Paper Test Analysis Result Processing Was Slow.\n"
@@ -1766,7 +1781,8 @@ class Account:
         #[2]: Trade Configuraion Check
         if tc is None: 
             if self.__paperTimingEnabled():
-                paper_timing.skip(lID, symbol, la['OPENTIME'], 'missing_configuration')
+                paper_timing.skip(lID, symbol, la['OPENTIME'], 'missing_configuration',
+                                  currentPrice=position['currentPrice'], closePrice=la.get('KLINE_CLOSEPRICE'))
             return
 
         #[3]: Analysis Result Expiration Check (Whether this was historical / current)
@@ -1779,7 +1795,8 @@ class Account:
         tsInterval_next = func_gnitt(intervalID = KLINTERVAL, timestamp = t_current_s, nTicks =  1)
         ar_expired = priceExpired or la_openTime not in (tsInterval_prev, tsInterval_this, tsInterval_next)
         if ar_expired and self.__paperTimingEnabled():
-            details = {'delay_ms': (t_current_s-la_openTime-KLINTERVAL_S)*1000}
+            details = {'delay_ms': (t_current_s-la_openTime-KLINTERVAL_S)*1000,
+                       'currentPrice': position['currentPrice'], 'closePrice': la_cp}
             if la_cp is None:
                 paper_timing.skip(lID, symbol, la_openTime, 'expired_missing_close', **details)
             elif priceExpired:
@@ -1805,6 +1822,7 @@ class Account:
         checkpoint = getattr(self, '_Account__paperDecisionTiming', None) if not ar_expired else None
         diagnosticTiming = self.__diagnostics.enabled()
         diagnosticTrace = None
+        diagnosticWorker = 'a'+self.__diagnostics.trace_id('account', lID) if diagnosticTiming else None
         if diagnosticTiming:
             diagnosticTrace = (checkpoint[0][4] if checkpoint is not None else
                                self.__diagnostics.trace_id(symbol, la_openTime, position.get('currencyAnalysisCode')))
@@ -1827,12 +1845,14 @@ class Account:
                 elapsed_ms = (strategyEnded_ns-strategyStarted_ns)/1e6
                 self.__diagnostics.observe('strategy_evaluation_ms', elapsed_ms,
                                     trace=diagnosticTrace, symbol=symbol,
-                                    code=tc.get('strategyType'), stage='expired' if ar_expired else 'current')
+                                    worker=diagnosticWorker, code=tc.get('strategyType'), stage='expired' if ar_expired else 'current')
                 if elapsed_ms >= 250:
-                    self.__diagnostics.observe('strategy_evaluation_slow', symbol=symbol, code=tc.get('strategyType'))
+                    self.__diagnostics.observe('strategy_evaluation_slow', worker=diagnosticWorker, symbol=symbol, code=tc.get('strategyType'))
+                    self.__diagnostics.evidence('strategy_evaluation_slow', trace=diagnosticTrace, worker=diagnosticWorker,
+                                                symbol=symbol, openTime=la_openTime, elapsed_ms=elapsed_ms)
         except Exception as e:
             if diagnosticTiming:
-                self.__diagnostics.observe('strategy_evaluation_error', symbol=symbol, reason=type(e).__name__)
+                self.__diagnostics.observe('strategy_evaluation_error', worker=diagnosticWorker, symbol=symbol, reason=type(e).__name__)
                 if not position.get('_diagnosticStrategyFailed'):
                     position['_diagnosticStrategyFailed'] = True
                     self.__diagnostics.incident('strategy_evaluation_failed', symbol=symbol)
@@ -1847,13 +1867,29 @@ class Account:
                           color   = 'light_red')
             return
 
+        if not hasattr(self, '_Account__strategyEvaluations'):
+            self.__strategyEvaluations = dict()
+        self.__strategyEvaluations.pop(symbol, None)
+        self.__strategyEvaluations[symbol] = {'configuration': position['tradeConfigurationCode'],
+                                              'timestamp': la_openTime, 'evaluatedAt': time.time()}
+        if ar_expired:
+            self.__strategyEvaluations[symbol]['expired'] = True
+        if not hasattr(self, '_Account__strategyHandlerCounts'):
+            self.__strategyHandlerCounts = dict()
+        self.__strategyHandlerCounts.pop(symbol, None)
+        self.__strategyHandlerCounts[symbol] = len(tradeHandlers) if isinstance(tradeHandlers, (list, tuple)) else None
+        if len(self.__strategyHandlerCounts) > 4096:
+            self.__strategyHandlerCounts.pop(next(iter(self.__strategyHandlerCounts)))
+        if len(self.__strategyEvaluations) > 4096:
+            self.__strategyEvaluations.pop(next(iter(self.__strategyEvaluations)))
+
         if (not ar_expired and getattr(self, '_Account__accountType', None) == ACCOUNT_TYPE_VIRTUAL and
             lID in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
             if not hasattr(self, '_Account__paperStrategyEvaluations'):
                 self.__paperStrategyEvaluations = dict()
-            self.__paperStrategyEvaluations[symbol] = {'configuration': position['tradeConfigurationCode'],
-                                                       'timestamp':     la_openTime,
-                                                       'evaluatedAt':   time.time()}
+            self.__paperStrategyEvaluations[symbol] = self.__strategyEvaluations[symbol]
+            if len(self.__paperStrategyEvaluations) > 4096:
+                self.__paperStrategyEvaluations.pop(next(iter(self.__paperStrategyEvaluations)))
 
         #[5]: Control Tracker Persistence
         #---[5-2]: Control Tracker Save (If Not Based On Expired Linearized Analysis Result)
@@ -1874,11 +1910,13 @@ class Account:
         if ar_expired:                  return
         if not self.__tradeStatus:
             if diagnosticTiming:
-                self.__diagnostics.observe('decision_skipped', symbol=symbol, reason='account_stopped')
+                paper_timing.skip(lID, symbol, la_openTime, 'account_stopped',
+                                  currentPrice=position['currentPrice'], closePrice=la_cp)
             return
         if not position['tradeStatus']:
             if diagnosticTiming:
-                self.__diagnostics.observe('decision_skipped', symbol=symbol, reason='position_stopped')
+                paper_timing.skip(lID, symbol, la_openTime, 'position_stopped',
+                                  currentPrice=position['currentPrice'], closePrice=la_cp)
             return
 
         #[7]: Update Trade Handlers
@@ -2514,7 +2552,7 @@ class Account:
         ocr['tradeConfigurationCode'] = position['tradeConfigurationCode']
         position['_orderCreationRequest'] = ocr
         if self.__diagnostics.enabled():
-            ocr['_requestSent_ns'] = time.perf_counter_ns()
+            ocr['_requestSentByStage_ns'] = {'create': time.perf_counter_ns()}
             self.__orderDiagnosticTrace(ocr, symbol)
             if self.__measurementPaperEnabled() and strategyID == 'two_symbol_measurement' and logicSource == 'CLEAR':
                 guard = self.__measurementControl()
@@ -2576,7 +2614,7 @@ class Account:
         ocr['lastRequestReceived']             = False
         ocr['nAttempts']                      += 1
         if self.__diagnostics.enabled():
-            ocr['_requestSent_ns'] = time.perf_counter_ns()
+            ocr['_requestSentByStage_ns'] = {'create': time.perf_counter_ns()}
             self.__diagnostics.observe('order_retry', ocr['nAttempts'], trace=self.__orderDiagnosticTrace(ocr, symbol),
                                        symbol=symbol, stage='create', code=ocr['logicSource'],
                                        reason=ocr.get('_retryReason', 'confirmed_rejection'))
@@ -2706,7 +2744,8 @@ class Account:
             if self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
                 self.__measurementControl().lock('virtual_cancel_attempt_limit')
             if self.__diagnostics.enabled():
-                self.__diagnostics.incident('order_retry_limit', symbol=symbol, stage='cancel')
+                self.__diagnostics.incident('order_retry_limit', trace=self.__orderDiagnosticTrace(ocr, symbol),
+                                            symbol=symbol, stage='cancel')
             return False
 
         if ocr is not None and self.__measurementPaperEnabled() and ocr.get('strategyID') == 'two_symbol_measurement':
@@ -2728,7 +2767,7 @@ class Account:
         #[3]: Cancellation Request Dispatch
         ocr['_cancelAttempts'] = ocr.get('_cancelAttempts', 0)+1
         if self.__diagnostics.enabled():
-            ocr['_requestSent_ns'] = time.perf_counter_ns()
+            ocr.setdefault('_requestSentByStage_ns', {})['cancel'] = time.perf_counter_ns()
             self.__diagnostics.observe('order_request' if retryAfter is None else 'order_retry',
                                 ocr['_cancelAttempts'], trace=self.__orderDiagnosticTrace(ocr, symbol), symbol=symbol, stage='cancel')
         if ocr.get('createDispatchID') is None:
@@ -2825,6 +2864,9 @@ class Account:
             if ocr_result['result']:
                 #[3-1-2-1]: Trade Result Interpretation
                 if quantity_delta_filled != 0 and ocr_orderResult['averagePrice'] is not None:
+                    if self.__diagnostics.enabled():
+                        self.__diagnostics.observe('order_account_fill', trace=self.__orderDiagnosticTrace(ocr, symbol),
+                                                   symbol=symbol, stage=ocr_orderResult['status'], code=ocr['logicSource'])
                     #[3-1-2-1-1]: Quantity
                     quantity_new_ocr      = round(position['quantity']+quantity_delta_filled,  precisions['quantity'])
                     quantity_dirDelta_ocr = round(abs(quantity_new_ocr)-abs(position['quantity']), precisions['quantity'])
@@ -3080,7 +3122,6 @@ class Account:
             if ((ocrHandler[1] in ('ORDERSTATEUNKNOWN', 'DUPLICATECLIENTORDERID', 'UNKNOWNSTATE', 'CLEAR_UNCONFIRMED')
                     or uncertainCreation or uncertainCancellation)
                     and ocr.get('tradeHandlerID') is not None and ocr.get('forceClearRID') is None
-                    and ocr.get('strategyID') != 'two_symbol_measurement'
                     and not self.__manualSettlementConfirmed(symbol, quantity_new)):
                 # Preserve normal OCR termination while retaining a symbol
                 # lock and the original identity for authoritative recovery.
@@ -3193,7 +3234,12 @@ class Account:
         self.__recoverClearSafety(symbol, quantity_new)
         if quantity_new == 0 and self.__diagnostics.enabled():
             episodes = getattr(self, '_Account__measurementClearDiagnostics', None)
+            snapshot = getattr(self, '_Account__orderSnapshot', None)
             if (episodes is not None and symbol in episodes and position['_orderCreationRequest'] is None
+                    and position.get('_uncertainOrder') is None and snapshot is not None
+                    and self.__freshSnapshot(time.time(), snapshot['started'], snapshot['completed'],
+                                            episodes[symbol].get('after', time.time()))
+                    and snapshot['quantities'].get(symbol) == 0
                     and not self.__measurementControl().uncertain):
                 episode = episodes.pop(symbol)
                 tags = dict(trace=episode['trace'], symbol=symbol, stage='clear', reason='confirmed_flat')
@@ -3488,13 +3534,15 @@ class Account:
         position = self.__positions[symbol]
         if position['currencyAnalysisCode'] != currencyAnalysisCode:
             if self.__diagnostics.enabled():
-                self.__diagnostics.observe('decision_skipped', symbol=symbol, code=currencyAnalysisCode, reason='configuration_mismatch')
+                paper_timing.skip(self.__localID, symbol, (linearizedAnalysis or {}).get('OPENTIME'), 'configuration_mismatch',
+                                  currentPrice=position.get('currentPrice'), closePrice=(linearizedAnalysis or {}).get('KLINE_CLOSEPRICE'))
             return
         
         #[2]: Position Trade Status Check
         if not position['tradeStatus']:
             if self.__diagnostics.enabled():
-                self.__diagnostics.observe('decision_skipped', symbol=symbol, reason='position_stopped')
+                paper_timing.skip(self.__localID, symbol, (linearizedAnalysis or {}).get('OPENTIME'), 'position_stopped',
+                                  currentPrice=position.get('currentPrice'), closePrice=(linearizedAnalysis or {}).get('KLINE_CLOSEPRICE'))
             return
 
         #[3]: Update Linearized Analyses Buffer
@@ -3531,7 +3579,51 @@ class Account:
             getattr(self, '_Account__localID', None) not in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
             return None
         evaluation = getattr(self, '_Account__paperStrategyEvaluations', {}).get(symbol)
+        return None if evaluation is None else {key: evaluation[key] for key in ('configuration', 'timestamp', 'evaluatedAt')}
+
+    def getStrategyEvaluation(self, symbol):
+        evaluation = getattr(self, '_Account__strategyEvaluations', {}).get(symbol)
         return None if evaluation is None else evaluation.copy()
+
+    def getDiagnosticStatus(self, symbols = None, periodic = False):
+        positions = self.__positions
+        selected = tuple(positions) if symbols is None else tuple(s for s in symbols if s in positions)
+        rows = {}
+        unconfigured = 0
+        for symbol in selected:
+            position = positions[symbol]
+            configuration = self.__tradeConfigurations_loaded.get(position.get('tradeConfigurationCode')) or {}
+            evaluation = self.getStrategyEvaluation(symbol)
+            idle = (not position.get('currencyAnalysisCode') and not configuration and
+                    not position.get('tradeConfigurationCode') and not position.get('tradeStatus') and
+                    not position.get('tradable') and not position.get('allocatedBalance') and
+                    not position.get('quantity') and not position.get('openOrderInitialMargin') and
+                    position.get('_openOrderFirstDetected_ns') is None and
+                    not position.get('_linearizedAnalyses') and not position.get('_tradeHandlers') and
+                    position.get('_orderCreationRequest') is None and position.get('_uncertainOrder') is None and
+                    position.get('tradeControlTracker', {}).get('clearSafety') is None and evaluation is None and
+                    position.get('_marginTypeControlRequest') is None and position.get('_leverageControlRequest') is None)
+            if idle:
+                unconfigured += 1
+                if periodic:
+                    continue
+            rows[symbol] = {'tradeStatus': position.get('tradeStatus'),
+                            'code': position.get('currencyAnalysisCode'),
+                            'strategyType': configuration.get('strategyType'),
+                            'teff_functionType': configuration.get('teff_functionType'),
+                            'hasCurrentPrice': position.get('currentPrice') is not None,
+                            'analysisQueueDepth': len(position.get('_linearizedAnalyses') or ()),
+                            'handlerQueueDepth': len(position.get('_tradeHandlers') or ())}
+            rows[symbol]['handlerCount'] = getattr(self, '_Account__strategyHandlerCounts', {}).get(symbol)
+            rows[symbol].update(orderPending=position.get('_orderCreationRequest') is not None,
+                                 orderUncertain=position.get('_uncertainOrder') is not None,
+                                 clearPending=position.get('tradeControlTracker', {}).get('clearSafety') is not None)
+            rows[symbol]['evaluation'] = (None if evaluation is None else
+                                          {**{key: evaluation[key] for key in ('timestamp', 'evaluatedAt')},
+                                           'expired': evaluation.get('expired', False)})
+        return {'worker': 'a'+self.__diagnostics.trace_id('account', self.__localID),
+                'virtual': self.isVirtual(), 'tradeStatus': self.__tradeStatus, 'positions': rows,
+                'omittedSymbolCount': 0, 'totalSymbolCount': len(selected), 'unconfiguredSymbolCount': unconfigured}
 
     def verifyPassword(self, password):
         #[1]: Password Check
@@ -3815,7 +3907,7 @@ class Account:
         ownTimingRound = diagnosticStarted_ns is not None and not paper_timing.has_round(self.__localID)
         if ownTimingRound:
             paper_timing.begin(self.__localID, diagnosticStarted_ns, diagnosticStarted_ns, diagnosticStarted_ns, (),
-                               legacy=self.__legacyPaperTimingEnabled())
+                               legacy=self.__legacyPaperTimingEnabled(), timer=False)
             paper_timing.update(self.__localID)
         try:
             self.__update(assets = assets_pp, positions = positions_pp)

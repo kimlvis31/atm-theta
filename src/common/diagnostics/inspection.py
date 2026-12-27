@@ -1,10 +1,190 @@
 """Read-only, JSON-safe inspection shared by CLI and future GUI clients."""
 import json
+import math
 import re
 from pathlib import Path
 
 
 _RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
+
+
+class LiveStatusAccumulator:
+    """Keep complete latest snapshot batches, independent of file scan order."""
+    def __init__(self):
+        self.sources = {}
+        self.truncated = False
+
+    def feed(self, packet, run):
+        name = packet.get('name')
+        if name not in ('accounts', 'analyses'):
+            return
+        observed = packet.get('observedUtc', packet.get('utc'))
+        sequence = packet.get('sequence', 0)
+        batch, batches = packet.get('batch', 0), packet.get('batches', 1)
+        if (type(observed) not in (int, float) or not math.isfinite(observed) or
+                type(sequence) is not int or type(batch) is not int or type(batches) is not int or
+                not 0 <= batch < batches <= 256):
+            self.truncated = True
+            return
+        key = (packet.get('process'), name)
+        source = self.sources.get(key)
+        producer = (run, packet.get('instance'))
+        sameProducer = source is not None and source['producer'] == producer
+        if source is not None and not sameProducer and observed < source['observedUtc']:
+            return
+        identity = packet.get('snapshot') or (observed,)
+        if sameProducer and source['snapshot'] != identity and sequence < source['sequence'] and observed > source['observedUtc']:
+            # Hour filenames follow wall time; a backward clock change can make
+            # a later sequence appear earlier in the file scan.
+            source['clockChanged'] = True
+        if source is None or not sameProducer or source['snapshot'] != identity and sequence > source['sequence']:
+            if source is None and len(self.sources) >= 256:
+                self.truncated = True
+                return
+            source = self.sources[key] = {'snapshot': identity, 'observedUtc': observed, 'sequence': sequence,
+                                          'batches': batches, 'parts': {}, 'totalRows': packet.get('totalRows'),
+                                          'clockChanged': source is not None and observed < source['observedUtc'],
+                                          'producer': producer,
+                                          'run': run, 'process': packet.get('process'), 'omittedRows': 0,
+                                          'previousParts': source['parts'] if sameProducer else {},
+                                          'previousObservedUtc': source['observedUtc'] if sameProducer else None}
+        if source['snapshot'] != identity:
+            return
+        if batch not in source['parts'] or sequence > source['parts'][batch][0]:
+            source['parts'][batch] = (sequence, packet.get('rows', [])[:50])
+        source['sequence'] = max(sequence, source['sequence'])
+        source['omittedRows'] += packet.get('omittedRows', 0)
+
+    def result(self, end):
+        result = {'status': 'available', 'accounts': [], 'analyses': [], 'coverage': {}, 'counts': {},
+                  'asOf': end, 'semantics': 'latest observed requested-window snapshot; not current health'}
+        for name in ('accounts', 'analyses'):
+            candidates = [source for key, source in self.sources.items() if key[-1] == name]
+            source = max(candidates, key=lambda row: (row['observedUtc'], row['sequence']), default=None)
+            if source is None:
+                result['coverage'][name] = {'status': 'unavailable', 'reason': 'no_status_snapshot_in_requested_window'}
+                result['status'] = 'partial'
+                continue
+            rows = [row for batch in sorted(source['parts']) for row in source['parts'][batch][1]]
+            complete = (len(source['parts']) == source['batches'] and not source['omittedRows'] and
+                        (source['totalRows'] is None or source['totalRows'] == len(rows)))
+            coverage = {'status': 'available' if complete else 'partial', 'observedUtc': source['observedUtc'],
+                         'ageAtWindowEnd_s': end-source['observedUtc'], 'expectedBatches': source['batches'],
+                         'observedBatches': len(source['parts']), 'expectedRows': source['totalRows'],
+                         'observedRows': len(rows), 'omittedRows': source['omittedRows'],
+                         'clockChanged': source['clockChanged'], 'run': source['run']}
+            result['coverage'][name] = coverage
+            result['counts'][name+'Rows'] = len(rows)
+            if not complete or source['clockChanged'] or end-source['observedUtc'] > 90:
+                result['status'] = 'partial'
+                coverage['reason'] = ('snapshot_clock_changed' if source['clockChanged'] else
+                                      'status_snapshot_stale' if end-source['observedUtc'] > 90 else 'snapshot_batches_incomplete')
+            if name == 'accounts':
+                accounts = {}
+                previous = {}
+                for _, earlierRows in source['previousParts'].values():
+                    for earlier in earlierRows:
+                        previous.setdefault(earlier.get('worker'), {}).update(earlier.get('positions', {}))
+                for original in rows:
+                    worker = original.get('worker')
+                    row = accounts.setdefault(worker, {**original, 'positions': {}, 'observedSymbolBatches': []})
+                    row['positions'].update(original.get('positions', {}))
+                    row['observedSymbolBatches'].append(original.get('symbolBatch', 0))
+                for row in accounts.values():
+                    if len(set(row['observedSymbolBatches'])) != row.get('symbolBatches', 1):
+                        result['status'] = coverage['status'] = 'partial'
+                        coverage['reason'] = 'account_symbol_batches_incomplete'
+                    for symbol, position in row['positions'].items():
+                        evaluation = position.get('evaluation')
+                        position['evaluationStatus'] = ('not_observed' if evaluation is None else
+                                                         'expired_evaluation' if evaluation.get('expired') else 'evaluated')
+                        position['processingStatus'] = ('queued' if position.get('analysisQueueDepth', 0) else
+                                                         'idle_observed' if evaluation is not None else 'unknown')
+                        earlier = previous.get(row.get('worker'), {}).get(symbol)
+                        position['previousSnapshotObservedUtc'] = source['previousObservedUtc']
+                        position['evaluationChangedSincePreviousSnapshot'] = (None if earlier is None else
+                            earlier.get('evaluation') != evaluation)
+                        position['queuePersistedAcrossSnapshots'] = (None if earlier is None else
+                            bool(position.get('analysisQueueDepth') and earlier.get('analysisQueueDepth')))
+                result[name] = list(accounts.values())
+                result['counts']['accounts'] = len(accounts)
+                result['counts']['positions'] = sum(len(row['positions']) for row in accounts.values())
+            else:
+                for row in rows:
+                    received = row.get('lastReceived')
+                    row['expectedCloseAgeAtSnapshot_s'] = source['observedUtc']-received-60 if type(received) in (int, float) else None
+                    row['receivalStatus'] = row.get('chronologicalStatus', 'unknown')
+                    if row.get('nnaStatusOmitted', 0) or row.get('strategyInputsOmitted', 0):
+                        result['status'] = coverage['status'] = 'partial'
+                        coverage['reason'] = 'readiness_detail_truncated'
+                result[name] = rows
+        analyses = {(row.get('symbol'), row.get('code')): row for row in result['analyses']}
+        for account in result['accounts']:
+            for symbol, position in account.get('positions', {}).items():
+                analysis = analyses.get((symbol, position.get('code')))
+                output = (analysis or {}).get('latestOutputTimestamp')
+                evaluation = position.get('evaluation') or {}
+                evaluated = evaluation.get('timestamp')
+                pending = type(output) in (int, float) and (evaluated is None or output > evaluated)
+                position['latestOutputTimestamp'] = output
+                position['evaluationLag_s'] = output-evaluated if type(output) in (int, float) and type(evaluated) in (int, float) else None
+                if position.get('orderUncertain'):
+                    position['processingStatus'] = 'order_uncertain'
+                elif position.get('clearPending'):
+                    position['processingStatus'] = 'clear_pending'
+                elif position.get('orderPending'):
+                    position['processingStatus'] = 'order_pending'
+                elif not account.get('tradeStatus') or not position.get('tradeStatus'):
+                    position['processingStatus'] = 'trading_inactive'
+                elif pending:
+                    stalled = position.get('queuePersistedAcrossSnapshots') and position.get('evaluationChangedSincePreviousSnapshot') is False
+                    position['processingStatus'] = 'queue_stall_observed' if stalled else 'latest_output_not_evaluated'
+                elif evaluation and position.get('handlerCount') == 0:
+                    position['processingStatus'] = 'evaluated_no_signal'
+        summary = {'accounts': len(result['accounts']), 'positions': 0, 'evaluated': 0, 'notEvaluated': 0,
+                   'queueStalls': 0, 'pendingOrders': 0, 'uncertainOrders': 0, 'pendingClears': 0,
+                   'inactive': 0, 'noSignal': 0, 'missingPrice': 0, 'latestOutputNotEvaluated': 0,
+                   'totalSymbols': 0, 'unconfiguredSymbols': 0}
+        summaries = []
+        def priority(position):
+            status = position.get('processingStatus')
+            return (0 if position.get('orderUncertain') else 1 if status == 'queue_stall_observed' else
+                    2 if status == 'latest_output_not_evaluated' else 3 if position.get('clearPending') else
+                    4 if not position.get('hasCurrentPrice', True) else 5)
+        for account in result['accounts']:
+            positions = account.get('positions', {})
+            summary['positions'] += len(positions)
+            summary['totalSymbols'] += account.get('totalSymbolCount', len(positions))
+            summary['unconfiguredSymbols'] += account.get('unconfiguredSymbolCount', 0)
+            flags = {'pendingOrders': sum(bool(row.get('orderPending')) for row in positions.values()),
+                     'uncertainOrders': sum(bool(row.get('orderUncertain')) for row in positions.values()),
+                     'pendingClears': sum(bool(row.get('clearPending')) for row in positions.values()),
+                     'queueStalls': sum(row.get('processingStatus') == 'queue_stall_observed' for row in positions.values()),
+                     'latestOutputNotEvaluated': sum(row.get('processingStatus') == 'latest_output_not_evaluated' for row in positions.values()),
+                     'inactive': sum(row.get('processingStatus') == 'trading_inactive' for row in positions.values()),
+                     'noSignal': sum(row.get('processingStatus') == 'evaluated_no_signal' for row in positions.values()),
+                     'missingPrice': sum(row.get('hasCurrentPrice') is False for row in positions.values()),
+                     'evaluated': sum(row.get('evaluation') is not None for row in positions.values()),
+                     'notEvaluated': sum(row.get('evaluation') is None for row in positions.values())}
+            for key, value in flags.items():
+                summary[key] += value
+            summaries.append({'worker': account.get('worker'), 'virtual': account.get('virtual'),
+                              'tradeStatus': account.get('tradeStatus'), 'positions': len(positions),
+                              'totalSymbols': account.get('totalSymbolCount', len(positions)),
+                              'unconfiguredSymbols': account.get('unconfiguredSymbolCount', 0), **flags})
+            account['positions'] = dict(sorted(positions.items(), key=lambda item: (priority(item[1]), item[0])))
+        result['accounts'].sort(key=lambda row: min((priority(p) for p in row.get('positions', {}).values()), default=6))
+        result['analyses'].sort(key=lambda row: (row.get('chronologicalStatus') == 'current', row.get('symbol') or ''))
+        summaries.sort(key=lambda row: (-row['uncertainOrders'], -row['queueStalls'], -row['latestOutputNotEvaluated'],
+                                        -row['pendingClears'], -row['missingPrice']))
+        result['summary'], result['accountSummary'] = summary, summaries
+        if not self.sources:
+            result['status'] = 'unavailable'
+        if self.truncated:
+            result['status'], result['truncated'] = 'partial', True
+        for coverage in result['coverage'].values():
+            coverage['complete'] = coverage.get('status') == 'available' and not coverage.get('reason')
+        return result
 
 
 class FrequencyAccumulator:

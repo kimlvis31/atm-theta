@@ -247,6 +247,20 @@ class PaperCancelRaceTests(unittest.TestCase):
         state.account._Account__ipcA = ActualIPC()
         return state
 
+    def test_virtual_crossing_rejection_has_common_numeric_code_for_every_account(self):
+        for local_id in (LOCAL, 'ATM_PAPER_04', 'ARBITRARY_ACCOUNT'):
+            state = self.make()
+            state.virtual._VirtualAccount__localID = local_id
+            state.virtual._VirtualAccount__requests['order_creation'].append(dict(
+                requestID='SYNTHETIC_CREATE', positionSymbol=SYMBOL,
+                orderParams=dict(deepcopy(state.ocr['orderParams']), newClientOrderId=CLIENT)))
+            inputs = state.virtual._VirtualAccount__handle_requests_order_creation.__func__.__globals__['random']
+            inputs.cancellations = 1
+            response, request_id = state.virtual._VirtualAccount__handle_requests_order_creation()[0]
+            self.assertEqual(response['failType'], 'ORDERREJECTED')
+            self.assertEqual(response['errorCode'], -5022)
+            self.assertEqual(request_id, 'SYNTHETIC_CREATE')
+
     def test_baseline_reproduces_logged_cancel_fill_race(self):
         outcome = race(self.make(self.Before))
         print(json.dumps({'event': 'paper_cancel_baseline_reproduction', 'revision': BASELINE,

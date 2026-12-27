@@ -33,8 +33,9 @@ _rounds = {}
 _omissions = {}
 OMISSION_REASONS = ('missing_configuration', 'expired_missing_close', 'expired_price', 'expired_time',
                     'missing_timing', 'missing_round', 'queued_after_round_start', 'invalid_chronology',
-                    'missing_price', 'missing_server_input', 'account_stopped', 'position_stopped')
-OMISSION_FIELDS = ('deviation', 'delay_ms', 'queued_after_start_ms')
+                    'missing_price', 'missing_server_input', 'account_stopped', 'position_stopped',
+                    'configuration_mismatch')
+OMISSION_FIELDS = ('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'queued_after_start_ms', 'count')
 _EVIDENCE_LIMIT = 8
 
 
@@ -42,8 +43,16 @@ _EVIDENCE_LIMIT = 8
 def skip(account, symbol, opened, reason, **details):
     if reason not in OMISSION_REASONS:
         return
+    row = {'symbol': symbol, 'openTime': opened, 'reason': reason}
+    for name in OMISSION_FIELDS:
+        value = details.get(name)
+        if type(value) in (int, float) and math.isfinite(value):
+            row[name] = value
     if diagnostics.enabled():
-        diagnostics.observe('decision_skipped', trace=diagnostics.trace_id(symbol, opened), symbol=symbol, reason=reason)
+        trace = diagnostics.trace_id(symbol, opened)
+        worker = 'a'+diagnostics.trace_id('account', account)
+        diagnostics.observe('decision_skipped', trace=trace, worker=worker, symbol=symbol, reason=reason)
+        diagnostics.evidence('decision_skipped', trace=trace, worker=worker, **row)
     if not _rounds.get(account, {}).get('legacy', account in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')):
         return
     state = _omissions.setdefault(account, {'counts': {}, 'evidence': [], 'omitted': 0})
@@ -51,12 +60,15 @@ def skip(account, symbol, opened, reason, **details):
     if len(state['evidence']) >= _EVIDENCE_LIMIT:
         state['omitted'] += 1
         return
-    row = {'symbol': symbol, 'openTime': opened, 'reason': reason}
-    for name in OMISSION_FIELDS:
-        value = details.get(name)
-        if type(value) in (int, float) and math.isfinite(value):
-            row[name] = value
     state['evidence'].append(row)
+
+
+@_isolated
+def slow(account, stage, elapsed_ns, before, after, count, symbol=None, max_ns=0):
+    if diagnostics.enabled() and elapsed_ns >= 250000000:
+        diagnostics.evidence(stage+'_slow', worker='a'+diagnostics.trace_id('account', account),
+                             symbol=symbol, elapsed_ms=elapsed_ns/1e6, before=before,
+                             after=after, count=count, max_ms=max_ns/1e6)
 
 
 @_isolated
@@ -92,11 +104,12 @@ def reset(account, symbol):
 
 
 @_isolated
-def begin(account, deadline, started, snapshot, previous, legacy=None):
+def begin(account, deadline, started, snapshot, previous, legacy=None, timer=True):
     if legacy is None:
         legacy = account in ('ATM_PAPER_01', 'ATM_PAPER_02', 'ATM_PAPER_03')
     _rounds[account] = {'deadline': int(deadline), 'started': started,
-                        'snapshot': snapshot, 'previous': tuple(previous), 'rows': [], 'legacy': legacy}
+                        'snapshot': snapshot, 'previous': tuple(previous), 'rows': [], 'legacy': legacy,
+                        'timer': timer}
 
 
 def has_round(account):
@@ -138,19 +151,16 @@ def decision(checkpoint, strategy_start, strategy_end):
     total = strategy_end-received
     if diagnostic:
         trace = trace or diagnostics.trace_id(symbol, opened)
-        # TM receipt and these checkpoints share the process monotonic clock.
-        # Real account updates are event-driven: do not invent a timer wait.
-        if not sampled and not legacy:
-            if total >= 0:
-                diagnostics.observe('tm_to_decision_ms', total/1e6, trace=trace, symbol=symbol)
-            return
+    tags = {'trace': trace, 'symbol': symbol, 'worker': 'a'+diagnostics.trace_id('account', account)} if diagnostic else {}
     deadline, started = state['deadline'], state['started']
     # The queue may have arrived after this timer round began. Such an event
     # has no valid sequential timer attribution and is deliberately unmeasured.
-    if not received <= queued <= started <= state['snapshot'] <= state['update'] <= state['handling'] <= popped <= strategy_start <= strategy_end:
+    ordered = (received <= queued <= popped <= strategy_start <= strategy_end and
+               started <= state['snapshot'] <= state['update'] <= state['handling'] <= popped)
+    if not ordered or state['timer'] and queued > started:
         if diagnostic and total >= 0:
-            diagnostics.observe('tm_to_decision_ms', total/1e6, trace=trace, symbol=symbol)
-        reason = 'queued_after_round_start' if queued > started else 'invalid_chronology'
+            diagnostics.observe('tm_to_decision_ms', total/1e6, **tags)
+        reason = 'queued_after_round_start' if state['timer'] and queued > started else 'invalid_chronology'
         skip(account, symbol, opened, reason, queued_after_start_ms=max(0, queued-started)/1e6)
         return
     before_due = max(0, min(deadline, started) - queued)
@@ -158,14 +168,18 @@ def decision(checkpoint, strategy_start, strategy_end):
     if diagnostic:
         if sampled:
             diagnostics.observe_many(('tm_to_decision_ms', 'tm_to_queue_ms', 'queue_to_decision_ms',
-                                      'account_timer_wait_ms', 'account_timer_late_ms', 'account_prior_updates_ms',
-                                      'account_snapshot_preprocess_ms', 'account_update_to_handling_ms'),
+                                      'account_wait_before_processing_ms', 'account_prior_updates_ms',
+                                      'account_snapshot_preprocess_ms', 'account_update_to_handling_ms',
+                                      'account_handling_to_pop_ms', 'account_pop_to_strategy_ms'),
                                      (total/1e6, (queued-received)/1e6, (strategy_start-queued)/1e6,
-                                      before_due/1e6, after_due/1e6, (state['snapshot']-started)/1e6,
-                                      (state['update']-state['snapshot'])/1e6, (state['handling']-state['update'])/1e6),
-                                     trace=trace, symbol=symbol)
+                                      max(0, started-queued)/1e6, (state['snapshot']-started)/1e6,
+                                      (state['update']-state['snapshot'])/1e6, (state['handling']-state['update'])/1e6,
+                                      (popped-state['handling'])/1e6, (strategy_start-popped)/1e6), **tags)
+            if state['timer']:
+                diagnostics.observe_many(('account_timer_wait_ms', 'account_timer_late_ms'),
+                                         (before_due/1e6, after_due/1e6), **tags)
         else:
-            diagnostics.observe('tm_to_decision_ms', total/1e6, trace=trace, symbol=symbol)
+            diagnostics.observe('tm_to_decision_ms', total/1e6, **tags)
         if not legacy:
             return
     state['rows'].append((symbol, opened, sampled,
@@ -182,7 +196,8 @@ def end(account):
         return None
     omissions = _omissions.pop(account, None)
     if diagnostics.enabled():
-        diagnostics.observe('account_update_round_ms', (time.perf_counter_ns()-state['snapshot'])/1e6)
+        diagnostics.observe('account_update_round_ms', (time.perf_counter_ns()-state['snapshot'])/1e6,
+                            worker='a'+diagnostics.trace_id('account', account))
         if not state.get('legacy', False):
             return None
     if not state['rows'] and omissions is None:

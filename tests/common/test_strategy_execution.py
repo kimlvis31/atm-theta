@@ -11,7 +11,7 @@ from unittest.mock import Mock
 
 import auxiliaries
 from common import constants
-from common.trade_core import order_filters, order_sizing
+from common.trade_core import order_filters, order_sizing, trade_control_tracker
 
 
 _PROJECT = Path(__file__).resolve().parents[2]
@@ -23,16 +23,22 @@ def _loadClass(path, name):
     definition = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == name)
     namespace = {'__name__': 'strategy_execution_test_runtime', 'time': time, 'math': math,
                  'order_sizing': order_sizing, 'order_filters': order_filters,
+                 'trade_control_tracker': trade_control_tracker,
                  'order_formatting': types.SimpleNamespace(getFormattedOCRString = lambda **kwargs: 'OCR'),
                  'auxiliaries': auxiliaries, 'KLINTERVAL': constants.KLINE_INTERVAL_ID_1m,
+                 'KLINTERVAL_S': constants.KLINTERVAL_S,
                  'KLINDEX_OPENPRICE': constants.KLINDEX_OPENPRICE,
                  'KLINDEX_HIGHPRICE': constants.KLINDEX_HIGHPRICE,
                  'KLINDEX_LOWPRICE': constants.KLINDEX_LOWPRICE,
-                 'KLINDEX_CLOSEPRICE': constants.KLINDEX_CLOSEPRICE,
-                 '_TRADE_TRADEHANDLER_LIFETIME_NS': 12_000_000_000,
-                 'ACCOUNT_TYPE_VIRTUAL': 'VIRTUAL', 'ACCOUNT_TYPE_ACTUAL': 'ACTUAL'}
+                 'KLINDEX_CLOSEPRICE': constants.KLINDEX_CLOSEPRICE}
+    # Evaluate the source-defined trade constants rather than duplicating their
+    # values in this class-only fixture as production safety limits evolve.
+    constantDefinitions = [node for node in tree.body if isinstance(node, ast.Assign)
+                           and all(isinstance(target, ast.Name) and
+                                   (target.id.startswith('_TRADE_') or target.id.startswith('ACCOUNT_TYPE_'))
+                                   for target in node.targets)]
     # Run the complete, unchanged production class; skip unrelated startup imports.
-    exec(compile(ast.Module(body = [definition], type_ignores = []), str(source), 'exec'), namespace)
+    exec(compile(ast.Module(body = [*constantDefinitions, definition], type_ignores = []), str(source), 'exec'), namespace)
     return namespace[name]
 
 
@@ -51,7 +57,8 @@ class StrategyExecutionTests(unittest.TestCase):
                     'tradeConfigurationCode': 'CONFIG', 'quantity': quantity,
                     'entryPrice': 100.0 if quantity else None, 'currentPrice': 100.0,
                     'allocatedBalance': 100.0, 'reduceOnly': False,
-                    'tradeControlTracker': {'slExited': None}, '_tradeHandlers': deque(),
+                    'tradeControlTracker': trade_control_tracker.getInitializedTradeControlTracker(),
+                    '_tradeHandlers': deque(),
                     '_orderCreationRequest': None, '_marginTypeControlRequest': None,
                     '_leverageControlRequest': None}
         configuration = {'leverage': 2, 'direction': 'BOTH', 'postStopLossReentry': False,
@@ -65,6 +72,13 @@ class StrategyExecutionTests(unittest.TestCase):
                   'positions_def': {'BTCUSDT': {'quoteAsset': 'USDT',
                                                'precisions': position['precisions'],
                                                'tradeConfigurationCode': 'CONFIG'}}, 'orders': {}}
+        if live:
+            observed = time.time()
+            values['accountStorage'] = types.SimpleNamespace(queueWrite=Mock())
+            # The snapshot predates any request created by the test. It cannot
+            # authorize a retry requiring a newer post-response observation.
+            values['orderSnapshot'] = {'started': observed-.002, 'completed': observed-.001,
+                                       'quantities': {'BTCUSDT': quantity}}
         for key, value in values.items():
             setattr(instance, prefix+key, value)
         return instance, position

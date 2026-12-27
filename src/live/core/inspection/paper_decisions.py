@@ -380,7 +380,7 @@ def _oldRotation(path, start, budget, proven=None, end=None):
     """
     match = _NAME.fullmatch(path.name)
     newer = end is not None
-    if match is None or (match[2] is None and not newer) or path.name.endswith('.gz'):
+    if match is None or (match[2] is None and not newer) or path.name.endswith(('.gz', '.zst')):
         return None
     try:
         before = path.stat()
@@ -443,6 +443,51 @@ def _oldRotation(path, start, budget, proven=None, end=None):
         return identity, evidence
     except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
         return None
+
+
+def _compressedPriority(path, start, end, budget):
+    """Prioritize compressed rotations using a bounded timestamp head probe.
+
+    A newer head is not proof of absent interior timestamps. Such a file is
+    explicitly deferred with incomplete coverage instead of consuming the
+    entire window budget before relevant older rotations can be inspected.
+    """
+    if not path.name.endswith(('.gz', '.zst')) or budget[0] <= 0:
+        return 1, None
+    try:
+        before = path.stat()
+        source = source_stat(path)
+        identity = (str(path.parent.resolve()), source.st_dev, source.st_ino)
+        if not before.st_ino:
+            identity += (path.name,)
+        cached = _CACHE.get(identity)
+        signature = (before.st_size, before.st_mtime_ns, True)
+        if (cached is not None and cached['signature'] == signature and cached['start'] == start
+                and cached['end'] == end and not cached['limited']):
+            return 0, None
+        if before.st_mtime_ns/1e9 <= end + _OLD_OVERLAP:
+            return 1, None
+        with open_binary(path, opener = gzip.open if path.name.endswith('.gz') else open) as stream:
+            head = stream.read(min(_BOUND_BYTES, budget[0]))
+        budget[0] -= len(head)
+        if not head:
+            return 1, None
+        lines = head.rpartition(b'\n')[0].splitlines()
+        if not lines:
+            return 1, None
+        timestamps = [_epoch(json.loads(line)) for line in lines]
+        after = path.stat()
+        if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
+            return 1, None
+        if any(start <= stamp < end for stamp in timestamps):
+            return 0, None
+        if min(timestamps) > end + _OLD_OVERLAP and before.st_mtime_ns/1e9 > end + _OLD_OVERLAP:
+            return 2, {'file': path.name, 'reason': 'compressed_newer_head_deferred_not_absence_proof',
+                       'sampled_bytes': len(head), 'sampled_min_time': min(timestamps),
+                       'sampled_max_time': max(timestamps), 'complete': False}
+    except (AttributeError, OSError, EOFError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return 1, None
+    return 1, None
 
 
 def _fills(root, start, end):
@@ -560,7 +605,8 @@ def inspectDecisions(root, start, end):
                     files=[], errors=[], invalid_records=0, partial_lines=0, oversized_lines=0,
                     omitted_records=0, scan_limited=False, observed_start=None, observed_end=None, complete=False,
                     skipped_old_files=[], skipped_new_files=[], old_file_safety_overlap_s=_OLD_OVERLAP)
-    events, seen, present, proven = [], set(), set(), {}
+    coverage['deferred_compressed_files'] = []
+    events, seen, present, proven, probes = [], set(), set(), {}, {}
     measurements = {}
     hours = max(1, math.ceil((end-start)/3600))
     budget = [min(_MAX_SCAN_BYTES, _MAX_BYTES*hours)]
@@ -573,15 +619,28 @@ def inspectDecisions(root, start, end):
                 paths = [path for path in paths_for(directory, '*.log') if (match := _NAME.fullmatch(path.name))
                          and first.isoformat() <= match[1] <= last.isoformat()]
                 paths.sort(key=lambda path: (path.name[:10], int(_NAME.fullmatch(path.name)[2] or '1000000000')), reverse=True)
+                prioritized = []
+                for path in paths[:_MAX_FILES]:
+                    metadata = path.stat()
+                    key = (str(path), metadata.st_size, metadata.st_mtime_ns, metadata.st_ino)
+                    if key not in probes:
+                        probes[key] = _compressedPriority(path, start, end, budget)
+                    prioritized.append((path, *probes[key]))
+                prioritized.sort(key=lambda row: row[1])
             except OSError:
                 coverage['errors'].append({'reason': 'discovery_failed'})
                 break
             if len(paths) > _MAX_FILES:
                 coverage['scan_limited'] = True
-            for path in paths[:_MAX_FILES]:
+            for path, priority, deferred in prioritized[:_MAX_FILES]:
                 if budget[0] <= 0:
                     coverage['scan_limited'] = True
                     break
+                if deferred is not None:
+                    if deferred not in coverage['deferred_compressed_files']:
+                        coverage['deferred_compressed_files'].append(deferred)
+                    coverage['scan_limited'] = True
+                    continue
                 old = _oldRotation(path, start, budget, proven)
                 newer = False
                 if old is None:

@@ -164,6 +164,23 @@ class PaperDecisionTests(unittest.TestCase):
         self.assertTrue(all(item['cached'] for item in second['coverage']['files']))
         self.assertEqual(first['accounts'], second['accounts'])
 
+    def testCompressedNewerHeadCannotConsumeBudgetBeforeTargetRotation(self):
+        later = record(7200, 'Later data ' + 'x'*2000, process='DATAMANAGER')*300
+        self.fs.put('2026-11-29.2.log.gz', gzip.compress(later))
+        self.fs.put('2026-11-29.1.log.gz', gzip.compress(timing(1)))
+        for item in self.fs.files.values():
+            item['mtime_ns'] = (START+7500)*10**9
+        with mock.patch.object(decisions, '_MAX_BYTES', 160*1024):
+            result = self.inspect()
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 1)
+        self.assertTrue(result['coverage']['scan_limited'])
+        self.assertFalse(result['coverage']['complete'])
+        deferred = result['coverage']['deferred_compressed_files']
+        self.assertTrue(deferred)
+        self.assertEqual(deferred[0]['file'], '2026-11-29.2.log.gz')
+        self.assertFalse(deferred[0]['complete'])
+        self.assertLess(deferred[0]['sampled_bytes'], len(later))
+
     def testAppendPartialLineAndWindowAdvance(self):
         content = timing(1)+timing(70)
         self.fs.put('2026-11-29.log', content+timing(80)[:-1])

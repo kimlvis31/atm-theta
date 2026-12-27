@@ -9,6 +9,46 @@ import test_live_multisymbol_http as checkpoints
 
 
 class MarketDiagnosticsCheckpoint(unittest.TestCase):
+    def test_general_status_batches_all_rows_and_observer_failure_is_isolated(self):
+        from live.core.trading import trade_manager
+        manager = trade_manager.TradeManager.__new__(trade_manager.TradeManager)
+        analysis = {'code': 'GENERAL', 'symbol': 'BTCUSDT', 'nna': [], 'chronologicalStatus': 'empty'}
+        analyses = Mock(getDiagnosticStatus=Mock(return_value=[dict(analysis, code='GENERAL'+str(i)) for i in range(51)]))
+        accounts = Mock(getDiagnosticStatus=Mock(return_value={'accounts': [{'worker': 'ahash'+str(i)} for i in range(51)]}))
+        manager._TradeManager__currencyAnalyses = analyses
+        manager._TradeManager__accounts = accounts
+        manager._TradeManager__tradeConfigurations = Mock(getCodes=Mock(return_value=[]))
+        with patch.object(trade_manager.diagnostics, 'enabled', return_value=True), \
+             patch.object(trade_manager.diagnostics, 'status') as status, \
+             patch.object(trade_manager.diagnostics, 'trace_id', return_value='snapshot'), \
+             patch.object(trade_manager.time, 'monotonic', return_value=1):
+            manager._TradeManager__processDiagnosticStatus()
+            manager._TradeManager__processDiagnosticStatus()
+        self.assertEqual(status.call_count, 4)
+        for name in ('analyses', 'accounts'):
+            calls = [call for call in status.call_args_list if call.args[0] == name]
+            self.assertEqual([len(call.args[1]) for call in calls], [50, 1])
+            self.assertEqual([call.kwargs['batch'] for call in calls], [0, 1])
+            self.assertTrue(all(call.kwargs['batches'] == 2 and call.kwargs['totalRows'] == 51 for call in calls))
+        accounts.getDiagnosticStatus.assert_called_once_with(periodic=True)
+        with patch.object(trade_manager.diagnostics, 'enabled', side_effect=RuntimeError('private failure')), \
+             patch.object(trade_manager.diagnostics, 'observe') as observe:
+            manager._TradeManager__processDiagnosticStatus()
+        observe.assert_called_once_with('status_errors', stage='trade_manager', reason='RuntimeError')
+
+    def test_general_read_only_status_separates_account_and_analysis_filters(self):
+        from live.core.trading import trade_manager
+        manager = trade_manager.TradeManager.__new__(trade_manager.TradeManager)
+        manager._TradeManager__accounts = Mock(getDiagnosticStatus=Mock(return_value={'accounts': []}))
+        manager._TradeManager__currencyAnalyses = Mock(getDiagnosticStatus=Mock(return_value=[]))
+        manager._TradeManager__tradeConfigurations = Mock(getCodes=Mock(return_value=[]))
+        get = manager._TradeManager__far_getLiveDiagnosticStatus
+        self.assertFalse(get('live-gui/GUI')['result'])
+        self.assertTrue(get('MAIN', accountCode='PRIVATE_ACCOUNT', analysisCode='GENERAL', symbols=['BTCUSDT'])['result'])
+        manager._TradeManager__accounts.getDiagnosticStatus.assert_called_once_with(code='PRIVATE_ACCOUNT', symbols=['BTCUSDT'])
+        manager._TradeManager__currencyAnalyses.getDiagnosticStatus.assert_called_once_with(
+            symbols=['BTCUSDT'], code='GENERAL', strategyInputs={})
+
     def api(self):
         from live.core.exchange import binance_api
         api, _, _ = checkpoints.FirstOpen1122Checkpoint().api(binance_api)

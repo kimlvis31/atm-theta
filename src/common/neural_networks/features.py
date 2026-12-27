@@ -3,8 +3,31 @@ import re
 import math
 import weakref
 from functools import lru_cache
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import numpy as np
+
+_NNA_OBSERVER = ContextVar('nna_input_observer', default = None)
+
+
+@contextmanager
+def observeNNA(observer):
+    """Scope a best-effort scalar observer to this Live evaluation context."""
+    token = _NNA_OBSERVER.set(observer)
+    try:
+        yield
+    finally:
+        _NNA_OBSERVER.reset(token)
+
+
+def _observeNNA(model, inputStatus, outputStatus):
+    observer = _NNA_OBSERVER.get()
+    if observer is not None:
+        try:
+            observer(model, inputStatus, outputStatus)
+        except Exception:
+            pass
 
 @lru_cache(maxsize = 4)
 def _fieldIndexes(target):
@@ -322,9 +345,12 @@ def evaluateNNA(model, timestamp, dataRaw, dataAggregated, dataCombined, alpha, 
             raise ValueError('Input cache does not match the configured model features')
         _tensor = inputCache.build(timestamp, dataRaw, dataAggregated, dataCombined)
     if _tensor is None:
+        _observeNNA(model, 'unavailable', 'unknown')
         return None
     _output = float(model.forward(inputData = _tensor)[0]) * 2 - 1 if inputCache is None else inputCache._evaluate(model, _tensor)
     if not math.isfinite(_output):
+        _observeNNA(model, 'ready', 'invalid')
         return None
     _score = abs(round(math.atan(pow(_output / alpha, beta)) * 2 / math.pi, 5))
+    _observeNNA(model, 'ready', 'ready')
     return _score if _output >= 0 else -_score
