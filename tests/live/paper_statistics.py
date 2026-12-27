@@ -7,12 +7,14 @@ UTC epoch seconds. Missing observations remain unknown, never synthetic zeros.
 """
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
+import gzip
 import json
 import math
 import os
 from pathlib import Path
 import re
 import unittest
+from common.logs import archive
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -211,13 +213,60 @@ def _epoch(row):
 
 def _files(directory, launch):
     names = {f'db_stages_{launch:03d}.jsonl', f'db_timing_{launch:03d}.jsonl'}
-    for path in directory.glob('paper_*.jsonl'):
-        match = re.search(r'(\d+)\.jsonl$', path.name)
+    selected = {}
+    candidates = archive.paths_for(directory, 'paper_*.jsonl')
+    for name in sorted(names):
+        candidates.extend(archive.paths_for(directory, name))
+    for path in candidates:
+        logical = re.sub(r'\.(?:gz|zst)$', '', path.name)
+        match = re.search(r'(\d+)\.jsonl$', logical)
         if match and int(match.group(1)) == launch:
-            names.add(path.name)
-    if len(names) > 64:
+            selected[logical] = path
+    if len(selected) > 64:
         raise ValueError('Statistics input exceeds 64 files for one launch')
-    return [directory / name for name in sorted(names) if (directory / name).is_file()]
+    return [selected[name] for name in sorted(selected)]
+
+
+def _compressed_read(stream, path, allowance, record_allowance, budget, report):
+    """Bound decompressed bytes; a prefix never claims recent-tail coverage."""
+    retained, consumed, line = deque(maxlen=record_allowance), 0, 0
+    report.update(compressed=True, readMode='bounded_decompressed_prefix', tailMode=False,
+                  headBytesSkipped=0, uncompressedSizeUnknown=True)
+    while consumed < allowance:
+        raw = stream.readline(min(MAX_LINE+1, allowance-consumed))
+        consumed += len(raw)
+        budget['bytesRead'] += len(raw)
+        line += 1
+        if not raw:
+            break
+        if len(raw) > MAX_LINE:
+            raise ValueError('Statistics input exceeds the bounded JSON line size')
+        if not raw.endswith(b'\n'):
+            budget['incompleteTailLines'] += 1
+            break
+        try:
+            row = json.loads(raw.decode('utf-8-sig'))
+        except (ValueError, UnicodeError):
+            budget['invalidLines'] += 1
+            continue
+        budget['recordsScanned'] += 1
+        if not isinstance(row, dict) or not isinstance(row.get('event'), str):
+            budget['invalidLines'] += 1
+            continue
+        if len(retained) == record_allowance:
+            budget['recordsDroppedFromHead'] += 1
+        retained.append((line, row))
+    report['recentTailUnavailable'] = consumed >= allowance
+    if report['recentTailUnavailable']:
+        budget['boundedStop'] = True
+    budget['recordsRead'] += len(retained)
+    for retained_line, row in retained:
+        epoch = _epoch(row)
+        if epoch is not None:
+            if report['firstRetainedEpoch'] is None:
+                report['firstRetainedEpoch'] = epoch
+            report['lastRetainedEpoch'] = epoch
+        yield path.name, retained_line, row
 
 
 def _read(paths, budget):
@@ -234,7 +283,11 @@ def _read(paths, budget):
         budget['files'].append(report)
         record_allowance = max(1, (MAX_RECORDS - budget['recordsRead']) // (len(paths) - file_index))
         retained = deque(maxlen = record_allowance)
-        with path.open('rb') as stream:
+        with archive.open_binary(path) as stream:
+            if path.name.endswith(('.gz', '.zst')) or isinstance(stream, (gzip.GzipFile, archive._ForwardReader)):
+                yield from _compressed_read(stream, path, max(0, available // (len(paths)-file_index)),
+                                            record_allowance, budget, report)
+                continue
             # Retain the bounded identity/symbol header even when seeking a tail.
             if offset:
                 header = stream.readline(min(MAX_LINE + 1, allowance))

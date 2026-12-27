@@ -18,6 +18,7 @@ without changing files; no raw messages, row payloads or traceback text emitted.
 """
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import gzip
 import json
 import hashlib
 import math
@@ -25,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import unittest
+from common.logs import archive
 
 
 LIMIT = 128 * 1024 * 1024
@@ -37,8 +39,31 @@ def emit(event, **values):
 
 
 def backwards(path, diagnostics):
-    with path.open('rb') as stream:
-        size = os.fstat(stream.fileno()).st_size
+    with archive.open_binary(path) as stream:
+        if path.name.endswith(('.gz', '.zst')) or isinstance(stream, (gzip.GzipFile, archive._ForwardReader)):
+            # Compressed files have forward cursors. Never decompress an
+            # unbounded prefix merely to emulate a recent-tail seek.
+            retained, consumed = [], 0
+            diagnostics.update(compressed=True, read_mode='bounded_decompressed_prefix',
+                               incomplete_final_line_deferred=False)
+            while consumed < LIMIT and len(retained) < 250000:
+                raw = stream.readline(min(MAX_LINE+1, LIMIT-consumed))
+                consumed += len(raw)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE:
+                    raise ValueError('JSONL line exceeds 8 MiB safety limit')
+                if not raw.endswith(b'\n'):
+                    diagnostics['incomplete_final_line_deferred'] = True
+                    break
+                if raw.strip():
+                    retained.append(json.loads(raw.decode('utf-8-sig')))
+            diagnostics.update(bytes_read=consumed, size_limit_reached=consumed >= LIMIT,
+                               record_limit_reached=len(retained) >= 250000,
+                               recent_tail_unavailable=consumed >= LIMIT or len(retained) >= 250000)
+            yield from reversed(retained)
+            return
+        size = stream.seek(0, os.SEEK_END)
         stream.seek(max(0, size-1))
         skip_tail = bool(size and stream.read(1) != b'\n')
         diagnostics['incomplete_final_line_deferred'] = skip_tail
@@ -78,6 +103,16 @@ def timestamp(item):
     return None
 
 
+def shutdown_paths(path):
+    match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.\d+)?(?:\.(?:trace|abnormal))?\.log(?:\.(?:gz|zst))?', path.name)
+    if not match or not path.is_file():
+        raise ValueError('Existing JSON date log required')
+    day = match[1]
+    pattern = re.compile(re.escape(day)+r'(?:\.\d+)?(?:\.(?:trace|abnormal))?\.log(?:\.(?:gz|zst))?')
+    return sorted((current for current in archive.paths_for(path.parent, day+'*.log')
+                   if pattern.fullmatch(current.name)), key=lambda current: current.name)
+
+
 def history_totals(report):
     result = defaultdict(Counter)
     for targets in report.get('history', {}).values():
@@ -106,16 +141,12 @@ class LiveMultisymbolReview(unittest.TestCase):
             if explicit is not None and not (math.isfinite(explicit) and 0 < explicit <= since):
                 raise ValueError('Invalid explicit run boundary')
             path = Path(os.environ['ATM_MULTI_SHUTDOWN_LOG']).resolve()
-            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.\d+)?\.log', path.name)
-            if not match or not path.is_file():
-                raise ValueError('Existing JSON date log required')
-            day = match[1]
-            paths = sorted(p for p in path.parent.glob(day+'*.log')
-                           if re.fullmatch(re.escape(day)+r'(?:\.\d+)?\.log', p.name))
+            paths = shutdown_paths(path)
             diagnostics['files_discovered'] = len(paths)
             diagnostics['file_limit_reached'] = len(paths) > 32
             # Always include the specified file even when rotation discovery is capped.
-            paths = [path]+[p for p in paths if p != path][:31]
+            logical = lambda current: re.sub(r'\.(?:gz|zst)$', '', current.name)
+            paths = [path]+[p for p in paths if logical(p) != logical(path)][:31]
             records, seen, consumed = [], Counter(), 0
             worker_fields = ('rssBytes', 'vmsBytes', 'queuedRows', 'bufferedRows', 'validRows',
                              'recoveries', 'recoveryHeap', 'lastDispatchID', 'fetchAge_s', 'saveAge_s')
@@ -132,6 +163,8 @@ class LiveMultisymbolReview(unittest.TestCase):
                 file_occurrences = Counter()
                 try:
                     for item in iterator:
+                        if report.get('recent_tail_unavailable'):
+                            diagnostics['compressed_evidence_truncated'] = True
                         if consumed+report.get('bytes_read', 0) > LIMIT:
                             diagnostics['total_byte_limit_reached'] = True
                             break
@@ -298,6 +331,8 @@ class LiveMultisymbolReview(unittest.TestCase):
             iterator = backwards(path, diagnostics)
             try:
                 for item in iterator:
+                    if diagnostics.get('recent_tail_unavailable'):
+                        raise ValueError('Compressed prefix cannot establish the latest log timestamp within its byte bound')
                     if not isinstance(item, dict):
                         raise ValueError('JSONL object required')
                     at = timestamp(item)

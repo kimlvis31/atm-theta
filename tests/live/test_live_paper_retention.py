@@ -100,7 +100,8 @@ def safe_path(value, *, regular=True):
 def eligible(metadata, *, active_generation, latest_generation, alive, unchanged, protected=False):
     """Filesystem-free policy; identity and completion proof are checked separately."""
     try:
-        match = NAME.fullmatch(relative_path(metadata.get('path')).name)
+        relative = relative_path(metadata.get('path'))
+        match = NAME.fullmatch(relative.name) if legacy_test_path(relative) else None
     except (RetentionRefusal, TypeError):
         return False
     return bool(match and not protected and type(metadata.get('generation')) is int and
@@ -110,6 +111,13 @@ def eligible(metadata, *, active_generation, latest_generation, alive, unchanged
                 metadata['pid'] > 0 and type(metadata.get('created')) in (int, float) and
                 math.isfinite(metadata['created']) and metadata['created'] > 0 and not alive and unchanged and
                 isinstance(metadata.get('sha256'), str) and re.fullmatch('[0-9a-f]{64}', metadata['sha256']))
+
+
+def legacy_test_path(relative):
+    """The legacy operator must never adopt central archive-managed evidence."""
+    parent = relative.parts[:-1]
+    return (parent == ('live', 'core') or len(parent) == 3 and parent[:2] == ('live', 'core')
+            and re.fullmatch(r'collection\d+_\d{8}_\d{4}', parent[2]) is not None)
 
 
 def finite_number(value):
@@ -304,6 +312,8 @@ def generation_context(path):
 
 def inspect_candidate(metadata, protected=()):
     relative = relative_path(metadata.get('path')).as_posix()
+    if not legacy_test_path(relative_path(relative)):
+        raise RetentionRefusal('managed_or_nonlegacy_evidence_protected')
     if relative in protected:
         raise RetentionRefusal('explicitly_protected_evidence')
     path = safe_path(relative)
@@ -436,6 +446,16 @@ class RetentionPolicyTests(unittest.TestCase):
                        {'sha256': 'bad'}, {'pid': -1}, {'created': float('nan')}):
             self.assertFalse(eligible({**self.metadata(), **change}, active_generation=3,
                                       latest_generation=2, alive=False, unchanged=True))
+
+    def testManagedLogsCannotBeAdoptedByLegacyRetention(self):
+        for path in ('live/diagnostics/run/monitor_01.jsonl', 'live/core/normal/monitor_01.jsonl',
+                     'live/core/abnormal/monitor_01.jsonl', 'live/core/trace/monitor_01.jsonl',
+                     'research/core/monitor_01.jsonl', 'live/core/paper_samples_20261129.jsonl',
+                     'live/core/2026-11-29.log', 'live/core/collection50_20261214_2321/2026-11-29.log'):
+            self.assertFalse(eligible({**self.metadata(), 'path': path}, active_generation=3,
+                                      latest_generation=2, alive=False, unchanged=True))
+        self.assertTrue(eligible({**self.metadata(), 'path': 'live/core/collection50_20261214_2321/monitor_01.jsonl'},
+                                active_generation=3, latest_generation=2, alive=False, unchanged=True))
 
     def testRecordedFormatsBindHeaderFooterAndPidWithoutFiles(self):
         for family in START_EVENTS:

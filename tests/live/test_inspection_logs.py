@@ -9,6 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest import mock
+import importlib.util
+
+from common.logs import archive
+import paper_statistics
+import test_live_multisymbol_review as multisymbol_review
 
 from live.core.inspection import logs
 
@@ -62,6 +67,9 @@ class MemoryPath:
             raise item
         return SimpleNamespace(st_size=len(item['data']), st_dev=1, st_ino=item['inode'],
                                st_mtime_ns=item['version'])
+
+    def is_file(self):
+        return self.path in self.filesystem.files and not isinstance(self.filesystem.files[self.path], OSError)
 
 
 class MemoryLogs:
@@ -227,3 +235,77 @@ class InspectionLogTests(unittest.TestCase):
         for start, end in ((START, START), (True, START), (-1, START), (START, 1.0)):
             with self.assertRaises(ValueError):
                 logs.inspectLogs(Path('repo'), start, end)
+
+
+class LegacyArchiveReaderTests(unittest.TestCase):
+    def encoded(self, data, codec):
+        if codec == 'gz':
+            return gzip.compress(data)
+        if codec == 'zst':
+            if importlib.util.find_spec('zstandard') is None:
+                self.skipTest('zstandard unavailable')
+            return archive.compress_bytes(data)
+        return data
+
+    def budget(self, maximum=4096):
+        return dict(maxBytes=maximum, bytesRead=0, recordsRead=0, recordsScanned=0,
+                    recordsDroppedFromHead=0, invalidLines=0, incompleteTailLines=0,
+                    boundedStop=False, tailFiles=0, files=[])
+
+    def testLegacyReviewReadsPlainGzipZstdThroughCommonArchiveWithoutFiles(self):
+        data = b'{"observed_at":1}\n{"observed_at":2}\n{"partial":'
+        for codec in ('plain', 'gz', 'zst'):
+            encoded = self.encoded(data, codec)
+            path = Path('memory.jsonl'+('' if codec == 'plain' else '.'+codec))
+            report = {}
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=lambda *args: io.BytesIO(encoded)):
+                rows = list(multisymbol_review.backwards(path, report))
+            self.assertEqual([row['observed_at'] for row in rows], [2, 1])
+            self.assertTrue(report['incomplete_final_line_deferred'])
+            self.assertFalse(report['size_limit_reached'])
+
+    def testCompressedReviewNeverClaimsRecentTailBeyondDecompressionBound(self):
+        data = b'{"observed_at":1}\n'*100
+        for codec in ('gz', 'zst'):
+            encoded = self.encoded(data, codec)
+            report = {}
+            path = Path('memory.jsonl.'+codec)
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=lambda *args: io.BytesIO(encoded)), \
+                 mock.patch.object(multisymbol_review, 'LIMIT', 64):
+                list(multisymbol_review.backwards(path, report))
+            self.assertLessEqual(report['bytes_read'], 64)
+            self.assertTrue(report['recent_tail_unavailable'])
+
+    def testStatisticsCompressedReadsUseDecompressedBudgetAndPreserveOldEvents(self):
+        data = b'{"event":"paper_monitor_sample","epoch":1}\n{"event":"paper_monitor_sample","epoch":2}\n'
+        for codec in ('gz', 'zst'):
+            encoded = self.encoded(data, codec)
+            path = Path('paper_monitor_001.jsonl.'+codec)
+            budget = self.budget()
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=lambda *args: io.BytesIO(encoded)), \
+                 mock.patch.object(Path, 'is_symlink', return_value=False), \
+                 mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_size=len(encoded))):
+                rows = list(paper_statistics._read([path], budget))
+            self.assertEqual([row[2]['epoch'] for row in rows], [1, 2])
+            self.assertEqual(budget['bytesRead'], len(data))
+            self.assertFalse(budget['files'][0]['recentTailUnavailable'])
+            small = self.budget(50)
+            with mock.patch.object(Path, 'open', autospec=True, side_effect=lambda *args: io.BytesIO(encoded)), \
+                 mock.patch.object(Path, 'is_symlink', return_value=False), \
+                 mock.patch.object(Path, 'stat', return_value=SimpleNamespace(st_size=len(encoded))):
+                list(paper_statistics._read([path], small))
+            self.assertLessEqual(small['bytesRead'], 50)
+            self.assertTrue(small['boundedStop'])
+
+    def testTierDiscoveryAndStatisticsPreferSinglePlainCopyPerLogicalFile(self):
+        fs = MemoryLogs()
+        for name in ('2026-11-29.log', '2026-11-29.log.zst', '2026-11-29.abnormal.log.gz',
+                     '2026-11-29.trace.log.zst', 'paper_monitor_001.jsonl',
+                     'paper_monitor_001.jsonl.gz', 'db_timing_001.jsonl.zst', 'paper_monitor_002.jsonl'):
+            fs.put(name, b'')
+        directory = MemoryPath(fs, 'repo/logs/live/core')
+        selected = multisymbol_review.shutdown_paths(directory/'2026-11-29.log')
+        self.assertEqual({path.name for path in selected},
+                         {'2026-11-29.log', '2026-11-29.abnormal.log.gz', '2026-11-29.trace.log.zst'})
+        selected = paper_statistics._files(directory, 1)
+        self.assertEqual({path.name for path in selected}, {'paper_monitor_001.jsonl', 'db_timing_001.jsonl.zst'})
