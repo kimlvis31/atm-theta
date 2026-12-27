@@ -11,6 +11,11 @@ from collections import deque
 from datetime import date
 from pathlib import Path
 
+try:
+    from common.logs.archive import open_binary, paths_for, source_stat
+except ModuleNotFoundError:  # Also launched directly as a standalone console.
+    from archive import open_binary, paths_for, source_stat
+
 
 LEVELS = {'TRACE': 5, 'DEBUG': 10, 'INFO': 20, 'WARNING': 30, 'ERROR': 40, 'CRITICAL': 50}
 SLOT_SIZE = 32768
@@ -62,6 +67,8 @@ def writeSlot(buffer, slot, value):
 
 
 def _openRead(path):
+    if path.suffix in ('.zst', '.gz') or not path.exists():
+        return open_binary(path)
     if os.name != 'nt':
         return path.open('rb')
     # Ordinary Python opens can block Windows rename/delete during rotation.
@@ -108,7 +115,7 @@ class LogTail:
         return self.directory / (self.clock().isoformat() + self.tier + '.log')
 
     def _stat(self, path):
-        info = path.stat()
+        info = source_stat(path)
         return info, (info.st_dev, info.st_ino)
 
     def _consume(self, data):
@@ -154,8 +161,8 @@ class LogTail:
     def _rotationPaths(self, target):
         firstDay, lastDay = self.path.name[:10], target.name[:10]
         ordered = []
-        for path in self.directory.glob('*.log'):
-            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.(\d+))?' + re.escape(self.tier) + r'\.log', path.name)
+        for path in paths_for(self.directory, '*.log'):
+            match = re.fullmatch(r'(\d{4}-\d{2}-\d{2})(?:\.(\d+))?' + re.escape(self.tier) + r'\.log(?:\.(?:zst|gz))?', path.name)
             if match and firstDay <= match[1] <= lastDay:
                 # Size archives precede the active file of the same date.
                 ordered.append(((match[1], int(match[2]) if match[2] else float('inf')), path))

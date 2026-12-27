@@ -2,6 +2,7 @@
 import datetime
 import json
 import multiprocessing
+import os
 import re
 from pathlib import Path
 import queue
@@ -10,6 +11,7 @@ import threading
 import time
 
 from common.logs.logger import configureProducer, flushProducer, sanitize, sanitizeStyled
+from common.logs.archive import Archive
 
 
 class LogWriter:
@@ -41,6 +43,15 @@ class LogWriter:
         tier = '' if kind == 'normal' else f'.{kind}'
         return f'{day}{number}{tier}.log'
 
+    def _rename(self, source, destination):
+        if self.archive is None:
+            source.rename(destination)
+        else:
+            # A competing owner must never have its archive overwritten, even
+            # between the exists() check and publication on POSIX.
+            os.link(source, destination)
+            source.unlink()
+
     def _closeFile(self):
         if self.file is None:
             return
@@ -55,7 +66,7 @@ class LogWriter:
                 sequence += 1
             closedPath = self.directory / self._name(self.date, self.kind, sequence)
             try:
-                path.rename(closedPath)
+                self._rename(path, closedPath)
                 self.archive.forget_active(path)
                 self.archive.seal(closedPath, self.kind, self.lastTimestamp or time.time())
             except OSError as error:
@@ -157,7 +168,7 @@ class LogWriter:
                 sequence += 1
             try:
                 closedPath = self.directory / self._name(day, self.kind, sequence)
-                path.rename(closedPath)
+                self._rename(path, closedPath)
                 if self.archive is not None:
                     self.archive.forget_active(path)
                     self.archive.seal(closedPath, self.kind, self.lastTimestamp or time.time())
@@ -219,10 +230,12 @@ class CoreLogRuntime:
         if core not in ('live', 'research'):
             raise ValueError('Unknown core log directory')
         self.directory = Path(programPath) / 'logs' / core / 'core'
+        self.archive = Archive(programPath, core, settings)
         self.writer = LogWriter(self.queue, self.directory,
                                 maxBytes = max(1024, int(float(settings.get('maxFileSize_MB', 100)) * 1024 * 1024)),
                                 retentionDays = max(1, int(settings.get('retentionDays', 30))),
-                                flushInterval_s = max(0.05, float(settings.get('flushInterval_s', 1.0))))
+                                flushInterval_s = max(0.05, float(settings.get('flushInterval_s', 1.0))),
+                                archive = self.archive)
         self.stdout = sys.stdout
         self.stderr = sys.stderr
         self.console = sys.__stdout__ or sys.stdout
@@ -230,6 +243,7 @@ class CoreLogRuntime:
         self.lastDropReport = 0.0
         self.reportedFailure = None
         self.reportedWarning = None
+        self.reportedArchiveWarning = None
         self.closed = False
         self.shutdownComplete = False
 
@@ -262,6 +276,10 @@ class CoreLogRuntime:
         if self.writer.warning and self.writer.warning != self.reportedWarning:
             notify(f'Core log maintenance warning: {self.writer.warning}')
             self.reportedWarning = self.writer.warning
+        archive = getattr(self, 'archive', None)
+        if archive is not None and archive.warning and archive.warning != self.reportedArchiveWarning:
+            notify(f'Log archive maintenance warning: {sanitize(archive.warning)}')
+            self.reportedArchiveWarning = archive.warning
 
     def shutdown(self, timeout_s = 3.0):
         if self.closed:
@@ -284,6 +302,10 @@ class CoreLogRuntime:
             self.shutdownComplete = (self.writer.thread is None or not self.writer.thread.is_alive())
             if self.shutdownComplete and self.writer.thread is not None and not self.writer.drained:
                 self.consoleMessage('Log writer stopped before its final drain completed; some final records may be missing.')
+            archive = getattr(self, 'archive', None)
+            if self.shutdownComplete and archive is not None:
+                archive.close(timeout_s = max(0, deadline - time.monotonic()))
+                self.processDiagnostics(force = True)
             return self.shutdownComplete
         finally:
             sys.stdout, sys.stderr = self.stdout, self.stderr

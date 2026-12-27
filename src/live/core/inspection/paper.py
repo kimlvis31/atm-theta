@@ -10,6 +10,7 @@ import math
 from pathlib import Path
 import random
 import re
+from common.logs.archive import open_text
 
 _INTERVAL = 30
 _MAX_LINE = 4 * 1024 * 1024
@@ -263,7 +264,7 @@ class _ArmedIdleObservation:
 
 def _rows(path, diagnostics):
     try:
-        with path.open('r', encoding='utf-8') as handle:
+        with open_text(path) as handle:
             while True:
                 line = handle.readline(_MAX_LINE+1)
                 if not line:

@@ -209,7 +209,12 @@ class CoreLogger:
     def __init__(self, module):
         self.module = module
 
+    def isEnabledFor(self, level):
+        return _producer is not None and _LEVELS.get(str(level).upper(), 20) >= _producer.level
+
     def log(self, level, message, *args, **fields):
+        if not self.isEnabledFor(level):
+            return
         if args:
             try:
                 message = str(message) % args

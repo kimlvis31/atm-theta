@@ -5,6 +5,7 @@ from collections import Counter, OrderedDict
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import gzip
+from common.logs.archive import open_binary, paths_for, source_stat
 import hashlib
 import json
 import math
@@ -237,8 +238,9 @@ def _parse(record, pending, stamp=None, key=None):
 
 def _read(path, start, end, budget):
     stat = path.stat()
-    compressed = path.name.endswith('.gz')
-    identity = (str(path.parent.resolve()), stat.st_dev, stat.st_ino)
+    compressed = path.name.endswith(('.gz', '.zst'))
+    source = source_stat(path)
+    identity = (str(path.parent.resolve()), source.st_dev, source.st_ino)
     if not stat.st_ino:
         identity += (path.name,)
     signature = (stat.st_size, stat.st_mtime_ns, compressed)
@@ -250,15 +252,19 @@ def _read(path, start, end, budget):
              stat.st_size < state['offset'] or
              (stat.st_size == state['signature'][0] and signature != state['signature']))
     if reset:
+        previous = state
         state = dict(signature=signature, identity=identity, offset=0, events=[], pending={}, invalid=0,
                      oversized=0, partial=False, omitted=0, start=start, end=end,
                      future=None, limited=False, measurements={}, measured=0,
                      observed_start=None, observed_end=None)
+        if previous is not None:
+            previous.clear()
+            previous.update(state)
+            state = previous
     state.update(start=start, end=end, limited=False)
     retained = {event['_offset'] for event in state['events']}
     source_keys = {}
-    opener = gzip.open if compressed else open
-    with opener(path, 'rb') as stream:
+    with open_binary(path, opener = gzip.open if path.name.endswith('.gz') else open) as stream:
         try:
             opened = os.fstat(stream.fileno())
         except (AttributeError, OSError):
@@ -564,7 +570,7 @@ def inspectDecisions(root, start, end):
     with _LOCK:
         for attempt in range(2):
             try:
-                paths = [path for path in directory.glob('*.log*') if (match := _NAME.fullmatch(path.name))
+                paths = [path for path in paths_for(directory, '*.log') if (match := _NAME.fullmatch(path.name))
                          and first.isoformat() <= match[1] <= last.isoformat()]
                 paths.sort(key=lambda path: (path.name[:10], int(_NAME.fullmatch(path.name)[2] or '1000000000')), reverse=True)
             except OSError:

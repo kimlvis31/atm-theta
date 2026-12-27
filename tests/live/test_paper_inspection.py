@@ -297,7 +297,7 @@ class PaperInspectionTests(unittest.TestCase):
     def testMalformedAndOversizedLinesAreSkippedWithoutRawData(self):
         diagnostics = {'invalidRows': 0, 'oversizedRows': 0, 'missingFiles': 0, 'unreadableFiles': 0}
         content = '{invalid password=hidden}\n'+json.dumps(_sample(60))+'\n'+'x'*(paper._MAX_LINE+1)+'\n'
-        with mock.patch.object(Path, 'open', return_value=io.StringIO(content)):
+        with mock.patch.object(paper, 'open_text', return_value=io.StringIO(content)):
             rows = list(paper._rows(Path('unused'), diagnostics))
         self.assertEqual(len(rows), 1)
         self.assertEqual(diagnostics['invalidRows'], 1)

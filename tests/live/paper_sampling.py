@@ -243,6 +243,16 @@ class PaperSampler:
         except BaseException:
             self.lock.close()
             raise RuntimeError('Another paper inspection sampler owns the singleton lock') from None
+        from common.logs.archive import Archive
+        try:
+            self.archive = Archive(root, 'live')
+            initialBytes = budget()
+            self.budget = lambda: (self.archive.status()['totalBytes'] if self.archive.status()['ready'] else initialBytes)
+            self.lastPath = None
+            self.lastObserved = None
+        except BaseException:
+            self.lock.close()
+            raise
 
     def record(self, client, *, outcome, reason, missing, completed, elapsed=None,
                analyzer=None, diagnostic=None, measurement=None):
@@ -279,6 +289,9 @@ class PaperSampler:
             raise RuntimeError('Inspection sample exceeds bounded record size')
         total = self.budget()
         path = self.directory / ('paper_samples_' + datetime.fromtimestamp(observed, timezone.utc).strftime('%Y%m%d') + '.jsonl')
+        archive = getattr(self, 'archive', None)
+        if archive is not None and self.lastPath is not None and self.lastPath != path:
+            archive.seal(self.lastPath, 'normal', self.lastObserved)
         size = path.stat().st_size if path.exists() else 0
         if size + len(encoded) > MAX_DAY or total + len(encoded) >= MAX_LOGS:
             raise RuntimeError('Inspection log budget reached; no deletion attempted')
@@ -286,7 +299,15 @@ class PaperSampler:
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
+        if archive is not None:
+            archive.observe(path, size + len(encoded))
+            self.lastPath, self.lastObserved = path, observed
 
     def close(self):
+        archive = getattr(self, 'archive', None)
+        if archive is not None:
+            # Today's UTC file remains appendable by a subsequent sampler.
+            # The next rollover/startup seals it after its UTC day has closed.
+            archive.close()
         if not self.lock.closed:
             self.lock.close()

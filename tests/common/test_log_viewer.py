@@ -624,4 +624,3 @@ class LogViewerSubprocessTests(unittest.TestCase):
             leaked = shared_memory.SharedMemory(name = name)
             leaked.close()
         self.assertFalse(project.exists())
-

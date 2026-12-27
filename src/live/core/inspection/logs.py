@@ -18,6 +18,8 @@ from pathlib import Path
 import re
 import threading
 
+from common.logs.archive import open_binary, paths_for, source_stat
+
 
 _KST = timezone(timedelta(hours=9))
 _NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?(?:\.(?:trace|abnormal))?\.log(?:\.(?:gz|zst))?$')
@@ -278,10 +280,11 @@ def _parse(record, pending, epoch=None):
 def _read(path, start, stop):
     """Incremental per-inode cache also follows an active file after rotation."""
     stat = path.stat()
-    identity = (str(path.parent.resolve()), stat.st_dev, stat.st_ino)
+    source = source_stat(path)
+    identity = (str(path.parent.resolve()), source.st_dev, source.st_ino)
     if not stat.st_ino:
         identity += (path.name,)
-    compressed = path.name.endswith('.gz')
+    compressed = path.name.endswith(('.gz', '.zst'))
     signature = (stat.st_size, stat.st_mtime_ns, compressed)
     state = _CACHE.get(identity)
     if (state is not None and state['signature'] == signature and
@@ -292,9 +295,14 @@ def _read(path, start, stop):
              stat.st_size < state['offset'] or
              (stat.st_size == state['signature'][0] and signature != state['signature']))
     if reset:
+        previous = state
         state = {'signature': signature, 'offset': 0, 'events': {}, 'pending': {},
                  'invalid': 0, 'oversized': 0, 'partial': False, 'omitted': 0,
                  'start': start, 'stop': stop, 'future_offset': None}
+        if previous is not None:
+            previous.clear()
+            previous.update(state)
+            state = previous
     else:
         state['events'] = {offset: event for offset, event in state['events'].items()
                            if start <= event['time'] < stop}
@@ -302,8 +310,7 @@ def _read(path, start, stop):
             state['offset'] = min(state['offset'], state['future_offset'])
         state['future_offset'] = None
     state['start'], state['stop'] = start, stop
-    opener = gzip.open if compressed else open
-    with opener(path, 'rb') as stream:
+    with open_binary(path, opener = gzip.open if path.name.endswith('.gz') else open) as stream:
         try:
             opened = os.fstat(stream.fileno())
         except (AttributeError, OSError):
@@ -516,7 +523,7 @@ def inspectLogs(root, start, end):
         # Discover again after reading to tolerate active->numbered rotation.
         for _ in range(2):
             try:
-                paths = sorted((path for path in directory.glob('*.log*')
+                paths = sorted((path for path in paths_for(directory, '*.log')
                                 if (match := _NAME.fullmatch(path.name)) and match[1] in days),
                                key=lambda path: (path.name[:10], int((_NAME.fullmatch(path.name)[2] or '1000000000')), path.name))
             except OSError as error:
