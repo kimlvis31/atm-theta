@@ -4,6 +4,7 @@ import multiprocessing
 from pathlib import Path
 import queue
 import sys
+import threading
 import time
 
 from .settings import normalize
@@ -180,23 +181,79 @@ def _notify(kind, error):
         pass
 
 
+class _ResourceWorker:
+    """One bounded daemon scan; expensive OS/GPU calls never hold storage up."""
+    def __init__(self, sampler):
+        self.sampler = sampler
+        self.requested = threading.Event()
+        self.stopped = threading.Event()
+        self.results = queue.Queue(maxsize=1)
+        self.busy = False
+        self.thread = threading.Thread(target=self._run, name='DiagnosticsResources', daemon=True)
+        self.thread.start()
+
+    def request(self):
+        if self.busy or self.stopped.is_set():
+            return False
+        self.busy = True
+        self.requested.set()
+        return True
+
+    def poll(self):
+        try:
+            result = self.results.get_nowait()
+        except queue.Empty:
+            return None
+        self.busy = False
+        return result
+
+    def stop(self):
+        self.stopped.set()
+        self.requested.set()
+
+    def _run(self):
+        while True:
+            self.requested.wait()
+            self.requested.clear()
+            if self.stopped.is_set():
+                return
+            try:
+                result = self.sampler.sample()
+            except Exception as error:
+                result = dict(kind='resource', utc=time.time(), processes=[], system={}, gpus=[],
+                    coverage=[dict(metric='resource_sampling', status='unavailable', reason=type(error).__name__)])
+            if not self.stopped.is_set():
+                self.results.put_nowait(result)
+
+
 def _collect(root, mode, run, channel):
     from .sampler import ResourceSampler
     from .storage import Storage
     storage = None
+    worker = None
     failed = False
     try:
         storage = Storage(root, mode, run, channel.settings)
         sampler = ResourceSampler(Path(root), channel.settings)
+        worker = _ResourceWorker(sampler)
         channel.state.value = 1
         nextSample = time.monotonic()
         while True:
             try:
-                packet = channel.queue.get(timeout = min(.25, max(.01, nextSample - time.monotonic())))
+                packet = channel.queue.get(timeout = .25 if worker.busy else min(.25, max(.01, nextSample - time.monotonic())))
             except queue.Empty:
                 packet = None
             if packet is not None:
                 if packet.get('kind') == 'shutdown':
+                    worker.stop()
+                    completedResource = worker.poll()
+                    if completedResource is not None:
+                        if not storage.write(completedResource):
+                            channel.storageDropped.value += 1
+                    elif worker.busy:
+                        if not storage.write(dict(kind='resource', utc=time.time(), processes=[], system={}, gpus=[],
+                                coverage=[dict(metric='resource_sampling', status='unavailable', reason='scan_in_flight_at_shutdown')])):
+                            channel.storageDropped.value += 1
                     active = [index for index, value in enumerate(channel.inUse) if value]
                     unsaved = [index for index, value in enumerate(channel.unsaved) if value]
                     codes = getattr(channel, 'finalFailures', None)
@@ -212,6 +269,8 @@ def _collect(root, mode, run, channel):
                     break
                 slot, sequence = packet.get('slot'), packet.get('sequence')
                 sampler.register(packet)
+                if sampler.incident(packet):
+                    nextSample = min(nextSample, time.monotonic())
                 saved = storage.write(packet)
                 if not saved:
                     channel.storageDropped.value += 1
@@ -220,10 +279,13 @@ def _collect(root, mode, run, channel):
                     if saved:
                         channel.saved[slot] = sequence
                     channel.received[slot] = sequence
-            if time.monotonic() >= nextSample:
-                if not storage.write(sampler.sample()):
+            resource = worker.poll()
+            if resource is not None:
+                if not storage.write(resource):
                     channel.storageDropped.value += 1
-                nextSample = time.monotonic() + channel.settings['resourceInterval_s']
+                nextSample = time.monotonic() + resource.get('sampling', {}).get('nextInterval_s', channel.settings['resourceInterval_s'])
+            if time.monotonic() >= nextSample:
+                worker.request()
             storage.flush()
         channel.state.value = 2
     except BaseException as error:
@@ -231,6 +293,8 @@ def _collect(root, mode, run, channel):
         channel.state.value = -1
         _notify('collector_failed', type(error).__name__)
     finally:
+        if worker is not None:
+            worker.stop()
         if storage is not None:
             try:
                 storage.finish(failed = failed)

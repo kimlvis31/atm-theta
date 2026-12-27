@@ -9,6 +9,8 @@ from unittest import mock
 
 from common import diagnostics
 from common.diagnostics.runtime import Controller
+from common.diagnostics.runtime import _ResourceWorker
+from common.diagnostics.sampler import ResourceSampler
 from common.neural_networks import inference_service
 
 
@@ -190,3 +192,150 @@ class DiagnosticsEntrypointTests(unittest.TestCase):
         pool._spawn('ANALYZER0')
         self.assertEqual(context.Process.call_args.kwargs['kwargs'], {})
         child.start.assert_called_once()
+
+
+class AdaptiveResourceTests(unittest.TestCase):
+    def sampler(self):
+        resource = ResourceSampler.__new__(ResourceSampler)
+        resource.settings = {'resourceInterval_s': 30}
+        resource.burstUntil = resource.cooldownUntil = 0
+        resource.lock = threading.Lock()
+        resource.registry = {7: {'final': False}}
+        resource.threadPrevious = {}
+        resource.tcpPending, resource.tcpTimes = {}, {}
+        resource.processes = {7: mock.Mock()}
+        return resource
+
+    def testBurstHasFixedDurationCooldownAndNormalCadence(self):
+        resource = self.sampler()
+        quiet = dict(system={}, processes=[], gpus=[])
+        resource._cadence(quiet, 100)
+        self.assertEqual(quiet['sampling']['nextInterval_s'], 30)
+        busy = dict(system={'cpuPercent': 99}, processes=[], gpus=[])
+        for now, mode, interval in ((100, 'burst', 5), (159, 'burst', 5),
+                                    (160, 'cooldown', 30), (459, 'cooldown', 30),
+                                    (460, 'burst', 5)):
+            resource._cadence(busy, now)
+            self.assertEqual(busy['sampling']['mode'], mode)
+            self.assertEqual(busy['sampling']['nextInterval_s'], interval)
+        self.assertEqual(busy['sampling']['reasons'], ['system_cpu'])
+
+    def testRamGpuVramAndProcessPressureAreSeparateTriggers(self):
+        for fields, reason in ((dict(system={'ramTotalBytes': 100, 'ramAvailableBytes': 5}), 'ram_pressure'),
+                (dict(gpus=[{'utilizationPercent': 99}]), 'gpu_busy'),
+                (dict(gpus=[{'vramTotalMiB': 100, 'vramUsedMiB': 95}]), 'vram_pressure'),
+                (dict(processes=[{'cpuPercent': 85}]), 'process_cpu')):
+            resource = self.sampler()
+            result = dict(system={}, processes=[], gpus=[])
+            result.update(fields)
+            resource._cadence(result, 100)
+            self.assertIn(reason, result['sampling']['reasons'])
+            self.assertEqual(result['sampling']['mode'], 'burst')
+
+    def testHighPidCpuGetsBoundedThreadDeltasAndNoQuietScans(self):
+        resource = self.sampler()
+        process = resource.processes[7]
+        item, result = {'pid': 7, 'cpuPercent': 10}, {'coverage': []}
+        resource._threadCPU(process, item, 100, result)
+        process.threads.assert_not_called()
+        item['cpuPercent'] = 90
+        process.threads.return_value = [SimpleNamespace(id=11, user_time=2, system_time=1)]
+        resource._threadCPU(process, item, 100, result)
+        self.assertEqual(item['threadCPUStatus'], 'warmup')
+        process.threads.return_value = [SimpleNamespace(id=11, user_time=4, system_time=1)]
+        resource._threadCPU(process, item, 110, result)
+        self.assertEqual(item['threadCPU'][0]['cpuPercent'], 20)
+        process.threads.side_effect = PermissionError('private details')
+        resource._threadCPU(process, item, 120, result)
+        self.assertEqual(item['threadCPUStatus'], 'unavailable')
+        self.assertNotIn('private details', str(result))
+
+    def testTcpScansOnlyIncidentPidCountsStatesAndRateLimitsWithoutAddresses(self):
+        resource = self.sampler()
+        process = resource.processes[7]
+        class Connection:
+            status = 'ESTABLISHED'
+            @property
+            def laddr(self):
+                raise AssertionError('Address must never be read')
+            @property
+            def raddr(self):
+                raise AssertionError('Address must never be read')
+        process.net_connections.return_value = [Connection(), Connection()]
+        self.assertFalse(resource.incident(dict(kind='incident', name='ordinary_problem', pid=7)))
+        process.net_connections.assert_not_called()
+        with mock.patch('common.diagnostics.sampler.time.monotonic', return_value=100):
+            self.assertTrue(resource.incident(dict(kind='incident', name='ipc_pipe_eof', pid=7)))
+            self.assertFalse(resource.incident(dict(kind='incident', name='ipc_pipe_eof', pid=7)))
+        result = {'coverage': [], 'processes': [{'pid': 7}]}
+        resource._tcp(result, 100)
+        self.assertEqual(result['processes'][0]['tcpStateCounts'], {'ESTABLISHED': 2})
+        process.net_connections.assert_called_once_with(kind='tcp')
+        with mock.patch('common.diagnostics.sampler.time.monotonic', return_value=399):
+            self.assertFalse(resource.incident(dict(kind='incident', name='connection_failed', pid=7)))
+        with mock.patch('common.diagnostics.sampler.time.monotonic', return_value=400):
+            self.assertTrue(resource.incident(dict(kind='incident', name='connection_failed', pid=7)))
+
+    def testActualExchangeIncidentNamesTriggerOnlyTransportOrStreamFailures(self):
+        for name, reason, expected in (('stream_manager_failure', '', True),
+                ('api_request_failure', 'ConnectionError', True),
+                ('api_request_failure', 'EOFError', True),
+                ('api_request_failure', 'BinanceAPIException', False),
+                ('api_request_failure', '', False)):
+            resource = self.sampler()
+            self.assertEqual(resource.incident(dict(kind='incident', name=name, pid=7,
+                                                    tags={'reason': reason})), expected)
+
+    def testStaleTcpRequestsExpireWithoutScanning(self):
+        resource = self.sampler()
+        resource.tcpPending[7] = 100
+        result = {'coverage': [], 'processes': [{'pid': 7}]}
+        resource._tcp(result, 161)
+        resource.processes[7].net_connections.assert_not_called()
+        self.assertEqual(result['coverage'][0]['reason'], 'incident_request_expired')
+
+    def testCompletedResourceRemainsAvailableWhenWorkerStops(self):
+        worker = _ResourceWorker(SimpleNamespace(sample=lambda: {'kind': 'resource', 'completed': True}))
+        self.addCleanup(worker.stop)
+        worker.request()
+        completed = worker.results.get(timeout=.5)
+        worker.results.put_nowait(completed)
+        worker.stop()
+        self.assertTrue(worker.poll()['completed'])
+
+    def testGpuMemoryBusyAndOptionalMemoryTemperatureAreNumericOnly(self):
+        resource = self.sampler()
+        resource.gpuTool = 'nvidia-smi'
+        resource.memoryTemperatureSupported = None
+        result = {'gpus': [], 'coverage': []}
+        responses = [SimpleNamespace(returncode=0, stdout='0, 99, 950, 1000, 70, 100, 85'),
+                     SimpleNamespace(returncode=0, stdout='0, 82')]
+        with mock.patch('common.diagnostics.sampler.subprocess.run', side_effect=responses):
+            resource._gpu(result)
+        self.assertEqual(result['gpus'][0]['memoryBusyPercent'], 85)
+        self.assertEqual(result['gpus'][0]['vramTemperatureC'], 82)
+        resource.memoryTemperatureSupported = False
+        result = {'gpus': [], 'coverage': []}
+        with mock.patch('common.diagnostics.sampler.subprocess.run', return_value=responses[0]) as run:
+            resource._gpu(result)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn({'metric': 'gpu.vramTemperatureC', 'status': 'unsupported'}, result['coverage'])
+
+    def testSlowResourceScanDoesNotBlockPollingOrShutdown(self):
+        entered, release = threading.Event(), threading.Event()
+        def sample():
+            entered.set()
+            release.wait(1)
+            return {'kind': 'resource'}
+        worker = _ResourceWorker(SimpleNamespace(sample=sample))
+        self.addCleanup(release.set)
+        self.addCleanup(worker.stop)
+        self.assertTrue(worker.request())
+        self.assertTrue(entered.wait(.5))
+        self.assertFalse(worker.request())
+        self.assertIsNone(worker.poll())
+        worker.stop()
+        self.assertTrue(worker.stopped.is_set())
+        release.set()
+        worker.thread.join(.5)
+        self.assertFalse(worker.thread.is_alive())

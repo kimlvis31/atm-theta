@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 import time
 
 
@@ -18,6 +19,14 @@ class ResourceSampler:
         self.previous = {}
         self.peaks = {}
         self.detailTimes = {}
+        self.lock = threading.Lock()
+        self.resets = set()
+        self.threadPrevious = {}
+        self.tcpPending = {}
+        self.tcpTimes = {}
+        self.burstUntil = 0
+        self.cooldownUntil = 0
+        self.memoryTemperatureSupported = None
         self.gpuTool = shutil.which('nvidia-smi')
         try:
             import psutil
@@ -28,6 +37,10 @@ class ResourceSampler:
         self.register({'pid': os.getpid(), 'process': 'DIAGNOSTICS', 'instance': 'collector'})
 
     def register(self, packet):
+        with self.lock:
+            self._register(packet)
+
+    def _register(self, packet):
         pid = packet.get('pid')
         if type(pid) is not int or pid <= 0:
             return
@@ -36,21 +49,37 @@ class ResourceSampler:
             if retired is None:
                 return
             self.registry.pop(retired, None)
-            self.processes.pop(retired, None)
-            self.history.pop(retired, None)
-            self.previous.pop(('process', retired), None)
-            self.peaks.pop(retired, None)
-            self.detailTimes.pop(retired, None)
+            self.resets.add(retired)
         if pid in self.registry and self.registry[pid]['instance'] != packet.get('instance'):
-            self.processes.pop(pid, None)
-            self.history.pop(pid, None)
-            self.previous.pop(('process', pid), None)
-            self.peaks.pop(pid, None)
-            self.detailTimes.pop(pid, None)
+            self.resets.add(pid)
         self.registry[pid] = {'process': packet.get('process', 'WORKER'),
                               'instance': packet.get('instance'), 'lastReceived': time.time(),
                               'lastMonotonic': time.monotonic(),
                               'final': bool(packet.get('final'))}
+
+    def incident(self, packet):
+        """Request state counts for an incident PID; never inspect addresses."""
+        if packet.get('kind') != 'incident':
+            return False
+        tags = packet.get('tags', {})
+        if not isinstance(tags, dict):
+            tags = {}
+        evidence = ' '.join(str(value).lower() for value in
+            (packet.get('name', ''), tags.get('reason', ''), tags.get('code', '')))
+        if (packet.get('name') != 'stream_manager_failure' and
+                not any(word in evidence for word in ('connection', 'socket', 'eof', 'stream_interrupted'))):
+            return False
+        pid, now = packet.get('pid'), time.monotonic()
+        if type(pid) is not int or pid <= 0:
+            return False
+        with self.lock:
+            if (pid not in self.registry or self.registry[pid]['final']
+                    or now-self.tcpTimes.get(pid, -float('inf')) < 300):
+                return False
+            if pid in self.tcpPending or len(self.tcpPending) >= 256:
+                return False
+            self.tcpPending[pid] = now
+            return True
 
     def _rates(self, key, counters, now):
         previous = self.previous.get(key)
@@ -63,6 +92,16 @@ class ResourceSampler:
     def sample(self):
         self.register({'pid': os.getpid(), 'process': 'DIAGNOSTICS', 'instance': 'collector'})
         now = time.monotonic()
+        with self.lock:
+            registered = [(pid, dict(metadata)) for pid, metadata in self.registry.items()]
+            resets, self.resets = self.resets, set()
+        for pid in resets:
+            for cache in (self.processes, self.history, self.peaks, self.detailTimes, self.threadPrevious):
+                cache.pop(pid, None)
+            self.previous.pop(('process', pid), None)
+            with self.lock:
+                self.tcpTimes.pop(pid, None)
+                self.tcpPending.pop(pid, None)
         result = {'kind': 'resource', 'utc': time.time(), 'processes': [], 'system': {},
                   'gpus': [], 'coverage': [],
                   'semantics': {'processCPU': 'percent of one logical CPU; may exceed 100',
@@ -110,7 +149,7 @@ class ResourceSampler:
                     system.update(self._rates(prefix, counters, now))
             except Exception as error:
                 result['coverage'].append({'metric': 'system', 'status': 'unavailable', 'reason': type(error).__name__})
-            for pid, metadata in list(self.registry.items()):
+            for pid, metadata in registered:
                 item = {'pid': pid, 'process': metadata['process'], 'lastReceived': metadata['lastReceived'],
                         'instance': metadata['instance'],
                         'heartbeatAge_s': max(0, now - metadata['lastMonotonic']),
@@ -149,6 +188,7 @@ class ResourceSampler:
                     history = self.history.setdefault(pid, deque(maxlen = 120))
                     history.append((now, item['rssBytes'], item['threads']))
                     self._memoryTrend(process, item, now, result, fullMemory)
+                    self._threadCPU(process, item, now, result)
                     if len(history) > 1 and now > history[0][0]:
                         item['rssGrowthBytes_h'] = (item['rssBytes'] - history[0][1]) * 3600 / (now - history[0][0])
                         item['threadChange'] = item['threads'] - history[0][2]
@@ -161,8 +201,91 @@ class ResourceSampler:
                                  'reason': type(error).__name__})
                     self.processes.pop(pid, None)
                 result['processes'].append(item)
+            self._tcp(result, now)
         self._gpu(result)
+        self._cadence(result, now)
         return result
+
+    def _cadence(self, result, now):
+        system = result.get('system', {})
+        reasons = []
+        if system.get('cpuPercent', 0) >= 90:
+            reasons.append('system_cpu')
+        total, available = system.get('ramTotalBytes', 0), system.get('ramAvailableBytes')
+        if total > 0 and available is not None and available/total <= .1:
+            reasons.append('ram_pressure')
+        if any(row.get('cpuPercent', 0) >= 80 for row in result.get('processes', []) if not row.get('cpuWarmup')):
+            reasons.append('process_cpu')
+        for gpu in result.get('gpus', []):
+            if gpu.get('utilizationPercent', 0) >= 95:
+                reasons.append('gpu_busy')
+            if gpu.get('vramTotalMiB', 0) > 0 and gpu.get('vramUsedMiB', 0)/gpu['vramTotalMiB'] >= .9:
+                reasons.append('vram_pressure')
+        if reasons and now >= self.cooldownUntil:
+            self.burstUntil, self.cooldownUntil = now+60, now+360
+        mode = 'burst' if now < self.burstUntil else 'cooldown' if now < self.cooldownUntil else 'normal'
+        interval = self.settings['resourceInterval_s']
+        result['sampling'] = dict(mode=mode, nextInterval_s=min(5, interval) if mode == 'burst' else interval,
+            burstRemaining_s=max(0, self.burstUntil-now), cooldownRemaining_s=max(0, self.cooldownUntil-now),
+            reasons=sorted(set(reasons)), burstLimit_s=60)
+
+    def _threadCPU(self, process, item, now, result):
+        if item.get('cpuWarmup') or item.get('cpuPercent', 0) < 80:
+            self.threadPrevious.pop(item['pid'], None)
+            return
+        try:
+            rows = process.threads()
+            current = {row.id: row.user_time+row.system_time for row in rows[:1024]}
+            previous = self.threadPrevious.get(item['pid'])
+            self.threadPrevious[item['pid']] = (now, current)
+            values = []
+            for identity, seconds in current.items():
+                row = dict(threadID=identity, cpuTime_s=seconds)
+                if previous is not None and now > previous[0] and identity in previous[1] and seconds >= previous[1][identity]:
+                    row['cpuPercent'] = (seconds-previous[1][identity])/(now-previous[0])*100
+                values.append(row)
+            item['threadCPU'] = sorted(values, key=lambda row: row.get('cpuPercent', row['cpuTime_s']), reverse=True)[:16]
+            item['threadCPUStatus'] = 'warmup' if previous is None else 'available'
+            if len(rows) > 1024:
+                result['coverage'].append({'metric': 'threadCPU', 'pid': item['pid'], 'status': 'truncated'})
+        except Exception as error:
+            item['threadCPUStatus'] = 'unavailable'
+            result['coverage'].append({'metric': 'threadCPU', 'pid': item['pid'],
+                                      'status': 'unavailable', 'reason': type(error).__name__})
+
+    def _tcp(self, result, now):
+        with self.lock:
+            expired = [pid for pid, requested in self.tcpPending.items() if now-requested > 60]
+            for pid in expired:
+                self.tcpPending.pop(pid, None)
+            selected = sorted(self.tcpPending, key=self.tcpPending.get)[:4]
+            for pid in selected:
+                self.tcpPending.pop(pid)
+                self.tcpTimes[pid] = now
+        if expired:
+            result['coverage'].append({'metric': 'tcpStateCounts', 'status': 'unavailable',
+                                      'reason': 'incident_request_expired', 'count': len(expired)})
+        states = frozenset(('ESTABLISHED', 'SYN_SENT', 'SYN_RECV', 'FIN_WAIT1', 'FIN_WAIT2',
+                            'TIME_WAIT', 'CLOSE', 'CLOSE_WAIT', 'LAST_ACK', 'LISTEN', 'CLOSING', 'NONE'))
+        for pid in selected:
+            item = next((row for row in result['processes'] if row['pid'] == pid), None)
+            if item is None:
+                continue
+            try:
+                process = self.processes.get(pid)
+                if process is None:
+                    raise ProcessLookupError()
+                connections = process.net_connections(kind='tcp')
+                counts = {}
+                for connection in connections[:4096]:
+                    state = connection.status if connection.status in states else 'OTHER'
+                    counts[state] = counts.get(state, 0)+1
+                item['tcpStateCounts'] = counts
+                item['tcpStateStatus'] = 'truncated' if len(connections) > 4096 else 'available'
+            except Exception as error:
+                item['tcpStateStatus'] = 'unavailable'
+                result['coverage'].append({'metric': 'tcpStateCounts', 'pid': pid,
+                                          'status': 'unavailable', 'reason': type(error).__name__})
 
     def _memoryTrend(self, process, item, now, result, fullMemory = None):
         pid = item['pid']
@@ -207,8 +330,8 @@ class ResourceSampler:
         if self.gpuTool is None:
             result['coverage'].append({'metric': 'gpu', 'status': 'unsupported', 'reason': 'nvidia_smi_missing'})
             return
-        names = ('index', 'utilization.gpu', 'memory.used', 'memory.total', 'temperature.gpu', 'power.draw')
-        fields = ('index', 'utilizationPercent', 'vramUsedMiB', 'vramTotalMiB', 'temperatureC', 'powerW')
+        names = ('index', 'utilization.gpu', 'memory.used', 'memory.total', 'temperature.gpu', 'power.draw', 'utilization.memory')
+        fields = ('index', 'utilizationPercent', 'vramUsedMiB', 'vramTotalMiB', 'temperatureC', 'powerW', 'memoryBusyPercent')
         try:
             response = subprocess.run([self.gpuTool, '--query-gpu=' + ','.join(names),
                                        '--format=csv,noheader,nounits'], capture_output = True,
@@ -230,5 +353,23 @@ class ResourceSampler:
                     except ValueError:
                         result['coverage'].append({'metric': 'gpu.' + name, 'status': 'unsupported'})
                 result['gpus'].append(gpu)
+            if getattr(self, 'memoryTemperatureSupported', None) is not False:
+                temperature = subprocess.run([self.gpuTool, '--query-gpu=index,temperature.memory',
+                    '--format=csv,noheader,nounits'], capture_output=True, text=True,
+                    timeout=1, check=False, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                self.memoryTemperatureSupported = temperature.returncode == 0
+                if self.memoryTemperatureSupported:
+                    for row in temperature.stdout[:8192].splitlines()[:32]:
+                        try:
+                            index, value = (float(raw.strip()) for raw in row.split(','))
+                            if not math.isfinite(value) or not 0 <= value < 200:
+                                continue
+                            gpu = next((item for item in result['gpus'] if item.get('index') == index), None)
+                            if gpu is not None:
+                                gpu['vramTemperatureC'] = value
+                        except ValueError:
+                            continue
+            if not any('vramTemperatureC' in gpu for gpu in result['gpus']):
+                result['coverage'].append({'metric': 'gpu.vramTemperatureC', 'status': 'unsupported'})
         except (OSError, subprocess.TimeoutExpired) as error:
             result['coverage'].append({'metric': 'gpu', 'status': 'unavailable', 'reason': type(error).__name__})
