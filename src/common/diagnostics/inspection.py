@@ -354,7 +354,8 @@ class LifecycleAccumulator:
                 self.orderCountExact = False
         self.decisions += count if name == 'decision_detail' else 0
         if (name == 'configuration_switch' and tags.get('stage') == 'after'
-                and tags.get('reason') == 'configuration_loaded'):
+                and tags.get('reason') in ('configuration_loaded', 'configuration_changed',
+                                           'configuration_reloaded', 'configuration_cleared')):
             self.switches += count
 
     def result(self):

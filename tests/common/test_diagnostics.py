@@ -203,6 +203,29 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(len(value.evidenceRows), 256)
         self.assertEqual(value.dropReasons['evidence_capacity'], 4)
 
+    def testRoutineDecisionSkipsPreserveFirstEmissionAndTotalsWithoutRiskCapacity(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        reasons = ('expired_price', 'expired_time', 'account_stopped', 'position_stopped')
+        for index in range(600):
+            for repetition in range(3):
+                diagnostics.evidence('decision_skipped', worker='a'+str(index), symbol='BTCUSDT',
+                                     reason=reasons[index % len(reasons)], openTime=repetition*60)
+        initial = [packet for packet in value.channel.queue.packets if packet['kind'] == 'evidence']
+        self.assertEqual((len(value.skipRows), len(value.evidenceRows)), (600, 0))
+        self.assertEqual(len(initial), 600)
+        self.assertTrue(all(packet['repeatCount'] == 1 for packet in initial))
+        for index in range(256):
+            diagnostics.evidence('risk_evidence', worker='risk'+str(index), reason='uncertain_order')
+        self.assertEqual(len(value.evidenceRows), 256)
+        self.assertEqual(value.dropReasons['evidence_capacity'], 0)
+        value.flush()
+        skips = [packet for packet in value.channel.queue.packets
+                 if packet['kind'] == 'evidence' and packet['name'] == 'decision_skipped']
+        self.assertEqual(sum(packet['repeatCount'] for packet in skips), 1800)
+        self.assertEqual(sum(packet['repeatCount'] == 2 for packet in skips), 600)
+        self.assertFalse(value.skipRows)
+
     def testLifecycleEvidencePreservesOpaqueIdentityAndHidesAccountDetails(self):
         value = producer._Producer(_channel(), 'UNIT')
         producer._producer = value
@@ -237,6 +260,75 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertNotIn('configurationTrace', shown)
         self.assertNotIn('apiKey', shown)
 
+    def testExpiredHistoryCoalescesOnlyMatchingPastEvaluationsAndKeepsExactCounts(self):
+        from common.diagnostics.inspection import lifecycleSummary
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        common = dict(worker='opaque', symbol='BTCUSDT', stage='evaluation', reason='expired_analysis',
+                      configurationTrace=diagnostics.trace_id('configuration', 1),
+                      analysisTrace=diagnostics.trace_id('analysis', 1), count=0)
+        for index in range(4000):
+            diagnostics.evidence('decision_detail', trace=diagnostics.trace_id('past', index),
+                                 analysisTimestamp=index*60, observedAt=300000+index, **common)
+        grouped = next(iter(value.decisionRows.values()))
+        self.assertEqual(len(value.decisionRows), 1)
+        self.assertEqual(grouped['repeatCount'], 4000)
+        self.assertEqual(grouped['trace'], diagnostics.trace_id('past', 3999))
+        self.assertEqual(grouped['tags']['traceSemantics'], 'last_observation')
+        self.assertEqual((grouped['tags']['firstAnalysisTimestamp'], grouped['tags']['lastAnalysisTimestamp']),
+                         (0, 3999*60))
+        for changed in (dict(worker='other'), dict(symbol='ETHUSDT'), dict(count=1),
+                        dict(configurationTrace=diagnostics.trace_id('configuration', 2)),
+                        dict(analysisTrace=diagnostics.trace_id('analysis', 2)), dict(stage='skip')):
+            diagnostics.evidence('decision_detail', trace=diagnostics.trace_id('changed', str(changed)),
+                                 analysisTimestamp=240000, observedAt=300000, **dict(common, **changed))
+        for index in range(2):
+            diagnostics.evidence('decision_detail', trace=diagnostics.trace_id('live', index),
+                                 analysisTimestamp=240000+index*60, observedAt=300000, **dict(common, reason='no_handlers_returned'))
+            diagnostics.evidence('decision_detail', trace=diagnostics.trace_id('error', index),
+                                 analysisTimestamp=240000+index*60, observedAt=300000, **dict(common, reason='strategy_error'))
+            diagnostics.evidence('order_detail', trace=diagnostics.trace_id('order', index),
+                                 symbol='BTCUSDT', stage='request_create')
+        self.assertEqual(len(value.decisionRows), 11)
+        self.assertEqual(len(value.lifecycleRows), 2)
+        self.assertEqual(value.dropReasons['decision_capacity'], 0)
+        value.flush()
+        events = [row for batch in value.channel.queue.packets if batch['kind'] == 'evidence_batch'
+                  for row in batch['records']]
+        summary = lifecycleSummary(events)
+        self.assertEqual(summary['decisionObservations'], 4010)
+        self.assertEqual(summary['stages']['decision_detail:evaluation:expired_analysis'], 4005)
+        self.assertEqual(summary['ordersObserved'], 2)
+        # Collector sanitization preserves the first/last window and latest-trace semantics.
+        restored = producer._evidenceTags(grouped['tags'])
+        self.assertEqual(restored['firstAnalysisTimestamp'], 0)
+        self.assertEqual(restored['lastAnalysisTimestamp'], 3999*60)
+        self.assertEqual(restored['traceSemantics'], 'last_observation')
+
+    def testExpiredLivePriceEvaluationsAndUnknownTimestampsKeepTheirTraces(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        common = dict(worker='opaque', symbol='BTCUSDT', stage='evaluation', reason='expired_analysis',
+                      configurationTrace=diagnostics.trace_id('configuration', 1),
+                      analysisTrace=diagnostics.trace_id('analysis', 1), count=0)
+        for index in range(2):
+            for opened, observed in ((60, 179), (120, 179), (180, 179), (240, 179), (0, None)):
+                details = dict(common, analysisTimestamp=opened)
+                if observed is not None:
+                    details['observedAt'] = observed
+                diagnostics.evidence('decision_detail', trace=diagnostics.trace_id(str(opened), index), **details)
+        self.assertEqual(len(value.decisionRows), 10)
+        self.assertTrue(all(row['repeatCount'] == 1 for row in value.decisionRows.values()))
+        self.assertTrue(all('firstAnalysisTimestamp' not in row['tags'] for row in value.decisionRows.values()))
+
+    def testConfigurationSummaryCountsSuccessfulAfterReasonsOnly(self):
+        from common.diagnostics.inspection import lifecycleSummary
+        reasons = ('configuration_loaded', 'configuration_changed', 'configuration_reloaded',
+                   'configuration_cleared', 'configuration_unavailable')
+        events = [dict(name='configuration_switch', repeatCount=2, tags=dict(stage=stage, reason=reason))
+                  for stage in ('before', 'after') for reason in reasons]
+        self.assertEqual(lifecycleSummary(events)['configurationChanges'], 8)
+
     def testLifecycleTrafficHasSeparateCapacityAndBatchedOrderPriority(self):
         value = producer._Producer(_channel(), 'UNIT')
         producer._producer = value
@@ -266,11 +358,16 @@ class DiagnosticsUnitTests(unittest.TestCase):
                                           'evaluation': {'timestamp': 1, 'expired': False},
                                           'apiKey': 'private-key'}},
                  'strategyInputsReady': {'strategy': None}, 'generation_ms': float('nan')}]
+        flags = dict(tradable=True, currencyAnalysisReady=False, tradeConfigurationReady=True,
+                     openOrderReady=False, marginModeMatches=True, leverageMatches=False)
+        rows[0]['positions']['BTCUSDT'].update(flags)
         diagnostics.status('accounts', rows)
         rows[0]['positions']['BTCUSDT']['handlerQueueDepth'] = 999
         value.flush()
         packet = [p for p in value.channel.queue.packets if p['kind'] == 'status'][-1]
         self.assertEqual(packet['rows'][0]['positions']['BTCUSDT']['handlerQueueDepth'], 1)
+        position = packet['rows'][0]['positions']['BTCUSDT']
+        self.assertEqual({key: position[key] for key in flags}, flags)
         self.assertNotIn('private-', repr(packet))
         self.assertIsNone(packet['rows'][0]['generation_ms'])
         diagnostics.status('accounts', [{'worker': 'first'}])
@@ -979,6 +1076,8 @@ class DiagnosticsStorageTests(unittest.TestCase):
                      tags=dict(worker='opaque', symbol='BTCUSDT', stage='evaluated', reason='no_signal'))
                 for index in range(2050)]
         orderTrace = diagnostics.trace_id('order', 1)
+        rows.extend(dict(common, name='decision_skipped', tags=dict(worker='skip'+str(index),
+            symbol='BTCUSDT', reason='expired_time')) for index in range(1050))
         rows.extend([dict(common, name='order_detail', trace=orderTrace,
                           tags=dict(worker='opaque', symbol='BTCUSDT', stage='partial_fill',
                                     result='PARTIALLY_FILLED', fillRatio=.5, remainingQuantity=10,
@@ -988,6 +1087,11 @@ class DiagnosticsStorageTests(unittest.TestCase):
                      dict(common, name='clear_risk', tags=dict(reason='uncertain'))])
         for index in range(0, len(rows), 64):
             self.assertTrue(value.write(dict(kind='evidence_batch', records=rows[index:index+64])))
+        flags = dict(tradable=True, currencyAnalysisReady=False, tradeConfigurationReady=True,
+                     openOrderReady=False, marginModeMatches=True, leverageMatches=False)
+        self.assertTrue(value.write(dict(kind='status', name='accounts', utc=now, observedUtc=now,
+            process='TRADEMANAGER', snapshot='a'*24, batch=0, batches=1, totalRows=1, rows=[
+                dict(worker='opaque', virtual=True, tradeStatus=True, positions={'BTCUSDT': dict(flags)})])))
         value.finish()
         report = diagnostics.inspect(self.root, 'live', now-1, now+1)
         self.assertEqual(report['lifecycleSummary']['decisionObservations'], 2050)
@@ -995,6 +1099,7 @@ class DiagnosticsStorageTests(unittest.TestCase):
         self.assertEqual(report['lifecycleSummary']['ordersObserved'], 1)
         self.assertTrue(report['evidenceDisplay']['truncated'])
         self.assertEqual(report['evidenceDisplay']['omittedRecords']['decision'], 2)
+        self.assertEqual(report['evidenceDisplay']['omittedRecords']['routine_skip'], 26)
         self.assertNotIn('evidence_output_truncated', report['errors'])
         self.assertEqual(report['health']['producerDropped'], 0)
         self.assertTrue(report['evidenceCounts']['exact'])
@@ -1007,8 +1112,11 @@ class DiagnosticsStorageTests(unittest.TestCase):
         document = json.loads(output)
         self.assertEqual(document['lifecycleSummary']['decisionObservations'], 2050)
         self.assertEqual(document['lifecycleSummary']['configurationChanges'], 1)
+        position = document['liveStatus']['accounts'][0]['positions']['BTCUSDT']
+        self.assertEqual({key: position[key] for key in flags}, flags)
         self.assertTrue(any(row['name'] == 'order_detail' for row in document['evidence']))
         self.assertTrue(any(row['name'] == 'decision_detail' for row in document['evidence']))
+        self.assertTrue(any(row['name'] == 'clear_risk' for row in document['evidence']))
         compact = cli.compact(document)
         self.assertEqual(compact['lifecycleSummary']['decisionObservations'], 2050)
         self.assertTrue(any(row['name'] == 'clear_risk' for row in compact['evidence']))

@@ -1588,7 +1588,9 @@ class Account:
         tcs          = self.__tradeConfigurations
         tcs_attached = self.__tradeConfigurations_attached
 
-        self.__diagnosticDetail('configuration_switch', symbol, 'before', 'configuration_requested')
+        previousTCCode = position['tradeConfigurationCode']
+        if previousTCCode is not None or tcCode is not None:
+            self.__diagnosticDetail('configuration_switch', symbol, 'before', 'configuration_requested')
 
         #[2]: Unregister Position Trade Configuration
         if position['tradeConfigurationCode'] != tcCode and position.get('_tradeHandlers'):
@@ -1608,7 +1610,18 @@ class Account:
 
         #[4]: Position Update
         position['tradeConfigurationCode'] = tcCode
-        self.__diagnosticDetail('configuration_switch', symbol, 'after', 'configuration_loaded' if loaded else 'configuration_unavailable')
+        if previousTCCode is not None or tcCode is not None:
+            if tcCode is None:
+                diagnosticReason = 'configuration_cleared'
+            elif not loaded:
+                diagnosticReason = 'configuration_unavailable'
+            elif previousTCCode is None:
+                diagnosticReason = 'configuration_loaded'
+            elif previousTCCode != tcCode:
+                diagnosticReason = 'configuration_changed'
+            else:
+                diagnosticReason = 'configuration_reloaded'
+            self.__diagnosticDetail('configuration_switch', symbol, 'after', diagnosticReason)
         position['_linearizedAnalyses']    = None
         self.__updatePositionAnalysisHistorySize(symbol, updateCurrencyAnalysis)
     
@@ -3474,7 +3487,18 @@ class Account:
                 unconfigured += 1
                 if periodic:
                     continue
+            tradabilityTests = position.get('_tradabilityTests', {})
             rows[symbol] = {'tradeStatus': position.get('tradeStatus'),
+                            'tradable': bool(position.get('tradable', False)),
+                            'currencyAnalysisReady': bool(tradabilityTests.get('currencyAnalysis', False)),
+                            'tradeConfigurationReady': bool(tradabilityTests.get('tradeConfiguration', False)),
+                            'openOrderReady': bool(tradabilityTests.get('openOrder', False)),
+                            'marginModeMatches': (configuration.get('isolated') is not None and
+                                                  position.get('isolated') is not None and
+                                                  position['isolated'] == configuration['isolated']),
+                            'leverageMatches': (configuration.get('leverage') is not None and
+                                                position.get('leverage') is not None and
+                                                position['leverage'] == configuration['leverage']),
                             'code': position.get('currencyAnalysisCode'),
                             'strategyType': configuration.get('strategyType'),
                             'teff_functionType': configuration.get('teff_functionType'),

@@ -572,7 +572,7 @@ def readInspection(root, mode, start, end, *, process=None):
     liveStatus = LiveStatusAccumulator()
     from .inspection import LifecycleAccumulator
     lifecycle = LifecycleAccumulator()
-    evidenceHeaps = {name: [] for name in ('decision', 'order', 'anomaly')}
+    evidenceHeaps = {name: [] for name in ('decision', 'order', 'routine_skip', 'anomaly')}
     evidenceOmitted = dict.fromkeys(evidenceHeaps, 0)
     dropped = 0
     dropReasons = {}
@@ -657,10 +657,11 @@ def readInspection(root, mode, start, end, *, process=None):
                 if packet.get('repeatCount', 1) > 1:
                     result['evidenceCounts']['eventTimeExact'] = False
                 lifecycle.feed(packet)
-                from .producer import _LIFECYCLE
+                from .producer import _LIFECYCLE, _ROUTINE_SKIPS
                 name = packet.get('name')
-                group = ('decision' if name == 'decision_detail' else 'order' if name in _LIFECYCLE else 'anomaly')
-                capacity = 2048 if group == 'decision' else 1024 if group == 'order' else 256
+                group = ('decision' if name == 'decision_detail' else 'order' if name in _LIFECYCLE else
+                         'routine_skip' if name == 'decision_skipped' and packet.get('tags', {}).get('reason') in _ROUTINE_SKIPS else 'anomaly')
+                capacity = 2048 if group == 'decision' else 256 if group == 'anomaly' else 1024
                 rows = evidenceHeaps[group]
                 item = (packet.get('utc', 0), scanned, packet)
                 if len(rows) < capacity:
@@ -697,7 +698,7 @@ def readInspection(root, mode, start, end, *, process=None):
     result['evidence'].sort(key=lambda row: (row.get('utc', 0), row.get('sequence', 0)))
     result['lifecycleSummary'] = lifecycle.result()
     result['evidenceDisplay'] = {'truncated': any(evidenceOmitted.values()), 'omittedRecords': evidenceOmitted,
-                                 'capacities': {'decision': 2048, 'order': 1024, 'anomaly': 256},
+                                 'capacities': {'decision': 2048, 'order': 1024, 'routine_skip': 1024, 'anomaly': 256},
                                  'semantics': 'detail display cap only; summary counts include all scanned records'}
     result['liveStatus'] = liveStatus.result(end)
     if mode == 'live' and result['liveStatus']['status'] != 'available':

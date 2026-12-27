@@ -17,9 +17,11 @@ _TAGS = frozenset(('stage', 'component', 'result', 'reason', 'type', 'mode',
                    'interval', 'worker', 'queue', 'device', 'category', 'backend', 'code'))
 _EVIDENCE_NUMBERS = frozenset(('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'openTime',
                               'queued_after_start_ms', 'before', 'after', 'count', 'elapsed_ms', 'max_ms',
-                              'observedAt', 'analysisTimestamp', 'attempt', 'nextOpenTime', 'fillRatio'))
+                              'observedAt', 'analysisTimestamp', 'attempt', 'nextOpenTime', 'fillRatio',
+                              'firstAnalysisTimestamp', 'lastAnalysisTimestamp'))
 _EVIDENCE_DETAILS = frozenset(('requestedQuantity', 'fillQuantity', 'cumulativeFilledQuantity', 'remainingQuantity'))
 _LIFECYCLE = frozenset(('order_detail', 'decision_detail', 'configuration_switch'))
+_ROUTINE_SKIPS = frozenset(('expired_price', 'expired_time', 'account_stopped', 'position_stopped'))
 _STATUS_KEYS = frozenset(('code', 'symbol', 'status', 'analyzer', 'lastReceived', 'received_ns',
                          'chronologicalStatus', 'latestOutputTimestamp', 'generalIndicatorCount',
                          'generalIndicatorsReady', 'missingGeneralIndicators', 'nnaReady', 'strategyInputsReady',
@@ -31,7 +33,9 @@ _STATUS_KEYS = _STATUS_KEYS | frozenset(('nnaInputStatus', 'nnaOutputStatus', 's
                                        'orderPending', 'orderUncertain', 'clearPending', 'handlerCount', 'barCloseToReceive_ms',
                                        'nnaStatus', 'key', 'inputStatus', 'outputStatus', 'modelStatus',
                                        'totalSymbolCount', 'unconfiguredSymbolCount', 'missingGeneralIndicatorCount',
-                                       'nnaMissingCount', 'nnaStatusOmitted', 'strategyInputsOmitted'))
+                                       'nnaMissingCount', 'nnaStatusOmitted', 'strategyInputsOmitted',
+                                       'tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
+                                       'openOrderReady', 'marginModeMatches', 'leverageMatches'))
 _SYMBOL = re.compile(r'^[A-Z0-9]{2,20}(?:/[A-Z0-9]{2,12})?(?::[A-Z0-9]{2,12})?$')
 _STATUS_TOKEN = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.:/+-]{0,95}$')
 
@@ -98,6 +102,8 @@ def _evidenceTags(tags, accountDetails=False):
         value = tags.get(key)
         if isinstance(value, str) and _TRACE.fullmatch(value):
             clean[key] = value
+    if tags.get('traceSemantics') == 'last_observation':
+        clean['traceSemantics'] = 'last_observation'
     tokens = ('strategyType', 'teff_functionType')
     if accountDetails:
         tokens += ('tradeConfigurationCode', 'currencyAnalysisCode')
@@ -207,6 +213,7 @@ class _Producer:
         self.eventTagLast = None
         self.eventKeyLast = None
         self.evidenceRows = {}
+        self.skipRows = {}
         self.lifecycleRows = {}
         self.decisionRows = {}
         self.statusRows = []
@@ -440,17 +447,39 @@ class _Producer:
             return
         try:
             key = (name, tuple((key, tags[key]) for key in ('worker', 'symbol', 'reason', 'stage') if key in tags))
-            if name in _LIFECYCLE:
+            expiredHistory = (name == 'decision_detail' and tags.get('stage') == 'evaluation'
+                              and tags.get('reason') == 'expired_analysis'
+                              and all(tags.get(field) is not None for field in
+                                      ('worker', 'symbol', 'configurationTrace', 'analysisTrace'))
+                              and type(tags.get('count')) is int and tags['count'] >= 0
+                              and type(tags.get('analysisTimestamp')) in (int, float)
+                              and math.isfinite(tags['analysisTimestamp'])
+                              and type(tags.get('observedAt')) in (int, float)
+                              and math.isfinite(tags['observedAt'])
+                              and tags['observedAt']-tags['analysisTimestamp'] >= 120)
+            if expiredHistory:
+                # Only past, expired evaluations share a row. Live decisions,
+                # orders and errors retain their existing per-trace identity.
+                identity = tuple(sorted((field, value) for field, value in tags.items() if field not in
+                                        ('observedAt', 'analysisTimestamp', 'decisionTrace',
+                                         'firstAnalysisTimestamp', 'lastAnalysisTimestamp', 'traceSemantics')))
+                key = (name, 'expired_history', identity)
+                tags = dict(tags, firstAnalysisTimestamp=tags['analysisTimestamp'],
+                            lastAnalysisTimestamp=tags['analysisTimestamp'], traceSemantics='last_observation')
+            elif name in _LIFECYCLE:
                 key += (trace, tags.get('attempt'), tags.get('cumulativeFilledQuantity'), tags.get('fillRatio'))
+            routineSkip = name == 'decision_skipped' and tags.get('reason') in _ROUTINE_SKIPS
             rows = (self.decisionRows if name == 'decision_detail' else
-                    self.lifecycleRows if name in _LIFECYCLE else self.evidenceRows)
+                    self.lifecycleRows if name in _LIFECYCLE else self.skipRows if routineSkip else self.evidenceRows)
             previous = rows.get(key)
             if previous is not None:
                 previous['repeatCount'] += 1
+                if expiredHistory:
+                    tags['firstAnalysisTimestamp'] = previous['tags']['firstAnalysisTimestamp']
                 previous['tags'], previous['trace'] = tags, trace
                 previous['lastUtc'] = self.recordUtc if self.recordUtc is not None else time.time()
                 return
-            capacity = 2048 if name == 'decision_detail' else 1024 if name in _LIFECYCLE else 256
+            capacity = 2048 if name == 'decision_detail' else 1024 if name in _LIFECYCLE or routineSkip else 256
             if len(rows) >= capacity:
                 self.dropped += 1
                 self.totalDropped += 1
@@ -510,14 +539,15 @@ class _Producer:
                         repeats.append((key, pending[1]))
                         pending[1] = 0
                 self.deferred = newDeferred
-                pendingRecords = [self._envelope(packet) for packet in self.evidenceRows.values()
-                                  if packet['repeatCount']]
+                pendingRecords = [self._envelope(packet) for rows in (self.evidenceRows, self.skipRows)
+                                  for packet in rows.values() if packet['repeatCount']]
                 # Orders have reserved capacity and are transported before routine decisions.
                 for rows in (self.lifecycleRows, self.decisionRows):
                     records = [self._envelope(dict(packet)) for packet in rows.values()]
                     pendingRecords.extend(self._envelope({'kind': 'evidence_batch', 'records': records[index:index+64]})
                                           for index in range(0, len(records), 64))
                 self.evidenceRows = {}
+                self.skipRows = {}
                 self.lifecycleRows = {}
                 self.decisionRows = {}
                 pendingRecords.extend(self._envelope(packet) for packet in self.statusRows)

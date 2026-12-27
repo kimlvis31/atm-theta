@@ -98,3 +98,92 @@ class OrderDiagnosticTests(master.OfflineTests):
         account._Account__diagnosticDetail('decision_detail', master.SYMBOL, 'skip', 'reduce_only', analysisTimestamp=1000)
         self.assertEqual(diagnostic.evidence.call_args.kwargs['reason'], 'reduce_only')
         self.assertEqual(diagnostic.evidence.call_args.kwargs['analysisTimestamp'], 1000)
+
+
+    def test_unconfigured_registration_emits_no_switch_but_keeps_normal_processing(self):
+        account, diagnostic = self.fixture()
+        position = account._Account__positions[master.SYMBOL]
+        position['tradeConfigurationCode'] = None
+        account._Account__tradeConfigurations = Mock()
+        account._Account__tradeConfigurations_attached = {}
+        account._Account__loadTradeConfiguration = Mock(return_value=False)
+        account._Account__updatePositionAnalysisHistorySize = Mock()
+        account._Account__registerPositionTradeConfiguration(master.SYMBOL, None)
+        diagnostic.evidence.assert_not_called()
+        account._Account__unregisterPositionTradeConfiguration.assert_called_once_with(
+            symbol=master.SYMBOL, updateAnalysisHistorySize=False)
+        account._Account__loadTradeConfiguration.assert_called_once_with(tradeConfigurationCode=None)
+        account._Account__updatePositionAnalysisHistorySize.assert_called_once_with(master.SYMBOL, True)
+        self.assertIsNone(position['tradeConfigurationCode'])
+        self.assertIsNone(position['_linearizedAnalyses'])
+
+    def test_real_configuration_lifecycle_records_load_change_reload_clear_and_failure(self):
+        cases = ((None,'NEW',True,'configuration_loaded'),
+                 ('OLD','NEW',True,'configuration_changed'),
+                 ('NEW','NEW',True,'configuration_reloaded'),
+                 ('OLD',None,False,'configuration_cleared'),
+                 (None,'MISSING',False,'configuration_unavailable'),
+                 ('OLD','MISSING',False,'configuration_unavailable'))
+        for previous, requested, loaded, expected in cases:
+            with self.subTest(previous=previous,requested=requested,loaded=loaded):
+                account, diagnostic = self.fixture()
+                position = account._Account__positions[master.SYMBOL]
+                position['tradeConfigurationCode'] = previous
+                account._Account__tradeConfigurations = Mock()
+                account._Account__tradeConfigurations_attached = {requested:set()}
+                account._Account__loadTradeConfiguration = Mock(return_value=loaded)
+                account._Account__updatePositionAnalysisHistorySize = Mock()
+                account._Account__registerPositionTradeConfiguration(master.SYMBOL, requested)
+                events = [call.kwargs for call in diagnostic.evidence.call_args_list]
+                self.assertEqual([(row['stage'],row['reason']) for row in events],
+                    [('before','configuration_requested'),('after',expected)])
+                self.assertEqual(position['tradeConfigurationCode'],requested)
+                account._Account__loadTradeConfiguration.assert_called_once_with(tradeConfigurationCode=requested)
+                self.assertEqual(account._Account__tradeConfigurations.attachAccount.call_count,int(loaded))
+                account._Account__updatePositionAnalysisHistorySize.assert_called_once_with(master.SYMBOL, True)
+
+
+    def test_status_exposes_actual_tradability_gates_and_setting_matches_without_mutation(self):
+        account, diagnostic = self.fixture()
+        position = account._Account__positions[master.SYMBOL]
+        configuration = account._Account__tradeConfigurations_loaded['OFFLINE_CONFIG']
+        configuration.update(isolated=False, leverage=2)
+        position.update(tradable=True, isolated=False, leverage=2,
+                        _tradabilityTests=dict(currencyAnalysis=True,tradeConfiguration=True,openOrder=True))
+        fields = ('tradable','currencyAnalysisReady','tradeConfigurationReady',
+                  'openOrderReady','marginModeMatches','leverageMatches')
+        cases = ((None,None), ('currencyAnalysis','currencyAnalysisReady'),
+                 ('tradeConfiguration','tradeConfigurationReady'), ('openOrder','openOrderReady'))
+        for gate, expectedFalse in cases:
+            with self.subTest(gate=gate):
+                position['_tradabilityTests'] = dict(currencyAnalysis=True,tradeConfiguration=True,openOrder=True)
+                if gate is not None:
+                    position['_tradabilityTests'][gate] = False
+                before = deepcopy(position)
+                row = account.getDiagnosticStatus(symbols=[master.SYMBOL])['positions'][master.SYMBOL]
+                for field in fields:
+                    self.assertIs(type(row[field]),bool)
+                    self.assertEqual(row[field],field != expectedFalse)
+                self.assertEqual(position,before)
+        position.update(isolated=True,leverage=3,tradable=False)
+        row = account.getDiagnosticStatus(symbols=[master.SYMBOL])['positions'][master.SYMBOL]
+        self.assertFalse(row['marginModeMatches'])
+        self.assertFalse(row['leverageMatches'])
+        self.assertFalse(row['tradable'])
+        self.assertTrue(row['currencyAnalysisReady'])
+        self.assertTrue(row['tradeConfigurationReady'])
+        self.assertFalse(row['openOrderReady'])
+
+    def test_status_missing_configuration_and_gate_observations_are_false_booleans(self):
+        account, diagnostic = self.fixture()
+        position = account._Account__positions[master.SYMBOL]
+        position.pop('tradable',None)
+        position.pop('_tradabilityTests',None)
+        position.update(isolated=None,leverage=None)
+        account._Account__tradeConfigurations_loaded = {}
+        before = deepcopy(position)
+        row = account.getDiagnosticStatus(symbols=[master.SYMBOL])['positions'][master.SYMBOL]
+        for field in ('tradable','currencyAnalysisReady','tradeConfigurationReady',
+                      'openOrderReady','marginModeMatches','leverageMatches'):
+            self.assertIs(row[field],False)
+        self.assertEqual(position,before)
