@@ -335,7 +335,7 @@ class ArchiveFilesystemTests(unittest.TestCase):
         runtime.close()
         with sqlite3.connect(runtime.database) as db:
             row = db.execute('SELECT path,state FROM files WHERE kind=?', ('normal',)).fetchone()
-        self.assertIsNotNone(row)
+        self.assertIsNotNone(row, runtime.warning)
         restarted = self.makeArchive()
         second = LogWriter(queue.Queue(), self.directory, archive=restarted)
         second.write({'timestamp': datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -386,6 +386,9 @@ class ArchiveFilesystemTests(unittest.TestCase):
         self.awaitCondition(lambda: runtime.warning is not None, runtime)
         self.assertEqual(path.read_bytes(), b'original evidence\n')
         self.assertEqual(destination.read_bytes(), b'unowned corrupt bytes')
+        with self.assertRaises(OSError):
+            with archive.open_text(destination) as stream:
+                stream.read()
 
     def testRealCompressedPaperReaderAndPlainLegacyDiscovery(self):
         import json
@@ -396,3 +399,24 @@ class ArchiveFilesystemTests(unittest.TestCase):
         diagnostics = dict(invalidRows=0, oversizedRows=0, missingFiles=0, unreadableFiles=0)
         self.assertEqual(list(_rows(path.with_suffix(''), diagnostics)), [value])
         self.assertEqual(sum(diagnostics.values()), 0)
+
+    def testStartupInventoryRotationRaceKeepsWorkerAndSubsequentSealsAlive(self):
+        import datetime
+        from pathlib import Path
+        path = self.directory/(datetime.date.today().isoformat()+'.log')
+        path.write_bytes(b'checkpoint\n')
+        originalStat, calls = Path.stat, [0]
+        def rotatedStat(candidate, *args, **kwargs):
+            if candidate == path:
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise FileNotFoundError(str(path))
+            return originalStat(candidate, *args, **kwargs)
+        with mock.patch.object(Path, 'stat', new=rotatedStat):
+            runtime = self.makeArchive()
+            self.awaitCondition(lambda: runtime.status()['ready'], runtime)
+        self.assertTrue(runtime.status()['running'], runtime.warning)
+        closed = path.with_name(path.stem+'.1.log')
+        path.rename(closed)
+        runtime.seal(closed, 'normal', time.time())
+        self.awaitCondition(lambda: closed.with_name(closed.name+'.zst').exists(), runtime)

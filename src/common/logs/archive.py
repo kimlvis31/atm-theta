@@ -113,9 +113,12 @@ def open_binary(path, opener = None):
     try:
         if path.suffix == '.zst':
             import zstandard
-            with zstandard.ZstdDecompressor().stream_reader(raw) as reader:
-                with _ForwardReader(reader) as stream:
-                    yield stream
+            try:
+                with zstandard.ZstdDecompressor().stream_reader(raw) as reader:
+                    with _ForwardReader(reader) as stream:
+                        yield stream
+            except zstandard.ZstdError as error:
+                raise OSError('Unable to decode compressed log') from error
         elif path.suffix == '.gz':
             with gzip.GzipFile(fileobj = raw, mode = 'rb') as stream:
                 yield stream
@@ -336,10 +339,18 @@ class Archive:
                 dirs[:] = [name for name in dirs if not (Path(parent) / name).is_symlink()]
                 for name in names:
                     path = Path(parent) / name
-                    if path.is_symlink() or not path.is_file():
+                    try:
+                        if path.is_symlink() or not path.is_file():
+                            continue
+                        stat = path.stat()
+                    except FileNotFoundError:
+                        # The live writer can rotate between discovery and
+                        # stat. Its seal/observe updates provide the new names.
+                        continue
+                    except OSError as error:
+                        self.warning = f'Log inventory skipped {name}: {type(error).__name__}'
                         continue
                     existing = db.execute('SELECT state FROM files WHERE path=?', (str(path),)).fetchone()
-                    stat = path.stat()
                     if existing is None:
                         db.execute('''INSERT OR IGNORE INTO files(path,mode,kind,state,size,source_size,dev,ino,mtime,source_dev,source_ino)
                                   VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
@@ -421,8 +432,11 @@ class Archive:
             temp = Path(row['temp']) if row['temp'] else None
             destination = Path(str(path) + '.zst')
             if temp and temp.exists() and destination.exists() and self._same(path, row):
-                tempInfo, outputInfo = temp.stat(), destination.stat()
-                if ((tempInfo.st_dev, tempInfo.st_ino) == (outputInfo.st_dev, outputInfo.st_ino)
+                try:
+                    tempInfo, outputInfo = temp.stat(), destination.stat()
+                except FileNotFoundError:
+                    tempInfo = None
+                if (tempInfo is not None and (tempInfo.st_dev, tempInfo.st_ino) == (outputInfo.st_dev, outputInfo.st_ino)
                         and self._verify(path, destination) and self._same(path, row)):
                     # Crash after link(), before the catalog commit. The shared
                     # inode proves this is our exclusively created output.
@@ -458,9 +472,12 @@ class Archive:
             if destination.exists() and row['temp']:
                 temp = Path(row['temp'])
                 if temp.exists() and temp.parent == destination.parent:
-                    a, b = temp.stat(), destination.stat()
-                    if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
-                        temp.unlink()
+                    try:
+                        a, b = temp.stat(), destination.stat()
+                    except FileNotFoundError:
+                        a = None
+                    if a is not None and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
+                        temp.unlink(missing_ok = True)
                         db.execute('DELETE FROM files WHERE path=? AND state=?', (str(temp), 'unknown'))
                 db.execute('UPDATE files SET temp=NULL WHERE path=?', (str(destination),))
             source = db.execute('SELECT * FROM files WHERE path=? AND state=?', (str(original), 'unknown')).fetchone()
@@ -605,6 +622,9 @@ class Archive:
                                    (info.st_size, now, str(path), 'unknown'))
                     except FileNotFoundError:
                         db.execute('DELETE FROM files WHERE path=? AND state=?', (str(path), 'unknown'))
+                    except OSError as error:
+                        self.warning = f'Log inventory skipped {path.name}: {type(error).__name__}'
+                        db.execute('UPDATE files SET checked=? WHERE path=? AND state=?', (now, str(path), 'unknown'))
                 self._nextUnknown = now + 3600
             expired = db.execute('SELECT * FROM files WHERE state IN (?,?) AND expires<? ORDER BY expires LIMIT 128',
                                  ('sealed', 'compressed', now)).fetchall()

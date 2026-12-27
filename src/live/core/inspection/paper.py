@@ -283,7 +283,7 @@ def _rows(path, diagnostics):
                     diagnostics['invalidRows'] += 1
     except FileNotFoundError:
         diagnostics['missingFiles'] += 1
-    except (OSError, UnicodeError):
+    except (OSError, EOFError, UnicodeError):
         diagnostics['unreadableFiles'] += 1
 
 
