@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import sqlite3
+import stat
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -62,7 +63,8 @@ class MemoryPath:
         item = self.filesystem.files[self.path]
         if isinstance(item, OSError):
             raise item
-        return SimpleNamespace(st_size=len(item['data']), st_dev=1, st_ino=item['inode'], st_mtime_ns=item['version'])
+        return SimpleNamespace(st_size=len(item['data']), st_dev=1, st_ino=item['inode'],
+                               st_mtime_ns=item.get('mtime_ns', item['version']), st_mode=stat.S_IFREG)
 
 
 class MemoryLogs:
@@ -218,6 +220,53 @@ class PaperDecisionTests(unittest.TestCase):
         self.assertEqual(result['counts']['trade_manager_crash'], 1)
         self.assertEqual(len(decoded), 1)
         self.assertNotIn(b'DATAMANAGER', decoded[0])
+
+    def testStableOldRotationDoesNotConsumeWindowScanBudget(self):
+        old = record(-900, 'Old market evidence '+'x'*2000, process='DATAMANAGER')*200
+        self.fs.put('2026-11-29.1.log', old)
+        self.fs.files['repo/logs/live/core/2026-11-29.1.log']['mtime_ns'] = (START-600)*10**9
+        self.fs.put('2026-11-29.log', timing(1))
+        descriptors = {}
+        class RegularStream(io.BytesIO):
+            def fileno(self):
+                return self.descriptor
+        def opened(path, mode):
+            item = self.fs.files[str(path)]
+            stream = RegularStream(item['data'])
+            stream.descriptor = item['inode']+10000
+            descriptors[stream.descriptor] = path.stat()
+            return stream
+        with mock.patch.object(decisions, 'open', side_effect=opened), \
+                mock.patch.object(decisions.os, 'fstat', side_effect=lambda descriptor: descriptors[descriptor]), \
+                mock.patch.object(decisions, '_MAX_BYTES', 160*1024):
+            result = self.inspect()
+        self.assertFalse(result['coverage']['scan_limited'])
+        self.assertTrue(result['coverage']['complete'])
+        self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 1)
+        skipped = result['coverage']['skipped_old_files']
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0]['file'], '2026-11-29.1.log')
+        self.assertLess(skipped[0]['sampled_bytes'], len(old))
+        self.assertLess(skipped[0]['sampled_max_time'], START-decisions._OLD_OVERLAP)
+
+    def testOldMetadataCannotHideCurrentOrPreviouslyTruncatedEvidence(self):
+        self.fs.put('2026-11-29.1.log', timing(1))
+        path = MemoryPath(self.fs, 'repo/logs/live/core/2026-11-29.1.log')
+        self.fs.files[str(path)]['mtime_ns'] = (START-600)*10**9
+        class RegularStream(io.BytesIO):
+            def fileno(self):
+                return 10000
+        with mock.patch.object(decisions, 'open', side_effect=lambda value, mode: RegularStream(self.fs.files[str(value)]['data'])), \
+                mock.patch.object(decisions.os, 'fstat', side_effect=lambda descriptor: path.stat()):
+            result = self.inspect()
+            self.assertEqual(result['coverage']['skipped_old_files'], [])
+            self.assertEqual(result['accounts']['ATM_PAPER_01']['measured_decisions'], 1)
+            identity = ('repo/logs/live/core', 1, self.fs.files[str(path)]['inode'])
+            decisions._CACHE[identity]['limited'] = True
+            decisions._CACHE[identity]['events'] = []
+            # A previous truncated read must be completed rather than reclassified
+            # as covered from age metadata and new edge samples alone.
+            self.assertIsNone(decisions._oldRotation(path, START+3600, [160*1024]))
 
     def testMissingDateAndInvalidWindow(self):
         result = self.inspect()

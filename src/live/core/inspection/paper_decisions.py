@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat as file_stat
 import threading
 
 
@@ -30,6 +31,8 @@ _MAX_BYTES = 256 * 1024 * 1024
 _MAX_LINE = 1024 * 1024
 _MAX_INCIDENTS = 200
 _FILL_LIMIT = 10000
+_OLD_OVERLAP = 300
+_BOUND_BYTES = 64 * 1024
 _RELEVANT = re.compile(b'TRADEMANAGER|ANALYZER|inference_service|Inference service|Core startup or main loop failed')
 
 
@@ -242,6 +245,74 @@ def _read(path, start, end, budget):
     return state, False
 
 
+def _oldRotation(path, start, budget, proven=None):
+    """Conservative same-host clock evidence; never infer age from record order.
+
+    Rotation mtime must precede the window by five minutes, both bounded edge
+    samples must agree, and metadata must remain stable across the read. Active
+    files, compressed files, uncertain clocks/bounds and incomplete cached reads
+    retain the ordinary bounded scan. This is not a proof against backdated
+    filesystem metadata or arbitrary future timestamps in an interior record.
+    """
+    match = _NAME.fullmatch(path.name)
+    if match is None or match[2] is None or path.name.endswith('.gz'):
+        return None
+    try:
+        before = path.stat()
+        if not file_stat.S_ISREG(before.st_mode) or before.st_mtime_ns/1e9 >= start-_OLD_OVERLAP:
+            return None
+        identity = (str(path.parent.resolve()), before.st_dev, before.st_ino)
+        if not before.st_ino:
+            return None
+        signature = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+        proof_key = (identity, signature)
+        if proven is not None and proof_key in proven:
+            return identity, proven[proof_key]
+        previous = _CACHE.get(identity)
+        if previous is not None and (previous['limited'] or previous['omitted'] or previous['partial'] or
+                previous['invalid'] or previous['oversized'] or previous['future'] is not None or
+                any(event['time'] >= start-_OLD_OVERLAP for event in previous['events'])):
+            return None
+        sample_size = min(before.st_size, 2*_BOUND_BYTES)
+        if sample_size <= 0 or budget[0] < sample_size:
+            return None
+        def unchanged(value):
+            return signature == (value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns)
+        with open(path, 'rb') as stream:
+            if not unchanged(os.fstat(stream.fileno())):
+                return None
+            head = stream.read(min(before.st_size, _BOUND_BYTES))
+            budget[0] -= len(head)
+            if before.st_size > _BOUND_BYTES:
+                stream.seek(max(_BOUND_BYTES, before.st_size-_BOUND_BYTES))
+                position = stream.tell()
+                tail = stream.read(_BOUND_BYTES)
+                budget[0] -= len(tail)
+                # Discard only the first potentially incomplete tail record.
+                tail = tail.partition(b'\n')[2] if position else tail
+                head = head.rpartition(b'\n')[0]+b'\n'
+            else:
+                tail = head
+            if not head.endswith(b'\n') or not tail.endswith(b'\n'):
+                return None
+            heads, tails = head.splitlines(), tail.splitlines()
+            if not heads or not tails or any(not line for line in (*heads, *tails)):
+                return None
+            timestamps = [_epoch(json.loads(line)) for line in (*heads, *tails)]
+            if not unchanged(os.fstat(stream.fileno())) or not unchanged(path.stat()):
+                return None
+        if max(timestamps) >= start-_OLD_OVERLAP:
+            return None
+        evidence = {'file': path.name, 'bytes': before.st_size, 'modified_time': before.st_mtime_ns/1e9,
+                    'sampled_min_time': min(timestamps), 'sampled_max_time': max(timestamps),
+                    'sampled_bytes': sample_size, 'reason': 'stable_rotated_mtime_and_edge_samples_precede_window'}
+        if proven is not None:
+            proven[proof_key] = evidence
+        return identity, evidence
+    except (AttributeError, OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        return None
+
+
 def _statistics(samples):
     values = sorted(value for value, event in samples)
     slowest = max(samples, key=lambda sample: sample[0])[1] if samples else None
@@ -338,8 +409,9 @@ def inspectDecisions(root, start, end):
     directory = Path(root) / 'logs/live/core'
     coverage = dict(requested_start=start, requested_end=end, filename_timezone='Asia/Seoul',
                     files=[], errors=[], invalid_records=0, partial_lines=0, oversized_lines=0,
-                    omitted_records=0, scan_limited=False, observed_start=None, observed_end=None, complete=False)
-    events, seen, present = [], set(), set()
+                    omitted_records=0, scan_limited=False, observed_start=None, observed_end=None, complete=False,
+                    skipped_old_files=[], old_file_safety_overlap_s=_OLD_OVERLAP)
+    events, seen, present, proven = [], set(), set(), {}
     budget = [_MAX_BYTES]
     with _LOCK:
         for attempt in range(2):
@@ -356,6 +428,15 @@ def inspectDecisions(root, start, end):
                 if budget[0] <= 0:
                     coverage['scan_limited'] = True
                     break
+                old = _oldRotation(path, start, budget, proven)
+                if old is not None:
+                    identity, evidence = old
+                    if identity not in seen:
+                        seen.add(identity)
+                        present.add(path.name[:10])
+                        coverage['skipped_old_files'].append(evidence)
+                        coverage['files'].append({'file': path.name, 'bytes': evidence['bytes'], 'cached': False, 'skipped_old': True})
+                    continue
                 try:
                     state, cached = _read(path, start, end, budget)
                 except (OSError, EOFError):
@@ -420,6 +501,9 @@ def inspectDecisions(root, start, end):
                 'Decision timing ends at strategy evaluation; order submission and fill latency are unavailable.']
     if not coverage['complete']:
         warnings.append('Some requested log evidence is missing, malformed, incomplete or outside inspection limits.')
+    if coverage['skipped_old_files']:
+        warnings.append('Old rotation exclusion uses stable filesystem time plus bounded timestamp samples; '
+                        'it assumes consistent same-host clocks and unmodified file metadata.')
     status = 'partial' if not coverage['complete'] else ('observed' if events else 'unavailable')
     return {'status': status, 'accounts': accounts, 'counts': dict(counts), 'incidents': sorted(incidents[:_MAX_INCIDENTS], key=lambda item: item['time']),
             'incidents_omitted': max(0, len(incidents)-_MAX_INCIDENTS), 'coverage': coverage,
