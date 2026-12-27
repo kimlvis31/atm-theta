@@ -123,6 +123,11 @@ def _normalizeSharedConfig(config, commonAuthKey):
     if not isinstance(config, dict):
         raise ValueError('Program configuration must be an object')
     result = config.copy()
+    from common.diagnostics.settings import normalize as normalizeDiagnostics
+    diagnostics = config.get('diagnostics', {})
+    if not isinstance(diagnostics, dict):
+        raise ValueError('diagnostics must be an object')
+    result['diagnostics'] = normalizeDiagnostics(diagnostics)
 
     #[1]: Normalize settings shared by all four programs.
     for name, default in (('SACMaxAttempts', 10), ('nAnalyzers', 1), ('nSimulators', 1)):
@@ -346,7 +351,7 @@ def loadProgramConfig(pathProject, programID):
         if legacyExists:
             legacyPath.unlink()
         runtime = _mergeConfig(shared, updatedRoles[programID])
-        for name in ('IPC', 'marketDB'):
+        for name in ('IPC', 'marketDB', 'diagnostics'):
             if name in shared:
                 runtime[name] = shared[name]
             else:

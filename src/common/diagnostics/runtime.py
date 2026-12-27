@@ -1,0 +1,187 @@
+"""MAIN-owned spawn collector, bounded shutdown, and observable failure state."""
+from dataclasses import dataclass
+import multiprocessing
+from pathlib import Path
+import queue
+import sys
+import time
+
+from .settings import normalize
+
+
+@dataclass
+class Channel:
+    queue: object
+    settings: dict
+    state: object
+    slots: object
+    attachFailures: object
+    inUse: object
+    received: object
+    saved: object
+    unsaved: object
+    storageDropped: object
+    shutdownAck: object
+
+
+class Controller:
+    def __init__(self, channel = None, process = None):
+        self.channel = channel
+        self.process = process
+        self.closed = False
+        self.complete = channel is None
+        self.failure = None
+
+    @property
+    def status(self):
+        channel = self.channel
+        return {'enabled': channel is not None, 'alive': bool(self.process and self.process.is_alive()),
+                'pid': self.process.pid if self.process else None,
+                'exitcode': self.process.exitcode if self.process else None,
+                'state': channel.state.value if channel else 0,
+                'storageDropped': channel.storageDropped.value if channel else 0,
+                'unsavedProducers': sum(channel.unsaved) if channel else 0,
+                'attachFailures': channel.attachFailures.value if channel else 0,
+                'shutdownAcknowledged': bool(channel and channel.shutdownAck.is_set()),
+                'closed': self.closed, 'complete': self.complete, 'failure': self.failure}
+
+    def close(self):
+        if self.closed:
+            return self.complete
+        self.closed = True
+        if self.channel is None:
+            return True
+        from .producer import detach
+        producerSaved = detach()
+        timeout = self.channel.settings['shutdownTimeout_s']
+        deadline = time.monotonic() + timeout
+        try:
+            if self.process and self.process.is_alive():
+                self.channel.queue.put({'kind': 'shutdown'}, timeout = min(.5, timeout))
+                self.channel.shutdownAck.wait(max(0, deadline - time.monotonic()))
+                self.process.join(max(0, deadline - time.monotonic()))
+            if self.process and self.process.is_alive():
+                self.failure = 'shutdown_timeout'
+                self.process.terminate()
+                self.process.join(1)
+                if self.process.is_alive() and hasattr(self.process, 'kill'):
+                    self.process.kill()
+                    self.process.join(1)
+            self.complete = bool(producerSaved and self.channel.shutdownAck.is_set()
+                                 and self.process and not self.process.is_alive()
+                                 and self.process.exitcode == 0
+                                 and not any(self.channel.unsaved)
+                                 and not self.channel.attachFailures.value
+                                 and not self.channel.storageDropped.value)
+            if not self.complete and self.failure is None:
+                self.failure = 'final_records_unconfirmed'
+        except (OSError, ValueError, queue.Full):
+            self.failure = 'shutdown_transport_failure'
+            self.complete = False
+        finally:
+            if self.process and self.process.is_alive():
+                self.failure = self.failure or 'collector_still_alive'
+                self.complete = False
+                self.process.terminate()
+                self.process.join(1)
+                if self.process.is_alive() and hasattr(self.process, 'kill'):
+                    self.process.kill()
+                    self.process.join(1)
+            self.channel.state.value = 2 if self.complete else -1
+            if not self.complete:
+                # Only a failed/aborted shutdown may discard a stuck feeder.
+                self.channel.queue.cancel_join_thread()
+            self.channel.queue.close()
+            if self.complete:
+                self.channel.queue.join_thread()
+        return self.complete
+
+
+def start(root, mode, settings = None):
+    if mode not in ('live', 'research'):
+        raise ValueError('diagnostics mode must be live or research')
+    settings = normalize(settings)
+    if not settings['enabled']:
+        return Controller()
+    context = multiprocessing.get_context('spawn')
+    channel = Channel(context.Queue(maxsize = settings['queueSize']), settings,
+                      context.Value('i', 0, lock = False), context.Value('i', 0),
+                      context.Value('Q', 0),
+                      context.Array('b', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Array('Q', 256, lock = False),
+                      context.Value('Q', 0, lock = False), context.Event())
+    run = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + '-' + f'{time.time_ns() & ((1 << 48) - 1):012x}'
+    process = context.Process(target = _collect, args = (str(Path(root).resolve()), mode, run, channel),
+                              name = 'DIAGNOSTICS', daemon = True)
+    controller = Controller(channel, process)
+    try:
+        process.start()
+        from .producer import attach
+        attach(channel, 'MAIN')
+    except Exception as error:
+        channel.state.value = -1
+        controller.failure = type(error).__name__
+        # No exception message: operating system errors can contain private paths.
+        _notify('start_failed', type(error).__name__)
+    return controller
+
+
+def _notify(kind, error):
+    try:
+        sys.__stderr__.write(f'Diagnostics {kind}: {error}\n')
+        sys.__stderr__.flush()
+    except Exception:
+        pass
+
+
+def _collect(root, mode, run, channel):
+    from .sampler import ResourceSampler
+    from .storage import Storage
+    storage = None
+    failed = False
+    try:
+        storage = Storage(root, mode, run, channel.settings)
+        sampler = ResourceSampler(Path(root), channel.settings)
+        channel.state.value = 1
+        nextSample = time.monotonic()
+        while True:
+            try:
+                packet = channel.queue.get(timeout = min(.25, max(.01, nextSample - time.monotonic())))
+            except queue.Empty:
+                packet = None
+            if packet is not None:
+                if packet.get('kind') == 'shutdown':
+                    storage.finish()
+                    channel.storageDropped.value = max(channel.storageDropped.value, storage.dropped)
+                    if not storage.dropped:
+                        channel.shutdownAck.set()
+                    break
+                slot, sequence = packet.get('slot'), packet.get('sequence')
+                sampler.register(packet)
+                saved = storage.write(packet)
+                if not saved:
+                    channel.storageDropped.value += 1
+                channel.storageDropped.value = max(channel.storageDropped.value, storage.dropped)
+                if type(slot) is int and 0 <= slot < 256 and type(sequence) is int:
+                    if saved:
+                        channel.saved[slot] = sequence
+                    channel.received[slot] = sequence
+            if time.monotonic() >= nextSample:
+                if not storage.write(sampler.sample()):
+                    channel.storageDropped.value += 1
+                nextSample = time.monotonic() + channel.settings['resourceInterval_s']
+        channel.state.value = 2
+    except BaseException as error:
+        failed = True
+        channel.state.value = -1
+        _notify('collector_failed', type(error).__name__)
+    finally:
+        if storage is not None:
+            try:
+                storage.finish(failed = failed)
+            except Exception:
+                channel.state.value = -1
+        if failed:
+            raise SystemExit(1)
