@@ -190,7 +190,13 @@ def _parse(record, pending, epoch=None):
     event = {'time': epoch, 'last_time': epoch, 'tags': set()}
     tags = event['tags']
     _fields(event, message)
-    if record.get('level') in ('ERROR', 'CRITICAL') or re.search(r'\berror\b|exception|failed|traceback', lower):
+    errorText = lower
+    if 'connection state transition:' in lower:
+        # These probe fields explicitly report no exception. Keep non-None
+        # values and any separate error evidence available to classification.
+        errorText = re.sub(r'(?<![\w])(?:network_exception|binance_exception)=none(?=\s|,|$)',
+                           '', lower)
+    if record.get('level') in ('ERROR', 'CRITICAL') or re.search(r'\berror\b|exception|failed|traceback', errorText):
         tags.add('error')
     if record.get('level') == 'WARNING':
         tags.add('warning')

@@ -23,6 +23,12 @@ from live.core.inspection import logs
 
 
 START = int(datetime(2026, 11, 29, 0, 0, tzinfo=timezone.utc).timestamp())
+CONNECTION_TRANSITION = (
+    '[BINANCEAPI-2026/11/29 00:00:01] Connection State Transition: '
+    'unix_s=1795910401.0 pid=1234 available_before=False available_after=True '
+    'network=True network_exception=None binance_skipped=False binance_status=0 '
+    'binance_exception=None onServerUnavailable_entering=False '
+    'market_cleanup_deferred=False market_cleanup_was_deferred=False')
 
 
 def record(offset, message, process='BINANCEAPI', level='INFO'):
@@ -107,6 +113,32 @@ class InspectionLogTests(unittest.TestCase):
 
     def inspect(self, end=60, start=0):
         return logs.inspectLogs(Path('repo'), START+start, START+end)
+
+    def testConnectionTransitionWithoutExceptionsIsOnlyWarning(self):
+        self.fs.put('2026-11-29.log', record(1, CONNECTION_TRANSITION, level='WARNING'))
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                result = self.inspect()
+                self.assertEqual(result['counts']['market_records'], 1)
+                self.assertEqual(result['counts']['warning'], 1)
+                self.assertEqual(result['counts'].get('error', 0), 0)
+                self.assertEqual(result['incidents'][0]['categories'], ['warning'])
+                self.assertTrue(result['coverage']['complete'])
+                self.assertEqual(result['coverage']['files'][0]['cached'], cached)
+
+    def testConnectionTransitionPreservesErrorEvidence(self):
+        cases = [(CONNECTION_TRANSITION, level) for level in ('ERROR', 'CRITICAL')]
+        for field in ('network_exception', 'binance_exception'):
+            for value in ('TimeoutError()', 'False', '0', 'NoneType', 'None.failure'):
+                cases.append((CONNECTION_TRANSITION.replace(field+'=None', field+'='+value), 'WARNING'))
+        for evidence in ('error', 'exception', 'failed', 'Traceback'):
+            cases.append((CONNECTION_TRANSITION+' '+evidence, 'WARNING'))
+        cases.append(('Market network_exception=None binance_exception=None', 'WARNING'))
+        cases.append((CONNECTION_TRANSITION+' other_exception=None', 'WARNING'))
+        for message, level in cases:
+            with self.subTest(message=message, level=level):
+                event = logs._parse(json.loads(record(1, message, level=level)), {})
+                self.assertIn('error', event['tags'])
 
     def testSplitHttpAndRequestedMissingAreSafeAndDistinctFromExtras(self):
         data = record(1, 'An Unexpected Error Ocurred While Attempting To Fetch Metric Data.', level='WARNING')
