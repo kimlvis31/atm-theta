@@ -1,4 +1,4 @@
-"""Process-local bounded aggregation with nonblocking collector delivery."""
+"""Process-local aggregation with bounded nonblocking collector delivery."""
 from collections import deque
 import math
 import os
@@ -35,13 +35,14 @@ _STATUS_KEYS = _STATUS_KEYS | frozenset(('nnaInputStatus', 'nnaOutputStatus', 's
                                        'totalSymbolCount', 'unconfiguredSymbolCount', 'missingGeneralIndicatorCount',
                                        'nnaMissingCount', 'nnaStatusOmitted', 'strategyInputsOmitted',
                                        'tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
-                                       'openOrderReady', 'marginModeMatches', 'leverageMatches'))
+                                       'openOrderReady', 'marginModeMatches', 'leverageMatches',
+                                       'analysisDetailBatch', 'analysisDetailBatches'))
 _SYMBOL = re.compile(r'^[A-Z0-9]{2,20}(?:/[A-Z0-9]{2,12})?(?::[A-Z0-9]{2,12})?$')
 _STATUS_TOKEN = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.:/+-]{0,95}$')
 
 
 def _statusValue(value, context=None, depth=0):
-    """Copy only the declared public status schema, with fixed traversal bounds."""
+    """Copy the declared public status schema with bounded nesting and scalars."""
     if depth > 6:
         return None
     if value is None or type(value) is bool:
@@ -51,12 +52,10 @@ def _statusValue(value, context=None, depth=0):
     if type(value) is str:
         return value if _STATUS_TOKEN.fullmatch(value) else None
     if type(value) in (tuple, list):
-        return [_statusValue(item, depth=depth+1) for item in value[:64]]
+        return [_statusValue(item, depth=depth+1) for item in value]
     if type(value) is dict:
         result = {}
         for key, item in value.items():
-            if len(result) >= 64:
-                break
             if (context == 'positions' and isinstance(key, str) and _SYMBOL.fullmatch(key) or
                     context == 'strategyInputsReady' and isinstance(key, str) and _STATUS_TOKEN.fullmatch(key) or
                     context not in ('positions', 'strategyInputsReady') and key in _STATUS_KEYS):
@@ -188,14 +187,14 @@ class _Producer:
         self.sequence = 0
         self.closed = False
         self.settings = channel.settings
-        self.maxSeries = self.settings.get('maxSeriesByProcess', {}).get(self.name, self.settings['maxSeries'])
+        self.cacheCapacity = 3072 if self.name == 'TRADEMANAGER' else 1024
         self.lock = threading.Lock()
         self.flushLock = threading.Lock()
         self.deferred = None
         self.stop = threading.Event()
         self.wake = threading.Event()
         # Permits count observations, including batch members, rather than calls.
-        self.backlogCapacity = min(4096, max(64, self.maxSeries * 2))
+        self.backlogCapacity = min(4096, self.cacheCapacity * 2)
         self.backlogSlots = threading.BoundedSemaphore(self.backlogCapacity)
         self.backlog = queue.SimpleQueue()
         self.recordUtc = None
@@ -252,10 +251,19 @@ class _Producer:
                 return True
         elif self._deliver(packet):
             return True
-        self.dropped += 1
-        self.totalDropped += 1
-        self._dropReason('transport', 1)
+        missing = self._packetLoss(packet)
+        self.dropped += missing
+        self.totalDropped += missing
+        self._dropReason('transport', missing)
         return False
+
+    @staticmethod
+    def _packetLoss(packet):
+        if packet.get('kind') == 'evidence_batch':
+            return sum(row.get('repeatCount', 1) for row in packet.get('records', []))
+        if packet.get('kind') == 'evidence':
+            return packet.get('repeatCount', 1)
+        return 1
 
     def _dropReason(self, reason, count):
         self.dropReasons[reason] += count
@@ -331,14 +339,9 @@ class _Producer:
                 clean = _tags(tags)
                 key = (name, tuple(sorted(clean.items())))
                 aggregate = self.series.get(key)
-                if aggregate is None and len(self.series) < self.maxSeries:
-                    aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
                 if aggregate is None:
-                    self.dropped += 1
-                    self.totalDropped += 1
-                    self._dropReason('series_capacity', 1)
-                    return
-                if raw is not None and len(self.fast) < self.maxSeries * 2 and clean == tags:
+                    aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
+                if raw is not None and len(self.fast) < self.cacheCapacity * 2 and clean == tags:
                     self.fast[raw] = (aggregate, clean)
                 tags = clean
             else:
@@ -370,10 +373,10 @@ class _Producer:
                 for name in names:
                     key = (name, identity)
                     aggregate = self.series.get(key)
-                    if aggregate is None and len(self.series) < self.maxSeries:
+                    if aggregate is None:
                         aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
                     aggregates.append(aggregate)
-                if (raw is not None and clean == tags and len(self.batches) < self.maxSeries
+                if (raw is not None and clean == tags and len(self.batches) < self.cacheCapacity
                         and all(aggregate is not None for aggregate in aggregates)):
                     self.batches[raw] = (aggregates, clean)
                 tags = clean
@@ -383,11 +386,6 @@ class _Producer:
             keepRecent, window = bool(recent.maxlen), self.utcSince
             for name, value, aggregate in zip(names, values, aggregates):
                 if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1e100:
-                    continue
-                if aggregate is None:
-                    self.dropped += 1
-                    self.totalDropped += 1
-                    self._dropReason('series_capacity', 1)
                     continue
                 aggregate.add(value, self.recordUtc)
                 if keepRecent:
@@ -403,7 +401,7 @@ class _Producer:
         try:
             # Account owns first-failure suppression and authoritative recovery
             # per OCR/stage. Retaining those same traces here would consume the
-            # general incident budget and suppress recovery after 256 orders.
+            # general incident state and duplicate account-owned recovery.
             if name == 'order_request_failed' and trace is not None:
                 repeatCount = 1 if kind == 'incident' else 0
             else:
@@ -419,7 +417,7 @@ class _Producer:
                     if repeated is not None:
                         repeated[1] += 1
                         return
-                    elif len(self.events) < 256:
+                    else:
                         self.events[key] = [self.recordMonotonic if self.recordMonotonic is not None else time.monotonic(), 0]
                         self.eventNames[name] = self.eventNames.get(name, 0) + 1
                 else:
@@ -481,11 +479,8 @@ class _Producer:
                 return
             capacity = 2048 if name == 'decision_detail' else 1024 if name in _LIFECYCLE or routineSkip else 256
             if len(rows) >= capacity:
-                self.dropped += 1
-                self.totalDropped += 1
-                self._dropReason('decision_capacity' if name == 'decision_detail' else
-                                 'lifecycle_capacity' if name in _LIFECYCLE else 'evidence_capacity', 1)
-                return
+                self._sendEvidenceRows(rows, name in _LIFECYCLE)
+                rows.clear()
             now = self.recordUtc if self.recordUtc is not None else time.time()
             rows[key] = {'kind': 'evidence', 'name': name, 'trace': trace, 'tags': tags,
                                       'repeatCount': int(name in _LIFECYCLE), 'firstUtc': now, 'lastUtc': now}
@@ -495,16 +490,27 @@ class _Producer:
             if not _locked:
                 self.lock.release()
 
+    def _sendEvidenceRows(self, rows, batched):
+        # Called under the observation lock. Existing transport/deferred queue
+        # limits still apply; capacity rotates the aggregation window, not data.
+        if batched:
+            records = [self._envelope(dict(packet)) for packet in rows.values()]
+            for index in range(0, len(records), 64):
+                self._send({'kind': 'evidence_batch', 'records': records[index:index+64]})
+        else:
+            for packet in rows.values():
+                if packet['repeatCount']:
+                    self._send(dict(packet))
+
     def status(self, name, rows, metadata, _locked = False):
         if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
             self._defer('status', (name, rows, metadata), 1, 'lock_contention')
             return
         try:
             if len(self.statusRows) >= 256:
-                self.dropped += 1
-                self.totalDropped += 1
-                self._dropReason('status_capacity', 1)
-                return
+                for packet in self.statusRows:
+                    self._send(packet)
+                self.statusRows.clear()
             self.statusRows.append({'kind': 'status', 'name': name, 'rows': rows, **metadata})
         finally:
             if not _locked:
@@ -578,8 +584,7 @@ class _Producer:
                 for record in pendingRecords:
                     if not self._deliver(record):
                         recordsDelivered = False
-                        missing = (sum(row.get('repeatCount', 1) for row in record.get('records', []))
-                                   if record.get('kind') == 'evidence_batch' else 1)
+                        missing = self._packetLoss(record)
                         loss += missing
                         totalLoss += missing
                 delivered = self._deliver(packet)
@@ -615,8 +620,9 @@ class _Producer:
                     except Exception:
                         sent = False
                     if not sent:
-                        loss += 1
-                        totalLoss += 1
+                        missing = self._packetLoss(packet)
+                        loss += missing
+                        totalLoss += missing
                 del pending
             return sequence if delivered and recordsDelivered else None
         finally:
@@ -790,7 +796,7 @@ def recover(name, *, trace = None, **tags):
 
 
 def evidence(name, *, trace = None, **tags):
-    """Retain bounded anomaly and lifecycle evidence, with explicit capacity loss."""
+    """Retain anomaly and lifecycle evidence with bounded transport packets."""
     current = _producer
     if current is None or current.closed or current.channel.state.value != 1:
         return
@@ -813,8 +819,8 @@ def status(name, rows, *, snapshot=None, batch=0, batches=1, totalRows=None, obs
     try:
         if _name(name) is None or type(rows) not in (tuple, list):
             return
-        if (type(batch) is not int or type(batches) is not int or not 0 <= batch < batches <= 65536 or
-                totalRows is not None and (type(totalRows) is not int or not 0 <= totalRows <= 10000000)):
+        if (type(batch) is not int or type(batches) is not int or not 0 <= batch < batches or
+                totalRows is not None and (type(totalRows) is not int or totalRows < 0)):
             return
         if snapshot is not None and (not isinstance(snapshot, str) or not _TRACE.fullmatch(snapshot)):
             return

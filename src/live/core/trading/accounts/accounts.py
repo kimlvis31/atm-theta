@@ -806,6 +806,7 @@ class Accounts:
         self.__sendAccountControlResult(requester, requestID, localID, operation, result)
 
     def __removeAccountInstance(self, localID, account):
+        paper_timing.reset(localID)
         del self.__accounts[localID]
         if account.isVirtual():
             self.__virtualServer.removeAccount(localID = localID)
@@ -910,7 +911,7 @@ class Accounts:
     #External Handlers ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def getDiagnosticStatus(self, code = None, symbols = None, periodic = False):
         if (code is not None and type(code) is not str or
-                symbols is not None and (not isinstance(symbols, (tuple, list)) or len(symbols) > 50 or
+                symbols is not None and (not isinstance(symbols, (tuple, list)) or
                                           any(type(symbol) is not str for symbol in symbols))):
             return {'result': False, 'message': 'INVALID_DIAGNOSTIC_FILTER'}
         rows = []

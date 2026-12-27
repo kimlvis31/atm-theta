@@ -1,4 +1,4 @@
-"""Bounded, observational health rules; no polling, model, or trading actions.
+"""Observational health rules; no polling, model, or trading actions.
 
 Rules consume already collected windows. Missing sensors and silent business
 streams are unknown, never zero. Thresholds describe observed effects, not causes.
@@ -59,7 +59,7 @@ def classifyEvent(event):
 
 
 class Evaluator:
-    """At most 4096 states and 12 healthy observations per state, per collector.
+    """Dynamic rule identities and 12 healthy observations per state, per collector.
 
     Repeated bad samples update evidence in memory, not incident frequency.
     Recovery requires two healthy observations. A collector restart starts new
@@ -68,10 +68,9 @@ class Evaluator:
     def __init__(self, root, mode, settings):
         self.mode, self.settings = mode, settings
         self.states = OrderedDict()
-        self.limit = 4096
+        self.expiredAt = None
         self.started = None
         self.closed = False
-        self.capacityReported = False
         self.jobs = OrderedDict()
 
     def _check(self, packet, name, value, bad, *, level = 'WARNING', sustain = 120,
@@ -85,21 +84,6 @@ class Evaluator:
         now = packet['utc']
         state = self.states.get(key)
         if state is None:
-            if len(self.states) >= self.limit:
-                retired, oldest = next(iter(self.states.items()))
-                if oldest['active'] or now - oldest['last'] <= 600:
-                    if self.capacityReported:
-                        return []
-                    self.capacityReported = True
-                    return [{'kind': 'incident', 'name': 'rule.diagnostics_rule_capacity',
-                             'rule': 'diagnostics_rule_capacity', 'process': 'DIAGNOSTICS',
-                             'instance': 'collector', 'utc': now, 'monotonic': now,
-                             'eventId': uuid.uuid4().hex, 'trace': None, 'tags': {},
-                             'repeatCount': 1, 'recent': [], 'level': 'WARNING',
-                             'evidence': {'reason': 'new_rule_series_unobserved_capacity_limit',
-                                          'capacity': self.limit, 'existingBaselinesPreserved': True,
-                                          'firstObservedUtc': now, 'lastObservedUtc': now}}]
-                self.states.pop(retired)
             state = self.states[key] = {'badSince': None, 'good': 0, 'active': False,
                                         'history': deque(maxlen = 12), 'last': now}
         if now < state['last']:
@@ -142,9 +126,22 @@ class Evaluator:
                  'recent': [], 'level': level if kind == 'incident' else 'RECOVERED',
                  'evidence': evidence}]
 
+    def _expire(self, now):
+        # Unresolved incidents are never evicted. An inactive observation
+        # idle beyond the continuity window may expire without a recovery.
+        # Sweep at most once per summary interval.
+        interval = self.settings.get('summaryInterval_s', 60)
+        if self.expiredAt is not None and now - self.expiredAt < interval:
+            return
+        self.expiredAt = now
+        for key, state in list(self.states.items()):
+            if not state['active'] and now - state['last'] > 600:
+                self.states.pop(key)
+
     def feed(self, packet):
         if self.closed or not _number(packet.get('utc')):
             return []
+        self._expire(packet['utc'])
         self.started = packet['utc'] if self.started is None else self.started
         output = []
         if packet.get('kind') == 'resource':
@@ -193,7 +190,7 @@ class Evaluator:
             if _number(dropped):
                 output.extend(self._check(packet, 'diagnostics_loss', dropped, dropped > 0,
                                           sustain = 0, reason = 'lost_observations_or_envelopes'))
-            for metric in packet.get('metrics', [])[:2048]:
+            for metric in packet.get('metrics', []):
                 output.extend(self._metric(packet, metric))
             output.extend(self._research(packet))
         return output
@@ -203,7 +200,7 @@ class Evaluator:
             return []
         now = packet['utc']
         processKey = (packet.get('process'), packet.get('instance'))
-        for metric in packet.get('metrics', [])[:2048]:
+        for metric in packet.get('metrics', []):
             name, tags = metric.get('name'), metric.get('tags', {})
             if name not in ('research_job_started', 'research_job_finished', 'research_stage_ms',
                             'research_processed_units', 'research_epoch_finished'):
@@ -211,11 +208,6 @@ class Evaluator:
             key = (*processKey, tags.get('type'), tags.get('device'))
             job = self.jobs.get(key)
             if job is None:
-                if len(self.jobs) >= 128:
-                    retired = next((key for key, value in self.jobs.items() if value['active'] == 0), None)
-                    if retired is None:
-                        continue
-                    self.jobs.pop(retired)
                 job = self.jobs[key] = {'active': 0, 'lastProgress': now, 'tags':
                                        {key: tags[key] for key in ('type', 'device') if key in tags}}
             count = metric.get('count', 0)
@@ -225,7 +217,7 @@ class Evaluator:
                 job['active'] = max(0, job['active'] - max(0, count))
             job['lastProgress'] = now
         output = []
-        for key, job in self.jobs.items():
+        for key, job in list(self.jobs.items()):
             if key[:2] != processKey:
                 continue
             age = max(0, now - job['lastProgress'])
@@ -234,6 +226,8 @@ class Evaluator:
                                       threshold = 1800, tags = job['tags'],
                                       reason = 'active_job_without_recent_progress_not_proof_of_stall',
                                       healthyRequired = 1 if job['active'] == 0 else 2))
+            if job['active'] == 0:
+                self.jobs.pop(key)
         return output
 
     def _metric(self, packet, metric):

@@ -13,6 +13,7 @@ import traceback
 import subprocess
 import platform
 import socket
+import psutil
 from datetime import datetime
 from pathlib import Path
 
@@ -21,6 +22,16 @@ _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
 _IPC_THREADTYPE_AT = ipc._THREADTYPE_AT
 
 PGSQLDOCKERCONTAINERNAME = 'atmTheta'
+
+
+def _validatePostgresMemory(memoryLimit, sharedBuffer, capacity = None):
+    if type(memoryLimit) is not int or memoryLimit < 1 or type(sharedBuffer) is not int or sharedBuffer < 1:
+        raise ValueError('PostgreSQL memory settings must be positive integer GiB values')
+    if sharedBuffer >= memoryLimit:
+        raise ValueError('PostgreSQL shared buffers must be smaller than the container memory limit')
+    if capacity is not None and (type(capacity) is not int or capacity <= 0 or memoryLimit * 1024 ** 3 > capacity):
+        raise ValueError('PostgreSQL container memory limit exceeds the available host or Docker memory capacity')
+
 
 class DataManager(BaseDataManager):
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
@@ -114,6 +125,16 @@ class DataManager(BaseDataManager):
     def __createDockerContainer(self, portNumber):
         #[1]: Instances
         dmConfig = self.__config_DataManager
+        # Docker Desktop may expose less RAM than the physical host. Check both
+        # only when creating a container; existing containers keep their setup.
+        response = subprocess.run(args = ['docker', 'info', '--format', '{{.MemTotal}}'],
+                                  capture_output = True, text = True, check = True, timeout = 5)
+        try:
+            dockerMemory = int(response.stdout.strip())
+        except (ValueError, TypeError):
+            raise ValueError('Docker daemon memory capacity is unavailable') from None
+        _validatePostgresMemory(dmConfig['pg_memoryLimit'], dmConfig['pg_sharedBuffer'],
+                                min(psutil.virtual_memory().total, dockerMemory))
 
         #[2]: Docker Container Creation
         subprocess.run(args = ["docker", "run", "-d",
@@ -275,14 +296,13 @@ class DataManager(BaseDataManager):
         if not isinstance(pg_directory, str): pg_directory = "C:/ATMTheta/db_data"
         #---[2-8]: PostgreSQL Container Memory Limit
         pg_memoryLimit = config_loaded.get('pg_memoryLimit', 4)
-        if not isinstance(pg_memoryLimit, int): pg_memoryLimit = 4
+        if type(pg_memoryLimit) is not int: pg_memoryLimit = 4
         pg_memoryLimit = max(pg_memoryLimit, 1)
-        pg_memoryLimit = min(pg_memoryLimit, 32)
         #---[2-9]: PostgreSQL Container Shared Buffer
         pg_sharedBuffer = config_loaded.get('pg_sharedBuffer', 1)
-        if not isinstance(pg_sharedBuffer, int): pg_sharedBuffer = 1
+        if type(pg_sharedBuffer) is not int: pg_sharedBuffer = 1
         pg_sharedBuffer = max(pg_sharedBuffer, 1)
-        pg_sharedBuffer = min(pg_sharedBuffer, 8)
+        _validatePostgresMemory(pg_memoryLimit, pg_sharedBuffer)
 
         #[3]: Update and save the configuration
         self.__config_DataManager = {**config_loaded,

@@ -246,7 +246,6 @@ class KeyWorkload(unittest.TestCase):
             packets.append(pending.get_nowait())
         summaries = [packet for packet in packets if packet['kind'] == 'summary']
         rows = self.merge(summaries)
-        capacity = current.maxSeries
         expected = {}
         for symbol in range(symbols):
             for index, name in enumerate(self.names):
@@ -261,19 +260,9 @@ class KeyWorkload(unittest.TestCase):
                    for reason in summaries[-1]['dropReasons']}
         self.assertEqual(sum(reasons.values()), loss)
         self.assertEqual(reasons['transport'], 0)
-        if symbols * len(self.names) <= capacity:
-            self.assertEqual(actual, expected)
-            self.assertEqual(loss, 0)
-        else:
-            # Early capacity flushes can change which observations are retained,
-            # but cannot change a retained value or hide any lost observation.
-            for key, value in actual.items():
-                self.assertIn(key, expected)
-                self.assertLessEqual(value[0], self.rounds)
-                self.assertEqual(value[1], value[0] * expected[key][2])
-                self.assertEqual(value[2:], expected[key][2:])
-        self.assertEqual(sum(row['count'] for row in rows) + loss, observations)
-        self.assertTrue(all(len(packet['metrics']) <= capacity for packet in summaries))
+        self.assertEqual(actual, expected)
+        self.assertEqual(loss, 0)
+        self.assertEqual(sum(row['count'] for row in rows), observations)
         measured.update(observations=observations, retainedSeries=len(rows),
                         summaryPackets=len(summaries), dropped=loss, dropReasons=reasons,
                         producerNsPerObservation=measured['producerSeconds'] * 1e9 / observations)

@@ -1565,6 +1565,7 @@ class Account:
         position = self.__positions[symbol]
         caCode   = position['currencyAnalysisCode']
         cas      = self.__currencyAnalyses
+        paper_timing.reset(lID, symbol)
 
         #[2]: Currency Analysis Update
         if caCode is None:
@@ -1862,10 +1863,6 @@ class Account:
             self.__strategyHandlerCounts = dict()
         self.__strategyHandlerCounts.pop(symbol, None)
         self.__strategyHandlerCounts[symbol] = len(tradeHandlers) if isinstance(tradeHandlers, (list, tuple)) else None
-        if len(self.__strategyHandlerCounts) > 4096:
-            self.__strategyHandlerCounts.pop(next(iter(self.__strategyHandlerCounts)))
-        if len(self.__strategyEvaluations) > 4096:
-            self.__strategyEvaluations.pop(next(iter(self.__strategyEvaluations)))
 
 
         #[5]: Control Tracker Persistence
@@ -3469,6 +3466,10 @@ class Account:
 
     def getDiagnosticStatus(self, symbols = None, periodic = False):
         positions = self.__positions
+        for name in ('_Account__strategyHandlerCounts', '_Account__strategyEvaluations'):
+            observations = getattr(self, name, {})
+            for removedSymbol in observations.keys() - positions.keys():
+                del observations[removedSymbol]
         selected = tuple(positions) if symbols is None else tuple(s for s in symbols if s in positions)
         rows = {}
         unconfigured = 0
@@ -3699,6 +3700,7 @@ class Account:
         return {'result': True, 'message': None}
 
     def __deactivateAccountData(self):
+        paper_timing.reset(self.__localID)
         self.__status = ACCOUNT_STATUS_INACTIVE
         self.__ipcA.sendPRDEDIT(targetProcess = 'GUI',
                                 prdAddress    = ('ACCOUNTS', self.__localID, 'status'),

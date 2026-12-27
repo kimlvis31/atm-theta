@@ -477,14 +477,14 @@ class AnalysisLatencyTests(unittest.TestCase):
         receive('BINANCEAPI', 'BTCUSDT', rows(1767225660)['aggTrade'])
         self.assertIn(1767225660, normal._CurrencyAnalysis__data_raw['aggTrade'])
 
-    def test_timings_bounded_and_reset(self):
+    def test_timings_preserve_pending_samples_and_reset(self):
         enabled = patch.object(currency_analysis, '_diagnosticsEnabled', return_value=True)
         enabled.start()
         self.addCleanup(enabled.stop)
         item, _ = ready(currency_analysis, 'ARBITRARY_ANALYSIS')
         for timestamp in range(1767225600, 1767225600 + 350 * 60, 60):
             item.onDataStreamReceival('kline', rows(timestamp)['kline'])
-        self.assertEqual(len(item._CurrencyAnalysis__paperTimings), 64)
+        self.assertEqual(len(item._CurrencyAnalysis__paperTimings), 70)
         item.restart({})
         self.assertEqual(item._CurrencyAnalysis__paperTimings, {})
         self.assertIsNone(item._CurrencyAnalysis__paperEarlyAggTradeCloseTS)
@@ -557,7 +557,7 @@ class AnalysisLatencyTests(unittest.TestCase):
         ranges = item._CurrencyAnalysis__paperNoTradeRanges
         self.assertEqual(len(ranges), 1)
         self.assertEqual(ranges[0], (start + 159 * 60, start + 1599 * 60))
-        # Separate quiet ranges have a count bound as well as a time bound.
+        # Separate quiet ranges all survive within the 24-hour window.
         for index in range(1600, 1800):
             timestamp = start + index * 60
             if index % 2:
@@ -565,7 +565,7 @@ class AnalysisLatencyTests(unittest.TestCase):
                 item.onDataStreamReceival('aggTrade', dummy, paperEarlyClose = True, confirmedNoTrade = True)
             else:
                 item.onDataStreamReceival('aggTrade', rows(timestamp)['aggTrade'])
-        self.assertLessEqual(len(ranges), 64)
+        self.assertEqual(len(ranges), 101)
         item.restart({})
         self.assertFalse(item._CurrencyAnalysis__paperNoTradeRanges)
         self.assertFalse(item._CurrencyAnalysis__paperNoTradeCorrections)

@@ -129,19 +129,14 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(result['future'], {'keep': [1]})
         self.assertTrue(result['accountDetails'])
 
-    def testOnlyExactLegacyDefaultsMigrateTradeManagerSeriesCapacity(self):
-        legacy = defaultSettings()
-        legacy.pop('maxSeriesByProcess')
-        legacy['rollupRetentionDays'] = 90
-        self.assertEqual(normalize(legacy)['maxSeriesByProcess'], {'TRADEMANAGER': 3072})
-        previous = defaultSettings()
-        previous['maxSeriesByProcess'] = {'TRADEMANAGER': 2048}
-        self.assertEqual(normalize(previous)['maxSeriesByProcess'], {'TRADEMANAGER': 3072})
-        previous['detailedRecords'] = False
-        self.assertEqual(normalize(previous)['maxSeriesByProcess'], {'TRADEMANAGER': 2048})
-        self.assertEqual(normalize({'maxSeries': 128})['maxSeriesByProcess'], {})
-        changed = {**legacy, 'queueSize': 32}
-        self.assertEqual(normalize(changed)['maxSeriesByProcess'], {})
+    def testObsoleteSeriesSettingsAreRemovedAndAllTradeManagerSeriesAreObserved(self):
+        legacy = dict(defaultSettings(), maxSeries=1024, rollupRetentionDays=90)
+        self.assertEqual(normalize(legacy), defaultSettings())
+        for settings in ({'maxSeries': 8}, {'maxSeriesByProcess': {'TRADEMANAGER': 2048}},
+                         dict(legacy, queueSize=32)):
+            result = normalize(settings)
+            self.assertNotIn('maxSeries', result)
+            self.assertNotIn('maxSeriesByProcess', result)
         tm = producer._Producer(_channel(), 'TRADEMANAGER')
         for _ in range(40):
             for symbol in range(51):
@@ -166,12 +161,12 @@ class DiagnosticsUnitTests(unittest.TestCase):
             value.lock.release()
         value.flush()
         packet = value.channel.queue.packets[-1]
-        self.assertEqual(packet['dropReasons']['series_capacity'], 1)
+        self.assertEqual(packet['dropReasons']['series_capacity'], 0)
         self.assertEqual(packet['dropReasons']['lock_contention'], 1)
         self.assertEqual(sum(packet['dropReasons'].values()), packet['dropped'])
         value.flush()
         self.assertEqual(sum(value.channel.queue.packets[-1]['dropReasons'].values()), 0)
-        self.assertEqual(sum(value.channel.queue.packets[-1]['totalDropReasons'].values()), 2)
+        self.assertEqual(sum(value.channel.queue.packets[-1]['totalDropReasons'].values()), 1)
 
     def testTraceIsOpaqueStableAndAnalysisSpecific(self):
         trace = diagnostics.trace_id('BTCUSDT', 123)
@@ -181,7 +176,7 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertNotEqual(diagnostics.trace_id('BTCUSDT', 123, 'a'),
                             diagnostics.trace_id('BTCUSDT', 123, 'b'))
 
-    def testAnomalyEvidenceIsBoundedRepeatedAndNumericOnly(self):
+    def testAnomalyEvidenceRotatesRepeatedAndNumericOnly(self):
         value = producer._Producer(_channel(), 'UNIT')
         producer._producer = value
         trace = diagnostics.trace_id('BTCUSDT', 1)
@@ -200,8 +195,8 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(packets[-1]['tags']['openTime'], 9)
         for index in range(260):
             diagnostics.evidence('anomaly', worker='a'+str(index))
-        self.assertEqual(len(value.evidenceRows), 256)
-        self.assertEqual(value.dropReasons['evidence_capacity'], 4)
+        self.assertEqual(len(value.evidenceRows), 4)
+        self.assertEqual(value.dropReasons['evidence_capacity'], 0)
 
     def testRoutineDecisionSkipsPreserveFirstEmissionAndTotalsWithoutRiskCapacity(self):
         value = producer._Producer(_channel(), 'UNIT')
@@ -329,7 +324,7 @@ class DiagnosticsUnitTests(unittest.TestCase):
                   for stage in ('before', 'after') for reason in reasons]
         self.assertEqual(lifecycleSummary(events)['configurationChanges'], 8)
 
-    def testLifecycleTrafficHasSeparateCapacityAndBatchedOrderPriority(self):
+    def testLifecycleTrafficRotatesSeparateWindowsAndKeepsAllObservations(self):
         value = producer._Producer(_channel(), 'UNIT')
         producer._producer = value
         for index in range(2050):
@@ -339,15 +334,18 @@ class DiagnosticsUnitTests(unittest.TestCase):
             diagnostics.evidence('order_detail', trace=diagnostics.trace_id('order', index),
                                  symbol='BTCUSDT', stage='request_create')
         diagnostics.evidence('clear_risk', symbol='BTCUSDT', reason='uncertain')
-        self.assertEqual((len(value.decisionRows), len(value.lifecycleRows), len(value.evidenceRows)), (2048, 1024, 1))
-        self.assertEqual(value.dropReasons['decision_capacity'], 2)
-        self.assertEqual(value.dropReasons['lifecycle_capacity'], 2)
+        self.assertEqual((len(value.decisionRows), len(value.lifecycleRows), len(value.evidenceRows)), (2, 2, 1))
+        self.assertEqual(value.dropReasons['decision_capacity'], 0)
+        self.assertEqual(value.dropReasons['lifecycle_capacity'], 0)
         self.assertEqual(value.dropReasons['evidence_capacity'], 0)
         value.flush()
         batches = [p for p in value.channel.queue.packets if p['kind'] == 'evidence_batch']
-        self.assertEqual(len(batches), 48)
+        self.assertEqual(len(batches), 50)
         self.assertTrue(all(len(p['records']) <= 64 for p in batches))
-        self.assertEqual(batches[0]['records'][0]['name'], 'order_detail')
+        rows = [row for batch in batches for row in batch['records']]
+        self.assertEqual(sum(row['repeatCount'] for row in rows if row['name'] == 'decision_detail'), 2050)
+        self.assertEqual(sum(row['repeatCount'] for row in rows if row['name'] == 'order_detail'), 1026)
+        self.assertEqual(batches[-2]['records'][0]['name'], 'order_detail')
         self.assertEqual(batches[-1]['records'][0]['name'], 'decision_detail')
 
     def testStatusCopiesAllowlistedBoundedSnapshots(self):
@@ -446,17 +444,17 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(value._append.call_args.args[1], 'normal')
         self.assertNotIn('must_not_record', repr(value._append.call_args))
 
-    def testAggregationPercentilesThroughputAndBoundedMemory(self):
+    def testAggregationPercentilesThroughputAndBoundedSamples(self):
         channel = _channel({'maxSeries': 8, 'samplesPerSeries': 16, 'recentEvents': 4})
         value = producer._Producer(channel, 'UNIT')
         for item in range(10000):
             value.observe('latency_ms', item, None, {})
         for item in range(20):
             value.observe('series' + str(item), 1, None, {})
-        self.assertEqual(len(value.series), 8)
-        self.assertLessEqual(sum(len(item.samples) for item in value.series.values()), 8 * 16)
+        self.assertEqual(len(value.series), 21)
+        self.assertTrue(all(len(item.samples) <= 16 for item in value.series.values()))
         self.assertEqual(len(value.recent), 4)
-        self.assertGreater(value.totalDropped, 0)
+        self.assertEqual(value.totalDropped, 0)
         value.flush()
         record = channel.queue.packets[-1]
         metric = next(item for item in record['metrics'] if item['name'] == 'latency_ms')
@@ -801,7 +799,7 @@ class DiagnosticsUnitTests(unittest.TestCase):
         lock.release.assert_called_once()
         self.assertTrue(all(aggregate.count == 2 for aggregate in value.series.values()))
 
-    def testBatchShapeNonFiniteAndOverflowRemainBounded(self):
+    def testBatchShapeNonFiniteAndAllValidSeriesAreObserved(self):
         value = producer._Producer(_channel({'maxSeries': 8}), 'BATCH')
         producer._producer = value
         diagnostics.observe_many(('invalid_ms',), (float('nan'),))
@@ -811,16 +809,17 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertNotIn('bad_shape_ms', repr(value.series))
         names = tuple('stage' + str(index) + '_ms' for index in range(10))
         diagnostics.observe_many(names, (1,) * 10)
-        self.assertEqual(len(value.series), 8)
-        self.assertEqual(value.dropped, 2)
+        self.assertEqual(len(value.series), 10)
+        self.assertEqual(value.dropped, 0)
         value.lock.acquire()
         try:
             diagnostics.observe_many(names, (1,) * 10)
         finally:
             value.lock.release()
-        self.assertEqual(value.dropped, 2)
+        self.assertEqual(value.dropped, 0)
         value.flush()
-        self.assertEqual(value.channel.queue.packets[-1]['dropped'], 4)
+        self.assertEqual(value.channel.queue.packets[-1]['dropped'], 0)
+        self.assertTrue(all(row['count'] == 2 for row in value.channel.queue.packets[-1]['metrics']))
 
     def testHotCallsAvoidPidSyscallsAndForkResetRemovesInheritedProducer(self):
         value = producer._Producer(_channel(), 'UNIT')

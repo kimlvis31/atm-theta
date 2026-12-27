@@ -1,4 +1,4 @@
-"""Owned JSONL records, bounded rollups, retention, and read-only inspection."""
+"""Owned JSONL records, rollups, retention, and read-only inspection."""
 from collections import OrderedDict
 import datetime
 import hashlib
@@ -17,7 +17,6 @@ from common.logs.archive import Archive, open_text, paths_for
 _RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
 _RECORD = re.compile(r'^\d{8}T\d{2}\.(records|normal|trace|trace_events|abnormal|hourly|daily)\.\d+\.jsonl$')
 _MAX_INSPECT = 2000
-_MAX_SERIES = 16384
 _TOTAL_UNITS = {'market_stream_publish_attempt': 'attempts',
                 'market_provisional_close_prepared': 'preparations',
                 'market_verified_zero_publish_attempt': 'attempts',
@@ -154,7 +153,7 @@ class Storage:
         # walk the full log tree. Unknown and possibly active writers are safe.
         directories = sorted((path for path in self.directory.parent.iterdir()
                               if _RUN.fullmatch(path.name) and path != self.directory and not path.is_symlink()), reverse = True)
-        for directory in directories[:256]:
+        for directory in directories:
             try:
                 metadata = _load(directory / 'metadata.json')
                 if metadata.get('schema') != 1 or metadata.get('mode') != self.mode or metadata.get('run') != directory.name:
@@ -190,6 +189,7 @@ class Storage:
         if time.monotonic() - self.lastMaintenance < 30:
             return
         self.lastMaintenance = time.monotonic()
+        self._expireRecurrences()
         # The shared archive maintains its own incremental catalog. No recursive
         # log scan or competing retention owner runs in this collector.
         self.series.maintain()
@@ -198,6 +198,18 @@ class Storage:
         if status.get('warning'):
             self.warnings.add(status['warning'])
         self.warnings.update(self.series.warnings)
+
+    def _expireRecurrences(self):
+        cutoff = time.monotonic() - self.settings.get('abnormalRetentionDays', 90) * 86400
+        # Completed histories are ordered by their last observed recovery.
+        # Bound each cleanup pass, while lookups also reject expired history.
+        for _ in range(1024):
+            if not self.recurrences:
+                break
+            key, (_, observed) = next(iter(self.recurrences.items()))
+            if observed >= cutoff:
+                break
+            del self.recurrences[key]
 
     def _seal(self, path, kind):
         policy = 'normal' if kind in ('hourly', 'daily') else 'trace' if kind == 'trace_events' else kind
@@ -282,23 +294,18 @@ class Storage:
                 event.update({'incidentId': active['eventId'], 'occurrence': active['occurrences'],
                               'duration_s': max(0, packet['monotonic'] - active['monotonic']), 'recent': []})
             else:
-                if len(self.active) >= 256:
-                    # Preserve earlier unresolved evidence instead of evicting it silently.
-                    event['linkStatus'] = 'active_incident_capacity_exceeded'
-                    self.warnings.add('active_incident_capacity_exceeded')
-                else:
-                    occurrences = self.recurrences.get(key, 0) + 1
-                    self.recurrences[key] = occurrences
-                    if len(self.recurrences) > 256:
-                        self.recurrences.popitem(last = False)
-                    event['recurrence'] = occurrences
-                    self.active[key] = {**packet, 'occurrences': 1, 'file': None}
-                    event['incidentId'] = packet['eventId']
+                count, observed = self.recurrences.pop(key, (0, -float('inf')))
+                if observed < time.monotonic() - self.settings.get('abnormalRetentionDays', 90) * 86400:
+                    count = 0
+                event['recurrence'] = count + 1
+                self.active[key] = {**packet, 'occurrences': 1, 'file': None, 'recurrence': count + 1}
+                event['incidentId'] = packet['eventId']
         else:
             active = self.active.pop(key, None)
             event['incidentId'] = active['eventId'] if active else None
             event['linkStatus'] = 'matched' if active else 'no_observed_incident'
             if active:
+                self.recurrences[key] = (active['recurrence'], time.monotonic())
                 event['tags'] = {**active.get('tags', {}), **event.get('tags', {})}
                 if active.get('level'):
                     event.setdefault('level', active['level'])
@@ -327,9 +334,6 @@ class Storage:
             for metric in packet.get('metrics', []):
                 key = _metricKey(packet.get('process'), metric)
                 if key not in old['metrics']:
-                    if len(old['metrics']) >= _MAX_SERIES:
-                        self.warnings.add('rollup_series_capacity_exceeded')
-                        continue
                     old['metrics'][key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
                                            'process': packet.get('process')}
                 _merge(old['metrics'][key], metric)
@@ -400,7 +404,7 @@ class Storage:
             if packet.get('kind') == 'summary':
                 self._rollup(packet)
                 eventSaved = True
-                for event in packet.get('events', [])[:256]:
+                for event in packet.get('events', []):
                     eventSaved = self._event({**packet, **event, 'kind': 'incident', 'metrics': [], 'events': []}) and eventSaved
             elif packet.get('kind') == 'resource':
                 self._rollupResource(packet)
@@ -587,10 +591,7 @@ def readInspection(root, mode, start, end, *, process=None):
     primary = None
     currentMetrics = {}
     resourcePeaks, baselineResources = {}, {}
-    for index, directory in enumerate(directories):
-        if index >= 256:
-            errors.add('inspection_run_scan_limit_reached')
-            break
+    for directory in directories:
         try:
             runStart = datetime.datetime.strptime(directory.name[:16], '%Y%m%dT%H%M%SZ').replace(tzinfo = datetime.timezone.utc).timestamp()
             metadata = _load(directory / 'metadata.json')
@@ -618,9 +619,6 @@ def readInspection(root, mode, start, end, *, process=None):
             errors.add('producer_final_records_unconfirmed')
         if primary is None:
             primary = directory
-        if len(result['runs']) > 128:
-            errors.add('inspection_run_limit_reached')
-            break
         for packet in _records(directory, start, end, errors):
             scanned += 1
             kind = packet.get('kind')
@@ -633,15 +631,12 @@ def readInspection(root, mode, start, end, *, process=None):
                         dropReasons[reason] = dropReasons.get(reason, 0)+count
                 for metric in packet.get('metrics', []):
                     key = _metricKey(packet.get('process'), metric)
-                    if directory == primary and (key in currentMetrics or len(currentMetrics) < _MAX_SERIES):
+                    if directory == primary:
                         if key not in currentMetrics:
                             currentMetrics[key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
                                                    'process': packet.get('process')}
                         _merge(currentMetrics[key], metric)
                     if key not in metrics:
-                        if len(metrics) >= _MAX_SERIES:
-                            errors.add('inspection_series_limit_reached')
-                            continue
                         metrics[key] = {'name': metric['name'], 'tags': metric.get('tags', {}),
                                         'process': packet.get('process'), 'elapsed_s': 0}
                     _merge(metrics[key], metric)
@@ -729,12 +724,11 @@ def readInspection(root, mode, start, end, *, process=None):
                     for line in stream:
                         packet = json.loads(line)
                         _mergeResourcePeaks(baselineResources, packet.get('resources', {}))
-                        for metric in packet.get('metrics', [])[:_MAX_SERIES]:
+                        for metric in packet.get('metrics', []):
                             key = _metricKey(metric.get('process'), metric)
-                            if key not in baseline and len(baseline) < _MAX_SERIES:
+                            if key not in baseline:
                                 baseline[key] = {'name': metric['name']}
-                            if key in baseline:
-                                _merge(baseline[key], metric)
+                            _merge(baseline[key], metric)
             comparisons = []
             for metric in currentMetrics.values():
                 old = baseline.get(_metricKey(metric.get('process'), metric))

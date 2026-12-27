@@ -1,4 +1,4 @@
-"""Bounded project-local activation-file loading and GUI-compatible decryption."""
+"""Project-local activation-file loading and GUI-compatible decryption."""
 import base64
 import json
 import os
@@ -16,7 +16,6 @@ from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from live.core.cli.launch import identifier
 
 _MAX_BYTES = 16384
-_MAX_ENTRIES = 1024
 
 _ACTIVATION_ERROR_STAGES = frozenset(('CLIENT_SETUP', 'GET_ACCOUNT', 'GET_API_PERMISSIONS'))
 _ACTIVATION_ERROR_CODES = frozenset(('TIMESTAMP_REJECTED', 'SIGNATURE_REJECTED', 'API_KEY_REJECTED',
@@ -116,13 +115,12 @@ def _directory(project, parts, create = False):
     return directory
 
 
-def _scanAAF(directory, localID):
+def _scanAAF(directory, localID, collectNames = False):
     records, names = [], set()
     with os.scandir(directory) as entries:
-        for index, entry in enumerate(entries):
-            if index >= _MAX_ENTRIES:
-                raise ValueError('Activation directory exceeds entry limit')
-            names.add(entry.name)
+        for entry in entries:
+            if collectNames:
+                names.add(entry.name)
             if not entry.name.lower().endswith('.aaf'):
                 continue
             if Path(entry.name).name != entry.name or '/' in entry.name or '\\' in entry.name:
@@ -219,10 +217,7 @@ def generateAAF(pathProject, localID, password, apiKey, secretKey) -> Path:
         project = _projectDirectory(pathProject)
         directory = _directory(project, ('sys', 'data', 'common', 'aaf'), create = True)
         directoryInfo = _checkedStat(directory, directory = True)
-        records, names = _scanAAF(directory, localID)
-        # Reserve an entry for staging and one for publication on hard-link platforms.
-        if len(names) > _MAX_ENTRIES - 2:
-            raise ValueError('Activation directory exceeds generation entry limit')
+        records, _ = _scanAAF(directory, localID)
         timestamp = max(time.time_ns(), max((stamp for stamp, _ in records), default = -1) + 1)
         if not 0 <= timestamp <= 2**63 - 1:
             raise ValueError('Existing activation timestamp prevents generation')
@@ -244,13 +239,11 @@ def generateAAF(pathProject, localID, password, apiKey, secretKey) -> Path:
         if (directoryInfo.st_dev, directoryInfo.st_ino) != (currentInfo.st_dev, currentInfo.st_ino):
             raise ValueError('Unsafe activation file location')
         # Recheck after encryption and staging, before publishing a complete file.
-        currentRecords, currentNames = _scanAAF(directory, localID)
-        if len(currentNames) >= _MAX_ENTRIES:
-            raise ValueError('Activation directory exceeds generation entry limit')
+        currentRecords, currentNames = _scanAAF(directory, localID, collectNames = True)
         if any(stamp >= timestamp for stamp, _ in currentRecords):
             raise ValueError('Activation files changed during generation')
         occupiedNames = {os.path.normcase(name) for name in currentNames}
-        for index in range(_MAX_ENTRIES):
+        for index in range(len(occupiedNames) + 1):
             name = f'{localID}.aaf' if index == 0 else f'{localID}_{index - 1}.aaf'
             if os.path.normcase(name) in occupiedNames:
                 continue

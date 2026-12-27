@@ -9,6 +9,8 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
+MAX_HEADER_BYTES = 8 * 1024 * 1024
+
 
 def inferenceModelPath(path_project, neuralNetworkCode):
     if not isinstance(neuralNetworkCode, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', neuralNetworkCode):

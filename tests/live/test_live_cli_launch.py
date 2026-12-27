@@ -323,6 +323,6 @@ class GenericDiagnosticRouteTests(unittest.TestCase):
         role = TradeManager.__new__(TradeManager)
         role._TradeManager__accounts = SimpleNamespace(getDiagnosticStatus=mock.Mock())
         handler = role._TradeManager__far_getLiveDiagnosticStatus
-        for parameters in ({'symbols':['BTCUSDT']*51}, {'symbols':[1]}, {'accountCode':1}):
+        for parameters in ({'symbols':'BTCUSDT'}, {'symbols':['X'*65]}, {'symbols':[1]}, {'accountCode':1}):
             self.assertFalse(handler('MAIN', **parameters)['result'])
         role._TradeManager__accounts.getDiagnosticStatus.assert_not_called()

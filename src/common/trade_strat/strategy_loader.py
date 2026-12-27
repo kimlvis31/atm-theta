@@ -79,7 +79,7 @@ def _loadStrategy(normalized, key):
 
 
 def _declaredInputs(inputs):
-    if (not isinstance(inputs, (tuple, list)) or len(inputs) > 256
+    if (not isinstance(inputs, (tuple, list))
             or any(type(key) is not str or not 0 < len(key) <= 128 for key in inputs)):
         return None
     return tuple(dict.fromkeys(inputs))

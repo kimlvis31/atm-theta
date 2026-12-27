@@ -5244,13 +5244,9 @@ class BinanceAPIManager:
         try:
             if not _diagnosticsEnabled() or not any(sub['subscriber'].startswith('ANALYZER') for sub in sd['subscriptions']):
                 return
-            now = time.time()
-            minute = int(now//60)
             diagnostic = sd.setdefault('paperNoTradeDiagnostic', {})
+            minute = int(time.time() // 60)
             if event == 'unready':
-                if diagnostic.get('unreadyMinute') == minute:
-                    return
-                diagnostic['unreadyMinute'] = minute
                 connection = self.__binance_TWM_Connections.get(sd.get('connectionID_MAIN'))
                 reasons = []
                 if not getattr(self, '_BinanceAPIManager__connection_serverAvailable', False): reasons.append('disconnected')
@@ -5266,13 +5262,12 @@ class BinanceAPIManager:
                 diagnostic['recoveryReason'] = reason
             elif event == 'recreated':
                 reason += ':'+diagnostic.pop('recoveryReason', 'unspecified')
-                diagnostic.pop('unreadyMinute', None)
+            key = (event, reason)
             if diagnostic.get('minute') != minute:
                 diagnostic['minute'], diagnostic['sent'] = minute, set()
-            key = (event, reason)
             if diagnostic.get('lastEvent') == key:
                 return
-            if key in diagnostic['sent'] or len(diagnostic['sent']) >= 6:
+            if key in diagnostic['sent']:
                 return
             diagnostic['sent'].add(key)
             diagnostic['lastEvent'] = key

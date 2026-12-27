@@ -198,15 +198,15 @@ class AccountShadowTests(unittest.TestCase):
         self.assertFalse(result['orderInventoryVerified'])
         self.assertEqual(result['coverage']['asset.availableBalance']['compared'], 0)
 
-    def test_bounded_history_and_safe_reason_examples(self):
+    def test_active_history_and_safe_reason_examples(self):
         shadow = self.seeded(maxOrders=2, maxExamples=1)
         for identity in range(5):
             shadow.onEvent(order(stamp=200+identity, identity=identity))
         assets, positions = snapshot(wallet=2000, quantity=10)
         result = shadow.compare(assets, positions, virtual=True)
         self.assertLessEqual(len(result['reasons']), 1)
-        self.assertEqual(result['activeOrders'], 2)
-        self.assertFalse(result['orderInventoryVerified'])
+        self.assertEqual(result['activeOrders'], 5)
+        self.assertTrue(result['orderInventoryVerified'])
         json.dumps(result, allow_nan=False)
 
     def test_periodic_audit_finds_idle_config_drift(self):

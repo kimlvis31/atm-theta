@@ -45,9 +45,6 @@ class VirtualAccountDiagnostics:
         # later by the ordinary mark-to-market pass and are not event snapshots.
         self.pending[symbol] = ({key: position[key] for key in fields if key in position}, time.perf_counter_ns())
         self.pending.move_to_end(symbol)
-        if len(self.pending) > 2048:
-            self.pending.popitem(last=False)
-            self._observe('virtual_account_observation_dropped', reason='capacity')
 
     def _balance(self, quote, asset):
         if (not diagnostics.enabled() or type(quote) is not str or not 1 <= len(quote) <= 16
@@ -55,9 +52,6 @@ class VirtualAccountDiagnostics:
             return
         self.balances[quote] = asset.get('crossWalletBalance')
         self.balances.move_to_end(quote)
-        if len(self.balances) > 32:
-            self.balances.popitem(last=False)
-            self._observe('virtual_account_observation_dropped', reason='asset_capacity')
 
     def account(self, symbol, position, asset, reason='ORDER'):
         if not diagnostics.enabled():
@@ -100,9 +94,6 @@ class VirtualAccountDiagnostics:
         if previous == 0:
             self.cycles[symbol] = dict(quantity=previous, pnl=Decimal(0), fees=Decimal(0), quote=quote)
             self.cycles.move_to_end(symbol)
-            if len(self.cycles) > 2048:
-                self.cycles.popitem(last=False)
-                self._observe('virtual_account_observation_dropped', reason='roundtrip_capacity')
         cycle = self.cycles.get(symbol)
         if cycle is None:
             self._observe('order_fill_accounting_unavailable', symbol=symbol, reason='roundtrip_baseline_unverified')
@@ -149,7 +140,7 @@ class VirtualAccountDiagnostics:
                     self._recover('virtual_position_mismatch', symbol=symbol)
             else:
                 self.cycles.pop(symbol, None)
-                if symbol not in self.mismatched and len(self.mismatched) < 2048:
+                if symbol not in self.mismatched:
                     self.mismatched.add(symbol)
                     self._incident('virtual_position_mismatch', symbol=symbol)
             cycle = self.cycles.get(symbol)
@@ -169,6 +160,6 @@ class VirtualAccountDiagnostics:
             if matched and quote in self.balanceMismatched:
                 self.balanceMismatched.remove(quote)
                 self._recover('virtual_wallet_mismatch', component=quote)
-            elif not matched and quote not in self.balanceMismatched and len(self.balanceMismatched) < 32:
+            elif not matched and quote not in self.balanceMismatched:
                 self.balanceMismatched.add(quote)
                 self._incident('virtual_wallet_mismatch', component=quote)

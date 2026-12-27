@@ -14,8 +14,8 @@ def identifier(value):
 
 def validate(data):
     rows = data.get('analyses') if isinstance(data, dict) and set(data) == {'analyses'} else [data]
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 100:
-        raise ValueError('Provide 1..100 analysis entries.')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('Provide at least one analysis entry.')
     result, codes = [], set()
     for row in rows:
         fields = ('currencySymbol', 'currencyAnalysisCode', 'currencyAnalysisConfigurationCode')

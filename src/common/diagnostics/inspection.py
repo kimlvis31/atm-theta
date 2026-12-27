@@ -14,6 +14,48 @@ class LiveStatusAccumulator:
         self.sources = {}
         self.truncated = False
 
+    @staticmethod
+    def _analysisRows(rows):
+        """Reassemble received detail parts without allocating from claimed totals."""
+        fields = ('missingGeneralIndicators', 'nnaMissingKeys', 'nnaStatus', 'strategyInputsReady')
+        assembled, groups, complete = [], {}, True
+        for original in rows:
+            if 'analysisDetailBatch' not in original and 'analysisDetailBatches' not in original:
+                assembled.append(original)
+                continue
+            batch, batches = original.get('analysisDetailBatch'), original.get('analysisDetailBatches')
+            if (type(batch) is not int or type(batches) is not int or not 0 <= batch < batches
+                    or type(original.get('symbol')) is not str or type(original.get('code')) is not str):
+                complete = False
+                continue
+            key = (original['symbol'], original['code'])
+            group = groups.get(key)
+            if group is None:
+                group = groups[key] = {'batches': batches, 'parts': {}, 'row': {}}
+                assembled.append(group['row'])
+            if group['batches'] != batches:
+                complete = False
+            group['parts'][batch] = original
+        for group in groups.values():
+            parts = group['parts']
+            complete &= len(parts) == group['batches']
+            row = group['row']
+            row.update(parts[min(parts)])
+            row.pop('analysisDetailBatch', None)
+            row.pop('analysisDetailBatches', None)
+            for field in fields:
+                merged = {} if field == 'strategyInputsReady' else []
+                for batch in sorted(parts):
+                    value = parts[batch].get(field)
+                    if type(value) is not type(merged):
+                        complete = False
+                    elif isinstance(merged, dict):
+                        merged.update(value)
+                    else:
+                        merged.extend(value)
+                row[field] = merged
+        return assembled, complete
+
     def feed(self, packet, run):
         name = packet.get('name')
         if name not in ('accounts', 'analyses'):
@@ -23,7 +65,7 @@ class LiveStatusAccumulator:
         batch, batches = packet.get('batch', 0), packet.get('batches', 1)
         if (type(observed) not in (int, float) or not math.isfinite(observed) or
                 type(sequence) is not int or type(batch) is not int or type(batches) is not int or
-                not 0 <= batch < batches <= 256):
+                not 0 <= batch < batches):
             self.truncated = True
             return
         key = (packet.get('process'), name)
@@ -38,9 +80,6 @@ class LiveStatusAccumulator:
             # a later sequence appear earlier in the file scan.
             source['clockChanged'] = True
         if source is None or not sameProducer or source['snapshot'] != identity and sequence > source['sequence']:
-            if source is None and len(self.sources) >= 256:
-                self.truncated = True
-                return
             source = self.sources[key] = {'snapshot': identity, 'observedUtc': observed, 'sequence': sequence,
                                           'batches': batches, 'parts': {}, 'totalRows': packet.get('totalRows'),
                                           'clockChanged': source is not None and observed < source['observedUtc'],
@@ -110,6 +149,11 @@ class LiveStatusAccumulator:
                 result['counts']['accounts'] = len(accounts)
                 result['counts']['positions'] = sum(len(row['positions']) for row in accounts.values())
             else:
+                rows, detailsComplete = self._analysisRows(rows)
+                result['counts'][name+'Rows'] = len(rows)
+                if not detailsComplete:
+                    result['status'] = coverage['status'] = 'partial'
+                    coverage['reason'] = 'analysis_detail_batches_incomplete'
                 for row in rows:
                     received = row.get('lastReceived')
                     row['expectedCloseAgeAtSnapshot_s'] = source['observedUtc']-received-60 if type(received) in (int, float) else None
@@ -188,7 +232,7 @@ class LiveStatusAccumulator:
 
 
 class FrequencyAccumulator:
-    """Aggregate every retained event before display truncation, within fixed bounds.
+    """Aggregate every retained event before display truncation.
 
     repeatCount is the number of new observations carried by this packet;
     occurrence/occurrences are lifetime totals and must not be summed across a
@@ -208,9 +252,6 @@ class FrequencyAccumulator:
         linked = event.get('trace') and event.get('name') in ('order_request_failed', 'clear_incomplete')
         episodeKey = (key, event['trace'] if linked else incident)
         episode = self.episodes.get(episodeKey)
-        if (group is None and len(self.groups) >= 1024) or (episode is None and len(self.episodes) >= 4096):
-            self.exact = False
-            return
         if group is None:
             group = self.groups[key] = {'identity': key, 'name': 'order_effect' if linked else event.get('name'),
                                         'process': event.get('process'), 'level': level, 'incidents': 0,
@@ -342,16 +383,10 @@ class LifecycleAccumulator:
         self.records += 1
         count = event.get('repeatCount', 1)
         key = name+':'+str(tags.get('stage', 'unknown'))+':'+str(tags.get('reason', 'unspecified'))
-        if key not in self.stages and len(self.stages) >= 256:
-            key = 'other_lifecycle_stages'
-            self.stageCountsExact = False
         self.stages[key] = self.stages.get(key, 0)+count
         if name == 'order_detail' and event.get('trace'):
             identity = (event.get('process'), tags.get('worker'), event['trace'])
-            if identity in self.orders or len(self.orders) < 16384:
-                self.orders.add(identity)
-            else:
-                self.orderCountExact = False
+            self.orders.add(identity)
         self.decisions += count if name == 'decision_detail' else 0
         if (name == 'configuration_switch' and tags.get('stage') == 'after'
                 and tags.get('reason') in ('configuration_loaded', 'configuration_changed',

@@ -93,11 +93,13 @@ class LiveAAFTests(OfflineAAFTests):
                     self.assertRaises(ValueError):
                 aaf._checkedStat('synthetic.aaf')
 
-    def testRejectsTraversalEntryAndDirectoryLimit(self):
+    def testRejectsTraversalEntryAndScansPastFormerDirectoryLimit(self):
         with self.assertRaises(ValueError):
             self.read({'../outside.aaf': self.record()})
-        with mock.patch.object(aaf, '_MAX_ENTRIES', 1), self.assertRaises(ValueError):
-            self.read({'one.aaf': self.record(1), 'two.aaf': self.record(2)})
+        latest = self.record(2)
+        records = {'unrelated-' + str(index) + '.txt': None for index in range(1025)}
+        records.update({'one.aaf': self.record(1), 'two.aaf': latest})
+        self.assertEqual(self.read(records)['apiKey'], latest['api_key_encrypted'])
 
 
 class LiveAAFCommandTests(OfflineAAFTests):

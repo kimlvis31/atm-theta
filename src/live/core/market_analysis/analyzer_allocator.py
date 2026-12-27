@@ -9,7 +9,7 @@ _MODEL_ROOT = Path(__file__).resolve().parents[4]
 
 def _cpuModelWeights(records, metadataCache = None):
     """Count explicitly CPU NNA lines, reading headers only (never model tensors)."""
-    from common.neural_networks.model_store import inferenceModelPath
+    from common.neural_networks.model_store import inferenceModelPath, MAX_HEADER_BYTES
     devices, weights = {}, {}
     for code, analysis in records.items():
         configuration = getattr(analysis, 'configuration', None) or {}
@@ -46,7 +46,7 @@ def _cpuModelWeights(records, metadataCache = None):
                     path = inferenceModelPath(_MODEL_ROOT, model)
                 with path.open('rb') as source:
                     size = struct.unpack('<Q', source.read(8))[0]
-                    if size > 1024 * 1024:
+                    if size < 2 or size > MAX_HEADER_BYTES or size > stat.st_size - 8:
                         continue
                     metadata = json.loads(json.loads(source.read(size))['__metadata__']['metadata'])
                 if isinstance(metadata, dict) and metadata.get('neuralNetworkCode') == model:

@@ -742,12 +742,33 @@ class CurrencyAnalysis:
             ranges[-1] = (ranges[-1][0], timestamp)
         else:
             ranges.append((timestamp, timestamp))
-        # Consecutive quiet minutes occupy one range; both range count and age are bounded.
+        self.__expirePaperNoTrade(timestamp)
+
+    def __expirePaperNoTrade(self, timestamp):
+        ranges = self.__paperNoTradeRanges
+        # Retain every quiet range within the existing 24-hour window.
         cutoff = timestamp - 1440 * KLINTERVAL_S
-        while ranges and (len(ranges) > 64 or ranges[0][1] < cutoff):
+        while ranges and ranges[0][1] < cutoff:
             ranges.popleft()
         if ranges and ranges[0][0] < cutoff:
             ranges[0] = (cutoff, ranges[0][1])
+        self.__retirePaperNoTradeCorrections(cutoff)
+
+    def __retirePaperNoTradeCorrections(self, cutoff):
+        if self.__paperNoTradeQuarantined:
+            return
+        processed = self.__causalProcessed['aggTrade'] if self.__combinedEngine is not None else None
+        published = self.__paperLastPublishedTS
+        raw = self.__data_raw['aggTrade']
+        for timestamp, row in tuple(self.__paperNoTradeCorrections.items()):
+            # Pending replay/fetch corrections must survive regardless of age.
+            # A closed, published correction is removable only after its source
+            # raw row and no-trade range have both aged out.
+            if (timestamp < cutoff and row[ATINDEX_CLOSED] and timestamp not in raw
+                    and published is not None and timestamp <= published
+                    and (self.__combinedEngine is None or processed is not None
+                         and timestamp <= processed[0])):
+                del self.__paperNoTradeCorrections[timestamp]
 
     def __recoverPaperNoTrade(self, stream):
         timestamp = stream[ATINDEX_OPENTIME]
@@ -755,10 +776,6 @@ class CurrencyAnalysis:
         print(termcolor.colored(f'[ANALYZER] Confirmed no-trade contradicted for {self.__currencyAnalysisCode}, generation {self.__generationID}, aggTrade {timestamp}; reconciling actual data', 'light_red'))
         corrections = dict(self.__paperNoTradeCorrections)
         corrections[timestamp] = _snapshotMarketRow(stream)
-        if len(corrections) > 64:
-            # Never silently forget a contradiction while history is being rebuilt.
-            self.__updateStatus(status = STATUS_ERROR)
-            return
         if (self.__status == STATUS_ANALYZING and self.__combinedEngine is not None
                 and stream[ATINDEX_CLOSED]
                 and (self.__causalProcessed['aggTrade'] is None or self.__causalProcessed['aggTrade'][0] < timestamp)):
@@ -935,8 +952,6 @@ class CurrencyAnalysis:
             if arrival_ns is not None:
                 sample = paperTimings.setdefault(stream_openTime, {})
                 sample[target] = [arrival_ns, None, apiSent_ns]
-                while len(paperTimings) > 64:
-                    del paperTimings[next(iter(paperTimings))]
             #[5-3]: Aggregation Queue
             if self.__status == STATUS_ANALYZING and discontinuity == _STREAMCONTINUITY_NORMAL:
                 self.__aggregateData(target = target)
@@ -1327,6 +1342,12 @@ class CurrencyAnalysis:
                     dTSs_raw_target.popleft()
                     del dRaw_target[ts_remove]
                     ts_remove = dTSs_raw_target[0]
+
+            if paperTimings is not None:
+                for timestamp in tuple(paperTimings):
+                    if timestamp <= bdRawTS_remove_min and timestamp < aTargetTS:
+                        del paperTimings[timestamp]
+            self.__expirePaperNoTrade(aTargetTS)
 
             #[2-4]: Analysis Result Linearization & Dispatch
             aLinearized = func_lAnalysis(dataRaw        = dRaw,

@@ -207,7 +207,7 @@ class CurrencyAnalyses:
         las_ca['received_ns'] = time.time_ns()
         if isinstance(nnaStatus, dict):
             las_ca['nnaStatus'] = {key: {name: value.get(name) for name in ('input', 'output', 'model')}
-                                  for key, value in islice(nnaStatus.items(), 256)
+                                  for key, value in nnaStatus.items()
                                   if isinstance(key, str) and isinstance(value, dict)
                                   and value.get('input') in ('ready', 'unavailable', 'unknown')
                                   and value.get('output') in ('ready', 'invalid', 'unknown')

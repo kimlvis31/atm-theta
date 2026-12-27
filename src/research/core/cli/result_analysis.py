@@ -120,8 +120,8 @@ def analyze(result):
 
 def rank(results):
     """Return per-asset ranks, rejecting different comparison environments."""
-    if not 2 <= len(results) <= 20:
-        raise ValueError('Compare 2-20 distinct completed simulation results')
+    if len(results) < 2:
+        raise ValueError('Compare at least 2 distinct completed simulation results')
     keys = {result.get('comparisonKey') for result in results.values()}
     if len(keys) != 1 or None in keys:
         raise ValueError('Results are not comparable: market range, assets, positions, analysis or order/risk settings differ')
@@ -129,7 +129,7 @@ def rank(results):
     for result in results.values():
         current = {row['asset'] for row in result['items']}
         if result.get('nextOffset') is not None or len(current) != result.get('total'):
-            raise ValueError('Comparison requires complete analysis pages (at most 20 assets)')
+            raise ValueError('Comparison requires complete analysis pages')
         if assets is not None and current != assets:
             raise ValueError('Results contain different assets')
         assets = current

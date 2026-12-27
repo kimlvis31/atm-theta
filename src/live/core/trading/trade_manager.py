@@ -18,7 +18,6 @@ import json
 import os
 import traceback
 from datetime import datetime
-from itertools import islice
 
 #Constants
 _IPC_THREADTYPE_MT = ipc._THREADTYPE_MT
@@ -317,7 +316,7 @@ class TradeManager:
             return {'result': False, 'message': 'Invalid requester'}
         if any(code is not None and not isinstance(code, str) for code in (analysisCode, accountCode)):
             return {'result': False, 'message': 'analysisCode/accountCode must be a string or None'}
-        if symbols is not None and (not isinstance(symbols, (tuple, list)) or len(symbols) > 50
+        if symbols is not None and (not isinstance(symbols, (tuple, list))
                 or any(not isinstance(symbol, str) or not 0 < len(symbol) <= 64 for symbol in symbols)):
             return {'result': False, 'message': 'Invalid symbols'}
         return {'result': True, 'sampleEpochSeconds': time.time(),
@@ -354,21 +353,33 @@ class TradeManager:
                     'generalIndicatorsReady', 'missingGeneralIndicators', 'nnaReady', 'nnaInputStatus',
                     'nnaOutputStatus', 'strategyInputsReady', 'strategyInputsStatus')}
                 missingGeneral = row.get('missingGeneralIndicators') or []
-                item['missingGeneralIndicators'] = missingGeneral[:64]
+                item['missingGeneralIndicators'] = missingGeneral
                 item['missingGeneralIndicatorCount'] = len(missingGeneral)
                 missingNNA = [value['key'] for value in row['nna'] if value['value'] is None]
-                item['nnaMissingKeys'] = missingNNA[:64]
+                item['nnaMissingKeys'] = missingNNA
                 item['nnaMissingCount'] = len(missingNNA)
                 item['nnaStatus'] = [{key: value[key] for key in ('key', 'inputStatus', 'outputStatus', 'modelStatus')}
-                                     for value in row['nna'][:64]]
-                item['nnaStatusOmitted'] = max(0, len(row['nna']) - 64)
+                                     for value in row['nna']]
+                item['nnaStatusOmitted'] = 0
                 strategyReadiness = row.get('strategyInputsReady') or {}
-                item['strategyInputsReady'] = dict(islice(strategyReadiness.items(), 64))
-                item['strategyInputsOmitted'] = max(0, len(strategyReadiness) - 64)
+                item['strategyInputsReady'] = dict(strategyReadiness)
+                item['strategyInputsOmitted'] = 0
                 timing = row.get('timing') or {}
                 item['generation_ms'] = timing.get('generation_ms')
                 item['dispatchToTradeManager_ms'] = timing.get('dispatchToTradeManager_ms')
-                analyses.append(item)
+                detailFields = ('missingGeneralIndicators', 'nnaMissingKeys', 'nnaStatus', 'strategyInputsReady')
+                details = {key: list(item[key].items()) if isinstance(item[key], dict) else item[key]
+                           for key in detailFields}
+                detailBatches = max(1, max((len(values) + 63)//64 for values in details.values()))
+                if detailBatches == 1:
+                    analyses.append(item)
+                else:
+                    for batch in range(detailBatches):
+                        part = dict(item, analysisDetailBatch=batch, analysisDetailBatches=detailBatches)
+                        for key, values in details.items():
+                            chunk = values[batch*64:(batch+1)*64]
+                            part[key] = dict(chunk) if key == 'strategyInputsReady' else chunk
+                        analyses.append(part)
                 trace = diagnostics.trace_id(row['symbol'], 0, row['code'])
                 if row['chronologicalStatus'] == 'stale':
                     diagnostics.incident('analysis_stale', trace = trace, symbol = row['symbol'], code = row['code'])

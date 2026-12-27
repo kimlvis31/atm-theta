@@ -1,4 +1,4 @@
-"""Bounded, account-local observation of explicitly attributed stream fills.
+"""Account-local observation of explicitly attributed stream fills.
 
 No network, order decisions, estimated fees, or identifier-bearing exports.
 The owner serializes access. Gaps cannot be repaired by assuming zero costs.
@@ -7,6 +7,9 @@ from decimal import Decimal, InvalidOperation
 import math
 import time
 from common import diagnostics
+
+_TERMINAL = frozenset(('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'))
+_COMPLETED_RETENTION_NS = 24 * 60 * 60 * 1000000000
 
 
 def _decimal(value):
@@ -28,7 +31,8 @@ def _duration(start, end):
 
 class MeasurementFills:
     def __init__(self, capacity=4096):
-        self._capacity = capacity
+        # capacity remains accepted for compatibility. Active observations and
+        # their fill deduplication sets follow the order lifecycle.
         self._orders = {}
         self._rejected = 0
         self._gaps = 0
@@ -36,6 +40,7 @@ class MeasurementFills:
         self._positions = {}
         self._snapshotRows = {}
         self._snapshotReceived = None
+        self._cleanupDue_ns = 0
 
     def prepareSnapshot(self, rows):
         """Parse bounded scalar rows on the shadow worker, outside its lock."""
@@ -47,9 +52,6 @@ class MeasurementFills:
                 continue
             symbol = row.get('symbol')
             if type(symbol) is not str or not symbol:
-                continue
-            if symbol not in grouped and len(grouped) >= self._capacity:
-                diagnostics.observe('fill_observer_rejected', reason='position_capacity')
                 continue
             quantity = _decimal(row.get('positionAmt'))
             if symbol in grouped or row.get('positionSide', 'BOTH') != 'BOTH':
@@ -115,6 +117,7 @@ class MeasurementFills:
                     state['baseline'] = received_ms
                 state['after'] = received_ms
                 state['dirty'] = not matched
+        self._retireCompleted()
 
     def _accounting(self, row, order, quantity, pnl, fee, asset, received_ms):
         symbol = row['symbol']
@@ -161,33 +164,43 @@ class MeasurementFills:
             return False
         if clientOrderId in self._orders:
             return self._orders[clientOrderId]['symbol'] == symbol
-        if len(self._orders) >= self._capacity:
-            completed = next((key for key, row in self._orders.items()
-                              if row['status'] in ('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED')), None)
-            if completed is not None:
-                del self._orders[completed]
-                if diagnostics.enabled():
-                    diagnostics.observe('fill_observer_retired')
-        if len(self._orders) >= self._capacity:
-            self._rejected += 1
-            if diagnostics.enabled():
-                diagnostics.observe('fill_observer_rejected', reason='capacity')
-            return False
+        self._retireCompleted()
         self._sequence += 1
         self._orders[clientOrderId] = dict(symbol=symbol, sent=sent_ms, response=None,
             sentMonotonic_ns=time.perf_counter_ns() if diagnostics.enabled() else None,
             sequence=self._sequence, action=action if action in ('ENTRY', 'CLEAR') else 'unknown',
-            outcome='pending', status=None,
+            outcome='pending', status=None, completedAt_ns=None,
             responseObserved=False, requestCompleted=False, seen=set(), fills=0,
             partial=0, full=0, maker=0, taker=0, unknownLiquidity=0,
             fees={}, missingFee=0, pnl=Decimal(0), missingPNL=0,
             quantity=Decimal(0), complete=True, malformed=0, duplicates=0,
             latencySamples=0, latencyTotal=0.0)
-        if symbol not in self._positions and len(self._positions) < self._capacity:
+        if symbol not in self._positions:
             quantity = self._snapshotRows.get(symbol)
             self._positions[symbol] = dict(quantity=quantity, baseline=self._snapshotReceived,
                 after=self._snapshotReceived, cycle=None, mismatched=False, dirty=False)
         return True
+
+    def _retireCompleted(self):
+        now = time.perf_counter_ns()
+        if now < self._cleanupDue_ns:
+            return
+        self._cleanupDue_ns = now + 60000000000
+        cutoff = now - _COMPLETED_RETENTION_NS
+        for identity, row in tuple(self._orders.items()):
+            completed = row.get('completedAt_ns')
+            state = self._positions.get(row['symbol'])
+            if (row['status'] in _TERMINAL and completed is not None and completed < cutoff
+                    and row['requestCompleted'] and (state is None or not state.get('dirty'))):
+                del self._orders[identity]
+                if diagnostics.enabled():
+                    diagnostics.observe('fill_observer_retired')
+        tracked = {row['symbol'] for row in self._orders.values()}
+        for symbol, state in tuple(self._positions.items()):
+            if (symbol not in tracked and state is not None and not state.get('dirty')
+                    and not state.get('mismatched') and state.get('quantity') in (None, 0)
+                    and state.get('cycle') is None):
+                del self._positions[symbol]
 
     def response(self, clientOrderId, received_ms, *, observed=True, outcome=None):
         row = self._orders.get(clientOrderId)
@@ -201,6 +214,7 @@ class MeasurementFills:
                 row['outcome'] = outcome if outcome in ('acknowledged', 'rejected', 'unknown') else 'unknown'
             if outcome == 'rejected' and row['fills'] == 0 and row['status'] is None:
                 row['status'] = 'REJECTED'
+                row['completedAt_ns'] = time.perf_counter_ns()
             if diagnostics.enabled():
                 diagnostics.observe('order_request_outcome', symbol=row['symbol'], reason=row['outcome'])
                 elapsed = _duration(row.get('sentMonotonic_ns'), row['responseMonotonic_ns'])
@@ -237,6 +251,8 @@ class MeasurementFills:
             if (status in ('NEW', 'CANCELED', 'REJECTED', 'EXPIRED', 'EXPIRED_IN_MATCH')
                     and row['status'] not in ('FILLED', 'CANCELED', 'REJECTED', 'EXPIRED', 'EXPIRED_IN_MATCH')):
                 row['status'] = status
+                if status in _TERMINAL:
+                    row['completedAt_ns'] = time.perf_counter_ns()
                 row['outcome'] = 'rejected' if status == 'REJECTED' else 'confirmed'
                 if diagnostics.enabled():
                     diagnostics.observe('order_stream_outcome', symbol=row['symbol'], stage=status)
@@ -253,17 +269,12 @@ class MeasurementFills:
             if diagnostics.enabled():
                 diagnostics.observe('order_fill_duplicate', symbol=row['symbol'])
             return
-        # Stop rather than evict dedup keys and accidentally count old fills.
-        if len(row['seen']) >= self._capacity:
-            row['malformed'] += 1
-            row['complete'] = False
-            if row['symbol'] in self._positions:
-                self._positions[row['symbol']]['cycle'] = None
-            return
         row['seen'].add(trade)
         row['fills'] += 1
         if status in ('PARTIALLY_FILLED', 'FILLED') and row['status'] != 'FILLED':
             row['status'] = status
+            if status in _TERMINAL:
+                row['completedAt_ns'] = time.perf_counter_ns()
             row['outcome'] = 'confirmed'
         if status == 'PARTIALLY_FILLED':
             row['partial'] += 1

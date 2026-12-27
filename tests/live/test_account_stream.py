@@ -117,18 +117,21 @@ class FillObservationTests(unittest.TestCase):
         self.assertEqual(names.count('order_fill_duplicate'), 1)
         self.assertNotIn('PRIVATE_ORDER', repr(observe.call_args_list))
 
-    def test_capacity_rejects_new_orders_and_preserves_fill_deduplication(self):
+    def test_active_orders_exceed_legacy_capacity_and_preserve_fill_deduplication(self):
         observer = MeasurementFills(capacity=1)
         with patch('common.diagnostics.enabled', return_value=True), \
                 patch('common.diagnostics.observe') as observe:
             self.assertTrue(observer.register('PRIVATE_ORDER', symbol='BTCUSDT'))
-            self.assertFalse(observer.register('OTHER', symbol='ETHUSDT'))
+            self.assertTrue(observer.register('OTHER', symbol='ETHUSDT'))
             observer.observe(self.fill(), 1010)
-            observer.observe(self.fill(2), 1020)
+            observer.observe(self.fill(2, z='4'), 1020)
             observer.observe(self.fill(), 1030)
         names = [call.args[0] for call in observe.call_args_list]
-        self.assertIn('fill_observer_rejected', names)
-        self.assertEqual(names.count('order_fill'), 1)
+        self.assertNotIn('fill_observer_rejected', names)
+        self.assertEqual(set(observer._orders), {'PRIVATE_ORDER', 'OTHER'})
+        self.assertEqual(observer._orders['PRIVATE_ORDER']['seen'], {1, 2})
+        self.assertTrue(observer._orders['PRIVATE_ORDER']['complete'])
+        self.assertEqual(names.count('order_fill'), 2)
         self.assertEqual(names.count('order_fill_duplicate'), 1)
 
     def test_stream_preserves_normal_summary_without_order_exports(self):

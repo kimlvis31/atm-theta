@@ -1,4 +1,4 @@
-"""Bounded diagnostic account checkpoints."""
+"""Diagnostic account checkpoints retained until their owning lifecycle ends."""
 from collections import OrderedDict
 import math
 import time
@@ -21,15 +21,33 @@ def _isolated(function):
             return None
     return checkpoint
 
-_LIMIT = 4096
 _received = OrderedDict()
 _queued = OrderedDict()
 _rounds = {}
+_MAX_AGE_NS = 24 * 60 * 60 * 1000000000
+_cleanup_due_ns = 0
 OMISSION_REASONS = ('missing_configuration', 'expired_missing_close', 'expired_price', 'expired_time',
                     'missing_timing', 'missing_round', 'queued_after_round_start', 'invalid_chronology',
                     'missing_price', 'missing_server_input', 'account_stopped', 'position_stopped',
                     'configuration_mismatch')
 OMISSION_FIELDS = ('currentPrice', 'closePrice', 'deviation', 'delay_ms', 'queued_after_start_ms', 'count')
+
+
+def _expire(now):
+    global _cleanup_due_ns
+    if now < _cleanup_due_ns:
+        return
+    _cleanup_due_ns = now + 60000000000
+    cutoff = now - _MAX_AGE_NS
+    for key, row in tuple(_received.items()):
+        if row[2] < cutoff:
+            del _received[key]
+    for key, row in tuple(_queued.items()):
+        if row[-1] < cutoff:
+            del _queued[key]
+    for account, state in tuple(_rounds.items()):
+        if state['started'] < cutoff:
+            del _rounds[account]
 
 
 @_isolated
@@ -58,10 +76,9 @@ def slow(account, stage, elapsed_ns, before, after, count, symbol=None, max_ns=0
 
 @_isolated
 def receive(analysis, symbol, received_ns, sampled, code=None):
+    _expire(received_ns)
     trace = diagnostics.trace_id(symbol, analysis['OPENTIME'], code) if diagnostics.enabled() else None
     _received[id(analysis)] = (symbol, analysis['OPENTIME'], received_ns, sampled, trace)
-    while len(_received) > _LIMIT:
-        _received.popitem(last=False)
     return trace
 
 
@@ -77,19 +94,20 @@ def enqueue(account, symbol, analysis):
         return
     key = (account, symbol, id(analysis))
     _queued[key] = (*row, time.perf_counter_ns())
-    while len(_queued) > _LIMIT:
-        _queued.popitem(last=False)
 
 
 @_isolated
-def reset(account, symbol):
+def reset(account, symbol=None):
     for key in tuple(_queued):
-        if key[:2] == (account, symbol):
+        if key[0] == account and (symbol is None or key[1] == symbol):
             del _queued[key]
+    if symbol is None:
+        _rounds.pop(account, None)
 
 
 @_isolated
 def begin(account, deadline, started, snapshot, previous, timer=True):
+    _expire(started)
     _rounds[account] = {'deadline': int(deadline), 'started': started,
                         'snapshot': snapshot, 'previous': tuple(previous),
                         'timer': timer}

@@ -1,4 +1,5 @@
 """Research process inspection and explicitly confirmed research job launch."""
+from collections import deque
 import queue
 import re
 import shlex
@@ -132,7 +133,7 @@ class ResearchCommands:
             if kind=='simulation':
                 self.console.show({'precisionSelection':precision_selection(params,requested=data)})
             if kind == 'batch':
-                self.console.show({'batchCode': params['batchCode'], 'simulationCodes': [run['simulationCode'] for run in params['runs']],
+                self.console.show({'batchCode': params['batchCode'], 'simulationCodeRanges': params['runs'].codeRanges(),
                                    'runCount': len(params['runs']),
                                    'precisionSelection':precision_selection(params['runs'][0],requested=data['baseSimulation']),
                                    'scope': 'Existing historical simulation queue; simulator activation is unchanged.'})
@@ -450,23 +451,45 @@ class ResearchCommands:
                            'remainingUnsent': len(batch['runs']) - batch['next'] - (1 if batch['waiting'] or batch['stoppedCode'] else 0)})
 
     def _compare(self, codes):
-        if not 2 <= len(codes) <= 20 or len(set(codes)) != len(codes):
-            raise ValueError('Compare 2-20 distinct completed simulation codes')
+        if len(codes) < 2 or len(set(codes)) != len(codes):
+            raise ValueError('Compare at least 2 distinct completed simulation codes')
         if any(not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', code) for code in codes):
             raise ValueError('Comparison codes must use 1-100 ASCII letters, digits, underscores or hyphens')
-        # Read sequentially, keeping the console request budget available to status/stop commands.
-        pending, results = list(codes), {}
+        # Read one bounded page at a time, keeping the console request budget
+        # available to status/stop commands even for a large comparison.
+        pending, results = deque(codes), {}
 
-        def fetch():
+        def unavailable(message):
+            self.console.notify('Comparison unavailable: ' + message + ' No ranking was produced.')
+
+        def fetch(offset = 0):
             if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
                 return
-            code = pending.pop(0)
+            code = pending[0]
 
             def show(result):
                 if not isinstance(result, dict) or result.get('result') is not True:
-                    self.console.notify('Comparison unavailable: ' + code + ' has no completed readable saved result. No ranking was produced.')
+                    unavailable(code + ' has no completed readable saved result.')
                     return
-                results[code] = result
+                items, total, nextOffset = result.get('items'), result.get('total'), result.get('nextOffset')
+                if (type(items) is not list or len(items) > 20 or type(total) is not int or total < 0
+                        or result.get('offset') != offset or offset + len(items) > total
+                        or nextOffset is not None and (type(nextOffset) is not int
+                            or nextOffset != offset + len(items) or not offset < nextOffset < total)):
+                    unavailable(code + ' returned an invalid analysis page.')
+                    return
+                previous = results.get(code)
+                if previous is None:
+                    previous = results[code] = dict(result, items=[])
+                elif (previous.get('comparisonKey') != result.get('comparisonKey') or previous['total'] != total):
+                    unavailable(code + ' changed while its analysis pages were read.')
+                    return
+                previous['items'].extend(items)
+                previous['nextOffset'] = nextOffset
+                if nextOffset is not None:
+                    fetch(nextOffset)
+                    return
+                pending.popleft()
                 if pending:
                     fetch()
                     return
@@ -474,13 +497,13 @@ class ResearchCommands:
                 try:
                     items = rank(results)
                 except (ValueError, KeyError, TypeError, OverflowError) as error:
-                    self.console.notify('Comparison unavailable: ' + str(error))
+                    unavailable(str(error))
                     return
                 self.console.show({'ranking': 'Per asset: wallet return descending, then trade-event wallet drawdown ascending; equal scores share rank.',
                                    'basis': result.get('basis'), 'items': items})
 
             self.console.request('Simulation comparison', 'getSimulationResultPage',
-                                 {'simulationCode': code, 'dataName': 'analysis', 'offset': 0, 'limit': 20},
+                                 {'simulationCode': code, 'dataName': 'analysis', 'offset': offset, 'limit': 20},
                                  show, target = 'SIMULATIONMANAGER')
 
         fetch()

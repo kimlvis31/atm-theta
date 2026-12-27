@@ -632,7 +632,7 @@ class GeneralDiagnosticsTests(unittest.TestCase):
             if disruption in ('gap', 'foreign', 'no_baseline'):
                 self.assertFalse(any(args[0] == 'order_roundtrip' for _, args, _ in self.calls), disruption)
 
-    def test_general_account_mismatch_recovers_and_rejected_orders_retire_at_capacity(self):
+    def test_general_account_mismatch_recovers_without_capacity_eviction(self):
         observer = MeasurementFills(capacity=1)
         observer.snapshot({'positions': [dict(symbol=SYMBOL, positionAmt='0')]}, 40, 50)
         observer.register('first', symbol=SYMBOL, sent_ms=60, action='ENTRY')
@@ -647,7 +647,7 @@ class GeneralDiagnosticsTests(unittest.TestCase):
         self.assertTrue(observer.register('rejection', symbol=SYMBOL, sent_ms=140))
         observer.response('rejection', 150, observed=True, outcome='rejected')
         self.assertTrue(observer.register('replacement', symbol=SYMBOL, sent_ms=160))
-        self.assertEqual(len(observer._orders), 1)
+        self.assertEqual(len(observer._orders), 3)
 
     def test_virtual_parity_separates_accounts_with_opaque_workers(self):
         first, second = VirtualAccountDiagnostics('PRIVATE_FIRST'), VirtualAccountDiagnostics('PRIVATE_SECOND')

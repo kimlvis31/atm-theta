@@ -8,6 +8,7 @@ are deliberately not claimed as verified.
 from collections import OrderedDict
 import json
 import math
+import time
 
 
 _ASSET_FIELDS = ('walletBalance', 'crossWalletBalance')
@@ -15,6 +16,7 @@ _POSITION_FIELDS = ('quantity', 'entryPrice', 'isolatedWalletBalance', 'isolated
 _DERIVED_POSITION_FIELDS = ('positionInitialMargin', 'openOrderInitialMargin', 'unrealizedPNL')
 _DERIVED_ASSET_FIELDS = ('availableBalance', 'marginBalance')
 _TERMINAL = frozenset(('FILLED', 'CANCELED', 'EXPIRED', 'EXPIRED_IN_MATCH', 'REJECTED'))
+_COMPLETED_RETENTION_S = 24 * 60 * 60
 
 
 def _number(value):
@@ -47,7 +49,7 @@ class AccountShadow:
     """
 
     def __init__(self, maxOrders=2048, maxExamples=8, auditInterval=12):
-        self._maxOrders = max(1, int(maxOrders))
+        # maxOrders is retained for caller compatibility; active orders are never evicted.
         self._maxExamples = max(0, int(maxExamples))
         self._auditInterval = max(1, int(auditInterval))
         self._counts = dict(events=0, orders=0, fills=0, duplicates=0,
@@ -70,6 +72,7 @@ class AccountShadow:
         self._compares = 0
         self._reason = 'initial-seed'
         self._orderComplete = True
+        self._cleanupDue = 0
 
     def invalidate(self, reason='stream-gap'):
         self._reset()
@@ -101,6 +104,7 @@ class AccountShadow:
                 self._active.discard(key)
 
     def onEvent(self, event, received_ms=None):
+        self._retireCompleted()
         self._counts['events'] += 1
         if not isinstance(event, dict):
             self._counts['malformed'] += 1
@@ -179,21 +183,28 @@ class AccountShadow:
             positionKey = (order['s'], order.get('ps', 'BOTH'))
             if self._stamps.get(('position', positionKey, 'quantity'), -1) < stamp:
                 self._pending[positionKey] = stamp
-        self._orders[key] = dict(stamp=stamp, executed=executed,
+        completedAt = (previous.get('completedAt') if previous is not None else None)
+        if order.get('X') in _TERMINAL and completedAt is None:
+            completedAt = time.monotonic()
+        self._orders[key] = dict(stamp=stamp, executed=executed, completedAt=completedAt,
                                   quantity=_number(order.get('q', 0)),
                                   price=_number(order.get('p', 0)),
                                   status=order.get('X'), side=order.get('ps', 'BOTH'))
         self._orders.move_to_end(key)
         self._touched.add(('position', (order['s'], order.get('ps', 'BOTH'))))
-        if len(self._orders) > self._maxOrders:
-            # Prefer discarding terminal history. Active overflow makes derived
-            # order margin unobservable rather than understating it.
-            retired = next((key for key, value in self._orders.items()
-                            if value['status'] in _TERMINAL), None)
-            if retired is None:
-                retired = next(iter(self._orders))
-                self._orderComplete = False
-            del self._orders[retired]
+
+    def _retireCompleted(self):
+        now = time.monotonic()
+        if now < self._cleanupDue:
+            return
+        self._cleanupDue = now + 60
+        cutoff = now - _COMPLETED_RETENTION_S
+        retired = {key for key, value in self._orders.items()
+                   if value['status'] in _TERMINAL and value.get('completedAt') is not None
+                   and value['completedAt'] < cutoff
+                   and (key[0], value['side']) not in self._pending}
+        for key in retired:
+            del self._orders[key]
 
     def _snapshot(self, assets, positions, full=True):
         assetRows = {key: {field: _number(row[field]) for field in
@@ -300,6 +311,7 @@ class AccountShadow:
     def compare(self, assets, positions, requestStart_ms=None, received_ms=None,
                 virtual=False, markPrices=None, audit=False):
         """Return a JSON-safe report, without mutating authoritative account data."""
+        self._retireCompleted()
         audit = audit or (self._seeded and (self._compares+1) % self._auditInterval == 0)
         baselineAssets, baselinePositions = self._snapshot(assets, positions,
                                                           full=not self._seeded or audit)

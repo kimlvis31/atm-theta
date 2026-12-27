@@ -88,12 +88,12 @@ class BatchValidationTests(unittest.TestCase):
         self.assertEqual(len(result['runs']), 5)
         self.assertEqual(result['runs'][-1]['tradeConfigurations']['PASSIVE']['strategyType'], 'other')
 
-    def testRejectsDuplicateSettingsNamesValuesAndExplosionBeforeLoading(self):
+    def testRejectsDuplicateSettingsNamesValuesAndInvalidGridReferences(self):
         for change, error in (
                 (lambda source: source['strategies'][0]['parameterGrid'].update(threshold = [.1, .1]), 'duplicate'),
                 (lambda source: source['strategies'].append(copy.deepcopy(source['strategies'][0])), 'duplicate'),
                 (lambda source: source['strategies'].append(dict(copy.deepcopy(source['strategies'][0]), name = 'same')), 'duplicate'),
-                (lambda source: source['strategies'][0]['parameterGrid'].update(threshold = list(range(101))), '100'),
+                (lambda source: source['strategies'][0]['parameterGrid'].update(threshold = []), 'at least one'),
                 (lambda source: source['strategies'][0].update(tradeConfigurationCode = 'MISSING'), 'reference'),
                 (lambda source: source['strategies'][0]['parameterGrid'].update(unknown = [1]), 'reference')):
             source = batchInput()
@@ -101,13 +101,55 @@ class BatchValidationTests(unittest.TestCase):
             with self.subTest(error = error), mock.patch('common.trade_strat.strategy_loader.getStrategy'):
                 with self.assertRaisesRegex(ValueError, error):
                     validate(source)
+
+    def testLargeAxesAndMoreThanEightDimensionsProduceIndependentLazyRuns(self):
         source = batchInput()
-        source['strategies'][0]['strategyParams'].update(a = 1, b = 1)
-        source['strategies'][0]['parameterGrid'] = {'a': list(range(11)), 'b': list(range(10))}
+        entry = source['strategies'][0]
+        entry['strategyParams'] = {str(index): 0 for index in range(9)}
+        entry['parameterGrid'] = {str(index): [0, 1] for index in range(9)}
         with mock.patch('common.trade_strat.strategy_loader.getStrategy') as loader:
-            with self.assertRaisesRegex(ValueError, 'exceeds 100'):
+            result = validate(source)
+        runs = result['runs']
+        self.assertEqual(len(runs), 512)
+        self.assertEqual(loader.call_count, 512)
+        self.assertNotIsInstance(runs, list)
+        self.assertEqual(runs[0]['tradeConfigurations']['PASSIVE']['strategyParams'], {str(index): 0 for index in range(9)})
+        self.assertEqual(runs[-1]['tradeConfigurations']['PASSIVE']['strategyParams'], {str(index): 1 for index in range(9)})
+        self.assertEqual(runs[1]['tradeConfigurations']['PASSIVE']['strategyParams']['8'], 1)
+        source['strategies'][0]['parameterGrid']['0'][0] = 999
+        first = runs[0]
+        first['tradeConfigurations']['PASSIVE']['strategyParams']['0'] = 999
+        self.assertEqual(runs[0]['tradeConfigurations']['PASSIVE']['strategyParams']['0'], 0)
+        self.assertEqual(runs.codeRanges(), [{'first': 'SEARCH_momentum_001', 'last': 'SEARCH_momentum_512', 'count': 512}])
+        source = batchInput()
+        source['strategies'][0]['parameterGrid']['threshold'] = list(range(101))
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            runs = validate(source)['runs']
+        self.assertEqual(len(runs), 101)
+        self.assertEqual(runs[-1]['tradeConfigurations']['PASSIVE']['strategyParams']['threshold'], 100)
+
+    def testMoreThanOneHundredEntriesAreValidatedWithoutExpandingTheirRuns(self):
+        source = batchInput()
+        source['strategies'] = [dict(source['strategies'][0], name='s'+str(index),
+                                     strategyParams={'threshold': index}, parameterGrid={}) for index in range(101)]
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            runs = validate(source)['runs']
+        self.assertEqual(len(runs), 101)
+        self.assertEqual(runs[-1]['simulationCode'], 'SEARCH_s100_001')
+        self.assertEqual(runs[-1]['tradeConfigurations']['PASSIVE']['strategyParams'], {'threshold': 100})
+
+    def testOverlappingParameterDomainsRejectDuplicatesAcrossDifferentlyNamedGrids(self):
+        source = batchInput()
+        other = copy.deepcopy(source['strategies'][0])
+        other.update(name='other', parameterGrid={'threshold': [.2, .3]})
+        source['strategies'].append(other)
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy') as loader:
+            with self.assertRaisesRegex(ValueError, 'duplicate strategy/parameter'):
                 validate(source)
         loader.assert_not_called()
+        other['parameterGrid']['threshold'] = [.3, .4]
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            self.assertEqual(len(validate(source)['runs']), 4)
 
     def testRejectsInvalidLastVariantWithoutMutatingOrSubmitting(self):
         source = batchInput()
@@ -242,6 +284,14 @@ class ResultAnalysisTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 analyze(result)
 
+    def testComparisonRanksMoreThanTwentyResultsWithoutChangingScoreSemantics(self):
+        pages = {'s'+str(index): resultPage(savedResult(100+index), 'analysis', 0, 20) for index in range(31)}
+        ranked = rank(pages)
+        self.assertEqual(len(ranked), 31)
+        self.assertEqual(ranked[0]['simulationCode'], 's30')
+        self.assertEqual(ranked[-1]['simulationCode'], 's0')
+        self.assertEqual([row['rank'] for row in ranked], list(range(1, 32)))
+
     def testExistingBinaryEnvelopeFeedsTheSameAnalysisWithoutDatabase(self):
         from research.core.simulation.results.result_store import ResultStore, writeResult
         stream = io.BytesIO()
@@ -322,6 +372,83 @@ class BatchCommandTests(unittest.TestCase):
         reader.assert_called_once_with(console.pathProject, 'simulation', 'batch.json')
         self.assertTrue(console._commands.empty())
         console.request.assert_not_called()
+
+    def testLargeBatchConfirmationShowsCodeRangesAndSubmitsOneVariantPerReply(self):
+        console = self.console()
+        command = ResearchCommands(console)
+        source = batchInput()
+        source['strategies'][0]['parameterGrid']['threshold'] = list(range(105))
+        async def confirm(label, **kwargs):
+            return 'yes'
+        with mock.patch('research.core.cli.commands.readInput', return_value=source), \
+             mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+            self.assertTrue(asyncio.run(command.readCommand('simulation batch start --file batch.json', confirm)))
+        shown = console.show.call_args.args[0]
+        self.assertEqual(shown['runCount'], 105)
+        self.assertEqual(shown['simulationCodeRanges'][0]['last'], 'SEARCH_momentum_105')
+        token = console._commands.get_nowait()[1]
+        command.dispatchLaunch(token)
+        for index in range(105):
+            command.process(index)
+            self.assertEqual(console.request.call_count, index+1)
+            params = console.request.call_args.args[2]
+            self.assertEqual(params['simulationCode'], f'SEARCH_momentum_{index+1:03}')
+            command.process(index)
+            self.assertEqual(console.request.call_count, index+1)
+            console.request.call_args.args[3]({'responseOn': 'ADDREQUEST', 'result': True,
+                                               'simulationCode': params['simulationCode'], 'active': True})
+        command.process(106)
+        self.assertTrue(command._batch['finished'])
+        self.assertEqual(len(command._batch['accepted']), 105)
+
+    def testInvalidFinalVariantIsRejectedBeforeConfirmationOrAnyDispatch(self):
+        console = self.console()
+        command = ResearchCommands(console)
+        source = batchInput()
+        source['strategies'] = [{'name': 'tef', 'tradeConfigurationCode': 'PASSIVE', 'strategyType': 'tef',
+                                 'teff_functionType': 'SPDDEFAULT', 'teff_functionParams': [0, 1, 1, 0, 1, 1],
+                                 'parameterGrid': {'0': [0, .5, 2]}}]
+        ask = mock.AsyncMock(return_value='yes')
+        with mock.patch('research.core.cli.commands.readInput', return_value=source):
+            self.assertTrue(asyncio.run(command.readCommand('simulation batch start --file batch.json', ask)))
+        ask.assert_not_called()
+        console.request.assert_not_called()
+        self.assertTrue(console._commands.empty())
+        self.assertEqual(command._launches, {})
+        self.assertIn('descriptor range', console.notify.call_args.args[0])
+
+    def testComparisonFetchesMoreThanTwentyResultsSequentially(self):
+        console = self.console()
+        command = ResearchCommands(console)
+        codes = ['s'+str(index) for index in range(25)]
+        command.execute('simulation', ['compare', *codes])
+        for index, code in enumerate(codes):
+            self.assertEqual(console.request.call_count, index+1)
+            self.assertEqual(console.request.call_args.args[2],
+                             {'simulationCode': code, 'dataName': 'analysis', 'offset': 0, 'limit': 20})
+            if index < len(codes)-1:
+                console.show.assert_not_called()
+            console.request.call_args.args[3](resultPage(savedResult(100+index), 'analysis', 0, 20))
+        self.assertEqual(len(console.show.call_args.args[0]['items']), 25)
+        self.assertEqual(console.show.call_args.args[0]['items'][0]['simulationCode'], 's24')
+
+    def testComparisonReadsAllAssetPagesWithTheExistingTwentyItemPacketLimit(self):
+        console = self.console()
+        command = ResearchCommands(console)
+        command.execute('simulation', ['compare', 'a', 'b'])
+        row = analyze(savedResult())[0]
+        rows = [dict(row, asset='ASSET'+str(index)) for index in range(25)]
+        for code in ('a', 'b'):
+            for offset in (0, 20):
+                self.assertEqual(console.request.call_args.args[2],
+                                 {'simulationCode': code, 'dataName': 'analysis', 'offset': offset, 'limit': 20})
+                console.request.call_args.args[3]({'result': True, 'view': 'analysis', 'offset': offset,
+                    'items': rows[offset:offset+20], 'total': 25, 'nextOffset': 20 if offset == 0 else None,
+                    'comparisonKey': 'same', 'basis': 'test'})
+        self.assertEqual(console.request.call_count, 4)
+        ranked = console.show.call_args.args[0]['items']
+        self.assertEqual(len(ranked), 50)
+        self.assertEqual({item['asset'] for item in ranked}, {'ASSET'+str(index) for index in range(25)})
 
     def testCompareSequentiallyAndDoesNotRankUnavailableOrMismatchedResults(self):
         console = self.console()

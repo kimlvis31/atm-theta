@@ -21,7 +21,7 @@ FIELDS = (
     ('quantity_buy', 'quantity_sell', 'ntrades_buy', 'ntrades_sell', 'notional_buy', 'notional_sell'),
     ('open_interest', 'open_interest_value', 'long_short_ratio'))
 CHUNK_SECONDS = 3600
-RANGE_LIMIT = 4096
+_RANGE_CHUNK = 1024
 
 
 def _window(start, end):
@@ -115,7 +115,7 @@ def _history(first, available, dummy, end):
         result['status'] = 'available_unknown'
         return result
     def clip(value):
-        if not isinstance(value, list) or len(value) > RANGE_LIMIT:
+        if not isinstance(value, list):
             raise ValueError('Invalid descriptor ranges')
         for pair in value:
             if (not isinstance(pair, list) or len(pair) != 2
@@ -146,16 +146,40 @@ def _history(first, available, dummy, end):
 def _read_history(cursor, symbols, end):
     columns = ([f'{target.lower()}_firstopents' for target in TARGETS] +
                [f'{table}_{kind}ranges' for kind in ('available', 'dummy') for table in TABLES])
-    # SQL NULL and JSON null both mean absent metadata; malformed ranges stay unknown.
-    # Bound large metadata transfers without sending the full skipped value.
-    expressions = columns[:4] + [
-        f"CASE WHEN {name} IS NULL OR {name}='null'::jsonb THEN NULL "
-        f"WHEN jsonb_typeof({name})='array' THEN CASE WHEN "
-        f"jsonb_array_length({name})<={RANGE_LIMIT} THEN {name} ELSE 'false'::jsonb END "
-        f"ELSE 'false'::jsonb END" for name in columns[4:]]
-    cursor.execute('SELECT symbol, ' + ', '.join(expressions) +
-                   ' FROM public.descriptors WHERE symbol = ANY(%s)', (symbols,))
-    rows = {row[0]: row[1:] for row in cursor.fetchall()}
+    # SQL NULL and JSON null both mean absent metadata; malformed ranges stay
+    # unknown. Bound each transfer, continuing until every descriptor is read.
+    rows, pending, offset = {}, list(symbols), 0
+    while pending:
+        expressions = columns[:4] + [
+            f"CASE WHEN {name} IS NULL OR {name}='null'::jsonb THEN NULL "
+            f"WHEN jsonb_typeof({name})='array' THEN "
+            f"jsonb_path_query_array({name}, '$[{offset} to {offset + _RANGE_CHUNK - 1}]') "
+            f"ELSE 'false'::jsonb END" for name in columns[4:]]
+        cursor.execute('SELECT symbol, ' + ', '.join(expressions) +
+                       ' FROM public.descriptors WHERE symbol = ANY(%s)', (pending,))
+        pending = []
+        for packet in cursor.fetchall():
+            symbol, values = packet[0], packet[1:]
+            aggregate = rows.setdefault(symbol, list(values[:4]) + [[] for _ in range(8)])
+            more = False
+            for index, chunk in enumerate(values[4:], 4):
+                if aggregate[index] is False:
+                    continue
+                if chunk is None:
+                    aggregate[index] = None
+                    continue
+                if (not isinstance(chunk, list) or any(
+                        not isinstance(pair, list) or len(pair) != 2 or
+                        any(type(bound) is not int for bound in pair) or pair[0] > pair[1]
+                        for pair in chunk)):
+                    aggregate[index] = False
+                    continue
+                more = more or len(chunk) == _RANGE_CHUNK
+                merged = _merge((left, right + 1) for left, right in (aggregate[index] or []) + chunk)
+                aggregate[index] = [[left, right - 1] for left, right in merged]
+            if more:
+                pending.append(symbol)
+        offset += _RANGE_CHUNK
     return {symbol: {target: (_history(rows[symbol][index], rows[symbol][index+4],
                                        rows[symbol][index+8], end) if symbol in rows else
                               {'status': 'descriptor_missing', 'good_seconds': None})

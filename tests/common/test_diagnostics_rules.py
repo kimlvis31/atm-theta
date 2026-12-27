@@ -96,12 +96,11 @@ class DiagnosticsRuleTests(unittest.TestCase):
         result = rules.feed(self.summary(300, [self.metric('market_data_missing', 1, stage = 'metric')]))
         self.assertEqual(result[0]['name'], 'rule.market_data_missing')
 
-    def testStateIsBoundedAndCloseEmitsNoFalseRecovery(self):
+    def testStateIsDynamicAndCloseEmitsNoFalseRecovery(self):
         rules = self.evaluator()
-        rules.limit = 16
-        for index in range(700):
-            rules.feed(self.summary(index, [self.metric('work_ms', 10, worker = str(index))]))
-        self.assertLessEqual(len(rules.states), 16)
+        for index in range(5000):
+            rules.feed(self.summary(0, [self.metric('work_ms', 10, worker = str(index))]))
+        self.assertEqual(len(rules.states), 5001)
         rules.close()
         self.assertEqual(rules.feed(self.resource(1000, cpuPercent = 100)), [])
 
@@ -131,16 +130,15 @@ class DiagnosticsRuleTests(unittest.TestCase):
                               'utc': 1, 'tags': {'reason': 'VIRTUALRANDOM'}}]})
         self.assertEqual(report['health']['level'], 'NORMAL')
 
-    def testCapacityKeepsHealthyBaselineAndReportsUnobservedSeriesOnce(self):
+    def testNewSeriesPreserveExistingHealthyBaselinesWithoutCapacityIncident(self):
         rules = self.evaluator()
-        rules.limit = 2
         rules.feed(self.summary(0, [self.metric('work_ms', 100, worker = 'first')]))
         original = next(row for key, row in rules.states.items() if key[0] == 'latency.work_ms')
-        output = rules.feed(self.summary(60, [self.metric('work_ms', 100, worker = 'second')]))
-        self.assertEqual(output[0]['name'], 'rule.diagnostics_rule_capacity')
+        self.assertEqual(rules.feed(self.summary(60, [self.metric('work_ms', 100, worker = 'second')])), [])
         self.assertEqual(len(original['history']), 1)
-        self.assertEqual(len(rules.states), 2)
+        self.assertEqual(len(rules.states), 3)
         self.assertEqual(rules.feed(self.summary(120, [self.metric('work_ms', 100, worker = 'third')])), [])
+        self.assertEqual(len(rules.states), 4)
 
     def testMissingCpuTemperatureIsUnknownWithoutFabricatedPressure(self):
         report = assess({'status': 'available', 'health': {}, 'incidents': [],

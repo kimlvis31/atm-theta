@@ -200,7 +200,7 @@ class Writer:
         if not self.connection.in_transaction:
             self.connection.execute('BEGIN')
         if kind == 'summary':
-            for metric in packet.get('metrics', [])[:16384]:
+            for metric in packet.get('metrics', []):
                 count = metric.get('count', 0)
                 if not count or type(count) is not int:
                     continue

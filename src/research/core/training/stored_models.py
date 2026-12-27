@@ -5,11 +5,11 @@ import re
 import struct
 import time
 
-from common.neural_networks.model_store import inferenceModelPath, _inferenceMetadata
+from common.neural_networks.model_store import inferenceModelPath, _inferenceMetadata, MAX_HEADER_BYTES
 from research.core.cli.result_view import scalarFields, TRAINING_FIELDS
 
 
-_MAX_HEADER_BYTES = 8 * 1024 * 1024
+_MAX_HEADER_BYTES = MAX_HEADER_BYTES
 
 
 class StoredTrainingModels:

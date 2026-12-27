@@ -1,4 +1,4 @@
-"""Small fixed bounds are intentional: diagnostics must not grow with traffic."""
+"""Bound transport, sampling and retention without dropping diagnostic identities."""
 import math
 import copy
 
@@ -6,7 +6,7 @@ import copy
 def defaultSettings():
     return {'enabled': True, 'detailedRecords': True, 'accountDetails': False,
             'memoryDetails': False, 'memoryDetailInterval_s': 300.0,
-            'queueSize': 256, 'maxSeries': 1024, 'maxSeriesByProcess': {'TRADEMANAGER': 3072},
+            'queueSize': 256,
             'samplesPerSeries': 256, 'recentEvents': 32,
             'summaryInterval_s': 60.0, 'resourceInterval_s': 30.0,
             'retentionDays': 7, 'rollupRetentionDays': 7,
@@ -19,22 +19,20 @@ def normalize(settings = None):
     if not isinstance(settings, dict):
         return result
     legacy = defaultSettings()
-    legacy.pop('maxSeriesByProcess')
+    legacy['maxSeries'] = 1024
     legacy['rollupRetentionDays'] = 90
-    previous = defaultSettings()
-    previous['maxSeriesByProcess'] = {'TRADEMANAGER': 2048}
-    if settings == legacy or settings == previous:
+    if settings == legacy:
         # Older releases persisted the complete default object automatically.
-        # Only this exact schema is a known default, never a customized cap.
+        # Only this exact schema has the obsolete rollup retention default.
         return result
     for key, value in settings.items():
-        if key not in result:
+        if key not in result and key not in ('maxSeries', 'maxSeriesByProcess'):
             result[key] = copy.deepcopy(value)
     result['enabled'] = settings.get('enabled', True) is True
     result['detailedRecords'] = settings.get('detailedRecords', True) is True
     result['accountDetails'] = settings.get('accountDetails', False) is True
     result['memoryDetails'] = settings.get('memoryDetails', False) is True
-    bounds = {'queueSize': (8, 4096), 'maxSeries': (8, 1024),
+    bounds = {'queueSize': (8, 4096),
               'samplesPerSeries': (16, 1024), 'recentEvents': (0, 64),
               'summaryInterval_s': (1, 60), 'resourceInterval_s': (5, 30),
               'memoryDetailInterval_s': (300, 3600),
@@ -46,13 +44,4 @@ def normalize(settings = None):
         if type(value) in (int, float) and math.isfinite(value):
             value = min(high, max(low, value))
             result[key] = float(value) if type(result[key]) is float else int(value)
-    overrides = settings.get('maxSeriesByProcess')
-    if isinstance(overrides, dict):
-        result['maxSeriesByProcess'] = {name: min(4096, max(8, int(value)))
-                                       for name, value in overrides.items()
-                                       if isinstance(name, str) and len(name) <= 96 and type(value) in (int, float)
-                                       and math.isfinite(value)}
-    elif 'maxSeries' in settings:
-        # An explicitly supplied global cap must keep its original meaning.
-        result['maxSeriesByProcess'] = {}
     return result
