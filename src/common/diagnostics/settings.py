@@ -6,7 +6,7 @@ import copy
 def defaultSettings():
     return {'enabled': True, 'detailedRecords': True, 'accountDetails': False,
             'memoryDetails': False, 'memoryDetailInterval_s': 300.0,
-            'queueSize': 256, 'maxSeries': 1024, 'maxSeriesByProcess': {'TRADEMANAGER': 2048},
+            'queueSize': 256, 'maxSeries': 1024, 'maxSeriesByProcess': {'TRADEMANAGER': 3072},
             'samplesPerSeries': 256, 'recentEvents': 32,
             'summaryInterval_s': 60.0, 'resourceInterval_s': 30.0,
             'retentionDays': 7, 'rollupRetentionDays': 7,
@@ -21,7 +21,9 @@ def normalize(settings = None):
     legacy = defaultSettings()
     legacy.pop('maxSeriesByProcess')
     legacy['rollupRetentionDays'] = 90
-    if settings == legacy:
+    previous = defaultSettings()
+    previous['maxSeriesByProcess'] = {'TRADEMANAGER': 2048}
+    if settings == legacy or settings == previous:
         # Older releases persisted the complete default object automatically.
         # Only this exact schema is a known default, never a customized cap.
         return result

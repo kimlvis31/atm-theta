@@ -3,6 +3,13 @@
 Set ATM_DIAGNOSTICS_PERF=ON or OFF and ATM_NO_TRADE_BENCHMARK,
 ATM_MEASUREMENT_BENCHMARK, ATM_TM_CHECKPOINT_COMPARE to 1.
 Run this module alone using tests/run_tests.py. No live subscription or order.
+
+ATM_DIAGNOSTICS_PERF=KEY runs a fixed, offline producer and storage/read
+workload. Run the same file in each revision; JSON rows identify the workload,
+API, repetition, observation count, capacity loss and timing. No timing threshold
+is asserted. The pipeline uses an acknowledged memory transport, not collector
+IPC or hardware sampling; its timings include real producer flush, Storage,
+archive finalization, inspect, indexed series reads and functional verification.
 """
 import json
 import os
@@ -13,6 +20,7 @@ import unittest
 import psutil
 import shutil
 import subprocess
+import queue
 
 from common import diagnostics
 
@@ -150,7 +158,181 @@ class StorageWorkload(unittest.TestCase):
             print(json.dumps(data))
 
 
+class KeyWorkload(unittest.TestCase):
+    """Repeatable high-cardinality TM instrumentation; no business work changes."""
+
+    rounds = 40
+    names = tuple('tm.synthetic_stage_' + str(index) + '_ms' for index in range(48))
+
+    @staticmethod
+    def canonical(rows):
+        return {(row['name'], tuple(sorted(row['tags'].items()))):
+                tuple(row[key] for key in ('count', 'sum', 'min', 'max', 'first', 'last'))
+                for row in rows}
+
+    @staticmethod
+    def merge(packets):
+        metrics = {}
+        for packet in packets:
+            for row in packet.get('metrics', []):
+                key = row['name'], tuple(sorted(row['tags'].items()))
+                if key not in metrics:
+                    metrics[key] = dict(row)
+                else:
+                    target = metrics[key]
+                    target['count'] += row['count']
+                    target['sum'] += row['sum']
+                    target['min'] = min(target['min'], row['min'])
+                    target['max'] = max(target['max'], row['max'])
+                    target['last'] = row['last']
+        return list(metrics.values())
+
+    def workload(self, api, symbols):
+        from common.diagnostics import producer
+        # Alternate tag insertion order while preserving exactly the same
+        # public identity and declared TM tag schema.
+        contexts = [[dict(symbol='TEST' + str(index) + 'USDT', stage='strategy',
+                          worker=index % 3) for index in range(symbols)]]
+        contexts.append([dict(reversed(tuple(tags.items()))) for tags in contexts[0]])
+        values = tuple(float(index % 7 + 1) for index in range(len(self.names)))
+        batches = [(self.names[index:index+8], values[index:index+8])
+                   for index in range(0, len(self.names), 8)]
+        for repeat in range(self.rounds):
+            for tags in contexts[repeat % 2]:
+                if api == 'observe':
+                    for name, value in zip(self.names, values):
+                        producer.observe(name, value, **tags)
+                else:
+                    for names, batch in batches:
+                        producer.observe_many(names, batch, **tags)
+
+    def capture(self, api, symbols):
+        from common.diagnostics import producer
+        from test_diagnostics import _channel
+        channel = _channel()
+        # Same bounded queue contract as the collector transport. Only final
+        # packets receive an in-memory ACK; actual disk persistence is measured
+        # separately by the pipeline phase below.
+        pending = queue.Queue(maxsize=channel.settings['queueSize'])
+
+        class Transport:
+            def put_nowait(self, packet):
+                pending.put_nowait(packet)
+
+            def put(self, packet, timeout=None):
+                pending.put(packet, timeout=timeout)
+                if packet.get('final'):
+                    channel.saved[packet['slot']] = packet['sequence']
+                    channel.received[packet['slot']] = packet['sequence']
+
+            def cancel_join_thread(self):
+                pass
+
+        channel.queue = Transport()
+        current = producer._Producer(channel, 'TRADEMANAGER')
+        previous, producer._producer = producer._producer, current
+        try:
+            started, cpu = time.perf_counter(), time.process_time()
+            self.workload(api, symbols)
+            measured = {'producerSeconds': time.perf_counter() - started,
+                        'producerCpuSeconds': time.process_time() - cpu}
+            self.assertTrue(current.close())
+        finally:
+            producer._producer = previous
+            if not current.closed:
+                current.close()
+        packets = []
+        while not pending.empty():
+            packets.append(pending.get_nowait())
+        summaries = [packet for packet in packets if packet['kind'] == 'summary']
+        rows = self.merge(summaries)
+        capacity = current.maxSeries
+        expected = {}
+        for symbol in range(symbols):
+            for index, name in enumerate(self.names):
+                tags = {'symbol': 'TEST' + str(symbol) + 'USDT', 'stage': 'strategy', 'worker': symbol % 3}
+                value = float(index % 7 + 1)
+                expected[(name, tuple(sorted(tags.items())))] = (
+                    self.rounds, value * self.rounds, value, value, value, value)
+        observations = symbols * len(self.names) * self.rounds
+        actual = self.canonical(rows)
+        loss = sum(packet['dropped'] for packet in summaries)
+        reasons = {reason: sum(packet['dropReasons'][reason] for packet in summaries)
+                   for reason in summaries[-1]['dropReasons']}
+        self.assertEqual(sum(reasons.values()), loss)
+        self.assertEqual(reasons['transport'], 0)
+        if symbols * len(self.names) <= capacity:
+            self.assertEqual(actual, expected)
+            self.assertEqual(loss, 0)
+        else:
+            # Early capacity flushes can change which observations are retained,
+            # but cannot change a retained value or hide any lost observation.
+            for key, value in actual.items():
+                self.assertIn(key, expected)
+                self.assertLessEqual(value[0], self.rounds)
+                self.assertEqual(value[1], value[0] * expected[key][2])
+                self.assertEqual(value[2:], expected[key][2:])
+        self.assertEqual(sum(row['count'] for row in rows) + loss, observations)
+        self.assertTrue(all(len(packet['metrics']) <= capacity for packet in summaries))
+        measured.update(observations=observations, retainedSeries=len(rows),
+                        summaryPackets=len(summaries), dropped=loss, dropReasons=reasons,
+                        producerNsPerObservation=measured['producerSeconds'] * 1e9 / observations)
+        return packets, rows, measured
+
+    def test_key_producer_and_pipeline(self):
+        import datetime
+        from common.diagnostics import series
+        from common.diagnostics.storage import Storage
+        from common.diagnostics.settings import defaultSettings
+
+        for symbols in (25, 51):
+            for api in ('observe', 'observe_many'):
+                # Warm up code paths without including it in the reported pairs.
+                self.capture(api, symbols)
+                for repeat in range(2):
+                    packets, rows, measured = self.capture(api, symbols)
+                    print(json.dumps({'benchmark': 'diagnostics_key', 'phase': 'producer',
+                                      'symbols': symbols, 'api': api, 'repeat': repeat,
+                                      **measured}, sort_keys=True))
+                with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix='diagnostics-perf-') as directory:
+                    root = Path(directory)
+                    started, cpu = time.perf_counter(), time.process_time()
+                    packets, rows, measured = self.capture(api, symbols)
+                    run = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ-abcdef012345')
+                    store = Storage(root, 'live', run, defaultSettings())
+                    try:
+                        for packet in packets:
+                            self.assertTrue(store.write(packet))
+                    finally:
+                        store.finish()
+                    writeSeconds = time.perf_counter() - started
+                    readStarted = time.perf_counter()
+                    report = diagnostics.inspect(root, 'live')
+                    numeric = series.query(root, 'live', min(packet.get('start', packet['utc']) for packet in packets) - 60,
+                                           max(packet['utc'] for packet in packets) + 60, process='TRADEMANAGER')
+                    summary = lambda metrics: {(row['name'], tuple(sorted(row['tags'].items()))):
+                                               (row['count'], row['sum'], row['max']) for row in metrics}
+                    self.assertEqual(summary(report['metrics']), summary(rows))
+                    self.assertEqual(numeric['status'], 'available')
+                    self.assertEqual(len(numeric['series']), len(rows))
+                    self.assertEqual(sum(point['count'] for row in numeric['series'] for point in row['points']),
+                                     measured['observations'] - measured['dropped'])
+                    self.assertEqual(store.dropped, 0)
+                    self.assertFalse(store.warnings)
+                    print(json.dumps({'benchmark': 'diagnostics_key', 'phase': 'pipeline',
+                                      'symbols': symbols, 'api': api, **measured,
+                                      'writeIncludingProducerSeconds': writeSeconds,
+                                      'readSeconds': time.perf_counter() - readStarted,
+                                      'pipelineSeconds': time.perf_counter() - started,
+                                      'pipelineCpuSeconds': time.process_time() - cpu,
+                                      'fileBytes': sum(path.stat().st_size for path in root.rglob('*') if path.is_file()),
+                                      'storageDropped': store.dropped,
+                                      'seriesRead': len(numeric['series'])}, sort_keys=True))
+
+
 def load_tests(loader, tests, pattern):
+    if os.environ.get('ATM_DIAGNOSTICS_PERF') == 'KEY':
+        return loader.loadTestsFromTestCase(KeyWorkload)
     if os.environ.get('ATM_DIAGNOSTICS_PERF') == 'STORAGE':
         return loader.loadTestsFromTestCase(StorageWorkload)
     if os.environ.get('ATM_DIAGNOSTICS_PERF') not in ('OFF', 'ON'):

@@ -133,14 +133,24 @@ class DiagnosticsUnitTests(unittest.TestCase):
         legacy = defaultSettings()
         legacy.pop('maxSeriesByProcess')
         legacy['rollupRetentionDays'] = 90
-        self.assertEqual(normalize(legacy)['maxSeriesByProcess'], {'TRADEMANAGER': 2048})
+        self.assertEqual(normalize(legacy)['maxSeriesByProcess'], {'TRADEMANAGER': 3072})
+        previous = defaultSettings()
+        previous['maxSeriesByProcess'] = {'TRADEMANAGER': 2048}
+        self.assertEqual(normalize(previous)['maxSeriesByProcess'], {'TRADEMANAGER': 3072})
+        previous['detailedRecords'] = False
+        self.assertEqual(normalize(previous)['maxSeriesByProcess'], {'TRADEMANAGER': 2048})
         self.assertEqual(normalize({'maxSeries': 128})['maxSeriesByProcess'], {})
         changed = {**legacy, 'queueSize': 32}
         self.assertEqual(normalize(changed)['maxSeriesByProcess'], {})
         tm = producer._Producer(_channel(), 'TRADEMANAGER')
-        for index in range(1125):
-            tm.observe('metric' + str(index), 1, None, {})
-        self.assertEqual(len(tm.series), 1125)
+        for _ in range(40):
+            for symbol in range(51):
+                for worker in range(4):
+                    tm.observe_many(tuple('stage' + str(index) for index in range(12)), (1,) * 12, None,
+                                    {'symbol': 'X' + str(symbol), 'worker': 'a' + str(worker)})
+        self.assertEqual(len(tm.series), 2448)
+        self.assertEqual(sum(row.count for row in tm.series.values()), 2448 * 40)
+        self.assertTrue(all(len(row.samples) <= tm.settings['samplesPerSeries'] for row in tm.series.values()))
         self.assertEqual(tm.dropped, 0)
 
     def testObservationDropsExposeBoundedReasonsAndCumulativeCounts(self):
@@ -149,6 +159,8 @@ class DiagnosticsUnitTests(unittest.TestCase):
             value.observe('metric' + str(index), 1, None, {})
         value.lock.acquire()
         try:
+            for _ in range(value.backlogCapacity):
+                value.observe('metric0', 1, None, {})
             value.observe('busy', 1, None, {})
         finally:
             value.lock.release()
@@ -259,7 +271,10 @@ class DiagnosticsUnitTests(unittest.TestCase):
             diagnostics.status('accounts', [])
         finally:
             value.lock.release()
-        self.assertEqual(value.dropReasons['lock_contention'], 2)
+        self.assertEqual(value.dropReasons['lock_contention'], 0)
+        value.flush()
+        self.assertEqual(len([packet for packet in value.channel.queue.packets
+                              if packet['kind'] in ('evidence', 'status')]), 2)
 
     def testEvidenceRetentionSeparatesAnomaliesAndRoutineInactiveSkips(self):
         value = storage.Storage.__new__(storage.Storage)
@@ -329,7 +344,62 @@ class DiagnosticsUnitTests(unittest.TestCase):
             value.event('incident', 'fault', None, {})
         finally:
             value.lock.release()
-        self.assertEqual(value.dropped, 2)
+        self.assertEqual(value.dropped, 0)
+        value.flush()
+        self.assertEqual(value.channel.queue.packets[-1]['metrics'][0]['count'], 1)
+        self.assertEqual(len([packet for packet in value.channel.queue.packets if packet['kind'] == 'incident']), 1)
+
+    def testBoundedBacklogRejectsWholeBatchAndCountsOnlyValidValues(self):
+        value = producer._Producer(_channel({'maxSeries': 8}), 'UNIT')
+        value.lock.acquire()
+        try:
+            for _ in range(value.backlogCapacity - 1):
+                value.observe('work_ms', 1, None, {})
+            value.observe_many(('work_ms', 'other_ms', 'invalid_ms'), (2, 3, float('nan')), None, {})
+            value.observe('work_ms', 4, None, {})
+            value.observe('work_ms', 5, None, {})
+            self.assertEqual(value.backlog.qsize(), value.backlogCapacity)
+        finally:
+            value.lock.release()
+        self.assertEqual(value.dropReasons['lock_contention'], 3)
+        value.flush()
+        packet = value.channel.queue.packets[-1]
+        self.assertEqual(packet['metrics'][0]['count'], value.backlogCapacity)
+        self.assertEqual(packet['metrics'][0]['sum'], value.backlogCapacity + 3)
+        self.assertEqual(packet['dropped'], 3)
+        self.assertEqual(packet['totalDropped'], 3)
+        self.assertTrue(value.backlog.empty())
+        self.assertTrue(value.backlogSlots.acquire(False))
+        value.backlogSlots.release()
+
+    def testDeferredObservationsAndRecoveryRetainOrderTimesAndFinalAck(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        value.lock.acquire()
+        try:
+            with mock.patch.object(producer.time, 'time', return_value = 100), \
+                 mock.patch.object(producer.time, 'monotonic', return_value = 10):
+                diagnostics.observe('work_ms', 2, symbol = 'BTCUSDT')
+                diagnostics.incident('fault', symbol = 'BTCUSDT')
+                diagnostics.incident('fault', symbol = 'BTCUSDT')
+            with mock.patch.object(producer.time, 'time', return_value = 101), \
+                 mock.patch.object(producer.time, 'monotonic', return_value = 11):
+                diagnostics.observe_many(('work_ms', 'other_ms'), (4, 6), symbol = 'BTCUSDT')
+                diagnostics.recover('fault', symbol = 'BTCUSDT')
+        finally:
+            value.lock.release()
+        self.assertTrue(value.close())
+        packets = value.channel.queue.packets
+        self.assertEqual([packet['kind'] for packet in packets], ['register', 'incident', 'recovery', 'summary'])
+        self.assertEqual([packet['utc'] for packet in packets[1:3]], [100, 101])
+        self.assertEqual([packet['monotonic'] for packet in packets[1:3]], [10, 11])
+        self.assertEqual(packets[2]['repeatCount'], 1)
+        metric = packets[-1]['metrics'][0]
+        self.assertEqual((metric['count'], metric['sum'], metric['first'], metric['last']), (2, 6, 2, 4))
+        self.assertEqual((metric['firstUtc'], metric['maxUtc']), (100, 101))
+        self.assertEqual(packets[-1]['dropped'], 0)
+        self.assertTrue(packets[-1]['final'])
+        self.assertEqual(value.channel.saved[value.slot], packets[-1]['sequence'])
 
     def testUnsafePayloadsAndNonFiniteValuesAreDiscarded(self):
         channel = _channel()
@@ -595,7 +665,9 @@ class DiagnosticsUnitTests(unittest.TestCase):
             diagnostics.observe_many(names, (1,) * 10)
         finally:
             value.lock.release()
-        self.assertEqual(value.dropped, 12)
+        self.assertEqual(value.dropped, 2)
+        value.flush()
+        self.assertEqual(value.channel.queue.packets[-1]['dropped'], 4)
 
     def testHotCallsAvoidPidSyscallsAndForkResetRemovesInheritedProducer(self):
         value = producer._Producer(_channel(), 'UNIT')
@@ -753,15 +825,17 @@ class DiagnosticsUnitTests(unittest.TestCase):
                 release.set()
                 worker.join(3)
         self.assertFalse(worker.is_alive())
-        self.assertEqual(value.dropped, 108)  # 4 old + 3 new + 100 lost samples + 1 envelope.
-        self.assertEqual(value.totalDropped, 108)
+        self.assertEqual(value.dropped, 105)  # 100 old + 4 buffered samples + 1 failed envelope.
+        self.assertEqual(value.totalDropped, 105)
         channel.queue.full = False
         value.flush()
         packet = channel.queue.packets[-1]
-        self.assertEqual(packet['dropped'], 108)
-        self.assertEqual(packet['totalDropped'], 108)
+        self.assertEqual(packet['dropped'], 105)
+        self.assertEqual(packet['totalDropped'], 105)
         self.assertEqual(packet['metrics'][0]['name'], 'next_ms')
         self.assertEqual(packet['metrics'][0]['count'], 1)
+        self.assertEqual(packet['metrics'][1]['name'], 'new_busy_ms')
+        self.assertEqual(packet['metrics'][1]['count'], 3)
         self.assertEqual(value.dropped, 0)
 
     def testFinalFlushWaitsForPeriodicPacketAndRetainsFinalAck(self):

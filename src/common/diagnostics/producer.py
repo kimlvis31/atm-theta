@@ -104,17 +104,17 @@ class _Aggregate:
         self.samples = []
         self.capacity = capacity
 
-    def add(self, value):
+    def add(self, value, utc = None):
         self.count += 1
         self.total += value
         self.last = value
         if self.firstUtc is None:
-            self.first, self.firstUtc = value, time.time()
+            self.first, self.firstUtc = value, time.time() if utc is None else utc
         if self.minimum is None or value < self.minimum:
             self.minimum = value
         if self.maximum is None or value > self.maximum:
             self.maximum = value
-            self.maxUtc = time.time()
+            self.maxUtc = time.time() if utc is None else utc
         # Deterministic reservoir sampling, independent of global random state.
         if len(self.samples) < self.capacity:
             self.samples.append(value)
@@ -164,6 +164,13 @@ class _Producer:
         self.flushLock = threading.Lock()
         self.deferred = None
         self.stop = threading.Event()
+        self.wake = threading.Event()
+        # Permits count observations, including batch members, rather than calls.
+        self.backlogCapacity = min(4096, max(64, self.maxSeries * 2))
+        self.backlogSlots = threading.BoundedSemaphore(self.backlogCapacity)
+        self.backlog = queue.SimpleQueue()
+        self.recordUtc = None
+        self.recordMonotonic = None
         self.series = {}
         self.fast = {}
         self.batches = {}
@@ -195,6 +202,8 @@ class _Producer:
         self.sequence += 1
         observed = (packet.get('observedUtc') if packet.get('kind') == 'status' else
                     packet.get('lastUtc') if packet.get('kind') == 'evidence' else None)
+        if observed is None:
+            observed = self.recordUtc
         packet.update({'pid': self.pid, 'process': self.name, 'instance': self.instance,
                        'utc': observed if observed is not None else time.time(),
                        'slot': self.slot, 'sequence': self.sequence})
@@ -230,17 +239,54 @@ class _Producer:
         except (queue.Full, OSError, ValueError, EOFError):
             return False
 
-    def observe(self, name, value, trace, tags):
-        if not self.lock.acquire(False):
-            self.dropped += 1
-            self.totalDropped += 1
-            self._dropReason('lock_contention', 1)
+    def _defer(self, kind, args, count, reason):
+        if not count:
+            return
+        reserved = 0
+        for _ in range(count):
+            if not self.backlogSlots.acquire(False):
+                for _ in range(reserved):
+                    self.backlogSlots.release()
+                self.dropped += count
+                self.totalDropped += count
+                self._dropReason(reason, count)
+                return
+            reserved += 1
+        # Copy caller-owned containers only on this uncommon path. SimpleQueue
+        # put never waits for capacity; the separate permits bound its contents.
+        if kind == 'observe_many':
+            valid = [(name, value) for name, value in zip(args[0], args[1])
+                     if type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100]
+            args = (tuple(name for name, _ in valid), tuple(value for _, value in valid), args[2], _tags(args[3]))
+        elif kind in ('observe', 'event'):
+            args = (*args[:-1], _tags(args[-1]))
+        elif kind == 'evidence':
+            args = (*args[:-1], dict(args[-1]))
+        self.backlog.put((kind, args, count, time.time(), time.monotonic()))
+        self.wake.set()
+
+    def _drainBacklog(self):
+        # Snapshot the number of calls so concurrent producers cannot extend
+        # this critical section indefinitely. New arrivals wake the next flush.
+        for _ in range(self.backlog.qsize()):
+            kind, args, count, utc, monotonic = self.backlog.get_nowait()
+            self.recordUtc, self.recordMonotonic = utc, monotonic
+            try:
+                getattr(self, kind)(*args, _locked = True)
+            finally:
+                self.recordUtc = self.recordMonotonic = None
+                for _ in range(count):
+                    self.backlogSlots.release()
+
+    def observe(self, name, value, trace, tags, _locked = False):
+        if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
+            self._defer('observe', (name, value, trace, tags), 1, 'lock_contention')
             return
         try:
             last = self.last
             if last is not None and name == last[0] and tags == last[1]:
                 aggregate, clean = last[2], last[1]
-                aggregate.add(value)
+                aggregate.add(value, self.recordUtc)
                 if self.recent.maxlen:
                     self.recent.append((name, value, trace, clean, self.utcSince))
                 return
@@ -253,30 +299,31 @@ class _Producer:
                 clean = _tags(tags)
                 key = (name, tuple(sorted(clean.items())))
                 aggregate = self.series.get(key)
-                if aggregate is None:
-                    if len(self.series) >= self.maxSeries:
-                        self.dropped += 1
-                        self.totalDropped += 1
-                        self._dropReason('series_capacity', 1)
-                        return
+                if aggregate is None and len(self.series) < self.maxSeries:
                     aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
+                if aggregate is None:
+                    self.dropped += 1
+                    self.totalDropped += 1
+                    self._dropReason('series_capacity', 1)
+                    return
                 if raw is not None and len(self.fast) < self.maxSeries * 2 and clean == tags:
                     self.fast[raw] = (aggregate, clean)
                 tags = clean
             else:
                 aggregate, tags = cached
             self.last = (name, tags, aggregate)
-            aggregate.add(value)
+            aggregate.add(value, self.recordUtc)
             if self.recent.maxlen:
                 self.recent.append((name, value, trace, tags, self.utcSince))
         finally:
-            self.lock.release()
+            if not _locked:
+                self.lock.release()
 
-    def observe_many(self, names, values, trace, tags):
-        if not self.lock.acquire(False):
-            self.dropped += len(names)
-            self.totalDropped += len(names)
-            self._dropReason('lock_contention', len(names))
+    def observe_many(self, names, values, trace, tags, _locked = False):
+        if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
+            count = sum(type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100
+                        for value in values)
+            self._defer('observe_many', (names, values, trace, tags), count, 'lock_contention')
             return
         try:
             try:
@@ -294,7 +341,8 @@ class _Producer:
                     if aggregate is None and len(self.series) < self.maxSeries:
                         aggregate = self.series[key] = _Aggregate(self.settings['samplesPerSeries'])
                     aggregates.append(aggregate)
-                if raw is not None and clean == tags and len(self.batches) < self.maxSeries:
+                if (raw is not None and clean == tags and len(self.batches) < self.maxSeries
+                        and all(aggregate is not None for aggregate in aggregates)):
                     self.batches[raw] = (aggregates, clean)
                 tags = clean
             else:
@@ -309,17 +357,16 @@ class _Producer:
                     self.totalDropped += 1
                     self._dropReason('series_capacity', 1)
                     continue
-                aggregate.add(value)
+                aggregate.add(value, self.recordUtc)
                 if keepRecent:
                     recent.append((name, value, trace, tags, window))
         finally:
-            self.lock.release()
+            if not _locked:
+                self.lock.release()
 
-    def event(self, kind, name, trace, tags):
-        if not self.lock.acquire(False):
-            self.dropped += 1
-            self.totalDropped += 1
-            self._dropReason('lock_contention', 1)
+    def event(self, kind, name, trace, tags, _locked = False):
+        if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
+            self._defer('event', (kind, name, trace, tags), 1, 'lock_contention')
             return
         try:
             # Account owns first-failure suppression and authoritative recovery
@@ -341,7 +388,7 @@ class _Producer:
                         repeated[1] += 1
                         return
                     elif len(self.events) < 256:
-                        self.events[key] = [time.monotonic(), 0]
+                        self.events[key] = [self.recordMonotonic if self.recordMonotonic is not None else time.monotonic(), 0]
                         self.eventNames[name] = self.eventNames.get(name, 0) + 1
                 else:
                     if repeated is None:
@@ -352,19 +399,19 @@ class _Producer:
                     if not self.eventNames[name]:
                         self.eventNames.pop(name, None)
             self._send({'kind': kind, 'name': name, 'trace': trace, 'tags': tags,
-                        'eventId': uuid.uuid4().hex, 'monotonic': time.monotonic(),
+                        'eventId': uuid.uuid4().hex,
+                        'monotonic': self.recordMonotonic if self.recordMonotonic is not None else time.monotonic(),
                         'repeatCount': repeatCount,
                         'recentTimePrecision': 'ordered_within_summary_window',
                         'recent': [dict(zip(('name', 'value', 'trace', 'tags', 'windowStart'), item)) for item in self.recent]
                         if kind == 'incident' and self.settings['detailedRecords'] else []})
         finally:
-            self.lock.release()
+            if not _locked:
+                self.lock.release()
 
-    def evidence(self, name, trace, tags):
-        if not self.lock.acquire(False):
-            self.dropped += 1
-            self.totalDropped += 1
-            self._dropReason('lock_contention', 1)
+    def evidence(self, name, trace, tags, _locked = False):
+        if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
+            self._defer('evidence', (name, trace, tags), 1, 'lock_contention')
             return
         try:
             key = (name, tuple((key, tags[key]) for key in ('worker', 'symbol', 'reason', 'stage') if key in tags))
@@ -372,25 +419,24 @@ class _Producer:
             if previous is not None:
                 previous['repeatCount'] += 1
                 previous['tags'], previous['trace'] = tags, trace
-                previous['lastUtc'] = time.time()
+                previous['lastUtc'] = self.recordUtc if self.recordUtc is not None else time.time()
                 return
             if len(self.evidenceRows) >= 256:
                 self.dropped += 1
                 self.totalDropped += 1
                 self._dropReason('evidence_capacity', 1)
                 return
-            now = time.time()
+            now = self.recordUtc if self.recordUtc is not None else time.time()
             self.evidenceRows[key] = {'kind': 'evidence', 'name': name, 'trace': trace, 'tags': tags,
                                       'repeatCount': 0, 'firstUtc': now, 'lastUtc': now}
             self._send(dict(self.evidenceRows[key], repeatCount=1))
         finally:
-            self.lock.release()
+            if not _locked:
+                self.lock.release()
 
-    def status(self, name, rows, metadata):
-        if not self.lock.acquire(False):
-            self.dropped += 1
-            self.totalDropped += 1
-            self._dropReason('lock_contention', 1)
+    def status(self, name, rows, metadata, _locked = False):
+        if not _locked and (not self.backlog.empty() or not self.lock.acquire(False)):
+            self._defer('status', (name, rows, metadata), 1, 'lock_contention')
             return
         try:
             if len(self.statusRows) >= 256:
@@ -400,7 +446,8 @@ class _Producer:
                 return
             self.statusRows.append({'kind': 'status', 'name': name, 'rows': rows, **metadata})
         finally:
-            self.lock.release()
+            if not _locked:
+                self.lock.release()
 
     def flush(self, final = False):
         # Serialize periodic and final flushes without holding the observation
@@ -414,6 +461,7 @@ class _Producer:
                 return None
             newSeries, newFast, newBatches, newDeferred = {}, {}, {}, []
             with self.lock:
+                self._drainBacklog()
                 now, utc = time.monotonic(), time.time()
                 series, oldCaches = self.series, (self.fast, self.batches, self.last)
                 self.series, self.fast, self.batches, self.last = newSeries, newFast, newBatches, None
@@ -504,9 +552,19 @@ class _Producer:
             self.flushLock.release()
 
     def _run(self):
-        while not self.stop.wait(self.settings['summaryInterval_s']):
+        deadline = time.monotonic() + self.settings['summaryInterval_s']
+        while not self.stop.is_set():
+            self.wake.wait(max(0, deadline - time.monotonic()))
+            self.wake.clear()
+            if self.stop.is_set():
+                break
             try:
-                self.flush()
+                if time.monotonic() >= deadline:
+                    self.flush()
+                    deadline = time.monotonic() + self.settings['summaryInterval_s']
+                else:
+                    with self.lock:
+                        self._drainBacklog()
             except Exception:
                 self.dropped += 1
                 self.totalDropped += 1
@@ -516,6 +574,7 @@ class _Producer:
             return not self.channel.unsaved[self.slot]
         self.closed = True
         self.stop.set()
+        self.wake.set()
         self.thread.join(timeout = .2)
         try:
             sequence = self.flush(final = True)
@@ -627,7 +686,8 @@ def _event(kind, name, trace, tags):
     if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
-        if (kind == 'recovery' and name not in current.eventNames and
+        if (kind == 'recovery' and name not in current.eventNames and current.backlog.empty()
+                and not current.lock.locked() and
                 not (name == 'order_request_failed' and trace is not None)):
             return
         if name not in current.names:
