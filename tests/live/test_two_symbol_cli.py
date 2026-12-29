@@ -1,4 +1,4 @@
-"""Offline CLI/worker boundary checks; execute only through tests/run_tests.py.
+"""Offline official CLI and independent monitor boundary checks; execute only through tests/run_tests.py.
 
 No process, account DB, AAF, exchange, credentials, sockets or files are opened.
 All protocol data and console responses are synthetic.
@@ -7,7 +7,6 @@ import asyncio
 from contextlib import ExitStack, redirect_stdout
 import importlib
 import io
-import json
 from pathlib import Path
 import queue
 import stat
@@ -110,88 +109,58 @@ class TwoSymbolOfficialCLITests(unittest.TestCase):
             self.assertTrue(console._shutdownRequested.is_set())
             console._shutdownRequested.clear()
 
-class TwoSymbolWorkerBoundaryTests(unittest.TestCase):
-    def worker(self, *, existing, bad_uid=False, acknowledgment='ACTIVE'):
-        output = io.StringIO()
-        client = SimpleNamespace(validate=mock.Mock(), verify_account=mock.Mock(),
-                                 call=mock.Mock(), close=mock.Mock())
-        if bad_uid:
-            client.verify_account.side_effect = RuntimeError('synthetic-private-value uid mismatch')
-        from decimal import Decimal
-        exchange = SimpleNamespace(preflight=mock.Mock(), close=mock.Mock(), read=mock.Mock(return_value={
-            'equity': Decimal('50'), 'positions': {}, 'orders': []}))
-        state = {'account': {'tradeStatus': False} if existing else None, 'settings': {}}
-        fcntl = SimpleNamespace(flock=mock.Mock(), LOCK_EX=1, LOCK_NB=4)
-        with ExitStack() as stack:
-            stack.enter_context(mock.patch.dict(sys.modules, {'fcntl': fcntl}))
-            stack.enter_context(mock.patch('signal.signal'))
-            stack.enter_context(mock.patch('signal.SIGHUP', 1, create=True))
-            stack.enter_context(mock.patch.object(launcher.os, 'O_DIRECTORY', 0x10000, create=True))
-            stack.enter_context(mock.patch.object(launcher.os, 'fstat', return_value=SimpleNamespace(st_mode=stat.S_IFIFO)))
-            stack.enter_context(mock.patch.object(launcher.os, 'open', return_value=88))
-            stack.enter_context(mock.patch.object(launcher.os, 'close'))
-            stack.enter_context(mock.patch.object(launcher.os, 'write'))
-            stack.enter_context(mock.patch.object(launcher, '_log', return_value=89))
-            stack.enter_context(mock.patch.object(launcher, '_alive'))
-            stack.enter_context(mock.patch.object(launcher, '_local', return_value=(123, state)))
-            stack.enter_context(mock.patch.object(launcher, '_line', side_effect=[
-                json.dumps({'password': 'synthetic-password'}), acknowledgment]))
-            stack.enter_context(mock.patch.object(control, 'Client', return_value=client))
-            transport = importlib.import_module('scripts.live.two_symbol_monitor.transport')
-            stack.enter_context(mock.patch.object(transport, 'Client', return_value=client))
-            stack.enter_context(mock.patch.object(exchange_module, 'Exchange', return_value=exchange))
-            watched = stack.enter_context(mock.patch.object(watch_module, 'Watch'))
-            stack.enter_context(redirect_stdout(output))
-            result = launcher._worker(PROJECT)
-        return result, output.getvalue(), client, watched
-
-    def testExistingUIDMismatchBlocksREADYAndNeverStartsControl(self):
-        result, output, client, watched = self.worker(existing=True, bad_uid=True)
-        self.assertEqual(result, 1)
-        self.assertNotIn('READY', output)
-        self.assertEqual(output.strip(), 'FAILED_INSPECT_CORE')
-        self.assertNotIn('synthetic-private-value', output)
-        client.call.assert_not_called()
-        watched.assert_not_called()
-
-    def testWrongACTIVEProtocolCannotReachControlOrMutateMaster(self):
-        for acknowledgment in ('INACTIVE', 'ACTIVE ', 'ACTIVE\r', 'synthetic-private-value'):
-            with self.subTest(acknowledgment=acknowledgment):
-                result, output, client, watched = self.worker(existing=False, acknowledgment=acknowledgment)
-                self.assertEqual(result, 1)
-                self.assertEqual(output.splitlines(), ['READY', 'FAILED_INSPECT_CORE'])
-                client.call.assert_not_called()
-                watched.assert_not_called()
-                self.assertNotIn('synthetic-private-value', output)
-
-    def testCheckIsReadOnlyAndNeverStartsWorker(self):
+class TwoSymbolIndependentBoundaryTests(unittest.TestCase):
+    def testDefaultAndExplicitCheckAreLocalOnly(self):
         resource = SimpleNamespace(RLIMIT_CORE=1, setrlimit=mock.Mock())
-        output = io.StringIO()
-        with mock.patch.object(sys, 'argv', ['monitor', '--check']), \
+        for arguments in ([], ['--check']):
+            with self.subTest(arguments=arguments), ExitStack() as stack:
+                output = io.StringIO()
+                stack.enter_context(mock.patch.object(sys, 'argv', ['monitor', *arguments]))
+                stack.enter_context(mock.patch.object(sys, 'platform', 'linux'))
+                stack.enter_context(mock.patch.object(sys, 'path', list(sys.path)))
+                stack.enter_context(mock.patch.dict(sys.modules, {'resource': resource}))
+                local = stack.enter_context(mock.patch.object(launcher, '_local', return_value=(123, {})))
+                run = stack.enter_context(mock.patch.object(launcher, '_run'))
+                client = stack.enter_context(mock.patch.object(control, 'Client'))
+                exchange = stack.enter_context(mock.patch.object(exchange_module, 'Exchange'))
+                stack.enter_context(redirect_stdout(output))
+                self.assertEqual(launcher.main(), 0)
+                local.assert_called_once_with(PROJECT)
+                run.assert_not_called()
+                client.assert_not_called()
+                exchange.assert_not_called()
+                self.assertIn('Read-only local check passed', output.getvalue())
+
+    def testExplicitRunDispatchesIndependentMonitor(self):
+        resource = SimpleNamespace(RLIMIT_CORE=1, setrlimit=mock.Mock())
+        with mock.patch.object(sys, 'argv', ['monitor', '--run']), \
                 mock.patch.object(sys, 'platform', 'linux'), \
                 mock.patch.object(sys, 'path', list(sys.path)), \
                 mock.patch.dict(sys.modules, {'resource': resource}), \
-                mock.patch.object(launcher, '_local', return_value=(123, {})) as local, \
-                mock.patch.object(launcher, '_worker') as worker, \
-                redirect_stdout(output):
+                mock.patch.object(launcher, '_run', return_value=0) as run:
             self.assertEqual(launcher.main(), 0)
-        local.assert_called_once_with(PROJECT)
-        worker.assert_not_called()
-        self.assertIn('activation is unverified', output.getvalue())
+        run.assert_called_once_with(PROJECT)
 
-    def testLocalCheckAllowsAbsentAndOffAccountAndRejectsMasterOn(self):
-        for account, accepted in ((None, True), ({'tradeStatus': False}, True),
-                                   ({'tradeStatus': True}, False)):
+    def testRemovedWorkerProtocolHasNoEntryPoint(self):
+        for name in ('_worker', '_line', '_alive'):
+            self.assertFalse(hasattr(launcher, name), name)
+        with mock.patch.object(sys, 'argv', ['monitor', '--cli-worker']), \
+                mock.patch('sys.stderr', new=io.StringIO()), \
+                self.assertRaises(SystemExit) as stopped:
+            launcher.main()
+        self.assertEqual(stopped.exception.code, 2)
+
+    def testLocalCheckReportsAccountWithoutChangingManualState(self):
+        for account in (None, {'tradeStatus': False}, {'tradeStatus': True}):
+            state = {'account': account, 'settings': {}}
             with self.subTest(account=account), \
                     mock.patch.object(launcher, '_uid', return_value=123), \
                     mock.patch.object(control, 'plan', return_value=[]) as plan, \
-                    mock.patch.object(evidence, 'snapshot', return_value={'account': account, 'settings': {}}):
-                if accepted:
-                    self.assertEqual(launcher._local(PROJECT)[0], 123)
-                    plan.assert_called_once_with(PROJECT)
-                else:
-                    with self.assertRaises(launcher.LaunchError):
-                        launcher._local(PROJECT)
+                    mock.patch.object(evidence, 'snapshot', return_value=state), \
+                    mock.patch.object(control, 'Client') as client:
+                self.assertEqual(launcher._local(PROJECT), (123, state))
+                plan.assert_called_once_with(PROJECT)
+                client.assert_not_called()
 
     def testLocalCheckRejectsForeignBindingsBeforeAnyControl(self):
         for foreign in ({'tradeStatus': 1},
@@ -225,28 +194,52 @@ class TwoSymbolWorkerBoundaryTests(unittest.TestCase):
                 self.assertEqual(opened.call_args.args[0], PROJECT / 'sys/data/live/core/tm/.two_symbol_uid')
                 closed.assert_called_once_with(90)
 
-    def testPrivateLineRejectsEOFTimeoutAndOversizedInput(self):
-        for ready, data in (([], b''), ([0], b''), ([0], b'x')):
-            with self.subTest(ready=ready, data=data), \
-                    mock.patch('select.select', return_value=(ready, [], [])), \
-                    mock.patch.object(launcher.os, 'read', return_value=data), \
-                    mock.patch.object(launcher.time, 'monotonic', return_value=100):
-                with self.assertRaises(launcher.LaunchError):
-                    launcher._line()
+    def testPasswordRejectsNonterminalAndNeverFallsBackToEcho(self):
+        import getpass
+        for stdin_tty, stderr_tty in ((False, True), (True, False), (False, False)):
+            with self.subTest(stdin=stdin_tty, stderr=stderr_tty), \
+                    mock.patch.object(sys.stdin, 'isatty', return_value=stdin_tty), \
+                    mock.patch.object(sys.stderr, 'isatty', return_value=stderr_tty), \
+                    mock.patch.object(getpass, 'getpass') as prompt, \
+                    self.assertRaises(launcher.LaunchError):
+                launcher._password()
+            prompt.assert_not_called()
+        with mock.patch.object(sys.stdin, 'isatty', return_value=True), \
+                mock.patch.object(sys.stderr, 'isatty', return_value=True), \
+                mock.patch.object(getpass, 'getpass', side_effect=getpass.GetPassWarning('PRIVATE_VALUE')), \
+                self.assertRaises(getpass.GetPassWarning):
+            launcher._password()
 
-    def testCLIClosureAndUnexpectedExtraDataRequestStop(self):
-        with mock.patch('select.select', return_value=([0], [], [])):
-            with self.assertRaises(launcher.LaunchError):
-                launcher._alive()
-        with mock.patch('select.select', return_value=([], [], [])):
-            launcher._alive()
-
-    def testGlobalFlatPrecheckRejectsAnyExternalExposureOrInsufficientEquity(self):
-        from decimal import Decimal
-        for state in ({'positions': {'外部USDT': Decimal('1')}, 'orders': [], 'equity': Decimal('100')},
-                      {'positions': {}, 'orders': [{'symbol': '外部USDT', 'owned': False}], 'equity': Decimal('100')},
-                      {'positions': {}, 'orders': [], 'equity': Decimal('39.99')}):
-            exchange = SimpleNamespace(read=mock.Mock(return_value=state))
-            with self.subTest(state=state), self.assertRaises(launcher.LaunchError):
-                launcher._flat(exchange)
-            exchange.read.assert_called_once_with(orders=True)
+    def testIndependentRunRejectsUIDMismatchWithoutTradeMutation(self):
+        transport = importlib.import_module('scripts.live.two_symbol_monitor.transport')
+        for changed_uid in (False, True):
+            client = SimpleNamespace(verify_account=mock.Mock(), call=mock.Mock(), close=mock.Mock())
+            if not changed_uid:
+                client.verify_account.side_effect = RuntimeError('PRIVATE_VALUE')
+            exchange = SimpleNamespace(preflight=mock.Mock(), close=mock.Mock())
+            output = io.StringIO()
+            with self.subTest(changed_uid=changed_uid), ExitStack() as stack:
+                stack.enter_context(mock.patch.dict(sys.modules, {'fcntl': SimpleNamespace(
+                    flock=mock.Mock(), LOCK_EX=1, LOCK_NB=4)}))
+                stack.enter_context(mock.patch('signal.signal'))
+                stack.enter_context(mock.patch('signal.SIGHUP', 1, create=True))
+                stack.enter_context(mock.patch.object(launcher.os, 'O_DIRECTORY', 0x10000, create=True))
+                stack.enter_context(mock.patch.object(launcher.os, 'open', return_value=88))
+                stack.enter_context(mock.patch.object(launcher.os, 'close'))
+                stack.enter_context(mock.patch.object(launcher.os, 'write'))
+                stack.enter_context(mock.patch.object(launcher, '_log', return_value=89))
+                stack.enter_context(mock.patch.object(launcher, '_password', return_value='synthetic-password'))
+                stack.enter_context(mock.patch.object(launcher, '_local', side_effect=[(123, {}), (124, {})]))
+                stack.enter_context(mock.patch.object(transport, 'Client', return_value=client))
+                stack.enter_context(mock.patch.object(exchange_module, 'Exchange', return_value=exchange))
+                constructor = stack.enter_context(mock.patch.object(control, 'Control'))
+                watched = stack.enter_context(mock.patch.object(watch_module, 'Watch'))
+                stack.enter_context(mock.patch('sys.stderr', output))
+                self.assertEqual(launcher._run(PROJECT), 1)
+            constructor.assert_not_called()
+            watched.assert_not_called()
+            self.assertTrue(all(call.args[0] == 'verifyPassword' for call in client.call.call_args_list))
+            client.close.assert_called_once()
+            self.assertEqual(output.getvalue().strip(), 'FAILED_INSPECT_CORE')
+            self.assertNotIn('PRIVATE_VALUE', output.getvalue())
+            self.assertNotIn('synthetic-password', output.getvalue())

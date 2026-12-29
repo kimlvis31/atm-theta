@@ -217,6 +217,8 @@ class Client:
         for key in ('newTradeStatus', 'newReduceOnly', 'newStatus'):
             if key in parameters:
                 _require(type(parameters[key]) is bool, 'Trade control status must be Boolean')
+        if function == 'setAccountTradeStatus':
+            _require(parameters['newStatus'] is False, 'The monitor cannot enable account trading')
         if function == 'updatePositionTraderParams':
             _require(_code(parameters['newCurrencyAnalysisCode']) and
                      _code(parameters['newTradeConfigurationCode']) and

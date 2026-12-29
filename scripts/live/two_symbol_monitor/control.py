@@ -109,6 +109,7 @@ class Control:
         self._finishing = False
         self.core_identity = (client.pid, client.created)
         self._last_orders = float('-inf')
+        self._held = set()
 
     def _guard(self):
         if not self._finishing and self.wait_hook is not None:
@@ -172,11 +173,14 @@ class Control:
                          'An unmanaged target position has external settings')
                 identities.append(None)
                 continue
+            original = re.fullmatch(r'TS(0[1-6])_(XRPUSDT|RKLBUSDT)', code) if type(code) is str else None
             match = _CLONE.fullmatch(code) if type(code) is str else None
+            if original is not None:
+                match = _CLONE.fullmatch(code + '_M0')
             _require(match is not None and match[2] == symbol, 'A target uses an external trade configuration')
             index, minutes = int(match[1]) - 1, int(match[3])
             name, expected = self._clone(index, symbol, minutes)
-            self._saved(name, expected)
+            self._saved(code, expected)
             _require(row.get('currencyAnalysisCode') == state['analyses'][symbol] and
                      row.get('assumedRatio') == .5 and row.get('maxAllocatedBalance') == 10,
                      'Managed position analysis or allocation settings changed')
@@ -209,12 +213,13 @@ class Control:
                          for order in value['orders']), 'Unrelated or unverified exchange orders are present')
         return value
 
-    def _call(self, function, **params):
+    def _call(self, function, *, _precondition=None, **params):
         self._guard()
         self.client.verify_account(self.uid)
-        self._scope(self._snapshot())
-        if function == 'setAccountTradeStatus' and params.get('newStatus') is True:
-            self.master_attempted = time.time()
+        current = self._snapshot()
+        self._scope(current)
+        if _precondition is not None:
+            _require(_precondition(current), 'User trade state or protected bindings changed before control request')
         return self.client.call(function, localID=ACCOUNT, password=self.password, **params)
 
     def _wait(self, predicate, after):
@@ -239,16 +244,21 @@ class Control:
             _require(time.monotonic() < deadline, 'Fresh exchange confirmation timed out; no mutation retry')
             time.sleep(15)
 
-    def _bindings(self, state, index, minutes, *, enabled, reduced=False, ready=True):
+    def _bindings(self, state, index, minutes, *, enabled, reduced=False, ready=True, transition_off=False, reduced_symbols=None):
         for symbol in SYMBOLS:
             row = state['settings'][symbol]
             diagnostic = state['account']['positions'].get(symbol)
             name, expected = self._clone(index, symbol, minutes)
-            if (row.get('tradeConfigurationCode') != name or
+            if (row.get('tradeConfigurationCode') not in (name, name[:-3]) if minutes == 0 else row.get('tradeConfigurationCode') != name):
+                return False
+            if (
                     row.get('currencyAnalysisCode') != state['analyses'][symbol] or
                     row.get('assumedRatio') != .5 or row.get('maxAllocatedBalance') != 10 or
-                    row.get('tradeStatus') != int(enabled) or row.get('reduceOnly') != int(reduced) or
-                    type(diagnostic) is not dict or diagnostic.get('tradeStatus') is not enabled or
+                    row.get('tradeStatus') != int(enabled) or
+                    row.get('reduceOnly') != int(symbol in reduced_symbols if reduced_symbols is not None else reduced) or
+                    type(diagnostic) is not dict or
+                    (diagnostic.get('tradeStatus') is not enabled and not (
+                        transition_off and enabled and diagnostic.get('tradeStatus') is False)) or
                     diagnostic.get('code') != state['analyses'][symbol] or
                     diagnostic.get('strategyType') != 'two_symbol_momentum' or
                     diagnostic.get('marginModeMatches') is not True or diagnostic.get('leverageMatches') is not True or
@@ -260,14 +270,40 @@ class Control:
                 return False
         return True
 
+    def start(self):
+        """Adopt only the user's already running, verified initial TS01 state."""
+        self._ready()
+        state = self._snapshot()
+        _require(self._managed(state) == (0, 0) and
+                 state['account']['tradeStatus'] is True and
+                 self._bindings(state, 0, 0, enabled=True),
+                 'Start TS01 and both symbols manually through the supported interface first')
+        observed = time.monotonic()
+        live = self._exchange()
+        _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
+                 'Startup requires flat positions, no open orders and at least 40 USDT equity')
+        # No mutations are allowed before all initial evidence is verified.
+        state = self._snapshot()
+        _require(self._managed(state) == (0, 0) and
+                 state['account']['tradeStatus'] is True and
+                 self._bindings(state, 0, 0, enabled=True),
+                 'Initial manual trade state changed during verification')
+        _require(time.monotonic() - observed <= 30, 'Initial exchange evidence exceeded its freshness deadline')
+        self.master_attempted = time.time()
+        return live
+
     def configure(self, index, minutes):
         try:
             self._ready()
             _require(type(index) is int and 0 <= index < 6, 'Configuration set index must be zero through five')
             self._clone(index, SYMBOLS[0], minutes)
             state = self._snapshot()
-            self._managed(state)
-            _require(state['account']['tradeStatus'] is False, 'Account master must be verified OFF before configuration')
+            previous = self._managed(state)
+            _require(previous is not None and self._held == set(SYMBOLS) and
+                     state['account']['tradeStatus'] is True and
+                     self._bindings(state, *previous, enabled=True, reduced=True),
+                     'Verified running managed positions and monitor-owned hold are required')
+            restore_transition = previous[0] == 2 and index == 3
             live = self._exchange()
             _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
                      'Configuration requires a flat order-free account and at least 40 USDT equity')
@@ -282,30 +318,66 @@ class Control:
                     self.client.call('addTradeConfiguration', tradeConfigurationCode=name, tradeConfiguration=value)
                     self._saved(name, value)
             for symbol in SYMBOLS:
-                if state['settings'][symbol]['tradeStatus']:
-                    self._call('updatePositionTradeStatus', positionSymbol=symbol, newTradeStatus=False)
-                self._call('updatePositionReduceOnly', positionSymbol=symbol, newReduceOnly=False)
+                current = self._snapshot()
+                _require(current['account']['tradeStatus'] is True and all(
+                    current['settings'][item].get('tradeStatus') == 1 and
+                    current['settings'][item].get('reduceOnly') == 1 for item in SYMBOLS),
+                    'User trade state changed during configuration')
                 name, _ = self._clone(index, symbol, minutes)
                 self._call('updatePositionTraderParams', positionSymbol=symbol,
                            newCurrencyAnalysisCode=state['analyses'][symbol], newTradeConfigurationCode=name,
                            newAssumedRatio=.5, newMaxAllocatedBalance=10)
             after = time.time()
-            self._wait(lambda row: row['account']['tradeStatus'] is False and
-                       self._bindings(row, index, minutes, enabled=False), after)
-            live = self._exchange()
-            _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
-                     'Exchange state changed before position enablement')
-            for symbol in SYMBOLS:
-                self._call('updatePositionTradeStatus', positionSymbol=symbol, newTradeStatus=True)
-            after = time.time()
-            self._wait(lambda row: row['account']['tradeStatus'] is False and
-                       self._bindings(row, index, minutes, enabled=True), after)
-            live = self._exchange()
-            _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
-                     'Exchange state changed before master enablement')
-            self._call('setAccountTradeStatus', newStatus=True)
             self._wait(lambda row: row['account']['tradeStatus'] is True and
-                       self._bindings(row, index, minutes, enabled=True), time.time())
+                       self._bindings(row, index, minutes, enabled=True, reduced=True,
+                                      transition_off=restore_transition), after)
+            if restore_transition:
+                # Only the approved isolated-to-cross transition can turn an
+                # originally enabled symbol OFF inside the engine. Stored OFF
+                # remains authoritative for user intent and forbids restoration.
+                for symbol in SYMBOLS:
+                    current = self._snapshot()
+                    _require(self._held == set(SYMBOLS) and current['account']['tradeStatus'] is True and
+                             self._bindings(current, index, minutes, enabled=True, reduced=True,
+                                            transition_off=True),
+                             'Transition or manual trade state changed; restoration is prohibited')
+                    if current['account']['positions'][symbol]['tradeStatus'] is True:
+                        continue
+                    live = self._exchange()
+                    _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
+                             'Restoration requires a flat order-free account and at least 40 USDT equity')
+                    current = self._snapshot()
+                    _require(current['account']['tradeStatus'] is True and
+                             self._bindings(current, index, minutes, enabled=True, reduced=True,
+                                            transition_off=True),
+                             'User trade state changed; restoration is prohibited')
+                    self._call('updatePositionTradeStatus', positionSymbol=symbol, newTradeStatus=True,
+                               _precondition=lambda row: self._held == set(SYMBOLS) and
+                               row['account']['tradeStatus'] is True and self._managed(row) == (index, minutes) and
+                               self._bindings(row, index, minutes, enabled=True, reduced=True, transition_off=True) and
+                               row['account']['positions'][symbol]['tradeStatus'] is False)
+                    self._wait(lambda row: row['account']['tradeStatus'] is True and
+                               self._bindings(row, index, minutes, enabled=True, reduced=True, transition_off=True) and
+                               row['account']['positions'][symbol]['tradeStatus'] is True, time.time())
+            live = self._exchange()
+            _require(not live['positions'] and not live['orders'] and live['equity'] >= Decimal('40'),
+                     'Exchange state changed before releasing entry hold')
+            for symbol in SYMBOLS:
+                current = self._snapshot()
+                _require(current['account']['tradeStatus'] is True and all(
+                    current['settings'][item].get('tradeStatus') == 1 for item in SYMBOLS),
+                    'User disabled trading; hold must not be released')
+                _require(symbol in self._held, 'Only monitor-owned hold may be released')
+                self._call('updatePositionReduceOnly', positionSymbol=symbol, newReduceOnly=False,
+                           _precondition=lambda row: symbol in self._held and
+                           row['account']['tradeStatus'] is True and self._managed(row) == (index, minutes) and
+                           self._bindings(row, index, minutes, enabled=True, reduced_symbols=self._held))
+                self._held.remove(symbol)
+                self._wait(lambda row: row['account']['tradeStatus'] is True and
+                           self._bindings(row, index, minutes, enabled=True, reduced_symbols=self._held), time.time())
+            after = time.time()
+            self._wait(lambda row: row['account']['tradeStatus'] is True and
+                       self._bindings(row, index, minutes, enabled=True), after)
         except BaseException:
             self.blocked = True
             raise
@@ -322,7 +394,6 @@ class Control:
                 reduced = all(state['settings'][symbol].get('reduceOnly') == 1 for symbol in SYMBOLS)
                 _require(self._bindings(state, *identity, enabled=True, reduced=reduced, ready=False),
                          'Running position bindings or tradability changed')
-            self._exchange(orders=False)
             return {'master': master, 'managed': identity is not None, 'observedUtc': state['observedUtc']}
         except BaseException:
             self.blocked = True
@@ -334,10 +405,14 @@ class Control:
             state = self._snapshot()
             identity = self._managed(state)
             _require(identity is not None, 'Only verified managed positions may enter reduce-only hold')
+            _require(state['account']['tradeStatus'] is True and
+                     self._bindings(state, *identity, enabled=True, reduced=False),
+                     'Existing or external reduce-only hold must not be adopted')
             self._exchange(orders=False)
             for symbol in SYMBOLS:
                 if state['settings'][symbol].get('reduceOnly') != 1:
                     self._call('updatePositionReduceOnly', positionSymbol=symbol, newReduceOnly=True)
+                    self._held.add(symbol)
             self._wait(lambda row: self._managed(row) == identity and all(
                 row['settings'][symbol].get('reduceOnly') == 1 for symbol in SYMBOLS), time.time())
         except BaseException:
@@ -345,7 +420,7 @@ class Control:
             raise
 
     def off(self, emergency=False):
-        """Own master OFF only; an emergency does not depend on analysis freshness."""
+        """Disable only the adopted account; emergency ignores analysis freshness."""
         _require(type(emergency) is bool, 'Emergency OFF flag must be Boolean')
         if emergency and not self.master_attempted:
             return
@@ -374,6 +449,11 @@ class Control:
     def finish(self):
         self._finishing = True
         try:
+            initial = self._snapshot()
+            _require(initial['account']['tradeStatus'] is True and self._managed(initial) is not None and all(
+                initial['settings'][symbol].get('tradeStatus') == 1 and
+                initial['account']['positions'].get(symbol, {}).get('tradeStatus') is True for symbol in SYMBOLS),
+                     'User disabled trading; automatic finishing is prohibited')
             self.off(emergency=True)
             self.client.verify_account(self.uid)
             state = self._wait(lambda row: row['account']['tradeStatus'] is False, self.off_attempted)

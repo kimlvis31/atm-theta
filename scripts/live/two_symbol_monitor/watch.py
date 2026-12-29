@@ -7,7 +7,7 @@ import time
 
 SYMBOLS = frozenset(("XRPUSDT", "RKLBUSDT"))
 EVENTS = frozenset((
-    "MASTER_ON", "MONITOR_HEARTBEAT", "ENTRY_HOLD", "SET_CHANGED",
+    "MONITOR_STARTED", "MONITOR_HEARTBEAT", "ENTRY_HOLD", "SET_CHANGED",
     "COOLDOWN_CHANGED", "STOP_DEADLINE", "STOP_EQUITY_FLOOR",
     "STOP_VERIFIED_FLAT", "EMERGENCY_MASTER_OFF_CONFIRMED",
     "UNRESOLVED_RISK_MASTER_OFF_UNCONFIRMED",
@@ -35,12 +35,14 @@ def _number(value):
 
 
 class Watch:
-    """Run once, after activation is verified and the account master is OFF.
+    """Adopt a manually enabled TS01 account and supervise it once.
 
-    control.configure(index, minutes) requires flat/no orders and enables master;
+    control.start() verifies initial state without enabling any trade controls;
+    configure(index, minutes) requires flat/no orders and monitor-owned hold;
     hold() permits exits while preventing entries; check() returns bool master,
     bool managed and a fresh observedUtc; off(emergency=True) sends OFF once;
-    finish() confirms OFF/cancellation and clears only verified managed positions.
+    finish() confirms OFF/cancellation and clears only verified managed positions
+    at the existing deadline/equity stopping thresholds.
     exchange.read(orders=False) returns Decimal equity, nonzero signed Decimal
     positions, and orders=None; orders=True returns symbol/owned order rows.
     """
@@ -78,6 +80,8 @@ class Watch:
             return
         if self._previous_hook is not None:
             self._previous_hook()
+        if not self._armed:
+            return
         now = self._now()
         reason = self._stop_reason(now)
         if reason:
@@ -121,9 +125,9 @@ class Watch:
         self._next_check = now + 60
         return row
 
-    def _read(self, *, orders=False):
+    def _read(self, *, orders=False, observation=None):
         started = self._now()
-        row = self.exchange.read(orders=orders)
+        row = self.exchange.read(orders=orders) if observation is None else observation
         now = self._now()
         _require(now - started <= 30, "Exchange observation exceeded its freshness deadline")
         _require(type(row) is dict and type(row.get("equity")) is Decimal
@@ -213,7 +217,6 @@ class Watch:
         """
         _require(not self._used, "This supervisor cannot be restarted")
         self._used = True
-        self._armed = True
         try:
             self._previous_hook = getattr(self.control, "wait_hook", None)
             _require(self._previous_hook is None or callable(self._previous_hook),
@@ -221,20 +224,18 @@ class Watch:
             self.control.wait_hook = self._guard
             self._started = self._now()
             self._deadline = self._started + 12 * 24 * 3600
-            self._status(master=False)
-            initial = self._read()
+            initial = self.control.start()
+            self._armed = True
+            initial = self._read(orders=True, observation=initial)
+            self._status(master=True)
             reason = self._stop_reason(self._now())
             if reason:
                 return self._finish(reason)
-            _require(not initial["positions"], "Initial managed positions must be flat")
-            initial = self._read(orders=True)
             _require(not initial["positions"] and not initial["orders"],
                      "Initial positions and orders must be empty")
             self._hour_equity = self._equity
             self._hour_at = self._now() + 3600
-            self.control.configure(0, 0)
-            self._status(master=True)
-            self._emit("MASTER_ON")
+            self._emit("MONITOR_STARTED")
             now = self._now()
             self._set_deadline = now + 48 * 3600
             self._next_heartbeat = now + 300
@@ -271,8 +272,6 @@ class Watch:
                         if reason:
                             return self._finish(reason)
                         if not current["positions"] and not current["orders"]:
-                            self.control.off()
-                            self._status(master=False)
                             self.control.configure(*target)
                             self._status(master=True)
                             changed_set = target_index != self._index

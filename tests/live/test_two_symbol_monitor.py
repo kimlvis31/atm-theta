@@ -83,8 +83,10 @@ class Exchange:
 class Control:
     def __init__(self, clock, exchange):
         self.clock, self.exchange = clock, exchange
-        self.master = False
-        self.managed = False
+        self.master = True
+        self.managed = True
+        self.starts = 0
+        self.on_start = None
         self.configurations = []
         self.holds = []
         self.offs = []
@@ -96,9 +98,17 @@ class Control:
         self.on_off = None
         self.wait_hook = None
 
+    def start(self):
+        self.starts += 1
+        if self.on_start:
+            self.on_start(self)
+        if not self.master or not self.managed:
+            raise RuntimeError('Manual TS01 must already be enabled')
+        return self.exchange.read(orders=True)
+
     def configure(self, index, minutes):
-        if self.master or self.exchange.positions() or self.exchange.orders():
-            raise AssertionError('Every configure requires master OFF, flat positions and no orders')
+        if not self.master or self.exchange.positions() or self.exchange.orders():
+            raise AssertionError('Every configure requires existing master ON, flat positions and no orders')
         self.configurations.append((index, minutes, self.clock()))
         self.master = self.managed = True
         if self.on_configure:
@@ -137,19 +147,20 @@ class WatchTests(unittest.TestCase):
         watch = WATCH.Watch(control, exchange, clock=clock, sleep=clock.sleep, output=events.append)
         return clock, exchange, control, events, watch
 
-    def test_twelve_days_six_sets_require_off_and_keep_ten_second_polling(self):
+    def test_twelve_days_six_sets_preserve_manual_on_and_ten_second_polling(self):
         clock, exchange, control, events, watch = self.fixture()
         started = clock()
         result = watch.run()
         self.assertEqual(result, {'state': 'stopped', 'reason': 'deadline', 'verifiedFlat': True, 'set': 'TS06'})
         self.assertEqual([(index, minutes) for index, minutes, _ in control.configurations],
-                         [(index, 0) for index in range(6)])
+                         [(index, 0) for index in range(1, 6)])
         self.assertEqual([at - started for _, _, at in control.configurations],
-                         [index * 48 * 3600 for index in range(6)])
+                         [index * 48 * 3600 for index in range(1, 6)])
         self.assertEqual(clock() - started, 12 * 24 * 3600)
-        self.assertEqual([emergency for emergency, _ in control.offs], [False] * 5)
+        self.assertEqual(control.offs, [])
+        self.assertEqual(control.starts, 1)
         self.assertEqual(control.finishes, 1)
-        self.assertEqual(events.count('MASTER_ON'), 1)
+        self.assertEqual(events.count('MONITOR_STARTED'), 1)
         self.assertIn('STOP_VERIFIED_FLAT', events)
         self.assertTrue(all(event in WATCH.EVENTS for event in events))
         ordinary = [at for at, orders in exchange.reads if not orders]
@@ -158,6 +169,22 @@ class WatchTests(unittest.TestCase):
         self.assertGreater(len(clock.sleeps), 0)
         self.assertTrue(all(0 < seconds <= 10 for seconds in clock.sleeps))
         self.assertLessEqual(max(b - a for a, b in zip(control.checks, control.checks[1:])), 60)
+
+    def test_failed_manual_start_never_changes_trade_state(self):
+        for exception in (RuntimeError('PRIVATE_VALUE'), KeyboardInterrupt()):
+            with self.subTest(exception=type(exception).__name__):
+                clock, exchange, control, events, watch = self.fixture()
+                control.on_start = lambda unused, exc=exception: (_ for _ in ()).throw(exc)
+                with self.assertRaises(WATCH.WatchError) as caught:
+                    watch.run()
+                self.assertEqual(control.starts, 1)
+                self.assertEqual(control.configurations, [])
+                self.assertEqual(control.holds, [])
+                self.assertEqual(control.offs, [])
+                self.assertEqual(control.finishes, 0)
+                self.assertTrue(control.master)
+                self.assertNotIn('PRIVATE_VALUE', str(caught.exception))
+                self.assertNotIn('MONITOR_STARTED', events)
 
     def test_hourly_absolute_threshold_and_integer_floor(self):
         clock, exchange, control, events, watch = self.fixture()
@@ -186,7 +213,7 @@ class WatchTests(unittest.TestCase):
         exchange.equity = lambda: Decimal('40') if clock() - started < 20 else Decimal('39.999')
         result = watch.run()
         self.assertEqual(result['reason'], 'equity_floor')
-        self.assertEqual(len(control.configurations), 1)
+        self.assertEqual(control.configurations, [])
         self.assertEqual(control.finishes, 1)
         self.assertEqual(clock() - started, 20)
         self.assertIn('STOP_EQUITY_FLOOR', events)
@@ -199,10 +226,10 @@ class WatchTests(unittest.TestCase):
         exchange.positions = lambda: ({'XRPUSDT': Decimal('1')} if 3590 <= clock() - started < 3630 else {})
         result = watch.run()
         self.assertEqual(result['reason'], 'equity_floor')
-        self.assertEqual([(i, m) for i, m, _ in control.configurations], [(0, 0), (0, 1)])
+        self.assertEqual([(i, m) for i, m, _ in control.configurations], [(0, 1)])
         self.assertEqual(control.holds, [started + 3600])
-        self.assertEqual(control.configurations[1][2], started + 3630)
-        self.assertEqual(control.offs, [(False, started + 3630)])
+        self.assertEqual(control.configurations[0][2], started + 3630)
+        self.assertEqual(control.offs, [])
 
     def test_open_order_wait_uses_sparse_checks_and_never_configures_over_orders(self):
         clock, exchange, control, events, watch = self.fixture()
@@ -212,7 +239,7 @@ class WatchTests(unittest.TestCase):
         exchange.orders = lambda: ([{'symbol': 'XRPUSDT', 'owned': True}]
                                   if 3590 <= clock() - started < 3700 else [])
         watch.run()
-        self.assertEqual(control.configurations[1][2], started + 3720)
+        self.assertEqual(control.configurations[0][2], started + 3720)
         order_checks = [at - started for at, orders in exchange.reads if orders and 3600 <= at - started < 3740]
         self.assertEqual(order_checks, [3600, 3660, 3720])
 
@@ -221,6 +248,7 @@ class WatchTests(unittest.TestCase):
             with self.subTest(exception=type(exception).__name__):
                 clock, exchange, control, events, watch = self.fixture()
                 control.on_configure = lambda unused, exc=exception: (_ for _ in ()).throw(exc)
+                exchange.equity = lambda: Decimal('99.89') if clock() >= 1_003_600 else Decimal('100')
                 with self.assertRaises(WATCH.WatchError) as caught:
                     watch.run()
                 self.assertEqual(control.offs, [(True, clock())])
@@ -231,6 +259,7 @@ class WatchTests(unittest.TestCase):
     def test_failed_emergency_off_is_loud_without_exception_text(self):
         clock, exchange, control, events, watch = self.fixture()
         control.on_configure = lambda unused: (_ for _ in ()).throw(RuntimeError('PRIVATE_VALUE'))
+        exchange.equity = lambda: Decimal('99.89') if clock() >= 1_003_600 else Decimal('100')
         control.on_off = lambda unused: (_ for _ in ()).throw(RuntimeError('PRIVATE_VALUE'))
         with self.assertRaises(WATCH.WatchError):
             watch.run()
@@ -244,8 +273,9 @@ class WatchTests(unittest.TestCase):
                                   ({}, [{'symbol': 'BTCUSDT', 'owned': True}])):
             with self.subTest(positions=positions, orders=orders):
                 clock, exchange, control, events, watch = self.fixture()
-                exchange.positions = lambda value=positions: value
-                exchange.orders = lambda value=orders: value
+                exchange.positions = lambda value=positions: value if clock() >= 1_000_010 else {}
+                exchange.orders = lambda value=orders: value if clock() >= 1_000_010 else []
+                exchange.equity = lambda: Decimal('99.89') if clock() >= 1_003_600 else Decimal('100')
                 with self.assertRaises(WATCH.WatchError):
                     watch.run()
                 self.assertEqual(control.finishes, 0)
@@ -260,6 +290,24 @@ class WatchTests(unittest.TestCase):
         self.assertEqual(len(control.offs), 1)
         self.assertEqual(control.finishes, 0)
 
+    def test_user_master_or_symbol_off_during_supervision_never_restarts_or_clears(self):
+        for master_off in (False, True):
+            with self.subTest(master_off=master_off):
+                clock, exchange, control, events, watch = self.fixture()
+                def changed(unused):
+                    if master_off:
+                        control.master = False
+                    else:
+                        control.managed = False
+                clock.on_sleep = changed
+                with self.assertRaises(WATCH.WatchError):
+                    watch.run()
+                self.assertEqual(control.starts, 1)
+                self.assertEqual(control.configurations, [])
+                self.assertEqual(control.finishes, 0)
+                self.assertEqual(len(control.offs), 1)
+                self.assertIn('UNRESOLVED_RISK_POSITIONS_AND_ORDERS_REQUIRE_REVIEW', events)
+
     def test_missed_hour_or_clock_regression_is_rejected(self):
         clock, exchange, control, events, watch = self.fixture()
         watch._hour_at = clock() - 3600
@@ -273,7 +321,7 @@ class WatchTests(unittest.TestCase):
 
     def test_no_automatic_restart(self):
         clock, exchange, control, events, watch = self.fixture()
-        exchange.equity = lambda: Decimal('39')
+        exchange.equity = lambda: Decimal('39') if clock() >= 1_000_010 else Decimal('100')
         watch.run()
         with self.assertRaises(WATCH.WatchError):
             watch.run()
@@ -284,12 +332,12 @@ class WatchTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 clock, exchange, control, events, watch = self.fixture()
                 if invalid == 'nan_equity':
-                    exchange.equity = lambda: Decimal('NaN')
+                    exchange.equity = lambda: Decimal('NaN') if clock() >= 1_000_010 else Decimal('100')
                 elif invalid == 'zero_quantity':
-                    exchange.positions = lambda: {'XRPUSDT': Decimal('0')}
+                    exchange.positions = lambda: {'XRPUSDT': Decimal('0')} if clock() >= 1_000_010 else {}
                 else:
                     control.on_check = lambda obj: {'master': obj.master, 'managed': obj.managed,
-                                                    'observedUtc': clock() - 91}
+                                                    'observedUtc': clock() - 91 if clock() >= 1_000_010 else clock()}
                 with self.assertRaises(WATCH.WatchError):
                     watch.run()
                 self.assertEqual(control.finishes, 0)
@@ -298,7 +346,8 @@ class WatchTests(unittest.TestCase):
     def test_wait_guard_observes_equity_and_finishes_during_configuration(self):
         clock, exchange, control, events, watch = self.fixture()
         started = clock()
-        exchange.equity = lambda: Decimal('39') if clock() - started >= 20 else Decimal('100')
+        exchange.equity = lambda: (Decimal('39') if clock() - started >= 3620 else
+                                  Decimal('99.89') if clock() - started >= 3600 else Decimal('100'))
 
         def configure_wait(obj):
             for unused in range(30):
@@ -308,7 +357,7 @@ class WatchTests(unittest.TestCase):
         control.on_configure = configure_wait
         result = watch.run()
         self.assertEqual(result['reason'], 'equity_floor')
-        self.assertEqual(clock() - started, 20)
+        self.assertEqual(clock() - started, 3620)
         self.assertEqual(control.finishes, 1)
         self.assertNotIn('MASTER_ON', events)
         self.assertIsNone(control.wait_hook)
@@ -322,6 +371,81 @@ class IntegrityTests(unittest.TestCase):
                         for index in range(6)]
         control.root = ROOT
         return module, control
+
+    def test_start_adopts_only_verified_manually_enabled_ts01_without_mutation(self):
+        module = MODULES['control']
+        variants = ('valid_original', 'valid_clone', 'master_off', 'symbol_off', 'held',
+                    'wrong_uid', 'wrong_set', 'external_binding', 'external_position', 'positions', 'orders', 'external_order',
+                    'equity_floor', 'nan_equity', 'stale', 'unready', 'changed_second_snapshot')
+        for variant in variants:
+            with self.subTest(variant=variant):
+                clock = Clock()
+                exchange = Exchange(clock)
+                client = types.SimpleNamespace(pid=123, created=clock(), verify_account=mock.Mock(), call=mock.Mock())
+                if variant == 'wrong_uid':
+                    client.verify_account.side_effect = module.ControlError('PRIVATE_VALUE')
+                persisted = {}
+                state = {'run': 'synthetic_run', 'observedUtc': clock(), 'analyses': {},
+                         'account': {'virtual': False, 'tradeStatus': True, 'positions': {}}, 'settings': {}}
+                for symbol in module.SYMBOLS:
+                    code = 'TS01_' + symbol + ('_M0' if variant == 'valid_clone' else '')
+                    persisted[code] = module._expected(0, symbol)
+                    state['analyses'][symbol] = 'CA_' + symbol
+                    state['settings'][symbol] = {
+                        'symbol': symbol, 'tradeConfigurationCode': code, 'currencyAnalysisCode': 'CA_' + symbol,
+                        'tradeStatus': 1, 'reduceOnly': 0, 'assumedRatio': .5, 'maxAllocatedBalance': 10}
+                    state['account']['positions'][symbol] = {
+                        'tradeStatus': True, 'code': 'CA_' + symbol, 'strategyType': 'two_symbol_momentum',
+                        **{key: True for key in ('tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
+                                                 'openOrderReady', 'marginModeMatches', 'leverageMatches')}}
+                if variant == 'master_off':
+                    state['account']['tradeStatus'] = False
+                elif variant == 'symbol_off':
+                    state['settings']['XRPUSDT']['tradeStatus'] = 0
+                elif variant == 'held':
+                    state['settings']['XRPUSDT']['reduceOnly'] = 1
+                elif variant == 'wrong_set':
+                    for symbol in module.SYMBOLS:
+                        code = 'TS02_' + symbol
+                        state['settings'][symbol]['tradeConfigurationCode'] = code
+                        persisted[code] = module._expected(1, symbol)
+                elif variant == 'external_position':
+                    exchange.positions = lambda: {'BTCUSDT': Decimal('1')}
+                elif variant == 'external_order':
+                    exchange.orders = lambda: [{'symbol': 'XRPUSDT', 'owned': False}]
+                elif variant == 'external_binding':
+                    state['settings']['BTCUSDT'] = {'symbol': 'BTCUSDT', 'tradeStatus': 1}
+                elif variant == 'positions':
+                    exchange.positions = lambda: {'XRPUSDT': Decimal('1')}
+                elif variant == 'orders':
+                    exchange.orders = lambda: [{'symbol': 'XRPUSDT', 'owned': True}]
+                elif variant == 'equity_floor':
+                    exchange.equity = lambda: Decimal('39.999')
+                elif variant == 'nan_equity':
+                    exchange.equity = lambda: Decimal('NaN')
+                elif variant == 'stale':
+                    state['observedUtc'] -= 91
+                elif variant == 'unready':
+                    state['account']['positions']['XRPUSDT']['tradable'] = False
+                after = copy.deepcopy(state)
+                if variant == 'changed_second_snapshot':
+                    after['account']['tradeStatus'] = False
+                timer = types.SimpleNamespace(time=clock, monotonic=clock, sleep=clock.sleep)
+                sets = [{symbol: module._expected(index, symbol) for symbol in module.SYMBOLS} for index in range(6)]
+                with mock.patch.object(module, 'plan', return_value=sets), \
+                        mock.patch.object(module, 'time', timer), \
+                        mock.patch.object(module.evidence, 'snapshot', side_effect=[state, after]), \
+                        mock.patch.object(module, '_read', side_effect=lambda path: copy.deepcopy(persisted[path.stem])), \
+                        mock.patch.object(module.Path, 'resolve', autospec=True, side_effect=lambda path: path):
+                    control = module.Control(ROOT, client, exchange, 'synthetic-password', 7)
+                    if variant.startswith('valid_'):
+                        control.start()
+                        self.assertEqual(control.master_attempted, clock())
+                    else:
+                        with self.assertRaises(module.ControlError):
+                            control.start()
+                        self.assertEqual(control.master_attempted, 0)
+                    client.call.assert_not_called()
 
     def test_configuration_clone_preserves_source_and_changes_only_entry_spacing(self):
         module, control = self.control()
@@ -378,23 +502,30 @@ class IntegrityTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
-    def test_real_watch_control_cooldown_and_managed_clear_reject_foreign_binding(self):
+    def test_real_watch_control_manual_start_cooldown_and_managed_clear_reject_foreign_binding(self):
         module = MODULES['control']
-        for foreign in (False, True):
-            with self.subTest(foreign_binding=foreign):
+        scenarios = ((False, False, False, False), (True, False, False, False),
+                     (False, True, False, False), (True, True, False, False),
+                     (False, True, True, False), (False, True, False, True))
+        for foreign, cross, one_disabled, manual_off in scenarios:
+            with self.subTest(foreign_binding=foreign, isolated_to_cross=cross,
+                              one_engine_disabled=one_disabled, user_off=manual_off):
                 clock = Clock()
                 started = clock()
                 exchange = Exchange(clock)
                 positions, persisted, calls, guards, snapshots, events = {}, {}, [], [], [], []
-                state = {'master': False, 'enables': 0, 'floor_at': None,
-                         'settings': {symbol: {'symbol': symbol, 'tradeStatus': 0, 'reduceOnly': 0,
-                                               'currencyAnalysisCode': None, 'tradeConfigurationCode': None,
-                                               'assumedRatio': 0, 'maxAllocatedBalance': 10}
+                diagnostic_on = {symbol: True for symbol in module.SYMBOLS}
+                state = {'master': True, 'enables': 0, 'floor_at': None,
+                         'settings': {symbol: {'symbol': symbol, 'tradeStatus': 1, 'reduceOnly': 0,
+                                               'currencyAnalysisCode': 'CA_' + symbol,
+                                               'tradeConfigurationCode': 'TS01_' + symbol,
+                                               'assumedRatio': .5, 'maxAllocatedBalance': 10}
                                       for symbol in module.SYMBOLS}}
+                persisted.update({'TS01_' + symbol: module._expected(0, symbol) for symbol in module.SYMBOLS})
                 exchange.positions = lambda: positions
                 exchange.equity = lambda: (Decimal('39') if state['floor_at'] is not None
                                            and clock() >= state['floor_at'] else
-                                           Decimal('99.89') if clock() - started >= 3600 else Decimal('100'))
+                                           Decimal('99.89') if not cross and clock() - started >= 3600 else Decimal('100'))
 
                 class Client:
                     pid, created, failed, closed = 123, started, False, False
@@ -411,11 +542,26 @@ class IntegrationTests(unittest.TestCase):
                         symbol = params.get('positionSymbol')
                         if function == 'addTradeConfiguration':
                             persisted[params['tradeConfigurationCode']] = copy.deepcopy(params['tradeConfiguration'])
-                        elif function == 'updatePositionTradeStatus':
-                            state['settings'][symbol]['tradeStatus'] = int(params['newTradeStatus'])
                         elif function == 'updatePositionReduceOnly':
                             state['settings'][symbol]['reduceOnly'] = int(params['newReduceOnly'])
+                            complete = all(not row['reduceOnly'] for row in state['settings'].values())
+                            target = all(row['tradeConfigurationCode'].startswith('TS04_') for row in state['settings'].values())
+                            if not params['newReduceOnly'] and complete and (not cross or target):
+                                positions.update(XRPUSDT=Decimal('2'), RKLBUSDT=Decimal('-3'))
+                                state['floor_at'] = clock() + 20
+                        elif function == 'updatePositionTradeStatus':
+                            if not cross or params['newTradeStatus'] is not True or not state['master']:
+                                raise AssertionError('Unexpected automatic symbol activation')
+                            if not all(row['tradeConfigurationCode'].startswith('TS04_') and row['tradeStatus'] == 1
+                                       and row['reduceOnly'] == 1 for row in state['settings'].values()):
+                                raise AssertionError('Restore must be limited to held TS03 to TS04 transition')
+                            diagnostic_on[symbol] = True
                         elif function == 'updatePositionTraderParams':
+                            if cross and params['newTradeConfigurationCode'].startswith('TS04_'):
+                                if not one_disabled or symbol == 'XRPUSDT':
+                                    diagnostic_on[symbol] = False
+                                if manual_off:
+                                    state['settings'][symbol]['tradeStatus'] = 0
                             state['settings'][symbol].update(
                                 currencyAnalysisCode=params['newCurrencyAnalysisCode'],
                                 tradeConfigurationCode=params['newTradeConfigurationCode'],
@@ -424,12 +570,7 @@ class IntegrationTests(unittest.TestCase):
                         elif function == 'setAccountTradeStatus':
                             state['master'] = params['newStatus']
                             if state['master']:
-                                if positions or exchange.orders():
-                                    raise AssertionError('Master enabled before flat/order-free confirmation')
-                                state['enables'] += 1
-                                if state['enables'] == 2:
-                                    positions.update(XRPUSDT=Decimal('2'), RKLBUSDT=Decimal('-3'))
-                                    state['floor_at'] = clock() + 20
+                                raise AssertionError('Only the user may enable the account master')
                         elif function == 'forceClearPosition':
                             if state['master'] or symbol not in module.SYMBOLS:
                                 raise AssertionError('Clear requested before OFF or outside managed symbols')
@@ -449,7 +590,7 @@ class IntegrationTests(unittest.TestCase):
                     for symbol in module.SYMBOLS:
                         row = settings[symbol]
                         diagnostics[symbol] = {
-                            'tradeStatus': bool(row['tradeStatus']), 'code': row['currencyAnalysisCode'],
+                            'tradeStatus': bool(row['tradeStatus']) and diagnostic_on[symbol], 'code': row['currencyAnalysisCode'],
                             'strategyType': 'two_symbol_momentum',
                             **{key: True for key in ('tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
                                                      'openOrderReady', 'marginModeMatches', 'leverageMatches')},
@@ -472,7 +613,7 @@ class IntegrationTests(unittest.TestCase):
                     control = module.Control(ROOT, Client(), exchange, 'synthetic-not-a-credential', 7)
                     control.wait_hook = lambda: guards.append(clock())
                     watch = WATCH.Watch(control, exchange, clock=clock, sleep=clock.sleep, output=events.append)
-                    if foreign:
+                    if foreign or manual_off:
                         with self.assertRaises(WATCH.WatchError):
                             watch.run()
                     else:
@@ -482,9 +623,20 @@ class IntegrationTests(unittest.TestCase):
                         self.assertFalse(control.blocked)
                 clears = [(params['positionSymbol'], was_on, at)
                           for function, params, was_on, at in calls if function == 'forceClearPosition']
-                self.assertEqual(state['enables'], 2)
-                self.assertEqual({row['tradeConfigurationCode'] for row in state['settings'].values()},
-                                 {'TS01_XRPUSDT_M1', 'TS01_RKLBUSDT_M1'})
+                self.assertEqual(state['enables'], 0)
+                restores = [params['positionSymbol'] for function, params, _, _ in calls
+                            if function == 'updatePositionTradeStatus']
+                if manual_off:
+                    self.assertEqual(restores, [])
+                    self.assertEqual(clears, [])
+                    self.assertFalse(state['master'])
+                    self.assertIn('UNRESOLVED_RISK_POSITIONS_AND_ORDERS_REQUIRE_REVIEW', events)
+                    continue
+                expected_restores = (['XRPUSDT'] if one_disabled else list(module.SYMBOLS)) if cross else []
+                self.assertEqual(sorted(restores), sorted(expected_restores))
+                expected_codes = {('TS04_' + symbol + '_M0') if cross else ('TS01_' + symbol + '_M1')
+                                  for symbol in module.SYMBOLS}
+                self.assertEqual({row['tradeConfigurationCode'] for row in state['settings'].values()}, expected_codes)
                 self.assertFalse(state['master'])
                 if foreign:
                     self.assertEqual(clears, [])
@@ -498,8 +650,9 @@ class IntegrationTests(unittest.TestCase):
                     self.assertIn('STOP_VERIFIED_FLAT', events)
                 # Actual Control order-throttling waits invoke Watch's guard;
                 # snapshots carry the simulated current time, including waits.
-                self.assertTrue(any(at == started + 10 for at in guards))
-                self.assertTrue(any(at == started + 20 for at in guards))
+                first_change = 48 * 3600 if cross else 3600
+                waited = [at for at in guards if started + first_change < at <= started + first_change + 15]
+                self.assertGreaterEqual(len(set(waited)), 10)
                 self.assertGreater(len(set(snapshots)), 30)
                 self.assertGreater(len([at for at, orders in exchange.reads if not orders]), 360)
 
