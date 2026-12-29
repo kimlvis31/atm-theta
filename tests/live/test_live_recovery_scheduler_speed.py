@@ -6,6 +6,8 @@ ATM_METRIC_LANES_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_
 ATM_RECOVERY_HOL_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed
 ATM_FIRST_OPEN_REGRESSION=after python tests/run_tests.py test_live_recovery_scheduler_speed --case FirstOpenMetricRegression.test_first_open_does_not_starve_51_metric_polls_and_dm --case FirstOpenMetricRegression.test_first_open_timeout_retries_next_minute_and_empty_listing_next_hour
 ATM_FIRST_OPEN_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed --case FirstOpenMetricRegression.test_same_work_main_and_full_metric_path_speed
+ATM_RECENT_METRIC_FAIRNESS=1 python tests/run_tests.py test_live_recovery_scheduler_speed --case RecentMetricFairnessRegression.test_newer_recent_metrics_do_not_starve_older_request_when_pair_slot_reopens
+ATM_RECENT_METRIC_FAIRNESS_SPEED=1 python tests/run_tests.py test_live_recovery_scheduler_speed --case RecentMetricFairnessRegression.test_contended_recent_metrics_same_work_speed
 ATM_FIRST_OPEN_BASELINE overrides the pinned pre-change commit SHA.
 Use ATM_RECOVERY_HOL_REGRESSION=before before applying the production correction.
 ATM_SCHEDULER_SAMPLES selects measured samples for either mode (default 10; 10-60).
@@ -828,6 +830,172 @@ class FirstOpenMetricClient:
 
     def futures_global_longshort_ratio(self, **kwargs):
         return self.response('LS', kwargs)
+
+
+def recent_metric_fairness_variants(compare=False):
+    root = Path(__file__).resolve().parents[2]
+    relative = 'src/live/core/exchange/binance_api.py'
+    sources = {'candidate': (root/relative).read_bytes()}
+    if compare:
+        sources['head'] = subprocess.check_output(
+            ['git', '-C', str(root), 'show', 'd76edfc:'+relative])
+    variants = {}
+    for name, source in sources.items():
+        module = types.ModuleType('_recent_metric_fairness_'+name)
+        module.__file__ = str(root/relative)
+        exec(compile(source, str(root/relative)+'@'+name, 'exec'), module.__dict__)
+        variants[name] = module
+    return variants
+
+
+def recent_metric_fairness_sample(test, module, bucket, require_progress=False):
+    """Real scheduler/REST path; only clock and transport edges are virtual."""
+    clock = types.SimpleNamespace(now=1000.)
+    virtual_time = types.SimpleNamespace(**module.time.__dict__)
+    virtual_time.monotonic = lambda: clock.now
+    virtual_time.time = lambda: bucket+600+clock.now-1000
+    virtual_time.time_ns = lambda: int(virtual_time.time()*1_000_000_000)
+    elapsed, offset = 0, 0
+    symbols = ('DASHUSDT', 'BNBUSDT', 'ZECUSDT')
+    client = FirstOpenMetricClient(symbols, bucket)
+    registered = {}
+    pair_times = []
+    with patch.object(module, 'time', virtual_time):
+        api = initialize(module.BinanceAPIManager)
+        api.config_BinanceAPI = dict(rateLimitIPSharingNumber=1, print_Update=False,
+                                    print_Warning=False, print_Error=False)
+        api._BinanceAPIManager__binance_MarketExchangeInfo_RateLimits = {
+            'REQUEST_WEIGHT': [dict(limit=2400, interval_sec=60, tracker_usedLimit=0)]}
+        api._BinanceAPIManager__binance_activatedAccounts_LocalIDs = set()
+        api._BinanceAPIManager__binance_createdOrders = {}
+        api._BinanceAPIManager__binance_client_default = client
+        api._BinanceAPIManager__binance_fetchTaskHandlers[('REST', 'metric')] = api._BinanceAPIManager__handleFetchTask_REST_metric
+
+        def enqueue(symbol, request_id):
+            request = register(api, symbol, 'metric', request_id, recovery=True,
+                               priority=1, fetch_ranges=[(bucket, bucket+59)])
+            # Discovery has returned; production generation and all subsequent
+            # statuses, selection timestamps and throttle deadlines run unchanged.
+            request['_status'], request['_GBVFResult'] = 'generateTasks', []
+            registered[request_id] = symbol
+            return request
+
+        def step():
+            nonlocal elapsed, offset
+            previous = len(client.calls)
+            started = time.perf_counter_ns()
+            api._BinanceAPIManager__processFetchRequests()
+            offset = acknowledge(api, offset)
+            elapsed += time.perf_counter_ns()-started
+            new_calls = client.calls[previous:]
+            if new_calls:
+                test.assertEqual(new_calls, [(new_calls[0][0], 'OI'), (new_calls[0][0], 'LS')])
+                pair_times.append(clock.now)
+            test.assertEqual(api._BinanceAPIManager__fetchDispatchRows, 0)
+            test.assertFalse(api._BinanceAPIManager__fetchDispatches)
+
+        # A real completed pair closes the initial one-second DM slot.
+        enqueue(symbols[0], 1)
+        for _ in range(8):
+            step()
+        test.assertFalse(api._BinanceAPIManager__binance_fetchRequests)
+        test.assertEqual(client.calls, [(symbols[0], 'OI'), (symbols[0], 'LS')])
+        clock.now += .25
+        for index, symbol in enumerate(symbols):
+            enqueue(symbol, 10+index)
+        # Derive the legacy favored symbol from the actual set order. This
+        # reproduces starvation under every hash seed without replacing sets.
+        order = tuple(api._BinanceAPIManager__binance_fetchRequests_SymbolsByPriority[1])
+        favored, older = order[0], order[-1]
+        older_id = next(request_id for request_id, symbol in registered.items()
+                        if request_id >= 10 and symbol == older)
+        for _ in range(8):
+            step()
+        test.assertEqual(len(client.calls), 2, 'Closed DM slot must reject every pending REST pair')
+        progress_second = None
+        for second in range(1, 13):
+            clock.now = 1000.+second
+            enqueue(favored, 100+second)
+            for _ in range(8):
+                step()
+            if progress_second is None and any(item['requestID'] == older_id and item['complete']
+                                               for item in api.ipcA.results):
+                progress_second = second
+            # Repeated scheduler turns inside the closed slot cannot send more.
+            before = len(client.calls)
+            clock.now += .5
+            for _ in range(4):
+                step()
+            test.assertEqual(len(client.calls), before, 'DM pairs must remain one second apart')
+        if require_progress:
+            test.assertIsNotNone(progress_second,
+                'An older equally eligible recent request starved while newer favored-symbol requests arrived')
+        # Identical fixed drain work for the A/B speed comparison, including
+        # empty scheduler turns; validation and registration are not timed.
+        for second in range(13, 49):
+            clock.now = 1000.+second
+            for _ in range(8):
+                step()
+        test.assertFalse(api._BinanceAPIManager__binance_fetchRequests)
+        test.assertEqual(api._BinanceAPIManager__recentRecoveryPending, 0)
+        test.assertFalse(api._BinanceAPIManager__binance_visionExecutor.submissions)
+        test.assertEqual(len(pair_times), len(registered))
+        test.assertTrue(all(right-left >= 1 for left, right in zip(pair_times, pair_times[1:])))
+        throttle = api._BinanceAPIManager__metricRESTThrottle
+        test.assertEqual(len(throttle['requests']), len(registered)*2)
+        test.assertEqual(len(throttle['dmRequests']), len(registered)*2)
+        test.assertLessEqual(len(throttle['requests']), throttle['totalLimit'])
+        test.assertLessEqual(len(throttle['dmRequests']), throttle['dmLimit'])
+        results = defaultdict(list)
+        completions = defaultdict(int)
+        for item in api.ipcA.results:
+            results[item['requestID']].extend(item['functionResult']['data'])
+            completions[item['requestID']] += int(item['complete'])
+        test.assertEqual(set(results), set(registered))
+        for request_id in registered:
+            test.assertEqual(completions[request_id], 1)
+            test.assertEqual(len(results[request_id]), 1)
+            test.assertEqual(results[request_id][0][:5], (bucket, bucket+59, 10., 1000., 1.2))
+        signature = sorted((registered[request_id], request_id, rows)
+                           for request_id, rows in results.items())
+    return elapsed, signature
+
+
+class RecentMetricFairnessRegression(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('ATM_RECENT_METRIC_FAIRNESS') == '1',
+                         'Explicit offline recent Metric fairness regression required')
+    def test_newer_recent_metrics_do_not_starve_older_request_when_pair_slot_reopens(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        module = recent_metric_fairness_variants()['candidate']
+        bucket = int(time.time())//300*300-600
+        recent_metric_fairness_sample(self, module, bucket, require_progress=True)
+
+    @unittest.skipUnless(os.environ.get('ATM_RECENT_METRIC_FAIRNESS_SPEED') == '1',
+                         'Explicit offline contended recent Metric A/B benchmark required')
+    def test_contended_recent_metrics_same_work_speed(self):
+        self.assertIsNone(os.environ.get('ATM_MULTI_HTTP'), 'Network probes must be disabled')
+        variants = recent_metric_fairness_variants(compare=True)
+        bucket = int(time.time())//300*300-600
+        samples = defaultdict(list)
+        expected = None
+        count = scheduler_sample_count()
+        for iteration in range(count+1):
+            order = ('head', 'candidate') if iteration % 2 == 0 else ('candidate', 'head')
+            for name in order:
+                elapsed, signature = recent_metric_fairness_sample(self, variants[name], bucket)
+                if expected is None:
+                    expected = signature
+                self.assertEqual(signature, expected, name+' contended recent Metric output differs')
+                if iteration:
+                    samples[name].append(elapsed)
+        summary = {name: dict(mean_ns=statistics.mean(values), median_ns=statistics.median(values))
+                   for name, values in samples.items()}
+        print('ATM_RECENT_METRIC_FAIRNESS_SPEED_JSON '+json.dumps(dict(
+            baseline_commit='d76edfc', paired_samples=count, warmups_per_variant=1,
+            samples=summary, identical_outputs=True,
+            candidate_mean_change_pct=(summary['candidate']['mean_ns']/summary['head']['mean_ns']-1)*100,
+            candidate_median_change_pct=(summary['candidate']['median_ns']/summary['head']['median_ns']-1)*100),
+            sort_keys=True), flush=True)
 
 
 def first_open_metric_fixture(module, bucket, blocked=False):

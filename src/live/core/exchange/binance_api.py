@@ -2044,15 +2044,8 @@ class BinanceAPIManager:
         self.__recentRecoveryReclaim = False
         self.__recentRecoveryFutureCount = None
         if not streamPollSelected and getattr(self, '_BinanceAPIManager__recentRecoveryPending', 0):
-            recovery = getattr(self, '_BinanceAPIManager__recentRecoveryActive', None)
-            if recovery is not None:
-                queue = self.__binance_fetchRequests.get(recovery[0], {}).get(('metric', 'dm'))
-                if (not queue or not any(request is recovery[2] for request in queue)
-                        or not self.__isFetchRequestReady('metric', 'dm', recovery[2])):
-                    recovery = None
-                else:
-                    currentPriority = next((fp for fp in (0, 1, 2) if recovery[0] in frs_sbp[fp]), None)
-                    recovery = None if currentPriority is None else (recovery[0], currentPriority, recovery[2])
+            recovery = None
+            recoverySelectedAt = None
             general = None
             for fp in (0, 1, 2):
                 for candidate in frs_sbp[fp]:
@@ -2060,11 +2053,17 @@ class BinanceAPIManager:
                         continue
                     requests = self.__binance_fetchRequests[candidate]
                     queue = requests.get(('metric', 'dm'))
-                    if recovery is None and queue:
-                        recentRequest = next((request for request in queue if request.get('recentRecovery', False)
-                                              and self.__isFetchRequestReady('metric', 'dm', request)), None)
-                        if recentRequest is not None:
-                            recovery = (candidate, fp, recentRequest)
+                    if queue and (recovery is None or fp == recovery[1]):
+                        # Within one priority, serve the least recently selected request.
+                        # Scan the whole group so set order and an active request cannot pin it.
+                        for recentRequest in queue:
+                            if (not recentRequest.get('recentRecovery', False)
+                                    or not self.__isFetchRequestReady('metric', 'dm', recentRequest)):
+                                continue
+                            selectedAt = recentRequest.get('_lastSelectedAt', recentRequest.get('_queuedAt', 0))
+                            if recovery is None or selectedAt < recoverySelectedAt:
+                                recovery = (candidate, fp, recentRequest)
+                                recoverySelectedAt = selectedAt
                     for candidateTarget in ('kline', 'depth', 'aggTrade', 'metric'):
                         queue = requests.get((candidateTarget, 'dm'))
                         if not queue:
@@ -2073,8 +2072,6 @@ class BinanceAPIManager:
                             continue
                         if general is None and not queue[0].get('recentRecovery', False):
                             general = (candidate, fp, candidateTarget)
-                        break
-                    if recovery is not None and general is not None:
                         break
                 if recovery is not None and general is not None:
                     break
