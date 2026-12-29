@@ -80,7 +80,7 @@ class AccountShadow:
         # Never copy free-form external messages (which may contain credentials).
         self._reason = 'stream-invalidated'
 
-    def setPaperMetadata(self, symbol, quoteAsset, precisions):
+    def setMetadata(self, symbol, quoteAsset, precisions):
         self._metadata[symbol] = (quoteAsset, dict(precisions))
 
     def getDiagnostics(self):
@@ -231,7 +231,7 @@ class AccountShadow:
             if 'isolated' in row:
                 data['isolated'] = _boolean(row['isolated'])
             if 'quoteAsset' in row and 'precisions' in row:
-                self.setPaperMetadata(symbol, row['quoteAsset'], row['precisions'])
+                self.setMetadata(symbol, row['quoteAsset'], row['precisions'])
             positionRows[key] = data
         return assetRows, positionRows
 

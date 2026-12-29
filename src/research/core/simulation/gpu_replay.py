@@ -273,6 +273,9 @@ class Simulation:
 
     @__jobStage('simulation_report', device_attr='_Simulation__device')
     def __convertGPUReports(self, replay, build_reports, **kwargs):
+        if getattr(self, '_Simulation__stateDiagnosticConsumer', None) is not None:
+            self.__recordGPUStates(replay, kwargs.get('start_bar', 0))
+        replay.pop('state_trace', None)
         return build_reports(replay['result'], replay['timestamps'],
             symbols = replay['symbols'], quote = replay['quote'],
             initial_balance = self.__assets_def[replay['quote']]['initialWalletBalance'],
@@ -627,6 +630,23 @@ class Simulation:
             free_now, _ = torch.cuda.mem_get_info(prices.device)
             options['_account_snapshot_max_bytes'] = max(0, min(device_budget - allocated_growth, free_now) - event_bytes)
         device_timestamps = torch.tensor(times, dtype=torch.int64, device=prices.device)
+        state_trace = None
+        if getattr(self, '_Simulation__stateDiagnosticConsumer', None) is not None:
+            try:
+                free_now, _ = torch.cuda.mem_get_info(prices.device)
+                # Preserve the existing analysis/event/report reservation and
+                # the engine's 20% headroom. Larger portfolios also require
+                # the ordinary split account snapshots at execution time.
+                reserved = event_bytes + (prices.shape[1]*(len(symbols)*4+2)*8 if len(symbols)>4 else 0)
+                available = max(0, min(device_budget-allocated_growth, free_now))
+                trace_bytes = prices.shape[1]*(len(symbols)+2)*8
+                if reserved+trace_bytes > available*.8:
+                    raise MemoryError('State observation exceeds memory left after ordinary replay reservations')
+                state_trace = torch.empty((prices.shape[1], len(symbols)+2),
+                                          dtype=torch.float64, device=prices.device)
+                options['trace'] = state_trace
+            except Exception as error:
+                self.__failStateDiagnostics(error, times[0])
         result = GPUSimulator().evaluate(prices, features,
             settings['candidates'], configs,
             initial_balance=self.__assets_def[quote]['initialWalletBalance'], strategy=strategy, precision=self.__precision, operation='simulation',
@@ -637,4 +657,4 @@ class Simulation:
             self.__gpuContinuation = result.continuation
         self.__gpuReplay = dict(timestamps = times, symbols = symbols, overlap = overlap,
             result = result, quote = quote, quote_precision = configs[0].quote_precision,
-            device_timestamps=device_timestamps)
+            device_timestamps=device_timestamps, state_trace=state_trace)

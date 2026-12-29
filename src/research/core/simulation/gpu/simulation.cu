@@ -577,6 +577,8 @@ void simulate_candidates(
 #endif
     }
 #endif
+// Optional production state diagnostics. Keep WRITE_TRACE and its column ABI
+// compatible with direct kernel callers and the public evaluate(trace=...) API.
 #if WRITE_TRACE
 #if THETA_PIPELINED
     if(threadIdx.x==FIXED_SYMBOLS*32) {

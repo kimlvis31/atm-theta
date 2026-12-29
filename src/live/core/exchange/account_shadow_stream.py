@@ -15,21 +15,9 @@ import requests
 from common import diagnostics as diagnostics
 
 from live.core.trading.accounts.account_shadow import AccountShadow
+from live.core.trading.accounts.account_diagnostics import comparisonReport, publishComparison
 from live.core.exchange.measurement_fills import MeasurementFills
 from live.core.exchange.wallet_reflection import WalletReflection
-
-
-_SAFE_FIELDS = ('walletBalance', 'crossWalletBalance', 'quantity', 'entryPrice',
-                'isolatedWalletBalance', 'isolated', 'leverage',
-                'positionInitialMargin', 'openOrderInitialMargin',
-                'unrealizedPNL', 'availableBalance', 'marginBalance', 'asset', 'position')
-_SAFE_REASONS = ('event-in-flight', 'not-observable', 'missing-stream-state',
-                 'value-mismatch', 'missing-baseline-row', 'missing-account-update')
-_SAFE_REASON_KEYS = frozenset(field+':'+reason for field in _SAFE_FIELDS
-                              for reason in _SAFE_REASONS) | frozenset(
-                                  ('state:initial-seed', 'state:stream-invalidated'))
-_SAFE_COVERAGE_KEYS = frozenset(group+'.'+field for group in ('asset', 'position')
-                                for field in _SAFE_FIELDS)
 
 
 def _observe(name, value = 1, **tags):
@@ -61,9 +49,6 @@ class AccountShadowStream:
                  'keySuccesses', 'keyFailures', 'budgetDenied',
                  'snapshotsSuperseded', 'snapshotsRejected', 'loggerErrors',
                  'baselineRequests', 'rotations', 'eventToRestSuperseded')
-    _COMPARISON_FIELDS = ('seeded', 'compared', 'mismatches', 'missing',
-                          'notVerified', 'inFlight', 'skipped', 'events', 'orders',
-                          'fills', 'duplicates', 'stale', 'malformed')
 
     def __init__(self, apiKey, *, queueSize=128, connect=None, session=None,
                  shadow=None, clock=time.monotonic, wallClock=time.time,
@@ -110,6 +95,7 @@ class AccountShadowStream:
         self._pendingAccountEvent = None
         self._lastSummary = self._clock()
         self._lastLoggedStatus = None
+        self._diagnosticCounts = {}
         # A websocket URL contains the key. Disable all library logging.
         self._logger = logging.Logger('account_shadow_transport', logging.CRITICAL + 1)
 
@@ -386,21 +372,7 @@ class AccountShadowStream:
                     if generation != self._generation or not self._connected:
                         continue
                 # Never publish error magnitudes, IDs, examples or values.
-                safe = {key: report[key] for key in self._COMPARISON_FIELDS
-                        if key in report and isinstance(report[key], (int, float, bool))}
-                if report.get('status') in ('seeded', 'matched', 'partial', 'in-flight', 'mismatch'):
-                    safe['status'] = report['status']
-                counts = report.get('reasonCounts', {})
-                if 'reasonCounts' in report and isinstance(counts, dict):
-                    safe['reasonCounts'] = {key: value for key, value in counts.items()
-                        if isinstance(key, str) and key in _SAFE_REASON_KEYS
-                        and isinstance(value, int) and value >= 0}
-                coverage = report.get('coverage', {})
-                if 'coverage' in report and isinstance(coverage, dict):
-                    safe['coverage'] = {key: {name: value[name] for name in
-                        ('compared', 'notVerified') if isinstance(value.get(name), int)
-                        and value[name] >= 0} for key, value in coverage.items()
-                        if key in _SAFE_COVERAGE_KEYS and isinstance(value, dict)}
+                safe = comparisonReport(report)
                 with self._lock:
                     if generation == self._generation and self._connected:
                         self._timingLocked('comparison', (self._clock()-started)*1000)
@@ -412,18 +384,8 @@ class AccountShadowStream:
                             self._total['freshBaselines'] += 1
                         self._awaitingBaseline = False
                         self._lastComparison = self._clock()
-                        _observe('account_stream_comparisons', stage = 'shadow')
-                        for field in ('compared', 'mismatches', 'missing', 'notVerified', 'inFlight'):
-                            count = safe.get(field, 0)
-                            if isinstance(count, int) and count >= 0:
-                                _observe('account_stream_comparison_rows', count, stage = field)
-                        if safe.get('mismatches', 0):
-                            if not getattr(self, '_diagnosticMismatch', False):
-                                _incident('account_stream_mismatch', stage = 'shadow')
-                            self._diagnosticMismatch = True
-                        elif safe.get('compared', 0) and not safe.get('notVerified', 0) and getattr(self, '_diagnosticMismatch', False):
-                            _incident('account_stream_mismatch', recovered = True, stage = 'shadow')
-                            self._diagnosticMismatch = False
+                        self._diagnosticMismatch = publishComparison(safe,
+                            getattr(self, '_diagnosticMismatch', False), counters=self._diagnosticCounts)
                         if baselineRecovered:
                             _incident('account_stream_baseline', recovered = True, stage = 'shadow')
                         status = ('baseline_ready' if safe.get('seeded') else
@@ -521,7 +483,9 @@ class AccountShadowStream:
                 self._lastRelevantEvent = self._lastEvent
             stamp = event.get('E')
             if isinstance(stamp, (int, float)):
-                self._timingLocked('eventLatency', self._wallClock()*1000-stamp)
+                latency = self._wallClock()*1000-stamp
+                self._timingLocked('eventLatency', latency)
+                _observe('account_stream_event_latency_ms', max(0, latency))
         self._enqueue('event', event)
 
     def _run(self):

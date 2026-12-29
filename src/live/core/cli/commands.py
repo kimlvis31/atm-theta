@@ -118,16 +118,13 @@ class LiveCommands:
             'account list | account status ID | account stream ID | account create-virtual ID\n'
             'account generate-aaf ID (keys/password are prompted privately; local file only)\n'
             'account activate-aaf ID [--register] (UID and password are prompted privately)\n'
-            'account start-two-symbol (REAL two-symbol monitor; password prompted privately)\n'
-            'account stop-two-symbol (early Master OFF only; inspect residual positions)\n'
             'First activation: use --register; existing account: omit --register. Generation does not activate.')
     completions = {'diagnostics': {name: None for name in DIAGNOSTIC_OPTIONS},
                    'analyzer': {name: None for name in ('status', 'list', 'placement', 'set', 'rebalance')},
                    'analysis': {name: None for name in ('list', 'status', 'restart', 'add', 'remove', 'start')},
                    'market': {**{name: None for name in ('list', 'status', 'info', 'collection')},
                               'inspect': {name: None for name in ('--from', '--to', '--json', '--last', '--hourly', '--resume-from', '--help')}},
-                   'account': {name: None for name in ('list', 'status', 'stream', 'create-virtual', 'generate-aaf', 'activate-aaf',
-                                                       'start-two-symbol', 'stop-two-symbol')},
+                   'account': {name: None for name in ('list', 'status', 'stream', 'create-virtual', 'generate-aaf', 'activate-aaf')},
                    'config': {'list': None, 'detail': None, 'show': None, 'add': {'analysis': None}}}
 
     def __init__(self, console):
@@ -137,8 +134,6 @@ class LiveCommands:
         self._launches = {}
         self._launchLock = threading.Lock()
         self._inspectionLock = threading.Lock()
-        from live.core.cli.monitor import MonitorLaunch
-        self.monitor = MonitorLaunch(console)
 
     async def readCommand(self, line, ask):
         try:
@@ -148,34 +143,6 @@ class LiveCommands:
                 self.console.notify('Input rejected: close all quotes and enter credentials only at private prompts. No request was sent.')
                 return True
             return False
-        if words in (['exit'], ['quit']) and self.monitor.active:
-            self.console.notify('Two-symbol monitor is active. Use account stop-two-symbol and inspect residual positions before exit. Ctrl+D also shuts down Core and may prevent confirmed OFF.')
-            return True
-        if words[:2] == ['account', 'start-two-symbol']:
-            if len(words) != 2:
-                self.console.notify('Use account start-two-symbol without arguments. Enter the password only at its private prompt.')
-            else:
-                def submitMonitor(password):
-                    with self._launchLock:
-                        if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
-                            return False
-                        token = object()
-                        self._launches[token] = ('two-symbol', password)
-                        try:
-                            self.console._commands.put_nowait(('live-launch', token))
-                            return True
-                        except queue.Full:
-                            self._launches.pop(token, None)
-                            self.console.notify('Command queue is full; no monitor was started.')
-                            return False
-                await self.monitor.prompt(ask, submitMonitor)
-            return True
-        if words[:2] == ['account', 'stop-two-symbol']:
-            if len(words) != 2:
-                self.console.notify('Use account stop-two-symbol without arguments.')
-            else:
-                self._stopMonitor()
-            return True
         if words[:2] == ['market', 'inspect']:
             self._startInspection(words[2:])
             return True
@@ -286,17 +253,7 @@ class LiveCommands:
             requests = self._launches.pop(token, None)
         if requests is None:
             raise ValueError('Unknown or already dispatched live input')
-        if isinstance(requests, tuple) and len(requests) == 2 and requests[0] == 'two-symbol':
-            self.monitor.start(requests[1])
-            return
         self._sendNext(requests, 0)
-
-    def _stopMonitor(self):
-        with self._launchLock:
-            for token, request in list(self._launches.items()):
-                if isinstance(request, tuple) and len(request) == 2 and request[0] == 'two-symbol':
-                    self._launches.pop(token, None)
-        self.monitor.stop()
 
     def _sendNext(self, requests, index):
         if self.console._closed.is_set() or self.console._shutdownRequested.is_set() or index >= len(requests):
@@ -337,11 +294,6 @@ class LiveCommands:
             self.console.notify('AAF activation: manager rejected request (' + result['failType'] + '). No retry was sent.')
 
     def execute(self, command, args):
-        if command == 'account' and args[:1] == ['start-two-symbol']:
-            raise ValueError('Use the interactive account start-two-symbol command and its private password prompt.')
-        if command == 'account' and args == ['stop-two-symbol']:
-            self._stopMonitor()
-            return True
         if command == 'market' and args[:1] == ['inspect']:
             self._startInspection(args[1:])
             return True
@@ -496,7 +448,6 @@ class LiveCommands:
     def process(self, now):
         if self.console._closed.is_set() or self.console._shutdownRequested.is_set():
             return
-        self.monitor.process(now)
         operation = self.operation
         if operation is None:
             return
@@ -539,7 +490,4 @@ class LiveCommands:
             notice = f"Analyzer operation {self.operation['id']}: shutdown stopped waiting; outcome may be unknown. No retry was sent."
         self.operation = None
         self.awaitingAcceptance = False
-        monitorNotice = self.monitor.cancel()
-        if monitorNotice:
-            notice = (notice + '\n' if notice else '') + monitorNotice
         return notice

@@ -278,6 +278,11 @@ class GPUSimulator:
         optimization, with one independent checkpoint per candidate. A nonfinal
         window requests return_continuation=True and defers its last decision;
         the following window repeats that final input bar exactly once.
+        Optional trace is contiguous CUDA float64 [bars,symbols+2] for a single
+        account: cumulative fills, symbol quantities, and wallet balance after
+        each bar's fills/account updates, before its strategy decision. It is
+        also used by ordinary Simulation state diagnostics. Decode it through
+        state_diagnostics.iter_gpu_states for bounded host transfers.
         """
         from .precision import (resolve_precision_groups,announce_precision_adjustments,
             require_precision,get_precision)

@@ -1,5 +1,14 @@
 # CUDA persistent orders
 
+<a id="simulation-state"></a>
+## Comparing CPU and GPU state
+
+While a `Simulation` is queued, attach a callable with `setStateDiagnostics(consumer)`. Both devices report a `SimulationState` after fills and account updates and before the next decision. Each row contains a UTC timestamp, cumulative trade count, quantities keyed by symbol, and wallet balances keyed by asset. CUDA delivers rows in batches and omits the repeated boundary bar. The default path allocates no state trace.
+
+Check `getStateDiagnosticsStatus()` for errors and the expected number of delivered rows on both runs. An observer failure stops delivery and leaves the simulation running. Use `first_state_mismatch(cpu_rows, gpu_rows)` from [state_diagnostics.py](../state_diagnostics.py) to locate the first difference. Matching inputs return `None`. The comparison is exact by default. Optional tolerances apply to quantities and balances only. See the [example](GPU_MODULES.md#simulation-state).
+
+## Strategy registration
+
 A trusted local `gpu.py` registration may return
 `CUDAStrategy(name, source, parameter_count, feature_count, state_size,
 contract="orders", max_handlers=4)`. Both ordinary Simulation and optimization

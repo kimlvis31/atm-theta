@@ -1,7 +1,8 @@
 """Shared, incremental log catalog and a bounded background zstd archiver.
 
-Only explicitly sealed, unchanged files can be compressed or removed. Active
-and unrecognised files count towards the shared budget but remain protected.
+Only explicitly sealed, unchanged files can be compressed or removed. Writers
+may register a fixed closing time, after which an unchanged file is sealed.
+Active and unrecognised files count towards the budget but remain protected.
 The one startup inventory is followed by writer supplied size deltas; hourly
 maintenance queries indexed catalog rows and never walks the log tree again.
 """
@@ -267,6 +268,7 @@ class Archive:
                 CREATE INDEX IF NOT EXISTS archive_oldest ON files(state, kind, end);
                 CREATE INDEX IF NOT EXISTS archive_work ON files(state, mode, retry, end);
                 CREATE INDEX IF NOT EXISTS archive_unknown ON files(state, checked);
+                CREATE INDEX IF NOT EXISTS archive_registration ON files(state, mode, end);
                 CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY CHECK(id=1), bytes INTEGER NOT NULL);
                 INSERT OR IGNORE INTO totals VALUES(1, 0);
                 CREATE TRIGGER IF NOT EXISTS archive_insert AFTER INSERT ON files
@@ -287,14 +289,38 @@ class Archive:
 
     def observe(self, path, size = None):
         """Coalesce active file sizes; called after flush/commit, never per record."""
+        return self._observe(path, size)
+
+    def register(self, path, kind, end, size = None, protected = False):
+        """Register a flushed file that its writer will never append after end.
+
+        The finite Unix closing time and retention kind survive restarts. Until
+        that time the file stays active; afterwards only its unchanged registered
+        identity can be sealed. Filename and record formats belong to writers.
+        """
+        if kind not in _DAYS or type(end) not in (int, float) or not math.isfinite(end):
+            raise ValueError('register requires a known kind and a finite closing Unix timestamp')
+        return self._observe(path, size, kind, end, bool(protected))
+
+    def _observe(self, path, size, kind = None, end = None, protected = False):
         if self.closed or self._disabled:
             return False
         path = self._safe(path)
+        snapshot = None
         with self._lock:
             if len(self._observed) >= 4096 and path not in self._observed:
                 self.warning = 'Archive active file observation capacity exceeded; files remain protected'
                 return False
-            self._observed[path] = size
+            previous = self._observed.get(path)
+            if kind is None and previous is not None:
+                _, kind, end, protected, snapshot = previous
+            if kind is not None:
+                try:
+                    info = path.stat()
+                except FileNotFoundError:
+                    return False
+                snapshot = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            self._observed[path] = (size, kind, end, protected, snapshot)
         self._wake.set()
         return True
 
@@ -349,14 +375,18 @@ class Archive:
             return False
         return True
 
-    def _upsert(self, db, path, kind = 'unknown', end = 0, state = 'active', size = None, protected = False):
+    def _upsert(self, db, path, kind = 'unknown', end = 0, state = 'active', size = None, protected = False,
+                snapshot = None):
         try:
             info = path.stat()
         except FileNotFoundError:
-            db.execute('DELETE FROM files WHERE path=? AND state IN (?,?)', (str(path), 'active', 'unknown'))
+            db.execute('DELETE FROM files WHERE path=? AND state IN (?,?,?)',
+                       (str(path), 'active', 'registered', 'unknown'))
             return
         if not path.is_file() or path.is_symlink():
             return
+        if snapshot is not None and snapshot != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+            return False
         size = info.st_size if size is None else max(info.st_size, int(size))
         field = {'normal': 'retentionDays', 'trace': 'traceRetentionDays', 'abnormal': 'abnormalRetentionDays',
                  'series': 'seriesRetentionDays'}.get(kind)
@@ -373,6 +403,7 @@ class Archive:
                    (str(path), self.mode, kind, end, expires, state, size, info.st_size,
                     info.st_dev, info.st_ino, info.st_mtime_ns, info.st_dev, info.st_ino))
         db.execute('UPDATE files SET protected=MAX(protected,?) WHERE path=?', (int(protected), str(path)))
+        return True
 
     def _inventory(self, db):
         """One bounded-memory startup inventory; unknown files are never adopted."""
@@ -396,12 +427,20 @@ class Archive:
                     except OSError as error:
                         self.warning = f'Log inventory skipped {name}: {type(error).__name__}'
                         continue
-                    existing = db.execute('SELECT state FROM files WHERE path=?', (str(path),)).fetchone()
+                    existing = db.execute('SELECT * FROM files WHERE path=?', (str(path),)).fetchone()
                     if existing is None:
                         db.execute('''INSERT OR IGNORE INTO files(path,mode,kind,state,size,source_size,dev,ino,mtime,source_dev,source_ino)
                                   VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
                                    (str(path), mode, 'unknown', 'unknown', stat.st_size, stat.st_size,
                                     stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_dev, stat.st_ino))
+                    elif existing['state'] == 'registered':
+                        if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) != (
+                                existing['dev'], existing['ino'], existing['size'], existing['mtime']):
+                            db.execute('''UPDATE files SET state=?,kind=?,end=0,expires=0,size=?,dev=?,ino=?,mtime=?
+                                          WHERE path=? AND state=? AND dev=? AND ino=? AND size=? AND mtime=?''',
+                                       ('unknown', 'unknown', stat.st_size, stat.st_dev, stat.st_ino, stat.st_mtime_ns,
+                                        str(path), 'registered', existing['dev'], existing['ino'], existing['size'], existing['mtime']))
+                        continue
                     elif existing['state'] not in ('unknown', 'active'):
                         continue
                     else:
@@ -418,22 +457,38 @@ class Archive:
                             self._upsert(db, path, kind, end, 'sealed')
                         except ValueError:
                             pass
-                    paper = re.fullmatch(r'paper_samples_(\d{8})\.jsonl', name) if path.parent == directory / 'core' else None
-                    if mode == self.mode and paper:
-                        try:
-                            day = datetime.datetime.strptime(paper[1], '%Y%m%d').replace(tzinfo = datetime.timezone.utc)
-                            end = day.timestamp() + 86400 - 0.001
-                            if end < time.time():
-                                self._upsert(db, path, 'normal', end, 'sealed')
-                        except ValueError:
-                            pass
                 db.commit()
 
     def _drain(self, db):
         with self._lock:
             observed, self._observed = self._observed, {}
-        for path, size in observed.items():
-            self._upsert(db, path, size = size)
+        db.execute('BEGIN IMMEDIATE')
+        for path, (size, kind, end, protected, snapshot) in observed.items():
+            existing = db.execute('SELECT * FROM files WHERE path=?', (str(path),)).fetchone()
+            if kind is None:
+                if existing is not None and existing['state'] == 'registered':
+                    kind, end, protected = existing['kind'], existing['end'], existing['protected']
+                    # Ordinary observations retain registration only for the
+                    # same file while its writer still owns the open period.
+                    try:
+                        info = path.stat()
+                    except FileNotFoundError:
+                        self._upsert(db, path, state = 'unknown')
+                        continue
+                    snapshot = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                    unchanged = snapshot == (existing['dev'], existing['ino'], existing['size'], existing['mtime'])
+                    if end <= time.time() or snapshot[:2] != (existing['dev'], existing['ino']):
+                        if not unchanged:
+                            self._upsert(db, path, state = 'unknown')
+                        continue
+            if kind is None:
+                self._upsert(db, path, size = size)
+            else:
+                if existing is not None and existing['state'] not in ('active', 'unknown', 'registered'):
+                    continue
+                applied = self._upsert(db, path, kind, end, 'registered', size, protected, snapshot)
+                if applied is False and (existing is None or existing['state'] in ('active', 'unknown')):
+                    self._upsert(db, path, state = 'unknown')
         count = 0
         while count < 256:
             try:
@@ -442,6 +497,24 @@ class Archive:
                 break
             self._upsert(db, path, kind, end, 'sealed', protected = protected)
             count += 1
+        db.commit()
+
+    def _sealRegistered(self, db):
+        """Honor writer supplied closing times without interpreting file names."""
+        # Hold the catalog write lock from selection through transition. A
+        # second Archive must not replace this registration between those steps.
+        db.execute('BEGIN IMMEDIATE')
+        rows = db.execute('SELECT * FROM files WHERE state=? AND mode=? AND end<=? ORDER BY end LIMIT 128',
+                          ('registered', self.mode, time.time())).fetchall()
+        for row in rows:
+            path = Path(row['path'])
+            if self._same(path, row):
+                db.execute('UPDATE files SET state=? WHERE path=? AND state=?',
+                           ('sealed', str(path), 'registered'))
+            else:
+                # Changes outside the writer's registered snapshot cannot be
+                # trusted as closed. Keep existing evidence protected.
+                self._upsert(db, path, state = 'unknown')
         db.commit()
 
     @staticmethod
@@ -723,6 +796,7 @@ class Archive:
             while True:
                 self._wake.clear()
                 self._drain(db)
+                self._sealRegistered(db)
                 self._total = db.execute('SELECT bytes FROM totals WHERE id=1').fetchone()[0]
                 if time.monotonic() >= nextMaintenance:
                     self._maintain(db)
@@ -747,10 +821,14 @@ class Archive:
                 self._total = db.execute('SELECT bytes FROM totals WHERE id=1').fetchone()[0]
                 if self._stop.is_set():
                     self._drain(db)
+                    self._sealRegistered(db)
                     self._maintain(db)
                     break
                 if row is None:
-                    self._wake.wait(max(0.1, min(3600, nextMaintenance - time.monotonic())))
+                    registeredEnd = db.execute('SELECT MIN(end) FROM files WHERE state=? AND mode=?',
+                                               ('registered', self.mode)).fetchone()[0]
+                    closingDelay = registeredEnd - time.time() if registeredEnd is not None else 3600
+                    self._wake.wait(max(0.1, min(3600, nextMaintenance - time.monotonic(), closingDelay)))
                 else:
                     # Yield IO/CPU between files; never parallelise compression.
                     self._stop.wait(0.05)

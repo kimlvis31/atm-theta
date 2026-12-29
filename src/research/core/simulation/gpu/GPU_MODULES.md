@@ -2,6 +2,30 @@
 
 이 문서는 현재 소스의 실행 계약을 설명합니다. 일반 지표, 종합분석, 거래 전략은 서로 다른 등록·상태·호출 규약을 사용합니다. 예시는 공개 SMA와 `example_momentum`을 기준으로 하며, 비공개 모듈의 구현이나 실거래 기능을 포함하지 않습니다. 문서의 연결 현황과 회귀 항목은 테스트 실행 결과나 성능 개선의 실측 보고를 대신하지 않습니다.
 
+<a id="simulation-state"></a>
+## CPU와 GPU의 시점별 상태 비교
+
+같은 입력으로 생성한 두 `Simulation` 객체가 대기 중일 때 각각 `setStateDiagnostics(consumer)`를 호출합니다. 연결하지 않으면 상태 추적은 꺼져 있습니다. 각 행은 체결과 계좌 갱신이 끝난 뒤 다음 전략 판단을 내리기 전의 상태입니다. CUDA에서는 실행 구간별로 행을 전달하며, 다음 구간을 위해 겹쳐 읽은 봉은 한 번만 전달합니다.
+
+아래 예시는 짧은 구간의 결과를 메모리에 보관합니다. 장기간 실행할 때는 각 행을 순차적으로 처리하는 함수를 연결하세요.
+
+```python
+from research.core.simulation.state_diagnostics import first_state_mismatch
+
+cpu_rows, gpu_rows = [], []
+cpu.setStateDiagnostics(cpu_rows.append)
+gpu.setStateDiagnostics(gpu_rows.append)
+
+# 두 시뮬레이션을 기존 방식으로 완료한 뒤 실행합니다.
+for simulation in (cpu, gpu):
+    status = simulation.getStateDiagnosticsStatus()
+    if status["error"] is not None or not status["delivered_rows"]:
+        raise RuntimeError(status)
+difference = first_state_mismatch(cpu_rows, gpu_rows)
+```
+
+예상한 전체 봉 수와 전달된 행 수도 확인합니다. 두 입력이 모두 같은 지점에서 끊기면 비교 함수만으로는 누락을 알 수 없습니다. 결과가 `None`이면 제공한 행이 모두 일치합니다. 차이가 있으면 첫 행 번호, 시각, 항목, 양쪽 값을 반환합니다. 기본값은 정확한 일치이며 수량·잔고에만 `rel_tol`, `abs_tol`을 지정할 수 있습니다. 진단 전달 실패 시 관측을 중단하고 상태에 오류를 남깁니다. 거래 계산은 계속됩니다.
+
 ## 1. 실행 경로와 담당 파일
 
 | 영역 | 현재 진입점 | 역할 |

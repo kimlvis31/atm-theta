@@ -283,9 +283,7 @@ class AnalyzerPool:
             generation = mailbox.activate()
             ready, stop = self.context.Event(), self.context.Event()
             parameters = self.logParams.copy()
-            # Test/custom process targets retain their established signature.
-            if self.processTarget is analyzerProcess and self.diagnosticsChannel is not None:
-                parameters['diagnosticsChannel'] = self.diagnosticsChannel
+            parameters['diagnosticsChannel'] = self.diagnosticsChannel
             if self.inferenceService is not None:
                 parameters['inferenceEndpoint'] = self.inferenceService.endpoint(int(name[8:]))
             process = self.context.Process(target = self.processTarget,

@@ -4,6 +4,7 @@ from .account import Simulation as SimulationAccount
 from .orders import Simulation as SimulationOrders
 from .execution import Simulation as SimulationExecution
 from .reporting import Simulation as SimulationReporting
+from .state_diagnostics import Simulation as SimulationStateDiagnostics
 
 #ATM Modules
 from common.comm import ipc
@@ -112,7 +113,7 @@ _FETCHCHUNKSIZE    = 1440
 _PROCESSTIMEOUT_NS = 100e6
 
 
-class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting):
+class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, SimulationExecution, SimulationReporting, SimulationStateDiagnostics):
     from research.core.simulation.job_diagnostics import JobDiagnostics as __JobDiagnostics, job_stage as __jobStage
     #Manager Initialization -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
     def __init__(self, path_project, simulatorIndex, ipcA, simulationCode, simulationRange, considerSlippage, assets, positions, currencyAnalysisConfigurations, tradeConfigurations, creationTime, device = "CPU", precision = None, analysisExport = None, partialLimitFills = False, inferencePrecision = None, enginePrecision = None, analysisPrecision = None, strategyParameterPrecision = None, gpuChunkDays = 30, gpuWorkload = None):
@@ -199,6 +200,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         self.__tradeLogs         = list()
         self.__periodicReports   = dict()
         self.__simulationSummary = None
+        self.__stateDiagnosticConsumer = None
 
         #---[2-6]: State Control
         self.__status             = 'QUEUED'
@@ -771,6 +773,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
         func_uwbta  = self.__updateWalletBalanceTrendAnalysis
         func_upr    = self.__updatePeriodicReport
         func_gnitt  = auxiliaries.getNextIntervalTickTimestamp
+        stateDiagnostics = getattr(self, '_Simulation__stateDiagnosticConsumer', None)
         t_begin_ns   = time.perf_counter_ns()
         t_elapsed_ns = 0
         while naTarget <= lp and t_elapsed_ns < _PROCESSTIMEOUT_NS:
@@ -802,6 +805,9 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                     func_rOrder(orderCode = ocr['orderCode'])
                     position['_orderCreationRequest'] = None
                 position['_tradeHandlers'].clear()
+
+            if stateDiagnostics is not None:
+                self.__recordCPUState(naTarget)
             
             #---[3-1-5]: Analysis Generation & Handling
             func_hars(timestamp = naTarget, linearizedAnalyses = func_ga(timestamp = naTarget))

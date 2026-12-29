@@ -36,6 +36,12 @@
 
 The platform is built around a **'Build → Test → Execute'** workflow, allowing a strategy to move from backtest validation to live deployment without code rewrites or environment changes.
 
+#### Checking accounts and simulation results
+
+* **Live** — Account diagnostics compare exchange events with REST snapshots and virtual account events with the virtual account's own state. They report discrepancies without changing orders or balances. See the [Live CLI guide](scripts/live/README.md).
+* **Research** — Compare cumulative trade counts, quantities by symbol and wallet balances by asset at the same points in CPU and GPU simulations. See the [state comparison guide](src/research/core/simulation/gpu/README.md#simulation-state).
+* **Log retention** — Writers can register a closing time or explicitly seal a completed file. The shared archive protects active and unrecognized files from automatic compression and deletion.
+
 ---
 
 
