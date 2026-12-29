@@ -424,7 +424,7 @@ def original_settings(settings, stored):
     return result
 
 
-def plan_settings(settings, state, *, assign=False):
+def plan_settings(settings, state, *, assign=False, preserve_status=False):
     effective = copy.deepcopy(settings)
     accounts, existing, _ = state
     configs = settings['tradeConfigurations']
@@ -439,6 +439,9 @@ def plan_settings(settings, state, *, assign=False):
         name = account['localID']
         for row in account['positions']:
             current = accounts[name]['positions'][row['symbol']]
+            if preserve_status:
+                # A resume preserves the initial stored stops; preparation still requests ON.
+                row['tradeStatus'] = state[2][name][row['symbol']]['tradeStatus'] == 1
             if current['quantity'] != 0:
                 require(current.get('currencyAnalysisCode') == row['currencyAnalysisCode'] and
                         current.get('tradeConfigurationCode') in existing, 'Held position binding cannot be verified')
@@ -490,11 +493,13 @@ def prepared(state, settings, *, enabled=False, runtime=True):
         for row in account['positions']:
             current = accounts[name]['positions'][row['symbol']]
             persisted = stored[name].get(row['symbol'], {})
+            expected_status = row.get('tradeStatus')
             if (not matches(current, row) or not matches(persisted, row) or
-                    current.get('tradeStatus') != 1 or persisted.get('tradeStatus') != 1 or
+                    type(expected_status) is not bool or
+                    current.get('tradeStatus') != expected_status or persisted.get('tradeStatus') != expected_status or
                     row['tradeConfigurationCode'] not in configs):
                 return False
-            if runtime and accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is not True:
+            if runtime and accounts[name]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is not expected_status:
                 return False
             if row['symbol'] == 'RKLBUSDT' and (current.get('maxAllocatedBalance') != 10 or
                     configs[row['tradeConfigurationCode']].get('leverage') != 1):
@@ -546,7 +551,7 @@ def runtime_enable_allowed(state, name, expected):
     current = stored[name].get(expected['symbol'], {})
     observation = account['diagnosticPositions'].get(expected['symbol'], {})
     config = configs.get(current.get('tradeConfigurationCode'), {})
-    return (current.get('tradeStatus') == 1 and matches(current, expected) and
+    return (expected.get('tradeStatus') is True and current.get('tradeStatus') == 1 and matches(current, expected) and
             observation.get('tradeStatus') is False and observation.get('code') == expected['currencyAnalysisCode'] and
             observation.get('hasCurrentPrice') is True and observation.get('processingStatus') == 'trading_inactive' and
             observation.get('strategyType') == config.get('strategyType') and
@@ -655,7 +660,8 @@ def run(mode):
         print(json.dumps({'event': 'virtual_user_target', 'mainPid': client.pid,
                           'mainCreated': client.created, 'guiListenerOwned': True,
                           'readOnlyEvidence': 'sqlite+cal+tc+current_run_diagnostics'}, sort_keys=True))
-        effective, held = plan_settings(settings, initial, assign=mode == 'prepare')
+        effective, held = plan_settings(settings, initial, assign=mode == 'prepare',
+                                        preserve_status=mode in ('status', 'enable'))
         if mode == 'status':
             emit_status(initial, effective, held)
             return
@@ -717,7 +723,8 @@ def run(mode):
             require(prepared(initial, effective, runtime=False), 'Prepare and verify all 152 stored bindings before enabling')
             candidates = {(account['localID'], row['symbol']) for account in effective['accounts']
                           for row in account['positions']
-                          if initial[2][account['localID']][row['symbol']].get('tradeStatus') == 1 and
+                          if row.get('tradeStatus') is True and
+                          initial[2][account['localID']][row['symbol']].get('tradeStatus') == 1 and
                           initial[0][account['localID']]['diagnosticPositions'].get(row['symbol'], {}).get('tradeStatus') is False}
             for account in effective['accounts']:
                 name = account['localID']
@@ -778,6 +785,106 @@ def run(mode):
         emit_status(final, effective, held)
     finally:
         client.close()  # Release GUI listener before a monitor or ordinary GUI takes over.
+
+
+class VirtualUserSettingsResumeGuards(unittest.TestCase):
+    """Offline regressions for preserving stored stops during an ordinary resume."""
+
+    def fixture(self):
+        configs = {}
+        for strategy in ('MMACDDEFAULT', 'SPDDEFAULT', 'example_momentum'):
+            for order in ('MARKET', 'LIMIT', 'ADAPTIVE'):
+                for isolated in (False, True):
+                    configs['USER_' + str(len(configs))] = dict(
+                        strategyType=strategy, orderType=order, isolated=isolated, leverage=1)
+        settings = {'tradeConfigurations': configs, 'policy': {}, 'accounts': []}
+        accounts, stored = {}, {}
+        cursor = 0
+        for index, name in enumerate(ACCOUNTS):
+            rows = []
+            positions, observations = {}, {}
+            symbols = ['SYM' + str(number) + 'USDT' for number in range(50)]
+            if index < 2:
+                symbols.append('RKLBUSDT')
+            for number, symbol in enumerate(symbols):
+                code = 'USER_' + str(cursor % 18)
+                row = dict(symbol=symbol, currencyAnalysisCode='ANALYSIS_' + symbol,
+                           tradeConfigurationCode=code, assumedRatio=.1,
+                           maxAllocatedBalance=10 if symbol == 'RKLBUSDT' else 20,
+                           tradeStatus=True)
+                current = dict(row, quantity=1 if number % 7 == 0 else 0,
+                               tradeStatus=int(cursor >= 11), leverage=1,
+                               isolated=configs[code]['isolated'])
+                positions[symbol] = current
+                observations[symbol] = dict(
+                    tradeStatus=bool(current['tradeStatus']), code=row['currencyAnalysisCode'],
+                    strategyType=configs[code]['strategyType'], teff_functionType=None,
+                    hasCurrentPrice=True, processingStatus='trading_inactive', tradable=True,
+                    currencyAnalysisReady=True, tradeConfigurationReady=True, openOrderReady=True,
+                    marginModeMatches=True, leverageMatches=True,
+                    orderPending=False, orderUncertain=False, clearPending=False)
+                rows.append(row)
+                cursor += 1
+            settings['accounts'].append({'localID': name, 'positions': rows})
+            accounts[name] = dict(tradeStatus=False, positions=copy.deepcopy(positions),
+                                  diagnosticPositions=observations)
+            stored[name] = copy.deepcopy(positions)
+        return settings, (accounts, copy.deepcopy(configs), stored)
+
+    def test_resume_preserves_141_enabled_and_11_stopped_bindings(self):
+        settings, state = self.fixture()
+        for account in settings['accounts']:
+            for row in account['positions']:
+                row.update(tradeConfigurationCode='USER_17', assumedRatio=.9, maxAllocatedBalance=999)
+        before = copy.deepcopy(state)
+        effective, held = plan_settings(settings, state, preserve_status=True)
+        self.assertTrue(held)
+        self.assertEqual(state, before)
+        statuses = [row['tradeStatus'] for account in effective['accounts'] for row in account['positions']]
+        self.assertEqual((statuses.count(True), statuses.count(False)), (141, 11))
+        for account in effective['accounts']:
+            for row in account['positions']:
+                self.assertTrue(matches(state[2][account['localID']][row['symbol']], row))
+        self.assertTrue(prepared(state, effective, runtime=False))
+        self.assertTrue(prepared(state, effective))
+        self.assertFalse(prepared(state, effective, enabled=True))
+        enabled_state = copy.deepcopy(state)
+        for account in enabled_state[0].values():
+            account['tradeStatus'] = True
+        self.assertTrue(prepared(enabled_state, effective, enabled=True))
+        original, _ = plan_settings(settings, state)
+        self.assertFalse(prepared(state, original, runtime=False))
+
+    def test_resume_rejects_changed_stored_runtime_status_or_binding(self):
+        settings, state = self.fixture()
+        effective, _ = plan_settings(settings, state, preserve_status=True)
+        name, symbol = ACCOUNTS[0], 'SYM0USDT'
+        cases = ((0, 'positions', 'tradeStatus', 1),
+                 (2, None, 'tradeStatus', 1),
+                 (0, 'diagnosticPositions', 'tradeStatus', True),
+                 (0, 'diagnosticPositions', 'tradeStatus', None),
+                 (0, 'positions', 'tradeConfigurationCode', 'USER_1'),
+                 (2, None, 'assumedRatio', .2),
+                 (2, None, 'maxAllocatedBalance', 21),
+                 (2, None, 'currencyAnalysisCode', 'ANALYSIS_OTHER'))
+        for location, section, key, value in cases:
+            with self.subTest(location=location, section=section, key=key):
+                changed = copy.deepcopy(state)
+                target = changed[location][name]
+                if section is not None:
+                    target = target[section]
+                target[symbol][key] = value
+                self.assertFalse(prepared(changed, effective))
+
+    def test_runtime_enable_never_accepts_an_initially_stopped_symbol(self):
+        settings, state = self.fixture()
+        effective, _ = plan_settings(settings, state, preserve_status=True)
+        name = ACCOUNTS[0]
+        stopped, enabled = effective['accounts'][0]['positions'][0], effective['accounts'][0]['positions'][11]
+        state[2][name][stopped['symbol']]['tradeStatus'] = 1
+        self.assertFalse(runtime_enable_allowed(state, name, stopped))
+        state[0][name]['diagnosticPositions'][enabled['symbol']]['tradeStatus'] = False
+        self.assertTrue(runtime_enable_allowed(state, name, enabled))
 
 
 class VirtualUserSettings(unittest.TestCase):
