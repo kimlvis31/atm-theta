@@ -118,6 +118,75 @@ class DiagnosticsUnitTests(unittest.TestCase):
         self.assertEqual(result['status'], 'unavailable')
         self.assertEqual(result['coverage'][0]['reason'], 'no_diagnostics_records')
 
+    def testAggregateReadsClockOnlyForFirstAndNewMaximum(self):
+        aggregate = producer._Aggregate(8)
+        with mock.patch.object(producer.time, 'time', side_effect = (100, 101)) as clock:
+            aggregate.add(2)
+            self.assertEqual((aggregate.firstUtc, aggregate.maxUtc), (100, 100))
+            aggregate.add(2)
+            aggregate.add(1)
+            self.assertEqual(clock.call_count, 1)
+            aggregate.add(3)
+            self.assertEqual((aggregate.firstUtc, aggregate.maxUtc), (100, 101))
+            self.assertEqual(clock.call_count, 2)
+        explicit = producer._Aggregate(8)
+        with mock.patch.object(producer.time, 'time', side_effect = AssertionError('explicit UTC read clock')):
+            explicit.add(4, 200)
+            explicit.add(5, 201)
+        self.assertEqual((explicit.firstUtc, explicit.maxUtc), (200, 201))
+
+    def testBatchSharesLazyObservationUtcAndPreservesDeferredUtc(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        names = ('one_ms', 'two_ms', 'invalid_ms')
+        with mock.patch.object(producer.time, 'time', side_effect = (100, 101)) as clock:
+            value.observe_many(names, (2, 4, float('nan')), None, {})
+            aggregates = [value.series[(name, ())] for name in names]
+            self.assertEqual([(item.firstUtc, item.maxUtc) for item in aggregates],
+                             [(100, 100), (100, 100), (None, None)])
+            value.observe_many(names, (2, 3, float('nan')), None, {})
+            self.assertEqual(clock.call_count, 1)
+            value.observe_many(names, (1, 5, 6), None, {})
+            self.assertEqual(clock.call_count, 2)
+        self.assertEqual([(item.firstUtc, item.maxUtc) for item in aggregates],
+                         [(100, 100), (100, 101), (101, 101)])
+        value.recordUtc = 200
+        with mock.patch.object(producer.time, 'time', side_effect = AssertionError('deferred UTC read clock')):
+            value.observe_many(names, (7, 8, 9), None, {})
+        value.recordUtc = None
+        self.assertEqual([item.maxUtc for item in aggregates], [200, 200, 200])
+
+    def testEvidenceReusesBoundedValidationCachesWithoutTrustingInvalidInput(self):
+        value = producer._Producer(_channel(), 'UNIT')
+        producer._producer = value
+        trace = 'a' * 24
+        with mock.patch.object(producer, '_name', wraps = producer._name) as nameCheck, \
+             mock.patch.object(producer, '_TRACE', wraps = producer._TRACE) as traceCheck, \
+             mock.patch.object(value, 'evidence') as record:
+            for _ in range(2):
+                diagnostics.evidence('decision_detail', trace = trace, symbol = 'BTCUSDT', apiKey = 'private')
+            self.assertEqual(nameCheck.call_args_list.count(mock.call('decision_detail')), 1)
+            traceCheck.fullmatch.assert_called_once_with(trace)
+            self.assertEqual(record.call_args.args, ('decision_detail', trace, {'symbol': 'BTCUSDT'}))
+            diagnostics.evidence('invalid name', trace = trace)
+            self.assertEqual(record.call_count, 2)
+            diagnostics.evidence('decision_detail', trace = 'private-account', apiKey = 'private')
+            self.assertEqual(record.call_args.args, ('decision_detail', None, {}))
+            for invalidTrace in ([], {}, 123):
+                diagnostics.evidence('decision_detail', trace = invalidTrace)
+                self.assertEqual(record.call_args.args, ('decision_detail', None, {}))
+            count = record.call_count
+            for invalidName in ([], {}, 123):
+                diagnostics.evidence(invalidName, trace = trace)
+            self.assertEqual(record.call_count, count)
+        value.names = {'metric' + str(index): True for index in range(2048)}
+        value.traces = {'%016x' % index: True for index in range(256)}
+        with mock.patch.object(value, 'evidence') as record:
+            diagnostics.evidence('decision_detail', trace = trace)
+            self.assertEqual(record.call_args.args, ('decision_detail', trace, {}))
+        self.assertEqual((len(value.names), len(value.traces)), (2048, 256))
+        self.assertNotIn('invalid name', value.names)
+        self.assertNotIn('private-account', value.traces)
+
     def testSettingsAreFreshBoundedAndPreserveExtensions(self):
         first, second = defaultSettings(), defaultSettings()
         first['enabled'] = False

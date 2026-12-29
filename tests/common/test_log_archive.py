@@ -1,5 +1,6 @@
 """Offline archive regression fixtures: in-memory SQLite and filesystem only."""
 import importlib.util
+from contextlib import closing
 import io
 import json
 import os
@@ -78,7 +79,7 @@ class MemoryPath:
         if not self.exists():
             raise FileNotFoundError(self.path)
         item = self.filesystem.files[self.path]
-        return SimpleNamespace(st_dev=1, st_ino=item['inode'], st_size=len(item['data']), st_mtime_ns=item['mtime'])
+        return SimpleNamespace(st_dev=item['device'], st_ino=item['inode'], st_size=len(item['data']), st_mtime_ns=item['mtime'])
 
     def open(self, mode):
         return MemoryFile(self.filesystem, self.path, mode)
@@ -92,10 +93,12 @@ class MemoryPath:
 class MemoryFiles:
     def __init__(self):
         self.files, self.serial = {}, 0
+        self.identityOffset = 0
 
-    def put(self, name, data):
+    def put(self, name, data, device=1, inode=None):
         self.serial += 1
-        self.files[str(name)] = dict(data=data, inode=self.serial, mtime=self.serial)
+        self.files[str(name)] = dict(data=data, device=device,
+                                    inode=self.serial + self.identityOffset if inode is None else inode, mtime=self.serial)
         return MemoryPath(self, name)
 
     def link(self, source, destination):
@@ -126,7 +129,11 @@ class LogArchiveTests(unittest.TestCase):
         self.runtime._sealed = queue.Queue(maxsize=256)
         self.runtime._disabled, self.runtime.closed = False, False
         self.runtime.warning = None
-        self.runtime._connect = lambda: self.db
+        def connect():
+            db = sqlite3.connect(self.databaseURI, uri=True)
+            db.row_factory = sqlite3.Row
+            return db
+        self.runtime._connect = connect
         self.runtime._initialize()
         self.runtime._safe = lambda path: path
         for patch in (mock.patch.object(archive, 'Path', side_effect=lambda path: MemoryPath(self.files, path)),
@@ -168,6 +175,88 @@ class LogArchiveTests(unittest.TestCase):
         self.assertTrue(source.exists())
         self.assertEqual(self.row(source)['state'], 'sealed')
         self.assertFalse(any(name.endswith('.zst') or '.archive-' in name for name in self.files.files))
+
+    def testLargeFileIdentitiesSurviveRegistrationObservationClosureAndCompression(self):
+        for index, (device, inode) in enumerate(((2**63, 2**64 - 1), (2**80 + 3, 2**127 + 7))):
+            with self.subTest(device=device, inode=inode):
+                payload = b'large identity evidence\n'
+                path = self.files.put('/repo/logs/live/core/large-' + str(index), payload,
+                                      device=device, inode=inode)
+                with mock.patch.object(archive.time, 'time', return_value=50):
+                    self.assertTrue(self.runtime.register(path, 'normal', 100))
+                    self.runtime._drain(self.db)
+                    self.assertTrue(self.runtime._same(path, self.row(path)))
+                    self.runtime.observe(path)
+                    self.runtime._drain(self.db)
+                    self.assertEqual(self.row(path)['state'], 'registered')
+                self.assertEqual(tuple(int(self.row(path)[key]) for key in ('dev', 'ino', 'source_dev', 'source_ino')),
+                                 (device, inode, device, inode))
+                with mock.patch.object(archive.time, 'time', return_value=100):
+                    self.runtime._sealRegistered(self.db)
+                self.assertEqual(self.row(path)['state'], 'sealed')
+                # The output/temp file must also have an out-of-range identity.
+                self.files.identityOffset = 2**100
+                self.runtime._compress(self.db, self.row(path))
+                destination = MemoryPath(self.files, str(path) + '.zst')
+                row = self.row(destination)
+                self.assertEqual((int(row['source_dev']), int(row['source_ino'])), (device, inode))
+                self.assertGreater(int(row['ino']), 2**63 - 1)
+                self.assertTrue(self.runtime._same(destination, row))
+                self.assertEqual(archive.decompress_bytes(self.files.files[str(destination)]['data']), payload)
+                self.assertFalse(path.exists())
+                self.assertIsNone(self.runtime.warning)
+
+    def testLargeIdentityReplacementWithMatchingSizeAndTimeRemainsProtected(self):
+        path = self.files.put('/repo/logs/live/core/large-replaced', b'original',
+                              device=2**80, inode=2**120)
+        self.runtime._upsert(self.db, path, 'normal', time.time(), 'sealed')
+        self.db.commit()
+        original = self.row(path)
+        for field in ('device', 'inode'):
+            with self.subTest(field=field):
+                self.files.files[str(path)][field] += 1
+                self.assertFalse(self.runtime._same(path, original))
+                self.files.files[str(path)][field] -= 1
+        self.files.files[str(path)]['inode'] += 1
+        self.runtime._compress(self.db, original)
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertTrue(path.exists())
+        self.assertFalse(MemoryPath(self.files, str(path) + '.zst').exists())
+
+    def testSignedInt64IdentityRowsKeepIntegerStorageAndLegacyComparison(self):
+        for index, value in enumerate((0, 1, 2**63 - 1)):
+            with self.subTest(value=value):
+                path = self.files.put('/repo/logs/live/core/legacy-' + str(index), b'legacy',
+                                      device=value, inode=value)
+                self.runtime._upsert(self.db, path, 'normal', time.time(), 'sealed')
+                self.db.commit()
+                types = self.db.execute('SELECT typeof(dev),typeof(ino),typeof(source_dev),typeof(source_ino) '
+                                        'FROM files WHERE path=?', (str(path),)).fetchone()
+                self.assertEqual(tuple(types), ('integer',) * 4)
+                self.assertTrue(self.runtime._same(path, self.row(path)))
+                self.runtime._compress(self.db, self.row(path))
+                self.assertFalse(path.exists())
+
+    def testInventoryPreservesLargeRegisteredIdentityAndDetectsReplacement(self):
+        path = self.files.put('/repo/logs/live/core/opaque-large.data', b'evidence',
+                              device=2**80 + 1, inode=2**120 + 1)
+        self.runtime.root = MemoryPath(self.files, '/repo/logs')
+        def inventory():
+            with mock.patch.object(archive.os, 'walk', return_value=[
+                    ('/repo/logs/live/core', [], [path.name])]):
+                self.runtime._inventory(self.db)
+        inventory()
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertTrue(self.runtime._same(path, self.row(path)))
+        self.runtime.register(path, 'normal', time.time() + 3600)
+        self.runtime._drain(self.db)
+        inventory()
+        self.assertEqual(self.row(path)['state'], 'registered')
+        self.files.files[str(path)]['device'] += 1
+        inventory()
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertEqual(int(self.row(path)['dev']), path.stat().st_dev)
+        self.assertTrue(path.exists())
 
     def testExistingUnownedDestinationIsNeverOverwritten(self):
         source = self.register('today.1.log', b'original')
@@ -507,6 +596,44 @@ class ArchiveFilesystemTests(unittest.TestCase):
         self.assertEqual(research.database, runtime.database)
         self.assertEqual(archive.source_stat(destination).st_size, len(payload))
 
+    def testLargeRealFileIdentityRestoresIntegerSourceCursorAndRejectsReplacement(self):
+        from pathlib import Path
+        payload = ('large source cursor 한글\n' * 100).encode()
+        path = self.directory/'large-cursor.log'
+        destination = path.with_name(path.name + '.zst')
+        path.write_bytes(payload)
+        originalStat = Path.stat
+        replacement = [False]
+        def largeStat(candidate, *args, **kwargs):
+            info = originalStat(candidate, *args, **kwargs)
+            if candidate.parent != self.directory:
+                return info
+            values = {key: getattr(info, key) for key in dir(info) if key.startswith('st_')}
+            values['st_dev'] += 2**80
+            values['st_ino'] += 2**120 + int(replacement[0] and candidate == destination)
+            return SimpleNamespace(**values)
+        with mock.patch.object(Path, 'stat', new=largeStat), mock.patch.object(archive.Archive, '_run'):
+            runtime = self.makeArchive(settings={'archiveRate_MB_s': 1000000})
+            source = path.stat()
+            with closing(runtime._connect()) as db, db:
+                runtime._upsert(db, path, 'normal', time.time(), 'sealed')
+                db.commit()
+                runtime._compress(db, db.execute('SELECT * FROM files WHERE path=?', (str(path),)).fetchone())
+            self.assertFalse(path.exists())
+            with archive.open_text(path) as stream:
+                self.assertEqual(stream.read(), payload.decode())
+            restored = archive.source_stat(destination)
+            self.assertEqual((restored.st_dev, restored.st_ino, restored.st_size),
+                             (source.st_dev, source.st_ino, len(payload)))
+            self.assertIs(type(restored.st_dev), int)
+            self.assertIs(type(restored.st_ino), int)
+            replacement[0] = True
+            actual = destination.stat()
+            rejected = archive.source_stat(destination)
+            self.assertEqual((rejected.st_dev, rejected.st_ino, rejected.st_size),
+                             (actual.st_dev, actual.st_ino, actual.st_size))
+            self.assertIsNone(runtime.warning)
+
     def testDiagnosticsLateHoursAndRotationNeverReopenQueuedOrCompressedNames(self):
         from common.diagnostics.storage import Storage
         writer = object.__new__(Storage)
@@ -618,7 +745,7 @@ class ArchiveFilesystemTests(unittest.TestCase):
         destination = source.with_name(source.name + '.zst')
         original, current = b'{"number":1}\n', b'{"number":2}\n'
         source.write_bytes(original)
-        with runtime._connect() as db:
+        with closing(runtime._connect()) as db, db:
             runtime._upsert(db, source, 'normal', time.time() - 3600, 'sealed', protected=True)
             db.commit()
             runtime._compress(db, db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone())
@@ -654,7 +781,7 @@ class ArchiveFilesystemTests(unittest.TestCase):
         destination = source.with_name(source.name + '.zst')
         source.write_bytes(b'current evidence\n')
         destination.write_bytes(b'corrupt compressed evidence')
-        with runtime._connect() as db:
+        with closing(runtime._connect()) as db, db:
             runtime._upsert(db, source, 'normal', time.time(), 'sealed')
             db.commit()
             row = db.execute('SELECT * FROM files WHERE path=?', (str(source),)).fetchone()
@@ -693,7 +820,7 @@ class ArchiveFilesystemTests(unittest.TestCase):
                       'level': 'INFO', 'message': 'before shutdown'})
         writer._closeFile()
         runtime.close()
-        with sqlite3.connect(runtime.database) as db:
+        with closing(sqlite3.connect(runtime.database)) as db, db:
             row = db.execute('SELECT path,state FROM files WHERE kind=?', ('normal',)).fetchone()
         self.assertIsNotNone(row, runtime.warning)
         restarted = self.makeArchive()

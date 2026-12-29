@@ -6,7 +6,7 @@ Active and unrecognised files count towards the budget but remain protected.
 The one startup inventory is followed by writer supplied size deltas; hourly
 maintenance queries indexed catalog rows and never walks the log tree again.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import datetime
 import gzip
 import hashlib
@@ -27,6 +27,20 @@ _CORE_NAME = re.compile(r'^(\d{4}-\d{2}-\d{2})(?:\.(\d+))?(?:\.(trace|abnormal))
 _DIAGNOSTIC_RUN = re.compile(r'^\d{8}T\d{6}Z-[a-f0-9]{12}$')
 _DIAGNOSTIC_NAME = re.compile(r'^\d{8}T\d{2}\.(records|normal|trace|trace_events|abnormal|hourly|daily)\.\d+\.jsonl$')
 _CHUNK = 256 * 1024
+
+
+def _storeIdentity(value):
+    """Keep ordinary SQLite integers; store wider filesystem IDs losslessly.
+
+    BLOB storage avoids INTEGER affinity converting decimal text to a rounded
+    REAL. This is local to identity fields and needs no catalog migration.
+    """
+    return value if -(1 << 63) <= value < (1 << 63) else str(value).encode('ascii')
+
+
+def _loadIdentity(value):
+    """Read both existing INTEGER identities and wider BLOB identities."""
+    return int(value) if isinstance(value, bytes) else value
 
 
 class _ForwardReader(io.BufferedReader):
@@ -196,12 +210,13 @@ def source_stat(path):
             if not database.is_file():
                 break
             try:
-                with sqlite3.connect(database.as_uri() + '?mode=ro', uri = True, timeout = 0.1) as db:
+                with closing(sqlite3.connect(database.as_uri() + '?mode=ro', uri = True, timeout = 0.1)) as connection, connection as db:
                     row = db.execute('SELECT source_size, source_dev, source_ino,dev,ino,size,mtime FROM files WHERE path=? AND state=?',
                                      (str(path.resolve()), 'compressed')).fetchone()
-                if row is not None and (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) == tuple(row[3:]):
+                if row is not None and (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) == (
+                        _loadIdentity(row[3]), _loadIdentity(row[4]), row[5], row[6]):
                     from types import SimpleNamespace
-                    return SimpleNamespace(st_size = row[0], st_dev = row[1], st_ino = row[2],
+                    return SimpleNamespace(st_size = row[0], st_dev = _loadIdentity(row[1]), st_ino = _loadIdentity(row[2]),
                                            st_mtime_ns = stat.st_mtime_ns)
             except sqlite3.Error:
                 pass
@@ -247,12 +262,16 @@ class Archive:
 
     def _connect(self):
         db = sqlite3.connect(self.database, timeout = 1.0)
-        db.row_factory = sqlite3.Row
-        db.execute('PRAGMA busy_timeout=1000')
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA busy_timeout=1000')
+        except BaseException:
+            db.close()
+            raise
         return db
 
     def _initialize(self):
-        with self._connect() as db:
+        with closing(self._connect()) as connection, connection as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.execute('PRAGMA synchronous=FULL')
             db.executescript('''
@@ -401,7 +420,8 @@ class Archive:
                       dev=excluded.dev,ino=excluded.ino,mtime=excluded.mtime,
                       source_dev=excluded.source_dev,source_ino=excluded.source_ino,temp=NULL,owner=NULL,claimed=0''',
                    (str(path), self.mode, kind, end, expires, state, size, info.st_size,
-                    info.st_dev, info.st_ino, info.st_mtime_ns, info.st_dev, info.st_ino))
+                    _storeIdentity(info.st_dev), _storeIdentity(info.st_ino), info.st_mtime_ns,
+                    _storeIdentity(info.st_dev), _storeIdentity(info.st_ino)))
         db.execute('UPDATE files SET protected=MAX(protected,?) WHERE path=?', (int(protected), str(path)))
         return True
 
@@ -432,20 +452,21 @@ class Archive:
                         db.execute('''INSERT OR IGNORE INTO files(path,mode,kind,state,size,source_size,dev,ino,mtime,source_dev,source_ino)
                                   VALUES(?,?,?,?,?,?,?,?,?,?,?)''',
                                    (str(path), mode, 'unknown', 'unknown', stat.st_size, stat.st_size,
-                                    stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_dev, stat.st_ino))
+                                    _storeIdentity(stat.st_dev), _storeIdentity(stat.st_ino), stat.st_mtime_ns,
+                                    _storeIdentity(stat.st_dev), _storeIdentity(stat.st_ino)))
                     elif existing['state'] == 'registered':
                         if (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns) != (
-                                existing['dev'], existing['ino'], existing['size'], existing['mtime']):
+                                _loadIdentity(existing['dev']), _loadIdentity(existing['ino']), existing['size'], existing['mtime']):
                             db.execute('''UPDATE files SET state=?,kind=?,end=0,expires=0,size=?,dev=?,ino=?,mtime=?
                                           WHERE path=? AND state=? AND dev=? AND ino=? AND size=? AND mtime=?''',
-                                       ('unknown', 'unknown', stat.st_size, stat.st_dev, stat.st_ino, stat.st_mtime_ns,
+                                       ('unknown', 'unknown', stat.st_size, _storeIdentity(stat.st_dev), _storeIdentity(stat.st_ino), stat.st_mtime_ns,
                                         str(path), 'registered', existing['dev'], existing['ino'], existing['size'], existing['mtime']))
                         continue
                     elif existing['state'] not in ('unknown', 'active'):
                         continue
                     else:
                         db.execute('UPDATE files SET size=?,dev=?,ino=?,mtime=? WHERE path=? AND state IN (?,?)',
-                                   (stat.st_size, stat.st_dev, stat.st_ino, stat.st_mtime_ns,
+                                   (stat.st_size, _storeIdentity(stat.st_dev), _storeIdentity(stat.st_ino), stat.st_mtime_ns,
                                     str(path), 'unknown', 'active'))
                     match = _CORE_NAME.fullmatch(name) if path.parent == directory / 'core' else None
                     if mode == self.mode and match and (match[1] < today or match[2] is not None):
@@ -476,8 +497,8 @@ class Archive:
                         self._upsert(db, path, state = 'unknown')
                         continue
                     snapshot = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                    unchanged = snapshot == (existing['dev'], existing['ino'], existing['size'], existing['mtime'])
-                    if end <= time.time() or snapshot[:2] != (existing['dev'], existing['ino']):
+                    unchanged = snapshot == (_loadIdentity(existing['dev']), _loadIdentity(existing['ino']), existing['size'], existing['mtime'])
+                    if end <= time.time() or snapshot[:2] != (_loadIdentity(existing['dev']), _loadIdentity(existing['ino'])):
                         if not unchanged:
                             self._upsert(db, path, state = 'unknown')
                         continue
@@ -523,7 +544,7 @@ class Archive:
             info = path.stat()
             return (not path.is_symlink() and
                     (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) ==
-                    (row['dev'], row['ino'], row['size'], row['mtime']))
+                    (_loadIdentity(row['dev']), _loadIdentity(row['ino']), row['size'], row['mtime']))
         except FileNotFoundError:
             return False
 
@@ -562,8 +583,8 @@ class Archive:
                     db.execute('DELETE FROM files WHERE path=? AND state=?', (str(destination), 'unknown'))
                     db.execute('''UPDATE files SET path=?,state=?,size=?,dev=?,ino=?,mtime=?,owner=NULL
                                   WHERE path=? AND state=?''',
-                               (str(destination), 'compressed', outputInfo.st_size, outputInfo.st_dev,
-                                outputInfo.st_ino, outputInfo.st_mtime_ns, str(path), 'working'))
+                               (str(destination), 'compressed', outputInfo.st_size, _storeIdentity(outputInfo.st_dev),
+                                _storeIdentity(outputInfo.st_ino), outputInfo.st_mtime_ns, str(path), 'working'))
                     db.commit()
                     _syncDirectory(destination.parent)
                     path.unlink(missing_ok = True)
@@ -600,8 +621,8 @@ class Archive:
                         db.execute('DELETE FROM files WHERE path=? AND state=?', (str(temp), 'unknown'))
                 db.execute('UPDATE files SET temp=NULL WHERE path=?', (str(destination),))
             source = db.execute('SELECT * FROM files WHERE path=? AND state=?', (str(original), 'unknown')).fetchone()
-            if source and (source['dev'], source['ino'], source['size']) == (
-                    row['source_dev'], row['source_ino'], row['source_size']):
+            if source and (_loadIdentity(source['dev']), _loadIdentity(source['ino']), source['size']) == (
+                    _loadIdentity(row['source_dev']), _loadIdentity(row['source_ino']), row['source_size']):
                 if self._same(destination, row) and self._verify(original, destination) and self._same(original, source):
                     _syncDirectory(destination.parent)
                     original.unlink(missing_ok = True)
@@ -706,7 +727,7 @@ class Archive:
             info = destination.stat()
             db.execute('''UPDATE files SET path=?,state=?,size=?,dev=?,ino=?,mtime=?,owner=NULL,claimed=0
                           WHERE path=? AND owner=?''',
-                       (str(destination), 'compressed', info.st_size, info.st_dev, info.st_ino,
+                       (str(destination), 'compressed', info.st_size, _storeIdentity(info.st_dev), _storeIdentity(info.st_ino),
                         info.st_mtime_ns, str(path), self.owner))
             # Commit the recoverable verified catalog entry before removal.
             db.commit()

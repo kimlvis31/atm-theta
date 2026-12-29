@@ -117,6 +117,14 @@ def has_round(account):
     return account in _rounds
 
 
+def _worker(account, state):
+    worker = state.get('worker')
+    if worker is None:
+        worker = 'a'+diagnostics.trace_id('account', account)
+        state['worker'] = worker
+    return worker
+
+
 @_isolated
 def update(account):
     state = _rounds.get(account)
@@ -151,7 +159,7 @@ def decision(checkpoint, strategy_start, strategy_end):
     total = strategy_end-received
     if diagnostic:
         trace = trace or diagnostics.trace_id(symbol, opened)
-    tags = {'trace': trace, 'symbol': symbol, 'worker': 'a'+diagnostics.trace_id('account', account)} if diagnostic else {}
+    tags = {'trace': trace, 'symbol': symbol, 'worker': _worker(account, state)} if diagnostic else {}
     deadline, started = state['deadline'], state['started']
     # The queue may have arrived after this timer round began. Such an event
     # has no valid sequential timer attribution and is deliberately unmeasured.
@@ -189,4 +197,4 @@ def end(account):
         return None
     if diagnostics.enabled():
         diagnostics.observe('account_update_round_ms', (time.perf_counter_ns()-state['snapshot'])/1e6,
-                            worker='a'+diagnostics.trace_id('account', account))
+                            worker=_worker(account, state))

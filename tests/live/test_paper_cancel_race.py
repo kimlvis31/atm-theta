@@ -318,11 +318,16 @@ class PaperCancelRaceTests(unittest.TestCase):
                     # existing in-process virtual position on the next update,
                     # just as Account.update does, before retrying cancellation.
                     self.assertFalse(state.account._Account__orderCreationRequest_cancel(SYMBOL))
-                    started = time.time()
-                    snapshot_quantity = state.virtual._VirtualAccount__positions[SYMBOL]['quantity']
-                    state.account._Account__orderSnapshot = dict(started=started, completed=time.time(),
-                                                                 quantities={SYMBOL: snapshot_quantity})
-                    self.assertTrue(state.account._Account__orderCreationRequest_cancel(SYMBOL))
+                    retry_after = state.ocr['_cancelRetryAfter']
+                    # Equal wall-clock ticks must remain insufficient evidence.
+                    # Advance only this snapshot/retry interval deterministically.
+                    for snapshot_time, accepted in ((retry_after, False), (retry_after+0.001, True)):
+                        with patch.object(time, 'time', return_value=snapshot_time):
+                            started = time.time()
+                            snapshot_quantity = state.virtual._VirtualAccount__positions[SYMBOL]['quantity']
+                            state.account._Account__orderSnapshot = dict(started=started, completed=time.time(),
+                                                                         quantities={SYMBOL: snapshot_quantity})
+                            self.assertEqual(state.account._Account__orderCreationRequest_cancel(SYMBOL), accepted)
                 for response in state.virtual._VirtualAccount__handle_requests_order_cancellation():
                     deliver(state, response)
                 check(state, 10.0)

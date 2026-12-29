@@ -20,6 +20,7 @@ _EVIDENCE_NUMBERS = frozenset(('currentPrice', 'closePrice', 'deviation', 'delay
                               'observedAt', 'analysisTimestamp', 'attempt', 'nextOpenTime', 'fillRatio',
                               'firstAnalysisTimestamp', 'lastAnalysisTimestamp'))
 _EVIDENCE_DETAILS = frozenset(('requestedQuantity', 'fillQuantity', 'cumulativeFilledQuantity', 'remainingQuantity'))
+_EVIDENCE_ACCOUNT_NUMBERS = _EVIDENCE_NUMBERS | _EVIDENCE_DETAILS
 _LIFECYCLE = frozenset(('order_detail', 'decision_detail', 'configuration_switch'))
 _ROUTINE_SKIPS = frozenset(('expired_price', 'expired_time', 'account_stopped', 'position_stopped'))
 _STATUS_KEYS = frozenset(('code', 'symbol', 'status', 'analyzer', 'lastReceived', 'received_ns',
@@ -86,7 +87,7 @@ def _tags(tags):
                  or (type(value) in (int, float) and math.isfinite(value))
                  or type(value) is bool)}
     symbol = tags.get('symbol')
-    if isinstance(symbol, str) and re.fullmatch(r'[A-Z0-9]{2,20}(?:/[A-Z0-9]{2,12})?(?::[A-Z0-9]{2,12})?', symbol):
+    if isinstance(symbol, str) and _SYMBOL.fullmatch(symbol):
         result['symbol'] = symbol
     return result
 
@@ -94,7 +95,7 @@ def _tags(tags):
 def _evidenceTags(tags, accountDetails=False):
     """Declare lifecycle metadata once for producer and collector privacy checks."""
     clean = _tags(tags)
-    numbers = _EVIDENCE_NUMBERS | (_EVIDENCE_DETAILS if accountDetails else frozenset())
+    numbers = _EVIDENCE_ACCOUNT_NUMBERS if accountDetails else _EVIDENCE_NUMBERS
     clean.update((key, value) for key, value in tags.items() if key in numbers
                  and type(value) in (int, float) and math.isfinite(value) and abs(value) <= 1e100)
     for key in ('configurationTrace', 'analysisTrace', 'decisionTrace'):
@@ -137,12 +138,16 @@ class _Aggregate:
         self.total += value
         self.last = value
         if self.firstUtc is None:
-            self.first, self.firstUtc = value, time.time() if utc is None else utc
+            if utc is None:
+                utc = time.time()
+            self.first, self.firstUtc = value, utc
         if self.minimum is None or value < self.minimum:
             self.minimum = value
         if self.maximum is None or value > self.maximum:
             self.maximum = value
-            self.maxUtc = time.time() if utc is None else utc
+            if utc is None:
+                utc = time.time()
+            self.maxUtc = utc
         # Deterministic reservoir sampling, independent of global random state.
         if len(self.samples) < self.capacity:
             self.samples.append(value)
@@ -150,6 +155,7 @@ class _Aggregate:
             index = ((self.count * 2654435761) & 0xffffffff) % self.count
             if index < self.capacity:
                 self.samples[index] = value
+        return utc
 
     def summary(self, elapsed):
         values = sorted(self.samples)
@@ -384,10 +390,13 @@ class _Producer:
                 aggregates, tags = cached
             recent = self.recent
             keepRecent, window = bool(recent.maxlen), self.utcSince
+            utc = self.recordUtc
             for name, value, aggregate in zip(names, values, aggregates):
                 if type(value) not in (int, float) or not math.isfinite(value) or abs(value) > 1e100:
                     continue
-                aggregate.add(value, self.recordUtc)
+                # Members share this observation call's time; read the clock
+                # lazily only when a first value or a new maximum needs it.
+                utc = aggregate.add(value, utc)
                 if keepRecent:
                     recent.append((name, value, trace, tags, window))
         finally:
@@ -801,11 +810,21 @@ def evidence(name, *, trace = None, **tags):
     if current is None or current.closed or current.channel.state.value != 1:
         return
     try:
-        if _name(name) is None:
+        if not isinstance(name, str):
             return
+        if name not in current.names:
+            if _name(name) is None:
+                return
+            if len(current.names) < 2048:
+                current.names[name] = True
         clean = _evidenceTags(tags, current.settings.get('accountDetails', False))
-        if trace is not None and (not isinstance(trace, str) or not _TRACE.fullmatch(trace)):
+        if trace is not None and not isinstance(trace, str):
             trace = None
+        elif trace is not None and trace not in current.traces:
+            if not _TRACE.fullmatch(trace):
+                trace = None
+            elif len(current.traces) < 256:
+                current.traces[trace] = True
         current.evidence(name, trace, clean)
     except Exception:
         pass

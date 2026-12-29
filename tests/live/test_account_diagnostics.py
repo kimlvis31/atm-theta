@@ -411,6 +411,58 @@ class GeneralDiagnosticsTests(unittest.TestCase):
             state.clear()
             self.addCleanup(lambda target=state, saved=original: (target.clear(), target.update(saved)))
 
+    def test_worker_cache_is_account_local_and_refreshes_with_identity(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        first, _, _ = account_fixture(cls)
+        second, _, _ = account_fixture(cls)
+        second._Account__localID = 'SECOND_PRIVATE_ACCOUNT'
+        with patch.object(diagnostics, 'trace_id', wraps=diagnostics.trace_id) as trace:
+            worker = first._Account__diagnosticWorker()
+            self.assertEqual(first._Account__diagnosticWorker(), worker)
+            self.assertNotEqual(second._Account__diagnosticWorker(), worker)
+            first._Account__localID = 'CHANGED_PRIVATE_ACCOUNT'
+            self.assertNotEqual(first._Account__diagnosticWorker(), worker)
+        self.assertEqual(trace.call_count, 3)
+
+    def test_decision_detail_observes_nested_configuration_mutations(self):
+        cls = cancellation.load_class((ROOT/cancellation.ACCOUNT_PATH).read_text(encoding='utf-8'), 'Account')
+        account, position, _ = account_fixture(cls)
+        position['tradeConfigurationCode'] = 'PRIVATE_CONFIG'
+        position['currencyAnalysisCode'] = 'PRIVATE_ANALYSIS'
+        configuration = {'strategyType': 'tef', 'nested': {'threshold': [1]}}
+        account._Account__tradeConfigurations_loaded = {'PRIVATE_CONFIG': configuration}
+        with patch.object(diagnostics, 'evidence') as evidence:
+            for threshold in (1, 2):
+                configuration['nested']['threshold'][0] = threshold
+                account._Account__diagnosticDetail('decision_detail', SYMBOL, 'evaluation', 'observed')
+            configuration['strategyType'] = 'other'
+            account._Account__diagnosticDetail('decision_detail', SYMBOL, 'evaluation', 'observed')
+        rows = [call.kwargs for call in evidence.call_args_list]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(len({row['configurationTrace'] for row in rows}), 3)
+        self.assertEqual([row['strategyType'] for row in rows], ['tef', 'tef', 'other'])
+        self.assertNotIn('PRIVATE_CONFIG', repr(rows))
+        self.assertNotIn('nested', repr(account._Account__diagnosticWorkerCache))
+
+    def test_timing_worker_is_reused_within_round_and_refreshed_next_round(self):
+        with patch.object(diagnostics, 'trace_id', wraps=diagnostics.trace_id) as trace:
+            for offset in (0, 100):
+                analysis = {'OPENTIME': 1800000000+offset}
+                paper_timing.receive(analysis, SYMBOL, offset+1, False)
+                with patch.object(paper_timing.time, 'perf_counter_ns', return_value=offset+2):
+                    paper_timing.enqueue('PRIVATE_ACCOUNT', SYMBOL, analysis)
+                paper_timing.begin('PRIVATE_ACCOUNT', offset+3, offset+3, offset+4, ())
+                paper_timing._rounds['PRIVATE_ACCOUNT'].update(update=offset+5, handling=offset+6)
+                with patch.object(paper_timing.time, 'perf_counter_ns', return_value=offset+7):
+                    checkpoint = paper_timing.take('PRIVATE_ACCOUNT', SYMBOL, analysis)
+                paper_timing.decision(checkpoint, offset+8, offset+9)
+                paper_timing.decision(checkpoint, offset+8, offset+9)
+                paper_timing.end('PRIVATE_ACCOUNT')
+        worker_calls = [call for call in trace.call_args_list if call.args == ('account', 'PRIVATE_ACCOUNT')]
+        self.assertEqual(len(worker_calls), 2)
+        workers = {tags['worker'] for _, args, tags in self.calls if args[0] in ('tm_to_decision_ms', 'account_update_round_ms')}
+        self.assertEqual(len(workers), 1)
+
     def test_shared_comparison_report_rejects_private_values_and_unknown_classifications(self):
         from live.core.trading.accounts.account_diagnostics import comparisonReport, publishComparison
         report = dict(status='mismatch', compared=2, mismatches=1, missing=0,

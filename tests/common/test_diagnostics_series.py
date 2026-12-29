@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import sqlite3
+from contextlib import closing
 import tempfile
 import time
 import unittest
@@ -51,7 +52,7 @@ class DiagnosticsSeriesTests(unittest.TestCase):
         self.resource(self.now + 11, 50)
         self.resource(self.now + 21, 4)
         self.writer.close()
-        with sqlite3.connect(str(self.writer.path)) as connection:
+        with closing(sqlite3.connect(str(self.writer.path))) as connection:
             payload = connection.execute('SELECT payload FROM blocks LIMIT 1').fetchone()[0]
             self.assertEqual(payload[:1], b'Z')
             self.assertEqual(connection.execute('PRAGMA integrity_check').fetchone()[0], 'ok')
@@ -92,7 +93,7 @@ class DiagnosticsSeriesTests(unittest.TestCase):
         with mock.patch.object(Path, 'rglob', side_effect = AssertionError('query scanned logs')):
             result = self.query('live', self.now, self.now + 300, metric = 'system.cpuPercent', resolution = 'minute')
         self.assertGreater(result['series'][0]['points'][-1]['gapBefore_s'], 60)
-        with sqlite3.connect(str(self.writer.path)) as connection:
+        with closing(sqlite3.connect(str(self.writer.path))) as connection:
             plan = connection.execute('EXPLAIN QUERY PLAN SELECT * FROM blocks WHERE utc>=? AND utc<?', (self.now, self.now + 300)).fetchall()
         self.assertTrue(any('SEARCH' in row[3] and 'blocks_time' in row[3] for row in plan))
         self.assertEqual(self.query('research', self.now, self.now + 1)['status'], 'unavailable')

@@ -618,7 +618,7 @@ class Account:
         if paperTiming:
             handlerElapsed_ns = time.perf_counter_ns()-handlerStarted_ns
             if self.__diagnostics.enabled():
-                worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+                worker = self.__diagnosticWorker()
                 self.__diagnostics.observe('trade_handler_processing_ms', handlerElapsed_ns/1e6, worker=worker)
                 self.__diagnostics.observe('trade_handler_queue_depth', handlerQueueBefore, worker=worker)
                 if 250000000 <= handlerElapsed_ns:
@@ -1210,6 +1210,14 @@ class Account:
         except Exception:
             pass
 
+    def __diagnosticWorker(self):
+        # Account identity is stable in normal use; keep only this owner's key.
+        cached = getattr(self, '_Account__diagnosticWorkerCache', None)
+        if cached is None or cached[0] != self.__localID:
+            cached = (self.__localID, 'a'+self.__diagnostics.trace_id('account', self.__localID))
+            self.__diagnosticWorkerCache = cached
+        return cached[1]
+
     def __diagnosticDetail(self, name, symbol, stage, reason, ocr=None, configurationCode=None, **details):
         # Observer failures must never interrupt account updates or order dispatch.
         try:
@@ -1225,7 +1233,7 @@ class Account:
                 reported = checkpoint.get('lastReason')
                 if type(reported) is str and reported:
                     reason = reported
-            worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+            worker = self.__diagnosticWorker()
             payload = dict(worker=worker, symbol=symbol, stage=stage, reason=reason,
                            observedAt=time.time(),
                            configurationTrace=(ocr.get('_diagnosticConfigurationTrace') if ocr is not None else None) or
@@ -1753,7 +1761,7 @@ class Account:
         if paperTiming:
             elapsed_ns = time.perf_counter_ns()-started_ns
             if self.__diagnostics.enabled():
-                worker = 'a'+self.__diagnostics.trace_id('account', self.__localID)
+                worker = self.__diagnosticWorker()
                 self.__diagnostics.observe('account_analysis_processing_ms', elapsed_ns/1e6, worker=worker)
                 self.__diagnostics.observe('account_analysis_queue_depth', queueBefore, worker=worker)
                 if 250000000 <= elapsed_ns:
@@ -1802,7 +1810,7 @@ class Account:
         checkpoint = getattr(self, '_Account__diagnosticDecisionTiming', None) if not ar_expired else None
         diagnosticTiming = self.__diagnostics.enabled()
         diagnosticTrace = None
-        diagnosticWorker = 'a'+self.__diagnostics.trace_id('account', lID) if diagnosticTiming else None
+        diagnosticWorker = self.__diagnosticWorker() if diagnosticTiming else None
         if diagnosticTiming:
             diagnosticTrace = (checkpoint[0][4] if checkpoint is not None else
                                self.__diagnostics.trace_id(symbol, la_openTime, position.get('currencyAnalysisCode')))

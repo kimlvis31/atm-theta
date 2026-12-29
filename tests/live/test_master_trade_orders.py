@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 
 from live.core.cli.aaf import safeActivationError
+from live.core import paper_timing
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,6 +40,7 @@ def production_class(path, name, **extra):
                       if isinstance(node, ast.ClassDef) and node.name == name)
     namespace = {'time': time, 'math': math, 'deque': deque,
                  'lru_cache': lru_cache, 'safeActivationError': safeActivationError,
+                 'paper_timing': paper_timing,
                  'binance': types.SimpleNamespace(
                      exceptions=types.SimpleNamespace(BinanceAPIException=APIError))}
     for node in tree.body:

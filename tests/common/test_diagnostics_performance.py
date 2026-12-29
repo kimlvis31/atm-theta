@@ -12,6 +12,7 @@ IPC or hardware sampling; its timings include real producer flush, Storage,
 archive finalization, inspect, indexed series reads and functional verification.
 """
 import json
+from contextlib import closing
 import os
 from pathlib import Path
 import tempfile
@@ -109,6 +110,8 @@ class StorageWorkload(unittest.TestCase):
         from common.logs.writer import CoreLogRuntime
         from common.diagnostics.storage import Storage
         from common.diagnostics.settings import defaultSettings
+        from common.logs.archive import Archive, open_text, paths_for
+        import sqlite3
 
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent, prefix='storage-perf-') as directory:
             root = Path(directory)
@@ -156,6 +159,57 @@ class StorageWorkload(unittest.TestCase):
                     'compressedFiles': len(list(root.rglob('*.zst'))),
                     'warnings': sorted(store.warnings), 'loggerWarning': runtime.writer.warning}
             print(json.dumps(data))
+            self.assertFalse(store.warnings, data)
+            self.assertFalse(store.series.warnings, data)
+            self.assertIsNone(runtime.writer.warning, data)
+            self.assertIsNone(store.archive.warning, data)
+            self.assertIsNone(runtime.archive.warning, data)
+
+            # Shutdown can intentionally defer compression. Resume the real
+            # archive outside the workload measurements and require its sealed
+            # backlog to finish before validating persisted records.
+            resumed = Archive(root, 'live')
+            try:
+                deadline = time.monotonic() + 20
+                pending = None
+                while time.monotonic() < deadline:
+                    self.assertIsNone(resumed.warning)
+                    self.assertTrue(resumed.status()['running'])
+                    with closing(sqlite3.connect(resumed.database)) as db:
+                        pending = db.execute('SELECT COUNT(*) FROM files WHERE state IN (?,?)',
+                                             ('sealed', 'working')).fetchone()[0]
+                    if resumed.status()['ready'] and pending == 0:
+                        break
+                    time.sleep(.01)
+                self.assertEqual(pending, 0, resumed.status())
+                self.assertTrue(resumed.status()['ready'], resumed.status())
+            finally:
+                stopped = resumed.close(timeout_s=5)
+            self.assertTrue(stopped, resumed.warning)
+            self.assertIsNone(resumed.warning)
+            core = root/'logs/live/core'
+            compressedCore = list(core.glob('*.log.zst'))
+            compressedDiagnostics = list(store.directory.glob('*.jsonl.zst'))
+            self.assertTrue(compressedCore, 'No core log was actually compressed')
+            self.assertTrue(compressedDiagnostics, 'No diagnostic log was actually compressed')
+            records = []
+            for path in paths_for(core, '*.log'):
+                with open_text(path) as stream:
+                    records.extend(json.loads(line) for line in stream)
+            self.assertEqual(len(records), 6000)
+            self.assertEqual(sorted(row['writerOrder'] for row in records), list(range(1, 6001)))
+            self.assertEqual(sum(row['level'] == 'WARNING' for row in records), 334)
+            report = diagnostics.inspect(root, 'live')
+            self.assertFalse(report['errors'], report['errors'])
+            self.assertEqual(report['health']['storageDropped'], 0)
+            self.assertTrue(report['runs'])
+            self.assertTrue(all(not run.get('warnings') for run in report['runs']), report['runs'])
+            print(json.dumps({'archiveVerification': 'complete',
+                              'compressedCoreFiles': len(compressedCore),
+                              'compressedDiagnosticFiles': len(compressedDiagnostics),
+                              'coreRecordsRead': len(records),
+                              'nativeIdentityBits': {'device': compressedCore[0].stat().st_dev.bit_length(),
+                                                     'inode': compressedCore[0].stat().st_ino.bit_length()}}))
 
 
 class KeyWorkload(unittest.TestCase):
