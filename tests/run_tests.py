@@ -70,6 +70,7 @@ OPTIONAL_TEST_MODULES = {'test_simulation_paths': Path('research/test_simulation
                          'test_minimum_order_guard': Path('live/test_minimum_order_guard.py'),
                          'test_minimum_order_rehearsal': Path('live/test_minimum_order_rehearsal.py'),
                          'test_two_symbol_strategy': Path('live/test_two_symbol_strategy.py'),
+                         'test_two_symbol_momentum': Path('live/test_two_symbol_momentum.py'),
                          'test_live_aaf': Path('live/test_live_aaf.py'),
                          'test_account_strategy_switch': Path('live/test_account_strategy_switch.py'),
                          'test_master_trade_orders': Path('live/test_master_trade_orders.py'),
