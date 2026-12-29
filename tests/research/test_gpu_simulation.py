@@ -94,6 +94,145 @@ class GPUSettingsTests(unittest.TestCase):
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA is required; no CPU fallback')
 class GPUSimulationTests(unittest.TestCase):
+    def _run_state_diagnostic_simulation(self, device, consumer=None, buffer_count=1):
+        import copy
+        import test_simulation_paths as fixture
+        from research.core.simulation.simulation import Simulation
+        params = fixture._configuration(ticks=32)
+        first = params['positions']['BTCUSDT']
+        first.update(assumedRatio=.5, weightedAssumedRatio=1)
+        params['positions']['ETHUSDT'] = copy.deepcopy(first)
+        params['assets']['USDT'].update(_positionSymbols=['BTCUSDT','ETHUSDT'],
+            _positionSymbols_isolated=['BTCUSDT','ETHUSDT'])
+        for config in params['tradeConfigurations'].values():
+            config.update(strategyType='example_momentum',
+                          strategyParams={'threshold':.0001,'quantity':.001})
+        if device == 'GPU':
+            params.update(precision=64, gpuWorkload=dict(chunkBars=7, bufferCount=buffer_count))
+        ipc = fixture._MemoryIPC(fixture._rows(32))
+        sim = Simulation(str(_PROJECT), 0, ipc, creationTime=fixture._BEGIN, device=device, **params)
+        if consumer is not None:
+            sim.setStateDiagnostics(consumer)
+        sim.start()
+        self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
+        ipc.respond()
+        fixture._complete(sim, ipc)
+        saved = [payload for _, name, payload in ipc.requests if name == 'saveSimulationData']
+        self.assertEqual(len(saved), 1)
+        self.assertTrue(saved[0]['tradeLogs'])
+        if device == 'GPU':
+            buffers = sim.getGPUBufferDiagnostics()
+            self.assertEqual(buffers['actual'], buffer_count)
+            self.assertEqual(buffers['prepared_chunks'], 5)
+            if buffer_count == 2:
+                self.assertGreater(buffers['overlap_count'], 0)
+        return sim, saved[0]
+
+    def test_state_diagnostics_match_cpu_minutes_and_preserve_both_gpu_buffer_results(self):
+        from research.core.simulation.state_diagnostics import SimulationState, first_state_mismatch
+        import test_simulation_paths as fixture
+        cpu_rows = []
+        cpu, cpu_saved = self._run_state_diagnostic_simulation('CPU', cpu_rows.append)
+        expected_times = list(range(fixture._BEGIN, fixture._BEGIN+32*60, 60))
+        self.assertEqual([row.timestamp for row in cpu_rows], expected_times)
+        initial = cpu_saved['assets']['USDT']['initialWalletBalance']
+        self.assertEqual(cpu_rows[0], SimulationState(fixture._BEGIN, 0,
+            (('BTCUSDT', 0), ('ETHUSDT', 0)), (('USDT', initial),)))
+        for buffer_count in (1, 2):
+            with self.subTest(buffer_count=buffer_count):
+                plain, plain_saved = self._run_state_diagnostic_simulation('GPU', buffer_count=buffer_count)
+                gpu_rows = []
+                traced, traced_saved = self._run_state_diagnostic_simulation('GPU', gpu_rows.append, buffer_count)
+                # A 7-bar workload crosses four actual production continuation
+                # boundaries, including a final shorter window. No hooks or
+                # simulation/strategy/account methods are replaced.
+                self.assertEqual([row.timestamp for row in gpu_rows], expected_times)
+                self.assertEqual(len({row.timestamp for row in gpu_rows}), 32)
+                self.assertEqual(traced.getStateDiagnosticsStatus(),
+                                 dict(active=True, delivered_rows=32, error=None))
+                self.assertEqual(plain.getStateDiagnosticsStatus(),
+                                 dict(active=False, delivered_rows=0, error=None))
+                self.assertIsNone(first_state_mismatch(cpu_rows, gpu_rows))
+                for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+                    self.assertEqual(plain_saved[field], traced_saved[field], field)
+                    self.assertEqual(cpu_saved[field], traced_saved[field], field)
+                last = gpu_rows[-1]
+                self.assertEqual(last.trade_count, len(traced_saved['tradeLogs']))
+                self.assertEqual(dict(last.wallet_balances)['USDT'],
+                    traced_saved['simulationSummary']['USDT']['walletBalance_final'])
+                for symbol, quantity in last.positions:
+                    fills = [log for log in traced_saved['tradeLogs'] if log['positionSymbol'] == symbol]
+                    self.assertTrue(fills)
+                    self.assertEqual(quantity, fills[-1]['totalQuantity'])
+
+    def test_state_diagnostic_consumer_failure_preserves_gpu_trade_results(self):
+        from contextlib import redirect_stderr
+        import io
+        import test_simulation_paths as fixture
+        _, plain_saved = self._run_state_diagnostic_simulation('GPU')
+        delivered = []
+        def fail_after_three(row):
+            if len(delivered) == 3:
+                raise RuntimeError('Expected GPU diagnostic consumer failure')
+            delivered.append(row)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            failed, failed_saved = self._run_state_diagnostic_simulation('GPU', fail_after_three)
+        self.assertEqual(failed.getStatus(), 'COMPLETED')
+        self.assertEqual(len(delivered), 3)
+        self.assertEqual(failed.getStateDiagnosticsStatus(), dict(active=False, delivered_rows=3,
+            error=dict(type='RuntimeError', message='Expected GPU diagnostic consumer failure',
+                       timestamp=fixture._BEGIN+180)))
+        self.assertIn('Observation stopped', errors.getvalue())
+        self.assertIn('state history is incomplete', errors.getvalue())
+        for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+            self.assertEqual(plain_saved[field], failed_saved[field], field)
+
+    def test_state_diagnostic_decoder_matches_trace_through_continuation_boundaries(self):
+        from research.core.simulation.state_diagnostics import SimulationState, iter_gpu_states, first_state_mismatch
+        times = tuple(1767225600+i*60 for i in range(8))
+        symbols = ('BTCUSDT', 'ETHUSDT')
+        values = (100., 102., 99., 103., 98., 104., 101., 100.)
+        prices = torch.tensor([[[value+n*20, value+n*20+1, value+n*20-1, value+n*20]
+                                for value in values] for n in range(2)], device='cuda', dtype=torch.float64)
+        analysis = torch.tensor([[[1., .2], [1., .4], [-1., .3], [-1., .1],
+                                  [1., .2], [1., 0.], [1., .3], [1., .3]]]*2,
+                                device='cuda', dtype=torch.float64)
+        configs = [SymbolConfig(symbol=symbol, allocation_ratio=.5) for symbol in symbols]
+        engine = GPUSimulator()
+        def run(begin, end, trace=None, continuation=None):
+            return engine.evaluate(prices[:,begin:end], analysis[:,begin:end], [[1.]], configs,
+                strategy=target_strategy(), precision=64, record_events=True, trace=trace,
+                continuation=continuation, return_continuation=end != len(times))
+        full_trace = torch.empty((8, 4), device='cuda', dtype=torch.float64)
+        full = run(0, 8, full_trace)
+        plain = run(0, 8)
+        torch.testing.assert_close(full.stats, plain.stats, rtol=0, atol=0)
+        torch.testing.assert_close(full.positions, plain.positions, rtol=0, atol=0)
+        decoded = list(iter_gpu_states(full_trace, times, symbols, 'USDT'))
+        self.assertEqual(decoded[0], SimulationState(times[0], 0,
+            (('BTCUSDT', 0), ('ETHUSDT', 0)), (('USDT', 1000.),)))
+        split_rows, continuation = [], None
+        for begin, end in ((0, 4), (3, 6), (5, 8)):
+            trace = torch.empty((end-begin, 4), device='cuda', dtype=torch.float64)
+            result = run(begin, end, trace, continuation)
+            split_rows.extend(iter_gpu_states(trace, times[begin:end], symbols, 'USDT', start_bar=int(begin != 0)))
+            continuation = result.continuation
+        self.assertEqual([row.timestamp for row in split_rows], list(times))
+        self.assertEqual(len(split_rows), 8)
+        self.assertIsNone(first_state_mismatch(decoded, split_rows))
+        torch.testing.assert_close(result.stats, full.stats, rtol=0, atol=0)
+        torch.testing.assert_close(result.positions, full.positions, rtol=0, atol=0)
+        self.assertEqual(decoded[-1].trade_count, int(full.field('trade_count').item()))
+        self.assertEqual(dict(decoded[-1].wallet_balances)['USDT'], full.field('wallet_balance').item())
+        for index, symbol in enumerate(symbols):
+            self.assertEqual(dict(decoded[-1].positions)[symbol], full.positions[0,index,0].item())
+        for options in (dict(start_bar=2), dict(start_bar=-1)):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                list(iter_gpu_states(full_trace, times, symbols, 'USDT', **options))
+        with self.assertRaisesRegex(ValueError, 'timestamps'):
+            list(iter_gpu_states(full_trace, tuple(reversed(times)), symbols, 'USDT'))
+
     def test_strategy_parameters_quantize_every_symbol_and_protect_shared_mixed_columns(self):
         from dataclasses import replace
         from research.core.simulation.gpu.strategy_precision import quantize_strategy_parameters

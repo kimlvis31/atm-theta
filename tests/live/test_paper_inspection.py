@@ -5,11 +5,13 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import paper_history as paper
+import paper_sampling as sampling
 from live.core.inspection import service
 from live.core.inspection.command import formatReport
 
@@ -321,6 +323,153 @@ class PaperInspectionTests(unittest.TestCase):
         self.assertEqual(output['status'], 'ok')
         self.assertEqual(output['coverage']['observedSamples'], 1)
         self.assertEqual(output['latencies']['stages']['barCloseToReceive']['fullMinuteDelayCount'], 1)
+
+
+class PaperSamplerArchiveTests(unittest.TestCase):
+    """Sampler writes and archive handoffs use mocks, never filesystem files."""
+    def setUp(self):
+        self.paths, self.contents, self.events = {}, {}, []
+        self.directory = mock.MagicMock(spec=Path)
+        self.directory.is_dir.return_value = True
+        self.directory.__truediv__.side_effect = self.path
+        self.directory.glob.return_value = []
+        self.sampler = object.__new__(sampling.PaperSampler)
+        self.sampler.directory = self.directory
+        self.sampler.pid, self.sampler.created = 123, 1
+        self.sampler.symbols = {'BTCUSDT', 'RKLBUSDT'}
+        self.sampler.budget = lambda: 0
+        self.sampler.resources = mock.Mock()
+        self.sampler.resources.sample.return_value = {}
+        self.sampler.archive = mock.Mock()
+        self.sampler.archive.seal.side_effect = lambda path, *args: self.events.append(('seal', path.name))
+        self.sampler.archive.observe.side_effect = lambda path, *args: self.events.append(('observe', path.name))
+        self.sampler.lastPath = self.sampler.lastObserved = None
+        self.sampler.lock = mock.Mock(closed=False)
+
+    def path(self, name):
+        if name not in self.paths:
+            path = mock.MagicMock(spec=Path)
+            path.name = name
+            path.exists.side_effect = lambda: bool(self.contents[name])
+            path.is_file.return_value = True
+            path.is_symlink.return_value = False
+            path.stat.side_effect = lambda: SimpleNamespace(st_size=len(self.contents[name]))
+            stream = path.open.return_value.__enter__.return_value
+            def write(data):
+                self.events.append(('write', name))
+                self.contents[name].extend(data)
+                return len(data)
+            stream.write.side_effect = write
+            stream.flush.side_effect = lambda: self.events.append(('flush', name))
+            stream.fileno.return_value = 123
+            self.paths[name], self.contents[name] = path, bytearray()
+        return self.paths[name]
+
+    def record(self):
+        self.sampler.record(mock.Mock(), outcome='ok', reason='sample', missing=0, completed=1)
+
+    def testUtcMidnightDuringSampleKeepsWritingFileActiveUntilRollover(self):
+        clock = {'now': 86399}
+        def resources(client):
+            clock['now'] += 2
+            return {}
+        self.sampler.resources.sample.side_effect = resources
+        with mock.patch.object(sampling.time, 'time', side_effect=lambda: clock['now']), \
+                mock.patch.object(sampling.os, 'fsync'):
+            self.record()
+            first = self.path('paper_samples_19700101.jsonl')
+            self.assertEqual(clock['now'], 86401)
+            self.sampler.archive.register.assert_not_called()
+            self.sampler.archive.seal.assert_not_called()
+            self.sampler.archive.observe.assert_called_once_with(first, len(self.contents[first.name]))
+            firstRow = json.loads(self.contents[first.name])
+            self.assertEqual(firstRow['observedEpochSeconds'], 86399)
+            clock['now'] = 86430
+            self.record()
+        second = self.path('paper_samples_19700102.jsonl')
+        self.sampler.archive.seal.assert_called_once_with(first, 'normal', 86399)
+        self.assertEqual(self.events, [('write', first.name), ('flush', first.name), ('observe', first.name),
+                                       ('seal', first.name), ('write', second.name), ('flush', second.name),
+                                       ('observe', second.name)])
+        self.assertEqual(json.loads(self.contents[second.name])['observedEpochSeconds'], 86430)
+        self.sampler.archive.register.assert_not_called()
+
+    def testStartupRegistersOnlyClosedOwnedPlainUtcFilesWithTheirOriginalEnd(self):
+        names = ('paper_samples_19700101.jsonl', 'paper_samples_19700102.jsonl',
+                 'paper_samples_19700103.jsonl', 'paper_samples_19701301.jsonl',
+                 'paper_samples_19700101.jsonl.zst', 'other_19700101.jsonl',
+                 'paper_samples_19691231.jsonl', 'paper_samples_19691230.jsonl')
+        paths = [self.path(name) for name in names]
+        self.contents[names[0]].extend(b'old evidence\n')
+        paths[-2].is_symlink.return_value = True
+        paths[-1].is_file.return_value = False
+        self.directory.glob.return_value = paths
+        for now in (86400, 86430):
+            with mock.patch.object(sampling.time, 'time', return_value=now):
+                self.sampler._recoverClosed()
+        self.assertEqual(self.sampler.archive.register.call_args_list, [
+            mock.call(paths[0], 'normal', 86400),
+            mock.call(paths[0], 'normal', 86400)])
+        self.sampler.archive.seal.assert_not_called()
+        self.sampler.archive.observe.assert_not_called()
+        for path in paths:
+            path.open.assert_not_called()
+            path.unlink.assert_not_called()
+            path.stat.assert_not_called()
+
+    def testStartupDisappearingSourceIsRejectedByRegistrationWithoutStoppingSampler(self):
+        from common.logs.archive import Archive
+        old = self.path('paper_samples_19700101.jsonl')
+        old.stat.side_effect = FileNotFoundError('source archived after discovery')
+        self.directory.glob.return_value = [old]
+        runtime = object.__new__(Archive)
+        runtime.closed = runtime._disabled = False
+        runtime._safe = lambda path: path
+        runtime._observed = {}
+        runtime._lock = threading.Lock()
+        runtime._wake = mock.Mock()
+        self.sampler.archive = runtime
+        with mock.patch.object(sampling.time, 'time', return_value=86400):
+            self.sampler._recoverClosed()
+        old.stat.assert_called_once_with()
+        self.assertEqual(runtime._observed, {})
+        self.assertFalse(runtime._disabled)
+        self.assertFalse(runtime.closed)
+        runtime._wake.set.assert_not_called()
+        old.open.assert_not_called()
+        old.unlink.assert_not_called()
+
+    def testConstructorRecoversClosedFilesWhileHoldingSamplerLock(self):
+        old = self.path('paper_samples_19700101.jsonl')
+        self.contents[old.name].extend(b'old evidence\n')
+        self.directory.glob.return_value = [old]
+        lock = self.path('paper_samples.lock').open.return_value
+        root = mock.MagicMock(spec=Path)
+        root.__truediv__.return_value = self.directory
+        fcntl = SimpleNamespace(flock=mock.Mock(), LOCK_EX=1, LOCK_NB=2)
+        def register(*args):
+            fcntl.flock.assert_called_once_with(lock.fileno.return_value, 3)
+        self.sampler.archive.register.side_effect = register
+        self.sampler.archive.status.return_value = {'ready': False, 'totalBytes': 0}
+        with mock.patch.dict(sys.modules, {'fcntl': fcntl}), \
+                mock.patch.object(sampling, 'Path', return_value=root), \
+                mock.patch('common.logs.archive.Archive', return_value=self.sampler.archive), \
+                mock.patch.object(sampling.time, 'time', return_value=86400):
+            sampler = sampling.PaperSampler('/checkout', 123, 1, ['BTCUSDT'], lambda: 0)
+        self.sampler.archive.register.assert_called_once_with(old, 'normal', 86400)
+        self.assertIs(sampler.archive, self.sampler.archive)
+        self.assertIsNone(sampler.lastPath)
+        self.assertIsNone(sampler.lastObserved)
+        lock.close.assert_not_called()
+
+    def testCloseRetainsAppendableFileWithoutRegisteringOrSealingIt(self):
+        self.sampler.lastPath = self.path('paper_samples_19700101.jsonl')
+        self.sampler.lastObserved = 86399
+        self.sampler.close()
+        self.sampler.archive.close.assert_called_once_with()
+        self.sampler.archive.register.assert_not_called()
+        self.sampler.archive.seal.assert_not_called()
+        self.sampler.lock.close.assert_called_once_with()
 
 
 if __name__ == '__main__':

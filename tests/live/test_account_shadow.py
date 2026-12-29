@@ -253,6 +253,29 @@ class AccountShadowTests(unittest.TestCase):
         self.assertTrue(result['seeded'])
         self.assertEqual(result['malformed'], 1)
 
+    def test_native_position_mapping_matches_rest_rows_and_retains_metadata(self):
+        assets, positions = snapshot(quantity=2, entry=100)
+        positions[0].update(positionInitialMargin=20, unrealizedProfit=0)
+        assets[0]['availableBalance'] = 980
+        mappedAssets = {row['asset']: dict(row) for row in assets}
+        row = dict(positions[0])
+        row['quantity'] = row.pop('positionAmt')
+        row['isolatedWalletBalance'] = row.pop('isolatedWallet')
+        row['unrealizedPNL'] = row.pop('unrealizedProfit')
+        mappedPositions = {'OFFLINEUSDT': row}
+        untouched = copy.deepcopy((mappedAssets, mappedPositions))
+        rest, native = AccountShadow(), AccountShadow()
+        rest.compare(assets, positions, virtual=True)
+        native.compare(mappedAssets, mappedPositions, virtual=True)
+        expected = rest.compare(assets, positions, virtual=True, markPrices={'OFFLINEUSDT': 100}, audit=True)
+        result = native.compare(mappedAssets, mappedPositions, virtual=True,
+                                markPrices={'OFFLINEUSDT': 100}, audit=True)
+        self.assertEqual(result, expected)
+        self.assertEqual(result['mismatches'], 0)
+        self.assertEqual(result['notVerified'], 0)
+        self.assertEqual(native._metadata['OFFLINEUSDT'], ('USDT', {'quote': 8}))
+        self.assertEqual((mappedAssets, mappedPositions), untouched)
+
 
 if __name__ == '__main__':
     unittest.main()

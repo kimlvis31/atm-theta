@@ -9,8 +9,10 @@ from time import perf_counter_ns
 import types
 import unittest
 
+from common import diagnostics
 from live.core.trading.paper import account_virtual_server as current
 from paper_accounts import ACCOUNT_IDS
+from test_diagnostics import _channel
 
 
 def baseline():
@@ -36,6 +38,13 @@ def create(module, symbols):
 
 class PaperSpeed(unittest.TestCase):
     def test_paired_replay(self):
+        self.assertIsNone(diagnostics.channel(), 'Run this benchmark with no attached collector')
+        # Existing memory transport acknowledges final packets without files or
+        # IPC. The real producer, worker, aggregation and diagnostic APIs run.
+        channel = _channel()
+        diagnostics.attach(channel, 'TRADEMANAGER')
+        self.addCleanup(lambda: self.assertTrue(diagnostics.detach()))
+        self.assertTrue(diagnostics.enabled())
         symbols = ['T%04dUSDT' % i for i in range(963)]
         pairs = [create(module, symbols) for module in (baseline(), current)]
         bridges = [account._VirtualAccount__shadow for account in pairs[1]]

@@ -505,6 +505,106 @@ class DenseMarketInputTests(unittest.TestCase):
             dense.clear()
 
 
+class SimulationStateDiagnosticsTests(unittest.TestCase):
+    def _runReplay(self, consumer=None):
+        from research.core.simulation.simulation import Simulation
+        ipc = _MemoryIPC(_rows(48))
+        sim = Simulation(str(_PROJECT), 0, ipc, creationTime=_BEGIN, **_configuration(ticks=48))
+        if consumer is not None:
+            sim.setStateDiagnostics(consumer)
+        sim.start()
+        self.assertEqual(sim.getStatus(), 'PROCESSING', sim._Simulation__errorMsg)
+        ipc.respond()
+        _complete(sim, ipc)
+        saves = [payload for _, name, payload in ipc.requests if name == 'saveSimulationData']
+        self.assertEqual(len(saves), 1)
+        self.assertTrue(saves[0]['tradeLogs'])
+        return sim, ipc, saves[0]
+
+    def testCpuStateDiagnosticsMatchLedgerAndPreserveSavedResults(self):
+        from research.core.simulation.state_diagnostics import SimulationState, first_state_mismatch
+        plain, plain_ipc, plain_saved = self._runReplay()
+        rows = []
+        traced, traced_ipc, traced_saved = self._runReplay(rows.append)
+        self.assertEqual(_snapshot(plain, plain_ipc)['state'], _snapshot(traced, traced_ipc)['state'])
+        for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+            self.assertEqual(plain_saved[field], traced_saved[field], field)
+        self.assertEqual(plain.getStateDiagnosticsStatus(),
+                         dict(active=False, delivered_rows=0, error=None))
+        self.assertEqual(traced.getStateDiagnosticsStatus(),
+                         dict(active=True, delivered_rows=48, error=None))
+        times = list(range(_BEGIN, _BEGIN+48*60, 60))
+        self.assertEqual([row.timestamp for row in rows], times)
+        initial = plain_saved['assets']['USDT']['initialWalletBalance']
+        self.assertEqual(rows[0], SimulationState(_BEGIN, 0, ((_SYMBOL, 0),), (('USDT', initial),)))
+        # The ledger is independent evidence of execution time. In particular,
+        # a decision at minute t must not appear in the state until its fill.
+        expected = []
+        for stamp in times:
+            fills = [log for log in plain_saved['tradeLogs'] if log['timestamp'] <= stamp]
+            expected.append(SimulationState(stamp, len(fills),
+                ((_SYMBOL, fills[-1]['totalQuantity'] if fills else 0),),
+                (('USDT', fills[-1]['walletBalance'] if fills else initial),)))
+        self.assertIsNone(first_state_mismatch(expected, rows))
+        self.assertEqual(rows[-1].trade_count, len(plain_saved['tradeLogs']))
+        self.assertEqual(dict(rows[-1].wallet_balances)['USDT'],
+                         plain_saved['simulationSummary']['USDT']['walletBalance_final'])
+
+    def testCpuStateDiagnosticConsumerFailurePreservesResults(self):
+        from contextlib import redirect_stderr
+        plain, plain_ipc, plain_saved = self._runReplay()
+        delivered = []
+        def fail_after_three(row):
+            if len(delivered) == 3:
+                raise RuntimeError('Expected diagnostic consumer failure')
+            delivered.append(row)
+        errors = io.StringIO()
+        with redirect_stderr(errors):
+            failed, failed_ipc, failed_saved = self._runReplay(fail_after_three)
+        self.assertEqual(failed.getStatus(), 'COMPLETED')
+        self.assertEqual(_snapshot(plain, plain_ipc)['state'], _snapshot(failed, failed_ipc)['state'])
+        for field in ('tradeLogs', 'periodicReports', 'simulationSummary'):
+            self.assertEqual(plain_saved[field], failed_saved[field], field)
+        self.assertEqual(len(delivered), 3)
+        self.assertEqual(failed.getStateDiagnosticsStatus(), dict(active=False, delivered_rows=3,
+            error=dict(type='RuntimeError', message='Expected diagnostic consumer failure', timestamp=_BEGIN+180)))
+        self.assertIn('Observation stopped', errors.getvalue())
+        self.assertIn('state history is incomplete', errors.getvalue())
+
+    def testFirstStateMismatchUsesTimeAndNamedFinancialFields(self):
+        from dataclasses import replace
+        from research.core.simulation.state_diagnostics import SimulationState, first_state_mismatch
+        rows = [SimulationState(_BEGIN+i*60, i, (('BTCUSDT', .1*i), ('ETHUSDT', -.2*i)),
+                                (('USDT', 1000.-i), ('USDC', 500.+i))) for i in range(3)]
+        reordered = [replace(row, positions=tuple(reversed(row.positions)),
+                             wallet_balances=tuple(reversed(row.wallet_balances))) for row in rows]
+        self.assertIsNone(first_state_mismatch(iter(rows), iter(reordered)))
+        for field, changed, expected_field, before, after in (
+                ('timestamp', rows[1].timestamp+1, 'timestamp', rows[1].timestamp, rows[1].timestamp+1),
+                ('trade_count', 9, 'trade_count', 1, 9),
+                ('positions', (('ETHUSDT', -.25), ('BTCUSDT', .1)), 'positions.ETHUSDT', -.2, -.25),
+                ('wallet_balances', (('USDC', 501.), ('USDT', 998.5)), 'wallet_balances.USDT', 999., 998.5)):
+            with self.subTest(field=field):
+                changed_rows = [reordered[0], replace(reordered[1], **{field: changed}), reordered[2]]
+                result = first_state_mismatch(rows, changed_rows)
+                self.assertEqual(result, dict(index=1, timestamp=rows[1].timestamp,
+                    field=expected_field, expected=before, observed=after))
+        self.assertEqual(first_state_mismatch(rows, rows[:2]), dict(index=2,
+            timestamp=rows[2].timestamp, field='row', expected=rows[2], observed=None))
+        self.assertEqual(first_state_mismatch(rows[:2], rows), dict(index=2,
+            timestamp=rows[2].timestamp, field='row', expected=None, observed=rows[2]))
+        slightly_changed = [rows[0], replace(rows[1], positions=(('ETHUSDT', -.20001), ('BTCUSDT', .1))), rows[2]]
+        self.assertIsNotNone(first_state_mismatch(rows, slightly_changed))
+        self.assertIsNone(first_state_mismatch(rows, slightly_changed, abs_tol=.00002))
+        self.assertIsNotNone(first_state_mismatch(rows,
+            [rows[0], replace(rows[1], trade_count=2), rows[2]], abs_tol=100))
+        def stop_after_difference():
+            yield rows[0]
+            yield replace(rows[1], trade_count=2)
+            raise AssertionError('Comparison consumed beyond the first difference')
+        self.assertEqual(first_state_mismatch(rows, stop_after_difference())['index'], 1)
+
+
 class SimulationPathsTests(unittest.TestCase):
     def testPartialLimitSettingRunsThroughCpuWorkerAndSavedConfiguration(self):
         from research.core.cli.simulation_input import validate

@@ -11,12 +11,12 @@ from live.core.market_analysis.analyzer_pool import AnalyzerMailbox, AnalyzerPoo
 from common.comm.ipc import _MESSAGETYPE_FARR
 
 
-def idleAnalyzer(name, queues, socketConfig, ready, stop, generation):
+def idleAnalyzer(name, queues, socketConfig, ready, stop, generation, diagnosticsChannel = None):
     ready.set()
     stop.wait()
 
 
-def failedAnalyzer(name, queues, socketConfig, ready, stop, generation):
+def failedAnalyzer(name, queues, socketConfig, ready, stop, generation, diagnosticsChannel = None):
     if name == 'ANALYZER1':
         return
     ready.set()

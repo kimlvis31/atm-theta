@@ -53,6 +53,9 @@ class MemoryPath:
     def __hash__(self):
         return hash(self.path)
 
+    def __truediv__(self, name):
+        return MemoryPath(self.filesystem, self.path+'/'+str(name))
+
     @property
     def name(self):
         return self.path.rsplit('/', 1)[-1]
@@ -62,10 +65,11 @@ class MemoryPath:
         return MemoryPath(self.filesystem, self.path.rsplit('/', 1)[0])
 
     def exists(self):
-        return self.path in self.filesystem.files
+        return self.path in self.filesystem.files or any(
+            name.startswith(self.path+'/') for name in self.filesystem.files)
 
     def is_file(self):
-        return self.exists()
+        return self.path in self.filesystem.files
 
     def is_symlink(self):
         return False
@@ -104,7 +108,8 @@ class MemoryFiles:
 class LogArchiveTests(unittest.TestCase):
     def setUp(self):
         self.files = MemoryFiles()
-        self.db = sqlite3.connect(':memory:')
+        self.databaseURI = 'file:archive-' + str(id(self)) + '?mode=memory&cache=shared'
+        self.db = sqlite3.connect(self.databaseURI, uri=True)
         self.db.row_factory = sqlite3.Row
         self.addCleanup(self.db.close)
         self.runtime = object.__new__(archive.Archive)
@@ -230,6 +235,183 @@ class LogArchiveTests(unittest.TestCase):
         self.assertEqual(row['state'], 'sealed')
         self.assertEqual(row['size'], 6)
         self.assertEqual(row['protected'], 1)
+
+    def testFilenameIndependentRegistrationProtectsOpenPeriodAndThenCompresses(self):
+        payload = b'generic writer evidence\n'
+        path = self.files.put('/repo/logs/live/core/arbitrary-name.data', payload)
+        with mock.patch.object(archive.time, 'time', return_value=50):
+            self.assertTrue(self.runtime.register(path, 'normal', 100, len(payload)))
+            self.runtime._drain(self.db)
+            self.runtime._sealRegistered(self.db)
+            self.runtime.budget = 1
+            self.runtime._maintain(self.db)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.row(path)['state'], 'registered')
+        self.assertEqual(self.row(path)['end'], 100)
+        self.assertEqual(self.row(path)['expires'], 100+7*86400)
+        with mock.patch.object(archive.time, 'time', return_value=100):
+            self.runtime._sealRegistered(self.db)
+        self.assertEqual(self.row(path)['state'], 'sealed')
+        self.runtime._compress(self.db, self.row(path))
+        destination = MemoryPath(self.files, str(path)+'.zst')
+        self.assertFalse(path.exists())
+        self.assertEqual(archive.decompress_bytes(self.files.files[str(destination)]['data']), payload)
+
+    def testRegistrationSurvivesRestartWithoutFilenameInferenceOrPendingUpdates(self):
+        path = self.files.put('/repo/logs/live/core/opaque.bin', b'persisted evidence')
+        self.runtime.register(path, 'abnormal', 200, protected=True)
+        self.runtime._drain(self.db)
+        restarted = object.__new__(archive.Archive)
+        restarted.__dict__.update(self.runtime.__dict__)
+        restarted.owner = '456:restart'
+        restarted._observed = {}
+        restarted._sealed = queue.Queue(maxsize=256)
+        restarted._initialize()
+        with mock.patch.object(archive.time, 'time', return_value=199):
+            restarted._sealRegistered(self.db)
+        self.assertEqual(self.row(path)['state'], 'registered')
+        with mock.patch.object(archive.time, 'time', return_value=200):
+            restarted._sealRegistered(self.db)
+        row = self.row(path)
+        self.assertEqual((row['state'], row['kind'], row['end'], row['protected']),
+                         ('sealed', 'abnormal', 200, 1))
+        restarted._compress(self.db, row)
+        destination = MemoryPath(self.files, str(path)+'.zst')
+        self.assertEqual(self.row(destination)['protected'], 1)
+        self.assertEqual(archive.decompress_bytes(self.files.files[str(destination)]['data']), b'persisted evidence')
+
+    def testInventoryLeavesUnregisteredToolNamesUnknownAndProtectsChangedRegistration(self):
+        legacy = self.files.put('/repo/logs/live/core/paper_samples_20000101.jsonl', b'legacy evidence')
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'initial')
+        self.runtime.register(path, 'normal', 100)
+        self.runtime._drain(self.db)
+        self.files.put(str(path), b'replacement evidence')
+        self.runtime.root = MemoryPath(self.files, '/repo/logs')
+        with mock.patch.object(archive.os, 'walk', return_value=[
+                ('/repo/logs/live/core', [], [legacy.name, path.name])]):
+            self.runtime._inventory(self.db)
+        with mock.patch.object(archive.time, 'time', return_value=100+100*86400):
+            self.runtime._sealRegistered(self.db)
+            self.runtime.budget = 1
+            self.runtime._maintain(self.db)
+        self.assertEqual(self.row(legacy)['state'], 'unknown')
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertEqual(self.row(path)['size'], len(b'replacement evidence'))
+        self.assertTrue(legacy.exists())
+        self.assertTrue(path.exists())
+
+    def testReplacementBeforeRegistrationDrainStaysUnknownAndCannotExpire(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'old')
+        self.runtime.register(path, 'trace', 100)
+        self.files.put(str(path), b'new writer evidence')
+        self.runtime._drain(self.db)
+        with mock.patch.object(archive.time, 'time', return_value=100+100*86400):
+            self.runtime._sealRegistered(self.db)
+            self.runtime.budget = 1
+            self.runtime._maintain(self.db)
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertEqual(self.row(path)['size'], len(b'new writer evidence'))
+        self.assertEqual(self.files.files[str(path)]['data'], b'new writer evidence')
+
+    def testReplacementAfterRegistrationStaysUnknownAtClosingTime(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'original')
+        self.runtime.register(path, 'normal', 100)
+        self.runtime._drain(self.db)
+        replacement = self.files.put(str(path), b'replacement evidence')
+        with mock.patch.object(archive.time, 'time', return_value=100):
+            self.runtime._sealRegistered(self.db)
+            self.runtime.budget = 1
+            self.runtime._maintain(self.db)
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertEqual(self.row(path)['ino'], replacement.stat().st_ino)
+        self.assertTrue(path.exists())
+        self.assertFalse(MemoryPath(self.files, str(path)+'.zst').exists())
+
+    def testObservationsPreservePendingAndPersistedRegistrationUntilClosing(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'a')
+        with mock.patch.object(archive.time, 'time', return_value=50):
+            self.runtime.register(path, 'series', 100, protected=True)
+            self.files.files[str(path)]['data'] = b'ab'
+            self.files.files[str(path)]['mtime'] += 1
+            self.runtime.observe(path, 2)
+            self.runtime._drain(self.db)
+            self.assertEqual(self.row(path)['size'], 2)
+            self.files.files[str(path)]['data'] = b'abc'
+            self.files.files[str(path)]['mtime'] += 1
+            self.runtime.observe(path, 3)
+            self.runtime._drain(self.db)
+            self.runtime._sealRegistered(self.db)
+        row = self.row(path)
+        self.assertEqual((row['state'], row['kind'], row['end'], row['size'], row['protected']),
+                         ('registered', 'series', 100, 3, 1))
+        with mock.patch.object(archive.time, 'time', return_value=100):
+            self.runtime._sealRegistered(self.db)
+        self.assertEqual(self.row(path)['state'], 'sealed')
+
+    def testObservationAfterClosingCannotDeclareChangedFileClosed(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'a')
+        self.runtime.register(path, 'normal', 100)
+        self.runtime._drain(self.db)
+        self.files.files[str(path)]['data'] = b'late append'
+        self.files.files[str(path)]['mtime'] += 1
+        with mock.patch.object(archive.time, 'time', return_value=100):
+            self.runtime.observe(path)
+            self.runtime._drain(self.db)
+            self.runtime._sealRegistered(self.db)
+        self.assertEqual(self.row(path)['state'], 'unknown')
+        self.assertTrue(path.exists())
+
+    def testExplicitSealOverridesRegistrationAndLateRegistrationCannotReactivateIt(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'closed evidence')
+        self.runtime.register(path, 'normal', 200)
+        self.runtime.seal(path, 'abnormal', 100, protected=True)
+        self.runtime._drain(self.db)
+        self.runtime.register(path, 'normal', 300)
+        self.runtime._drain(self.db)
+        row = self.row(path)
+        self.assertEqual((row['state'], row['kind'], row['end'], row['protected']),
+                         ('sealed', 'abnormal', 100, 1))
+
+    def testRegistrationClosureLocksOutConcurrentReregistrationAndSeal(self):
+        path = self.files.put('/repo/logs/live/core/opaque.data', b'closed evidence')
+        self.runtime.register(path, 'normal', 100)
+        self.runtime._drain(self.db)
+        second = sqlite3.connect(self.databaseURI, uri=True)
+        self.addCleanup(second.close)
+        same = self.runtime._same
+        attempts = []
+        def checkUnderLock(candidate, row):
+            for state, end in (('registered', 300), ('sealed', 150)):
+                try:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, 'locked'):
+                        second.execute('UPDATE files SET state=?,end=? WHERE path=?', (state, end, str(path)))
+                    attempts.append(state)
+                finally:
+                    second.rollback()
+            return same(candidate, row)
+        with mock.patch.object(archive.time, 'time', return_value=100), \
+                mock.patch.object(self.runtime, '_same', side_effect=checkUnderLock):
+            self.runtime._sealRegistered(self.db)
+        self.assertEqual(attempts, ['registered', 'sealed'])
+        self.assertEqual((self.row(path)['state'], self.row(path)['end']), ('sealed', 100))
+
+    def testRegisteredRetentionUsesClosingTimeAndNeverOverwritesExistingArchive(self):
+        payload = b'original closed evidence'
+        path = self.files.put('/repo/logs/live/core/opaque.data', payload)
+        destination = self.files.put(str(path)+'.zst', b'previous archive evidence')
+        self.runtime.settings['retentionDays'] = 2
+        self.runtime.register(path, 'normal', 100)
+        self.runtime._drain(self.db)
+        with mock.patch.object(archive.time, 'time', return_value=100):
+            self.runtime._sealRegistered(self.db)
+            self.runtime._compress(self.db, self.row(path))
+        self.assertEqual(self.files.files[str(path)]['data'], payload)
+        self.assertEqual(self.files.files[str(destination)]['data'], b'previous archive evidence')
+        self.assertEqual(self.row(path)['expires'], 100+2*86400)
+        with mock.patch.object(archive.time, 'time', return_value=100+2*86400+1):
+            self.runtime._maintain(self.db)
+        self.assertFalse(path.exists())
+        self.assertTrue(destination.exists())
 
     def testInterruptedCompressionKeepsOriginalRecoverable(self):
         source = self.register('today.1.log', b'a'*100000)

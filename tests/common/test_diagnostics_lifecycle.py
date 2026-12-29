@@ -177,21 +177,27 @@ class DiagnosticsEntrypointTests(unittest.TestCase):
                 attach.assert_called_once_with(channel, 'TRADEMANAGER')
                 self.assertEqual(calls, ['diagnostics', 'log'])
 
-    def testCustomAnalyzerTargetKeepsItsExistingSignature(self):
-        from live.core.market_analysis.analyzer_pool import AnalyzerMailbox, AnalyzerPool
-        def customTarget(name, queues, socket, ready, stop, generation):
+    def testEveryAnalyzerTargetReceivesTheDiagnosticsChannelIncludingNone(self):
+        from live.core.market_analysis.analyzer_pool import AnalyzerMailbox, AnalyzerPool, analyzerProcess
+        def customTarget(name, queues, socket, ready, stop, generation, diagnosticsChannel = None):
             pass
-        context = mock.Mock()
-        child = context.Process.return_value
-        child.pid = 123
-        mailbox = mock.Mock(spec = AnalyzerMailbox)
-        mailbox.activate.return_value = 1
-        with mock.patch('common.diagnostics.channel', return_value = SimpleNamespace(settings = {'shutdownTimeout_s': 3})):
-            pool = AnalyzerPool({'ANALYZER0': mailbox}, {}, processTarget = customTarget)
-        pool.context = context
-        pool._spawn('ANALYZER0')
-        self.assertEqual(context.Process.call_args.kwargs['kwargs'], {})
-        child.start.assert_called_once()
+        channel = SimpleNamespace(settings = {'shutdownTimeout_s': 3})
+        for target in (analyzerProcess, customTarget):
+            for supplied in (channel, None):
+                with self.subTest(target = target.__name__, enabled = supplied is not None):
+                    context = mock.Mock()
+                    child = context.Process.return_value
+                    child.pid = 123
+                    mailbox = mock.Mock(spec = AnalyzerMailbox)
+                    mailbox.activate.return_value = 1
+                    with mock.patch('common.diagnostics.channel', return_value = supplied):
+                        pool = AnalyzerPool({'ANALYZER0': mailbox}, {}, processTarget = target)
+                    pool.context = context
+                    pool._spawn('ANALYZER0')
+                    parameters = context.Process.call_args.kwargs
+                    self.assertIs(parameters['target'], target)
+                    self.assertEqual(parameters['kwargs'], {'diagnosticsChannel': supplied})
+                    child.start.assert_called_once()
 
 
 class AdaptiveResourceTests(unittest.TestCase):

@@ -26,202 +26,89 @@ with mock.patch.object(sys, 'path', [str(PROJECT), *sys.path]):
     exchange_module = importlib.import_module('scripts.live.two_symbol_monitor.exchange')
     watch_module = importlib.import_module('scripts.live.two_symbol_monitor.watch')
 
-from live.core.cli import monitor
 from live.core.cli.commands import LiveCommands
-
-
-def _status(status='INACTIVE', **changes):
-    row = {'id': 'MyAccount', 'virtual': False, 'tradeStatus': False, 'status': status}
-    row.update(changes)
-    return {'result': True, 'items': [row]}
-
-
-class _Pipe:
-    def __init__(self):
-        self.parts = []
-        self.closed = False
-
-    def write(self, value):
-        if self.closed:
-            raise BrokenPipeError('synthetic-private-value')
-        self.parts.append(value)
-        return len(value)
-
-    def flush(self):
-        if self.closed:
-            raise BrokenPipeError('synthetic-private-value')
-
-    def close(self):
-        self.closed = True
 
 
 class TwoSymbolOfficialCLITests(unittest.TestCase):
     def console(self):
         return SimpleNamespace(
             pathProject=PROJECT, clock=lambda: 100,
-            input=SimpleNamespace(isatty=lambda: True), output=SimpleNamespace(isatty=lambda: True),
             _commands=queue.Queue(), _closed=threading.Event(), _shutdownRequested=threading.Event(),
             notify=mock.Mock(), show=mock.Mock(), request=mock.Mock(return_value=True))
 
-    def started(self):
-        console = self.console()
-        launch = monitor.MonitorLaunch(console)
-        child = SimpleNamespace(stdin=_Pipe(), stdout=io.StringIO(), poll=mock.Mock(return_value=None))
-        with mock.patch.object(monitor.subprocess, 'Popen', return_value=child) as popen, \
-                mock.patch.object(monitor.threading, 'Thread'):
-            launch.start('synthetic-password')
-        return console, launch, child, popen
+    def testRemovedCommandsAreAbsentFromHelpAndAccountCompletion(self):
+        role = LiveCommands(self.console())
+        self.assertNotIn('start-two-symbol', role.help)
+        self.assertNotIn('stop-two-symbol', role.help)
+        account = role.completions['account']
+        self.assertNotIn('start-two-symbol', account)
+        self.assertNotIn('stop-two-symbol', account)
+        self.assertIn('generate-aaf', role.help)
+        self.assertIn('activate-aaf', role.help)
+        self.assertIn('generate-aaf', account)
+        self.assertIn('activate-aaf', account)
+        from common.cli.console import CoreConsole
+        console = CoreConsole.__new__(CoreConsole)
+        console.role = role
+        console.notify = mock.Mock()
+        console._execute('help')
+        help_text = console.notify.call_args.args[0]
+        self.assertIn('account generate-aaf ID', help_text)
+        self.assertIn('account activate-aaf ID [--register]', help_text)
+        self.assertNotIn('start-two-symbol', help_text)
+        self.assertNotIn('stop-two-symbol', help_text)
 
-    def testInteractiveCommandQueuesOnlyPrivateTokenAndDispatchesOnce(self):
-        console = self.console()
-        role = LiveCommands(console)
-        prompts = []
-        async def ask(label, **options):
-            prompts.append(options)
-            return 'synthetic-password'
-        with mock.patch.object(role.monitor, 'start') as start:
-            self.assertTrue(asyncio.run(role.readCommand('account start-two-symbol', ask)))
-            start.assert_not_called()
-            kind, token = console._commands.get_nowait()
-            self.assertEqual(kind, 'live-launch')
-            self.assertNotIn('synthetic-password', repr(token))
-            role.dispatchLaunch(token)
-            start.assert_called_once_with('synthetic-password')
-            with self.assertRaises(ValueError):
-                role.dispatchLaunch(token)
-        self.assertEqual(prompts, [{'secret': True}])
-        console.request.assert_not_called()
-        self.assertNotIn('synthetic-password', str(console.notify.call_args_list))
-
-    def testCommandArgumentsNeverBecomePasswordAndNoninteractiveExecuteIsRejected(self):
+    def testRemovedCommandsPassThroughInputAndAreRejectedByExecute(self):
         console = self.console()
         role = LiveCommands(console)
         async def ask(*args, **kwargs):
-            self.fail('Password prompt must not accept command arguments')
-        self.assertTrue(asyncio.run(role.readCommand('account start-two-symbol synthetic-private-value', ask)))
+            self.fail('Removed command must not prompt')
+        for command in ('account start-two-symbol', 'account stop-two-symbol'):
+            self.assertFalse(asyncio.run(role.readCommand(command, ask)))
+            with self.assertRaises(ValueError):
+                role.execute('account', command.split()[1:])
         self.assertTrue(console._commands.empty())
-        with self.assertRaises(ValueError):
-            role.execute('account', ['start-two-symbol'])
-        self.assertNotIn('synthetic-private-value', str(console.notify.call_args_list))
+        console.request.assert_not_called()
 
-    def testHiddenPromptRejectsNonTTYAndDoesNotReserveASecondWorker(self):
+    def testOrdinaryAAFGenerationAndActivationRemainInteractive(self):
         console = self.console()
-        launch = monitor.MonitorLaunch(console)
-        prompts = []
-        submitted = []
+        role = LiveCommands(console)
         async def ask(label, **options):
-            prompts.append(options)
-            return 'synthetic-password'
-        asyncio.run(launch.prompt(ask, lambda password: submitted.append(password) or True))
-        self.assertEqual(prompts, [{'secret': True}])
-        self.assertEqual(submitted, ['synthetic-password'])
-        asyncio.run(launch.prompt(ask, lambda password: self.fail('Second submission was allowed')))
-        self.assertEqual(len(prompts), 1)
-        other = monitor.MonitorLaunch(self.console())
-        other.console.input = SimpleNamespace(isatty=lambda: False)
-        asyncio.run(other.prompt(ask, lambda password: self.fail('Non-TTY submission was allowed')))
-        self.assertEqual(len(prompts), 1)
-
-    def testPrivatePipeDoesNotDispatchEngineRequestBeforeREADY(self):
-        console, launch, child, popen = self.started()
-        console.request.assert_not_called()
-        launch.process(100)
-        console.request.assert_not_called()
-        arguments = popen.call_args.args[0]
-        self.assertEqual(arguments[1:], ['-B', '-m', 'scripts.live.two_symbol_monitor', '--cli-worker'])
-        self.assertNotIn('synthetic-password', repr(arguments))
-        self.assertEqual(popen.call_args.kwargs['cwd'], str(PROJECT))
-        self.assertEqual(json.loads(child.stdin.parts[0]), {'password': 'synthetic-password'})
+            return 'yes'
+        with mock.patch('live.core.cli.commands.generatePrompt', new=mock.AsyncMock()) as generate:
+            self.assertTrue(asyncio.run(role.readCommand('account generate-aaf MyAccount', ask)))
+            generate.assert_awaited_once_with(PROJECT, 'MyAccount', ask, console.notify)
+        with mock.patch('live.core.cli.commands.readAAF', return_value={'encryption': {}, 'apiKey': 'encrypted', 'secretKey': 'encrypted'}):
+            async def activation_ask(label, **options):
+                if label.startswith('Activation password'):
+                    return 'synthetic-password'
+                return 'yes'
+            self.assertTrue(asyncio.run(role.readCommand('account activate-aaf MyAccount', activation_ask)))
+        kind, token = console._commands.get_nowait()
+        self.assertEqual(kind, 'live-launch')
+        self.assertNotIn('synthetic-password', repr(token))
         self.assertNotIn('synthetic-password', str(console.notify.call_args_list))
+        role.dispatchLaunch(token)
+        request = console.request.call_args
+        self.assertEqual(request.args[1], 'activateAccountAAF')
+        self.assertEqual(request.args[2]['localID'], 'MyAccount')
+        self.assertEqual(request.args[2]['password'], 'synthetic-password')
+        self.assertTrue(request.kwargs['sensitive'])
 
-    def testRegistrationAndExistingActivationUseOfficialRoutesAndOnlyRegistrationUID(self):
-        for existing in (False, True):
-            with self.subTest(existing=existing):
-                console, launch, child, _ = self.started()
-                launch._messages.put('READY')
-                launch.process(100)
-                request = console.request.call_args
-                self.assertEqual(request.args[1:3], ('getLiveStatus', {'section': 'account', 'code': 'MyAccount'}))
-                before = request.args[3]
-                with mock.patch.object(monitor, '_read_uid', return_value=123), \
-                        mock.patch.object(monitor, 'readAAF', return_value={'encryption': {}, 'apiKey': 'encrypted', 'secretKey': 'encrypted'}):
-                    before(_status() if existing else {'result': True, 'items': []})
-                activation = console.request.call_args
-                self.assertEqual(activation.args[1], 'activateAccountAAF')
-                self.assertEqual(activation.args[2]['localID'], 'MyAccount')
-                self.assertEqual('uid' in activation.args[2], not existing)
-                if not existing:
-                    self.assertEqual(activation.args[2]['uid'], 123)
-                self.assertEqual(child.stdin.parts[-1], child.stdin.parts[0])
-                activation.args[3]({'result': True, 'failType': None})
-                self.assertEqual(console.request.call_args.args[1], 'getLiveStatus')
-                console.request.call_args.args[3](_status('ACTIVE'))
-                self.assertEqual(child.stdin.parts[-1], 'ACTIVE\n')
-                self.assertEqual(launch.phase, 'running')
-                self.assertNotIn('synthetic-password', str(console.notify.call_args_list))
-
-    def testWrongAccountTypeIdentityMasterOrAmbiguousStatusCannotActivate(self):
-        invalid = (_status(virtual=True), _status(id='Other'), _status(tradeStatus=True),
-                   _status('UNKNOWN'), {'result': True, 'items': _status()['items'] * 2},
-                   {'result': False, 'items': []})
-        for status in invalid:
-            with self.subTest(status=status):
-                console, launch, child, _ = self.started()
-                launch.phase = 'before'
-                with mock.patch.object(monitor, 'readAAF') as aaf:
-                    launch._before_activation(status)
-                aaf.assert_not_called()
-                console.request.assert_not_called()
-                self.assertTrue(child.stdin.closed)
-                self.assertNotIn('ACTIVE\n', child.stdin.parts)
-
-    def testWrongActiveConfirmationDoesNotReleaseWorker(self):
-        for result in (_status('INACTIVE'), _status('ACTIVE', tradeStatus=True),
-                       _status('ACTIVE', id='Wrong'), _status('ACTIVE', virtual=True)):
-            with self.subTest(result=result):
-                console, launch, child, _ = self.started()
-                launch.phase = 'after'
-                launch._after_activation(result)
-                self.assertNotIn('ACTIVE\n', child.stdin.parts)
-                self.assertTrue(child.stdin.closed)
-
-    def testUncertainActivationAndRawWorkerExceptionsAreSanitized(self):
-        console, launch, child, _ = self.started()
-        launch.phase = 'activating'
-        launch._activated({'result': False, 'failType': 'synthetic-private-value', 'url': 'signed-secret'})
-        console.request.assert_not_called()
-        self.assertTrue(child.stdin.closed)
-        self.assertNotIn('synthetic-private-value', str(console.notify.call_args_list))
-        self.assertNotIn('signed-secret', str(console.notify.call_args_list))
-        console, launch, child, _ = self.started()
-        launch._messages.put('synthetic-private-value signed-secret')
-        launch.process(100)
-        self.assertTrue(child.stdin.closed)
-        self.assertNotIn('synthetic-private-value', str(console.notify.call_args_list))
-        self.assertNotIn('signed-secret', str(console.notify.call_args_list))
-
-    def testUIDReadFailureNeverActivatesAndNeverLeaksItsException(self):
-        console, launch, child, _ = self.started()
-        launch.phase = 'before'
-        with mock.patch.object(monitor, '_read_uid', side_effect=ValueError('synthetic-private-value')), \
-                mock.patch.object(monitor, 'readAAF') as aaf:
-            launch._before_activation(_status())
-        aaf.assert_not_called()
-        console.request.assert_not_called()
-        self.assertTrue(child.stdin.closed)
-        self.assertNotIn('synthetic-private-value', str(console.notify.call_args_list))
-
-    def testStopKeepsRiskOutputReaderAndPrintsOFFConfirmation(self):
-        console, launch, child, _ = self.started()
-        launch.stop()
-        self.assertTrue(child.stdin.closed)
-        self.assertFalse(child.stdout.closed)
-        launch._messages.put('EMERGENCY_MASTER_OFF_CONFIRMED')
-        launch._messages.put('UNRESOLVED_RISK_POSITIONS_AND_ORDERS_REQUIRE_REVIEW')
-        launch.process(100)
-        self.assertIn('EMERGENCY_MASTER_OFF_CONFIRMED', str(console.notify.call_args_list))
-        self.assertIn('UNRESOLVED_RISK_POSITIONS_AND_ORDERS_REQUIRE_REVIEW', str(console.notify.call_args_list))
-
+    def testExitStillReachesConsoleShutdownPath(self):
+        from common.cli.console import CoreConsole
+        console = CoreConsole.__new__(CoreConsole)
+        role = LiveCommands(self.console())
+        async def ask(*args, **kwargs):
+            self.fail('Exit commands must not be consumed as live input')
+        console._shutdownRequested = threading.Event()
+        console.role = role
+        console.notify = mock.Mock()
+        for command in ('exit', 'quit'):
+            self.assertFalse(asyncio.run(role.readCommand(command, ask)))
+            console._execute(command)
+            self.assertTrue(console._shutdownRequested.is_set())
+            console._shutdownRequested.clear()
 
 class TwoSymbolWorkerBoundaryTests(unittest.TestCase):
     def worker(self, *, existing, bad_uid=False, acknowledgment='ACTIVE'):

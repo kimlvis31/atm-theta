@@ -411,6 +411,24 @@ class GeneralDiagnosticsTests(unittest.TestCase):
             state.clear()
             self.addCleanup(lambda target=state, saved=original: (target.clear(), target.update(saved)))
 
+    def test_shared_comparison_report_rejects_private_values_and_unknown_classifications(self):
+        from live.core.trading.accounts.account_diagnostics import comparisonReport, publishComparison
+        report = dict(status='mismatch', compared=2, mismatches=1, missing=0,
+            maxAbsError=987654321, reasons=[dict(account='PRIVATE_ACCOUNT')],
+            reasonCounts={'quantity:value-mismatch': 1, 'PRIVATE_REASON': 1,
+                          'walletBalance:value-mismatch': -1},
+            coverage={'position.quantity': {'compared': 1, 'notVerified': 0, 'PRIVATE_VALUE': 987654321},
+                      'PRIVATE_POSITION': {'compared': 1}})
+        safe = comparisonReport(report)
+        self.assertEqual(safe['reasonCounts'], {'quantity:value-mismatch': 1})
+        self.assertEqual(safe['coverage'], {'position.quantity': {'compared': 1, 'notVerified': 0}})
+        self.assertNotIn('maxAbsError', safe)
+        self.assertNotIn('reasons', safe)
+        publishComparison(safe, worker='opaque-worker')
+        for forbidden in ('PRIVATE_ACCOUNT', 'PRIVATE_REASON', 'PRIVATE_POSITION', 'PRIVATE_VALUE', '987654321'):
+            self.assertNotIn(forbidden, repr((safe, self.calls)))
+        self.assertTrue(all(tags['worker'] == 'opaque-worker' for _, _, tags in self.calls))
+
     def test_tm_queue_decision_trace_distinguishes_analyses_without_account_export(self):
         analysis = {'OPENTIME': 1800000000}
         paper_timing.receive(analysis, SYMBOL, 1, False, 'CUSTOM_ANALYSIS')

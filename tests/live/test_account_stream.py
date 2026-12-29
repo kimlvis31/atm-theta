@@ -236,6 +236,39 @@ class AccountStreamTests(unittest.TestCase):
         shadow.compare.return_value = {'mismatches': 0}
         return AccountShadowStream('OFFLINEKEY', shadow=shadow, **kwargs), shadow
 
+    def test_real_stream_common_latency_and_duplicate_deltas_are_observational(self):
+        wall = [1.010]
+        stream = AccountShadowStream('PRIVATE_KEY', wallClock=lambda: wall[0])
+        stream._connected = True
+        stream._gap('connected')
+        with patch('common.diagnostics.enabled', return_value=True), \
+             patch('common.diagnostics.observe') as observe, \
+             patch('common.diagnostics.incident'), patch('common.diagnostics.recover'):
+            stream.submitSnapshot(SNAPSHOT, 1011, 1012)
+            stream._drain()
+            wall[0] = 1.025
+            event = {'e': 'ACCOUNT_UPDATE', 'E': 1020, 'T': 1020,
+                     'a': {'B': [{'a': 'USDT', 'wb': '101', 'cw': '101'}], 'P': []}}
+            socket = types.SimpleNamespace(recv=lambda **kwargs: json.dumps(event))
+            stream._receive(socket)
+            stream._receive(socket)
+            stream._drain()
+            following = deepcopy(SNAPSHOT)
+            following['assets'][0].update(walletBalance='101', crossWalletBalance='101')
+            for request in (1026, 1030):
+                stream.submitSnapshot(following, request, request+1)
+                stream._drain()
+        latencies = [call.args[1] for call in observe.call_args_list
+                     if call.args[0] == 'account_stream_event_latency_ms']
+        duplicates = [call.args[1] for call in observe.call_args_list
+                      if call.args[0] == 'account_stream_comparison_rows' and call.kwargs.get('stage') == 'duplicates']
+        self.assertEqual(latencies, [5.0, 5.0])
+        self.assertEqual(duplicates, [1])
+        self.assertEqual(stream.diagnostics()['comparison']['mismatches'], 0)
+        self.assertEqual(stream.diagnostics()['comparison']['missing'], 0)
+        self.assertEqual(stream.diagnostics()['timings']['eventLatency']['samples'], 2)
+        self.assertNotIn('PRIVATE_KEY', repr(observe.call_args_list))
+
     def test_default_and_unknown_account_never_start(self):
         manager, client = manager_fixture(manager_class())
         with patch.object(AccountShadowStream, 'start') as start:

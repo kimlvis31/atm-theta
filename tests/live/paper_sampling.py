@@ -253,9 +253,29 @@ class PaperSampler:
             self.budget = lambda: (self.archive.status()['totalBytes'] if self.archive.status()['ready'] else initialBytes)
             self.lastPath = None
             self.lastObserved = None
+            self._recoverClosed()
         except BaseException:
+            if hasattr(self, 'archive'):
+                self.archive.close()
             self.lock.close()
             raise
+
+    def _recoverClosed(self):
+        """Hand only this sampler's closed UTC files to the generic archive."""
+        now = time.time()
+        for path in self.directory.glob('paper_samples_*.jsonl'):
+            match = re.fullmatch(r'paper_samples_(\d{8})\.jsonl', path.name)
+            if match is None or path.is_symlink() or not path.is_file():
+                continue
+            try:
+                day = datetime.strptime(match[1], '%Y%m%d').replace(tzinfo = timezone.utc)
+            except ValueError:
+                continue
+            end = day.timestamp() + 86400
+            if end <= now:
+                # The archive captures size and identity together, and safely
+                # rejects a source already removed by another archive worker.
+                self.archive.register(path, 'normal', end)
 
     def record(self, client, *, outcome, reason, missing, completed, elapsed=None,
                analyzer=None, diagnostic=None, measurement=None):
@@ -303,6 +323,9 @@ class PaperSampler:
             stream.flush()
             os.fsync(stream.fileno())
         if archive is not None:
+            # Keep a writing file active even when a sample begun before UTC
+            # midnight finishes afterwards. Rollover seals it after the write;
+            # startup registration above recovers closed days after a restart.
             archive.observe(path, size + len(encoded))
             self.lastPath, self.lastObserved = path, observed
 
@@ -310,7 +333,7 @@ class PaperSampler:
         archive = getattr(self, 'archive', None)
         if archive is not None:
             # Today's UTC file remains appendable by a subsequent sampler.
-            # The next rollover/startup seals it after its UTC day has closed.
+            # Rollover seals it; startup registers only already closed UTC days.
             archive.close()
         if not self.lock.closed:
             self.lock.close()
