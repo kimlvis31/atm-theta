@@ -1,4 +1,5 @@
 """Research simulation lifecycle, data preparation and analysis orchestration."""
+from common.trade_strat.contracts import usesTargetExposure, getConfiguredStrategyName
 from .gpu_replay import Simulation as SimulationGPUReplay
 from .account import Simulation as SimulationAccount
 from .orders import Simulation as SimulationOrders
@@ -223,9 +224,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
                 active_configurations = {definition['tradeConfigurationCode'] for definition in self.__positions_def.values()}
                 for code in active_configurations:
                     configuration = self.__tradeConfigurations[code]
-                    name = configuration.get('strategyType', 'tef')
-                    if name == 'tef':
-                        name = configuration['teff_functionType']
+                    name = getConfiguredStrategyName(configuration)
                     require_strategy_precision(registry.resolve(name).build(self.path_project), self.__precision)
             except Exception as error:
                 self.__raiseSimulationError(errorCause='GPU_PRECISION_ERROR: ' + str(error))
@@ -801,7 +800,7 @@ class Simulation(SimulationGPUReplay, SimulationAccount, SimulationOrders, Simul
             #---[3-1-4]: OCR & Trade Handlers Clearing
             for symbol, position in positions.items():
                 ocr = position['_orderCreationRequest']
-                if ocr is not None and ocr['result'] is None and ocr.get('strategyID') in (None, 'tef'):
+                if ocr is not None and ocr['result'] is None and usesTargetExposure(ocr.get('strategyID')):
                     func_rOrder(orderCode = ocr['orderCode'])
                     position['_orderCreationRequest'] = None
                 position['_tradeHandlers'].clear()

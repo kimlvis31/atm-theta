@@ -25,8 +25,8 @@ def financial_input_layout(strategy,symbols,parameter_symbols=1):
                 parameter_total += len(params)
             offset = seen[key]
             parameter_offsets.append(offset)
-            if component.name=='example_momentum':
-                positive.update(offset+index for index,column in enumerate(params) if column==1)
+            positive.update(offset+index for index,column in enumerate(params)
+                            if column in component.positive_parameter_indices)
         else:parameter_offsets.append(-1)
         feature_offsets.append(feature_total)
         feature_counts.append(len(features))
@@ -69,7 +69,7 @@ def pack_financial_inputs(layout,candidates,analysis,*,device,dtype=None):
     if parameters.numel() and not bool(torch.isfinite(parameters).all()):
         raise ValueError('Financial parameters must be finite engine-precision values')
     if layout['positive_parameters'] and not bool((parameters[:,list(layout['positive_parameters'])]>0).all()):
-        raise ValueError('Momentum financial quantity must be positive')
+        raise ValueError('Declared positive financial parameters must be positive')
     for symbol,indices in enumerate(layout['feature_indices']):
         if indices:
             begin = bars*layout['feature_offsets'][symbol]

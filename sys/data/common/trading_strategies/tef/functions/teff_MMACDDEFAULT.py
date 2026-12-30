@@ -5,6 +5,7 @@ FUNCTION MODEL: MMACDDEFAULT (Multi-Moving Average Convergence & Divergence Defa
 """
 
 ANALYSIS_HISTORY_SIZE = 1440
+REQUIRED_ANALYSIS_INPUTS = ('0_MMACD_MSDELTAABSMAREL',)
 
 DESCRIPTOR = [{'name': 'alpha',             'defaultValue': 1.0000,   'isAcceptable': lambda x: (( 0.0001 <= x)   and (x <= 5.0000)),   'str_to_val': lambda x: round(float(x), 4), 'val_to_str': lambda x: f"{x:.4f}"},
               {'name': 'beta',              'defaultValue': 1.00,     'isAcceptable': lambda x: (( 1.00   <= x)   and (x <= 10.00)),    'str_to_val': lambda x: round(float(x), 2), 'val_to_str': lambda x: f"{x:.2f}"},

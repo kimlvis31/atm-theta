@@ -12,7 +12,7 @@ import unittest
 
 import torch
 
-from research.core.simulation.gpu.tef import ScalarTEF, TEF_NAMES, _feature
+from research.core.simulation.gpu.tef import ScalarTEF, _feature
 from research.core.simulation.gpu.strategy_registry import load_registry
 from research.core.simulation.gpu.strategy_precision import require_strategy_precision
 from research.core.simulation.gpu.runtime import compile_kernel
@@ -20,6 +20,19 @@ from research.core.simulation.gpu.runtime import compile_kernel
 
 _PROJECT = Path(__file__).resolve().parents[2]
 _ROOT = _PROJECT / 'sys/data/common/trading_strategies/tef/functions'
+
+
+def _installed_tef_names():
+    path = _ROOT.parent / 'gpu.py'
+    if not path.is_file():
+        return ()
+    spec = importlib.util.spec_from_file_location('_tef_gpu_declarations_reference', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.TEF_NAMES
+
+
+TEF_NAMES = _installed_tef_names()
 
 
 def _load(name):
@@ -157,6 +170,10 @@ class TEFRegistrationTests(unittest.TestCase):
                 tracker = _tracker(event, values, None, (60, 120),
                                    {'strategyType':'tef', 'teff_functionType':name})
                 self.assertEqual(tracker['teff_model'], original)
+                explicit = _tracker(event, values, None, (60, 120),
+                    {'strategyType':'tef', 'teff_functionType':name},
+                    tracker_decoders=registry.tracker_decoders)
+                self.assertEqual(explicit, tracker)
                 stream = io.BytesIO()
                 writeResult(stream, 'tef_tracker_offline', {'tradeLogs':[{'tradeControlTracker':tracker}]})
                 stream.seek(0)

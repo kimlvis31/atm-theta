@@ -3,11 +3,13 @@
 No fills are replayed and no account or strategy decisions execute on the CPU.
 Only the compact computed reports and actual fills cross the device boundary.
 """
+from contextvars import ContextVar
 import ctypes
 import math
 from pathlib import Path
 
 from .runtime import compile_kernel
+from common.trade_strat.contracts import getConfiguredStrategyName, getStrategyType, getStrategyContract
 
 
 _COUNTS = ('nTrades', 'nTrades_buy', 'nTrades_sell', 'nTrades_entry', 'nTrades_clear',
@@ -19,9 +21,8 @@ _SUMMARY_COUNTS = ('nTradeDays', 'nTrades_total', 'nTrades_buy', 'nTrades_sell',
 _SUMMARY_VALUES = ('gains', 'losses', 'tradingFee', 'walletBalance_initial', 'walletBalance_min',
     'walletBalance_max', 'walletBalance_final', 'wbta_growthRate', 'wbta_volatility', 'wbta_KLINTERVAL_S')
 _LOGIC = ('ENTRY', 'EXIT', 'CLEAR', 'FSLIMMED', 'FSLCLOSE', 'LIQUIDATION')
-_REASONS = ('baseline', 'duplicate_or_out_of_order_minute', 'below_threshold', 'open_order_pending',
-            'opposite_threshold', 'position_held', 'positive_threshold', 'negative_threshold')
 _TRACKER_DECODERS = {}
+_DECODER_SCOPE = ContextVar('gpu_tracker_decoders', default=None)
 
 
 def register_tracker_decoder(name, decoder):
@@ -32,60 +33,50 @@ def register_tracker_decoder(name, decoder):
     """
     if not isinstance(name, str) or not name or not callable(decoder):
         raise ValueError('A named callable tracker decoder is required.')
-    _TRACKER_DECODERS[name] = decoder
+    scope = _DECODER_SCOPE.get()
+    destination = scope if scope is not None else _TRACKER_DECODERS
+    if scope is not None and name in destination and destination[name] is not decoder:
+        raise ValueError('GPU tracker decoder is already registered: ' + name)
+    destination[name] = decoder
 
 
 def _optional(value):
     return None if math.isnan(value) else value
 
 
-def _tracker(event, state, metadata, timestamps, configuration, timestamp_origin = None):
+def _tracker(event, state, metadata, timestamps, configuration, timestamp_origin = None, tracker_decoders = None):
     sl = None
     if event[15] != 0:
         index = int(event[16])
         sl = ('LONG' if event[15] > 0 else 'SHORT', timestamps[index] if timestamp_origin is None else timestamp_origin + index * 60)
     tracker = {'slExited': sl, 'teff_model': {}}
-    strategy = configuration.get('strategyType', 'tef')
-    name = configuration.get('teff_functionType') if strategy == 'tef' else strategy
-    if name in _TRACKER_DECODERS:
-        decoded = _TRACKER_DECODERS[name](state, metadata, timestamps[int(event[1]) - 1])
-        if not isinstance(decoded, dict):
-            raise TypeError('Tracker decoder must return a dictionary.')
-        tracker.update(decoded)
-        return tracker
-    if strategy == 'tef':
-        name = configuration.get('teff_functionType')
-        if name == 'PATHFINDER':
-            if len(state) < 16 or metadata is None:
-                raise ValueError('PATHFINDER reporting requires model and MODE snapshots.')
-            tracker['teff_model'] = {'tefVal_prev': state[0],
-                'tefDir_prev': 'LONG' if state[1] > 0 else 'SHORT',
-                'MODE': int(metadata[0]), 'LASTDIR': int(state[2]),
-                'MST_last': state[3] if state[4] else None,
-                'STS_last': state[5] if state[6] else None,
-                'AVGENTRY': state[14] if state[14] else None,
-                'CYC_ACTIVE': bool(state[7]), 'CYC_SIDE': int(state[8]),
-                'CYC_PEAK': state[9], 'CYC_BASE': state[10], 'CYC_MAX': state[11],
-                'NBUY': int(state[12]), 'NSELL': int(state[13])}
-        elif name not in (None, 'target', 'sma'):
+    name = getConfiguredStrategyName(configuration)
+    if name is None:
+        if getStrategyContract(getStrategyType(configuration)).selector_field is None:
             raise ValueError('No GPU tracker decoder is registered for ' + str(name))
-    elif strategy == 'example_momentum':
-        if len(state) < 2 or metadata is None:
-            raise ValueError('Momentum reporting requires decision tracker snapshots.')
-        decisionTimestamp = timestamps[int(event[1]) - 1]
-        tracker['strategyState'] = {strategy: {'previousClose': state[0],
-            'previousTimestamp': float(decisionTimestamp), 'lastDecisionTimestamp': float(decisionTimestamp),
-            'lastChange': _optional(metadata[0]),
-            'lastSignal': {0: None, 1: 'LONG', -1: 'SHORT', 2: 'CLEAR'}[int(metadata[2])],
-            'lastReason': _REASONS[int(metadata[1])]}}
-    elif strategy not in ('target', 'sma'):
-        raise ValueError('No GPU tracker decoder is registered for ' + str(strategy))
+        return tracker
+    decoders = _decoder_map((name,)) if tracker_decoders is None else tracker_decoders
+    if name not in decoders:
+        raise ValueError('No GPU tracker decoder is registered for ' + str(name))
+    decoded = decoders[name](state, metadata, timestamps[int(event[1]) - 1])
+    if not isinstance(decoded, dict):
+        raise TypeError('Tracker decoder must return a dictionary.')
+    tracker.update(decoded)
     return tracker
+
+
+def _decoder_map(requested):
+    """Resolve direct callers from this installation without global mutation."""
+    from .strategy_registry import registry, load_registry
+    decoders = {**registry.tracker_decoders, **_TRACKER_DECODERS}
+    if set(requested) - {None} - decoders.keys():
+        decoders.update(load_registry(Path(__file__).resolve().parents[5]).tracker_decoders)
+    return decoders
 
 
 def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_precision,
                   simulation_end, configurations = None, continuation = None, start_bar = 0,
-                  timestamp_origin = None, _device_timestamps = None,
+                  timestamp_origin = None, _device_timestamps = None, tracker_decoders = None,
                   _host_trace_batch_bytes = 8*1024*1024):
     """Compute FP64 reports on CUDA, then format existing Python result records.
 
@@ -208,6 +199,10 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
         raise RuntimeError('GPU summary final wallet does not match engine result.')
     logs = []
     configurations = configurations or {}
+    if tracker_decoders is None:
+        requested = {getConfiguredStrategyName(configuration)
+                     for configuration in configurations.values()}
+        tracker_decoders = _decoder_map(requested) if trades else {}
     columns=eventColumns+stateColumns+trackerColumns
     batchRows=max(1,min(8192,_host_trace_batch_bytes//(columns*8)))
     for begin in range(0,trades,batchRows):
@@ -237,7 +232,7 @@ def build_reports(result, timestamps, *, symbols, quote, initial_balance, quote_
                     'logicSource': _LOGIC[int(event[9])], 'side': 'BUY' if event[4] > 0 else 'SELL',
                     'quantity': event[6], 'price': event[5], 'profit': event[10], 'tradingFee': event[11],
                     'totalQuantity': event[12], 'entryPrice': _optional(event[13]), 'walletBalance': event[14],
-                    'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin)})
+                    'tradeControlTracker': _tracker(event, state, metadata, timestamps, configurations.get(symbol, {}), timestamp_origin, tracker_decoders)})
             del eventBatch,stateBatch,trackerBatch
         del trace,eventRows,stateRows,trackerRows
     return {'continuation': {'values': carry, 'times': carryTimes, 'trade_count': expectedTrades}, 'tradeLogs': logs, 'periodicReports': periodic,

@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import Mock
 
 from common.trade_core import trade_control_tracker, order_filters, order_sizing, order_formatting
+from common.trade_strat.contracts import usesTargetExposure, getStrategyType
 from common.trade_strat.configuration import copyStrategySettings
 from common.trade_strat.strategy_loader import getAnalysisHistorySize
 
@@ -44,6 +45,7 @@ def load_class(path, name, revision):
                  'trade_control_tracker': trade_control_tracker,
                  'order_filters': order_filters, 'order_sizing': order_sizing,
                  'order_formatting': order_formatting,
+                 'usesTargetExposure': usesTargetExposure, 'getStrategyType': getStrategyType,
                  '_TRADE_TRADEHANDLER_LIFETIME_NS': 12_000_000_000,
                  'ACCOUNT_TYPE_VIRTUAL': 'VIRTUAL', 'ACCOUNT_TYPE_ACTUAL': 'ACTUAL',
                  'ACCOUNT_STATUS_ACTIVE': 'ACTIVE'}

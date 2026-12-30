@@ -67,6 +67,86 @@ class StreamingEligibilityTests(unittest.TestCase):
 
 
 class PipelineRegistryTests(unittest.TestCase):
+    def test_registry_input_contracts_are_reusable_and_duplicates_fail(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategy_registry import StrategyRegistry, load_registry
+        installed = load_registry(PROJECT)
+        self.assertEqual(installed.resolve('target').input_kind, 'external_target')
+        self.assertEqual(installed.resolve('sma').input_kind, 'kline_window')
+        for name in ('target', 'sma'):
+            original = installed.resolve(name)
+            alias = replace(original, name='custom_' + name)
+            local = StrategyRegistry()
+            local.register(alias)
+            self.assertEqual(local.resolve(alias.name).input_kind, original.input_kind)
+            self.assertEqual(alias.build(PROJECT).source, original.build(PROJECT).source)
+            with self.assertRaisesRegex(ValueError, 'already registered'):
+                local.register(alias)
+        with self.assertRaisesRegex(ValueError, 'input kind'):
+            StrategyRegistry().register(replace(installed.resolve('target'), input_kind='strategy_name'))
+        with self.assertRaisesRegex(ValueError, 'Export columns'):
+            StrategyRegistry().register(replace(installed.resolve('target'), export_columns=('only_one',)))
+
+    def test_registry_missing_installation_has_only_bundled_declarations(self):
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        absent = load_registry(PROJECT / '__gpu_modules_not_installed__')
+        self.assertEqual(set(absent.names()), {'target', 'sma'})
+        with self.assertRaisesRegex(ValueError, 'Unregistered CUDA strategy'):
+            absent.resolve('example_momentum')
+        with self.assertRaisesRegex(ValueError, 'Unregistered CUDA strategy'):
+            absent.resolve('PATHFINDER')
+
+    def test_registry_decoder_isolation_reloading_and_failed_scope_cleanup(self):
+        from research.core.simulation.gpu import strategy_registry, reports
+        before = dict(reports._TRACKER_DECODERS)
+        first = strategy_registry.load_registry(PROJECT)
+        second = strategy_registry.load_registry(PROJECT)
+        self.assertEqual(set(first.tracker_decoders), set(second.tracker_decoders))
+        self.assertEqual(reports._TRACKER_DECODERS, before)
+        self.assertIsNot(first.tracker_decoders['example_momentum'], second.tracker_decoders['example_momentum'])
+        def failed(project):
+            reports.register_tracker_decoder('scope_only', lambda state, metadata, timestamp: {})
+            reports.register_tracker_decoder('scope_only', lambda state, metadata, timestamp: {})
+        with mock.patch.object(strategy_registry, '_load_registry', side_effect=failed):
+            with self.assertRaisesRegex(ValueError, 'already registered'):
+                strategy_registry.load_registry(PROJECT)
+        self.assertIsNone(reports._DECODER_SCOPE.get())
+        self.assertEqual(reports._TRACKER_DECODERS, before)
+        self.assertNotIn('scope_only', first.tracker_decoders)
+        self.assertNotIn('scope_only', strategy_registry.load_registry(PROJECT).tracker_decoders)
+
+    def test_direct_tracker_uses_trusted_decoders_and_explicit_maps_are_isolated(self):
+        from research.core.simulation.gpu.reports import _tracker, _TRACKER_DECODERS
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        event = [0.] * 17
+        event[1] = 1
+        before = dict(_TRACKER_DECODERS)
+        registry = load_registry(PROJECT)
+        configuration = {'strategyType': 'tef', 'teff_functionType': 'PATHFINDER'}
+        state = [0.] * 16
+        metadata = [0., 0., 0.]
+        direct = _tracker(event, state, metadata, (60, 120), configuration)
+        explicit = _tracker(event, state, metadata, (60, 120), configuration,
+                            tracker_decoders=registry.tracker_decoders)
+        self.assertEqual(direct, explicit)
+        self.assertEqual(_TRACKER_DECODERS, before)
+        with self.assertRaisesRegex(ValueError, 'No GPU tracker decoder'):
+            _tracker(event, state, metadata, (60, 120), configuration, tracker_decoders={})
+        self.assertEqual(_tracker(event, [], None, (60, 120), {'strategyType': 'target'}),
+                         {'slExited': None, 'teff_model': {}})
+        selected = _tracker(event, [], None, (60, 120),
+            {'strategyType': 'custom', 'teff_functionType': 'PATHFINDER'},
+            tracker_decoders={'custom': lambda state, metadata, timestamp: {'selected': 'custom'}})
+        self.assertEqual(selected['selected'], 'custom')
+        self.assertEqual(_tracker(event, [], None, (60, 120), {}),
+                         {'slExited': None, 'teff_model': {}})
+        self.assertEqual(_tracker(event, [], None, (60, 120),
+                         {'strategyType': 'tef', 'teff_functionType': None}),
+                         {'slExited': None, 'teff_model': {}})
+        with self.assertRaisesRegex(ValueError, 'No GPU tracker decoder'):
+            _tracker(event, [], None, (60, 120), {'strategyType': None, 'teff_functionType': 'PATHFINDER'})
+
+
     def test_trusted_registry_and_active_parameters(self):
         from research.core.simulation.gpu.strategy_registry import load_registry, bind_analysis_features
         registry = load_registry(PROJECT)

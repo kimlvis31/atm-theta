@@ -304,7 +304,7 @@ class MixedStrategyLayoutTests(unittest.TestCase):
     def test_repeated_callbacks_share_only_identical_wrappers_and_preserve_source_factory_calls(self):
         from research.core.simulation.gpu.engine import SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import mixed_strategy
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         from research.core.simulation.gpu.strategy_precision import require_strategy_precision
         narrow = _field_iteration_strategy(2)
         wide = replace(narrow,feature_count=3,state_size=2)
@@ -313,7 +313,7 @@ class MixedStrategyLayoutTests(unittest.TestCase):
             self.assertEqual(require_strategy_precision(repeated,bits).count('::strategy_step('),2)
         momentum = mixed_strategy((momentum_strategy(),)*4,
             (SymbolConfig(order_type='MARKET'),SymbolConfig(order_type='LIMIT'))*2)
-        self.assertEqual(momentum.source.count('::strategy_intent('),2)
+        self.assertEqual(momentum.source.count('::strategy_intent_tracked('),2)
         self.assertIn('intent.order_type=0;',momentum.source)
         self.assertIn('intent.order_type=1;',momentum.source)
         calls = []
@@ -327,10 +327,29 @@ class MixedStrategyLayoutTests(unittest.TestCase):
             self.assertEqual(require_strategy_precision(selected,bits).count('::strategy_step('),1)
             self.assertEqual(calls,[])
 
+    def test_target_tracker_callback_dispatch_does_not_depend_on_registered_name(self):
+        from research.core.simulation.gpu.engine import SymbolConfig
+        from research.core.simulation.gpu.mixed_strategies import mixed_strategy
+        original = _field_iteration_strategy(2)
+        tracked = replace(original, name='custom_tracked_target',target_tracker_callback='record_target',
+            source=original.source + """
+__device__ void record_target(const real* prices,const real* analysis,const real* p,
+ real* state,int symbol,int t,int bars,int features,real* direction,real* target,real* tracker){
+ strategy_step(prices,analysis,p,state,symbol,t,bars,features,direction,target);
+ tracker[0]=state[0];tracker[1]=*direction;tracker[2]=*target;
+}
+""")
+        for name in ('custom_tracked_target','renamed_target','PATHFINDER'):
+            descriptor = replace(tracked,name=name)
+            mixed = mixed_strategy((descriptor,original),(SymbolConfig(),)*2)
+            self.assertIn('::record_target(',mixed.source)
+            self.assertNotIn('state[3]+parameters[1]',mixed.source)
+            self.assertEqual(mixed.symbol_strategies[0].state_size,1)
+
     def test_mixed_layout_preserves_component_dimensions_and_keeps_adjusted_pointers_in_bounds(self):
         from research.core.simulation.gpu.engine import SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import analysis_layout, mixed_strategy
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         for widths in ((1, 3, 2), (4, 1, 1), (1, 1, 5), (2, 2, 2)):
             components = tuple(_field_iteration_strategy(width) for width in widths)
             head, offsets, capacity = analysis_layout(components)
@@ -434,7 +453,8 @@ class MixedStrategyCUDARegressionTests(unittest.TestCase):
         import torch
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import mixed_strategy
-        from research.core.simulation.gpu.strategies import CUDAStrategy, momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from research.core.simulation.gpu.strategies import CUDAStrategy
         from research.core.simulation.gpu.strategy_precision import require_strategy_precision
         from test_gpu_analysis import marketRows
         source = '''
@@ -515,7 +535,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         import torch
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import mixed_strategy
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         from test_gpu_analysis import marketRows
         components = (_field_iteration_strategy(2), momentum_strategy())
         configs = tuple(SymbolConfig(allocation_ratio=.5, market_fee=0, limit_fee=0,
@@ -561,7 +581,7 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         import torch
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
         from research.core.simulation.gpu.mixed_strategies import mixed_strategy
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         configs = (SymbolConfig(allocation_ratio=.5),) * 2
         strategy = mixed_strategy((_field_iteration_strategy(2), momentum_strategy()), configs)
         prices = torch.full((2, 3, 4), 100., dtype=torch.float32, device='cuda')
@@ -1312,7 +1332,8 @@ extern "C" __global__ void nna_decisions(const real* prices,const real* analysis
             diagnostics['first']['nna_decisions_and_state'] = first
 
     def _compare_tef_decisions(self, spec, parameters, records, gpu, diagnostics, *, prices=None):
-        from research.core.simulation.gpu.tef import ScalarTEF, TEF_NAMES
+        from data.common.trading_strategies.tef.gpu import TEF_NAMES
+        from research.core.simulation.gpu.tef import ScalarTEF
         from test_gpu_tef_parity import TEFCUDAParityTests, TEFRealMarketParityTests
         if spec.name == 'PATHFINDER':
             self._compare_pathfinder_decisions(spec, parameters, records, gpu, diagnostics, prices)
@@ -1475,7 +1496,8 @@ class GPUPortfolioParity(unittest.TestCase):
         import torch
         from gpu_portfolio_data import inputs
         from research.core.simulation.gpu.engine import GPUSimulator
-        from research.core.simulation.gpu.strategies import target_strategy,momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from research.core.simulation.gpu.strategies import target_strategy
 
         symbols=tuple(self.symbols[:count]);prices=self.prices[:count]
         configs=[replace(config,allocation_ratio=1/count) for config in self.configs[:count]]

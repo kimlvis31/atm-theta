@@ -813,16 +813,19 @@ class CurrencyAnalyses:
         import math
         from numbers import Real
         from common.market_analysis.analyzers import constructCurrencyAnalysisParamsFromCurrencyAnalysisConfiguration
+        from common.trade_strat.strategy_loader import analysisInputsReady
 
         selected = None if symbols is None else set(symbols)
         isfinite = math.isfinite
         def finiteValue(value):
             if value is None:
                 return False
-            valueType = type(value)
-            if valueType is float or valueType is int:
+            if not isinstance(value, Real) or isinstance(value, bool):
+                return False
+            try:
                 return isfinite(value)
-            return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+            except (OverflowError, TypeError, ValueError):
+                return False
         items = []
         for ca in self.__currencyAnalyses.values():
             if (code is not None and ca.code != code) or (selected is not None and ca.symbol not in selected):
@@ -882,22 +885,8 @@ class CurrencyAnalyses:
                     readyGeneral += 1
                 else:
                     missingGeneralIndicators.append(indicatorCode)
-            closePriceReady = finiteValue(latest.get('KLINE_CLOSEPRICE')) and latest['KLINE_CLOSEPRICE'] > 0
-            strategyInputsReady = {
-                'MMACDDEFAULT': finiteValue(latest.get('0_MMACD_MSDELTAABSMAREL')),
-                'SPDDEFAULT': finiteValue(latest.get('0_SWING_0_LSPRICE')) and latest['0_SWING_0_LSPRICE'] > 0
-                              and latest.get('0_SWING_0_LSTYPE') in (-1, 1)
-                              and closePriceReady,
-                'example_momentum': closePriceReady}
-            if strategyInputs is not None:
-                knownReadiness = strategyInputsReady
-                strategyInputsReady = {}
-                for strategy, inputs in strategyInputs.items():
-                    declared = (isinstance(inputs, (list, tuple))
-                                and all(isinstance(key, str) and key for key in inputs))
-                    strategyInputsReady[strategy] = ((knownReadiness[strategy] if strategy in knownReadiness
-                                                      else all(finiteValue(latest.get(key)) for key in inputs))
-                                                     if declared else None)
+            strategyInputsReady = {strategy: analysisInputsReady(inputs, latest)
+                                   for strategy, inputs in (strategyInputs or {}).items()}
             owner = ca.allocatedAnalyzer
             analyzer = self.__allocator.analyzers[owner]['processName'] if owner is not None else None
             average = self.__allocator.central['averageAnalysisGenerationTime_ns'].get(owner)

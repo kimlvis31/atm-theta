@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import auxiliaries
 from common import constants
 from common.trade_core import order_filters, order_sizing, trade_control_tracker
+from common.trade_strat.contracts import usesTargetExposure, getStrategyType
 
 
 _PROJECT = Path(__file__).resolve().parents[2]
@@ -24,6 +25,7 @@ def _loadClass(path, name):
     namespace = {'__name__': 'strategy_execution_test_runtime', 'time': time, 'math': math,
                  'order_sizing': order_sizing, 'order_filters': order_filters,
                  'trade_control_tracker': trade_control_tracker,
+                 'usesTargetExposure': usesTargetExposure, 'getStrategyType': getStrategyType,
                  'order_formatting': types.SimpleNamespace(getFormattedOCRString = lambda **kwargs: 'OCR'),
                  'auxiliaries': auxiliaries, 'KLINTERVAL': constants.KLINE_INTERVAL_ID_1m,
                  'KLINTERVAL_S': constants.KLINTERVAL_S,

@@ -198,6 +198,7 @@ sys/data/common/market-analysis/**/*.cu
 !sys/data/common/trading_strategies
 sys/data/common/trading_strategies/**/*.py
 !sys/data/common/trading_strategies/tef/strategy.py
+!sys/data/common/trading_strategies/tef/gpu.py
 !sys/data/common/trading_strategies/example_momentum/strategy.py
 !sys/data/common/trading_strategies/tef/functions/.gitkeep
 !sys/data/common/trading_strategies/tef/functions/teff_MMACDDEFAULT.py

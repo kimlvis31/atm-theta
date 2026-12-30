@@ -196,26 +196,56 @@ class GPUAccountHistorySplitTests(unittest.TestCase):
         import types
         from unittest.mock import patch
         project = Path(__file__).resolve().parents[2]
-        path = 'src/research/core/simulation/gpu/engine.py'
-        source = subprocess.check_output(['git', 'show', '689a44d:' + path], cwd = project, encoding = 'utf-8')
-        name = 'research.core.simulation.gpu._account_exact_baseline'
-        module = types.ModuleType(name)
-        module.__package__ = 'research.core.simulation.gpu'
-        module.__file__ = str(project / path)
-        with patch.dict(sys.modules, {name: module}):
-            exec(compile(source, module.__file__, 'exec'), vars(module))
-        cls.reference = module.GPUSimulator
+        cls.references = {}
+        for revision in ('689a44d','1cdaa0c'):
+            # Match gpu's original package depth so ..inference_precision keeps
+            # resolving to research.core.simulation.inference_precision.
+            package_name = 'research.core.simulation._gpu_revision_' + revision
+            package = types.ModuleType(package_name)
+            package.__path__ = []
+            package.__package__ = package_name
+            installed = {package_name:package}
+            sys.modules[package_name] = package
+            def cleanup(installed=installed):
+                for name,module in installed.items():
+                    if sys.modules.get(name) is module:
+                        del sys.modules[name]
+            cls.addClassCleanup(cleanup)
+            leaves = ['runtime','precision','strategy_precision','strategies','capability']
+            if revision == '1cdaa0c':
+                leaves += ['financial_inputs','mixed_strategies']
+            for leaf in leaves + ['engine']:
+                path = 'src/research/core/simulation/gpu/' + leaf + '.py'
+                name = package_name + '.' + leaf
+                module = types.ModuleType(name)
+                module.__package__ = package_name
+                module.__file__ = str(project/path)
+                installed[name] = module
+                sys.modules[name] = module
+                setattr(package,leaf,module)
+                source = subprocess.check_output(['git','show',revision+':'+path],cwd=project,encoding='utf-8')
+                exec(compile(source,module.__file__,'exec'),vars(module))
+            historical = installed[package_name+'.strategies']
+            module = installed[package_name+'.engine']
+            class PinnedPath(type(Path())):
+                def read_text(self,*args,_revision=revision,**kwargs):
+                    relative = self.relative_to(project).as_posix()
+                    return subprocess.check_output(['git','show',_revision+':'+relative],cwd=project,encoding='utf-8')
+            module.Path = PinnedPath
+            cls.references[revision] = (module,historical)
 
     def test_five_symbol_split_and_memory_fallback_match_prior_engine(self):
         from unittest.mock import patch
         from research.core.simulation.gpu import engine
-        from research.core.simulation.gpu.strategies import target_strategy, momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from research.core.simulation.gpu.strategies import target_strategy
         closes = (100., 104., 90., 110., 70., 95., 105., 85., 100.)
         symbols, bars = 5, len(closes)
         prices = torch.tensor([[[v,v+2,v-2,v] for v in closes]] * symbols,
                               device = 'cuda', dtype = torch.float64)
-        configurations = [engine.SymbolConfig(allocation_ratio = 1 / symbols, isolated = index % 2 == 0,
-            leverage = 10, fsl_immediate = .05, fsl_close = .03) for index in range(symbols)]
+        configuration_inputs = [dict(allocation_ratio=1/symbols,isolated=index%2==0,
+            leverage=10,fsl_immediate=.05,fsl_close=.03) for index in range(symbols)]
+        configurations = [engine.SymbolConfig(**values) for values in configuration_inputs]
         targets = torch.tensor([[[1 if index < 4 else -1, (.4,.8,.2,0.,.7,.3,.9,.1,.5)[index]]
             for index in range(bars)]] * symbols, device = 'cuda', dtype = torch.float64)
         timestamps = torch.arange(bars, device = 'cuda', dtype = torch.float64).view(1,bars,1).expand(symbols,-1,-1)
@@ -224,10 +254,47 @@ class GPUAccountHistorySplitTests(unittest.TestCase):
             for strategy, analysis, parameters in ((target_strategy(), targets, [[1.]]),
                     (momentum_strategy(), timestamps, [[.015,.15]])):
                 options = dict(strategy = strategy, precision = bits, record_events = True)
-                expected = self.reference().evaluate(prices, analysis, parameters, configurations, **options)
+                baselines = {}
+                for revision,(reference_engine,strategies) in self.references.items():
+                    reference_strategy = (strategies.target_strategy() if strategy.contract=='target'
+                                          else strategies.momentum_strategy())
+                    reference_configs = [reference_engine.SymbolConfig(**values) for values in configuration_inputs]
+                    baselines[revision] = reference_engine.GPUSimulator().evaluate(prices,analysis,parameters,reference_configs,
+                        **dict(options,strategy=reference_strategy))
+                expected = baselines['1cdaa0c']
+                old = baselines['689a44d']
+                # fe6f3a7 changed trade volume accumulation from double to real.
+                # Every other observable must still be exactly identical.
+                for field in ('positions','events','account_history'):
+                    torch.testing.assert_close(getattr(expected,field),getattr(old,field),rtol=0,atol=0,equal_nan=True)
+                active=(old.events[...,0]!=0).any(-1)
+                for field in ('event_states','event_tracker'):
+                    torch.testing.assert_close(getattr(expected,field)[active],getattr(old,field)[active],rtol=0,atol=0,equal_nan=True)
+                if bits == 64:
+                    torch.testing.assert_close(expected.stats,old.stats,rtol=0,atol=0,equal_nan=True)
+                else:
+                    import ctypes
+                    keep=[index for index in range(len(engine.STAT_FIELDS)) if index!=3]
+                    torch.testing.assert_close(expected.stats[:,keep],old.stats[:,keep],rtol=0,atol=0,equal_nan=True)
+                    fills=old.fill_events()
+                    quantities=[fill['quantity'] for fill in fills]
+                    double_volume=0.;float_volume=0.
+                    for quantity in quantities:
+                        double_volume+=quantity
+                        float_volume=ctypes.c_float(float_volume+quantity).value
+                    self.assertEqual(old.stats[0,3].item(),double_volume)
+                    self.assertEqual(expected.stats[0,3].item(),float_volume)
+                    print('FP32 baseline audit',strategy.name,
+                        {'689a44d_trade_volume':double_volume,'1cdaa0c_trade_volume':float_volume,
+                         'delta':float_volume-double_volume,
+                         'liquidation_fill_count':sum(fill['liquidation'] for fill in fills),
+                         'accumulation_order':'fill_events chronological symbol/phase order, including liquidations',
+                         'existing_change':'fe6f3a7 double -> real accumulation',
+                         'positions_prices_quantities_balances_fills_history':'exact',
+                         'other_statistics_and_active_trackers':'exact'},flush=True)
                 base = engine.event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract,
                                                  account_snapshots = False)
-                complete = engine.event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract)
+                complete = engine.event_buffer_bytes(bars, symbols, strategy.state_size, strategy.contract,account_snapshots=True)
                 self.assertEqual(complete - base, bars * (symbols * 4 + 2) * 8)
                 for mode in ('enabled', 'caller_budget', 'free_memory'):
                     with self.subTest(bits = bits, strategy = strategy.name, mode = mode):
@@ -240,14 +307,17 @@ class GPUAccountHistorySplitTests(unittest.TestCase):
                             arguments['_account_snapshot_max_bytes'] = 0
                         with patch.object(engine, 'compile_kernel', side_effect = observe):
                             if mode == 'free_memory':
-                                # The required original trace fits, but an additional
-                                # complete snapshot buffer does not. No allocation
-                                # failure or change of simulation behavior is allowed.
-                                with patch.object(torch.cuda, 'mem_get_info', return_value = (int(base / .8) + 1, 1 << 30)):
-                                    actual = engine.GPUSimulator().evaluate(prices, analysis, parameters, configurations, **arguments)
-                            else:
-                                actual = engine.GPUSimulator().evaluate(prices, analysis, parameters, configurations, **arguments)
-                        self.assertEqual('finish_account_history' in names, mode == 'enabled')
+                                # Event trace fits; required account snapshots do not.
+                                with patch.object(torch.cuda,'mem_get_info',return_value=(int(base/.8)+1,1<<30)):
+                                    with self.assertRaisesRegex(MemoryError,'account snapshots'):
+                                        engine.GPUSimulator().evaluate(prices,analysis,parameters,configurations,**arguments)
+                                continue
+                            if mode == 'caller_budget':
+                                with self.assertRaisesRegex(MemoryError,'account snapshots'):
+                                    engine.GPUSimulator().evaluate(prices,analysis,parameters,configurations,**arguments)
+                                continue
+                            actual=engine.GPUSimulator().evaluate(prices,analysis,parameters,configurations,**arguments)
+                        self.assertIn('finish_account_history',names)
                         for field in ('stats', 'positions', 'events', 'account_history'):
                             torch.testing.assert_close(getattr(actual, field), getattr(expected, field),
                                                        rtol = 0, atol = 0, equal_nan = True)

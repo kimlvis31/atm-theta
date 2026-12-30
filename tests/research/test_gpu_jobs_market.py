@@ -26,9 +26,11 @@ class AnalysisBindingTests(unittest.TestCase):
 
     def binding(self):
         from research.core.cli.gpu_market import AnalysisParameterBinding
-        from research.core.simulation.gpu.strategy_registry import registry
+        from pathlib import Path
+        from research.core.simulation.gpu.strategy_registry import load_registry
         from test_gpu_analysis import STS_PARAMS
-        return AnalysisParameterBinding(registry.resolve('PATHFINDER').features,
+        project = Path(__file__).resolve().parents[2]
+        return AnalysisParameterBinding(load_registry(project).resolve('PATHFINDER').features,
             {'5': {'MST_0': {'nSamples': 5}}, '0': {'STS': dict(STS_PARAMS)}})
 
     def test_exact_interval_code_and_scalar_binding_preserves_other_settings(self):
@@ -1138,7 +1140,7 @@ class MarketTests(unittest.TestCase):
         import torch
         from research.core.cli import gpu_market
         from research.core.simulation.gpu import pipeline,strategy_registry,precision
-        spec=SimpleNamespace(features=(),build=lambda project:'strategy')
+        spec=SimpleNamespace(features=(),input_kind='features',build=lambda project:'strategy')
         config=SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)
         output=SimpleNamespace(prices=torch.ones((1,2,4)),features=torch.ones((1,2,0)))
         job={'project':'.','kind':'simulation','configs':[config],'input':{'strategy':'mock_strategy',
@@ -1161,7 +1163,7 @@ class MarketTests(unittest.TestCase):
         from test_gpu_analysis import marketRows
         features = (strategy_registry.FeatureSpec('indicator',0,'indicator','MST','MST'),
                     strategy_registry.FeatureSpec('signal',0,'indicator','NNA','NNA'))
-        spec = SimpleNamespace(features=features,build=lambda project:'strategy')
+        spec = SimpleNamespace(features=features,input_kind='features',build=lambda project:'strategy')
         configs = [SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)]
         context = SimpleNamespace(symbols=('BTCUSDT',),timestamps=(0,60),depth=None,
             prices=torch.ones((1,2,4)),clear=Mock(),max_bytes=256*1024*1024,
@@ -1200,7 +1202,7 @@ class MarketTests(unittest.TestCase):
         from research.core.cli import gpu_market
         from research.core.simulation.gpu import pipeline,nna,strategy_registry
         feature = strategy_registry.FeatureSpec('signal',0,'indicator','NNA','NNA')
-        spec = SimpleNamespace(features=(feature,),build=lambda project:'strategy')
+        spec = SimpleNamespace(features=(feature,),input_kind='features',build=lambda project:'strategy')
         configs = [SimpleNamespace(price_precision=1,quantity_precision=3,quote_precision=8)]
         job = {'project':'.','configs':configs,'input':{'strategy':'nna_strategy','symbols':{'BTCUSDT':{}},
             'data':{'market':{'simulationRange':[0,120],
@@ -1275,7 +1277,9 @@ class MarketTests(unittest.TestCase):
             kwargs['device']='cpu'
             return original_tensor(*args,**kwargs)
         marker=lambda values:None
-        with patch.object(registry,'load_registry',return_value=SimpleNamespace(resolve=lambda name:SimpleNamespace(features=(),build=lambda project:'strategy'))), patch.object(pipeline,'build_analysis',return_value=output), patch.object(gpu_market,'fetch_rows',return_value={0:(0,59,1,1,1,1,1,1,1,1,1),60:(60,119,1,1,1,1,1,1,1,1,1)}), patch.object(gpu_market,'build_sma_analysis',return_value=marker), patch.object(torch,'tensor',side_effect=cpu_tensor):
+        spec = registry.registry.resolve('sma')
+        job['_strategy'] = 'strategy'
+        with patch.object(registry,'load_registry',return_value=SimpleNamespace(resolve=lambda name:spec)), patch.object(pipeline,'build_analysis',return_value=output), patch.object(gpu_market,'fetch_rows',return_value={0:(0,59,1,1,1,1,1,1,1,1,1),60:(60,119,1,1,1,1,1,1,1,1,1)}), patch.object(gpu_market,'build_sma_analysis',return_value=marker), patch.object(torch,'tensor',side_effect=cpu_tensor):
             prices,analysis,builder,strategy=load_market(job,object())
         self.assertIsNone(analysis)
         self.assertIs(builder,marker)

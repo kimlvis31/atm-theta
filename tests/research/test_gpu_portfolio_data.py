@@ -28,7 +28,7 @@ class PortfolioInputs(unittest.TestCase):
         import numpy as np
         import torch
         from gpu_portfolio_data import inputs, load_portfolio
-        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
         from research.core.simulation.gpu.runtime import compile_kernel
         if not torch.cuda.is_available():
             self.skipTest('CUDA required')

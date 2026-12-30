@@ -11,6 +11,7 @@ import json
 import math
 import re
 from datetime import datetime
+from common.trade_strat.contracts import DEFAULT_STRATEGY_TYPE, usesTargetExposure
 
 
 _FIELDS = ('simulationCode', 'simulationRange', 'considerSlippage',
@@ -108,32 +109,37 @@ def _json_tree(value, field):
 
 
 def _strategy_settings(tc, *, device='CPU'):
-    strategyType = tc.get('strategyType', 'tef')
+    strategyType = tc.get('strategyType', DEFAULT_STRATEGY_TYPE)
     if 'strategyType' in tc:
         try:
             from common.trade_strat.strategy_loader import getStrategy, normalizeStrategyType
             normalized = normalizeStrategyType(strategyType)
-            if device == 'GPU' and normalized in ('target', 'sma'):
-                from research.core.simulation.gpu.strategy_registry import registry
-                registry.resolve(normalized)
+            spec = None
+            if device == 'GPU' and not usesTargetExposure(normalized):
+                from pathlib import Path
+                from research.core.simulation.gpu.strategy_registry import load_registry
+                spec = load_registry(Path(__file__).resolve().parents[4]).resolve(normalized)
             else:
                 getStrategy(strategyType)
         except Exception:
             _error('tradeConfigurations strategyType', 'unsupported trading strategy')
-        params = tc.get('strategyParams', {} if normalized == 'tef' else None)
+        params = tc.get('strategyParams', {} if usesTargetExposure(normalized) else None)
         _object(params, 'tradeConfigurations strategyParams')
         _json_tree(params, 'tradeConfigurations strategyParams')
         tc['strategyParams'] = params
-        if device == 'GPU' and normalized in ('target', 'sma'):
+        if spec is not None and spec.input_kind in ('external_target', 'kline_window'):
             tc['strategyType'] = normalized
-            expected = {'scale', 'nSamples'} if normalized == 'sma' else {'scale'}
+            expected = set(spec.parameter_names)
+            if spec.input_kind == 'kline_window':
+                expected.add('nSamples')
             if set(params) != expected:
                 _error('tradeConfigurations strategyParams', 'requires ' + ', '.join(sorted(expected)))
-            _number(params['scale'], 'tradeConfigurations scale', 0)
-            if normalized == 'sma':
+            for name in spec.parameter_names:
+                _number(params[name], 'tradeConfigurations ' + name, 0)
+            if spec.input_kind == 'kline_window':
                 _number(params['nSamples'], 'tradeConfigurations nSamples', 2, 16777215, integer=True)
         if 'gpuInputs' in tc:
-            if device != 'GPU' or normalized != 'target':
+            if spec is None or spec.input_kind != 'external_target':
                 _error('tradeConfigurations gpuInputs', 'requires a GPU strategy with external input')
             inputs = _object(tc['gpuInputs'], 'tradeConfigurations gpuInputs', ('symbol','analysis','timestamps'))
             _name(inputs['symbol'], 'tradeConfigurations gpuInputs symbol')
@@ -141,14 +147,14 @@ def _strategy_settings(tc, *, device='CPU'):
             from .gpu_jobs import safe_path
             for field in ('analysis', 'timestamps'):
                 safe_path(Path(__file__).resolve().parents[4], inputs[field], '.npy')
-        elif device == 'GPU' and normalized == 'target':
+        elif spec is not None and spec.input_kind == 'external_target':
             _error('tradeConfigurations gpuInputs', 'explicit recorded external inputs are required')
-        if normalized != 'tef':
+        if not usesTargetExposure(normalized):
             return
     elif 'strategyParams' in tc:
         _error('tradeConfigurations strategyParams', 'requires strategyType')
     elif 'gpuInputs' in tc:
-        _error('tradeConfigurations gpuInputs', 'requires explicit GPU target strategyType')
+        _error('tradeConfigurations gpuInputs', 'requires explicit GPU external-input strategyType')
     for field in ('teff_functionType', 'teff_functionParams'):
         if field not in tc:
             _error('tradeConfigurations ' + field, 'is required for the TEF strategy')
@@ -374,22 +380,37 @@ def validate(data):
 
 async def _prompt(ask):
     """Collect raw values; the caller validates and handles cancellation."""
-    analysisDefaults = {master + '_Master': False for master in _MASTERS}
-    analysisDefaults.update(SMA_Master = True, SMA_0_LineActive = True, SMA_0_NSamples = 20,
-                            NI_MinCompleteAnalysis = 120, NI_NAnalysisToDisplay = 240)
-    template = {
-        'assets': {'USDT': {'initialWalletBalance': 10000, 'allocatableBalance': 4750, 'allocationRatio': 0.5}},
-        'positions': {'BTCUSDT': {'contractType': 'PERPETUAL', 'quoteAsset': 'USDT',
-                                 'currencyAnalysisConfigurationCode': 'SMA20', 'tradeConfigurationCode': 'PASSIVE',
-                                 'isolated': True, 'leverage': 1, 'assumedRatio': 1, 'maxAllocatedBalance': None,
-                                 'precisions': {'price': 1, 'quantity': 3, 'quote': 8}}},
-        'currencyAnalysisConfigurations': {'SMA20': {'0': analysisDefaults}},
-        'tradeConfigurations': {'PASSIVE': {'leverage': 1, 'isolated': True, 'orderType': 'LIMIT',
-                                           'orderOffset': 0.0005, 'direction': 'BOTH',
-                                           'fullStopLossImmediate': None, 'fullStopLossClose': None,
-                                           'postStopLossReentry': False, 'teff_functionType': 'SPDDEFAULT',
-                                           'teff_functionParams': [0, 1, 1, 0, 1, 1]}},
-    }
+    from pathlib import Path
+    examplePath = Path(__file__).resolve().parents[4] / 'scripts/research/simulation/example.json'
+    try:
+        with examplePath.open(encoding='utf-8') as source:
+            template = json.load(source)
+        _object(template, 'prompt defaults', ('assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations'),
+                tuple(field for field in _FIELDS + _OPTIONAL_FIELDS if field not in
+                      ('assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations')))
+        for field in ('assets', 'positions', 'currencyAnalysisConfigurations', 'tradeConfigurations'):
+            _object(template[field], 'prompt defaults ' + field)
+        defaultSymbol, defaultPosition = next(iter(template['positions'].items()))
+        _object(defaultPosition, 'prompt defaults position')
+        defaultAsset = defaultPosition['quoteAsset']
+        defaultAnalysisCode = defaultPosition['currencyAnalysisConfigurationCode']
+        defaultTradeCode = defaultPosition['tradeConfigurationCode']
+        for field in ('contractType', 'isolated', 'leverage', 'assumedRatio', 'maxAllocatedBalance'):
+            defaultPosition[field]
+        _object(defaultPosition['precisions'], 'prompt defaults precisions', ('price', 'quantity', 'quote'))
+        _object(template['assets'][defaultAsset], 'prompt defaults asset')
+        for field in ('initialWalletBalance', 'allocatableBalance', 'allocationRatio'):
+            template['assets'][defaultAsset][field]
+        intervals = _object(template['currencyAnalysisConfigurations'][defaultAnalysisCode], 'prompt defaults analyses')
+        defaultInterval = next(iter(intervals))
+        _object(intervals[defaultInterval], 'prompt defaults interval')
+        strategyDefaults = _object(template['tradeConfigurations'][defaultTradeCode], 'prompt defaults strategy',
+            ('leverage', 'isolated', 'orderType', 'orderOffset', 'direction', 'fullStopLossImmediate',
+             'fullStopLossClose', 'postStopLossReentry'),
+            ('strategyType', 'strategyParams', 'teff_functionType', 'teff_functionParams', 'gpuInputs'))
+    except (OSError, UnicodeError, ValueError, KeyError, StopIteration, TypeError, AttributeError, RecursionError):
+        raise ValueError('simulation prompt defaults: scripts/research/simulation/example.json '
+                         'is missing or has an invalid template format') from None
 
     async def text(label, default):
         answer = (await ask(f'{label} [{default}]: ')).strip()
@@ -413,8 +434,8 @@ async def _prompt(ask):
     start = await ask('Simulation start (Unix seconds or ISO UTC, e.g. 2026-01-01T00:00:00Z): ')
     end = await ask('Simulation end (Unix seconds or ISO UTC, after start): ')
     result['simulationRange'] = [int(value) if value.strip().isdigit() else value.strip() for value in (start, end)]
-    template['positions']['BTCUSDT']['dataRanges'] = {target: ([result['simulationRange'].copy()] if target == 'kline' else None) for target in _TARGETS}
-    template['positions']['BTCUSDT']['firstOpenTSs'] = {target: (result['simulationRange'][0] if target == 'kline' else None) for target in _TARGETS}
+    defaultPosition['dataRanges'] = {target: ([result['simulationRange'].copy()] if target == 'kline' else None) for target in _TARGETS}
+    defaultPosition['firstOpenTSs'] = {target: (result['simulationRange'][0] if target == 'kline' else None) for target in _TARGETS}
     result['considerSlippage'] = await typed('considerSlippage true/false', True)
     partial = await typed('partialLimitFills (LIMIT: current-bar opposite taker volume; MARKET unchanged; default OFF) true/false', False)
     _boolean(partial, 'partialLimitFills')
@@ -429,22 +450,22 @@ async def _prompt(ask):
     result['inferencePrecision'] = await text('Neural-network inference precision '+choices,'FP32')
     result['assets'] = {}
     for index in range(await count('assets count')):
-        name = await text(f'assets entry {index + 1} name USDT/USDC', 'USDT' if index == 0 else 'USDC')
+        name = await text(f'assets entry {index + 1} name USDT/USDC', defaultAsset if index == 0 else 'USDC')
         _name(name, 'assets name')
         if name in result['assets']:
             _error('assets name', 'duplicate asset')
         asset = {}
         for field in ('initialWalletBalance', 'allocatableBalance', 'allocationRatio'):
-            asset[field] = await typed('assets ' + field, template['assets']['USDT'][field])
+            asset[field] = await typed('assets ' + field, template['assets'][defaultAsset][field])
         result['assets'][name] = asset
     result['positions'] = {}
     for index in range(await count('positions count')):
-        symbol = await text(f'positions entry {index + 1} symbol', 'BTCUSDT')
+        symbol = await text(f'positions entry {index + 1} symbol', defaultSymbol)
         _name(symbol, 'positions symbol')
         if symbol in result['positions']:
             _error('positions symbol', 'duplicate position')
         position = {}
-        base = template['positions']['BTCUSDT']
+        base = defaultPosition
         for field in ('contractType', 'quoteAsset', 'currencyAnalysisConfigurationCode', 'tradeConfigurationCode'):
             position[field] = await text('positions ' + field, base[field])
         for field in ('isolated', 'leverage', 'assumedRatio', 'maxAllocatedBalance'):
@@ -467,35 +488,38 @@ async def _prompt(ask):
         result['positions'][symbol] = position
     result['currencyAnalysisConfigurations'] = {}
     for index in range(await count('currencyAnalysisConfigurations count')):
-        code = await text(f'currencyAnalysisConfigurations entry {index + 1} code', 'SMA20')
+        code = await text(f'currencyAnalysisConfigurations entry {index + 1} code', defaultAnalysisCode)
         _name(code, 'currencyAnalysisConfigurations code')
         if code in result['currencyAnalysisConfigurations']:
             _error('currencyAnalysisConfigurations code', 'duplicate configuration')
         intervals = {}
         for _ in range(await count('currencyAnalysisConfigurations interval count')):
-            interval = await text('currencyAnalysisConfigurations interval ID 0=1m through 14=1M', '0')
+            interval = await text('currencyAnalysisConfigurations interval ID 0=1m through 14=1M', defaultInterval)
             if interval in intervals:
                 _error('currencyAnalysisConfigurations interval', 'duplicate interval')
-            intervals[interval] = await typed('currencyAnalysisConfigurations interval settings (all master bools plus indicator parameters; worker validates indicator math)', template['currencyAnalysisConfigurations']['SMA20']['0'])
+            intervals[interval] = await typed('currencyAnalysisConfigurations interval settings (all master bools plus indicator parameters; worker validates indicator math)', template['currencyAnalysisConfigurations'][defaultAnalysisCode][defaultInterval])
         result['currencyAnalysisConfigurations'][code] = intervals
     result['tradeConfigurations'] = {}
     for index in range(await count('tradeConfigurations count')):
-        code = await text(f'tradeConfigurations entry {index + 1} code', 'PASSIVE')
+        code = await text(f'tradeConfigurations entry {index + 1} code', defaultTradeCode)
         _name(code, 'tradeConfigurations code')
         if code in result['tradeConfigurations']:
             _error('tradeConfigurations code', 'duplicate configuration')
         tc = {}
-        strategyType = await text('tradeConfigurations strategyType', 'tef')
-        for field, default in template['tradeConfigurations']['PASSIVE'].items():
-            if strategyType.lower() != 'tef' and field in ('teff_functionType', 'teff_functionParams'):
+        strategyType = await text('tradeConfigurations strategyType',
+                                  strategyDefaults.get('strategyType', DEFAULT_STRATEGY_TYPE))
+        for field, default in strategyDefaults.items():
+            if field in ('strategyType', 'strategyParams'):
+                continue
+            if not usesTargetExposure(strategyType.lower()) and field in ('teff_functionType', 'teff_functionParams'):
                 continue
             if type(default) is str:
                 tc[field] = await text('tradeConfigurations ' + field, default)
             else:
                 tc[field] = await typed('tradeConfigurations ' + field, default)
-        if strategyType.lower() != 'tef':
+        if not usesTargetExposure(strategyType.lower()):
             tc['strategyType'] = strategyType
-            tc['strategyParams'] = await typed('tradeConfigurations strategyParams', {})
+            tc['strategyParams'] = await typed('tradeConfigurations strategyParams', strategyDefaults.get('strategyParams', {}))
         result['tradeConfigurations'][code] = tc
     # GUI-derived fields never need to be entered manually.
     for name, asset in result['assets'].items():

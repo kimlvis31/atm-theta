@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
-from research.core.simulation.gpu.strategies import momentum_strategy, order_batch_strategy, target_strategy
+from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+from research.core.simulation.gpu.strategies import order_batch_strategy, target_strategy
 from test_gpu_portfolio_parity import (advance_cpu, create_cpu, evaluate_cpu,
                                        snapshot_cpu, _queue_target)
 
@@ -301,7 +302,7 @@ class GPUExecutionMatrix(unittest.TestCase):
                 *, initial=_INITIAL, batches=None):
         strategy = {'target':target_strategy,'momentum':momentum_strategy,'orders':order_batch_strategy}.get(name)
         if name=='pathfinder':
-            from research.core.simulation.gpu.strategies import pathfinder_strategy
+            from data.common.trading_strategies.tef.gpu import pathfinder_strategy
             strategy = lambda: pathfinder_strategy(_PROJECT)
         strategy = strategy()
         import time

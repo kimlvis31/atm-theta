@@ -1,3 +1,4 @@
+from common.trade_strat.contracts import getConfiguredStrategyName
 #ATM Modules
 from common.comm import ipc
 from common import diagnostics
@@ -330,8 +331,7 @@ class TradeManager:
             configuration = self.__tradeConfigurations.getConfiguration(code)
             if not isinstance(configuration, dict):
                 continue
-            strategy = configuration.get('strategyType', 'tef')
-            name = configuration.get('teff_functionType') if strategy == 'tef' else strategy
+            name = getConfiguredStrategyName(configuration)
             if isinstance(name, str):
                 inputs[name] = getDeclaredAnalysisInputs(configuration)
         return inputs

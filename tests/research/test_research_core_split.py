@@ -36,9 +36,13 @@ def loadCoreClass(relativePath, className, **dependencies):
         # Preserve the production inheritance while retaining these tests' local
         # analysis/model boundaries in the unchanged orchestration methods.
         for suffix, part in (('GPUReplay', 'gpu_replay'), ('Account', 'account'), ('Orders', 'orders'),
-                             ('Execution', 'execution'), ('Reporting', 'reporting')):
+                             ('Execution', 'execution'), ('Reporting', 'reporting'),
+                             ('StateDiagnostics', 'state_diagnostics')):
             namespace['Simulation' + suffix] = importlib.import_module(
                 'research.core.simulation.' + part).Simulation
+        contracts = importlib.import_module('common.trade_strat.contracts')
+        namespace.update(usesTargetExposure=contracts.usesTargetExposure,
+                         getConfiguredStrategyName=contracts.getConfiguredStrategyName)
     exec(compile(ast.Module(body = [classNode], type_ignores = []), str(sourcePath), 'exec'), namespace)
     return namespace[className]
 

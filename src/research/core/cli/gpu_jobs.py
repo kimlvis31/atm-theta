@@ -167,7 +167,8 @@ def prepare(project, name, kind):
     if 'market' in source:
         from .gpu_market import validate_market
         paths = {'market': validate_market(data, streaming=kind=='optimization' and all(
-            getattr(value, 'continuation_safe', False) for value in registeredStrategies.values()))}
+            getattr(value, 'continuation_safe', False) for value in registeredStrategies.values()),
+            strategy_specs=strategySpecs)}
     elif 'exports' in source:
         if data.get('partialLimitFills'):
             raise ValueError('partialLimitFills requires data.market or explicit data.liquidity; exports lack volume source metadata')
@@ -181,8 +182,8 @@ def prepare(project, name, kind):
                 raise ValueError('Each export requires data and descriptor paths')
             paths['exports'].append((safe_path(project,entry['data'],'.npy'),safe_path(project,entry['descriptor'],'.json')))
     else:
-        required={'prices','kline' if data['strategy']=='sma' else 'analysis'}
-        if mixed and 'sma' in names.values():
+        required={'prices','kline' if not mixed and strategySpec.input_kind=='kline_window' else 'analysis'}
+        if mixed and any(spec.input_kind == 'kline_window' for spec in strategySpecs.values()):
             required.add('kline')
         if 'timestamps' in source:
             required.add('timestamps')
@@ -224,24 +225,30 @@ def prepare(project, name, kind):
                         ('analysisSettingsBySymbol', 'combinedSettingsBySymbol', 'externalInputs')):
             from .gpu_market_mixed import validate_bindings
             validate_bindings(data, strategySpecs, space.specs, paths.get('market'))
-        elif analysisSpecs and data['strategy'] != 'sma':
+        elif analysisSpecs and strategySpec.input_kind != 'kline_window':
             if 'market' not in paths:
                 raise ValueError('Indicator parameter search requires data.market raw histories; fixed exports cannot be recalculated')
             from .gpu_market import AnalysisParameterBinding
             binding = AnalysisParameterBinding(strategySpec.features, paths['market'].get('analysisSettings', {}),
                                                paths['market'].get('combinedSettings'))
             binding.validate_specs(space.specs)
-        if data['strategy']=='sma':
+        if not mixed and strategySpec.input_kind=='kline_window':
             samples=[spec for spec in space.specs if spec.kind=='analysis']
             if not samples or any(spec.name!='nSamples' or spec.decimals!=0 or spec.minimum<2 for spec in samples):
-                raise ValueError('SMA requires integer analysis nSamples parameter specifications >=2')
-        if data['strategy']=='example_momentum' and any(spec.minimum<=0 or spec.kind!='strategy' or
-                spec.name not in ('threshold','quantity') for spec in space.specs):
-            raise ValueError('example_momentum requires positive threshold and quantity strategy parameters')
-    elif data['strategy']=='sma':
+                raise ValueError(f'{strategySpec.input_indicator} requires integer analysis nSamples parameter specifications >=2')
+        for symbol, component in registeredStrategies.items():
+            positive_names = {strategySpecs[symbol].parameter_names[index]
+                              for index in component.positive_parameter_indices}
+            for parameter_index, parameter in enumerate(space.specs):
+                if (parameter.kind == 'strategy' and parameter.name in positive_names and
+                        parameter.scope in ('shared', symbol) and
+                        (space.minimum[parameter_index] <= 0 or
+                         (space.fixed[parameter_index] is not None and space.fixed[parameter_index] <= 0))):
+                    raise ValueError('Strategy parameter must be positive: ' + parameter.name)
+    elif not mixed and strategySpec.input_kind=='kline_window':
         fixed=data.get('analysisParameters')
         if not isinstance(fixed,dict) or set(fixed)!={'nSamples'} or type(fixed['nSamples']) is not int or fixed['nSamples']<2:
-            raise ValueError('SMA simulation requires analysisParameters: {nSamples: integer >=2}')
+            raise ValueError(strategySpec.input_indicator + ' simulation requires analysisParameters: {nSamples: integer >=2}')
     return {'input':data,'paths':paths,'configs':configs,'kind':kind,'project':str(Path(project).resolve()),
             '_precisionGroups':groups,'_requestedPrecisions':requested_precisions}
 
@@ -254,7 +261,6 @@ def _load_arrays(job, should_stop = None):
     import numpy
     import torch
     from ..simulation.gpu.precision import resolve_precision
-    from ..simulation.gpu.strategies import target_strategy, pathfinder_strategy, momentum_strategy
     data=job['input'];paths=job['paths'];device=torch.device('cuda')
     groups=_job_precision_groups(data,job['kind'])
     dtype=torch.float64 if groups.analysis_carrier==64 else torch.float32
@@ -317,12 +323,10 @@ def _load_arrays(job, should_stop = None):
     if 'exports' in paths:
         prices=[];analyses=[];raws=[];timestamps=None
         for symbol,(npy,desc) in zip(data['symbols'],paths['exports']):
-            selectedName = name[symbol] if mixed else name
             selectedSpec = specifications[symbol] if mixed else spec
-            keys=(['CLOSED_5','CLOSED_0','KLINE_CLOSEPRICE','5_MST_0_MST','0_STS_S'] if selectedName=='PATHFINDER' else
-                  ['OPENTIME'] if selectedName=='example_momentum' else
-                  ['GPU_DIRECTION','GPU_TARGET'] if selectedName=='target' else
-                  [feature.name for feature in selectedSpec.features])
+            keys=(selectedSpec.export_columns or
+                  tuple('OPENTIME' if feature.source == 'timestamp' else feature.name
+                        for feature in selectedSpec.features))
             array=load(npy);descriptor=read_json(desc);mapping=descriptor['indexIdentifier']
             if descriptor.get('positionSymbol',descriptor.get('symbol'))!=symbol:
                 raise ValueError('Export descriptor symbol must match the requested symbol')
@@ -343,14 +347,14 @@ def _load_arrays(job, should_stop = None):
             order=numpy.argsort(times,kind='stable');times=times[order]
             if len(times)<2 or not (numpy.diff(times)>0).all():
                 raise ValueError('Export timestamps must be unique and sortable')
-            if selectedName=='sma' and not (numpy.diff(times)==60).all():
-                raise ValueError('SMA exports must contain contiguous one-minute bars')
+            if selectedSpec.input_kind=='kline_window' and not (numpy.diff(times)==60).all():
+                raise ValueError(f'{selectedSpec.input_indicator} exports must contain contiguous one-minute bars')
             if timestamps is not None and not numpy.array_equal(timestamps,times):
                 raise ValueError('All symbol exports must have identical OPENTIME timestamps')
             timestamps=times;array=array[order]
             prices.append(columns(['KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE'],price_dtype,
                                   financial_field='prices'))
-            if selectedName=='sma':
+            if selectedSpec.input_kind=='kline_window':
                 value = columns(['OPENTIME','CLOSETIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE',
                     'KLINE_CLOSEPRICE','KLINE_NTRADES','KLINE_VOLBASE','KLINE_VOLQUOTE',
                     'KLINE_VOLBASETAKERBUY','KLINE_VOLQUOTETAKERBUY'])
@@ -359,36 +363,52 @@ def _load_arrays(job, should_stop = None):
                     analyses.append(value.new_zeros((len(value), strategy.feature_count)))
                 else:
                     raws.append(value)
-            elif selectedName=='example_momentum':
-                # Preserve minute ordering in FP32: Unix seconds near 2e9 have
-                # an ULP larger than one minute. Relative seconds do not.
-                analyses.append(tensor(numpy.asarray(array[:,[mapping['OPENTIME']]],dtype=numpy.float64)-times[0]))
-            else:analyses.append(columns(keys,analysis_input_dtype,
-                                        financial_field='order payload' if protected_features else None))
+            else:
+                component = strategy.symbol_strategies[len(analyses)] if mixed else strategy
+                relative = component.relative_time_feature_indices
+                if relative:
+                    missing = [key for key in keys if key not in mapping]
+                    if missing:
+                        raise ValueError('Export descriptor is missing registered columns: ' + ', '.join(missing))
+                    indices = [mapping[key] for key in keys]
+                    if array.ndim != 2 or any(type(index) is not int or not 0 <= index < array.shape[1] for index in indices):
+                        raise ValueError('Export descriptor has invalid column indices')
+                    values = numpy.array(array[:, indices], dtype=numpy.float64, copy=True)
+                    values[:, list(relative)] -= values[0:1, list(relative)]
+                    analyses.append(tensor(values, analysis_input_dtype,
+                        financial_field='order payload' if protected_features else None))
+                else:
+                    analyses.append(columns(keys, analysis_input_dtype,
+                        financial_field='order payload' if protected_features else None))
             if mixed and analyses[-1].shape[1] < strategy.feature_count:
                 analyses[-1] = torch.nn.functional.pad(analyses[-1], (0,strategy.feature_count-analyses[-1].shape[1]))
         prices=torch.stack(prices)
         job['_timestamps'] = torch.tensor(timestamps, dtype = torch.int64, device = device)
-        if name=='sma':raw=torch.stack(raws)
+        if not mixed and spec.input_kind=='kline_window':raw=torch.stack(raws)
         else:analysis=torch.stack(analyses)
     else:
         prices=tensor(load(paths['prices']),price_dtype,financial_field='prices')
         if prices.ndim==2:
             prices=prices.unsqueeze(0)
-        if name=='sma':
+        if not mixed and spec.input_kind=='kline_window':
             raw=tensor(load(paths['kline']))
             if raw.ndim==2:raw=raw.unsqueeze(0)
         else:
             values=load(paths['analysis'])
-            if name=='example_momentum':
-                values=numpy.asarray(values,dtype=numpy.float64)
-                values=values-values[0:1] if values.ndim==2 else values-values[:,0:1,:]
-            elif mixed and 'example_momentum' in name.values():
-                values=numpy.array(values,dtype=numpy.float64,copy=True)
-                if values.ndim == 3:
-                    for index,symbol in enumerate(data['symbols']):
-                        if name[symbol]=='example_momentum':
-                            values[index,:,0] -= values[index,0,0]
+            components = getattr(strategy, 'symbol_strategies', ()) or (strategy,)
+            if any(component.relative_time_feature_indices for component in components):
+                if (values.ndim not in (2, 3) or values.shape[-1] != strategy.feature_count or
+                        (mixed and (values.ndim != 3 or values.shape[0] != len(components)))):
+                    raise ValueError('Relative-time analysis must match registered symbol and feature columns')
+                values = numpy.array(values, dtype=numpy.float64, copy=True)
+                if values.ndim == 2 and not mixed:
+                    columns = list(strategy.relative_time_feature_indices)
+                    values[:, columns] -= values[0:1, columns]
+                elif values.ndim == 3:
+                    for index in range(values.shape[0]):
+                        columns = list(components[index if mixed else 0].relative_time_feature_indices)
+                        row = values[index]
+                        row[:, columns] -= row[0:1, columns]
             analysis=tensor(values,analysis_input_dtype,financial_field='order payload' if protected_features else None)
             if analysis.ndim==2:analysis=analysis.unsqueeze(0)
             if mixed:
@@ -399,11 +419,12 @@ def _load_arrays(job, should_stop = None):
                     if raw.ndim == 2:raw=raw.unsqueeze(0)
                     if raw.ndim != 3 or raw.shape[:2] != prices.shape[:2]:
                         raise ValueError('Mixed kline arrays must match the symbol and bar order of prices')
-                    raw_by_symbol = {symbol:raw[index] for index,symbol in enumerate(data['symbols']) if name[symbol]=='sma'}
-    if name=='sma':
+                    raw_by_symbol = {symbol:raw[index] for index,symbol in enumerate(data['symbols'])
+                                     if specifications[symbol].input_kind=='kline_window'}
+    if not mixed and spec.input_kind=='kline_window':
         from .gpu_market import build_sma_analysis
         builder = build_sma_analysis(raw, prices, job['configs'], list(data['symbols']), _available_gpu_bytes(job,'analysis',device),
-                                     execution_scope=job.get('_executionScope'),analysis_precision=groups.analysis)
+                                     execution_scope=job.get('_executionScope'),analysis_precision=groups.analysis,input_spec=spec)
     elif mixed and raw_by_symbol:
         from .gpu_market_mixed import build_local_sma
         builder = build_local_sma(job, prices, analysis, raw_by_symbol)
@@ -646,6 +667,7 @@ class OptimizationJobs:
                 'orderType': config.order_type, 'orderOffset': config.order_offset,
                 'pslReentry': config.post_stop_loss_reentry,
                 'strategyType': selectedName, 'direction': getattr(config, 'direction', 'BOTH')}
+            settings['strategyInputKind'] = selectedSpec.input_kind
             if mixed:
                 settings['strategySelection'] = dict(data['strategy'])
             settings.update(parameterSpecs = data['parameterSpecs'], optimizer = data.get('optimizer', {}),

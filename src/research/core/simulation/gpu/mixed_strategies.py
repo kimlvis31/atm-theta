@@ -78,32 +78,26 @@ def mixed_strategy(strategies, configs):
             lines = ['const real* component_analysis=analysis+(long long)bars*(' + adjustment + ');']
             if value.contract == 'target':
                 if contract == 'target':
-                    lines.append(call + 'strategy_step(' + arguments + ',direction,target);')
+                    suffix = ',direction,target'
+                    lines.append(call + (value.target_tracker_callback or 'strategy_step') + '(' + arguments + suffix +
+                        (',state+' + str(tracker) if value.target_tracker_callback else '') + ');')
                 else:
                     offset = value.state_size
-                    lines.extend((call + 'strategy_step(' + arguments + ',state+' + str(offset) + ',state+' + str(offset + 1) + ');',
+                    lines.extend((call + (value.target_tracker_callback or 'strategy_step') + '(' + arguments + ',state+' + str(offset) + ',state+' + str(offset + 1) +
+                        (',state+' + str(tracker) if value.target_tracker_callback else '') + ');',
                         'real direction=state[' + str(offset) + '];',
                         'real target=fmin((real)1,fmax((real)-1,state[' + str(offset + 1) + ']));',
                         'state[' + str(offset + 1) + ']=target;'))
-                if value.name == 'PATHFINDER':
-                    # This is the existing public engine's report metadata hook.
-                    lines.append('const real* a=component_analysis+((long long)symbol*bars+t)*' + str(value.feature_count) + ';'
-                        'if(!isnan(a[2])&&state[4]>(real).5&&state[6]>(real).5){'
-                        'real biased=state[3]+parameters[1];state[' + str(tracker) + ']='
-                        'biased>parameters[0]?1:(biased < -parameters[0]?-1:0);}')
+                if value.tracker_callback:
+                    lines.append(call + value.tracker_callback + '(state,symbol,state+' + str(tracker) + ');')
             elif value.contract == 'intent':
-                if value.name == 'example_momentum':
-                    lines.append('real previous_close=state[0],previous_timestamp=state[1];')
-                lines.extend(('OrderIntent intent={};intent.order_type=-1;',
-                    call + 'strategy_intent(' + arguments + ',account,&intent);'))
-                if value.name == 'example_momentum':
-                    lines.append('real* tv=state+' + str(tracker) + ';tv[0]=(real)nan("");tv[1]=0;tv[2]=0;'
-                        'real stamp=component_analysis[((long long)symbol*bars+t)*' + str(value.feature_count) + '];'
-                        'if(previous_close!=0){if(stamp<=previous_timestamp)tv[1]=1;else{'
-                        'tv[0]=(real)account->current_price/previous_close-(real)1;tv[1]=2;'
-                        'if(account->pending_action!=0)tv[1]=3;'
-                        'else if(account->quantity!=0){tv[1]=intent.action==2?4:5;if(intent.action==2)tv[2]=2;}'
-                        'else if(intent.action==1){tv[1]=intent.direction>0?6:7;tv[2]=intent.direction;}}}')
+                lines.append('OrderIntent intent={};intent.order_type=-1;')
+                if value.intent_tracker_callback:
+                    lines.append(call + value.intent_tracker_callback + '(' + arguments + ',account,&intent,state+' + str(tracker) + ',THETA_TRACKER_PENDING_ORDERS);')
+                else:
+                    lines.append(call + 'strategy_intent(' + arguments + ',account,&intent);')
+                if value.tracker_callback:
+                    lines.append(call + value.tracker_callback + '(state,symbol,state+' + str(tracker) + ');')
                 lines.extend(('if(intent.action==0||(account->pending_action!=0&&intent.action!=4))return;',
                     'if((intent.action==2||intent.action==3)&&intent.direction==0)'
                     'intent.direction=account->quantity>0?-1:1;',
@@ -112,6 +106,8 @@ def mixed_strategy(strategies, configs):
             else:
                 lines.extend((call + 'strategy_orders(' + arguments + ',account,handlers,count);',
                               'if(*count<0||*count>' + str(value.max_handlers) + ')*count=-1;'))
+                if value.tracker_callback:
+                    lines.append(call + value.tracker_callback + '(state,symbol,state+' + str(tracker) + ');')
             lines.append('return;')
             # Group only byte-identical wrappers after resolving namespaces,
             # field/state dimensions, report hooks and inherited order types.
@@ -138,4 +134,4 @@ def mixed_strategy(strategies, configs):
         max(value.feature_count for value in strategies), tracker + 3, contract=contract,
         independent_targets=contract == 'target' and all(value.independent_targets for value in strategies),
         max_handlers=handlers, symbol_strategies=strategies,
-        continuation_safe=all(value.continuation_safe for value in strategies))
+        continuation_safe=all(value.continuation_safe for value in strategies),tracker_callback='strategy_tracker')

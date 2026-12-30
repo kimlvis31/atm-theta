@@ -11,6 +11,7 @@ from .jobs import validate_code
 
 class OptimizationResultStore:
     def __init__(self, project):
+        self.project = Path(project).resolve()
         self.root = Path(project).resolve() / 'sys/data/research/core/optimization'
 
     def _folder(self, code):
@@ -89,7 +90,17 @@ class OptimizationResultStore:
                 exports[str(target)]['strategyType'] = st['strategyType']
                 parameters = best['modelParams']
                 exports[str(target)]['strategyParams'] = deepcopy(parameters.get('strategy', parameters))
-                if st['strategyType'] == 'sma':
+                input_kind = st.get('strategyInputKind')
+                if input_kind is None and parameters.get('analysis'):
+                    from ..simulation.gpu.strategy_registry import load_registry
+                    registered = load_registry(self.project)
+                    try:
+                        input_kind = registered.resolve(st['strategyType']).input_kind
+                    except ValueError:
+                        # Older general-strategy results remain portable even
+                        # when their original local strategy is not installed.
+                        input_kind = None
+                if input_kind == 'kline_window':
                     exports[str(target)]['strategyParams'].update(parameters.get('analysis', {}))
         # Serialize before creating any directories so malformed data has no side effects.
         files = {code + '_result.json': json.dumps(document, indent = 4, allow_nan = False)}

@@ -3,6 +3,9 @@ FUNCTION MODEL: SPDDEFAULT (Swing Price Deviation Default)
 """
 
 ANALYSIS_HISTORY_SIZE = 1440
+REQUIRED_ANALYSIS_INPUTS = {'0_SWING_0_LSPRICE': {'positive': True},
+                          '0_SWING_0_LSTYPE': {'allowedValues': (-1, 1)},
+                          'KLINE_CLOSEPRICE': {'positive': True}}
 
 DESCRIPTOR = [{'name': 'shortDelta',    'defaultValue': 0.000000, 'isAcceptable': lambda x: ((-1.000000 <= x) and (x <= 1.000000)), 'str_to_val': lambda x: round(float(x), 4), 'val_to_str': lambda x: f"{x:.4f}"},
               {'name': 'shortStrength', 'defaultValue': 1.000000, 'isAcceptable': lambda x: (( 0.000000 <= x) and (x <= 1.000000)), 'str_to_val': lambda x: round(float(x), 6), 'val_to_str': lambda x: f"{x:.6f}"},

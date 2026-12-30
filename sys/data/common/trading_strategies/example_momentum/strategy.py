@@ -6,6 +6,7 @@ from common.trade_strat.strategy import TradingStrategy, TradeHandler
 
 
 ANALYSIS_HISTORY_SIZE = 1440
+REQUIRED_ANALYSIS_INPUTS = {'KLINE_CLOSEPRICE': {'positive': True}}
 
 
 class Strategy(TradingStrategy):

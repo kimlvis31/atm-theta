@@ -257,7 +257,7 @@ class SeekerBaseline(unittest.TestCase):
         """Same first batch on both engines. Exclude optimizer updates and scoring."""
         import torch
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
-        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
         if engine is None:
             prices,analysis,params=inputs
         else:

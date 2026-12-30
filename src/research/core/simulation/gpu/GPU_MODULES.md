@@ -313,10 +313,16 @@ generate_gpu.optimization_cache_safe = True
 
 ```python
 from research.core.simulation.gpu.strategy_registry import FeatureSpec, StrategySpec
-from research.core.simulation.gpu.strategies import momentum_strategy
+from research.core.simulation.gpu.strategies import CUDAStrategy
 
+# Define CUDA_SOURCE in this module with the strategy's own callback source.
 def build(project_path):
-    return momentum_strategy()
+    return CUDAStrategy(
+        'example_momentum',
+        CUDA_SOURCE,
+        2, 1, 2,
+        contract='intent',
+    )
 
 GPU_STRATEGY = StrategySpec(
     'example_momentum', build, ('threshold', 'quantity'),

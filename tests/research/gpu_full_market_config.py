@@ -106,8 +106,10 @@ def fullMarketFeatures(base_features = None):
     unchanged bind_analysis_features() against configureAll's CPU-built params.
     """
     from research.core.simulation.gpu.plugins import get_plugin
-    from research.core.simulation.gpu.strategy_registry import FeatureSpec, registry
-    base = tuple(registry.resolve('PATHFINDER').features if base_features is None else base_features)
+    from pathlib import Path
+    from research.core.simulation.gpu.strategy_registry import FeatureSpec, load_registry
+    base = tuple(load_registry(Path(__file__).resolve().parents[2]).resolve('PATHFINDER').features
+                 if base_features is None else base_features)
     if len(base) < 5:
         raise ValueError('PATHFINDER must retain its original five leading features')
     result = list(base)

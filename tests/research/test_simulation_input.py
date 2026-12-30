@@ -28,14 +28,101 @@ def loadNode(relativePath, name, **dependencies):
         # Startup still uses the supplied local boundaries; inherited methods
         # come from their unchanged production component classes.
         for suffix, part in (('GPUReplay', 'gpu_replay'), ('Account', 'account'), ('Orders', 'orders'),
-                             ('Execution', 'execution'), ('Reporting', 'reporting')):
+                             ('Execution', 'execution'), ('Reporting', 'reporting'),
+                             ('StateDiagnostics', 'state_diagnostics')):
             namespace['Simulation' + suffix] = importlib.import_module(
                 'research.core.simulation.' + part).Simulation
+        contracts = importlib.import_module('common.trade_strat.contracts')
+        namespace.update(usesTargetExposure=contracts.usesTargetExposure,
+                         getConfiguredStrategyName=contracts.getConfiguredStrategyName)
     exec(compile(ast.Module(body = [node], type_ignores = []), str(path), 'exec'), namespace)
     return namespace[name]
 
 
 class SimulationInputTests(unittest.TestCase):
+    def testRenamedGpuInputsFollowRegisteredContracts(self):
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        registry = load_registry(_PROJECT)
+        for original in ('target', 'sma'):
+            spec = replace(registry.resolve(original), name='renamed_' + original)
+            registry.register(spec)
+            source = self.example()
+            source['device'] = 'GPU'
+            tc = source['tradeConfigurations']['PASSIVE']
+            tc.update(strategyType=spec.name, strategyParams={'scale': .5})
+            if spec.input_kind == 'kline_window':
+                tc['strategyParams']['nSamples'] = 7
+            else:
+                tc['gpuInputs'] = dict(symbol='BTCUSDT', analysis='values.npy', timestamps='times.npy')
+            with self.subTest(strategy=spec.name), \
+                 mock.patch('research.core.simulation.gpu.strategy_registry.load_registry', return_value=registry), \
+                 mock.patch('research.core.cli.gpu_jobs.safe_path', return_value=_PROJECT / 'values.npy'):
+                normalized = validate(source)['tradeConfigurations']['PASSIVE']
+                self.assertEqual(normalized['strategyType'], spec.name)
+                self.assertEqual(normalized['strategyParams'], tc['strategyParams'])
+                if spec.input_kind == 'kline_window':
+                    tc['strategyParams']['nSamples'] = True
+                    with self.assertRaisesRegex(ValueError, 'nSamples'):
+                        validate(source)
+                else:
+                    del tc['gpuInputs']
+                    with self.assertRaisesRegex(ValueError, 'gpuInputs'):
+                        validate(source)
+
+    def testPromptReadsStrategyDefaultsFromProjectConfiguration(self):
+        from common.trade_strat.teffunctions import TEFFUNCTIONS_DESCRIPTORS
+        configured = self.example()
+        tc = configured['tradeConfigurations']['PASSIVE']
+        tc['teff_functionType'] = 'MMACDDEFAULT'
+        tc['teff_functionParams'] = [entry['defaultValue'] for entry in TEFFUNCTIONS_DESCRIPTORS['MMACDDEFAULT']]
+        configured['tradeConfigurations']['RENAMED_CONFIG'] = configured['tradeConfigurations'].pop('PASSIVE')
+        configured['currencyAnalysisConfigurations']['RENAMED_ANALYSIS'] = configured['currencyAnalysisConfigurations'].pop('SMA20')
+        position = configured['positions'].pop('BTCUSDT')
+        position.update(tradeConfigurationCode='RENAMED_CONFIG', currencyAnalysisConfigurationCode='RENAMED_ANALYSIS')
+        configured['positions']['ETHUSDT'] = position
+        async def ask(label):
+            if label.startswith('Simulation start'):
+                return '2026-01-01T00:00:00Z'
+            if label.startswith('Simulation end'):
+                return '2026-01-02T00:00:00Z'
+            return ''
+        with mock.patch('research.core.cli.simulation_input.json.load', return_value=configured):
+            result = validate(asyncio.run(prompt(ask)))
+        self.assertEqual(set(result['positions']), {'ETHUSDT'})
+        self.assertEqual(set(result['currencyAnalysisConfigurations']), {'RENAMED_ANALYSIS'})
+        normalized = result['tradeConfigurations']['RENAMED_CONFIG']
+        self.assertEqual(normalized['teff_functionType'], tc['teff_functionType'])
+        self.assertEqual(normalized['teff_functionParams'], tuple(tc['teff_functionParams']))
+
+    def testPromptDefaultFileFailuresReturnInputErrorsBeforeQuestions(self):
+        ask = mock.AsyncMock()
+        with mock.patch.object(Path, 'open', side_effect=FileNotFoundError('private-path')), \
+             self.assertRaisesRegex(ValueError, 'simulation prompt defaults.*example.json') as error:
+            asyncio.run(prompt(ask))
+        self.assertNotIn('private-path', str(error.exception))
+        invalidTemplates = [None, {}, {'positions': []}]
+        missingLink = self.example()
+        missingLink['positions']['BTCUSDT']['tradeConfigurationCode'] = 'MISSING'
+        invalidTemplates.append(missingLink)
+        emptyPositions = self.example()
+        emptyPositions['positions'] = {}
+        invalidTemplates.append(emptyPositions)
+        invalidAsset = self.example()
+        invalidAsset['assets']['USDT'] = None
+        invalidTemplates.append(invalidAsset)
+        for template in invalidTemplates:
+            with self.subTest(template=template), \
+                 mock.patch('research.core.cli.simulation_input.json.load', return_value=template), \
+                 self.assertRaisesRegex(ValueError, 'simulation prompt defaults.*invalid template format'):
+                asyncio.run(prompt(ask))
+        with mock.patch('research.core.cli.simulation_input.json.load',
+                        side_effect=json.JSONDecodeError('private-value', 'bad', 0)), \
+             self.assertRaisesRegex(ValueError, 'simulation prompt defaults') as error:
+            asyncio.run(prompt(ask))
+        self.assertNotIn('private-value', str(error.exception))
+        ask.assert_not_awaited()
+
     def testPublicGpuStrategiesKeepCpuBoundaryAndRequireExplicitTargetFiles(self):
         for strategy in ('target', 'sma'):
             source = self.example()
@@ -260,6 +347,11 @@ class SimulationInputTests(unittest.TestCase):
 
     def testLiveAndResearchTradeConfigurationGettersRetainBothStrategyFormats(self):
         from common.trade_strat.configuration import copyStrategySettings
+        from common.trade_strat.strategy import TradingStrategy
+        class HandlerStrategy(TradingStrategy):
+            def evaluate(self, context, configuration, state):
+                return ()
+        strategy = HandlerStrategy()
         legacy = validate(self.example())['tradeConfigurations']['PASSIVE']
         custom = self.strategyExample()['tradeConfigurations']['PASSIVE']
         for program in ('live', 'research'):
@@ -269,13 +361,13 @@ class SimulationInputTests(unittest.TestCase):
             worker._TradeConfigurations__configurations = {'LEGACY': legacy, 'CUSTOM': custom}
             with self.subTest(program = program):
                 self.assertEqual(worker.getConfiguration('LEGACY')['teff_functionParams'], (0, 1, 1, 0, 1, 1))
-                with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+                with mock.patch('common.trade_strat.strategy_loader.getStrategy', return_value=strategy):
                     result = worker.getConfiguration('CUSTOM')
                 self.assertEqual(result['strategyType'], 'CUSTOM')
                 result['strategyParams']['weights'][0] = 999
                 self.assertEqual(custom['strategyParams']['weights'], [1, 2])
                 self.assertIsNone(worker.getConfiguration('MISSING'))
-        with mock.patch('common.trade_strat.strategy_loader.getStrategy'):
+        with mock.patch('common.trade_strat.strategy_loader.getStrategy', return_value=strategy):
             for params in ({'value': float('inf')}, {'value': object()}, {object(): 1}):
                 with self.assertRaises(ValueError):
                     copyStrategySettings(dict(custom, strategyParams = params))

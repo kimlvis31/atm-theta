@@ -6,7 +6,7 @@ registered by locally installed Python code, never supplied by a configuration.
 from dataclasses import dataclass
 from math import isfinite
 
-from .strategies import CUDAStrategy, momentum_strategy, target_strategy, pathfinder_strategy
+from .strategies import CUDAStrategy
 
 
 @dataclass(frozen = True)
@@ -36,11 +36,18 @@ class StrategySpec:
     parameter_names: tuple
     features: tuple
     tef_function_type: str = None
+    input_kind: str = 'features'
+    export_columns: tuple = ()
+    input_indicator: str = None
+    input_field: str = None
+    input_transform: object = None
 
     def build(self, project_path):
         strategy = self.factory(project_path)
         if not isinstance(strategy, CUDAStrategy):
             raise TypeError('Strategy factory must return CUDAStrategy')
+        if self.input_kind not in ('features', 'external_target', 'kline_window'):
+            raise ValueError('Unsupported registered GPU input kind: ' + str(self.input_kind))
         if strategy.contract not in ('target', 'intent', 'orders'):
             raise ValueError('Registered CUDA strategy contract must be target, intent or orders')
         if strategy.contract == 'orders' and (type(strategy.max_handlers) is not int or not 1 <= strategy.max_handlers <= 32):
@@ -75,6 +82,7 @@ class StrategyRegistry:
     def __init__(self):
         self._strategies = {}
         self.combined = {}
+        self.tracker_decoders = {}
 
     def register_combined(self, spec):
         if not isinstance(spec, CombinedSpec) or not spec.name or not callable(spec.generate):
@@ -91,6 +99,15 @@ class StrategyRegistry:
             raise ValueError('A named StrategySpec with a trusted callable is required')
         if spec.name in self._strategies:
             raise ValueError('Strategy is already registered: ' + spec.name)
+        if spec.input_kind not in ('features', 'external_target', 'kline_window'):
+            raise ValueError('Unsupported registered GPU input kind: ' + str(spec.input_kind))
+        if spec.input_kind == 'kline_window' and (not isinstance(spec.input_indicator, str)
+                or not spec.input_indicator or not isinstance(spec.input_field, str)
+                or not spec.input_field or not callable(spec.input_transform)):
+            raise ValueError('Window inputs require a declared indicator, field and trusted transform')
+        if spec.export_columns and (len(spec.export_columns) != len(spec.features) or
+                any(not isinstance(column, str) or not column for column in spec.export_columns)):
+            raise ValueError('Export columns must name each registered feature')
         if len(set(spec.parameter_names)) != len(spec.parameter_names):
             raise ValueError('Parameter names must be unique')
         if len({feature.name for feature in spec.features}) != len(spec.features):
@@ -109,22 +126,8 @@ class StrategyRegistry:
 
 
 registry = StrategyRegistry()
-registry.register(StrategySpec('example_momentum', lambda project_path: momentum_strategy(),
-    ('threshold', 'quantity'), (FeatureSpec('timestamp', 0, 'timestamp', 0, closed = False),)))
-
-PATHFINDER_PARAMETERS = ('MST_Deadzone', 'MST_Bias', 'Swap_Ratio_S', 'Swap_Ratio_L',
-    'Acc_Threshold_S', 'Acc_Threshold_L', 'TP_Threshold_S', 'TP_Threshold_L',
-    'Impulse_Span_S', 'Impulse_Span_L', 'Acc_Step_S', 'Acc_Step_L', 'TP_Step_S', 'TP_Step_L',
-    'Acc_MSTGain_S', 'Acc_MSTGain_L', 'TP_MSTGain_S', 'TP_MSTGain_L', 'Consec_Gain_S',
-    'Consec_Gain_L', 'Price_Gain_S', 'Price_Gain_L', 'Loss_Threshold_S', 'Loss_Threshold_L')
-registry.register(StrategySpec('PATHFINDER', pathfinder_strategy, PATHFINDER_PARAMETERS,
-    (FeatureSpec('closed_1h', 5, 'closed', 0), FeatureSpec('closed_1m', 0, 'closed', 0),
-     FeatureSpec('close', 0, 'kline', 5), FeatureSpec('MST', 5, 'indicator', 'MST', 'MST'),
-     FeatureSpec('STS', 0, 'indicator', 'S', 'STS')), tef_function_type='PATHFINDER'))
-for _name in ('target', 'sma'):
-    registry.register(StrategySpec(_name, lambda project_path: target_strategy(), ('scale',),
-        (FeatureSpec('direction', 0, 'external', 'GPU_DIRECTION'),
-         FeatureSpec('target', 0, 'external', 'GPU_TARGET'))))
+from .builtin_strategies import register_defaults
+register_defaults(registry)
 
 
 def bind_analysis_features(features, analysis_parameters):
@@ -148,7 +151,7 @@ def bind_analysis_features(features, analysis_parameters):
     return tuple(result)
 
 
-def load_registry(project_path):
+def _load_registry(project_path):
     """Rebuild trusted local gpu.py registrations in every spawned process."""
     import importlib.util
     from pathlib import Path
@@ -156,10 +159,9 @@ def load_registry(project_path):
     local = StrategyRegistry()
     local._strategies.update(registry._strategies)
     local.combined.update(registry.combined)
-    from .tef import register_tefs
-    register_tefs(local, project_path)
+    local.tracker_decoders.update(registry.tracker_decoders)
     root = Path(project_path).resolve() / 'sys/data/common/trading_strategies'
-    for directory in sorted(root.iterdir()):
+    for directory in sorted(root.iterdir()) if root.is_dir() else ():
         if not directory.is_dir():
             continue
         path = directory / 'gpu.py'
@@ -171,10 +173,25 @@ def load_registry(project_path):
         spec = importlib.util.spec_from_file_location('_atm_gpu_' + normalized, path)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        descriptor = module.GPU_STRATEGY
-        if descriptor.name == 'example_momentum':
-            local._strategies.pop('example_momentum', None)
-        local.register(descriptor)
+        descriptors = list(getattr(module, 'GPU_STRATEGIES', ()))
+        descriptor = getattr(module, 'GPU_STRATEGY', None)
+        if descriptor is not None:
+            descriptors.append(descriptor)
+        for descriptor in descriptors:
+            local.register(descriptor)
+        from .reports import register_tracker_decoder
+        decoder = getattr(module, 'GPU_TRACKER_DECODER', None)
+        if decoder is not None:
+            if len(descriptors) != 1:
+                raise ValueError('GPU_TRACKER_DECODER requires exactly one GPU strategy declaration')
+            register_tracker_decoder(descriptors[0].name, decoder)
+        for name, decoder in getattr(module, 'GPU_TRACKER_DECODERS', {}).items():
+            register_tracker_decoder(name, decoder)
+        hook = getattr(module, 'register_gpu', None)
+        if hook is not None:
+            if not callable(hook):
+                raise ValueError('register_gpu must be a trusted callable')
+            hook(local, project_path)
     root = Path(project_path).resolve() / 'sys/data/common/market-analysis'
     for path in sorted(root.glob('*/gpu.py')):
         if path.parent.is_symlink() or path.is_symlink() or path.resolve().parent.parent != root:
@@ -185,3 +202,16 @@ def load_registry(project_path):
         for descriptor in getattr(module, 'GPU_COMBINED', ()):
             local.register_combined(descriptor)
     return local
+
+
+def load_registry(project_path):
+    """Collect trusted decoders per project without leaking registrations."""
+    from .reports import _TRACKER_DECODERS, _DECODER_SCOPE
+    decoders = {**registry.tracker_decoders, **_TRACKER_DECODERS}
+    token = _DECODER_SCOPE.set(decoders)
+    try:
+        local = _load_registry(project_path)
+        local.tracker_decoders.update(decoders)
+        return local
+    finally:
+        _DECODER_SCOPE.reset(token)

@@ -6,12 +6,15 @@ from dataclasses import dataclass
 from numbers import Integral, Real
 
 from common.trade_core.trade_handler import TradeHandler
+from common.trade_strat.contracts import (HANDLER_CONTRACT, getStrategyType,
+    getStrategyContract)
 
 
 class TradingStrategy(ABC):
     # Strategies may explicitly request only the current symbol's snapshot.
     # Existing strategies keep their complete account-wide read access.
     contextScope = 'ACCOUNT'
+    strategyContract = HANDLER_CONTRACT
 
     @abstractmethod
     def evaluate(self, context, configuration, state):
@@ -20,13 +23,16 @@ class TradingStrategy(ABC):
 
 
 @dataclass(frozen = True, slots = True)
-class _TEFResult:
+class TargetExposureResult:
     direction: str | None
     handlers: tuple
 
     def __iter__(self):
         return iter(self.handlers)
 
+
+# Kept for installed strategies and saved integration imports.
+_TEFResult = TargetExposureResult
 
 def _copyState(value):
     """Copy plain checkpoint data without retaining a strategy-owned reference."""
@@ -73,7 +79,8 @@ def _number(value, name):
     return value if type(value) in (int, float) else float(value)
 
 
-def _validateHandler(handler, strategyType, reuseCanonical = False):
+def _validateHandler(handler, strategyType, reuseCanonical = False, contract = None):
+    targetExposure = (getStrategyContract(strategyType) if contract is None else contract).target_exposure
     if type(handler) is not TradeHandler:
         raise TypeError('A strategy must return TradeHandler objects')
     if type(handler.action) is not str or handler.action not in ('ENTRY', 'EXIT', 'CLEAR', 'CANCEL'):
@@ -84,7 +91,7 @@ def _validateHandler(handler, strategyType, reuseCanonical = False):
         raise ValueError('Invalid trade handler sizeType')
     size = _number(handler.sizeValue, 'sizeValue')
     if handler.sizeType == 'TARGET_EXPOSURE':
-        if not (-1 <= size <= 1) or (size < 0 and strategyType != 'tef'):
+        if not (-1 <= size <= 1) or (size < 0 and not targetExposure):
             raise ValueError('Target exposure is out of range')
     elif size < 0 or (handler.sizeType == 'POSITION_RATIO' and size > 1):
         raise ValueError('Trade handler size is out of range')
@@ -164,11 +171,12 @@ def evaluateTradingDecision(symbol, timestamp, analysis, assets, positions, conf
 
     if not isinstance(configuration, Mapping) or not isinstance(tracker, dict):
         raise TypeError('configuration and tracker must be mappings')
-    strategyType = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+    strategyType = normalizeStrategyType(getStrategyType(configuration))
     if not isinstance(configuration.get('strategyParams', {}), Mapping):
         raise TypeError('strategyParams must be a dictionary')
     strategy = getStrategy(strategyType)
-    evaluateTEF = getattr(strategy, 'evaluateTEF', None) if strategyType == 'tef' else None
+    contract = getStrategyContract(strategyType, strategy)
+    evaluateTEF = getattr(strategy, contract.evaluator_method, None) if contract.evaluator_method else None
     if evaluateTEF is None:
         context = prepareTradingInputs(symbol, timestamp, analysis, assets, positions,
                                        orders = orders, positionDefinitions = positionDefinitions,
@@ -180,26 +188,26 @@ def evaluateTradingDecision(symbol, timestamp, analysis, assets, positions, conf
     position = positions[symbol]
     definition = {} if positionDefinitions is None else positionDefinitions.get(symbol, {})
     quantity = _number(position.get('quantity', definition.get('quantity', 0)), 'position.quantity')
-    state = _copyState(tracker.get('teff_model', {}))
+    state = _copyState(tracker.get(contract.state_key, {}))
     if type(state) is not dict:
         raise TypeError('TEF model must be a dictionary')
-    functionType = configuration['teff_functionType']
+    functionType = configuration[contract.selector_field]
     if type(functionType) is not str:
         raise TypeError('TEF function type must be a string')
     frozenAnalysis, frozenParams = prepareTradingInputs(symbol, timestamp, analysis, assets, positions,
-                                                       tef = True, params = configuration['teff_functionParams'])
+                                                       tef = True, params = configuration[contract.parameters_field])
     result = evaluateTEF(frozenAnalysis, functionType, frozenParams, state, quantity)
     if type(result) is not _TEFResult or result.direction not in (None, 'SHORT', 'LONG'):
         raise TypeError('The TEF strategy must return its direction with the handlers')
     # Validate every returned instruction. Canonical immutable TEF handlers
     # already have normalized fields and can be reused after those checks.
-    handlers = tuple(_validateHandler(handler, 'tef', reuseCanonical = True) for handler in result)
+    handlers = tuple(_validateHandler(handler, strategyType, reuseCanonical = True, contract = contract) for handler in result)
     stateToSave = _copyState(state)
     slExited = _validateSLExited(tracker.get('slExited'))
     if not expired and slExited is not None and slExited[1] < timestamp and slExited[0] != result.direction:
         slExited = None
     # Publish only after the complete evaluation and output validation succeed.
-    tracker['teff_model'] = stateToSave
+    tracker[contract.state_key] = stateToSave
     if expired:
         return ()
     tracker['slExited'] = slExited
@@ -228,36 +236,38 @@ def evaluateStrategy(context, configuration, tracker, expired = False, _strategy
 
     if not isinstance(configuration, Mapping) or not isinstance(tracker, dict):
         raise TypeError('configuration and tracker must be mappings')
-    strategyType = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+    strategyType = normalizeStrategyType(getStrategyType(configuration))
     if not isinstance(configuration.get('strategyParams', {}), Mapping):
         raise TypeError('strategyParams must be a dictionary')
     direction = _validateControl(configuration)
     timestamp = _number(context.timestamp, 'context.timestamp')
     quantity = _number(context.position.get('quantity', 0), 'position.quantity')
+    strategy = getStrategy(strategyType) if _strategy is None else _strategy
+    contract = getStrategyContract(strategyType, strategy)
+    targetExposure = contract.target_exposure
     states = tracker.get('strategyState', {})
     observations = tracker.get('strategyObservations', {})
-    if strategyType != 'tef' and (not isinstance(states, Mapping) or not isinstance(observations, Mapping)):
+    if not targetExposure and (not isinstance(states, Mapping) or not isinstance(observations, Mapping)):
         raise TypeError('Strategy states and observations must be dictionaries')
-    stateSource = tracker.get('teff_model', {}) if strategyType == 'tef' else states.get(strategyType, {})
+    stateSource = tracker.get(contract.state_key, {}) if targetExposure else states.get(strategyType, {})
     if not isinstance(stateSource, Mapping):
         raise TypeError('Strategy state must be a dictionary')
     state = _copyState(stateSource)
-    strategy = getStrategy(strategyType) if _strategy is None else _strategy
     frozenConfiguration = freezeValue(configuration)
     observation = None
-    if strategyType != 'tef':
+    if not targetExposure:
         from common.trade_strat.strategy_state import prepareStrategyState
         observation = prepareStrategyState(strategy, context, frozenConfiguration, state,
                                            initialized = strategyType in states,
                                            previous = _copyState(observations.get(strategyType)))
     result = strategy.evaluate(context, frozenConfiguration, state)
     # Materialize and validate the entire output before changing shared state.
-    handlers = tuple(_validateHandler(handler, strategyType, reuseCanonical = strategyType == 'tef') for handler in result)
+    handlers = tuple(_validateHandler(handler, strategyType, reuseCanonical = targetExposure, contract = contract) for handler in result)
     slExited = _validateSLExited(tracker.get('slExited'))
     active = tuple(sorted((handler for handler in handlers if handler.expiration is None or timestamp < handler.expiration),
                           key = lambda handler: handler.priority))
     entries = {('LONG' if handler.side == 'BUY' else 'SHORT') for handler in active if handler.action == 'ENTRY' and handler.sizeValue > 0}
-    if strategyType != 'tef':
+    if not targetExposure:
         if len(entries) > 1:
             raise ValueError('A strategy cannot enter both directions in one evaluation')
         cleared = False
@@ -268,23 +278,23 @@ def evaluateStrategy(context, configuration, tracker, expired = False, _strategy
                 cleared = True
             if handler.action == 'ENTRY' and quantity and handler.side == ('BUY' if quantity < 0 else 'SELL') and not cleared:
                 raise ValueError('An opposite ENTRY requires an earlier CLEAR handler')
-    if strategyType == 'tef' and type(result) is not _TEFResult:
+    if targetExposure and type(result) is not _TEFResult:
         raise TypeError('The TEF strategy must return its direction with the handlers')
-    if strategyType != 'tef':
+    if not targetExposure:
         from common.trade_strat.strategy_state import finishStrategyState
         state = finishStrategyState(strategy, context, frozenConfiguration, state)
         if observation is not None and not isinstance(observation, Mapping):
             raise TypeError('Strategy observations must be a dictionary')
         observation = _copyState(observation)
     stateToSave = _copyState(state)
-    signal = result.direction if strategyType == 'tef' else (next(iter(entries)) if entries else None)
-    hasSignal = strategyType == 'tef' or bool(entries)
+    signal = result.direction if targetExposure else (next(iter(entries)) if entries else None)
+    hasSignal = targetExposure or bool(entries)
     if not expired and hasSignal and slExited is not None and slExited[1] < timestamp and slExited[0] != signal:
         # Generic strategies may reset the flag only with an allowed ENTRY signal.
-        if strategyType == 'tef' or direction in ('BOTH', signal):
+        if targetExposure or direction in ('BOTH', signal):
             slExited = None
-    if strategyType == 'tef':
-        tracker['teff_model'] = stateToSave
+    if targetExposure:
+        tracker[contract.state_key] = stateToSave
     else:
         savedStates = _copyState(states)
         savedStates[strategyType] = stateToSave
@@ -305,7 +315,7 @@ def evaluateStrategy(context, configuration, tracker, expired = False, _strategy
             entryDirection = 'LONG' if handler.side == 'BUY' else 'SHORT'
             if direction not in ('BOTH', entryDirection):
                 continue
-            if strategyType != 'tef' and context.position.get('reduceOnly', False):
+            if not targetExposure and context.position.get('reduceOnly', False):
                 continue
             if slExited is not None and not configuration.get('postStopLossReentry', False):
                 continue

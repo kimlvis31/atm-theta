@@ -5,6 +5,7 @@ It is inherited by the public Simulation, never constructed independently.
 partialLimitFills defaults OFF. When enabled, LIMIT fills consume the current
 execution bar's opposite taker quantity; MARKET execution remains unchanged.
 """
+from common.trade_strat.contracts import usesTargetExposure
 import auxiliaries
 import constants
 import math
@@ -177,7 +178,7 @@ class Simulation:
 
             # Recheck persistent generic requests against the current position and
             # funds. An unaffordable request remains pending for explicit control.
-            if ocr.get('strategyID') not in (None, 'tef'):
+            if not usesTargetExposure(ocr.get('strategyID')):
                 valid = True
                 if ocr['logicSource'] == 'ENTRY':
                     direction = 'LONG' if o_side == 'BUY' else 'SHORT'

@@ -1,9 +1,12 @@
 """Load a strategy only from its named directory in the project data tree."""
 import importlib.util
+import math
 import re
 import sys
 from collections.abc import Mapping
 from pathlib import Path
+from numbers import Real
+from common.trade_strat.contracts import getStrategyType, getStrategyContract
 
 
 STRATEGY_DIRECTORY = Path(__file__).resolve().parents[3] / 'sys' / 'data' / 'common' / 'trading_strategies'
@@ -22,8 +25,6 @@ class _UnresolvedStrategy(ValueError):
 
 
 def normalizeStrategyType(strategyType):
-    if type(strategyType) is str and strategyType == 'tef':
-        return strategyType
     if type(strategyType) is not str or not _STRATEGY_TYPE_PATTERN.fullmatch(strategyType):
         raise ValueError('strategyType must contain only ASCII letters, digits and underscores')
     normalized = strategyType.lower()
@@ -78,11 +79,57 @@ def _loadStrategy(normalized, key):
     return strategyClass
 
 
+def _finiteAnalysisValue(value):
+    if not isinstance(value, Real) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except (OverflowError, TypeError, ValueError):
+        return False
+
+
 def _declaredInputs(inputs):
+    if isinstance(inputs, Mapping):
+        declared = {}
+        for key, rules in inputs.items():
+            if (type(key) is not str or not 0 < len(key) <= 128 or not isinstance(rules, Mapping)
+                    or set(rules) - {'positive', 'allowedValues'}
+                    or ('positive' in rules and type(rules['positive']) is not bool)):
+                return None
+            rule = dict(rules)
+            if 'allowedValues' in rule:
+                allowed = rule['allowedValues']
+                if (not isinstance(allowed, (tuple, list)) or not allowed
+                        or any(not _finiteAnalysisValue(value) for value in allowed)):
+                    return None
+                rule['allowedValues'] = tuple(allowed)
+            declared[key] = rule
+        return declared
     if (not isinstance(inputs, (tuple, list))
             or any(type(key) is not str or not 0 < len(key) <= 128 for key in inputs)):
         return None
     return tuple(dict.fromkeys(inputs))
+
+
+def analysisInputsReady(inputs, analysis):
+    """Evaluate declarative input requirements without invoking strategy code.
+
+    Lists/tuples require finite numbers. Mapping rules additionally support
+    positive numbers and exact allowed-value membership. Unknown metadata is None.
+    """
+    declared = _declaredInputs(inputs)
+    if declared is None:
+        return None
+    for key in declared:
+        value = analysis.get(key)
+        rules = declared[key] if isinstance(declared, Mapping) else {}
+        if 'allowedValues' in rules:
+            if value not in rules['allowedValues']:
+                return False
+        if 'allowedValues' not in rules or rules.get('positive'):
+            if not _finiteAnalysisValue(value) or (rules.get('positive') and value <= 0):
+                return False
+    return True
 
 
 def getDeclaredAnalysisInputs(configuration):
@@ -94,23 +141,18 @@ def getDeclaredAnalysisInputs(configuration):
     if not isinstance(configuration, Mapping):
         return None
     try:
-        normalized = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+        normalized = normalizeStrategyType(getStrategyType(configuration))
     except ValueError:
         return None
-    if normalized == 'tef':
-        functionType = configuration.get('teff_functionType')
+    contract = getStrategyContract(normalized)
+    if contract.analysis_functions_attribute is not None:
+        functionType = configuration.get(contract.selector_field)
         if type(functionType) is not str:
             return None
-        known = {'MMACDDEFAULT': ('0_MMACD_MSDELTAABSMAREL',),
-                 'SPDDEFAULT': ('0_SWING_0_LSPRICE', '0_SWING_0_LSTYPE', 'KLINE_CLOSEPRICE')}
-        if functionType in known:
-            return known[functionType]
-        functions = sys.modules.get('common.trade_strat.teffunctions')
-        function = getattr(functions, 'TEFFUNCTIONS_GET_TEF', {}).get(functionType)
+        functions = sys.modules.get(contract.metadata_module)
+        function = getattr(functions, contract.analysis_functions_attribute, {}).get(functionType)
         module = sys.modules.get(getattr(function, '__module__', ''))
         return _declaredInputs(getattr(module, 'REQUIRED_ANALYSIS_INPUTS', None))
-    if normalized == 'example_momentum':
-        return ('KLINE_CLOSEPRICE',)
     return _ANALYSIS_INPUTS.get((str(STRATEGY_DIRECTORY), normalized))
 
 
@@ -119,21 +161,23 @@ def getAnalysisHistorySize(configuration):
     if not isinstance(configuration, Mapping):
         return DEFAULT_ANALYSIS_HISTORY_SIZE
     try:
-        normalized = normalizeStrategyType(configuration.get('strategyType', 'tef'))
+        normalized = normalizeStrategyType(getStrategyType(configuration))
     except ValueError:
         return DEFAULT_ANALYSIS_HISTORY_SIZE
-    if normalized == 'tef':
-        functionType = configuration.get('teff_functionType')
+    key = (str(STRATEGY_DIRECTORY), normalized)
+    if key not in _STRATEGIES:
+        try:
+            _loadStrategy(normalized, key)
+        except _UnresolvedStrategy:
+            return DEFAULT_ANALYSIS_HISTORY_SIZE
+    contract = getStrategyContract(normalized)
+    if contract.history_sizes_attribute is not None:
+        functionType = configuration.get(contract.selector_field)
         if type(functionType) is not str:
             return DEFAULT_ANALYSIS_HISTORY_SIZE
-        from common.trade_strat import teffunctions
-        count = teffunctions.TEFFUNCTIONS_ANALYSIS_HISTORY_SIZES.get(functionType)
+        import importlib
+        module = importlib.import_module(contract.metadata_module)
+        count = getattr(module, contract.history_sizes_attribute, {}).get(functionType)
     else:
-        key = (str(STRATEGY_DIRECTORY), normalized)
-        if key not in _STRATEGIES:
-            try:
-                _loadStrategy(normalized, key)
-            except _UnresolvedStrategy:
-                return DEFAULT_ANALYSIS_HISTORY_SIZE
         count = _ANALYSIS_HISTORY_SIZES.get(key)
     return count if type(count) is int and 0 <= count else DEFAULT_ANALYSIS_HISTORY_SIZE

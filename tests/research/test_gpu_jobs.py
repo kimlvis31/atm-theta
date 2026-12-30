@@ -44,6 +44,176 @@ class AnalysisPrecisionNoticeTests(unittest.TestCase):
 
 
 class GPUInputTests(unittest.TestCase):
+    def test_window_input_callback_preserves_zero_nan_dtype_and_inplace_visibility(self):
+        import torch
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategy_registry import registry, StrategyRegistry
+        from research.core.cli.gpu_market_mixed import SymbolBinding
+        from research.core.optimization.parameter_optimizer import ParameterSpec
+        spec = registry.resolve('sma')
+        for dtype in (torch.float32, torch.float64):
+            prices = torch.full((4, 4), 100., dtype=dtype)
+            window = torch.tensor([float('nan'), 0., 100., 101.], dtype=dtype)
+            expected = torch.tensor([[-1., 0.], [1., 1.], [1., 1.], [-1., 1.]], dtype=dtype)
+            result = spec.input_transform(prices, window)
+            self.assertEqual(result.dtype, dtype)
+            self.assertTrue(torch.equal(result, expected))
+            inplace = torch.stack((window, torch.zeros_like(window)), dim=-1)
+            self.assertIs(spec.input_transform(prices, inplace[:, 0], output=inplace), inplace)
+            self.assertTrue(torch.equal(inplace, expected))
+        renamed = replace(spec, name='renamed_window', input_indicator='EMA', input_field='EMA')
+        StrategyRegistry().register(renamed)
+        binding = SymbolBinding(renamed.name, renamed, {}, {},
+            (ParameterSpec('nSamples', 3, 7, decimals=0, kind='analysis'),))
+        feature = binding.features({'nSamples': 5}, 2)[0]
+        self.assertEqual((feature.analysis, feature.field, dict(feature.parameters)),
+                         ('EMA', 'EMA', {'nSamples': 5}))
+        with self.assertRaisesRegex(ValueError, 'trusted transform'):
+            StrategyRegistry().register(replace(renamed, input_transform=None))
+
+    def test_array_loading_rebases_only_relative_time_columns_before_fp32_conversion(self):
+        import numpy as np
+        import torch
+        from types import SimpleNamespace
+        from research.core.simulation.gpu.strategy_registry import FeatureSpec, StrategySpec
+        from research.core.simulation.gpu.engine import SymbolConfig
+        strategy = SimpleNamespace(relative_time_feature_indices=(0,), protected_feature_indices=(), feature_count=2)
+        spec = StrategySpec('relative_fixture', lambda project: strategy, (),
+                            (FeatureSpec('clock', 0, 'timestamp', 0), FeatureSpec('ordinary', 0, 'external', 'ordinary')),
+                            export_columns=('clock', 'ordinary'))
+        start = 1767225600
+        controls = np.array([[start, 1.25], [start + 60, -2.5], [start + 120, 3.75]], dtype=np.float64)
+        prices = np.ones((3, 4), dtype=np.float64)
+        original_device = torch.device
+        for exported in (False, True):
+            paths = {'exports': [(Path('rows.npy'), Path('descriptor.json'))]} if exported else {
+                'prices': Path('prices.npy'), 'analysis': Path('controls.npy')}
+            job = {'input': {'strategy': spec.name, 'symbols': {'BTCUSDT': {}}, 'precision': 32},
+                   'kind': 'simulation', 'project': '.', 'paths': paths, 'configs': [SymbolConfig(symbol='BTCUSDT')],
+                   '_strategySpec': spec, '_strategy': strategy}
+            raw = np.column_stack((np.arange(start, start + 180, 60), prices, controls))
+            descriptor = {'symbol': 'BTCUSDT', 'indexIdentifier': dict(zip(
+                ('OPENTIME', 'KLINE_OPENPRICE', 'KLINE_HIGHPRICE', 'KLINE_LOWPRICE', 'KLINE_CLOSEPRICE',
+                 'clock', 'ordinary'), range(7)))}
+            originals = controls.copy(), raw.copy()
+            def load(path, **kwargs):
+                return raw if exported else prices if str(path) == 'prices.npy' else controls
+            with self.subTest(exported=exported), \
+                 mock.patch('torch.device', side_effect=lambda value: original_device('cpu' if value == 'cuda' else value)), \
+                 mock.patch.object(gpu_jobs, '_available_gpu_bytes', return_value=2**30), \
+                 mock.patch.object(gpu_jobs, 'read_json', return_value=descriptor), \
+                 mock.patch('numpy.load', side_effect=load):
+                _, analysis, _, _ = gpu_jobs._load_arrays(job)
+                self.assertEqual(analysis.dtype, torch.float32)
+                self.assertEqual(analysis[0, :, 0].tolist(), [0., 60., 120.])
+                self.assertEqual(analysis[0, :, 1].tolist(), [1.25, -2.5, 3.75])
+                np.testing.assert_array_equal(controls, originals[0])
+                np.testing.assert_array_equal(raw, originals[1])
+
+    def test_input_contracts_apply_to_renamed_strategies_and_replay_parameters(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        from research.core.simulation.gpu_replay import _pack_strategy_parameters
+        project = Path(__file__).resolve().parents[2]
+        registry = load_registry(project)
+        for original in ('target', 'sma'):
+            spec = replace(registry.resolve(original), name='renamed_' + original)
+            registry.register(spec)
+            window = spec.input_kind == 'kline_window'
+            data = {'strategy': spec.name, 'symbols': {'BTCUSDT': {}}, 'parameters': [[.5]],
+                    'data': {'prices': 'prices.npy', 'kline' if window else 'analysis': 'inputs.npy'}}
+            if window:
+                data['analysisParameters'] = {'nSamples': 7}
+            with self.subTest(strategy=spec.name), \
+                 mock.patch('research.core.simulation.gpu.strategy_registry.load_registry', return_value=registry), \
+                 mock.patch.object(gpu_jobs, 'safe_path', side_effect=lambda root, name, suffix: Path(root) / name), \
+                 mock.patch.object(gpu_jobs, 'read_json', side_effect=lambda path: deepcopy(data)):
+                job = gpu_jobs.prepare(project, 'renamed.json', 'simulation')
+                self.assertEqual(set(job['paths']), {'prices', 'kline' if window else 'analysis'})
+                parameters = {'scale': .5, **({'nSamples': 7} if window else {})}
+                self.assertEqual(_pack_strategy_parameters(spec,
+                    {'strategyType': spec.name, 'strategyParams': parameters}), (.5,))
+                if window:
+                    data['analysisParameters']['nSamples'] = 1
+                    with self.assertRaisesRegex(ValueError, 'nSamples'):
+                        gpu_jobs.prepare(project, 'renamed.json', 'simulation')
+                    parameters['nSamples'] = 1
+                    with self.assertRaisesRegex(ValueError, 'nSamples'):
+                        _pack_strategy_parameters(spec, {'strategyType': spec.name, 'strategyParams': parameters})
+
+    def test_mixed_input_bindings_follow_declarations_instead_of_names(self):
+        from dataclasses import replace
+        from research.core.cli.gpu_market_mixed import make_bindings, validate_bindings
+        from research.core.optimization.parameter_optimizer import ParameterSpec
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        registry = load_registry(Path(__file__).resolve().parents[2])
+        specs = {'BTC': replace(registry.resolve('sma'), name='window_consumer'),
+                 'ETH': replace(registry.resolve('target'), name='external_consumer')}
+        data = {'strategy': {'BTC': 'window_consumer', 'ETH': 'external_consumer'}}
+        parameters = [ParameterSpec('nSamples', 3, 7, decimals=0, kind='analysis', scope='BTC')]
+        market = {'externalInputs': {'ETH': {'symbol': 'ETH', 'analysis': 'values.npy', 'timestamps': 'times.npy'}}}
+        validate_bindings(data, specs, parameters, market)
+        bindings = make_bindings(data, specs, parameters, market)
+        feature = bindings['BTC'].features({'nSamples': 5}, 2)[0]
+        self.assertEqual((feature.analysis, dict(feature.parameters)), ('SMA', {'nSamples': 5}))
+        self.assertTrue(all(feature.source == 'timestamp' for feature in bindings['ETH'].features({}, 2)))
+        with self.assertRaisesRegex(ValueError, 'externalInputs'):
+            validate_bindings(data, specs, parameters, {})
+
+    def test_result_exports_reuse_declared_window_parameters_after_rename(self):
+        from copy import deepcopy
+        from dataclasses import replace
+        import json
+        from research.core.optimization.results import OptimizationResultStore
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        project = Path(__file__).resolve().parents[2]
+        registry = load_registry(project)
+        spec = replace(registry.resolve('sma'), name='renamed_window')
+        registry.register(spec)
+        best = dict(repetitionIndex=0, tradeParams=[None, None],
+                    modelParams={'strategy': {'scale': .5}, 'analysis': {'nSamples': 7}},
+                    finalBalance=1000., growthRate=0., volatility=0., tradeVolume=0., score=0., nTrades=0)
+        files = {}
+        class Output(io.StringIO):
+            def fileno(self):
+                return 1
+            def close(self):
+                if not self.closed:
+                    files[self.name] = self.getvalue()
+                super().close()
+        def write(path, mode='r', **kwargs):
+            self.assertEqual(mode, 'x')
+            stream = Output()
+            stream.name = path.name
+            return stream
+        for declared, installed, hasAnalysis in ((True, True, True), (False, True, True),
+                                                (False, False, True), (False, False, False)):
+            name = spec.name if installed else 'uninstalled_general_strategy'
+            selectedBest = deepcopy(best)
+            if not hasAnalysis:
+                selectedBest['modelParams'].pop('analysis')
+            settings = dict(strategyType=name, leverage=1, isolated=True, direction='BOTH',
+                            orderType='MARKET', orderOffset=0., pslReentry=False)
+            if declared:
+                settings['strategyInputKind'] = spec.input_kind
+            results = {'0': dict(config=settings, genTime_ns=0, simulationCode='renamed',
+                                positionSymbol='BTC', bestResult=deepcopy(selectedBest), records=[deepcopy(selectedBest)])}
+            with self.subTest(declared=declared, installed=installed, analysis=hasAnalysis), \
+                 mock.patch('research.core.simulation.gpu.strategy_registry.load_registry', return_value=registry) as loaded, \
+                 mock.patch.object(Path, 'exists', return_value=False), mock.patch.object(Path, 'mkdir'), \
+                 mock.patch.object(Path, 'rename'), mock.patch.object(Path, 'open', new=write), \
+                 mock.patch('research.core.optimization.results.os.fsync'):
+                OptimizationResultStore(project).save('renamed', 0, results)
+                if declared or not hasAnalysis:
+                    loaded.assert_not_called()
+                else:
+                    loaded.assert_called_once_with(project)
+                exported = json.loads(files['renamed_0_tc.tc'])
+                self.assertEqual(exported['strategyType'], name)
+                self.assertEqual(exported['strategyParams'],
+                                 {'scale': .5, **({'nSamples': 7} if installed else {})})
+
     def test_gpu_workload_is_preserved_for_simulation_and_optimization(self):
         from copy import deepcopy
         project=Path(__file__).resolve().parents[2]
@@ -463,7 +633,7 @@ class GPUInputTests(unittest.TestCase):
         project = Path(__file__).resolve().parents[2]
         path = project/'scripts/research/optimization/example.json'
         feature = strategy_registry.FeatureSpec('view',0,'combined','value','VIEW')
-        spec = SimpleNamespace(features=(feature,),parameter_names=('scale',),build=lambda project:target_strategy())
+        spec = SimpleNamespace(features=(feature,),parameter_names=('scale',),input_kind='features',build=lambda project:target_strategy())
         data = {'strategy':'combined_test','symbols':{'BTCUSDT':{}},'parameterSpecs':[
             {'name':'scale','minimum':.1,'maximum':1},
             {'name':'combined.VIEW.params.scale','minimum':.5,'maximum':2,'kind':'analysis'}],
@@ -727,7 +897,7 @@ class GPUActualWorkerTests(unittest.TestCase):
         registry = load_registry(project)
         # Reuse the tiny target kernel to isolate descriptor-driven serialization.
         registry.register(replace(registry.resolve('target'),name='tef_metadata_fixture',
-                                  tef_function_type='SPDDEFAULT'))
+                                  tef_function_type='SPDDEFAULT',export_columns=('direction','target')))
         names = ('OPENTIME','KLINE_OPENPRICE','KLINE_HIGHPRICE','KLINE_LOWPRICE','KLINE_CLOSEPRICE','direction','target')
         descriptor = {'positionSymbol':'BTCUSDT','indexIdentifier':dict(zip(names,range(len(names))))}
         array = numpy.array([[t*60,100+t,101+t,99+t,100+t,1,1] for t in range(8)],dtype=numpy.float64)

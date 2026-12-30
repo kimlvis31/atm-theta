@@ -278,7 +278,7 @@ class GPUCausalityTests(unittest.TestCase):
 
     def test_original_strategy_cross_account_fills_and_candidate_prefix_scores_are_causal(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         from research.core.optimization.parameter_optimizer import ScoreConfig,score_results
         baseline,changed=_fixture(missing=False)
         def tensors(raw):

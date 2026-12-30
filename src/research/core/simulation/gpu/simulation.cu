@@ -7,9 +7,6 @@
 #ifndef THETA_TRANSIENT_ORDER
 #define THETA_TRANSIENT_ORDER(symbol) 0
 #endif
-#ifndef THETA_MOMENTUM_SYMBOL
-#define THETA_MOMENTUM_SYMBOL(symbol) 0
-#endif
 #if THETA_CONTINUATION
 #define THETA_BAR_OFFSET bar_offset
 #define THETA_DEFER_LAST defer_last
@@ -634,10 +631,6 @@ void simulate_candidates(
             account.financial_parameters=financial_offset<0?0:financial_parameters+(long long)candidate*FINANCIAL_PARAMETER_COUNT+financial_offset;
             account.financial_analysis=financial_width?financial_analysis+(long long)bars*FINANCIAL_FEATURE_OFFSET(s)+(long long)t*financial_width:0;
 #endif
-#if WRITE_EVENTS && TRACE_MOMENTUM
-            real previous_close=(real)st[s*state_size],previous_timestamp=(real)st[s*state_size+1];
-            real decision_timestamp=analysis[((long long)s*bars+t)*features];
-#endif
 #if STRATEGY_ORDERS
             account.pending_action=pending[s].action;
             account.pending_direction=pending[s].action?pending[s].direction:0;
@@ -655,36 +648,29 @@ void simulate_candidates(
                 strategy_set_target(st+s*state_size,s,p[6],p[7]);
 #endif
             strategy_orders(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,
-                queued+s*MAX_HANDLERS,queued_count+s);
+                queued+s*MAX_HANDLERS,queued_count+s
+#if WRITE_EVENTS && THETA_INTENT_TRACKER
+                ,tracker_values+s*3
+#endif
+                );
             if(queued_count[s]<0||queued_count[s]>MAX_HANDLERS) {
                 results[(long long)candidate*10]=0.0/0.0;return;
             }
             OrderIntent intent={};
             for(int k=0;k<queued_count[s];k++) if(queued[s*MAX_HANDLERS+k].action==1
-#if THETA_PARTIAL_LIMIT && (TRACE_MOMENTUM || THETA_MIXED_STRATEGIES)
-                ||((TRACE_MOMENTUM || THETA_MOMENTUM_SYMBOL(s))&&queued[s*MAX_HANDLERS+k].action==2)
+#if THETA_PARTIAL_LIMIT
+                ||THETA_REPRESENTATIVE_INTENT(s,queued[s*MAX_HANDLERS+k].action)
 #endif
                 ) {intent=queued[s*MAX_HANDLERS+k];break;}
 #else
             OrderIntent intent={0,0,0,0,0};
+#if WRITE_EVENTS && THETA_INTENT_TRACKER
+            THETA_INTENT_TRACKER_CALLBACK(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent,tracker_values+s*3,THETA_TRACKER_DIRECT_INTENT);
+#else
             strategy_intent(prices,analysis,parameter,st+s*state_size,s,t,bars,features,&account,&intent);
 #endif
+#endif
             p[6]=intent.direction;p[7]=intent.quantity;
-#if WRITE_EVENTS && TRACE_MOMENTUM
-            real* tv=tracker_values+s*3;tv[0]=THETA_NAN;tv[1]=0;tv[2]=0;
-            if(previous_close!=0) {
-                if(decision_timestamp<=previous_timestamp) tv[1]=1;
-                else {
-                    tv[0]=(real)current/previous_close-(real)1;tv[1]=2;
-#if THETA_PARTIAL_LIMIT && STRATEGY_ORDERS
-                if(account.pending_action!=0) tv[1]=3;
-                else
-#endif
-                    if(p[0]!=0) {tv[1]=intent.action==2?4:5;if(intent.action==2)tv[2]=2;}
-                    else if(intent.action==1) {tv[1]=intent.direction>0?6:7;tv[2]=intent.direction;}
-                }
-            }
-#endif
             real* request=st+s*state_size+state_size-3;
             request[0]=intent.action;request[1]=intent.order_type;request[2]=intent.price;
 #if STRATEGY_ORDERS && THETA_MIXED_STRATEGIES
@@ -692,18 +678,15 @@ void simulate_candidates(
                 strategy_target(st+s*state_size,s,p+6,p+7);
 #endif
 #else
+#if WRITE_EVENTS && THETA_TARGET_TRACKER
+            THETA_TARGET_TRACKER_CALLBACK(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7,tracker_values+s*3);
+#else
             strategy_step(prices,analysis,parameter,st+s*state_size,s,t,bars,features,p+6,p+7);
-#if WRITE_EVENTS && TRACE_PATHFINDER
-            const real* a=analysis+((long long)s*bars+t)*features;
-            if(!isnan(a[2])&&st[s*state_size+4]>(real)0.5&&st[s*state_size+6]>(real)0.5) {
-                real biased=(real)st[s*state_size+3]+parameter[1];
-                tracker_values[s*3]=biased>parameter[0]?1:(biased < -parameter[0]?-1:0);
-            }
 #endif
             p[7]=fmin((real)1,fmax((real)-1,p[7]));
 #endif
-#if WRITE_EVENTS && THETA_MIXED_STRATEGIES
-            strategy_tracker(st+s*state_size,s,tracker_values+s*3);
+#if WRITE_EVENTS && THETA_TRACKER
+            THETA_TRACKER_CALLBACK(st+s*state_size,s,tracker_values+s*3);
 #endif
         }
 #endif

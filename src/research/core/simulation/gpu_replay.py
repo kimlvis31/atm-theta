@@ -1,20 +1,21 @@
 """CUDA simulation orchestration and result persistence without CPU replay."""
 import math
+from common.trade_strat.contracts import DEFAULT_STRATEGY_TYPE, usesTargetExposure, getConfiguredStrategyName
 
 
 def _pack_strategy_parameters(spec, configuration):
     """Preserve the validated legacy TEF descriptor's positional order."""
-    if configuration.get('strategyType', 'tef') == 'tef':
+    if usesTargetExposure(configuration.get('strategyType', DEFAULT_STRATEGY_TYPE)):
         values = configuration['teff_functionParams']
         if not isinstance(values, (tuple, list)) or len(values) != len(spec.parameter_names):
             raise ValueError('TEF parameter count must match registered CUDA descriptor: ' + spec.name)
         values = dict(zip(spec.parameter_names, values))
     else:
         values = dict(configuration.get('strategyParams', {}))
-        if spec.name == 'sma':
+        if spec.input_kind == 'kline_window':
             samples = values.pop('nSamples', None)
             if type(samples) is not int or not 2 <= samples <= 16777215:
-                raise ValueError('SMA requires an explicit integer nSamples >=2')
+                raise ValueError(f'{spec.input_indicator} requires an explicit integer nSamples >=2')
     return spec.pack_parameters(values)
 
 
@@ -281,6 +282,7 @@ class Simulation:
             initial_balance = self.__assets_def[replay['quote']]['initialWalletBalance'],
             quote_precision = replay['quote_precision'], simulation_end = self.__simulationRange[1],
             configurations = self.__gpuSettings['report_configurations'],
+            tracker_decoders = self.__gpuSettings['tracker_decoders'],
             _device_timestamps = replay.get('device_timestamps'), **kwargs)
 
     def __initializeGPUReplay(self):
@@ -306,9 +308,7 @@ class Simulation:
         specifications, parameters, configs = [], [], []
         for symbol, definition in definitions.items():
             tc = self.__tradeConfigurations[definition['tradeConfigurationCode']]
-            name = tc.get('strategyType', 'tef')
-            if name == 'tef':
-                name = tc['teff_functionType']
+            name = getConfiguredStrategyName(tc)
             spec = registry.resolve(name)
             specifications.append(spec)
             parameters.append(_pack_strategy_parameters(spec, tc))
@@ -325,7 +325,7 @@ class Simulation:
         mixed = len({item.name for item in specifications}) != 1
         external_inputs, bound_features = {}, []
         for (symbol, definition), selected in zip(definitions.items(), specifications):
-            if selected.name == 'target':
+            if selected.input_kind == 'external_target':
                 fields = tuple(feature.field for feature in selected.features)
                 external_inputs[symbol] = _load_external_inputs(self.path_project, symbol,
                     self.__tradeConfigurations[definition['tradeConfigurationCode']], fields,
@@ -333,8 +333,8 @@ class Simulation:
                 # Explicit external controls are joined only after canonical
                 # market validation; no signal is inferred from the market.
                 bound_features.append((FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),))
-            elif selected.name == 'sma':
-                bound_features.append((FeatureSpec('SMA', 0, 'indicator', 'SMA', 'SMA',
+            elif selected.input_kind == 'kline_window':
+                bound_features.append((FeatureSpec(selected.input_indicator, 0, 'indicator', selected.input_field, selected.input_indicator,
                     (('nSamples', self.__tradeConfigurations[definition['tradeConfigurationCode']]['strategyParams']['nSamples']),)),))
             else:
                 bound_features.append(bind_analysis_features(selected.features,
@@ -356,7 +356,7 @@ class Simulation:
                                for symbol, definition in definitions.items()}
         combined = {symbol: getattr(self, '_Simulation__currencyAnalysisConfigurations', {}).get(definition['currencyAnalysisConfigurationCode'], {}).get('combined', {})
                     for symbol, definition in definitions.items()}
-        if any(selected.name in ('target', 'sma') and combined[symbol]
+        if any(selected.input_kind in ('external_target', 'kline_window') and combined[symbol]
                for symbol, selected in zip(definitions, specifications)):
             raise ValueError('target/sma do not consume combined configurations')
         combined_models = tuple(FeatureSpec('_combined_model_' + str(index), 0, 'indicator', 'NNA', 'NNA',
@@ -373,6 +373,7 @@ class Simulation:
         self.__gpuStreaming = supports_streaming(features_by_symbol, models=models, analysis_parameters=analysis_parameters,
                                                 precision=precision_groups.analysis)
         self.__gpuSettings = dict(quote=quote, configs=configs, spec=spec, parameters=parameters,
+            tracker_decoders=registry.tracker_decoders,
                                   features=bound_features[0], features_by_symbol=features_by_symbol,
                                   analysis_parameters=analysis_parameters, models=models, combined=combined,
                                   external_inputs=external_inputs, specifications=tuple(specifications), mixed=mixed,
@@ -497,14 +498,14 @@ class Simulation:
                                                 context.build_features(feature_groups))
                 finally:
                     context.clear()
-        if settings.get('mixed') and any(item.name in ('target', 'sma') for item in settings['specifications']):
+        if settings.get('mixed') and any(item.input_kind in ('external_target', 'kline_window') for item in settings['specifications']):
             import numpy as np
-            # Transform only the built-in explicit-input adapters. The original
+            # Transform only the declared explicit-input adapters. The original
             # prepared observation stays immutable for observers and model input
             # histories; all other strategy columns keep their declared order.
             transformed = prepared.features.clone()
             for index, (symbol, selected) in enumerate(zip(prepared.symbols, settings['specifications'])):
-                if selected.name == 'target':
+                if selected.input_kind == 'external_target':
                     external_times, external_values = settings['external_inputs'][symbol]
                     indices = np.searchsorted(external_times, prepared.timestamps)
                     if (np.any(indices >= len(external_times)) or
@@ -512,13 +513,11 @@ class Simulation:
                         raise ValueError('Target inputs do not match prepared symbol timestamps')
                     transformed[index, :, :2] = torch.tensor(np.asarray(external_values[indices]),
                         dtype=prepared.features.dtype, device=prepared.prices.device)
-                elif selected.name == 'sma':
-                    sma = prepared.features[index, :, 0]
-                    transformed[index, :, 0] = torch.where(prepared.prices[index, :, 3] >= sma.to(prepared.prices.dtype), 1., -1.)
-                    transformed[index, :, 1] = torch.isfinite(sma).to(sma.dtype)
+                elif selected.input_kind == 'kline_window':
+                    selected.input_transform(prepared.prices[index], prepared.features[index, :, 0], output=transformed[index])
             prepared = PreparedAnalysis(prepared.symbols, prepared.timestamps, prepared.prices, transformed)
             transformed = None
-        elif spec.name == 'target':
+        elif spec.input_kind == 'external_target':
             import numpy as np
             needed = len(prepared.symbols) * len(prepared.timestamps) * 2 * prepared.prices.element_size()
             if needed > analysis_budget:
@@ -534,11 +533,8 @@ class Simulation:
                     dtype=prepared.features.dtype, device=prepared.prices.device))
             prepared.features = torch.stack(columns)
             columns = None
-        elif spec.name == 'sma':
-            sma = prepared.features[:, :, 0]
-            prepared.features = torch.stack((torch.where(prepared.prices[:, :, 3] >= sma.to(prepared.prices.dtype), 1., -1.),
-                torch.isfinite(sma).to(sma.dtype)), dim=-1)
-            sma = None
+        elif spec.input_kind == 'kline_window':
+            prepared.features = spec.input_transform(prepared.prices, prepared.features[:, :, 0])
         depth = None
         if self.__considerSlippage and isinstance(first_table, DenseMarketTable):
             if any(replay_raw[symbol]['depth'].timestamps != prepared.timestamps for symbol in prepared.symbols):

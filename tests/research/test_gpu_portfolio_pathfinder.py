@@ -68,7 +68,7 @@ class GPUPortfolioPathfinder(unittest.TestCase):
         from test_gpu_portfolio_parity import (advance_cpu, create_cpu, compare_trace,
                                                 evaluate_cpu, snapshot_cpu)
         from research.core.simulation.gpu.engine import GPUSimulator
-        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
 
         if not torch.cuda.is_available():
             self.skipTest('Actual CUDA evaluation is required; no CPU fallback')

@@ -20,7 +20,7 @@ class GPUReference(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import numpy as np
-        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
         root = Path(os.environ['ATM_SEEKER_ROOT'])
         config = ast.parse((root / 'config.py').read_text(encoding = 'utf-8-sig'))
         cls.settings = next(ast.literal_eval(node.value) for node in config.body

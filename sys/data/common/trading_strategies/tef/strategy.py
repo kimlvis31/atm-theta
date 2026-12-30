@@ -1,9 +1,12 @@
 """Default strategy preserving the legacy target-exposure algorithm."""
 from common.trade_strat import teffunctions
+from common.trade_strat.contracts import TARGET_EXPOSURE_CONTRACT
 from common.trade_strat.strategy import TradingStrategy, TradeHandler, _TEFResult, validateTEFSignal
 
 
 class Strategy(TradingStrategy):
+    strategyContract = TARGET_EXPOSURE_CONTRACT
+
     def evaluate(self, context, configuration, state):
         return self.evaluateTEF(context.analysis, configuration['teff_functionType'],
                                  configuration['teff_functionParams'], state,

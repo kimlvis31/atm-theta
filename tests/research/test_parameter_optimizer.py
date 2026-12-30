@@ -514,7 +514,7 @@ class ParameterOptimizerTests(unittest.TestCase):
 class CudaParameterOptimizerTests(unittest.TestCase):
     def testParameter16SelectionKeepsManagedQuantityBeforeEngineConversion(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         quantity=.1234567891
         levels=(100.1234567891,101.1234567891,101.1234567891,101.1234567891,101.1234567891)
         prices=torch.tensor([[[value,value+1,value-1,value] for value in levels]],device='cuda',dtype=torch.float64)
@@ -545,7 +545,8 @@ class CudaParameterOptimizerTests(unittest.TestCase):
 
     def testEngine32ObjectiveUsesFP32MomentumQuantityAndExternalOrders(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
-        from research.core.simulation.gpu.strategies import momentum_strategy,order_batch_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from research.core.simulation.gpu.strategies import order_batch_strategy
         quantity,limit=.1234567891,100.1234567891
         levels=(100.1234567891,101.1234567891,101.1234567891,101.1234567891,101.1234567891)
         prices=torch.tensor([[[value,value+2,value-2,value] for value in levels]],device='cuda',dtype=torch.float64)
@@ -693,7 +694,8 @@ class CudaParameterOptimizerTests(unittest.TestCase):
 
     def test_unrecorded_candidate_checkpoints_preserve_every_statistic_position_and_rank(self):
         from research.core.simulation.gpu.engine import GPUSimulator,SymbolConfig
-        from research.core.simulation.gpu.strategies import target_strategy,momentum_strategy,order_batch_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from research.core.simulation.gpu.strategies import target_strategy,order_batch_strategy
         bars=13
         levels=(100.,100.,101.,104.,98.,100.,103.,2.,100.,101.,98.,102.,100.)
         prices=torch.tensor([[[v,v+2,max(.5,v-2),v] for v in levels]]*2,device='cuda',dtype=torch.float32)
@@ -967,7 +969,7 @@ class CudaParameterOptimizerTests(unittest.TestCase):
 
     def test_momentum_search_inherits_limit_and_adaptive_without_partial_fills(self):
         from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig
-        from research.core.simulation.gpu.strategies import momentum_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
         prices = torch.tensor([[[100,101,99,100],[101,102,100,101],
                                 [102,103,100,102],[103,104,102,103]]],device='cuda',dtype=torch.float32)
         analysis = torch.tensor([[[0],[60],[120],[180]]],device='cuda',dtype=torch.float32)

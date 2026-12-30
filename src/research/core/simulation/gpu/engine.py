@@ -61,15 +61,14 @@ def _validate_data(prices, candidates, precision, positive_parameters,
     def selected_columns(attribute):
         choices=[]
         for index, component in enumerate(symbol_strategies):
-            indices = (0,1) if attribute == 'positive' and component.name == 'example_momentum' else (
-                () if attribute == 'positive' else getattr(component,attribute))
+            indices = getattr(component,attribute)
             columns='||'.join('(c)=='+str(column) for column in indices)
             if columns:
-                symbol='1' if parameter_symbols == 1 else '(row)%'+str(parameter_symbols)+'=='+str(index)
+                symbol='1' if parameter_symbols == 1 or len(symbol_strategies)==1 else '(row)%'+str(parameter_symbols)+'=='+str(index)
                 choices.append('('+symbol+')&&('+columns+')')
         return '(' + ('||'.join('('+choice+')' for choice in choices) or '0') + ')'
     if symbol_strategies:
-        source+='#define THETA_POSITIVE_PARAMETER(c,row) '+selected_columns('positive')+'\n'
+        source+='#define THETA_POSITIVE_PARAMETER(c,row) '+selected_columns('positive_parameter_indices')+'\n'
     source+=_VALIDATION_SOURCE
     kernel=compile_kernel(source,'validate_inputs',device=prices.device)
     rows=prices.numel()//4;values=candidates.numel()
@@ -83,7 +82,7 @@ def _validate_data(prices, candidates, precision, positive_parameters,
             ctypes.c_int(positive_parameters),ctypes.c_int(columns),ctypes.c_int(parameter_stride)))
     error=flags.item()
     if error&4:raise ValueError('Candidate parameters must be finite')
-    if error&8:raise ValueError('example_momentum threshold and quantity must be positive')
+    if error&8:raise ValueError('Declared positive strategy parameters must be positive')
     if error&16:raise ValueError('FP16 strategy parameter overflows the supported half range')
     if error&32:raise ValueError('FP16 positive threshold underflows or is not positive')
     if error&1:raise ValueError('Missing or nonpositive OHLC is not supported')
@@ -347,6 +346,8 @@ class GPUSimulator:
         components = getattr(strategy, 'symbol_strategies', ())
         if components and len(components) != symbols:
             raise ValueError('Mixed strategy descriptors must match the ordered symbol count')
+        if strategy.contract == 'orders' and strategy.intent_tracker_callback:
+            raise ValueError('Intent tracker callbacks require the original intent contract')
         strategy_source = require_strategy_precision(strategy, engine_bits)
         if strategy.contract == 'intent' and (partial_limit_fills or any(config.order_type != 'MARKET' for config in configs)):
             # Preserve the strategy's calculations and explicit handler type.
@@ -356,9 +357,17 @@ class GPUSimulator:
             strategy_source += '''
 __device__ void strategy_orders(const real* prices,const real* analysis,const real* parameters,
  real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,
- OrderIntent* handlers,int* count) {
+ OrderIntent* handlers,int* count
+#if WRITE_EVENTS && THETA_INTENT_TRACKER
+ ,real* tracker
+#endif
+ ) {
  OrderIntent intent={};intent.order_type=-1;
+#if WRITE_EVENTS && THETA_INTENT_TRACKER
+ THETA_INTENT_TRACKER_CALLBACK(prices,analysis,parameters,state,symbol,t,bars,features,account,&intent,tracker,THETA_PARTIAL_LIMIT?THETA_TRACKER_PENDING_ORDERS:THETA_TRACKER_ENTRY_REPRESENTATIVE);
+#else
  strategy_intent(prices,analysis,parameters,state,symbol,t,bars,features,account,&intent);
+#endif
  *count=0;
  if(intent.action==0||(account->pending_action!=0&&intent.action!=4)) return;
  if((intent.action==2||intent.action==3)&&intent.direction==0) intent.direction=account->quantity>0?-1:1;
@@ -461,9 +470,9 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
         else:
             candidates=candidates.contiguous()
             parameter_buffer=candidates
-        _validate_data(prices,candidates,precision,int(strategy.name=='example_momentum'),
+        _validate_data(prices,candidates,precision,0,
                        parameter_buffer,parameter_stride,
-                       symbol_strategies=components,parameter_symbols=parameter_symbols)
+                       symbol_strategies=components or (strategy,),parameter_symbols=parameter_symbols)
         execution_analysis = analysis
         if components and any(component.feature_count != strategy.feature_count for component in components):
             # The callback ABI's features argument is both its declared width
@@ -632,16 +641,21 @@ __device__ void strategy_orders(const real* prices,const real* analysis,const re
                   f'#define THETA_ACCOUNT_HISTORY_SPLIT {int(split_account_history)}\n' +
                   f'#define STRATEGY_INTENT {int(strategy.contract in ("intent","orders"))}\n#define STRATEGY_ORDERS {int(strategy.contract == "orders")}\n#define MAX_HANDLERS {strategy.max_handlers}\n' +
                   '#define THETA_ALLOWED_SIDE(s) (' + ''.join(f'(s)=={i}?{1 if c.direction == "LONG" else -1 if c.direction == "SHORT" else 0}:' for i,c in enumerate(configs)) + '0)\n' +
-                  f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define TRACE_MOMENTUM {int(strategy.name == "example_momentum")}\n#define TRACE_PATHFINDER {int(strategy.name == "PATHFINDER")}\n' +
+                  f'#define THETA_MULTI_CROSS {int(multi_cross)}\n#define THETA_SLIPPAGE {int(consider_slippage)}\n#define EVENT_SLOTS {event_slots}\n#define MODEL_STATE_SIZE {strategy.state_size}\n#define THETA_TRACKER {int(bool(strategy.tracker_callback))}\n' +
                   f'#define THETA_MIXED_STRATEGIES {int(bool(components))}\n' +
                   '#define THETA_TRANSIENT_ORDER(s) (' + ('||'.join('(s)=='+str(index) for index,component in enumerate(components)
                       if strategy.contract == 'orders' and component.contract == 'target') or '0') + ')\n' +
-                  '#define THETA_MOMENTUM_SYMBOL(s) (' + ('||'.join('(s)=='+str(index) for index,component in enumerate(components)
-                      if component.name == 'example_momentum') or '0') + ')\n' +
+                  '#define THETA_REPRESENTATIVE_INTENT(s,a) (' + ('||'.join(
+                      '((s)=='+str(index)+'&&('+('||'.join('(a)=='+str(action) for action in component.representative_intent_actions) or '0')+'))'
+                      for index,component in enumerate(components or (strategy,)*symbols)) or '0') + ')\n' +
+                  f'#define THETA_TARGET_TRACKER {int(bool(strategy.target_tracker_callback))}\n' +
+                  (('#define THETA_TARGET_TRACKER_CALLBACK '+strategy.target_tracker_callback+'\n') if strategy.target_tracker_callback else '') +
+                  f'#define THETA_INTENT_TRACKER {int(bool(strategy.intent_tracker_callback))}\n' +
+                  (('#define THETA_INTENT_TRACKER_CALLBACK '+strategy.intent_tracker_callback+'\n') if strategy.intent_tracker_callback else '') +
                   f'#define WRITE_EVENTS {int(record_events)}\n#define WRITE_TRACE {int(trace is not None)}\n' + specialization +
                   f'#define THETA_PARTIAL_LIMIT {int(partial_limit_fills)}\n' +
                   f'#define THETA_CONTINUATION {int(continuing)}\n#define THETA_CONTINUATION_BYTES {continuation_bytes}\n' +
-                  INTENT_CONTRACT + strategy_source + '\n' + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
+                  INTENT_CONTRACT + strategy_source + ('\n#define THETA_TRACKER_CALLBACK '+strategy.tracker_callback+'\n' if strategy.tracker_callback else '\n') + Path(__file__).with_name('simulation.cu').read_text(encoding = 'utf-8').replace('// THETA_ORDER_HELPERS', Path(__file__).with_name('orders.cuh').read_text(encoding='utf-8')))
         kernel = compile_kernel(source, 'simulate_candidates', device = device)
         if pipelined and block_size>kernel.maxBlock:
             # Automatic optimization must preserve the original default launch

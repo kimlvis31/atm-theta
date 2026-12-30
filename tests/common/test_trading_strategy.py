@@ -938,3 +938,61 @@ class TradingStrategyTests(unittest.TestCase):
             self.assertEqual(strategy_loader.getAnalysisHistorySize({'strategyType': 'COUNT_TEST_0'}), 2)
             self.assertEqual(strategy_loader.getAnalysisHistorySize({'strategyType': 'count_test_1'}), 5)
             self.assertEqual(strategy_loader.getAnalysisHistorySize({'strategyType': 'count_test_2'}), 0)
+
+
+class StrategyContractTests(unittest.TestCase):
+    def test_default_missing_order_id_and_explicit_strategy_selection(self):
+        from common.trade_strat.contracts import (DEFAULT_STRATEGY_TYPE, getStrategyType,
+            getConfiguredStrategyName, usesTargetExposure)
+        self.assertEqual(getStrategyType({}), DEFAULT_STRATEGY_TYPE)
+        self.assertTrue(usesTargetExposure(None))
+        self.assertTrue(usesTargetExposure(DEFAULT_STRATEGY_TYPE))
+        self.assertFalse(usesTargetExposure('uninstalled_handler_strategy'))
+        self.assertEqual(getConfiguredStrategyName(configuration()), 'TEST')
+        self.assertEqual(getConfiguredStrategyName(configuration(strategyType='custom')), 'custom')
+        self.assertIsNone(getConfiguredStrategyName({'strategyType': None, 'teff_functionType': 'TEST'}))
+        with self.assertRaises(ValueError):
+            copyStrategySettings(configuration(strategyType=None, strategyParams={}))
+
+    def test_declared_target_contract_is_reusable_without_strategy_name_checks(self):
+        from common.trade_strat.contracts import TARGET_EXPOSURE_CONTRACT, usesTargetExposure
+        class Alias(TradingStrategy):
+            strategyContract = TARGET_EXPOSURE_CONTRACT
+            def evaluate(self, context, configuration, state):
+                state['count'] = state.get('count', 0) + 1
+                return _TEFResult('SHORT', (TradeHandler('ENTRY', 'SELL', sizeValue=-.25,
+                                                        strategyID='exposure_alias'),))
+        key = (str(strategy_loader.STRATEGY_DIRECTORY), 'exposure_alias')
+        tracker = getInitializedTradeControlTracker()
+        settings = configuration(strategyType='exposure_alias')
+        with mock.patch.dict(strategy_loader._STRATEGIES, {key: Alias}):
+            self.assertTrue(usesTargetExposure('exposure_alias'))
+            copied = copyStrategySettings(settings)
+            self.assertEqual(copied['strategyParams'], {})
+            handlers = evaluateStrategy(context(), settings, tracker)
+        self.assertEqual(handlers[0].sizeValue, -.25)
+        self.assertEqual(tracker['teff_model']['count'], 1)
+        self.assertNotIn('exposure_alias', tracker.get('strategyState', {}))
+        self.assertEqual(settings, configuration(strategyType='exposure_alias'))
+
+    def test_configuration_cannot_select_a_more_permissive_execution_contract(self):
+        tracker = getInitializedTradeControlTracker()
+        original = deepcopy(tracker)
+        settings = configuration(strategyType='custom', strategyParams={},
+                                 strategyContract='target_exposure')
+        with mock.patch.object(strategy_loader, 'getStrategy',
+                               return_value=ConstantStrategy((TradeHandler('ENTRY', 'SELL', sizeValue=-.25),))):
+            with self.assertRaisesRegex(ValueError, 'Target exposure'):
+                evaluateStrategy(context(), settings, tracker)
+        self.assertEqual(tracker, original)
+
+    def test_diagnostic_contract_and_inputs_lookup_does_not_load_or_run_strategies(self):
+        from common.trade_strat.contracts import getConfiguredStrategyName, usesTargetExposure
+        with mock.patch.dict(strategy_loader._STRATEGIES, {}, clear=True), \
+             mock.patch.object(strategy_loader, '_loadStrategy', side_effect=AssertionError('must not load')), \
+             mock.patch.object(strategy_loader, 'getStrategy', side_effect=AssertionError('must not instantiate')):
+            self.assertEqual(getConfiguredStrategyName(configuration(strategyType='custom')), 'custom')
+            self.assertFalse(usesTargetExposure('custom'))
+            self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(configuration(strategyType='custom')))
+            with mock.patch.dict(sys.modules, {'common.trade_strat.teffunctions': None}):
+                self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(configuration()))

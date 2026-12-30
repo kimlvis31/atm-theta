@@ -17,16 +17,16 @@ class SymbolBinding:
     def __init__(self, name, spec, settings, combined, specs=()):
         self.name, self.spec = name, spec
         self.samples = None
-        if name == 'sma':
+        if spec.input_kind == 'kline_window':
             if combined:
                 raise ValueError('sma does not consume combined configurations')
             if not specs or any(entry.name != 'nSamples' or entry.decimals != 0 or entry.minimum < 2
                                 for entry in specs):
-                raise ValueError('SMA requires integer analysis nSamples parameter specifications >=2')
+                raise ValueError(f'{spec.input_indicator} requires integer analysis nSamples parameter specifications >=2')
             self.samples = int(specs[0].fixed if specs[0].fixed is not None else specs[0].minimum)
             self.binding = None
         else:
-            if name == 'target' and (combined or specs):
+            if spec.input_kind == 'external_target' and (combined or specs):
                 raise ValueError('target consumes explicit external inputs, not analysis search fields')
             self.binding = AnalysisParameterBinding(spec.features, settings, combined)
             self.binding.validate_specs(specs)
@@ -39,7 +39,7 @@ class SymbolBinding:
         if self.samples is not None:
             samples = values.get('nSamples', self.samples)
             if set(values) - {'nSamples'} or int(samples) != samples or samples < 2:
-                raise ValueError('SMA requires integer nSamples >=2')
+                raise ValueError(f'{self.spec.input_indicator} requires integer nSamples >=2')
             return {'nSamples': int(samples)}
         return self.binding.resolve(values)
 
@@ -51,10 +51,10 @@ class SymbolBinding:
 
     def features(self, values, width):
         from ..simulation.gpu.strategy_registry import FeatureSpec
-        if self.name == 'sma':
-            selected = (FeatureSpec('SMA', 0, 'indicator', 'SMA', 'SMA',
+        if self.spec.input_kind == 'kline_window':
+            selected = (FeatureSpec(self.spec.input_indicator, 0, 'indicator', self.spec.input_field, self.spec.input_indicator,
                                    tuple(self.resolve(values).items())),)
-        elif self.name == 'target':
+        elif self.spec.input_kind == 'external_target':
             selected = ()
         else:
             selected = self.binding.bind(values)
@@ -76,14 +76,14 @@ def validate_bindings(data, specs, parameter_specs, market):
         names = data['strategy'] if isinstance(data['strategy'], dict) else {symbol:data['strategy'] for symbol in specs}
         for symbol, name in names.items():
             selected = tuple(entry for entry in analysis if entry.scope in ('shared',symbol))
-            if name == 'sma':
+            if specs[symbol].input_kind == 'kline_window':
                 SymbolBinding(name, specs[symbol], {}, {}, selected)
             elif selected:
                 raise ValueError('Mixed indicator parameter search requires data.market raw histories')
         return
     bindings = make_bindings(data, specs, parameter_specs, market)
     external = market.get('externalInputs', {})
-    owners = {symbol for symbol, binding in bindings.items() if binding.name == 'target'}
+    owners = {symbol for symbol, binding in bindings.items() if binding.spec.input_kind == 'external_target'}
     if set(external) != owners:
         raise ValueError('market.externalInputs must explicitly provide exactly the target symbols')
     for symbol in owners:
@@ -93,18 +93,19 @@ def validate_bindings(data, specs, parameter_specs, market):
 
 
 def build_local_sma(job, prices, analysis, raw_by_symbol):
-    """Recalculate only SMA rows; retain the supplied other registered inputs."""
+    """Recalculate only declared window-input rows; retain the supplied other registered inputs."""
     from .gpu_market import build_sma_analysis
     symbols = tuple(job['input']['symbols'])
-    from .gpu_jobs import _job_precision_groups,_available_gpu_bytes
+    from .gpu_jobs import _job_precision_groups,_available_gpu_bytes,_resolve_strategies
     groups=_job_precision_groups(job['input'],job['kind'])
+    specs = job.get('_strategySpecs') or _resolve_strategies(job['input'], job['project'])[1]
     children = {}
     limit = _available_gpu_bytes(job,'analysis',prices.device)
     for symbol, raw in raw_by_symbol.items():
         index = symbols.index(symbol)
         children[symbol] = build_sma_analysis(raw.unsqueeze(0), prices[index:index+1],
             [job['configs'][index]], [symbol], limit // len(symbols), execution_scope=job.get('_executionScope'),
-            analysis_precision=groups.analysis)
+            analysis_precision=groups.analysis,input_spec=specs[symbol])
     def build(parameters, *, should_stop=None):
         result = analysis.clone()
         for symbol, child in children.items():
@@ -397,12 +398,10 @@ class SelectedMarketBuilder:
         import numpy as np
         import torch
         for index, symbol in enumerate(self.symbols):
-            name = self.bindings[symbol].name
-            if name == 'sma':
-                sma = values[index, :, 0].clone()
-                values[index, :, 0] = torch.where(prices[index, :, 3] >= sma.to(dtype=prices.dtype), 1.0, -1.0)
-                values[index, :, 1] = torch.isfinite(sma).to(values.dtype)
-            elif name == 'target':
+            input_kind = self.bindings[symbol].spec.input_kind
+            if input_kind == 'kline_window':
+                self.bindings[symbol].spec.input_transform(prices[index], values[index, :, 0], output=values[index])
+            elif input_kind == 'external_target':
                 times, external = self.external[symbol]
                 start = int(np.searchsorted(times, timestamps[0]))
                 if not np.array_equal(times[start:start + len(timestamps)], np.asarray(timestamps)):
@@ -542,8 +541,9 @@ def load_market(job, ipc, should_stop=None):
     from .gpu_jobs import _job_precision_groups,_available_gpu_bytes
     groups=_job_precision_groups(data,job.get('kind','optimization'))
     market_available=_available_gpu_bytes(job,'market')
-    market = validate_market(data, streaming=job.get('kind')=='optimization' and job['_strategy'].continuation_safe)
     specs = job.get('_strategySpecs') or _resolve_strategies(data, job['project'])[1]
+    market = validate_market(data, streaming=job.get('kind')=='optimization' and job['_strategy'].continuation_safe,
+                             strategy_specs=specs)
     parameter_specs = tuple(ParameterSpec(**entry) for entry in data.get('parameterSpecs', ()))
     validate_bindings(data, specs, parameter_specs, market)
     bindings = make_bindings(data, specs, parameter_specs, market)

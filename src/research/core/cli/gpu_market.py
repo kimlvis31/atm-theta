@@ -224,7 +224,7 @@ def normalize_combined_settings(settings):
     return result
 
 
-def validate_market(data, *, streaming=False):
+def validate_market(data, *, streaming=False, strategy_specs=None):
     source = data.get('data', {})
     if set(source) != {'market'} or not isinstance(source['market'], dict):
         raise ValueError('data requires only market settings')
@@ -247,8 +247,11 @@ def validate_market(data, *, streaming=False):
     timeout = market.get('timeoutSeconds', 60)
     if type(timeout) not in (int, float) or not 0 < timeout <= 600:
         raise ValueError('timeoutSeconds must be positive and <=600')
-    if data['strategy'] == 'PATHFINDER' and (not isinstance(market.get('analysisSettings'), dict)):
-        raise ValueError('PATHFINDER requires explicit analysisSettings keyed by interval')
+    for symbol, spec in (strategy_specs or {}).items():
+        if (any(feature.source == 'indicator' for feature in spec.features)
+                and not isinstance(market.get('analysisSettingsBySymbol', {}).get(
+                    symbol, market.get('analysisSettings')), dict)):
+            raise ValueError('Indicator strategies require explicit analysisSettings keyed by interval')
     return dict(market, simulationRange=span)
 
 def fetch_rows(ipc, symbol, target, span, timeout, should_stop=None):
@@ -323,10 +326,10 @@ def load_market(job, ipc, should_stop=None):
     from .gpu_jobs import _job_precision_groups
     groups=_job_precision_groups(data,job.get('kind','simulation'))
     selectedPrecision = groups.analysis
-    market = validate_market(data)
+    spec = job.get('_strategySpec') or load_registry(job['project']).resolve(data['strategy'])
+    market = validate_market(data, strategy_specs={symbol: spec for symbol in data['symbols']})
     if ipc is None:
         raise ValueError('Market jobs require the Research console IPC adapter')
-    spec = job.get('_strategySpec') or load_registry(job['project']).resolve(data['strategy'])
     features = spec.features
     settings = normalize_analysis_settings(market.get('analysisSettings', {}))
     combined = normalize_combined_settings(market.get('combinedSettings', {}))
@@ -335,7 +338,7 @@ def load_market(job, ipc, should_stop=None):
         raise ValueError('Combined strategy features require market combinedSettings')
     if combined and not hasCombined:
         raise ValueError('combinedSettings requires a strategy with combined features')
-    if data['strategy'] != 'sma' and any((f.source == 'external' for f in features)):
+    if spec.input_kind != 'kline_window' and any((f.source == 'external' for f in features)):
         raise ValueError('Strategy requires external features unavailable from market data')
     if any((feature.source == 'indicator' for feature in features)):
         if not isinstance(market.get('analysisSettings'), dict):
@@ -420,7 +423,7 @@ def load_market(job, ipc, should_stop=None):
     analysisSpecs = [entry for entry in data.get('parameterSpecs', ()) if entry.get('kind', 'strategy') == 'analysis']
     optimizeIndicators = job.get('kind') == 'optimization' and any(
         feature.source == 'indicator' for feature in spec.features)
-    if (analysisSpecs or hasCombined or optimizeIndicators) and data['strategy'] != 'sma':
+    if (analysisSpecs or hasCombined or optimizeIndicators) and spec.input_kind != 'kline_window':
         from ..simulation.gpu.pipeline import prepare_market
         from ..optimization.market_analysis import MarketAnalysisBuilder
         binding = AnalysisParameterBinding(spec.features, market.get('analysisSettings', {}), combined)
@@ -490,7 +493,7 @@ def load_market(job, ipc, should_stop=None):
                 close()
             return context.prices, output, None, job.get('_strategy') or spec.build(job['project'])
         return context.prices, None, build, job.get('_strategy') or spec.build(job['project'])
-    selectedFeatures = (FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),) if data['strategy'] == 'sma' else features
+    selectedFeatures = (FeatureSpec('timestamp', 0, 'timestamp', 0, closed=False),) if spec.input_kind == 'kline_window' else features
     if data.get('considerSlippage', False):
         from types import SimpleNamespace
         from ..simulation.gpu.pipeline import prepare_market
@@ -511,15 +514,18 @@ def load_market(job, ipc, should_stop=None):
             raise ValueError('Partial LIMIT fills require aligned market timestamps')
         _partial_limit_liquidity(job, raw, tuple(raw), result.timestamps, result.prices)
     builder = None
-    if data['strategy'] == 'sma':
+    if spec.input_kind == 'kline_window':
         symbols = tuple(raw)
         tables = torch.stack([torch.tensor([row[:11] for row in raw[symbol]['kline'].values()], device='cuda',
             dtype=torch.float64 if selectedPrecision==64 else torch.float32) for symbol in symbols])
         builder = build_sma_analysis(tables, result.prices, job['configs'], symbols, _available_gpu_bytes(job,'analysis'),
-                                     execution_scope=job.get('_executionScope'),analysis_precision=selectedPrecision)
+                                     execution_scope=job.get('_executionScope'),analysis_precision=selectedPrecision,input_spec=spec)
     return (result.prices, None if builder is not None else result.features, builder, job.get('_strategy') or spec.build(job['project']))
 
-def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None):
+def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution_scope=None,analysis_precision=None,input_spec=None):
+    from ..simulation.gpu.builtin_strategies import window_input_defaults
+    indicator, field, transform = (window_input_defaults() if input_spec is None else
+        (input_spec.input_indicator, input_spec.input_field, input_spec.input_transform))
     from threading import Lock
     import torch
     from ..simulation.gpu.analysis import AnalysisCache
@@ -544,15 +550,14 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
     def sma_parameters(symbol,parameters):
         values = parameters[symbol]
         if set(values) != {'nSamples'} or int(values['nSamples']) != values['nSamples'] or values['nSamples'] < 2:
-            raise ValueError('SMA requires integer nSamples >=2')
+            raise ValueError(f'{indicator} requires integer nSamples >=2')
         return {'nSamples':int(values['nSamples'])}
 
     def column(index,symbol,parameters):
-        sma = caches[index].get(0,'SMA',sma_parameters(symbol,parameters))['SMA']
+        sma = caches[index].get(0,indicator,sma_parameters(symbol,parameters))[field]
         if sma.is_cuda:
             sma.record_stream(torch.cuda.current_stream(prices.device))
-        return torch.stack((torch.where(prices[index,:,3]>=sma.to(dtype=prices.dtype),1.0,-1.0),
-                            torch.isfinite(sma).to(analysis_dtype)),dim=-1).to(dtype=analysis_dtype)
+        return transform(prices[index], sma, dtype=analysis_dtype)
 
     def calculate(parameters, *, should_stop=None):
         nonlocal streams
@@ -568,7 +573,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                     from ..optimization.parameter_optimizer import OptimizationCancelled
                     raise OptimizationCancelled()
                 sma_parameters(symbol,parameters)
-            get_many([(cache,0,'SMA',sma_parameters(symbol,parameters)) for cache,symbol in zip(caches,symbols)])
+            get_many([(cache,0,indicator,sma_parameters(symbol,parameters)) for cache,symbol in zip(caches,symbols)])
             for stream in used:
                 stream.wait_stream(caller)
                 raw.record_stream(stream); prices.record_stream(stream)
@@ -591,15 +596,15 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                     stream.synchronize()
                 except Exception as cleanup_error:
                     if hasattr(error,'add_note'):
-                        error.add_note('SMA stream cleanup failed: '+str(cleanup_error))
+                        error.add_note(f'{indicator} stream cleanup failed: '+str(cleanup_error))
             raise
     def build(parameters, *, should_stop=None):
         nonlocal build_ready
         if not build_lock.acquire(blocking=False):
-            raise RuntimeError('SMA builder cannot run concurrent or recursive calls.')
+            raise RuntimeError(f'{indicator} builder cannot run concurrent or recursive calls.')
         try:
             if prices.device != stream_device or raw.device != stream_device:
-                raise ValueError('SMA builder cannot change its price/raw device.')
+                raise ValueError(f'{indicator} builder cannot change its price/raw device.')
             caller = torch.cuda.current_stream(stream_device) if prices.is_cuda else None
             if caller is not None and build_ready is not None:
                 caller.wait_event(build_ready)
@@ -613,7 +618,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                         caller.synchronize()
                     except Exception as cleanup_error:
                         if hasattr(error,'add_note'):
-                            error.add_note('SMA caller stream cleanup failed: '+str(cleanup_error))
+                            error.add_note(f'{indicator} caller stream cleanup failed: '+str(cleanup_error))
                 raise
             if caller is not None:
                 if build_ready is None:
@@ -632,7 +637,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
     def prefetch_many(parameter_groups, *, should_stop=None):
         nonlocal build_ready
         if not build_lock.acquire(blocking=False):
-            raise RuntimeError('SMA builder cannot prefetch during an active call.')
+            raise RuntimeError(f'{indicator} builder cannot prefetch during an active call.')
         try:
             caller = torch.cuda.current_stream(stream_device)
             if build_ready is not None:
@@ -646,7 +651,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                         from ..optimization.parameter_optimizer import OptimizationCancelled
                         raise OptimizationCancelled()
                     selected = sma_parameters(symbol,parameters)
-                    normalized,_ = cache._parameters('SMA',selected)
+                    normalized,_ = cache._parameters(indicator,selected)
                     key = (index,normalized)
                     if key in seen:
                         continue
@@ -654,7 +659,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
                     size = len(raw[index])*(8 if dataPrecision==64 else 4)
                     if used[index]+size>cache.max_bytes or counts[index]>=cache.max_entries:
                         continue
-                    requests.append((cache,0,'SMA',selected))
+                    requests.append((cache,0,indicator,selected))
                     used[index] += size
                     counts[index] += 1
             with scope.use('preparation',build,stream_device):
@@ -668,7 +673,7 @@ def build_sma_analysis(raw, prices, configs, symbols, memory_limit, *, execution
     def configure_parallelism(capacity):
         nonlocal parallelism
         if not build_lock.acquire(blocking=False):
-            raise RuntimeError('SMA builder cannot change parallelism during an active call.')
+            raise RuntimeError(f'{indicator} builder cannot change parallelism during an active call.')
         try:
             parallelism = min(2,len(symbols),capacity) if prices.is_cuda else 1
             build.workspace_bytes = workspace*parallelism

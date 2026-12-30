@@ -3,6 +3,7 @@
 The class name preserves Simulation's existing private state and method names.
 It is inherited by the public Simulation, never constructed independently.
 """
+from common.trade_strat.contracts import usesTargetExposure
 import time
 from common.trade_core import order_sizing, trade_control_tracker
 
@@ -25,11 +26,11 @@ class Simulation:
         #[2]: Explicit Strategy Cancellations & OCR Check
         # A persistent generic order must never obstruct a newly triggered FSL.
         if any(handler['type'] in ('FSLIMMED', 'FSLCLOSE') for handler in tradeHandlers):
-            retained = [handler for handler in tradeHandlers if handler.get('strategyID') in (None, 'tef')]
+            retained = [handler for handler in tradeHandlers if usesTargetExposure(handler.get('strategyID'))]
             tradeHandlers.clear()
             tradeHandlers.extend(retained)
             ocr = position['_orderCreationRequest']
-            if (ocr is not None and ocr.get('strategyID') not in (None, 'tef') and
+            if (ocr is not None and not usesTargetExposure(ocr.get('strategyID')) and
                 ocr['logicSource'] in ('ENTRY', 'EXIT', 'CLEAR') and ocr['result'] is None):
                 self.__removeOrder(orderCode = ocr['orderCode'])
                 position['_orderCreationRequest'] = None
@@ -59,7 +60,7 @@ class Simulation:
             th_tefVal    = th['tefVal']
             th_timestamp = th['timestamp']
             th_price     = th['price']
-            if (th.get('strategyID') not in (None, 'tef') and
+            if (not usesTargetExposure(th.get('strategyID')) and
                 th.get('tradeConfigurationCode') != position_def['tradeConfigurationCode']):
                 continue
             if th.get('expiration') is not None and th['expiration'] <= timestamp:
@@ -70,7 +71,7 @@ class Simulation:
             if th_type == 'ENTRY':
                 if th.get('reduceOnly', False):
                     continue
-                if th.get('strategyID') not in (None, 'tef'):
+                if not usesTargetExposure(th.get('strategyID')):
                     if not tc['postStopLossReentry'] and position['tradeControlTracker']['slExited'] is not None:
                         continue
                     if tc['direction'] not in ('BOTH', 'LONG' if th_side == 'BUY' else 'SHORT'):
@@ -79,7 +80,7 @@ class Simulation:
                 #[3-2-1-1]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or self.__allocateBalance(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and usesTargetExposure(th.get('strategyID')):
                     balance_toCommit  = balance_allocated*abs(th_tefVal)
                     balance_toEnter   = balance_toCommit-balance_committed
                     if not (0 < balance_toEnter):
@@ -145,7 +146,7 @@ class Simulation:
                 #[3-2-3-1]: Balance Commitment Check
                 balance_allocated = position['allocatedBalance'] or self.__allocateBalance(symbol = symbol, apply = False)
                 balance_committed = abs(position['quantity'])*position['entryPrice']/tc['leverage'] if position['entryPrice'] is not None else 0
-                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and th.get('strategyID') in (None, 'tef'):
+                if th.get('sizeType', 'TARGET_EXPOSURE') == 'TARGET_EXPOSURE' and usesTargetExposure(th.get('strategyID')):
                     balance_toCommit  = balance_allocated*abs(th_tefVal)
                     balance_toEnter   = balance_toCommit-balance_committed
                     if not (balance_toEnter < 0):

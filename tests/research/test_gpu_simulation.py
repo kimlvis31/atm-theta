@@ -13,12 +13,18 @@ import unittest
 import torch
 
 from research.core.simulation.gpu.engine import GPUSimulator, SymbolConfig, STAT_FIELDS
+from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
 from research.core.simulation.gpu.strategies import (CUDAStrategy, INTENT_CONTRACT,
-    momentum_strategy, pathfinder_strategy, target_strategy)
+    target_strategy)
 from research.core.simulation.gpu.runtime import compile_kernel
 
 
 _PROJECT = Path(__file__).resolve().parents[2]
+
+
+def pathfinder_strategy(project_path):
+    from research.core.simulation.gpu.strategy_registry import load_registry
+    return load_registry(project_path).resolve('PATHFINDER').build(project_path)
 
 
 def _load(path, name):
@@ -54,7 +60,9 @@ class GPUSettingsTests(unittest.TestCase):
                 resolve_precision_groups(kind,**options)
 
     def test_legacy_tef_tuple_preserves_pathfinder_descriptor_order(self):
-        from research.core.simulation.gpu.strategy_registry import registry, PATHFINDER_PARAMETERS
+        from research.core.simulation.gpu.strategy_registry import load_registry
+        plugin = _load(_PROJECT/'sys/data/common/trading_strategies/tef/gpu.py', '_gpu_tef_registration_reference')
+        PATHFINDER_PARAMETERS = plugin.PATHFINDER_PARAMETERS
         from research.core.simulation.gpu_replay import _pack_strategy_parameters
         path = _PROJECT/'sys/data/common/trading_strategies/tef/functions/teff_PATHFINDER.py'
         if not path.is_file():
@@ -64,7 +72,7 @@ class GPUSettingsTests(unittest.TestCase):
         self.assertEqual(len(names), 24)
         self.assertEqual(names, PATHFINDER_PARAMETERS)
         values = tuple(float(index + 1) for index in range(24))
-        spec = registry.resolve('PATHFINDER')
+        spec = load_registry(_PROJECT).resolve('PATHFINDER')
         configuration = {'strategyType':'tef', 'teff_functionType':'PATHFINDER',
                          'teff_functionParams':values}
         self.assertEqual(_pack_strategy_parameters(spec, configuration), values)
@@ -86,6 +94,22 @@ class GPUSettingsTests(unittest.TestCase):
                        {'market_fee': -1}, {'fsl_close': float('nan')}, {'order_type': 'STOP'}):
             with self.subTest(kwargs = kwargs), self.assertRaises(ValueError):
                 SymbolConfig(**kwargs).values()
+
+    def test_strategy_plugin_declarations_reject_invalid_columns_and_callbacks(self):
+        from dataclasses import replace
+        base = target_strategy()
+        invalid = ({'positive_parameter_indices': (0, 0)}, {'positive_parameter_indices': (1,)},
+            {'positive_parameter_indices': (True,)}, {'relative_time_feature_indices': (-1,)},
+            {'relative_time_feature_indices': (2,)}, {'relative_time_feature_indices': (0, 0)},
+            {'representative_intent_actions': (0,)}, {'representative_intent_actions': (1, 1)},
+            {'representative_intent_actions': (5,)}, {'target_tracker_callback': 'invalid;callback'},
+            {'intent_tracker_callback': 'track_intent'})
+        for declaration in invalid:
+            with self.subTest(declaration=declaration), self.assertRaises(ValueError):
+                replace(base, **declaration)
+        declared = replace(base, positive_parameter_indices=(0,),relative_time_feature_indices=(0,))
+        self.assertEqual(declared.positive_parameter_indices, (0,))
+        self.assertEqual(declared.relative_time_feature_indices, (0,))
 
     def test_no_cpu_fallback(self):
         with self.assertRaisesRegex(ValueError, 'CUDA tensor'):
@@ -759,6 +783,37 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
                     for actual,reference in zip(quantities,expected):
                         self.assertAlmostEqual(actual,reference,places=6)
 
+    def test_renamed_intent_keeps_partial_clear_and_tracker_snapshots(self):
+        from dataclasses import replace
+        strategy = momentum_strategy()
+        renamed = replace(strategy, name='renamed_intent_plugin')
+        prices = torch.tensor([[[100.,101.,99.,100.],[102.,103.,101.,102.],
+            [102.,103.,101.,102.],[98.,103.,97.,98.],[98.,99.,97.,98.],
+            [102.,103.,97.,102.],[102.,103.,101.,102.]]],device='cuda',dtype=torch.float64)
+        analysis = torch.arange(7,device='cuda',dtype=torch.float64).view(1,7,1)*60
+        liquidity = torch.tensor([[[.3,.2,0.]]*7],device='cuda',dtype=torch.float64)
+        simulator = GPUSimulator()
+        for order_type in ('MARKET','LIMIT','ADAPTIVE'):
+            for partial in (False, True):
+                options = dict(strategy=strategy,engine_precision=64,record_events=True,
+                    partial_limit_fills=partial,liquidity=liquidity if partial else None)
+                configs = [SymbolConfig(order_type=order_type,quantity_precision=2)]
+                with self.subTest(order_type=order_type,partial=partial):
+                    expected = simulator.evaluate(prices,analysis,[[.01,.3]],configs,**options)
+                    options['strategy'] = renamed
+                    actual = simulator.evaluate(prices,analysis,[[.01,.3]],configs,**options)
+                    self.assertGreater(expected.field('trade_count')[0].item(), 0)
+                    for field in ('stats','positions','events','account_history'):
+                        torch.testing.assert_close(getattr(actual,field),getattr(expected,field),
+                            rtol=0,atol=0,equal_nan=True)
+                    active=(expected.events[...,0]!=0).any(-1)
+                    self.assertTrue(torch.equal(active,(actual.events[...,0]!=0).any(-1)))
+                    for field in ('event_states','event_tracker'):
+                        torch.testing.assert_close(getattr(actual,field)[active],getattr(expected,field)[active],
+                            rtol=0,atol=0,equal_nan=True)
+                    with self.assertRaisesRegex(ValueError,'positive'):
+                        simulator.evaluate(prices,analysis,[[.01,0]],configs,**options)
+
     def test_partial_limit_target_keeps_legacy_one_bar_order_lifetime(self):
         prices = torch.tensor([[[100.,101.,99.,100.]]*4],device='cuda',dtype=torch.float64)
         analysis = torch.tensor([[[1.,.5],[1.,.5],[1.,0.],[1.,0.]]],device='cuda',dtype=torch.float64)
@@ -1064,28 +1119,37 @@ __device__ void strategy_intent(const real* prices,const real* analysis,const re
         configs=[SymbolConfig(leverage=10,isolated=s%2==0,allocation_ratio=1/symbols,
             quantity_precision=2,maintenance_tiers=((0.,1000.,.005,0.),(1000.,1e30,.01,5.))) for s in range(symbols)]
         for bits in (32,64):
-            for ends in ((bars,),(4,bars)):
-                checkpoints=[]
-                for serial in (True,False):
-                    begin=0;continuation=None;observed=[]
-                    for end in ends:
-                        result=GPUSimulator().evaluate(prices[:,begin:end],analysis[:,begin:end],[[1.]],configs,
-                            strategy=order_batch_strategy(),engine_precision=(32 if bits==16 else bits),analysis_precision=bits,strategy_parameter_precision=bits,operation='simulation',record_events=True,
-                            initial_balance=1000.,consider_slippage=True,depth=depth[:,begin:end],
-                            partial_limit_fills=True,liquidity=liquidity[:,begin:end],timestamps=times[begin:end],
-                            continuation=continuation,return_continuation=end!=bars,
-                            _account_snapshot_max_bytes=0 if serial else None)
-                        result.fill_events()
-                        active=(result.events[...,0]!=0).any(-1)
-                        observed.append((result.stats.clone(),result.positions.clone(),result.events.clone(),
-                            result.account_history.clone(),result.event_states[active].clone(),result.event_tracker[active].clone()))
-                        continuation=result.continuation;begin=end-1
-                    self.assertGreater(float(result.field('liquidation_count')[0]),0)
-                    if serial: checkpoints=observed
-                    else:
-                        for actual,expected in zip(observed,checkpoints):
-                            for left,right in zip(actual,expected):
-                                torch.testing.assert_close(left,right,rtol=0,atol=0,equal_nan=True)
+            options=dict(strategy=order_batch_strategy(),engine_precision=bits,analysis_precision=bits,
+                strategy_parameter_precision=bits,operation='simulation',record_events=True,
+                initial_balance=1000.,consider_slippage=True,partial_limit_fills=True)
+            with self.assertRaisesRegex(MemoryError,'account snapshots'):
+                GPUSimulator().evaluate(prices,analysis,[[1.]],configs,depth=depth,
+                    liquidity=liquidity,timestamps=times,_account_snapshot_max_bytes=0,**options)
+            full=GPUSimulator().evaluate(prices,analysis,[[1.]],configs,depth=depth,
+                liquidity=liquidity,timestamps=times,**options)
+            self.assertGreater(float(full.field('liquidation_count')[0]),0)
+            begin=0;continuation=None;observed=[]
+            for end in (4,bars):
+                result=GPUSimulator().evaluate(prices[:,begin:end],analysis[:,begin:end],[[1.]],configs,
+                    depth=depth[:,begin:end],liquidity=liquidity[:,begin:end],timestamps=times[begin:end],
+                    continuation=continuation,return_continuation=end!=bars,**options)
+                result.fill_events()
+                start=0 if begin==0 else 1
+                observed.append({field:getattr(result,field)[start:].clone() for field in
+                    ('events','account_history','event_states','event_tracker')})
+                # Event column 1 uses the current chunk's bar index (kernel t+1).
+                events=observed[-1]['events']
+                events[...,1].add_((events[...,0]!=0)*begin)
+                continuation=result.continuation;begin=end-1
+            for field in ('stats','positions'):
+                torch.testing.assert_close(getattr(result,field),getattr(full,field),rtol=0,atol=0,equal_nan=True)
+            for field in ('events','account_history'):
+                torch.testing.assert_close(torch.cat([chunk[field] for chunk in observed]),getattr(full,field),
+                    rtol=0,atol=0,equal_nan=True)
+            active=(full.events[...,0]!=0).any(-1)
+            for field in ('event_states','event_tracker'):
+                torch.testing.assert_close(torch.cat([chunk[field] for chunk in observed])[active],getattr(full,field)[active],
+                    rtol=0,atol=0,equal_nan=True)
 
     def test_recorded_order_decimal_operands_match_unoptimized_kernel(self):
         from unittest.mock import patch

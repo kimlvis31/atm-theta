@@ -9,7 +9,6 @@ import math
 from pathlib import Path
 
 
-TEF_NAMES = ('MMACDDEFAULT', 'SPDDEFAULT', 'BSCALPHA', 'BSCBETA', 'BSCDELTA', 'CGALPHA')
 _DICTIONARIES = ('linearizedAnalysis', 'tcTracker_model')
 
 
@@ -351,12 +350,14 @@ def _feature(key):
                        (('analysisCode', analysis_code),), closed=False, linearized=True)
 
 
-def register_tefs(registry, project_path):
+def register_tefs(registry, project_path, names):
     from .strategy_registry import StrategySpec
     from .strategies import CUDAStrategy
     from .reports import register_tracker_decoder
     root = Path(project_path).resolve() / 'sys/data/common/trading_strategies/tef/functions'
-    for name in TEF_NAMES:
+    for name in names:
+        if not isinstance(name, str) or not name or not name.replace('_', '').isalnum():
+            raise ValueError('TEF registration requires a safe module name')
         path = root / ('teff_' + name + '.py')
         if not path.is_file():
             continue

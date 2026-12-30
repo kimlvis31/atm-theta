@@ -123,7 +123,7 @@ class LongPortfolio(unittest.TestCase):
         import torch
         from gpu_portfolio_data import SYMBOLS
         from research.core.simulation.gpu.engine import GPUSimulator
-        from research.core.simulation.gpu.strategies import pathfinder_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
         from test_gpu_portfolio_pathfinder import _INITIAL, _PROJECT
         if not torch.cuda.is_available():
             self.skipTest('CUDA required')

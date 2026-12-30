@@ -5,6 +5,7 @@ from collections import deque
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import time
 import types
 import unittest
@@ -166,9 +167,86 @@ class AnalysisLatencyTests(unittest.TestCase):
             self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(configuration))
             with patch.dict(strategy_loader._ANALYSIS_INPUTS, {key: ('custom_signal',)}):
                 self.assertEqual(strategy_loader.getDeclaredAnalysisInputs(configuration), ('custom_signal',))
-        self.assertEqual(strategy_loader.getDeclaredAnalysisInputs({'strategyType': 'example_momentum'}),
-                         ('KLINE_CLOSEPRICE',))
+        example = {'strategyType': 'example_momentum'}
+        strategy_loader.getAnalysisHistorySize(example)
+        self.assertEqual(strategy_loader.getDeclaredAnalysisInputs(example),
+                         {'KLINE_CLOSEPRICE': {'positive': True}})
         self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs({'teff_functionType': []}))
+
+    def test_declared_input_rules_preserve_strategy_conditions_without_execution(self):
+        from common.trade_strat import strategy_loader, teffunctions
+        example = {'strategyType': 'example_momentum'}
+        strategy_loader.getAnalysisHistorySize(example)
+        declarations = {'renamed_momentum': strategy_loader.getDeclaredAnalysisInputs(example)}
+        for name in ('MMACDDEFAULT', 'SPDDEFAULT'):
+            declarations['renamed_' + name] = strategy_loader.getDeclaredAnalysisInputs(
+                {'strategyType': 'tef', 'teff_functionType': name})
+        code = 'DECLARED_INPUTS'
+        manager = receiver(currency_analyses, code)
+        state = manager._CurrencyAnalyses__linearizedAnalyses[code]
+        latest = {'KLINE_CLOSEPRICE': 100.0, '0_MMACD_MSDELTAABSMAREL': 0.0,
+                  '0_SWING_0_LSPRICE': 90.0, '0_SWING_0_LSTYPE': -1}
+        state['latestAnalysis'] = latest
+        with patch.object(strategy_loader, '_loadStrategy', side_effect=AssertionError('diagnostic loaded strategy')), \
+             patch.object(strategy_loader, 'getStrategy', side_effect=AssertionError('diagnostic constructed strategy')), \
+             patch.object(teffunctions, 'TEFFUNCTIONS_GET_TEF',
+                          {name: unittest.mock.Mock(side_effect=AssertionError('diagnostic executed TEF'))
+                           for name in ('MMACDDEFAULT', 'SPDDEFAULT')}):
+            self.assertEqual(manager.getDiagnosticStatus(strategyInputs=declarations)[0]['strategyInputsReady'],
+                             dict.fromkeys(declarations, True))
+            for key, invalidValues, affected in (
+                    ('KLINE_CLOSEPRICE', (None, 0, -1, True, float('nan'), float('inf'), 10 ** 400),
+                     ('renamed_momentum', 'renamed_SPDDEFAULT')),
+                    ('0_SWING_0_LSPRICE', (None, 0, -1, False, float('inf'), 10 ** 400),
+                     ('renamed_SPDDEFAULT',)),
+                    ('0_SWING_0_LSTYPE', (None, 0, 2, float('nan'), 10 ** 400),
+                     ('renamed_SPDDEFAULT',)),
+                    ('0_MMACD_MSDELTAABSMAREL', (None, True, float('nan'), float('inf'), 10 ** 400),
+                     ('renamed_MMACDDEFAULT',))):
+                original = latest[key]
+                for value in invalidValues:
+                    with self.subTest(key=key, value=value):
+                        latest[key] = value
+                        result = manager.getDiagnosticStatus(strategyInputs=declarations)[0]['strategyInputsReady']
+                        self.assertEqual(result, {name: name not in affected for name in declarations})
+                del latest[key]
+                self.assertEqual(manager.getDiagnosticStatus(strategyInputs=declarations)[0]['strategyInputsReady'],
+                                 {name: name not in affected for name in declarations})
+                latest[key] = original
+            self.assertEqual(manager.getDiagnosticStatus()[0]['strategyInputsReady'], {})
+
+    def test_declared_inputs_support_renamed_modules_and_unknown_metadata(self):
+        from common.trade_strat import strategy_loader, teffunctions
+        declaration = {'signal': {'positive': True, 'allowedValues': (1, 2)}}
+        module = types.ModuleType('renamed_strategy_module')
+        module.REQUIRED_ANALYSIS_INPUTS = declaration
+        function = types.SimpleNamespace(__module__=module.__name__)
+        key = (str(strategy_loader.STRATEGY_DIRECTORY), 'renamed_strategy')
+        with patch.dict(sys.modules, {module.__name__: module}), \
+             patch.dict(teffunctions.TEFFUNCTIONS_GET_TEF, {'RENAMED_FUNCTION': function}), \
+             patch.dict(strategy_loader._ANALYSIS_INPUTS, {key: declaration}), \
+             patch.object(strategy_loader, '_loadStrategy', side_effect=AssertionError('observer loaded strategy')):
+            self.assertEqual(strategy_loader.getDeclaredAnalysisInputs({'strategyType': 'RENAMED_STRATEGY'}),
+                             declaration)
+            config = {'teff_functionType': 'RENAMED_FUNCTION'}
+            self.assertEqual(strategy_loader.getDeclaredAnalysisInputs(config), declaration)
+            del module.REQUIRED_ANALYSIS_INPUTS
+            self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(config))
+            for invalid in (None, 'signal', {'signal': None}, {'signal': {'positive': 1}},
+                            {'signal': {'unknown': True}}, {'signal': {'allowedValues': ()}},
+                            {'signal': {'allowedValues': (10 ** 400,)}},
+                            {'signal': {'allowedValues': (float('nan'),)}}):
+                with self.subTest(invalid=invalid):
+                    module.REQUIRED_ANALYSIS_INPUTS = invalid
+                    self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(config))
+                    self.assertIsNone(strategy_loader.analysisInputsReady(invalid, {'signal': 1}))
+            with patch.dict(sys.modules, {module.__name__: None}):
+                self.assertIsNone(strategy_loader.getDeclaredAnalysisInputs(config))
+        for legacy in (['signal', 'signal'], ('signal',)):
+            self.assertTrue(strategy_loader.analysisInputsReady(legacy, {'signal': 0}))
+            self.assertFalse(strategy_loader.analysisInputsReady(legacy, {}))
+        self.assertTrue(strategy_loader.analysisInputsReady(declaration, {'signal': 2}))
+        self.assertFalse(strategy_loader.analysisInputsReady(declaration, {'signal': 3}))
 
     def test_nna_observer_distinguishes_missing_input_invalid_output_and_ready(self):
         from common.neural_networks import features
@@ -256,9 +334,13 @@ class AnalysisLatencyTests(unittest.TestCase):
         manager._CurrencyAnalyses__far_onAnalysisGeneration('ANALYZER0', code, row, generationID = 1)
         self.assertEqual(received, [row])
         self.assertEqual(list(manager.getLinearizedAnalysis(code)), [])
-        self.assertTrue(manager.getDiagnosticStatus()[0]['strategyInputsReady']['example_momentum'])
+        from common.trade_strat import strategy_loader
+        configuration = {'strategyType': 'example_momentum'}
+        strategy_loader.getAnalysisHistorySize(configuration)
+        inputs = {'example_momentum': strategy_loader.getDeclaredAnalysisInputs(configuration)}
+        self.assertTrue(manager.getDiagnosticStatus(strategyInputs=inputs)[0]['strategyInputsReady']['example_momentum'])
         manager._CurrencyAnalyses__resetAnalysis(code, CurrencyAnalysisStatus.ANALYZING)
-        self.assertFalse(manager.getDiagnosticStatus()[0]['strategyInputsReady']['example_momentum'])
+        self.assertFalse(manager.getDiagnosticStatus(strategyInputs=inputs)[0]['strategyInputsReady']['example_momentum'])
 
     def test_paper_earlier_receipts_burst_rejections_gaps_reset_and_move(self):
         code = 'PAPER_BTCUSDT'

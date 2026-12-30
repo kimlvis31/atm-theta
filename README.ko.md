@@ -1163,7 +1163,7 @@ Research Core(`run_research_core.bat` 또는 `run_research_core.sh`) 콘솔에�
 3. `scripts/research/optimization/example.json`의 `data.exports`에 실제 파일의 프로젝트 기준 상대 경로를 지정합니다. 예제 JSON만으로는 실행할 수 없으며 해당 `.npy`와 설명자 파일이 필요합니다.
 4. 설명자의 `positionSymbol`은 `symbols`의 심볼과 일치해야 합니다. 여러 심볼은 `symbols` 순서에 맞추어 내보내기 항목을 작성하고 `OPENTIME`이 동일하도록 준비합니다.
 
-SMA는 연속된 1분봉과 설명자의 OHLC 및 거래량 관련 열이 필요합니다. SMA 분석 기간은 `nSamples` 정수로 지정합니다. `PATHFINDER`는 필요한 분석 열과 로컬 `sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh`가 있어야 합니다. `target` 내보내기는 `GPU_DIRECTION`, `GPU_TARGET` 열이 필요합니다. `example_momentum`은 시간과 OHLC를 사용하며 양수인 `threshold`, `quantity` 전략 매개변수와 시장가 주문만 지원합니다.
+SMA는 연속된 1분봉과 설명자의 OHLC 및 거래량 관련 열이 필요합니다. SMA 분석 기간은 `nSamples` 정수로 지정합니다. `PATHFINDER`는 필요한 분석 열과 로컬 `sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh`가 있어야 합니다. `target` 내보내기는 `GPU_DIRECTION`, `GPU_TARGET` 열이 필요합니다. `example_momentum`은 시간과 OHLC를 사용하며 양수인 `threshold`, `quantity` 전략 매개변수를 받습니다. 심볼 설정의 MARKET, LIMIT, ADAPTIVE 주문 형식을 사용할 수 있고, LIMIT/ADAPTIVE 및 부분체결 설정은 persistent orders 경로로 처리됩니다.
 
 직접 준비한 배열도 사용할 수 있습니다. `data`에 `prices`와 `kline`(SMA) 또는 `prices`와 `analysis`(다른 전략)의 `.npy` 상대 경로를 지정합니다. 가격 배열은 `[S,T,4]`의 시가·고가·저가·종가 순서이며 분석 배열은 전략별 열 순서를 따라야 합니다. 단일 심볼은 심볼 축을 생략할 수 있습니다.
 

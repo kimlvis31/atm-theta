@@ -242,7 +242,9 @@ class GPUPortfolioSpeedTests(unittest.TestCase):
         import torch
         from gpu_portfolio_data import inputs
         from research.core.simulation.gpu.engine import GPUSimulator
-        from research.core.simulation.gpu.strategies import target_strategy, momentum_strategy, pathfinder_strategy
+        from data.common.trading_strategies.example_momentum.gpu import momentum_strategy
+        from data.common.trading_strategies.tef.gpu import pathfinder_strategy
+        from research.core.simulation.gpu.strategies import target_strategy
         if name not in self.selected:
             self.skipTest('Strategy excluded by ATM_PORTFOLIO_STRATEGIES: ' + name)
         if name == 'pathfinder':

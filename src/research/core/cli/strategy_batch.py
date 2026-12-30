@@ -1,6 +1,7 @@
 """Independent, lazily materialized variants for the existing simulation queue."""
 import copy
 import json
+from common.trade_strat.contracts import usesTargetExposure
 
 from research.core.cli import simulation_input as inputs
 
@@ -107,7 +108,7 @@ def _validate(data):
             raise ValueError('strategies tradeConfigurationCode: must reference a configuration used by a position')
         from common.trade_strat.strategy_loader import normalizeStrategyType
         strategyType = normalizeStrategyType(entry['strategyType'])
-        tef = strategyType == 'tef'
+        tef = usesTargetExposure(strategyType)
         if tef:
             if 'strategyParams' in entry or not {'teff_functionType', 'teff_functionParams'} <= entry.keys():
                 raise ValueError('strategies TEF: supply teff_functionType and teff_functionParams only')

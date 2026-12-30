@@ -1,6 +1,6 @@
 """CUDA strategy contracts; private strategy source stays in user data."""
 from dataclasses import dataclass
-from pathlib import Path
+import re
 
 
 @dataclass(frozen = True)
@@ -33,11 +33,45 @@ class CUDAStrategy:
     integer_parameter_indices: tuple = ()
     protected_parameter_indices: tuple = ()
     protected_feature_indices: tuple = ()
+    positive_parameter_indices: tuple = ()
+    relative_time_feature_indices: tuple = ()
+    # Optional CUDA snapshot hook: (const real* state,int symbol,real* values).
+    tracker_callback: str = ''
+    # Target ABI plus real* tracker, preserving external snapshot metadata.
+    target_tracker_callback: str = ''
+    # Intent ABI plus (real* tracker,int mode), for event snapshots.
+    # mode: 0 direct intent, 1 pending-aware orders, 2 entry-only representative.
+    intent_tracker_callback: str = ''
+    # Actions eligible to supply direction/quantity for persistent-order decisions.
+    representative_intent_actions: tuple = (1,)
+
+
+    def __post_init__(self):
+        for field, width in (('positive_parameter_indices', self.parameter_count),
+                             ('relative_time_feature_indices', self.feature_count)):
+            indices = getattr(self, field)
+            if (not isinstance(indices, tuple) or any(type(index) is not int or not 0 <= index < width for index in indices)
+                    or len(set(indices)) != len(indices)):
+                raise ValueError('Invalid ' + field)
+        actions = self.representative_intent_actions
+        if (not isinstance(actions, tuple) or any(type(action) is not int or action not in (1, 2, 3, 4) for action in actions)
+                or len(set(actions)) != len(actions)):
+            raise ValueError('Invalid representative_intent_actions')
+        for field in ('tracker_callback', 'intent_tracker_callback', 'target_tracker_callback'):
+            callback = getattr(self, field)
+            if not isinstance(callback, str) or callback and not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', callback):
+                raise ValueError('Invalid ' + field)
+        if self.target_tracker_callback and self.contract != 'target':
+            raise ValueError('Target tracker callbacks require the target contract')
+        if self.intent_tracker_callback and self.contract not in ('intent', 'orders'):
+            raise ValueError('Intent tracker callbacks require the intent contract')
 
 
 # AccountSnapshot is read-only and scoped to the current symbol. Wallet values
 # are shared across every symbol in the candidate. Intents expire each bar.
 INTENT_CONTRACT = '''
+enum ThetaTrackerMode { THETA_TRACKER_DIRECT_INTENT=0, THETA_TRACKER_PENDING_ORDERS=1,
+ THETA_TRACKER_ENTRY_REPRESENTATIVE=2 };
 #ifndef THETA_ENGINE_REAL_DEFINED
 typedef real engine_real;
 #endif
@@ -75,47 +109,6 @@ __device__ void strategy_step(const real* prices, const real* analysis,
     *direction = a[0]; *target = fmin((real)1, fmax((real)0, a[1]*p[0]));
 }
 ''', 1, 2, 1, fp16_parameter_indices=(0,), strategy_parameter_indices=(0,), continuation_safe=True)
-
-
-def momentum_strategy():
-    """Public example_momentum decision port with inherited order settings.
-
-    Parameters are [threshold, quantity]; analysis is [relative OPENTIME]. Its baseline,
-    duplicate timestamp handling, entry/hold/opposite-clear rules follow the
-    existing Python example. The engine retains LIMIT/ADAPTIVE requests as
-    pending orders when those order settings are selected.
-    """
-    return CUDAStrategy('example_momentum','''
-__device__ void strategy_intent(const real* prices,const real* analysis,const real* p,
- real* state,int symbol,int t,int bars,int features,const AccountSnapshot* account,OrderIntent* order) {
- real timestamp=analysis[((long long)symbol*bars+t)*features];
- real close=prices[((long long)symbol*bars+t)*4+3];
- if(state[0]==0) {state[0]=close;state[1]=timestamp;return;}
- if(timestamp<=state[1]) return;
- real change=close/state[0]-(real)1;
- state[0]=close;state[1]=timestamp;
- if(account->quantity!=0) {
-  if((account->quantity>0&&change<=-p[0])||(account->quantity<0&&change>=p[0])) order->action=2;
-  return;
- }
- if(change>=p[0] || change<=-p[0]) {
-  order->action=1;order->direction=change>=p[0]?1:-1;
-  order->quantity=account->financial_parameters?account->financial_parameters[0]:(engine_real)p[1];
- }
-}''',2,1,2,contract='intent',
-        fp16_parameter_indices=(0,),strategy_parameter_indices=(0,),fp16_positive_parameters=(0,),continuation_safe=True,protected_parameter_indices=(1,))
-
-
-def pathfinder_strategy(project_path):
-    """Load the local private implementation, never copy it into tracked source.
-
-    Features: closed_1h, closed_1m, close, MST, STS.
-    Parameters: the 24 entries of local PATHFINDER's DESCRIPTOR, in that order.
-    """
-    path = Path(project_path) / 'sys/data/common/trading_strategies/tef/functions/pathfinder_gpu.cuh'
-    return CUDAStrategy('PATHFINDER', path.read_text(encoding = 'utf-8'), 24, 5, 16,
-                        independent_targets=True,
-                        fp16_parameter_indices=tuple(range(24)),strategy_parameter_indices=tuple(range(24)),continuation_safe=True)
 
 
 def order_batch_strategy(max_handlers=4):
