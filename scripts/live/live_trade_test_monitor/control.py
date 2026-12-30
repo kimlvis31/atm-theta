@@ -1,4 +1,4 @@
-"""Explicitly launched two-symbol guard control; import performs no I/O."""
+"""Explicitly launched live trade test monitor guard control; import performs no I/O."""
 import copy
 from decimal import Decimal
 import json
@@ -50,7 +50,7 @@ def _read(path):
 def _expected(index, symbol):
     orders = (('MARKET', 'ADAPTIVE'), ('ADAPTIVE', 'LIMIT'), ('LIMIT', 'MARKET'))
     order = orders[index % 3][SYMBOLS.index(symbol)]
-    return {'strategyType': 'two_symbol_momentum',
+    return {'strategyType': 'live_trade_test_momentum',
             'strategyParams': {'symbol': symbol, 'threshold': .001, 'minEntryIntervalMinutes': 0},
             'isolated': index < 3, 'direction': 'BOTH', 'leverage': 1,
             'orderType': order, 'orderOffset': {'MARKET': 0, 'ADAPTIVE': .0001, 'LIMIT': .0002}[order],
@@ -70,7 +70,7 @@ def _same(actual, expected):
 
 def plan(root):
     """Validate the exact private six-set source plan, without connecting anywhere."""
-    directory = Path(root) / 'scripts/live/two_symbol_momentum'
+    directory = Path(root) / 'scripts/live/live_trade_test_momentum'
     expected_schedule = [
         {'set': f'TS{index+1:02d}', 'relativeDay': index * 2, 'durationHours': 48,
          'configurations': [f'TS{index+1:02d}_{symbol}.tc' for symbol in SYMBOLS], 'isolated': index < 3}
@@ -260,7 +260,7 @@ class Control:
                     (diagnostic.get('tradeStatus') is not enabled and not (
                         transition_off and enabled and diagnostic.get('tradeStatus') is False)) or
                     diagnostic.get('code') != state['analyses'][symbol] or
-                    diagnostic.get('strategyType') != 'two_symbol_momentum' or
+                    diagnostic.get('strategyType') != 'live_trade_test_momentum' or
                     diagnostic.get('marginModeMatches') is not True or diagnostic.get('leverageMatches') is not True or
                     diagnostic.get('currencyAnalysisReady') is not True or diagnostic.get('tradeConfigurationReady') is not True):
                 return False

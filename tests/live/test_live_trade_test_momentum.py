@@ -16,10 +16,10 @@ import test_strategy_execution as execution
 
 
 PROJECT = Path(__file__).resolve().parents[2]
-STRATEGY = 'two_symbol_momentum'
+STRATEGY = 'live_trade_test_momentum'
 MODULE = PROJECT / 'sys/data/common/trading_strategies' / STRATEGY / 'strategy.py'
 SYMBOLS = ('XRPUSDT', 'RKLBUSDT')
-PRIVATE_REASON = 'Optional Git-ignored personal two_symbol_momentum strategy is absent'
+PRIVATE_REASON = 'Optional Git-ignored personal live_trade_test_momentum strategy is absent'
 
 
 def configuration(symbol='XRPUSDT', interval=0, **changes):
@@ -56,7 +56,7 @@ def signature(handlers):
 
 
 @unittest.skipUnless(MODULE.is_file(), PRIVATE_REASON)
-class TwoSymbolMomentumTests(unittest.TestCase):
+class LiveTradeTestMomentumTests(unittest.TestCase):
     def testOfficialLoaderAndExampleSignalsMatchForBothSymbols(self):
         self.assertEqual(type(getStrategy(STRATEGY)).__name__, 'Strategy')
         for symbol in SYMBOLS:
@@ -239,7 +239,7 @@ class TwoSymbolMomentumTests(unittest.TestCase):
     def testAllTwelveTCSignalsReachLiveMockWithTheirActualSymbol(self):
         fixture = execution.StrategyExecutionTests(methodName='runTest')
         fixture.Account = execution._loadClass('src/live/core/trading/accounts/account.py', 'Account')
-        directory = PROJECT / 'scripts/live/two_symbol_momentum'
+        directory = PROJECT / 'scripts/live/live_trade_test_momentum'
         for index in range(1, 7):
             for symbol in SYMBOLS:
                 cfg = json.loads((directory / f'TS{index:02d}_{symbol}.tc').read_text(encoding='utf-8'))
@@ -312,7 +312,7 @@ class TwoSymbolMomentumTests(unittest.TestCase):
         self.assertIsNone(current['_orderCreationRequest'])
 
     def testAllTwelvePersonalTradeConfigurationsExistAndLoad(self):
-        directory = PROJECT / 'scripts/live/two_symbol_momentum'
+        directory = PROJECT / 'scripts/live/live_trade_test_momentum'
         modes = {'XRPUSDT': ('MARKET', 'ADAPTIVE', 'LIMIT'),
                  'RKLBUSDT': ('ADAPTIVE', 'LIMIT', 'MARKET')}
         expected = {f'TS{index:02d}_{symbol}.tc'
@@ -344,7 +344,7 @@ class TwoSymbolMomentumTests(unittest.TestCase):
                     self.assertIsNone(handlers[0].orderType)
 
     def testPersonalPlanKeepsSixNonoverlappingTwoDaySetsDisconnected(self):
-        path = PROJECT / 'scripts/live/two_symbol_momentum/plan.json'
+        path = PROJECT / 'scripts/live/live_trade_test_momentum/plan.json'
         self.assertTrue(path.is_file(), 'Personal plan.json is missing')
         plan = json.loads(path.read_text(encoding='utf-8'))
         self.assertIsNone(plan['startDate'])

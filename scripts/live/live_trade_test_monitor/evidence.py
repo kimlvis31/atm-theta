@@ -1,4 +1,4 @@
-"""Read-only local evidence for the separately launched two-symbol monitor.
+"""Read-only local evidence for the separately launched live trade test monitor.
 
 No engine, IPC, exchange, activation file, asset table or order table is opened.
 Account activation must be established separately with official getLiveStatus;

@@ -46,6 +46,51 @@ def _password(value):
         return False
 
 
+def account_uid(root, uid=None):
+    """Read the unique actual target UID; optionally recheck an existing binding."""
+    if uid is not None:
+        _require(type(uid) is int and 0 < uid <= 2**63 - 1, 'Invalid protected account UID')
+    path = Path(root) / 'sys/data/live/core/tm/atmTheta_accounts.db'
+    _require(path.is_file(), 'Account identity database is unavailable')
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro',
+                                    uri=True, timeout=5)) as connection:
+            connection.execute('PRAGMA query_only=ON')
+            connection.execute('PRAGMA trusted_schema=OFF')
+            connection.execute('BEGIN')
+            rows = connection.execute(
+                'SELECT localID,accountType,buid,positionsTableName FROM accountDescriptions').fetchall()
+        names = [row[0] for row in rows]
+        _require(all(type(name) is str and name for name in names) and
+                 len({name.casefold() for name in names}) == len(names),
+                 'Stored account identities are duplicated or inconsistent')
+        actual_uids = []
+        target = None
+        for local_id, account_type, stored_uid, table in rows:
+            _require(account_type in ('ACTUAL', 'VIRTUAL'), 'Stored account type is invalid')
+            if account_type == 'ACTUAL':
+                _require(type(stored_uid) is int and 0 < stored_uid <= 2**63 - 1,
+                         'A stored actual account UID is invalid')
+                actual_uids.append(stored_uid)
+            else:
+                _require(stored_uid is None, 'A virtual account has an inconsistent UID')
+            _require(not (local_id.casefold() == ACCOUNT.casefold() and local_id != ACCOUNT),
+                     'The target account identity is ambiguous')
+            if uid is not None and stored_uid == uid:
+                _require(local_id == ACCOUNT and account_type == 'ACTUAL',
+                         'The protected UID belongs to another stored account')
+            if local_id == ACCOUNT:
+                _require(account_type == 'ACTUAL' and (uid is None or stored_uid == uid) and table == 'apt_' + ACCOUNT,
+                         'The target is not the matching protected actual account')
+                target = stored_uid
+        _require(len(actual_uids) == len(set(actual_uids)), 'Stored actual account UIDs are duplicated')
+        return target
+    except TransportError:
+        raise
+    except Exception:
+        raise TransportError('Read-only account identity verification failed') from None
+
+
 class Client:
     """Attach as live-gui/GUI to exactly one local repository Live Core.
 
@@ -142,47 +187,9 @@ class Client:
         self.closed = True
 
     def _account_identity(self, uid):
-        """Check descriptions only through a read-only, query-only connection."""
+        """Recheck the bound target through the shared read-only identity reader."""
         _require(type(uid) is int and 0 < uid <= 2**63 - 1, 'Invalid protected account UID')
-        path = self.root / 'sys/data/live/core/tm/atmTheta_accounts.db'
-        _require(path.is_file(), 'Account identity database is unavailable')
-        try:
-            with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro',
-                                        uri=True, timeout=5)) as connection:
-                connection.execute('PRAGMA query_only=ON')
-                connection.execute('PRAGMA trusted_schema=OFF')
-                connection.execute('BEGIN')
-                rows = connection.execute(
-                    'SELECT localID,accountType,buid,positionsTableName FROM accountDescriptions').fetchall()
-            names = [row[0] for row in rows]
-            _require(all(type(name) is str and name for name in names) and
-                     len({name.casefold() for name in names}) == len(names),
-                     'Stored account identities are duplicated or inconsistent')
-            actual_uids = []
-            target = None
-            for local_id, account_type, stored_uid, table in rows:
-                _require(account_type in ('ACTUAL', 'VIRTUAL'), 'Stored account type is invalid')
-                if account_type == 'ACTUAL':
-                    _require(type(stored_uid) is int and 0 < stored_uid <= 2**63 - 1,
-                             'A stored actual account UID is invalid')
-                    actual_uids.append(stored_uid)
-                else:
-                    _require(stored_uid is None, 'A virtual account has an inconsistent UID')
-                _require(not (local_id.casefold() == ACCOUNT.casefold() and local_id != ACCOUNT),
-                         'The target account identity is ambiguous')
-                if stored_uid == uid:
-                    _require(local_id == ACCOUNT and account_type == 'ACTUAL',
-                             'The protected UID belongs to another stored account')
-                if local_id == ACCOUNT:
-                    _require(account_type == 'ACTUAL' and stored_uid == uid and table == 'apt_' + ACCOUNT,
-                             'The target is not the matching protected actual account')
-                    target = local_id
-            _require(len(actual_uids) == len(set(actual_uids)), 'Stored actual account UIDs are duplicated')
-            return target is not None
-        except TransportError:
-            raise
-        except Exception:
-            raise TransportError('Read-only account identity verification failed') from None
+        return account_uid(self.root, uid) == uid
 
     def verify_account(self, uid: int) -> bool:
         """Bind only the existing actual MyAccount matching protected metadata."""
@@ -224,7 +231,7 @@ class Client:
                      _code(parameters['newTradeConfigurationCode']) and
                      _number(parameters['newAssumedRatio']) and 0 < parameters['newAssumedRatio'] <= 1 and
                      _number(parameters['newMaxAllocatedBalance']) and parameters['newMaxAllocatedBalance'] > 0,
-                     'Invalid two-symbol position trader parameters')
+                     'Invalid position trader parameters for the two tracked symbols')
 
     def call(self, function, **parameters):
         """Send once and accept only a matching, explicit success response."""

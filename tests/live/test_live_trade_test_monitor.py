@@ -11,12 +11,12 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
-DIRECTORY = ROOT / 'scripts/live/two_symbol_monitor'
+DIRECTORY = ROOT / 'scripts/live/live_trade_test_monitor'
 
 
 def source_module(name):
     """Load production source without importing runtime clients or writing files."""
-    module = types.ModuleType('offline_two_symbol_' + name)
+    module = types.ModuleType('offline_live_trade_test_monitor_' + name)
     module.__file__ = str(DIRECTORY / (name + '.py'))
     exec(compile(Path(module.__file__).read_text(encoding='utf-8'), module.__file__, 'exec'), module.__dict__)
     return module
@@ -26,9 +26,9 @@ WATCH = source_module('watch')
 
 
 def package_modules():
-    package = types.ModuleType('offline_two_symbol_package')
+    package = types.ModuleType('offline_live_trade_test_monitor_package')
     package.__path__ = [str(DIRECTORY)]
-    modules = {'offline_two_symbol_package': package}
+    modules = {'offline_live_trade_test_monitor_package': package}
     with mock.patch.dict(sys.modules, modules):
         for name in ('evidence', 'transport', 'control', '__main__'):
             module = types.ModuleType(package.__name__ + '.' + name)
@@ -395,7 +395,7 @@ class IntegrityTests(unittest.TestCase):
                         'symbol': symbol, 'tradeConfigurationCode': code, 'currencyAnalysisCode': 'CA_' + symbol,
                         'tradeStatus': 1, 'reduceOnly': 0, 'assumedRatio': .5, 'maxAllocatedBalance': 10}
                     state['account']['positions'][symbol] = {
-                        'tradeStatus': True, 'code': 'CA_' + symbol, 'strategyType': 'two_symbol_momentum',
+                        'tradeStatus': True, 'code': 'CA_' + symbol, 'strategyType': 'live_trade_test_momentum',
                         **{key: True for key in ('tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
                                                  'openOrderReady', 'marginModeMatches', 'leverageMatches')}}
                 if variant == 'master_off':
@@ -491,7 +491,7 @@ class IntegrityTests(unittest.TestCase):
             }
             state['account']['positions'][symbol] = {
                 'tradeStatus': True, 'code': state['analyses'][symbol],
-                'strategyType': 'two_symbol_momentum',
+                'strategyType': 'live_trade_test_momentum',
                 **{key: True for key in ('tradable', 'currencyAnalysisReady',
                                          'tradeConfigurationReady', 'openOrderReady',
                                          'marginModeMatches', 'leverageMatches')},
@@ -591,7 +591,7 @@ class IntegrationTests(unittest.TestCase):
                         row = settings[symbol]
                         diagnostics[symbol] = {
                             'tradeStatus': bool(row['tradeStatus']) and diagnostic_on[symbol], 'code': row['currencyAnalysisCode'],
-                            'strategyType': 'two_symbol_momentum',
+                            'strategyType': 'live_trade_test_momentum',
                             **{key: True for key in ('tradable', 'currencyAnalysisReady', 'tradeConfigurationReady',
                                                      'openOrderReady', 'marginModeMatches', 'leverageMatches')},
                             **{key: False for key in ('orderPending', 'orderUncertain', 'clearPending')},
@@ -657,16 +657,16 @@ class IntegrationTests(unittest.TestCase):
                 self.assertGreater(len([at for at, orders in exchange.reads if not orders]), 360)
 
 
-@unittest.skipUnless(os.environ.get('ATM_TWO_SYMBOL_READONLY_ROOT'),
-                     'Set ATM_TWO_SYMBOL_READONLY_ROOT for opt-in read-only local server readiness')
+@unittest.skipUnless(os.environ.get('ATM_LIVE_TRADE_TEST_MONITOR_READONLY_ROOT'),
+                     'Set ATM_LIVE_TRADE_TEST_MONITOR_READONLY_ROOT for opt-in read-only local server readiness')
 class ReadOnlyReadinessTests(unittest.TestCase):
     def test_server_readiness_without_ipc_or_activation_file_contents(self):
-        root = Path(os.environ['ATM_TWO_SYMBOL_READONLY_ROOT']).resolve()
+        root = Path(os.environ['ATM_LIVE_TRADE_TEST_MONITOR_READONLY_ROOT']).resolve()
         launcher = MODULES['__main__']
-        # _local performs only protected UID, plan, diagnostics and read-only DB
+        # _local performs only registered account UID, plan, diagnostics and read-only DB
         # verification. It never opens AAF contents or connects to Live IPC.
         imports = {name: module for name, module in MODULES.items()
-                   if name.startswith('offline_two_symbol_package')}
+                   if name.startswith('offline_live_trade_test_monitor_package')}
         with mock.patch.dict(sys.modules, imports):
             with mock.patch.object(MODULES['transport'].Client, '__init__',
                                    side_effect=AssertionError('Readiness must not construct an IPC client')):

@@ -25,24 +25,10 @@ def _require(condition, message):
 
 
 def _uid(root):
-    path = root / 'sys/data/live/core/tm/.two_symbol_uid'
-    # UID is authoritative only in this exact owner-protected local file.
-    for parent in (path.parent, *path.parent.parents):
-        _require(not parent.is_symlink(), 'Protected UID location contains a symbolic link')
-        if parent == root:
-            break
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        _require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
-                 and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
-                 'Protected UID requires its current owner and mode 0600')
-        raw = os.read(descriptor, 64)
-        _require(1 <= len(raw) <= 32 and raw.isdigit() and int(raw) > 0,
-                 'Protected UID must contain only positive integer digits')
-        return int(raw)
-    finally:
-        os.close(descriptor)
+    from .transport import account_uid
+    uid = account_uid(root)
+    _require(uid is not None, 'The existing actual target account is not registered')
+    return uid
 
 
 def _local(root):
@@ -67,7 +53,7 @@ def _log(root):
         _require(not parent.is_symlink(), 'Live log location contains a symbolic link')
         if parent == root:
             break
-    path = directory / 'two_symbol_monitor.log'
+    path = directory / 'live_trade_test_monitor.log'
     descriptor = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     info = os.fstat(descriptor)
     if not (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
@@ -104,14 +90,14 @@ def _run(root):
 
     for stop_signal in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(stop_signal, interrupted)
-    lock = os.open(root / 'scripts/live/two_symbol_monitor', os.O_RDONLY | os.O_DIRECTORY)
+    lock = os.open(root / 'scripts/live/live_trade_test_monitor', os.O_RDONLY | os.O_DIRECTORY)
     client = exchange = None
     log = None
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise LaunchError('A two-symbol monitor is already running') from None
+            raise LaunchError('A live trade test monitor is already running') from None
         uid, _ = _local(root)
         password = _password()
         log = _log(root)
@@ -128,7 +114,7 @@ def _run(root):
         exchange = Exchange(root, uid, password)
         exchange.preflight()
         again_uid, _ = _local(root)
-        _require(again_uid == uid, 'Protected account UID changed')
+        _require(again_uid == uid, 'Stored target account UID changed')
         client.verify_account(uid)
         control = Control(root, client, exchange, password, uid)
         Watch(control, exchange, output=output).run()

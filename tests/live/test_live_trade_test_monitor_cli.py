@@ -9,7 +9,6 @@ import importlib
 import io
 from pathlib import Path
 import queue
-import stat
 import sys
 import threading
 from types import SimpleNamespace
@@ -19,16 +18,17 @@ from unittest import mock
 
 PROJECT = Path(__file__).resolve().parents[2]
 with mock.patch.object(sys, 'path', [str(PROJECT), *sys.path]):
-    launcher = importlib.import_module('scripts.live.two_symbol_monitor.__main__')
-    evidence = importlib.import_module('scripts.live.two_symbol_monitor.evidence')
-    control = importlib.import_module('scripts.live.two_symbol_monitor.control')
-    exchange_module = importlib.import_module('scripts.live.two_symbol_monitor.exchange')
-    watch_module = importlib.import_module('scripts.live.two_symbol_monitor.watch')
+    launcher = importlib.import_module('scripts.live.live_trade_test_monitor.__main__')
+    evidence = importlib.import_module('scripts.live.live_trade_test_monitor.evidence')
+    control = importlib.import_module('scripts.live.live_trade_test_monitor.control')
+    exchange_module = importlib.import_module('scripts.live.live_trade_test_monitor.exchange')
+    watch_module = importlib.import_module('scripts.live.live_trade_test_monitor.watch')
+    transport = importlib.import_module('scripts.live.live_trade_test_monitor.transport')
 
 from live.core.cli.commands import LiveCommands
 
 
-class TwoSymbolOfficialCLITests(unittest.TestCase):
+class LiveTradeTestMonitorOfficialCLITests(unittest.TestCase):
     def console(self):
         return SimpleNamespace(
             pathProject=PROJECT, clock=lambda: 100,
@@ -109,7 +109,7 @@ class TwoSymbolOfficialCLITests(unittest.TestCase):
             self.assertTrue(console._shutdownRequested.is_set())
             console._shutdownRequested.clear()
 
-class TwoSymbolIndependentBoundaryTests(unittest.TestCase):
+class LiveTradeTestMonitorIndependentBoundaryTests(unittest.TestCase):
     def testDefaultAndExplicitCheckAreLocalOnly(self):
         resource = SimpleNamespace(RLIMIT_CORE=1, setrlimit=mock.Mock())
         for arguments in ([], ['--check']):
@@ -174,25 +174,87 @@ class TwoSymbolIndependentBoundaryTests(unittest.TestCase):
                 with self.assertRaises(launcher.LaunchError):
                     launcher._local(PROJECT)
 
-    def testUIDUsesOnlyProtectedExactIntegerFile(self):
-        for raw, mode, accepted in ((b'123', 0o600, True), (b'123\n', 0o600, False),
-                                    (b'0', 0o600, False), (b'123', 0o644, False)):
-            with self.subTest(raw=raw, mode=mode), ExitStack() as stack:
-                stack.enter_context(mock.patch.object(Path, 'is_symlink', return_value=False))
-                stack.enter_context(mock.patch.object(launcher.os, 'O_NOFOLLOW', 0x20000, create=True))
-                stack.enter_context(mock.patch.object(launcher.os, 'getuid', return_value=77, create=True))
-                opened = stack.enter_context(mock.patch.object(launcher.os, 'open', return_value=90))
-                stack.enter_context(mock.patch.object(launcher.os, 'fstat', return_value=SimpleNamespace(
-                    st_mode=stat.S_IFREG | mode, st_uid=77, st_nlink=1)))
-                stack.enter_context(mock.patch.object(launcher.os, 'read', return_value=raw))
-                closed = stack.enter_context(mock.patch.object(launcher.os, 'close'))
-                if accepted:
-                    self.assertEqual(launcher._uid(PROJECT), 123)
-                else:
-                    with self.assertRaises(launcher.LaunchError):
-                        launcher._uid(PROJECT)
-                self.assertEqual(opened.call_args.args[0], PROJECT / 'sys/data/live/core/tm/.two_symbol_uid')
-                closed.assert_called_once_with(90)
+    def identity_database(self, stack, rows):
+        connection = mock.Mock()
+        connection.execute.return_value.fetchall.return_value = rows
+        stack.enter_context(mock.patch.object(Path, 'is_file', return_value=True))
+        opened = stack.enter_context(mock.patch.object(transport.sqlite3, 'connect', return_value=connection))
+        return connection, opened
+
+    def testUIDReadsExistingActualTargetThroughReadOnlyDatabase(self):
+        rows = [('MyAccount', 'ACTUAL', 123, 'apt_MyAccount'),
+                ('OtherActual', 'ACTUAL', 456, 'apt_OtherActual'),
+                ('Virtual', 'VIRTUAL', None, 'apt_Virtual')]
+        with ExitStack() as stack:
+            connection, opened = self.identity_database(stack, rows)
+            self.assertEqual(launcher._uid(PROJECT), 123)
+            opened.assert_called_once_with(
+                (PROJECT / 'sys/data/live/core/tm/atmTheta_accounts.db').resolve().as_uri() + '?mode=ro',
+                uri=True, timeout=5)
+            self.assertEqual(connection.execute.call_args_list, [
+                mock.call('PRAGMA query_only=ON'), mock.call('PRAGMA trusted_schema=OFF'),
+                mock.call('BEGIN'),
+                mock.call('SELECT localID,accountType,buid,positionsTableName FROM accountDescriptions')])
+            connection.close.assert_called_once()
+
+    def testUIDRejectsMissingOrInconsistentDatabaseIdentities(self):
+        target = ('MyAccount', 'ACTUAL', 123, 'apt_MyAccount')
+        cases = [[], [('Other', 'ACTUAL', 123, 'apt_Other')],
+                 [('myaccount', 'ACTUAL', 123, 'apt_myaccount')],
+                 [('MyAccount', 'VIRTUAL', None, 'apt_MyAccount')],
+                 [('MyAccount', 'ACTUAL', 123, 'apt_Other')],
+                 [target, ('Other', 'ACTUAL', 123, 'apt_Other')],
+                 [target, ('MYACCOUNT', 'ACTUAL', 456, 'apt_MYACCOUNT')],
+                 [target, ('Virtual', 'VIRTUAL', 456, 'apt_Virtual')],
+                 [target, ('Other', 'UNKNOWN', None, 'apt_Other')],
+                 [target, ('', 'VIRTUAL', None, 'apt_')]]
+        cases.extend([('MyAccount', 'ACTUAL', uid, 'apt_MyAccount')]
+                     for uid in (None, True, 0, -1, 2**63, '123', 123.0))
+        for rows in cases:
+            with self.subTest(rows=rows), ExitStack() as stack:
+                self.identity_database(stack, rows)
+                with self.assertRaises((launcher.LaunchError, transport.TransportError)):
+                    launcher._uid(PROJECT)
+
+    def testUIDDatabaseFailuresAreFixedAndCredentialFree(self):
+        with mock.patch.object(Path, 'is_file', return_value=False), \
+                mock.patch.object(transport.sqlite3, 'connect') as opened, \
+                self.assertRaises(transport.TransportError):
+            launcher._uid(PROJECT)
+        opened.assert_not_called()
+        with ExitStack() as stack:
+            connection, _ = self.identity_database(stack, [])
+            connection.execute.side_effect = RuntimeError('PRIVATE_VALUE')
+            with self.assertRaises(transport.TransportError) as failed:
+                launcher._uid(PROJECT)
+            self.assertNotIn('PRIVATE_VALUE', str(failed.exception))
+            connection.close.assert_called_once()
+
+    def testBoundIdentityRejectsTargetChangesBeforeDispatch(self):
+        client = transport.Client.__new__(transport.Client)
+        client.root, client.uid = PROJECT, 123
+        client.validate = mock.Mock()
+        client.gui = mock.Mock()
+        for rows in ([('MyAccount', 'ACTUAL', 124, 'apt_MyAccount')],
+                     [('Other', 'ACTUAL', 123, 'apt_Other')], []):
+            with self.subTest(rows=rows), ExitStack() as stack:
+                self.identity_database(stack, rows)
+                with self.assertRaises(transport.TransportError):
+                    client.call('setAccountTradeStatus', localID='MyAccount',
+                                password='synthetic-password', newStatus=False)
+                client.gui.sendFAR.assert_not_called()
+
+    def testExchangePreflightRejectsDifferentUIDWithoutFurtherRequests(self):
+        exchange = exchange_module.Exchange.__new__(exchange_module.Exchange)
+        exchange._uid = 123
+        exchange._client = mock.Mock()
+        exchange._clock = mock.Mock()
+        exchange._call = mock.Mock(return_value={'uid': 124})
+        with self.assertRaises(exchange_module.ExchangeError):
+            exchange.preflight()
+        self.assertFalse(exchange._ready)
+        self.assertTrue(exchange._failed)
+        exchange._call.assert_called_once_with(exchange._client.get_account, recvWindow=5000)
 
     def testPasswordRejectsNonterminalAndNeverFallsBackToEcho(self):
         import getpass
@@ -211,7 +273,7 @@ class TwoSymbolIndependentBoundaryTests(unittest.TestCase):
             launcher._password()
 
     def testIndependentRunRejectsUIDMismatchWithoutTradeMutation(self):
-        transport = importlib.import_module('scripts.live.two_symbol_monitor.transport')
+        transport = importlib.import_module('scripts.live.live_trade_test_monitor.transport')
         for changed_uid in (False, True):
             client = SimpleNamespace(verify_account=mock.Mock(), call=mock.Mock(), close=mock.Mock())
             if not changed_uid:
